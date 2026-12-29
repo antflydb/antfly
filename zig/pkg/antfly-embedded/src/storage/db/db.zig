@@ -49179,10 +49179,7 @@ pub const DB = struct {
             .storage_manager = self.async_context.resource_manager,
             .storage_io = self.backend_runtime.io(),
             .worker_stop = worker_stop,
-            // Native artifact IDs are binary storage keys. Public sort/cursor
-            // identity must be projected before comparing and selecting a page.
-            .project_key = if (chunk_backed_for_filter and member_mode_for_filter) publicArtifactSearchKeyCallback else null,
-            .native_artifact_ids = chunk_backed_for_filter and member_mode_for_filter,
+            .native_artifact_ids = chunk_backed_for_filter,
             .count_present_members = if (execution_req.count_only and chunk_backed_for_filter and member_mode_for_filter) countPresentTextMembers else null,
             .filter_candidate_presence = true,
             .ctx = self,
@@ -49212,12 +49209,6 @@ pub const DB = struct {
         });
         db_query_metrics.observeSortProfile(metric_name, .search, platform_time.monotonicNs() -| start_ns, result.sort_profile);
         return result;
-    }
-
-    fn publicArtifactSearchKeyCallback(_: ?*anyopaque, alloc: Allocator, key: []const u8) ![]u8 {
-        var identity = try artifact_ids.resolvePublicHitIdentityAlloc(alloc, key);
-        if (identity.artifact_ref) |*ref| ref.deinit(alloc);
-        return identity.id;
     }
 
     fn proveTextQueryAccessPaths(self: *DB, alloc: Allocator, index_name: ?[]const u8, text_query: types.TextQuery) !void {
@@ -50450,6 +50441,7 @@ pub const DB = struct {
             .hbc_search = if (speculative) speculativeHbcSearch else hbcSearchCallback,
             .hbc_search_profiled = if (speculative) speculativeHbcSearchProfiled else hbcSearchProfiledCallback,
             .exact_dense_search = if (builtin.is_test and speculative) speculativeExactDenseSearch else exactDenseSearchCallback,
+            .native_member_loader = self.vectorMemberLoader(),
             .postprocess = postprocessVectorSearchResultCallback,
         });
         if (bench_profile) {
@@ -50601,6 +50593,7 @@ pub const DB = struct {
             .hbc_search = hbcSearchCallback,
             .hbc_search_profiled = hbcSearchProfiledCallback,
             .exact_dense_search = exactDenseSearchCallback,
+            .native_member_loader = self.vectorMemberLoader(),
             .postprocess = postprocessVectorSearchResultCallback,
         });
         var measured = profiled catch |err| {
@@ -50668,6 +50661,7 @@ pub const DB = struct {
             .lookup_doc_ordinals = lookupLiveDocOrdinalsNoLockCallback,
             .load_projected_document = loadRequiredProjectedSearchDocumentCallback,
             .load_projected_documents = loadProjectedSearchDocumentManyCallback,
+            .native_member_loader = self.vectorMemberLoader(),
             .postprocess = postprocessVectorSearchResultCallback,
         });
         if (bench_profile) {
@@ -52156,6 +52150,16 @@ pub const DB = struct {
             key,
             (try self.loadStoredSearchDocumentProbe(alloc, key)) orelse return error.StoredDocMissing,
         );
+    }
+
+    fn vectorMemberLoader(self: *DB) db_query_result_shape.DirectMemberLoader {
+        return .{
+            .ctx = self,
+            .load_stored = loadStoredSearchDocumentCallback,
+            .load_many_stored = loadStoredSearchDocumentManyCallback,
+            .project = projectStoredBytesForSearchCallback,
+            .load_primary_embeddings = true,
+        };
     }
 
     fn postprocessVectorSearchResultCallback(
@@ -55142,6 +55146,8 @@ fn loadStoredSearchDocumentsMany(
     return loadStoredSearchDocumentsManyAt(self, alloc, keys, direct_fields, null);
 }
 
+threadlocal var test_stored_search_rows: ?*usize = null;
+
 fn loadStoredSearchDocumentsManyAt(
     self: *DB,
     alloc: Allocator,
@@ -55149,6 +55155,9 @@ fn loadStoredSearchDocumentsManyAt(
     direct_fields: ?[]const []const u8,
     pinned_read: ?PinnedSearchRead,
 ) ![]?[]u8 {
+    if (builtin.is_test) if (test_stored_search_rows) |reads| {
+        reads.* += keys.len;
+    };
     const bench_profile = benchQueryProfileEnabled();
     const total_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     var key_ns: u64 = 0;
@@ -70781,6 +70790,30 @@ test "db vector indexes combine direct document and chunk-backed artifact source
     defer sparse_members.deinit();
     try std.testing.expectEqual(@as(usize, 3), sparse_members.hits.len);
     for (sparse_members.hits) |hit| try std.testing.expect(hit.artifact_ref != null);
+
+    // A whole-document embedding and a derived chunk in the same index
+    // must both fingerprint the complete source, even for a narrow page.
+    for ([_]types.SearchRequest{
+        .{ .index_name = "mixed_dense", .dense = .{ .vector = &.{ 0, 0 }, .k = 3 } },
+        .{ .index_name = "mixed_sparse", .sparse = .{ .indices = &.{1}, .values = &.{1}, .k = 3 } },
+    }, [_][]const types.SearchHit{ dense_members.hits, sparse_members.hits }) |query, full| {
+        var request = query;
+        request.limit = 3;
+        request.return_mode = .member;
+        request.search_effort = 1;
+        request.fields = &.{"no_such_field"};
+        request.include_all_fields = false;
+        var selected = try db.search(alloc, request);
+        defer selected.deinit();
+        try std.testing.expectEqual(full.len, selected.hits.len);
+        for (full, selected.hits) |original, hit| {
+            try std.testing.expectEqualStrings(original.id, hit.id);
+            try std.testing.expectEqualStrings(original.artifact_ref.?.name, hit.artifact_ref.?.name);
+            try std.testing.expectEqualStrings("{}", hit.stored_data orelse return error.MissingMemberBody);
+            const rev = original.artifact_ref.?.revision orelse return error.MissingMemberRevision;
+            try std.testing.expectEqualStrings(rev, hit.artifact_ref.?.revision orelse return error.MissingProjectedRevision);
+        }
+    }
 
     var composed_sparse_members = try db.search(alloc, .{
         .sparse_queries = &.{
@@ -100175,6 +100208,44 @@ test "db text totals require presence without retaining all encoded candidate ke
     try std.testing.expect(budget.alloc_calls < hits.len / 4);
 }
 
+test "db source visibility groups encoded text primaries by their public ID and enforces source TTL" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("encoded-parents");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    const duration = 60 * std.time.ns_per_s;
+    try db.setSchema(.{ .version = 1, .default_type = "_default", .ttl_duration_ns = duration });
+    try db.addEnrichment(.{ .name = "parts", .kind = .chunk, .field = "body", .chunk_size = 64, .full_text_index = true });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    const index = db.core.textIndex("text").?;
+    const source = "legacy\x00row";
+    const primary = try internal_keys.documentKeyAlloc(a, source);
+    defer a.free(primary);
+    try db.core.store.put(primary, "{}");
+    var segment = segment_mod.SegmentWriter.init(a);
+    defer segment.deinit();
+    try segment.addStoredDoc(primary, "{}");
+    const bytes = try segment.build();
+    defer a.free(bytes);
+    try index.indexSegment(bytes);
+    for ([_]u32{ 1, 0 }) |expected| {
+        try ttl_mod.writeTimestamp(db.core.store, source, if (expected == 1) currentTimeNs() else currentTimeNs() - 2 * duration);
+        for ([_]types.ReturnMode{ .member, .parent_with_chunks }) |mode| {
+            for ([_]types.TextQuery{ .{ .doc_id = .{ .ids = &.{source} } }, .{ .match_all = {} } }) |query| {
+                var result = try db.searchTextQuery(a, .{ .index_name = "text", .return_mode = mode, .limit = 10, .include_stored = true }, query);
+                defer result.deinit();
+                try std.testing.expectEqual(expected, result.total_hits);
+                try std.testing.expectEqual(expected, result.hits.len);
+                for (result.hits) |hit| {
+                    try std.testing.expectEqualStrings(source, hit.id);
+                    try std.testing.expectEqualStrings("{}", hit.stored_data orelse return error.MissingPrimaryStored);
+                }
+            }
+        }
+    }
+}
+
 test "db text totals require presence for distinct native members in bounded memory" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("count-members");
@@ -106838,7 +106909,6 @@ test "db default full text index searches opted-in chunks with no other consumer
             .text_index_is_chunk_backed = DB.textIndexIsChunkBackedCallback,
             .search_match_all = DB.searchMatchAllCallback,
             .project_stored_search = DB.projectStoredBytesForSearchCallback,
-            .project_key = DB.publicArtifactSearchKeyCallback,
             .native_artifact_ids = true,
             .filter_candidate_presence = true,
             .load_stored = loadStoredSearchDocumentCallback,
@@ -110193,6 +110263,90 @@ test "artifact text replay deletes only keys owned by its source projection" {
 
     try std.testing.expectEqual(@as(usize, 1), keys.len);
     try std.testing.expectEqualStrings(body_key, keys[0]);
+}
+
+test "db source visibility reads only the vector page and fingerprints full members before projection" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("vector-page");
+    defer tmp.cleanup();
+    var dense = embedder_mod.DeterministicDenseEmbedder{};
+    var sparse = embedder_mod.DeterministicSparseEmbedder{};
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{
+        .enrichment = .{ .owner_id = "vector-page", .dense_embedder = dense.interface(), .sparse_embedder = sparse.interface() },
+    });
+    defer db.close();
+    try db.addIndex(.{
+        .name = "dense",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"chunk_name\":\"chunks\",\"chunk_size\":8,\"chunk_overlap\":2,\"embedding_name\":\"dense_chunks\"}}",
+    });
+    try db.addIndex(.{
+        .name = "sparse",
+        .kind = .sparse_vector,
+        .config_json = "{\"field\":\"embedding\",\"generator\":{\"kind\":\"sparse_embedding\",\"source_field\":\"body\",\"chunk_name\":\"chunks\",\"chunk_size\":8,\"chunk_overlap\":2,\"embedding_name\":\"sparse_chunks\"}}",
+    });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"chunks\"}]}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "doc:a", .value = "{\"body\":\"abcdefghijklmno\"}" },
+        .{ .key = "doc:b", .value = "{\"body\":\"pqrstuvwxyzabcd\"}" },
+    }, .sync_level = .write });
+    try db.runUntilIdle();
+
+    var reference = try db.search(a, .{ .index_name = "text", .full_text = .{ .match_all = {} }, .return_mode = .member, .limit = 10 });
+    defer reference.deinit();
+    try std.testing.expectEqual(6, reference.hits.len);
+    const vector = try dense.interface().embedDense(a, "dense_chunks", "abcdefgh", 3);
+    defer a.free(vector);
+    // Give every sparse posting a nonzero score.
+    var indices: [1024]u32 = undefined;
+    const values: [1024]f32 = @splat(1);
+    for (&indices, 0..) |*index, i| index.* = @intCast(i);
+    var reads: usize = 0;
+    test_stored_search_rows = &reads;
+    defer test_stored_search_rows = null;
+    for ([_]types.SearchRequest{
+        .{ .index_name = "text", .full_text = .{ .match_all = {} } },
+        .{ .index_name = "sparse", .sparse = .{ .indices = &indices, .values = &values, .k = 10 } },
+        .{ .index_name = "dense", .dense = .{ .vector = vector, .k = 10 } },
+    }) |query| {
+        for ([_]types.ReturnMode{ .member, .chunk, .parent, .parent_with_chunks }) |mode| {
+            var request = query;
+            const grouped = mode == .parent or mode == .parent_with_chunks;
+            if (grouped and query.full_text != null) continue;
+            request.return_mode = mode;
+            request.offset = if (grouped) 1 else 4;
+            request.limit = 1;
+            request.hierarchy_include_source = mode == .member;
+            request.fields = &.{"no_such_field"};
+            request.include_all_fields = false;
+            request.defer_stored_projection = mode != .chunk;
+            reads = 0;
+            var page = try db.search(a, request);
+            defer page.deinit();
+            // The score-ordered text path can stop at the requested
+            // prefix. Both vector queries exhaust all six candidates.
+            const total: u32 = if (grouped) 2 else 6;
+            if (query.full_text != null and page.total_hits_relation == .gte) {
+                try std.testing.expect(page.total_hits >= request.offset + request.limit and page.total_hits <= total);
+            } else {
+                try std.testing.expectEqual(total, page.total_hits);
+            }
+            try std.testing.expectEqual(1, page.hits.len);
+            const hit = page.hits[0];
+            const stored = hit.stored_data orelse return error.MissingMemberBody;
+            try std.testing.expectEqual(@as(usize, if (request.hierarchy_include_source) 2 else 1), reads);
+            if (grouped) continue;
+            if (mode == .member) try std.testing.expect(hit.ancestor_source_data != null);
+            if (mode == .chunk) try std.testing.expectEqualStrings("{}", stored);
+            for (reference.hits) |expected| {
+                if (!std.mem.eql(u8, hit.id, expected.id)) continue;
+                if (mode == .member) try std.testing.expectEqualStrings(expected.stored_data.?, stored);
+                const rev = hit.artifact_ref.?.revision orelse return error.MissingMemberRevision;
+                try std.testing.expectEqualStrings(expected.artifact_ref.?.revision.?, rev);
+                break;
+            } else return error.UnexpectedMember;
+        }
+    }
 }
 
 test "db chunk retirement removes dense and sparse members from generated and artifact projections" {

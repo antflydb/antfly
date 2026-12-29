@@ -2682,6 +2682,24 @@ pub const IndexSnapshot = struct {
         return docs.bitmap;
     }
 
+    // Historical text segments may carry physical primary or relational
+    // keys. Hash them with their public ID so document filters can find
+    // either form in the same directory. Graph and sort joins still
+    // compare the exact projected bytes, including the storage kind.
+    fn storedRowId(alloc: Allocator, key: []const u8) !?[]const u8 {
+        const keys = @import("storage/internal_keys.zig");
+        if (!keys.isInternalUserKey(key)) return null;
+        const kind = key[key.len - 1];
+        if (kind != keys.primary_kind and kind != keys.relational_row_kind) return null;
+        if (!keys.isStoredDocumentRowKey(key)) return null;
+        const body = key[1 .. key.len - 3];
+        return try keys.decodeBodyView(body) orelse try keys.decodeBodyAlloc(alloc, body);
+    }
+
+    fn storedProjectionHash(alloc: Allocator, key: []const u8) !u64 {
+        return std.hash.Wyhash.hash(0, try storedRowId(alloc, key) orelse key);
+    }
+
     fn storedProjectionKey(alloc: Allocator, key: []const u8, match_parent: bool) ![]const u8 {
         const internal_keys = @import("storage/internal_keys.zig");
         if (match_parent and (internal_keys.isChunkArtifactRecordKey(key) or internal_keys.isAssetArtifactKey(key) or internal_keys.isDocumentUnitArtifactRecordKey(key))) {
@@ -2841,7 +2859,7 @@ pub const IndexSnapshot = struct {
             scratch.reset();
             const key = (try segment.reader.storedIdScoped(scratch.allocator(), doc)) orelse continue;
             const projected = try storedProjectionKey(scratch.allocator(), key, match_parent);
-            entries[used] = .{ .hash = std.hash.Wyhash.hash(0, projected), .doc = doc };
+            entries[used] = .{ .hash = try storedProjectionHash(scratch.allocator(), projected), .doc = doc };
             used += 1;
         }
         // Unused slots sort last. Keep the exact allocation extent for release.
@@ -2916,7 +2934,8 @@ pub const IndexSnapshot = struct {
                     while (wanted.next()) |entry| {
                         try control.check();
                         const key = if (membership) entry.key_ptr.* else entry.value_ptr.*;
-                        const hash = std.hash.Wyhash.hash(0, key);
+                        scratch.reset();
+                        const hash = try storedProjectionHash(scratch.allocator(), key);
                         var low: usize = 0;
                         var high = directory.entries.len;
                         while (low < high) {
@@ -2929,7 +2948,11 @@ pub const IndexSnapshot = struct {
                             scratch.reset();
                             const stored = (try lease.entry.reader.storedIdScoped(scratch.allocator(), candidate.doc)) orelse continue;
                             const projected = try storedProjectionKey(scratch.allocator(), stored, match_parent);
-                            if (!std.mem.eql(u8, key, projected)) continue;
+                            if (!std.mem.eql(u8, key, projected)) {
+                                if (!membership) continue;
+                                const id = try storedRowId(scratch.allocator(), stored) orelse continue;
+                                if (!std.mem.eql(u8, key, id)) continue;
+                            }
                             if (membership) try local.add(candidate.doc) else try live.add(offset + candidate.doc, entry.key_ptr.*);
                         }
                     }
@@ -2972,7 +2995,11 @@ pub const IndexSnapshot = struct {
                 const key = (try lease.entry.reader.storedIdScoped(scratch.allocator(), doc)) orelse continue;
                 const projected = try storedProjectionKey(scratch.allocator(), key, match_parent);
                 if (membership) {
-                    if (frontier.contains(projected)) try local.add(doc);
+                    if (!frontier.contains(projected)) {
+                        const id = try storedRowId(scratch.allocator(), key) orelse continue;
+                        if (!frontier.contains(id)) continue;
+                    }
+                    try local.add(doc);
                 } else if (keys.get(projected)) |slot| try live.add(offset + doc, slot);
             }
             if (membership) try live.publishMembers(&local);

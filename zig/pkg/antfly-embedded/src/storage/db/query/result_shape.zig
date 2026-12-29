@@ -1041,6 +1041,12 @@ fn hitHasChunkIdentity(hit: types.SearchHit) bool {
 /// through this page, including when the caller retains an output arena.
 pub const DirectMemberLoader = struct {
     ctx: ?*anyopaque,
+    /// Mixed native vector indexes also return whole-document embeddings.
+    /// Fingerprint their unprojected source in the same bounded batch.
+    load_primary_embeddings: bool = false,
+    /// Project from the same complete body used for the revision and
+    /// ancestry. The returned bytes belong to the supplied output allocator.
+    project: ?*const fn (?*anyopaque, Allocator, types.SearchRequest, []const u8, []const u8) anyerror![]u8 = null,
     worker_stop: ?*const std.atomic.Value(bool) = null,
     load_stored: @FieldType(ChunkParentResultShaper, "load_stored"),
     load_many_stored: @FieldType(ChunkParentResultShaper, "load_many_stored"),
@@ -1077,6 +1083,10 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
         .worker_stop = loader.worker_stop,
     };
     const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    const project = if (req.include_stored and !req.defer_stored_projection and @import("projection.zig").shouldProjectSearchStored(req))
+        loader.project
+    else
+        null;
     var states: ProducerDigests = .empty;
     defer {
         var keys = states.keyIterator();
@@ -1088,17 +1098,27 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
     while (first < hits.len) : (first += member_batch_size) {
         try control.check();
         const window = hits[first..@min(hits.len, first + member_batch_size)];
-        // Only physical members participate in these reads. A primary can
-        // have exactly the same public ID as a member on the page.
+        // Typed embeddings can share both a source and its public ID.
+        // Borrow a whole-document source key, own physical member keys.
         var keys: [member_batch_size][]const u8 = undefined;
         var positions: [member_batch_size]u8 = undefined;
         var count: usize = 0;
-        var keep_all = req.include_stored;
-        defer for (keys[0..count]) |key| scratch.free(key);
+        var keep_all = req.include_stored and project == null;
+        var primaries = std.StaticBitSet(member_batch_size).empty;
+        defer for (keys[0..count], 0..) |key, i| {
+            if (!primaries.isSet(i)) scratch.free(key);
+        };
         for (window, 0..) |*hit, i| {
-            const key = try chunkStorageKeyForHitAlloc(scratch, hit.*) orelse {
-                if (hit.stored_data) |payload| try hydrateArtifactRevision(alloc, scratch, hit, payload, loader, &states);
-                continue;
+            const key = try chunkStorageKeyForHitAlloc(scratch, hit.*) orelse blk: {
+                if (hit.stored_data) |payload| {
+                    try hydrateArtifactRevision(alloc, scratch, hit, payload, loader, &states);
+                    continue;
+                }
+                if (!loader.load_primary_embeddings or !req.include_stored) continue;
+                const ref = hit.artifact_ref orelse continue;
+                if (ref.kind != .embedding) continue;
+                primaries.set(count);
+                break :blk ref.document_id;
             };
             if (hit.stored_data != null) keep_all = false;
             keys[count] = key;
@@ -1126,11 +1146,16 @@ pub fn hydrateDirectMemberPage(req: types.SearchRequest, result: *types.SearchRe
             const hit = &window[pos];
             const full = stored.*;
             if (req.include_stored and hit.stored_data == null) {
-                if (full) |bytes| hit.stored_data = try retainLoadedBody(body_alloc, stored_alloc, stored, bytes);
+                if (full) |bytes| {
+                    hit.stored_data = if (project) |apply|
+                        try apply(loader.ctx, stored_alloc, req, key, bytes)
+                    else
+                        try retainLoadedBody(body_alloc, stored_alloc, stored, bytes);
+                }
             }
             const payload = full orelse hit.stored_data;
             if (payload) |bytes| try hydrateArtifactRevision(alloc, scratch, hit, bytes, loader, &states);
-            if (!ancestors) continue;
+            if (!ancestors or primaries.isSet(i)) continue;
             const info = parseChunkAncestorInfoAlloc(scratch, key, payload) catch |err| switch (err) {
                 error.InvalidChunkArtifact, error.InvalidInternalUserKey => continue,
                 else => return err,
