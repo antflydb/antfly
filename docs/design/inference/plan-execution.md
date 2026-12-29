@@ -3863,6 +3863,49 @@ What is still not done, in the order it costs:
   same models through the same window, and its ids match on the ten
   prompts checked, but its deep rows were not timed again.
 
+### E2B and E4B served decode at depth on CUDA, 2026-12-29
+
+The shared base 6e0293cfca's server decoded E2B at 78 ms a step at 31,768
+tokens and 292 ms at 130,898 (llama.cpp: 10.6 and 16.8). Its dev CLI
+`generate` over the same prompt took 11.9 ms a step, so the model path was
+not at fault. Plan statistics on the server named the cause: every planned
+decode step after the server's first request logged `not replayable: arena
+place missed (after 26 events, in cacheAppendAttention)` and relaunched
+nothing (`63 as one submission (0 relaunched)`), so each step was recorded
+again. The CLI's single request never hit the miss. The plan-memory series
+between 6e0293cfca and plan-2106 783034a0b0 (CUDA plan arena and op
+scratch fixes) removes it: the same server relaunches 60 of 63 steps a
+request, every request. The series was not bisected to one commit. Why a
+re-recorded step costs time in proportion to depth was not measured.
+
+GB10, ReleaseFast full install builds, three warm servers (base, head,
+llama.cpp v1.2.0 with `-c 131072`), `depth_bench.py` with the shared
+nonce, 65 greedy tokens, median of 2, `ANTFLY_GPT_PLAIN_KV=1`. Every row is
+the planned path. Base and head texts are identical at every depth.
+Decode in ms a step, prefill in ms, device MiB is the request's peak.
+
+| Model | Tokens | Base decode | Head decode | llama.cpp decode | Head prefill | llama.cpp prefill | Head MiB | llama.cpp MiB |
+|-------|--------|-------------|-------------|------------------|--------------|-------------------|----------|---------------|
+| E2B | 4,030 | 11.6 | 9.5 | 8.8 | 185 | 205 | 2,277 | 2,623 |
+| E2B | 31,768 | 77.9 | 11.9 | 10.6 | 1,844 | 2,016 | 2,815 | 2,623 |
+| E2B | 130,898 | 292.0 | 19.2 | 16.8 | 17,521 | 17,576 | 4,815 | 2,623 |
+| E4B | 4,030 | 18.1 | 16.7 | 15.7 | 439 | 537 | 4,406 | 5,345 |
+| E4B | 31,768 | 87.2 | 21.3 | 18.8 | 4,199 | 4,722 | 5,796 | 5,345 |
+| E4B | 130,898 | 306.1 | 36.8 | 31.2 | 30,227 | 32,148 | 10,700 | 5,345 |
+
+130,898 tokens is the deepest prompt the window takes with 65 tokens out.
+Other tenants held the device during some arms (`others=` 11 to 76%), the
+same for all three servers.
+
+Still not done:
+
+- **Decode** is 1.08 to 1.18 times llama.cpp's step, the gap growing with
+  depth.
+- **Device memory at the window** peaks at 1.84 (E2B) and 2.00 (E4B) times
+  llama.cpp's. After the request the server holds 2,465 and 4,458 MiB, so
+  the excess is a transient during the request that grows with depth. Not
+  attributed.
+
 ## EmbeddingGemma 2, LightOnOCR-3 and Whisper against their references on Metal, 2026-12-22
 
 One M4 Max (36 GB, shared with other tenants; load average 3 to 6 during
