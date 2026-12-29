@@ -54,6 +54,10 @@ workflow are in `docs/design/inference/kernel-authoring.md`.
 - Measure one architecture with `zig build dev-cli -Ddev-architectures=<a,b>`.
 - In a pruned build, guard any `*ArchConfig` payload access with
   `if (comptime !model_definition.hasPayload(.tag)) return ...;`.
+- Never write `arch_config != .tag`: Zig 0.17 folds it to `false` when a
+  pruned build makes the tag's payload `noreturn`. Write
+  `std.meta.activeTag(arch_config) != .tag`. `zig build check` and `dev-cli`
+  run `tools/arch_config_audit.zig`, which rejects the bare comparison.
 
 ## Builds and measurements
 
