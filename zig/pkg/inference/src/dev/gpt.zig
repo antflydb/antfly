@@ -21,7 +21,8 @@ const direct = @import("direct.zig");
 const session_factory = @import("../architectures/session_factory.zig");
 const generation = @import("../pipelines/generation.zig");
 const runtime = @import("../runtime/root.zig");
-const decoder_storage = @import("../execution/decoder_storage.zig");
+const native_generate = @import("../native_generate.zig");
+const graph_mod = @import("../graph/root.zig");
 
 pub fn generate(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
     var common = try direct.Common.parse(args.rest);
@@ -58,10 +59,19 @@ pub fn generate(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) any
     var kv = runtime.kv.manager.KvManager.init(allocator);
     defer kv.deinit();
     const kv_dtype = session_factory.recommendedKvDTypeForSession(model.session, kind);
-    // The pool and KV storage `antfly inference generate` decodes with
-    // (`native_generate`): planned decode steps read the sequence's paged KV
-    // through the storage.
-    const pool_config = decoder_storage.generationPoolPlan(kind, kv_dtype, &config);
+    // The route, decoder-runtime prewarm, KV pool and storage `antfly
+    // inference generate` decodes with (native_generate.GenerationRoute):
+    // on Metal the prepared whole-model runtime with its weight slots bound,
+    // planned steps reading the sequence's paged KV through the storage.
+    const route = native_generate.GenerationRoute.select(model.session, config, .{ .backend = switch (kind) {
+        .native => .native,
+        .metal => .metal,
+        .cuda => .cuda,
+    } });
+    route.prewarm(allocator, model.session, config, args.model, .{});
+    var graph_cache = graph_mod.cache.GraphCache.init(allocator);
+    defer graph_cache.deinit();
+    const pool_config = route.poolPlan(kind, kv_dtype, &config);
     const pool = try kv.addPool(pool_config);
     var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, pool_config);
     defer kv_storage.deinit();
@@ -85,6 +95,9 @@ pub fn generate(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) any
             .model_dir = args.model,
             .decode_state = &state,
             .execution_control = cb.execution_control,
+            .graph_cache = if (route.graph_mode) &graph_cache else null,
+            .compiled_partition_backend = route.explicit_partition_backend,
+            .compiled_attachment_target = route.compiled_attachment_target,
         };
         defer pipeline.deinit();
         const started = std.Io.Clock.awake.now(io);
