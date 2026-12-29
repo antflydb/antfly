@@ -1872,6 +1872,25 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 29 UTC partition owner loss
+
+The [partition fixture](../../bench/consensus/README.md) passed with Raft,
+QuePaxa and a QuePaxa catalog serving Raft data. It killed the parent
+owner after its ready receipt, restarted a catalog majority and checked
+that the successor adopted the original work on a new physical root.
+The survivors created another partition and rejected an orphan insert.
+Each cold data majority recovered both valid rows without the former
+owner and rejected deletion of the referenced parent.
+
+QuePaxa completed both writes while the voter was down. The new Raft
+group needed that voter's decoder confirmation. Both Raft data runs
+verified an idle, retryable SQL refusal and an empty leaf before rejoining
+the voter and retrying the insert. Previously the coordinator skipped
+this preflight on cross-table writes and reported an unknown outcome.
+These three runs used the stripped arm64 macOS Debug server with local
+inference disabled, SHA-256
+`b91133b6ea03a696edd9efcf122a5c97ca7c6243d67524fa05d5c3151cd9dc1a`.
+
 ### December 29 UTC gateway sessions and managed receipts
 
 Concurrent connections can change the same replicated directory. A

@@ -3762,6 +3762,58 @@ def assert_grouped_source_publication(cluster, shards):
     ), restored
 
 
+def statement_read_unavailable(status, reply):
+    return (
+        status == 503
+        and reply.get("code") == "53300"
+        and reply.get("message", "").startswith("A consistent SQL statement read")
+        and reply.get("retryable") is True
+        and reply.get("transaction_id") is None
+    )
+
+
+def reported_raft_partition_owner(snapshot, group, voters):
+    """Choose a fault target only when the parent has a stable voter roster."""
+    voters = sorted(voters)
+    expected = hashlib.sha256(
+        b"antfly-raft-voter-set-v1\0"
+        + b"".join(node.to_bytes(8, "big") for node in (len(voters), *voters))
+    ).digest()
+    reports = {
+        store["node_id"]: status
+        for store in snapshot["stores"]
+        if store["live"]
+        for status in store.get("group_statuses") or ()
+        if status["group_id"] == group and status["local_voter"]
+    }
+    if not reports or reports.keys() != set(voters):
+        return None
+    for status in reports.values():
+        if (
+            not status["voter_set_known"]
+            or status["voter_count"] != len(voters)
+            or status["joint_consensus"]
+            or status["transition_pending"]
+        ):
+            return None
+        fingerprint = status["voter_set_fingerprint"]
+        if isinstance(fingerprint, str):
+            fingerprint = fingerprint.encode()
+        if bytes(fingerprint) != expected:
+            return None
+    term = max(status["raft_term"] for status in reports.values())
+    leaders = [node for node, status in reports.items() if status["local_leader"]]
+    if (
+        len(leaders) == 1
+        and term > 0
+        and reports[leaders[0]]["raft_term"] == term
+        and sum(status["raft_term"] == term for status in reports.values())
+        > len(voters) // 2
+    ):
+        return leaders[0]
+    return None
+
+
 def assert_public_sql_recovery(
     cluster,
     processes,
@@ -4011,14 +4063,7 @@ def assert_public_sql_recovery(
         deadline = time.monotonic() + 30
         while True:
             status, reply = execute_sql(endpoint, statement, 25, database)
-            read_unavailable = (
-                status == 503
-                and reply.get("code") == "53300"
-                and reply.get("message", "").startswith(
-                    "A consistent SQL statement read"
-                )
-                and reply.get("retryable")
-            )
+            read_unavailable = statement_read_unavailable(status, reply)
             not_yet_visible = (
                 await_visibility and status == 400 and reply.get("code") == "42P01"
             )
@@ -4330,8 +4375,16 @@ def assert_public_sql_recovery(
                 row.get("doc_identity_range_id") or row.get("range_id") or group,
             )
         )
+        address = {"group_id": group, "namespace": list(namespace)}
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
+            if placement_backend == "raft":
+                node = reported_raft_partition_owner(snapshot, group, apis)
+                if node is not None:
+                    return node, address
+                time.sleep(0.2)
+                snapshot = recovery_snapshot(cluster, catalog_readers()[0], deadline)
+                continue
             for placement in snapshot["placement_intents"]:
                 record = placement["record"]
                 if record["group_id"] != group:
@@ -4357,10 +4410,12 @@ def assert_public_sql_recovery(
                     timeout=4,
                 )
                 if status == 200:
-                    return node, {"group_id": group, "namespace": list(namespace)}
+                    return node, address
                 assert status in (503, 504), (node, status, body)
             time.sleep(0.2)
-        raise AssertionError("No committed QuePaxa assignment for partition parent")
+        raise AssertionError(
+            f"No {placement_backend} owner for partition parent {group}"
+        )
 
     def stop_partition_owner(receipt, node, address):
         voter = catalog_readers()[0]
@@ -4579,11 +4634,25 @@ def assert_public_sql_recovery(
                 f"INSERT INTO {partitioned} VALUES ('partition-row', '2026-06-01', 'partition-parent')",
                 await_visibility=True,
             )
-            write(
-                peer,
-                f"INSERT INTO {partitioned} VALUES ('second-row', '2027-06-01', 'partition-parent')",
-                await_visibility=True,
-            )
+            insert_second = f"INSERT INTO {partitioned} VALUES ('second-row', '2027-06-01', 'partition-parent')"
+            if owner_after_loss and placement_backend == "raft":
+                # A group born during the outage has no durable decoder floor.
+                # Require a definite refusal while the voter is down, then
+                # rejoin it only to authorize the new protocol. The final cold
+                # majority will again exclude this voter.
+                select_second = f"SELECT id, parent_id FROM {next_leaf}"
+                read_rows(peer, select_second, [], await_visibility=True)
+                status, reply = execute_sql(peer, insert_second, 25, logical_database)
+                assert (
+                    statement_read_unavailable(status, reply)
+                    and reply.get("transaction_status") == "idle"
+                ), (status, reply)
+                read_rows(peer, select_second, [])
+                start_data(assigned)
+                print(
+                    "Verified refusal before BEGIN and restarted the missing Raft voter."
+                )
+            write(peer, insert_second, await_visibility=True)
             expected = [["partition-row", "partition-parent"]]
             second = [["second-row", "partition-parent"]]
             read_rows(peer, select_leaf, expected)
@@ -15180,7 +15249,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--sql-fk-partition-owner-loss",
         action="store_true",
-        help="Kill the assigned QuePaxa partition parent voter after its ready receipt",
+        help="Kill the partition parent's Raft leader or assigned QuePaxa voter after its ready receipt",
     )
     parser.add_argument(
         "--mixed-resources",
@@ -15321,14 +15390,8 @@ if __name__ == "__main__":
             parser.error(
                 "--verify-encrypted-replacement requires ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
             )
-    if args.sql_fk_partition_owner_loss and not (
-        args.sql_fk_partition
-        and args.quepaxa_data
-        and args.metadata_backend == "quepaxa"
-    ):
-        parser.error(
-            "--sql-fk-partition-owner-loss requires --sql-fk-partition with QuePaxa metadata and data"
-        )
+    if args.sql_fk_partition_owner_loss and not args.sql_fk_partition:
+        parser.error("--sql-fk-partition-owner-loss requires --sql-fk-partition")
     if (
         args.public_read_history_writers or args.public_read_history_lost_replies
     ) and not args.public_read_history:

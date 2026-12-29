@@ -735,9 +735,13 @@ a cold catalog restart, adds a second partition while the catalog runs on a
 majority, and routes writes to both leaves. It checks the inherited foreign key
 after a cold data majority restart. Select `--data-backend raft` with either
 metadata engine, or `--quepaxa-data` with QuePaxa metadata. Add
-`--sql-fk-partition-owner-loss` to kill the assigned QuePaxa parent voter
-after its ready receipt. The surviving voters must adopt a different
+`--sql-fk-partition-owner-loss` to kill the Raft leader or assigned QuePaxa
+voter for the parent after its ready receipt. The survivors must adopt a new
 physical root, preserve the accepted progress, and publish both partitions.
+QuePaxa writes both leaves with the voter offline. For a new Raft group
+created during the outage, the fixture verifies a retryable refusal and
+an empty second leaf before bringing the voter back for decoder activation.
+Both engines then recover the rows on a cold majority that excludes it.
 
 On December 25, the owner-loss scenario passed three consecutive runs
 on macOS arm64 with the stripped Debug server at `a13a429495` (SHA-256
