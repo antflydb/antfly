@@ -6617,6 +6617,42 @@ def _assert_artifact_chunk_vector_replacement(
         ),
     }
 
+    # Both indexes report the same chunk. Fusion must preserve the member
+    # projection and its unit provenance even if a primary shares the ID.
+    def hybrid_member(fields):
+        hybrid = stateful_api.query_table(
+            table_name,
+            {
+                "full_text_search": {"field": "text", "match": "gamma"},
+                "semantic_search": "alpha concept",
+                "indexes": ["document_vectors"],
+                "limit": 5,
+                "fields": fields,
+                "hierarchy": {"ancestors": {"source": {"fields": ["filename"]}}},
+            },
+        )["responses"][0]["hits"]
+        assert hybrid["total"]["value"] == 1, hybrid
+        (member,) = hybrid["hits"]
+        assert set(member["_index_scores"]) == {"full_text", "document_vectors"}
+        ancestors = member["hierarchy"]["ancestors"]
+        assert ancestors["source"]["document"] == {"filename": "alpha.txt"}
+        return member
+
+    identity = hybrid_member([])
+    assert "_source" not in identity
+    alias = identity["_id"]
+    assert alias.startswith("af1:chunk:")
+    stateful_api.batch_write(
+        table_name,
+        inserts={alias: {"text": "unrelated primary", "filename": "other.txt"}},
+        sync_level="full_index",
+    )
+    projected = hybrid_member(["text"])
+    assert projected["_id"] == alias
+    assert projected["_source"] == {"text": "alpha body gamma retrieval"}
+    unit_metadata = projected["hierarchy"]["ancestors"]["unit"]
+    assert unit_metadata["artifact_name"] == "document_units_v1"
+
     # A vector's physical presence row is the embedding. Its owning unit
     # comes from the corresponding chunk, including for identity-only hits.
     for fields in (["text"], []):
@@ -6654,6 +6690,7 @@ def _assert_artifact_chunk_vector_replacement(
         assert completed_before_update > 0
     updated = stateful_api.batch_write(
         table_name,
+        deletes=[alias],
         inserts={
             doc_key: {
                 "filename": "beta.txt",

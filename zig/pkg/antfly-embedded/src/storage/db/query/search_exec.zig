@@ -23177,6 +23177,29 @@ fn loadMissingProjectedHitBatches(
     return profile;
 }
 
+/// A fused member already owns its projected source when available.
+/// Reuse the bounded primary loader for deferred winners and mixed pages.
+pub fn loadMissingFusedDocuments(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    executor: graph_exec.FusedResultExecutor,
+    hits: []types.SearchHit,
+) !void {
+    const members = req.return_mode == .member or req.return_mode == .chunk;
+    if (executor.load_projected_documents) |many| {
+        _ = if (members)
+            try loadMissingProjectedHitBatches(.primaries, alloc, req, executor.ctx, many, hits)
+        else
+            try loadMissingProjectedHitBatches(.all, alloc, req, executor.ctx, many, hits);
+        return;
+    }
+    for (hits, 0..) |*hit, i| {
+        if (i % projected_source_batch_size == 0) try checkSearchRequestDeadline(req);
+        if (hit.stored_data != null or (members and hit.artifact_ref != null)) continue;
+        hit.stored_data = try executor.load_projected_document(executor.ctx, alloc, req, hit.id);
+    }
+}
+
 fn loadMissingProjectedMatchAllHitDocuments(
     alloc: Allocator,
     req: types.SearchRequest,
