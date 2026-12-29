@@ -335,13 +335,21 @@ run_zig_build_steps_with_retry() {
   return "$status"
 }
 
+# The release controller can also rebuild historical source checkouts.
+server_map=
+if [ "$product" = server ] && [ -n "${ANTFLY_RELEASE_SYMBOLS_DIR:-}" ] && [ "$strip" = true ] &&
+   grep -Fq '"server-link-map"' "$repo_root/zig/build.zig"; then
+  server_map="$prefix/antfly.map"
+fi
+
 (
   cd "$repo_root/zig"
   if [ "$product" = embedded ]; then
     run_zig_build_steps_with_retry archive libantfly
+  elif [ -n "$server_map" ]; then
+    run_zig_build_steps_with_retry archive -Dserver-link-map=true antfly libantfly
   elif [ -n "${ANTFLY_RELEASE_SYMBOLS_DIR:-}" ]; then
-    # Link the server once. Keep the ordinary strip policy on the other
-    # products so their artifacts still match the standalone builds.
+    # Legacy sources and explicitly unstripped builds retain the full binary.
     strip=false run_zig_build_steps_with_retry symbols antfly
     run_zig_build_steps_with_retry archive libantfly
   else
@@ -358,7 +366,7 @@ if [ "$product" = server ]; then
   test -x "$prefix/bin/antfly"
   if [ -n "${ANTFLY_RELEASE_SYMBOLS_DIR:-}" ]; then
     bash "$(dirname "${BASH_SOURCE[0]}")/stage_server_symbols.sh" \
-      "$target" "$prefix/bin/antfly" "$stage/antfly" "$ANTFLY_RELEASE_SYMBOLS_DIR" "$strip"
+      "$target" "$prefix/bin/antfly" "$stage/antfly" "$ANTFLY_RELEASE_SYMBOLS_DIR" "$strip" "$server_map"
   else
     cp "$prefix/bin/antfly" "$stage/antfly"
   fi

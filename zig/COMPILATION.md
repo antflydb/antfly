@@ -112,8 +112,7 @@ The shared build reserves 14 GiB for each storage bitcode step, 18 GiB for
 engine machine code, 17.5 GiB for adapter machine code and 19 GiB for API
 machine code. The serial production archive job admits 19 GiB. This job
 qualifies the unstripped Debug archives. Release downloads use fast
-optimization. The workflow strips the server after saving its symbols
-and builds the embedded library with `-Dstrip=true`.
+optimization and compile the server and embedded library with `-Dstrip=true`.
 
 On the same shared-lake inputs, the stripped adapter took 2m 01s, peaked at
 10.76 GiB and passed the same C consumer check. In the stripped functional
@@ -503,8 +502,19 @@ inference when the inference modules also use fast optimization and
 ThreadSanitizer is off. Other inference modes or ThreadSanitizer use the
 36 GiB fallback for that product build.
 
-The release workflow links the server with symbols, preserves that exact
-binary for symbolication, and strips the distributed copy. The successful
+Archive builds use `-Dstrip=true -Dserver-link-map=true` to compile the
+server and shared providers without debug information. The final linker
+writes the private function map for the executable that ships. On Darwin
+the build requests a map from Apple ld or ld64.lld. On Linux the build
+enables function sections so that LLD can identify private Zig functions.
+Zig 0.17 does not forward the ELF map option. A preliminary stripped link
+resolves the target CRT and libraries, then the bundled LLD links the same
+objects with map output enabled. This adds a link pass without recompiling
+the server. Staging checks the executable digest and requires internal
+storage names. See [release symbolication](../RELEASE.md) for lookup.
+
+The following measurements predate compile-time stripping of the server.
+The successful
 [ARM64 GNU/Linux retry](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158235599728)
 recorded the following compiler peaks for the unstripped fast build.
 
