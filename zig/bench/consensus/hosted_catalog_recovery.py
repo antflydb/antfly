@@ -262,6 +262,8 @@ def mixed_index_label(count):
 
 
 MIXED_EPHEMERAL_LABEL = "queuedindexephemeral"
+MIXED_WRITE_SYNC_LEVEL = "write"
+MIXED_READ_CONSISTENCY = "read_index"
 MIXED_FULL_TEXT_INDEXES = {
     "default_full_text": ("full_text_index_v0",),
     "named_full_text": ("full_text_index_v0", "mixed_text"),
@@ -463,7 +465,9 @@ def read_mixed_document(
 ):
     deadline = time.monotonic() + timeout
     retries = Counter()
-    uri = reader + f"/db/v1/tables/placed/documents/{key}?consistency=read_index"
+    uri = reader + (
+        f"/db/v1/tables/placed/documents/{key}?consistency={MIXED_READ_CONSISTENCY}"
+    )
     while True:
         if admission is not None:
             assert admission.acquire(timeout=max(0, deadline - time.monotonic())), (
@@ -1248,7 +1252,7 @@ def measure_public_voter_crash(
             document["payload"] = crash_payload(key, payload_bytes)
         if indexed:
             document["label"] = mixed_index_label(count)
-        payload = {"inserts": {key: document}, "sync_level": "write"}
+        payload = {"inserts": {key: document}, "sync_level": MIXED_WRITE_SYNC_LEVEL}
         while (remaining := deadline - time.monotonic()) > 0:
             with lock:
                 before_cut = cut is None
@@ -1401,6 +1405,8 @@ def measure_public_voter_crash(
         **resources,
         "clients": clients,
         "writes_per_client": iterations,
+        "write_sync_level": MIXED_WRITE_SYNC_LEVEL,
+        "read_consistency": MIXED_READ_CONSISTENCY,
         "crash_payload_bytes": payload_bytes,
         "default_full_text": indexed,
         "unacknowledged_visible": sum(
@@ -1653,7 +1659,10 @@ def measure_public_mixed_rows(
             remaining = deadline - time.monotonic()
             assert remaining > 0, (payload, retries)
             status, body, headers = json_response(
-                batch_url, "POST", {"sync_level": "write", **payload}, timeout=remaining
+                batch_url,
+                "POST",
+                {**payload, "sync_level": MIXED_WRITE_SYNC_LEVEL},
+                timeout=remaining,
             )
             # Retrying an ambiguous error could increment the document twice.
             reason = definite_write_rejection(status, body)
@@ -2005,6 +2014,8 @@ def measure_public_mixed_rows(
                 "full_text_indexes": index_names,
                 "clients": clients,
                 "pairs_per_client": iterations,
+                "write_sync_level": MIXED_WRITE_SYNC_LEVEL,
+                "read_consistency": MIXED_READ_CONSISTENCY,
                 "writers_per_key": clients if contended else 1,
                 "counter_history_verified": contended,
                 "write_admission_limit_override": write_admission_limit,
@@ -3892,7 +3903,6 @@ def assert_public_sql_recovery(
         return (2, 3)
 
     def restart_data_majority(voters):
-
         def stores(deadline):
             snapshot = recovery_snapshot(cluster, catalog_readers()[0], deadline)
             return {store["store_id"]: store for store in snapshot["stores"]}

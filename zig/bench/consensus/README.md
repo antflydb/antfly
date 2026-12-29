@@ -24,7 +24,13 @@ for workload details and remaining release checks.
 | [Disk exhaustion](#a-full-disk-on-a-data-voter) | Both engines recovered acknowledged data after the table store filled. QuePaxa also recovered from data WAL and catalog exhaustion. | Capacity-limited APFS images |
 | [Mixed writes and cold recovery](#mixed-writes-and-cold-recovery-on-a-shared-macos-arm64-host-december-24) | All 24 paired benchmark trials passed cold verification. | Shared host performance measurements need an isolated rerun. |
 
-The [matched harness](hosted_failover_comparison.py) reports two
+In a [matched comparison](hosted_failover_comparison.py), both engines run
+with `sync_level=write` and `consistency=read_index`. Each timed phase
+records the request settings in `write_sync_level` and `read_consistency`.
+The verifier rejects a trial if either field is missing or differs from
+the required setting. Cold quorum reads independently check the outcomes.
+
+The harness reports two
 client-visible measures of interruption. Resume time starts at the fault
 and ends with the first successful request dispatched after it. The longest
 acknowledgement gap measures the largest interval between consecutive

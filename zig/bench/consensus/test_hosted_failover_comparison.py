@@ -697,6 +697,7 @@ class ComparisonTests(unittest.TestCase):
             if method == "GET":
                 reads.append(url)
                 return 200, json.dumps({"count": len(reads)}), {}
+            self.assertEqual(payload["sync_level"], "write")
             endpoints.append(url.split("/")[0])
             if len(endpoints) == 3:
                 self.assertTrue(killed.wait(5))
@@ -709,6 +710,9 @@ class ComparisonTests(unittest.TestCase):
             )
         process.kill.assert_called_once()
         self.assertEqual(endpoints, ["writer", "writer", "writer", "survivor"])
+        self.assertEqual(timing["write_sync_level"], "write")
+        self.assertEqual(timing["read_consistency"], "read_index")
+        self.assertTrue(all(url.endswith("?consistency=read_index") for url in reads))
         self.assertEqual(timing["write_attempts_in_flight_at_crash"], 1)
         self.assertEqual(timing["pre_crash_acknowledged"], 2)
         self.assertEqual(timing["post_crash_dispatched_and_acknowledged"], 1)
@@ -966,6 +970,8 @@ class ComparisonTests(unittest.TestCase):
             "data_backend": "raft",
             "metadata_backend": "raft",
             "default_full_text": True,
+            "write_sync_level": "write",
+            "read_consistency": "read_index",
             "full_text_indexes": ["full_text_index_v0"],
             "clients": 16,
             "pairs_per_client": 150,
@@ -1004,6 +1010,8 @@ class ComparisonTests(unittest.TestCase):
             (measured, "updates", {"count": 400}),
             (measured, "strong_reads", {"count": 2399}),
             (measured, "counter_history_verified", False),
+            (measured, "write_sync_level", "propose"),
+            (measured, "read_consistency", "local"),
         ):
             with patch.dict(record, {field: short}), self.assertRaises(ValueError):
                 verify([measured, data, catalog], "raft", "contended", 150)
@@ -1050,6 +1058,8 @@ class ComparisonTests(unittest.TestCase):
             "data_backend": "quepaxa",
             "metadata_backend": "quepaxa",
             "default_full_text": True,
+            "write_sync_level": "write",
+            "read_consistency": "read_index",
             "full_text_indexes": ["full_text_index_v0"],
             "clients": 16,
             "pairs_per_client": 25,
@@ -1230,6 +1240,8 @@ class ComparisonTests(unittest.TestCase):
             "data_backend": "raft",
             "metadata_backend": "raft",
             "default_full_text": True,
+            "write_sync_level": "write",
+            "read_consistency": "read_index",
             "full_text_indexes": ["full_text_index_v0"],
             "clients": 16,
             "writes_per_client": 25,
@@ -1255,6 +1267,11 @@ class ComparisonTests(unittest.TestCase):
         }
         report = verify([measured, cold], "raft", measured["phase"])
         self.assertEqual(report["unacknowledged_absent_cold"], 1)
+        for field in ("write_sync_level", "read_consistency"):
+            incomplete = measured.copy()
+            del incomplete[field]
+            with self.subTest(missing=field), self.assertRaises(ValueError):
+                verify([incomplete, cold], "raft", measured["phase"])
         retried = measured | {
             "in_flight_definite_rejections": 1,
             "post_crash_dispatched_unacknowledged": 1,
