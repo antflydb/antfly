@@ -142,13 +142,13 @@ pub const gated_delta_entries = .{
 };
 pub const gated_delta = nativeProfile("gated_delta", "lighton_recurrent.ptx", "gated_delta_recurrent.cu", 75, gated_delta_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const vision_projection_bf16_entries = .{
-    .layer_norm_bf16 = "lighton_vision_norm_bf16",
-    .bias_gelu_bf16 = "lighton_vision_bias_gelu_bf16",
-    .bias_residual_f32 = "lighton_vision_bias_residual_f32",
+    .layer_norm_bf16 = "antfly_layer_norm_tree256_f32_bf16",
+    .bias_gelu_bf16 = "antfly_bias_gelu_tanh_f32_bf16",
+    .bias_residual_f32 = "antfly_bias_residual_f32",
     .split_qkv_rope_2d_bf16 = "antfly_qkv_rope_two_axis_bf16",
-    .learned_positions = "lighton_vision_learned_positions_f32",
+    .learned_positions = "antfly_learned_positions_bilinear_merge_f32",
 };
-pub const vision_projection_bf16 = nativeProfile("vision_projection_bf16", "lighton_vision.ptx", "vision_projection_programs.cu", 80, vision_projection_bf16_entries, &.{});
+pub const vision_projection_bf16 = nativeProfile("vision_projection_bf16", "vision_projection_bf16.ptx", "vision_projection_programs.cu", 80, vision_projection_bf16_entries, &.{});
 pub const encoder_decoder_f16_entries = .{
     .token_depthwise_residual = "antfly_depthwise_3x3_residual_f32",
     .layer_norm_f16 = "antfly_layer_norm_warp_finish_f16",

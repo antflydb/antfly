@@ -10,22 +10,22 @@
 .target sm_80
 .address_size 64
 
-	// .globl	lighton_vision_norm_bf16
+	// .globl	antfly_layer_norm_tree256_f32_bf16
 .const .align 4 .b8 antfly_rotary_dim256_theta10000_source_bits[512] = {0, 0, 128, 63, 248, 57, 110, 63, 215, 175, 93, 63, 173, 75, 78, 63, 17, 249, 63, 63, 6, 165, 50, 63, 224, 61, 38, 63, 43, 179, 26, 63, 154, 245, 15, 63, 239, 246, 5, 63, 207, 83, 249, 62, 95, 4, 232, 62, 155, 232, 215, 62, 36, 235, 200, 62, 27, 248, 186, 62, 255, 252, 173, 62, 155, 232, 161, 62, 234, 170, 150, 62, 4, 53, 140, 62, 9, 121, 130, 62, 35, 212, 114, 62, 53, 248, 97, 62, 237, 71, 82, 62, 124, 174, 67, 62, 135, 24, 54, 62, 9, 116, 41, 62, 64, 176, 29, 62, 145, 189, 18, 62, 119, 141, 8, 62, 224, 36, 254, 61, 214, 127, 236, 61, 102, 20, 220, 61, 205, 204, 204, 61, 198, 148, 190, 61, 120, 89, 177, 61, 86, 9, 165, 61, 13, 148, 153, 61, 107, 234, 142, 61, 77, 254, 132, 61, 19, 133, 119, 61, 194, 85, 102, 61, 228, 87, 86, 61, 63, 118, 71, 61, 25, 157, 57, 61, 21, 186, 44, 61, 29, 188, 32, 61, 72, 147, 21, 61, 204, 48, 11, 61, 227, 134, 1, 61, 119, 17, 241, 60, 210, 84, 224, 60, 168, 193, 208, 60, 79, 67, 194, 60, 145, 198, 180, 60, 139, 57, 168, 60, 151, 139, 156, 60, 57, 173, 145, 60, 8, 144, 135, 60, 51, 77, 124, 60, 231, 200, 106, 60, 242, 123, 90, 60, 179, 80, 75, 60, 17, 51, 61, 60, 82, 16, 48, 60, 10, 215, 35, 60, 5, 119, 24, 60, 45, 225, 13, 60, 121, 7, 4, 60, 176, 185, 245, 59, 70, 170, 228, 59, 21, 202, 212, 59, 15, 4, 198, 59, 156, 68, 184, 59, 131, 121, 171, 59, 204, 145, 159, 59, 174, 125, 148, 59, 119, 46, 138, 59, 125, 150, 128, 59, 14, 82, 111, 59, 122, 180, 94, 59, 56, 62, 79, 59, 197, 218, 64, 59, 15, 119, 51, 59, 83, 1, 39, 59, 13, 105, 27, 59, 219, 158, 16, 59, 111, 148, 6, 59, 240, 120, 250, 58, 40, 21, 233, 58, 115, 230, 216, 58, 92, 215, 201, 58, 237, 211, 187, 58, 142, 201, 174, 58, 247, 166, 162, 58, 14, 92, 151, 58, 219, 217, 140, 58, 111, 18, 131, 58, 163, 241, 115, 58, 226, 1, 99, 58, 40, 63, 83, 58, 140, 148, 68, 58, 158, 238, 54, 58, 68, 59, 42, 58, 165, 105, 30, 58, 22, 106, 19, 58, 2, 46, 9, 58, 172, 79, 255, 57, 226, 149, 237, 57, 37, 23, 221, 57, 150, 189, 205, 57, 215, 116, 191, 57, 251, 41, 178, 57, 96, 203, 165, 57, 158, 72, 154, 57, 114, 146, 143, 57, 169, 154, 133, 57, 21, 168, 120, 57, 146, 100, 103, 57, 228, 83, 87, 57, 193, 96, 72, 57, 83, 119, 58, 57, 41, 133, 45, 57, 22, 121, 33, 57, 36, 67, 22, 57, 114, 212, 11, 57, 43, 31, 2, 57, 226, 44, 242, 56, 145, 92, 225, 56};
 .const .align 4 .b8 antfly_rotary_dim512_theta1000000_source_bits[1024] = {0, 0, 128, 63, 248, 140, 114, 63, 211, 206, 101, 63, 16, 188, 89, 63, 173, 75, 78, 63, 35, 117, 67, 63, 92, 48, 57, 63, 177, 117, 47, 63, 224, 61, 38, 63, 9, 130, 29, 63, 168, 59, 21, 63, 146, 100, 13, 63, 239, 246, 5, 63, 100, 218, 253, 62, 60, 132, 240, 62, 114, 225, 227, 62, 155, 232, 215, 62, 199, 144, 204, 62, 130, 209, 193, 62, 199, 162, 183, 62, 255, 252, 173, 62, 248, 216, 164, 62, 225, 47, 156, 62, 69, 251, 147, 62, 4, 53, 140, 62, 82, 215, 132, 62, 100, 185, 123, 62, 222, 127, 110, 62, 53, 248, 97, 62, 18, 25, 86, 62, 152, 217, 74, 62, 101, 49, 64, 62, 135, 24, 54, 62, 118, 135, 44, 62, 15, 119, 35, 62, 144, 224, 26, 62, 145, 189, 18, 62, 1, 8, 11, 62, 32, 186, 3, 62, 248, 156, 249, 61, 214, 127, 236, 61, 19, 19, 224, 61, 108, 77, 212, 61, 23, 38, 201, 61, 198, 148, 190, 61, 150, 145, 180, 61, 15, 21, 171, 61, 29, 24, 162, 61, 13, 148, 153, 61, 135, 130, 145, 61, 132, 221, 137, 61, 82, 159, 130, 61, 19, 133, 119, 61, 23, 132, 106, 61, 1, 50, 94, 61, 161, 133, 82, 61, 63, 118, 71, 61, 158, 251, 60, 61, 236, 13, 51, 61, 194, 165, 41, 61, 29, 188, 32, 61, 86, 74, 24, 61, 33, 74, 16, 61, 136, 181, 8, 61, 227, 134, 1, 61, 171, 113, 245, 60, 155, 140, 232, 60, 249, 84, 220, 60, 168, 193, 208, 60, 5, 202, 197, 60, 227, 101, 187, 60, 130, 141, 177, 60, 139, 57, 168, 60, 7, 99, 159, 60, 98, 3, 151, 60, 91, 20, 143, 60, 8, 144, 135, 60, 206, 112, 128, 60, 185, 98, 115, 60, 88, 153, 102, 60, 242, 123, 90, 60, 122, 1, 79, 60, 99, 33, 68, 60, 144, 211, 57, 60, 82, 16, 48, 60, 97, 208, 38, 60, 215, 12, 30, 60, 43, 191, 21, 60, 45, 225, 13, 60, 254, 108, 6, 60, 27, 186, 254, 59, 49, 88, 241, 59, 70, 170, 228, 59, 225, 166, 216, 59, 14, 69, 205, 59, 80, 124, 194, 59, 156, 68, 184, 59, 84, 150, 174, 59, 63, 106, 165, 59, 134, 185, 156, 59, 174, 125, 148, 59, 147, 176, 140, 59, 100, 76, 133, 59, 60, 151, 124, 59, 14, 82, 111, 59, 89, 191, 98, 59, 191, 213, 86, 59, 92, 140, 75, 59, 197, 218, 64, 59, 1, 185, 54, 59, 129, 31, 45, 59, 29, 7, 36, 59, 13, 105, 27, 59, 226, 62, 19, 59, 135, 130, 11, 59, 54, 46, 4, 59, 240, 120, 250, 58, 64, 80, 237, 58, 139, 216, 224, 58, 133, 8, 213, 58, 92, 215, 201, 58, 187, 60, 191, 58, 183, 48, 181, 58, 211, 171, 171, 58, 247, 166, 162, 58, 102, 27, 154, 58, 195, 2, 146, 58, 3, 87, 138, 58, 111, 18, 131, 58, 52, 95, 120, 58, 195, 82, 107, 58, 210, 245, 94, 58, 40, 63, 83, 58, 6, 38, 72, 58, 41, 162, 61, 58, 184, 171, 51, 58, 68, 59, 42, 58, 195, 73, 33, 58, 139, 208, 24, 58, 74, 201, 16, 58, 2, 46, 9, 58, 8, 249, 1, 58, 248, 73, 246, 57, 140, 89, 233, 57, 37, 23, 221, 57, 160, 121, 209, 57, 83, 120, 198, 57, 9, 11, 188, 57, 251, 41, 178, 57, 203, 205, 168, 57, 126, 239, 159, 57, 119, 136, 151, 57, 114, 146, 143, 57, 128, 7, 136, 57, 254, 225, 128, 57, 54, 57, 116, 57, 146, 100, 103, 57, 125, 60, 91, 57, 231, 183, 79, 57, 59, 206, 68, 57, 83, 119, 58, 57, 122, 171, 48, 57, 99, 99, 39, 57, 32, 152, 30, 57, 36, 67, 22, 57, 54, 94, 14, 57, 116, 227, 6, 57, 150, 154, 255, 56, 226, 44, 242, 56, 201, 115, 229, 56, 206, 101, 217, 56, 243, 249, 205, 56, 181, 39, 195, 56, 255, 230, 184, 56, 47, 48, 175, 56, 5, 252, 165, 56, 164, 67, 157, 56, 138, 0, 149, 56, 143, 44, 141, 56, 221, 193, 133, 56, 212, 117, 125, 56, 246, 36, 112, 56, 44, 135, 99, 56, 19, 147, 87, 56, 190, 63, 76, 56, 186, 132, 65, 56, 8, 90, 55, 56, 19, 184, 45, 56, 171, 151, 36, 56, 2, 242, 27, 56, 165, 192, 19, 56, 121, 253, 11, 56, 178, 162, 4, 56, 173, 85, 251, 55, 101, 33, 238, 55, 178, 158, 225, 55, 65, 196, 213, 55, 61, 137, 202, 55, 66, 229, 191, 55, 100, 208, 181, 55, 29, 67, 172, 55, 77, 54, 163, 55, 53, 163, 154, 55, 111, 131, 146, 55, 237, 208, 138, 55, 241, 133, 131, 55, 21, 58, 121, 55, 37, 34, 108, 55, 79, 186, 95, 55, 82, 249, 83, 55, 105, 214, 72, 55, 72, 73, 62, 55, 14, 74, 52, 55, 73, 209, 42, 55, 231, 215, 33, 55, 55, 87, 25, 55, 227, 72, 17, 55, 231, 166, 9, 55, 147, 107, 2, 55, 4, 35, 247, 54, 50, 39, 234, 54, 253, 217, 221, 54, 59, 50, 210, 54, 59, 39, 199, 54, 193, 176, 188, 54, 254, 198, 178, 54, 142, 98, 169, 54, 112, 124, 160, 54, 2, 14, 152, 54, 249, 16, 144, 54, 96, 127, 136, 54, 147, 83, 129, 54, 112, 16, 117, 54, 125, 48, 104, 54, 178, 253, 91, 54, 246, 110, 80, 54, 171, 123, 69, 54, 167, 27, 59, 54, 44, 71, 49, 54, 230, 246, 39, 54, 228, 35, 31, 54, 143, 199, 22, 54, 173, 219, 14, 54, 84, 90, 7, 54, 236, 61, 0, 54, 80, 2, 243, 53, 255, 61, 230, 53, 100, 37, 218, 53, 121, 175, 206, 53, 177, 211, 195, 53, 242, 137, 185, 53, 147, 202, 175, 53, 76, 142, 166, 53, 59, 206, 157, 53, 218, 131, 149, 53, 249, 168, 141, 53};
 .const .align 4 .b8 antfly_rotary_axis32_theta100_bits[64] = {0, 0, 128, 63, 17, 249, 63, 63, 154, 245, 15, 63, 155, 232, 215, 62, 155, 232, 161, 62, 35, 212, 114, 62, 135, 24, 54, 62, 119, 141, 8, 62, 205, 204, 204, 61, 13, 148, 153, 61, 194, 85, 102, 61, 21, 186, 44, 61, 227, 134, 1, 61, 79, 67, 194, 60, 57, 173, 145, 60, 242, 123, 90, 60};
-// _ZZ24lighton_vision_norm_bf16PtPKfS1_S1_jjfE4sums has been demoted
-// _ZZ24lighton_vision_norm_bf16PtPKfS1_S1_jjfE7squares has been demoted
+// _ZZ34antfly_layer_norm_tree256_f32_bf16PtPKfS1_S1_jjfE4sums has been demoted
+// _ZZ34antfly_layer_norm_tree256_f32_bf16PtPKfS1_S1_jjfE7squares has been demoted
 .global .align 4 .b8 __cudart_i2opi_f[24] = {65, 144, 67, 60, 153, 149, 98, 219, 192, 221, 52, 245, 209, 87, 39, 252, 41, 21, 68, 78, 110, 131, 249, 162};
 
-.visible .entry lighton_vision_norm_bf16(
-	.param .u64 lighton_vision_norm_bf16_param_0,
-	.param .u64 lighton_vision_norm_bf16_param_1,
-	.param .u64 lighton_vision_norm_bf16_param_2,
-	.param .u64 lighton_vision_norm_bf16_param_3,
-	.param .u32 lighton_vision_norm_bf16_param_4,
-	.param .u32 lighton_vision_norm_bf16_param_5,
-	.param .f32 lighton_vision_norm_bf16_param_6
+.visible .entry antfly_layer_norm_tree256_f32_bf16(
+	.param .u64 antfly_layer_norm_tree256_f32_bf16_param_0,
+	.param .u64 antfly_layer_norm_tree256_f32_bf16_param_1,
+	.param .u64 antfly_layer_norm_tree256_f32_bf16_param_2,
+	.param .u64 antfly_layer_norm_tree256_f32_bf16_param_3,
+	.param .u32 antfly_layer_norm_tree256_f32_bf16_param_4,
+	.param .u32 antfly_layer_norm_tree256_f32_bf16_param_5,
+	.param .f32 antfly_layer_norm_tree256_f32_bf16_param_6
 )
 {
 	.reg .pred 	%p<14>;
@@ -33,17 +33,17 @@
 	.reg .b32 	%r<31>;
 	.reg .b64 	%rd<18>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ24lighton_vision_norm_bf16PtPKfS1_S1_jjfE4sums[1024];
+	.shared .align 4 .b8 _ZZ34antfly_layer_norm_tree256_f32_bf16PtPKfS1_S1_jjfE4sums[1024];
 	// demoted variable
-	.shared .align 4 .b8 _ZZ24lighton_vision_norm_bf16PtPKfS1_S1_jjfE7squares[1024];
+	.shared .align 4 .b8 _ZZ34antfly_layer_norm_tree256_f32_bf16PtPKfS1_S1_jjfE7squares[1024];
 
-	ld.param.u64 	%rd5, [lighton_vision_norm_bf16_param_0];
-	ld.param.u64 	%rd8, [lighton_vision_norm_bf16_param_1];
-	ld.param.u64 	%rd6, [lighton_vision_norm_bf16_param_2];
-	ld.param.u64 	%rd7, [lighton_vision_norm_bf16_param_3];
-	ld.param.u32 	%r17, [lighton_vision_norm_bf16_param_4];
-	ld.param.u32 	%r16, [lighton_vision_norm_bf16_param_5];
-	ld.param.f32 	%f10, [lighton_vision_norm_bf16_param_6];
+	ld.param.u64 	%rd5, [antfly_layer_norm_tree256_f32_bf16_param_0];
+	ld.param.u64 	%rd8, [antfly_layer_norm_tree256_f32_bf16_param_1];
+	ld.param.u64 	%rd6, [antfly_layer_norm_tree256_f32_bf16_param_2];
+	ld.param.u64 	%rd7, [antfly_layer_norm_tree256_f32_bf16_param_3];
+	ld.param.u32 	%r17, [antfly_layer_norm_tree256_f32_bf16_param_4];
+	ld.param.u32 	%r16, [antfly_layer_norm_tree256_f32_bf16_param_5];
+	ld.param.f32 	%f10, [antfly_layer_norm_tree256_f32_bf16_param_6];
 	cvta.to.global.u64 	%rd1, %rd8;
 	mov.u32 	%r1, %ctaid.x;
 	setp.ge.u32 	%p1, %r1, %r17;
@@ -74,10 +74,10 @@ $L__BB0_3:
 
 $L__BB0_4:
 	shl.b32 	%r18, %r30, 2;
-	mov.u32 	%r19, _ZZ24lighton_vision_norm_bf16PtPKfS1_S1_jjfE4sums;
+	mov.u32 	%r19, _ZZ34antfly_layer_norm_tree256_f32_bf16PtPKfS1_S1_jjfE4sums;
 	add.s32 	%r9, %r19, %r18;
 	st.shared.f32 	[%r9], %f80;
-	mov.u32 	%r20, _ZZ24lighton_vision_norm_bf16PtPKfS1_S1_jjfE7squares;
+	mov.u32 	%r20, _ZZ34antfly_layer_norm_tree256_f32_bf16PtPKfS1_S1_jjfE7squares;
 	add.s32 	%r10, %r20, %r18;
 	st.shared.f32 	[%r10], %f81;
 	bar.sync 	0;
@@ -182,23 +182,23 @@ $L__BB0_18:
 	setp.ne.s32 	%p11, %r30, 0;
 	@%p11 bra 	$L__BB0_20;
 
-	ld.shared.f32 	%f58, [_ZZ24lighton_vision_norm_bf16PtPKfS1_S1_jjfE4sums+4];
+	ld.shared.f32 	%f58, [_ZZ34antfly_layer_norm_tree256_f32_bf16PtPKfS1_S1_jjfE4sums+4];
 	ld.shared.f32 	%f59, [%r9];
 	add.f32 	%f60, %f58, %f59;
 	st.shared.f32 	[%r9], %f60;
 	ld.shared.f32 	%f61, [%r10];
-	ld.shared.f32 	%f62, [_ZZ24lighton_vision_norm_bf16PtPKfS1_S1_jjfE7squares+4];
+	ld.shared.f32 	%f62, [_ZZ34antfly_layer_norm_tree256_f32_bf16PtPKfS1_S1_jjfE7squares+4];
 	add.f32 	%f63, %f62, %f61;
 	st.shared.f32 	[%r10], %f63;
 
 $L__BB0_20:
 	bar.sync 	0;
 	cvt.rn.f32.u32 	%f7, %r16;
-	ld.shared.f32 	%f64, [_ZZ24lighton_vision_norm_bf16PtPKfS1_S1_jjfE4sums];
+	ld.shared.f32 	%f64, [_ZZ34antfly_layer_norm_tree256_f32_bf16PtPKfS1_S1_jjfE4sums];
 	div.rn.f32 	%f8, %f64, %f7;
 	@%p2 bra 	$L__BB0_23;
 
-	ld.shared.f32 	%f65, [_ZZ24lighton_vision_norm_bf16PtPKfS1_S1_jjfE7squares];
+	ld.shared.f32 	%f65, [_ZZ34antfly_layer_norm_tree256_f32_bf16PtPKfS1_S1_jjfE7squares];
 	add.s32 	%r29, %r30, %r2;
 	cvta.to.global.u64 	%rd2, %rd6;
 	cvta.to.global.u64 	%rd3, %rd7;
@@ -241,13 +241,13 @@ $L__BB0_23:
 	ret;
 
 }
-	// .globl	lighton_vision_bias_gelu_bf16
-.visible .entry lighton_vision_bias_gelu_bf16(
-	.param .u64 lighton_vision_bias_gelu_bf16_param_0,
-	.param .u64 lighton_vision_bias_gelu_bf16_param_1,
-	.param .u64 lighton_vision_bias_gelu_bf16_param_2,
-	.param .u32 lighton_vision_bias_gelu_bf16_param_3,
-	.param .u32 lighton_vision_bias_gelu_bf16_param_4
+	// .globl	antfly_bias_gelu_tanh_f32_bf16
+.visible .entry antfly_bias_gelu_tanh_f32_bf16(
+	.param .u64 antfly_bias_gelu_tanh_f32_bf16_param_0,
+	.param .u64 antfly_bias_gelu_tanh_f32_bf16_param_1,
+	.param .u64 antfly_bias_gelu_tanh_f32_bf16_param_2,
+	.param .u32 antfly_bias_gelu_tanh_f32_bf16_param_3,
+	.param .u32 antfly_bias_gelu_tanh_f32_bf16_param_4
 )
 {
 	.reg .pred 	%p<4>;
@@ -256,11 +256,11 @@ $L__BB0_23:
 	.reg .b64 	%rd<13>;
 
 
-	ld.param.u64 	%rd1, [lighton_vision_bias_gelu_bf16_param_0];
-	ld.param.u64 	%rd2, [lighton_vision_bias_gelu_bf16_param_1];
-	ld.param.u64 	%rd3, [lighton_vision_bias_gelu_bf16_param_2];
-	ld.param.u32 	%r3, [lighton_vision_bias_gelu_bf16_param_3];
-	ld.param.u32 	%r2, [lighton_vision_bias_gelu_bf16_param_4];
+	ld.param.u64 	%rd1, [antfly_bias_gelu_tanh_f32_bf16_param_0];
+	ld.param.u64 	%rd2, [antfly_bias_gelu_tanh_f32_bf16_param_1];
+	ld.param.u64 	%rd3, [antfly_bias_gelu_tanh_f32_bf16_param_2];
+	ld.param.u32 	%r3, [antfly_bias_gelu_tanh_f32_bf16_param_3];
+	ld.param.u32 	%r2, [antfly_bias_gelu_tanh_f32_bf16_param_4];
 	mov.u32 	%r4, %ctaid.x;
 	mov.u32 	%r5, %ntid.x;
 	mov.u32 	%r6, %tid.x;
@@ -324,14 +324,14 @@ $L__BB1_2:
 	ret;
 
 }
-	// .globl	lighton_vision_bias_residual_f32
-.visible .entry lighton_vision_bias_residual_f32(
-	.param .u64 lighton_vision_bias_residual_f32_param_0,
-	.param .u64 lighton_vision_bias_residual_f32_param_1,
-	.param .u64 lighton_vision_bias_residual_f32_param_2,
-	.param .u64 lighton_vision_bias_residual_f32_param_3,
-	.param .u32 lighton_vision_bias_residual_f32_param_4,
-	.param .u32 lighton_vision_bias_residual_f32_param_5
+	// .globl	antfly_bias_residual_f32
+.visible .entry antfly_bias_residual_f32(
+	.param .u64 antfly_bias_residual_f32_param_0,
+	.param .u64 antfly_bias_residual_f32_param_1,
+	.param .u64 antfly_bias_residual_f32_param_2,
+	.param .u64 antfly_bias_residual_f32_param_3,
+	.param .u32 antfly_bias_residual_f32_param_4,
+	.param .u32 antfly_bias_residual_f32_param_5
 )
 {
 	.reg .pred 	%p<2>;
@@ -340,12 +340,12 @@ $L__BB1_2:
 	.reg .b64 	%rd<15>;
 
 
-	ld.param.u64 	%rd1, [lighton_vision_bias_residual_f32_param_0];
-	ld.param.u64 	%rd2, [lighton_vision_bias_residual_f32_param_1];
-	ld.param.u64 	%rd3, [lighton_vision_bias_residual_f32_param_2];
-	ld.param.u64 	%rd4, [lighton_vision_bias_residual_f32_param_3];
-	ld.param.u32 	%r3, [lighton_vision_bias_residual_f32_param_4];
-	ld.param.u32 	%r2, [lighton_vision_bias_residual_f32_param_5];
+	ld.param.u64 	%rd1, [antfly_bias_residual_f32_param_0];
+	ld.param.u64 	%rd2, [antfly_bias_residual_f32_param_1];
+	ld.param.u64 	%rd3, [antfly_bias_residual_f32_param_2];
+	ld.param.u64 	%rd4, [antfly_bias_residual_f32_param_3];
+	ld.param.u32 	%r3, [antfly_bias_residual_f32_param_4];
+	ld.param.u32 	%r2, [antfly_bias_residual_f32_param_5];
 	mov.u32 	%r4, %ctaid.x;
 	mov.u32 	%r5, %ntid.x;
 	mov.u32 	%r6, %tid.x;
@@ -926,17 +926,17 @@ $L__BB3_5:
 	bra.uni 	$L__BB3_10;
 
 }
-	// .globl	lighton_vision_learned_positions_f32
-.visible .entry lighton_vision_learned_positions_f32(
-	.param .u64 lighton_vision_learned_positions_f32_param_0,
-	.param .u64 lighton_vision_learned_positions_f32_param_1,
-	.param .u64 lighton_vision_learned_positions_f32_param_2,
-	.param .u32 lighton_vision_learned_positions_f32_param_3,
-	.param .u32 lighton_vision_learned_positions_f32_param_4,
-	.param .u32 lighton_vision_learned_positions_f32_param_5,
-	.param .u32 lighton_vision_learned_positions_f32_param_6,
-	.param .u32 lighton_vision_learned_positions_f32_param_7,
-	.param .u32 lighton_vision_learned_positions_f32_param_8
+	// .globl	antfly_learned_positions_bilinear_merge_f32
+.visible .entry antfly_learned_positions_bilinear_merge_f32(
+	.param .u64 antfly_learned_positions_bilinear_merge_f32_param_0,
+	.param .u64 antfly_learned_positions_bilinear_merge_f32_param_1,
+	.param .u64 antfly_learned_positions_bilinear_merge_f32_param_2,
+	.param .u32 antfly_learned_positions_bilinear_merge_f32_param_3,
+	.param .u32 antfly_learned_positions_bilinear_merge_f32_param_4,
+	.param .u32 antfly_learned_positions_bilinear_merge_f32_param_5,
+	.param .u32 antfly_learned_positions_bilinear_merge_f32_param_6,
+	.param .u32 antfly_learned_positions_bilinear_merge_f32_param_7,
+	.param .u32 antfly_learned_positions_bilinear_merge_f32_param_8
 )
 {
 	.reg .pred 	%p<9>;
@@ -945,15 +945,15 @@ $L__BB3_5:
 	.reg .b64 	%rd<27>;
 
 
-	ld.param.u64 	%rd3, [lighton_vision_learned_positions_f32_param_0];
-	ld.param.u64 	%rd4, [lighton_vision_learned_positions_f32_param_1];
-	ld.param.u64 	%rd5, [lighton_vision_learned_positions_f32_param_2];
-	ld.param.u32 	%r9, [lighton_vision_learned_positions_f32_param_3];
-	ld.param.u32 	%r10, [lighton_vision_learned_positions_f32_param_4];
-	ld.param.u32 	%r11, [lighton_vision_learned_positions_f32_param_5];
-	ld.param.u32 	%r12, [lighton_vision_learned_positions_f32_param_6];
-	ld.param.u32 	%r13, [lighton_vision_learned_positions_f32_param_7];
-	ld.param.u32 	%r14, [lighton_vision_learned_positions_f32_param_8];
+	ld.param.u64 	%rd3, [antfly_learned_positions_bilinear_merge_f32_param_0];
+	ld.param.u64 	%rd4, [antfly_learned_positions_bilinear_merge_f32_param_1];
+	ld.param.u64 	%rd5, [antfly_learned_positions_bilinear_merge_f32_param_2];
+	ld.param.u32 	%r9, [antfly_learned_positions_bilinear_merge_f32_param_3];
+	ld.param.u32 	%r10, [antfly_learned_positions_bilinear_merge_f32_param_4];
+	ld.param.u32 	%r11, [antfly_learned_positions_bilinear_merge_f32_param_5];
+	ld.param.u32 	%r12, [antfly_learned_positions_bilinear_merge_f32_param_6];
+	ld.param.u32 	%r13, [antfly_learned_positions_bilinear_merge_f32_param_7];
+	ld.param.u32 	%r14, [antfly_learned_positions_bilinear_merge_f32_param_8];
 	cvta.to.global.u64 	%rd1, %rd5;
 	mov.u32 	%r15, %ntid.x;
 	mov.u32 	%r16, %ctaid.x;

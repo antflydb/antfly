@@ -342,15 +342,15 @@
   },
   {
     "family": "vision_projection_bf16",
-    "file": "lighton_vision.ptx",
-    "entry": "lighton_vision_norm_bf16",
+    "file": "vision_projection_bf16.ptx",
+    "entry": "antfly_layer_norm_tree256_f32_bf16",
     "producer": "vision_projection_programs.cu",
     "exports": [
-      "lighton_vision_norm_bf16",
-      "lighton_vision_bias_gelu_bf16",
-      "lighton_vision_bias_residual_f32",
+      "antfly_layer_norm_tree256_f32_bf16",
+      "antfly_bias_gelu_tanh_f32_bf16",
+      "antfly_bias_residual_f32",
       "antfly_qkv_rope_two_axis_bf16",
-      "lighton_vision_learned_positions_f32"
+      "antfly_learned_positions_bilinear_merge_f32"
     ],
     "nvcc_flags": [],
     "target": 80,

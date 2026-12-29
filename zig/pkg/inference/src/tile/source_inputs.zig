@@ -114,6 +114,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/tile.zig",
     "../../lib/tile/src/training_attention_replay.zig",
     "../../lib/tile/src/transducer_step.zig",
+    "../../lib/tile/src/vision_projection_bf16.zig",
     "../../lib/tile/src/vmath.zig",
     "../../lib/tile/src/wgsl.zig",
     "src/tile/attention_unmasked.zig",
