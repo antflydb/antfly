@@ -6831,6 +6831,11 @@ pub const NativeGenerationPipeline = struct {
 
     const PlainKvOutput = union(enum) { logits: []f32, token: u32 };
 
+    /// Reruns of a planned step whose recording assumed an optional entry
+    /// would answer and it declined; each rerun asks the entries that
+    /// declined so far.
+    const plain_kv_assumed_retries = 8;
+
     /// The logits for the last of `ids`, from a planned step over views of
     /// the sequence's paged KV.
     fn plainKvLogits(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState) ![]f32 {
@@ -6871,6 +6876,14 @@ pub const NativeGenerationPipeline = struct {
             errdefer cache.deinit(&self.cb);
             var options = plan_mod.optionsFor(&self.cb);
             options.adopt_foreign = true;
+            // The first step records as a guided one would, in frames,
+            // instead of asking each optional entry at once with the device
+            // idle between asks (Gemma 4 E2B on Metal: ~23 asks, 14 ms of a
+            // 256-token request). An entry that declines diverges the step,
+            // which then reruns asking it (`plain_kv_assumed_retries`). A
+            // recurrent state would advance twice over a rerun, so a
+            // recurrent model's first step still asks.
+            options.assume_optional_answers = self.gpt_config.family != .qwen3_5;
             made.* = .{ .cache = cache, .plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options), .sequence_id = sequence_id, .owner = owner };
             // The backend's arena layouts outlive this sequence's plan; the
             // step's scratch and block tables follow the sequence's reserved
@@ -6937,7 +6950,7 @@ pub const NativeGenerationPipeline = struct {
                 };
                 plan.abandon();
                 if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
-                if (failure == error.PlanDiverged and attempt == 0) continue;
+                if (failure == error.PlanDiverged and attempt < plain_kv_assumed_retries) continue;
                 return failure;
             }
         };
@@ -7088,7 +7101,7 @@ pub const NativeGenerationPipeline = struct {
             plan.abandon();
             _ = plan.takeTokenStaged();
             if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
-            if (failure == error.PlanDiverged and attempt == 0) continue;
+            if (failure == error.PlanDiverged and attempt < plain_kv_assumed_retries) continue;
             debugGenerationStage("plain kv pipelined step failed at length={d}: {s}", .{ length, @errorName(failure) });
             return failure;
         }

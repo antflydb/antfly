@@ -66747,6 +66747,7 @@ test "metal_compute: the post-norm, residual add and next pre-norm in one kernel
     const eps: f32 = 1e-6;
     for ([_]usize{ 1536, 2560 }) |hidden| {
         errdefer std.debug.print("dual norm hidden={d}\n", .{hidden});
+        const width: i32 = @intCast(hidden);
         const x_data = try allocator.alloc(f32, hidden);
         defer allocator.free(x_data);
         const r_data = try allocator.alloc(f32, hidden);
@@ -66761,13 +66762,13 @@ test "metal_compute: the post-norm, residual add and next pre-norm in one kernel
             w1.* = 0.9 + @as(f32, @floatFromInt(i % 5)) * 0.05;
             w2.* = 1.1 - @as(f32, @floatFromInt(i % 7)) * 0.03;
         }
-        const x = try cb.fromFloat32Shape(x_data, &.{ 1, hidden });
+        const x = try cb.fromFloat32Shape(x_data, &.{ 1, width });
         defer cb.free(x);
-        const r = try cb.fromFloat32Shape(r_data, &.{ 1, hidden });
+        const r = try cb.fromFloat32Shape(r_data, &.{ 1, width });
         defer cb.free(r);
-        const post = try cb.fromFloat32Shape(post_data, &.{hidden});
+        const post = try cb.fromFloat32Shape(post_data, &.{width});
         defer cb.free(post);
-        const pre = try cb.fromFloat32Shape(pre_data, &.{hidden});
+        const pre = try cb.fromFloat32Shape(pre_data, &.{width});
         defer cb.free(pre);
         // Outside a plan frame the entry declines, as the norm-add does.
         try std.testing.expect((try cb.rmsNormAddRmsNormTensor(x, post, r, pre, hidden, eps)) == null);
