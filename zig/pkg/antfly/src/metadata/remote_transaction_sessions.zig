@@ -834,7 +834,9 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     // The original revision remains mandatory and only one proposal escapes.
     const connections = @import("../api/sql/session/connections.zig");
     const connection: [32]u8 = @splat('c');
+    const before_create = fixture.reads;
     _ = try connections.mutate(&first.durable, .{ .create = .{ .id = connection, .principal = "alice", .owner_node_id = 7, .expires_at_ms = 1000, .database = "main", .namespace = "public" } }, "alice", 7, 1);
+    try std.testing.expectEqual(before_create + 1, fixture.reads);
     const before_begin = fixture.proposals;
     const begin: connections.Action = .{ .begin = .{ .id = connection, .expected_revision = 1, .txn_id = @splat(9) } };
     fixture.interrupt_gets = 5;

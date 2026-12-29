@@ -10327,6 +10327,7 @@ pub const AntflyApiHandler = struct {
             defer self.done.set(self.completion_io);
             defer self.preparation.release();
             self.runChecked() catch |err| {
+                sql_execution.diagnoseCatalogConflictTrace(err, @errorReturnTrace());
                 self.failure = err;
             };
             if (!self.adapter.reports_existing_commit or self.adapter.context.sql_completion == null) return;
@@ -11183,7 +11184,7 @@ pub const AntflyApiHandler = struct {
 
     fn createLocalSQLConnection(registry: *transactions_api.SessionRegistry, store: *transactions_api.DurableSessionStore, connection: @import("sql/session/connection_record.zig").Record, now_ms: u64, control: operation_contract.RequestContext) !void {
         try control.ensureActive();
-        try @import("sql/session/connections.zig").create(store, registry, connection, now_ms);
+        try @import("sql/session/connections.zig").createControlled(store, registry, connection, now_ms, control);
     }
 
     pub fn closeSQLConnection(self: *AntflyApiHandler, ctx: *httpx.Context, connection_id_raw: []const u8) !httpx.Response {
@@ -11231,7 +11232,7 @@ pub const AntflyApiHandler = struct {
         }
         try control.ensureActive();
         const now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
-        _ = try @import("sql/session/connections.zig").mutate(store, .{ .close = connection_id }, principal, server.localSessionNodeId(), now_ms);
+        _ = try @import("sql/session/connections.zig").mutateControlled(store, .{ .close = connection_id }, principal, server.localSessionNodeId(), now_ms, control);
     }
 
     pub fn pollSQLNotifications(self: *AntflyApiHandler, ctx: *httpx.Context, connection_id_raw: []const u8) !httpx.Response {

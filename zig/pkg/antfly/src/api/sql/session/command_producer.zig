@@ -214,6 +214,12 @@ fn key(comptime start: []const u8, id: [32]u8) [start.len + 32]u8 {
     @memcpy(result[start.len..], &id);
     return result;
 }
+pub fn sourceKey(id: [32]u8) [prefix.len + 32]u8 {
+    return key(prefix, id);
+}
+pub fn workKey(id: [32]u8) [work_prefix.len + 32]u8 {
+    return key(work_prefix, id);
+}
 /// Read-only native observation captured by the executing SQL owner.
 /// The existing source writer publishes it atomically with SQL metadata.
 pub const ControlPlan = struct {
@@ -664,7 +670,7 @@ fn changeControlled(store: *transactions.DurableSessionStore, id: [32]u8, princi
                 // per control step while the failed statement owns locks.
                 const logical = try @import("connection_record.zig").key(&id);
                 var txn = try store.beginRoutingWriteForKeys(backend, context, &.{
-                    &logical, &key(prefix, id), &key(work_prefix, id),
+                    &logical, &sourceKey(id), &workKey(id),
                 });
                 errdefer txn.abort();
                 changeTxn(store, &txn, id, principal, node, action) catch |err| {

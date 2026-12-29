@@ -3617,7 +3617,7 @@ const Credential = struct {
         if (!server.source.supports(.sql_command_ownership)) return null;
         if (self.native_connection) |id| {
             const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-            @import("../session/connections.zig").keepWireAlive(store, server.alloc, id, http.transactionPrincipal(identity_value) orelse return error.Unauthorized, server.localSessionNodeId(), try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, server.cfg.session_ttl_ns) catch |err| return admissionError(err);
+            @import("../session/connections.zig").keepWireAliveControlled(store, server.alloc, id, http.transactionPrincipal(identity_value) orelse return error.Unauthorized, server.localSessionNodeId(), try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, server.cfg.session_ttl_ns, requestContext(self, &request)) catch |err| return admissionError(err);
             return id;
         }
         const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
@@ -3627,7 +3627,7 @@ const Credential = struct {
         const id = @import("../execution/resource_routing.zig").encode(server.localSessionNodeId(), random);
         const principal = http.transactionPrincipal(identity_value) orelse return error.Unauthorized;
         const now_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
-        _ = @import("../session/connections.zig").mutate(store, .{ .create = .{
+        _ = @import("../session/connections.zig").mutateControlled(store, .{ .create = .{
             .id = id,
             .principal = principal,
             .owner_node_id = server.localSessionNodeId(),
@@ -3637,7 +3637,7 @@ const Credential = struct {
             .namespace = request.namespace orelse "public",
             .baseline = request.setting_baseline orelse &.{},
             .principal_instance = try http.sqlPrincipalInstance(server, identity_value),
-        } }, principal, server.localSessionNodeId(), now_ms) catch |err| return admissionError(err);
+        } }, principal, server.localSessionNodeId(), now_ms, requestContext(self, &request)) catch |err| return admissionError(err);
         self.native_connection = id;
         return id;
     }

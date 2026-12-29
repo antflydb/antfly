@@ -30,7 +30,15 @@ const setting_catalog = @import("antfly_local_sources").sql_setting_catalog;
 /// DWARF or inspect statement data on the request thread.
 pub fn diagnoseCatalogConflictTrace(err: anyerror, trace: ?*std.builtin.StackTrace) void {
     if (comptime @import("builtin").mode == .debug) {
-        const bit: u8 = if (err == error.CatalogGenerationChanged) 1 else if (err == error.PreparedGenerationChanged) 2 else if (err == error.GenerationRetired) 4 else if (err == error.IntegrityCatalogChanged) 8 else if (err == error.InvalidSqlTriggerDefinition) 16 else return;
+        const bit: u8 = switch (err) {
+            error.CatalogGenerationChanged => 1,
+            error.PreparedGenerationChanged => 2,
+            error.GenerationRetired => 4,
+            error.IntegrityCatalogChanged => 8,
+            error.InvalidSqlTriggerDefinition => 16,
+            error.SessionLeaseLost => 32,
+            else => return,
+        };
         const Once = struct {
             var seen: std.atomic.Value(u8) = .init(0);
         };

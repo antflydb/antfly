@@ -70,7 +70,7 @@ pub const Scope = struct {
         try io.randomSecure(&random);
         const id = @import("../execution/resource_routing.zig").encode(node, random);
         const instance = try server.sql_connection_admission.executionInstance(io);
-        try connections.create(store, &server.txn_sessions, .{
+        try connections.createControlled(store, &server.txn_sessions, .{
             .id = id,
             .wire_epoch = instance,
             .principal = principal,
@@ -80,7 +80,7 @@ pub const Scope = struct {
             .namespace = root.namespace,
             .baseline = root.setting_baseline orelse &.{},
             .principal_instance = try http.sqlPrincipalInstance(server, root.identity.*),
-        }, now);
+        }, now, root.context);
         self.native = .{ .server = server, .context = root.context };
         self.controller = self.native.controller(id, root.identity.*) catch |err| {
             _ = connections.mutate(store, .{ .close = id }, principal, node, now) catch {};

@@ -21,6 +21,8 @@ const std = @import("std");
 const transactions = @import("../../transactions.zig");
 const record = @import("connection_record.zig");
 const prepared = @import("prepared.zig");
+const erased = @import("antfly_local_sources").storage_backend_erased;
+const Context = @import("antfly_local_sources").api_operation.RequestContext;
 const RequestAdmission = @import("antfly_local_sources").common_request_admission.RequestAdmission;
 const settings = @import("antfly_local_sources").sql_setting_catalog;
 
@@ -38,6 +40,11 @@ pub fn load(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, 
 /// An executing command can outlive the connection's idle-resource TTL. Only
 /// its exact, unexpired source fence permits that bypass, in the same read view.
 pub fn loadWithCommand(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, id: [32]u8, principal: []const u8, owner_node_id: u64, now_ms: u64, fence: ?*const @import("../../../system_catalog/command_fence.zig").Fence) !Owned {
+    return loadControlled(store, alloc, id, principal, owner_node_id, now_ms, fence, .{});
+}
+
+fn loadControlled(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, id: [32]u8, principal: []const u8, owner_node_id: u64, now_ms: u64, fence: ?*const @import("../../../system_catalog/command_fence.zig").Fence, context: Context) !Owned {
+    try context.ensureActive();
     return switch (store.backend) {
         .docstore => |backend| blk: {
             var txn = try backend.beginReadTxn();
@@ -49,7 +56,7 @@ pub fn loadWithCommand(store: *transactions.DurableSessionStore, alloc: std.mem.
             // The supplied command fence must still match on the new cut.
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                var txn = try store.beginRoutingRead(backend, .{});
+                var txn = try store.beginRoutingRead(backend, context);
                 defer txn.abort();
                 break :blk loadCommandTxn(&txn, alloc, id, principal, owner_node_id, now_ms, fence) catch |err| {
                     if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
@@ -280,57 +287,123 @@ pub fn wireTtlMs(session_ttl_ns: ?u64) u64 {
 /// Only the current authenticated socket can renew this process-bound record.
 /// The native source still owns its independent lease and retirement protocol.
 pub fn keepWireAlive(store: *transactions.DurableSessionStore, a: std.mem.Allocator, id: [32]u8, principal: []const u8, node: u64, epoch: [16]u8, now: u64, session_ttl_ns: ?u64) !void {
-    var connection = try load(store, a, id, principal, node, 0);
+    return keepWireAliveControlled(store, a, id, principal, node, epoch, now, session_ttl_ns, .{});
+}
+
+pub fn keepWireAliveControlled(store: *transactions.DurableSessionStore, a: std.mem.Allocator, id: [32]u8, principal: []const u8, node: u64, epoch: [16]u8, now: u64, session_ttl_ns: ?u64, context: Context) !void {
+    var connection = try loadControlled(store, a, id, principal, node, 0, null, context);
     defer connection.deinit();
     if (connection.value.wire_epoch == null or !std.mem.eql(u8, &connection.value.wire_epoch.?, &epoch)) return error.SqlConnectionChanged;
     const ttl_ms = wireTtlMs(session_ttl_ns);
     if (connection.value.expires_at_ms -| now > ttl_ms / 2) return;
-    _ = try mutate(store, .{ .wire_keepalive = .{ .id = id, .epoch = epoch, .ttl_ms = ttl_ms } }, principal, node, now);
+    _ = try mutateControlled(store, .{ .wire_keepalive = .{ .id = id, .epoch = epoch, .ttl_ms = ttl_ms } }, principal, node, now, context);
 }
 
 pub fn create(store: *transactions.DurableSessionStore, registry: *transactions.SessionRegistry, value: record.Record, now_ms: u64) !void {
+    return createControlled(store, registry, value, now_ms, .{});
+}
+
+pub fn createControlled(store: *transactions.DurableSessionStore, registry: *transactions.SessionRegistry, value: record.Record, now_ms: u64, context: Context) !void {
     const action: Action = .{ .create = value };
-    _ = mutate(store, action, value.principal, value.owner_node_id, now_ms) catch |err| {
+    _ = mutateControlled(store, action, value.principal, value.owner_node_id, now_ms, context) catch |err| {
         if (err != error.SqlWriteCapacityUnavailable) return err;
+        try context.ensureActive();
         try reconcileExpired(store, registry, store.alloc, now_ms);
-        _ = try mutate(store, action, value.principal, value.owner_node_id, now_ms);
+        _ = try mutateControlled(store, action, value.principal, value.owner_node_id, now_ms, context);
         return;
     };
 }
 
 pub fn mutate(store: *transactions.DurableSessionStore, action: Action, principal: []const u8, owner_node_id: u64, now_ms: u64) !usize {
-    return mutateWithCommand(store, action, principal, owner_node_id, now_ms, null);
+    return mutateControlled(store, action, principal, owner_node_id, now_ms, .{});
+}
+
+pub fn mutateControlled(store: *transactions.DurableSessionStore, action: Action, principal: []const u8, owner_node_id: u64, now_ms: u64, context: Context) !usize {
+    return mutateMode(store, action, principal, owner_node_id, now_ms, .{ .context = context }) catch |err| {
+        // CREATE checks absence and claims a fresh server-generated ID. A
+        // refused compare exhausted the retry budget before execution. A
+        // lost acknowledgement is reported separately and must stay unknown.
+        if (action == .create and err == error.SessionLeaseLost) return error.SqlCommandAdmissionUnavailable;
+        return err;
+    };
 }
 pub fn mutateWithCommand(store: *transactions.DurableSessionStore, action: Action, principal: []const u8, owner_node_id: u64, now_ms: u64, fence: ?*const @import("../../../system_catalog/command_fence.zig").Fence) !usize {
-    return mutateMode(store, action, principal, owner_node_id, now_ms, fence, false);
+    return mutateMode(store, action, principal, owner_node_id, now_ms, .{ .fence = fence });
 }
 fn mutateReconciled(store: *transactions.DurableSessionStore, action: Action, principal: []const u8, owner_node_id: u64, now_ms: u64) !usize {
     if (action != .abort_begin and action != .terminal) return error.InvalidSqlConnection;
-    return mutateMode(store, action, principal, owner_node_id, now_ms, null, true);
+    return mutateMode(store, action, principal, owner_node_id, now_ms, .{ .reconciliation = true });
 }
-fn mutateMode(store: *transactions.DurableSessionStore, action: Action, principal: []const u8, owner_node_id: u64, now_ms: u64, fence: ?*const @import("../../../system_catalog/command_fence.zig").Fence, reconciliation: bool) !usize {
+
+/// Stateless HTTP statements also allocate and retire connections. Collect
+/// their shared directory and the per-connection fences in one quorum read.
+/// Opening a writer does not stage changes or assume these keys are present.
+fn beginConnectionEdit(store: *transactions.DurableSessionStore, backend: *erased.Store, action: Action, context: Context) !erased.WriteTxn {
+    const id = switch (action) {
+        .create => |value| value.id,
+        .close => |value| value,
+        .expire => |value| value.id,
+        .wire_keepalive => |value| value.id,
+        else => return store.beginRoutingWrite(backend, context),
+    };
+    const commands = @import("command_producer.zig");
+    const routing = @import("../execution/resource_routing.zig");
+    const connection = try record.key(&id);
+    const owner = try routing.ownershipKey(.connection, &id);
+    const source = commands.sourceKey(id);
+    const common = [_][]const u8{ directory_key, &connection, &source };
+    if (action == .wire_keepalive) return store.beginRoutingWriteForKeys(backend, context, &common);
+    const with_owner = common ++ [_][]const u8{&owner};
+    if (action == .create) return store.beginRoutingWriteForKeys(backend, context, &with_owner);
+    const work = commands.workKey(id);
+    const retiring = with_owner ++ [_][]const u8{ &work, prepared.key };
+    return store.beginRoutingWriteForKeys(backend, context, &retiring);
+}
+
+const EditOptions = struct {
+    fence: ?*const @import("../../../system_catalog/command_fence.zig").Fence = null,
+    reconciliation: bool = false,
+    context: Context = .{},
+};
+
+fn mutateMode(store: *transactions.DurableSessionStore, action: Action, principal: []const u8, owner_node_id: u64, now_ms: u64, options: EditOptions) !usize {
+    const context = try options.context.platformDeadline();
+    const fence = options.fence;
+    const reconciliation = options.reconciliation;
     const mutation = store.mutationMutex();
-    @import("antfly_platform").sync.lockYielding(mutation);
+    while (!mutation.tryLock()) {
+        try context.ensureActive();
+        @import("antfly_platform").time.yieldBriefly();
+    }
     defer mutation.unlock();
+    try context.ensureActive();
     if (store.fail_writes_for_test) return error.InjectedSessionStoreFailure;
     return switch (store.backend) {
         .docstore => |backend| blk: {
             var txn = try backend.beginWriteTxn();
             errdefer txn.abort();
             const result = try mutateTxn(store, &txn, store.alloc, action, principal, owner_node_id, now_ms, fence, reconciliation);
+            try context.ensureActive();
             try txn.commit();
             break :blk result;
         },
         .runtime => |backend| blk: {
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                var txn = if (reconciliation) try backend.beginWrite() else try store.beginRoutingWrite(backend, .{});
+                var txn = if (reconciliation) try backend.beginWrite() else try beginConnectionEdit(store, backend, action, context);
                 errdefer txn.abort();
-                const guarded = action == .begin or action == .bind or action == .terminal;
+                // A different gateway can edit the directory without
+                // touching this connection. Only a definite rejection
+                // permits rebuilding the edit with the same ID and guards.
+                const guarded = switch (action) {
+                    .create, .close, .expire, .wire_keepalive, .begin, .bind, .terminal => true,
+                    else => false,
+                };
                 const result = mutateTxn(store, &txn, store.alloc, action, principal, owner_node_id, now_ms, fence, reconciliation) catch |err| {
                     if (transactions.DurableSessionStore.retryRejectedSessionEdit(&txn, guarded, attempt, err)) continue;
                     return err;
                 };
+                try context.ensureActive();
                 if (try transactions.DurableSessionStore.commitSessionCompare(&txn, guarded, attempt)) break :blk result;
             }
         },
@@ -1215,6 +1288,8 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
     const Host = struct {
         physical: *local.storage_backend_erased.Store,
         competitor: ?*local.storage_backend_erased.Store = null,
+        directory_race: ?struct { peer: *transactions.DurableSessionStore, action: Action } = null,
+        cancel_on_rejection: ?*std.atomic.Value(bool) = null,
         reject_next: usize = 0,
         refuse_next: ?anyerror = null,
         rejected: usize = 0,
@@ -1238,9 +1313,14 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
             }
             if (self.reject_next > 0) {
                 self.reject_next -= 1;
+                if (self.cancel_on_rejection) |signal| signal.store(true, .release);
                 return false;
             }
             submitted.* = true;
+            if (self.directory_race) |race| {
+                self.directory_race = null;
+                _ = try mutate(race.peer, race.action, "bob", 8, 1);
+            }
             if (self.competitor) |other| {
                 self.competitor = null;
                 var seed = try other.beginWrite();
@@ -1367,4 +1447,46 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
     const allocating_lost = host.proposals;
     try std.testing.expectError(error.SessionWriteOutcomeUnknown, store.createLocalPreparedRegistration(@splat(4), .{ .transaction_id = &encoded_id }, txn_id));
     try std.testing.expectEqual(allocating_lost + 1, host.proposals);
+
+    // A stateless statement registers an ephemeral connection. Two
+    // independent gateways can open or retire different connections
+    // between the directory read and its compare.
+    host.lose_reply = false;
+    var peer_store = transactions.DurableSessionStore.initRuntime(a, &remote);
+    const first: record.Record = .{ .id = @splat('f'), .principal = "alice", .owner_node_id = 7, .expires_at_ms = 1000, .database = "main", .namespace = "public" };
+    const second: record.Record = .{ .id = @splat('b'), .principal = "bob", .owner_node_id = 8, .expires_at_ms = 1000, .database = "main", .namespace = "public" };
+    const before_directory = host.rejected;
+    host.directory_race = .{ .peer = &peer_store, .action = .{ .create = second } };
+    try create(&store, &registry, first, 1);
+    try std.testing.expectEqual(before_directory + 1, host.rejected);
+    try std.testing.expectError(error.SqlConnectionAlreadyExists, create(&store, &registry, first, 1));
+    host.directory_race = .{ .peer = &peer_store, .action = .{ .close = second.id } };
+    _ = try mutate(&store, .{ .close = first.id }, "alice", 7, 2);
+    try std.testing.expectEqual(before_directory + 2, host.rejected);
+    try std.testing.expectError(error.SqlConnectionNotFound, load(&store, a, first.id, "alice", 7, 3));
+    try std.testing.expectError(error.SqlConnectionNotFound, load(&store, a, second.id, "bob", 8, 3));
+
+    const before_cancel = host.proposals;
+    var canceled = std.atomic.Value(bool).init(false);
+    host.cancel_on_rejection = &canceled;
+    host.reject_next = 1;
+    try std.testing.expectError(error.Canceled, createControlled(&store, &registry, first, 4, .{ .cancellation = .fromAtomic(&canceled) }));
+    host.cancel_on_rejection = null;
+    try std.testing.expectEqual(before_cancel + 1, host.proposals);
+    try std.testing.expectError(error.DeadlineExceeded, createControlled(&store, &registry, first, 4, .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(before_cancel + 1, host.proposals);
+    host.reject_next = 4;
+    try std.testing.expectError(error.SqlCommandAdmissionUnavailable, create(&store, &registry, first, 4));
+    try std.testing.expectEqual(before_cancel + 5, host.proposals);
+    try std.testing.expectError(error.SqlConnectionNotFound, load(&store, a, first.id, "alice", 7, 4));
+
+    // A lost reply leaves the original identity observable. Never retry
+    // this as a fresh connection or report a duplicate in its place.
+    host.lose_reply = true;
+    const lost_create = host.proposals;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, create(&store, &registry, first, 4));
+    try std.testing.expectEqual(lost_create + 1, host.proposals);
+    var observed = try load(&store, a, first.id, "alice", 7, 5);
+    defer observed.deinit();
+    try std.testing.expectEqual(first.id, observed.value.id);
 }
