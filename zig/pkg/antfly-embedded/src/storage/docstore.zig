@@ -290,6 +290,10 @@ fn upgradeLegacyReplayJournal(txn: anytype, keep_base_layout: bool) !void {
     }
 }
 
+pub fn replayCreditUpperBound(payload_len: usize, hint_payload_len: usize, lanes: u64) u64 {
+    return internal_keys.replay_key_len + payload_len + lanes * (internal_keys.replay_key_len + hint_payload_len);
+}
+
 fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []const u8) !void {
     // DB writers reserve and commit under the apply lock. Failed reservations
     // may leave holes, but a late writer must never fill a hole below an
@@ -344,8 +348,7 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
     defer input.deinit(alloc);
     const mask_all = input.mask;
     const mask = if (keep_base_layout) mask_all else 0;
-    const hint_bytes = internal_keys.replay_key_len + (if (keep_base_layout) input.bytes.len else 0);
-    const upper_bound_charge: u64 = internal_keys.replay_key_len + payload.len + @as(u64, @popCount(mask_all)) * hint_bytes;
+    const upper_bound_charge = replayCreditUpperBound(payload.len, if (keep_base_layout) input.bytes.len else 0, @popCount(mask_all));
     // Loaded once here for the admission check and reused below for the
     // final charge instead of a second `txn.get` of the same key: nothing
     // in between writes `journal_credit_ledger_key` (the puts above are to
@@ -354,7 +357,7 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
     var reserved_ledger: ?internal_keys.JournalCreditLedger = null;
     if (store) |owner| {
         const ledger = try loadJournalCreditLedger(txn);
-        const admissible = owner.journal_credit_capacity_bytes -| owner.journal_credit_progress_reserve_bytes;
+        const admissible = owner.replayCreditCapacity();
         if (upper_bound_charge > admissible -| ledger.bytes) return error.JournalCreditCapacityExceeded;
         reserved_ledger = ledger;
     }
@@ -396,7 +399,7 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
         var projection = change_journal_mod.LaneProjection.init(alloc, input.bytes) catch |err| {
             if (err == error.OutOfMemory) return err;
             try writeOriginalReplayHintEntries(txn, sequence, mask, input.bytes);
-            charged_bytes += @as(u64, @popCount(mask)) * hint_bytes;
+            charged_bytes = upper_bound_charge;
             charged_records += @popCount(mask);
             break :write_hints;
         };
@@ -4514,6 +4517,10 @@ pub const DocStore = struct {
     pub fn setExtraConsumerProgressProvider(self: *DocStore, ctx: ?*anyopaque, fn_: ?ExtraConsumerProgressFn) void {
         self.extra_consumer_progress_ctx = ctx;
         self.extra_consumer_progress_fn = fn_;
+    }
+
+    pub fn replayCreditCapacity(self: *const DocStore) u64 {
+        return self.journal_credit_capacity_bytes -| self.journal_credit_progress_reserve_bytes;
     }
 
     pub fn setJournalCreditPolicy(self: *DocStore, capacity_bytes: u64, progress_reserve_bytes: u64) void {

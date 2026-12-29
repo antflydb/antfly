@@ -3819,10 +3819,10 @@ const StatementOwner = struct {
         _ = try self.statementLeaderTerm(request);
     }
 
-    // The public CREATE path reserves the default index name. Drive the
-    // same bounded reconciliation and proof as the metadata controller,
-    // committing every command through the elected Raft leader.
-    fn publishCatalogNames(self: *StatementOwner) !void {
+    // Public CREATE reserves index names. Ordinary writes also need a
+    // complete incoming FK directory to prove that no trigger work is due.
+    // Commit the controller's bounded reconciliation through the leader.
+    fn preparePublicCatalog(self: *StatementOwner) !void {
         const worker = @import("relation_reconciliation_worker.zig");
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         // Occupancy commands attest their own decoder floor. A statement
@@ -3836,7 +3836,8 @@ const StatementOwner = struct {
         for (0..128) |_| {
             try self.requireDecoder(.{});
             const work = try store.relationReconciliationWork(self.metadata_group_id);
-            if (@import("standalone_relation_reconciliation.zig").startupPublicationReady(work)) return;
+            if (work.foreign_key_backfill == null and
+                @import("standalone_relation_reconciliation.zig").startupPublicationReady(work)) return;
             const command = switch (try worker.plan(store, work, self.metadata_group_id, proof, false, platform_time.monotonicNs())) {
                 .idle => return error.CatalogOccupancyNotReady,
                 .scanning => continue,
@@ -16067,6 +16068,11 @@ const PublicDocumentScenario = struct {
             if (http.cfg.statement_install == null or http.cfg.statement_participant == null)
                 return error.PublicScenarioStatementTransportMissing;
         }
+        {
+            var owner = try StatementOwner.open(self.cluster());
+            defer owner.close();
+            try owner.preparePublicCatalog();
+        }
         try scenario(self);
         if (self.fixture.driver_failure) |err| return err;
     }
@@ -16095,6 +16101,13 @@ const PublicDocumentScenario = struct {
         defer alloc.free(body);
         var created = try client.createTable(self.fixture.data_api_uris[0], "docs", body);
         defer created.deinit(alloc);
+        // A committed CREATE can precede activation. Observe it below without
+        // resubmitting the mutation or accepting other committed outcomes.
+        switch (created.outcome) {
+            .applied => {},
+            .committed_visibility_pending => return,
+            else => return error.UnexpectedPublicCreateOutcome,
+        }
         var table = try std.json.parseFromSlice(struct { name: []const u8 }, alloc, created.body, .{ .ignore_unknown_fields = true });
         defer table.deinit();
         try std.testing.expectEqualStrings("docs", table.value.name);
@@ -16103,11 +16116,6 @@ const PublicDocumentScenario = struct {
     // Public CREATE waits for the timeline. Drive placement and activation
     // while the request is outstanding, as the production controllers do.
     fn createPublicRange(self: *PublicDocumentScenario, description: []const u8) !CreatedRange {
-        {
-            var owner = try StatementOwner.open(self.cluster());
-            defer owner.close();
-            try owner.publishCatalogNames();
-        }
         const io = self.fixture.sim.io();
         var task = try io.concurrent(submitPublicCreate, .{ self, description });
         defer if (task.any_future != null) task.cancel(io) catch {};
@@ -16145,6 +16153,16 @@ const PublicDocumentScenario = struct {
         _ = try self.awaitActivation(physical, range.table_id, range.group_id, 3);
         try task.await(io);
         try self.maintainAll();
+
+        var client = self.publicClient();
+        var observed = try client.fetchTable(self.fixture.data_api_uris[0], "docs");
+        defer observed.deinit(std.heap.page_allocator);
+        const Status = struct { name: []const u8, table_id: []const u8, statement_ready: bool };
+        var table = try std.json.parseFromSlice(Status, alloc, observed.body, .{ .ignore_unknown_fields = true });
+        defer table.deinit();
+        try std.testing.expectEqualStrings("docs", table.value.name);
+        try std.testing.expectEqual(range.table_id, try std.fmt.parseInt(u64, table.value.table_id, 10));
+        try std.testing.expect(table.value.statement_ready);
         return .{ .table_id = range.table_id, .group_id = range.group_id, .physical_name = try alloc.dupe(u8, physical) };
     }
 

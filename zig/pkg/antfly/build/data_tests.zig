@@ -525,7 +525,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "group state range scan keys-only cleanup pages do not materialize wide values",
         "ordered statement prepare seeds missing follower bounds and rejects mismatches",
         "shard state store persists split lifecycle and ownership",
-        "shard state store decodes legacy split acknowledgement layouts",
+        "shard state store requires explicit split acknowledgement attempts on disk and in snapshots",
         "shard state snapshot streams control spools within a fixed allocation budget",
         "shard state snapshot v4 requires native authority and projects only verified native rows",
         "shard state snapshot recovers the installed statement route after owner replacement",

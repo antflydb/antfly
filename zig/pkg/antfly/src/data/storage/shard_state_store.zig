@@ -158,45 +158,15 @@ pub const SplitAcknowledgement = struct {
     delta_sequence: u64,
 };
 
-const SplitAcknowledgementIdentity = struct {
-    transition_id: u64,
-    attempt_epoch: u64,
-    destination_group_id: u64,
-};
-
-fn decodeSplitAcknowledgement(raw: []const u8, identity: ?SplitAcknowledgementIdentity) !SplitAcknowledgement {
-    return switch (raw.len) {
-        16 => legacy: {
-            const expected = identity orelse return error.InvalidSplitAcknowledgement;
-            const destination_group_id = std.mem.readInt(u64, raw[0..8], .little);
-            if (destination_group_id != expected.destination_group_id) return error.InvalidSplitAcknowledgement;
-            break :legacy .{
-                .transition_id = expected.transition_id,
-                .attempt_epoch = expected.attempt_epoch,
-                .destination_group_id = destination_group_id,
-                .delta_sequence = std.mem.readInt(u64, raw[8..16], .little),
-            };
-        },
-        24 => legacy: {
-            const expected = identity orelse return error.InvalidSplitAcknowledgement;
-            const transition_id = std.mem.readInt(u64, raw[0..8], .little);
-            const destination_group_id = std.mem.readInt(u64, raw[8..16], .little);
-            if (transition_id != expected.transition_id or destination_group_id != expected.destination_group_id)
-                return error.InvalidSplitAcknowledgement;
-            break :legacy .{
-                .transition_id = transition_id,
-                .attempt_epoch = expected.attempt_epoch,
-                .destination_group_id = destination_group_id,
-                .delta_sequence = std.mem.readInt(u64, raw[16..24], .little),
-            };
-        },
-        32 => .{
-            .transition_id = std.mem.readInt(u64, raw[0..8], .little),
-            .attempt_epoch = std.mem.readInt(u64, raw[8..16], .little),
-            .destination_group_id = std.mem.readInt(u64, raw[16..24], .little),
-            .delta_sequence = std.mem.readInt(u64, raw[24..32], .little),
-        },
-        else => error.InvalidSplitAcknowledgement,
+// A receipt must name the exact attempt it acknowledged. Inferring a
+// missing epoch from the current transition can credit a later retry.
+fn decodeSplitAcknowledgement(raw: []const u8) !SplitAcknowledgement {
+    if (raw.len != 32) return error.InvalidSplitAcknowledgement;
+    return .{
+        .transition_id = std.mem.readInt(u64, raw[0..8], .little),
+        .attempt_epoch = std.mem.readInt(u64, raw[8..16], .little),
+        .destination_group_id = std.mem.readInt(u64, raw[16..24], .little),
+        .delta_sequence = std.mem.readInt(u64, raw[24..32], .little),
     };
 }
 
@@ -553,21 +523,7 @@ pub fn currentSplitAcknowledgementTxn(txn: *docstore.DocStore.Txn, alloc: std.me
         error.NotFound => return null,
         else => return err,
     };
-    if (raw.len == 32) return try decodeSplitAcknowledgement(raw, null);
-    const split_state = try currentSplitStateTxn(txn, alloc, group_id);
-    defer if (split_state) |state| freeSplitState(alloc, state);
-    const terminal = if (split_state == null) try currentSplitTerminalTxn(txn, alloc, group_id) else null;
-    defer if (terminal) |state| freeSplitTerminal(alloc, state);
-    const identity: ?SplitAcknowledgementIdentity = if (split_state) |state| .{
-        .transition_id = state.transition_id,
-        .attempt_epoch = state.attempt_epoch,
-        .destination_group_id = state.new_shard_id,
-    } else if (terminal) |state| .{
-        .transition_id = state.transition_id,
-        .attempt_epoch = state.attempt_epoch,
-        .destination_group_id = state.destination_group_id,
-    } else null;
-    return try decodeSplitAcknowledgement(raw, identity);
+    return try decodeSplitAcknowledgement(raw);
 }
 
 pub fn currentSplitTerminal(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitTerminal {
@@ -1534,10 +1490,15 @@ fn validateGroupStateSnapshotEntryBounds(
     defer if (terminal) |value| freeSplitTerminal(alloc, value);
     if (terminal_entry) |entry| terminal = decodeSplitTerminalAlloc(alloc, entry.value) catch return error.InvalidGroupStateSnapshot;
 
+    const acknowledgement = if (acknowledgement_entry) |entry|
+        decodeSplitAcknowledgement(entry.value) catch return error.InvalidGroupStateSnapshot
+    else
+        null;
+
     if (statement_seal) |frozen| {
         if (!statement_bound or !std.meta.eql(frozen.bounds, statement_bounds)) return error.InvalidGroupStateSnapshot;
         if (state) |active| {
-            const explicit = decodeSplitAcknowledgement((acknowledgement_entry orelse return error.InvalidGroupStateSnapshot).value, null) catch return error.InvalidGroupStateSnapshot;
+            const explicit = acknowledgement orelse return error.InvalidGroupStateSnapshot;
             const expected = splitCopyAtCut(group_id, active, byte_range.start, byte_range.end, statement_bounds, explicit, sequence orelse return error.InvalidGroupStateSnapshot) catch return error.InvalidGroupStateSnapshot;
             if (!std.meta.eql(frozen.copy, expected)) return error.InvalidGroupStateSnapshot;
         } else if (!std.mem.allEqual(u8, &frozen.copy, 0)) {
@@ -1549,20 +1510,6 @@ fn validateGroupStateSnapshotEntryBounds(
             if (!std.meta.eql(digest(byte_range.start, byte_range.end), frozen.bounds)) return error.InvalidGroupStateSnapshot;
         }
     }
-
-    const acknowledgement_identity: ?SplitAcknowledgementIdentity = if (state) |active| .{
-        .transition_id = active.transition_id,
-        .attempt_epoch = active.attempt_epoch,
-        .destination_group_id = active.new_shard_id,
-    } else if (terminal) |completed| .{
-        .transition_id = completed.transition_id,
-        .attempt_epoch = completed.attempt_epoch,
-        .destination_group_id = completed.destination_group_id,
-    } else null;
-    const acknowledgement = if (acknowledgement_entry) |entry|
-        decodeSplitAcknowledgement(entry.value, acknowledgement_identity) catch return error.InvalidGroupStateSnapshot
-    else
-        null;
 
     if (state) |active| {
         // PREPARE preserves the full range. START creates the delta
@@ -2436,7 +2383,7 @@ fn splitSealForRouteTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, g
     const ack = request.ack;
     try validateSplitIdentity(state, ack.transition_id, ack.attempt_epoch, ack.destination_group_id, null);
     // Legacy acknowledgments lack an independently recorded attempt.
-    const durable = try decodeSplitAcknowledgement(try txn.get(try groupSplitAcknowledgementKeyAlloc(a, group)), null);
+    const durable = try decodeSplitAcknowledgement(try txn.get(try groupSplitAcknowledgementKeyAlloc(a, group)));
     if (!std.meta.eql(ack, durable)) return error.ConflictingSplitTransition;
     const sequence = try txn.get(try groupSplitDeltaSeqKeyAlloc(a, group));
     if (sequence.len != 8 or std.mem.readInt(u64, sequence[0..8], .little) != ack.delta_sequence)
@@ -2554,8 +2501,7 @@ fn validateGroupControlEntry(alloc: std.mem.Allocator, group_id: u64, entry: App
             }
         },
         .delta_sequence => if (entry.value.len != 8) return error.InvalidGroupStateSnapshot,
-        .acknowledgement => if (entry.value.len != 16 and entry.value.len != 24 and entry.value.len != 32)
-            return error.InvalidGroupStateSnapshot,
+        .acknowledgement => if (entry.value.len != 32) return error.InvalidGroupStateSnapshot,
         .terminal => {
             const terminal = decodeSplitTerminalAlloc(alloc, entry.value) catch return error.InvalidGroupStateSnapshot;
             defer freeSplitTerminal(alloc, terminal);
@@ -5989,7 +5935,7 @@ test "shard state store persists split lifecycle and ownership" {
     try std.testing.expect(writes.items.len > 0);
 }
 
-test "shard state store decodes legacy split acknowledgement layouts" {
+test "shard state store requires explicit split acknowledgement attempts on disk and in snapshots" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/legacy-split-ack", .{tmp.sub_path});
@@ -6019,23 +5965,36 @@ test "shard state store decodes legacy split acknowledgement layouts" {
     var v1: [16]u8 = undefined;
     std.mem.writeInt(u64, v1[0..8], 72, .little);
     std.mem.writeInt(u64, v1[8..16], 0, .little);
-    try store.put(acknowledgement_key, &v1);
-    const decoded_v1 = (try currentSplitAcknowledgement(&store, std.testing.allocator, 71)) orelse
-        return error.MissingSplitAcknowledgement;
-    try std.testing.expectEqual(@as(u64, 71), decoded_v1.transition_id);
-    try std.testing.expectEqual(@as(u64, 3), decoded_v1.attempt_epoch);
-    try std.testing.expectEqual(@as(u64, 72), decoded_v1.destination_group_id);
-
     var v2: [24]u8 = undefined;
     std.mem.writeInt(u64, v2[0..8], 71, .little);
     std.mem.writeInt(u64, v2[8..16], 72, .little);
     std.mem.writeInt(u64, v2[16..24], 0, .little);
-    try store.put(acknowledgement_key, &v2);
-    const decoded_v2 = (try currentSplitAcknowledgement(&store, std.testing.allocator, 71)) orelse
-        return error.MissingSplitAcknowledgement;
-    try std.testing.expectEqual(@as(u64, 71), decoded_v2.transition_id);
-    try std.testing.expectEqual(@as(u64, 3), decoded_v2.attempt_epoch);
-    try std.testing.expectEqual(@as(u64, 72), decoded_v2.destination_group_id);
+    const a = std.testing.allocator;
+    for ([_][]const u8{ &v1, &v2 }) |incomplete| {
+        try store.put(acknowledgement_key, incomplete);
+        try std.testing.expectError(error.InvalidSplitAcknowledgement, currentSplitAcknowledgement(&store, a, 71));
+        const snapshot = try buildSnapshot(&store, a, 71);
+        defer a.free(snapshot);
+        try std.testing.expectError(error.InvalidGroupStateSnapshot, validateGroupStateSnapshotStream(a, 71, try GroupStateSnapshotStream.init(snapshot)));
+    }
+
+    var full: [32]u8 = undefined;
+    std.mem.writeInt(u64, full[0..8], 71, .little);
+    @memcpy(full[16..32], v1[0..]);
+    for ([_]u64{ 2, 3 }) |attempt| {
+        std.mem.writeInt(u64, full[8..16], attempt, .little);
+        try store.put(acknowledgement_key, &full);
+        const ack = (try currentSplitAcknowledgement(&store, a, 71)) orelse return error.MissingSplitAcknowledgement;
+        try std.testing.expectEqual(attempt, ack.attempt_epoch);
+        const snapshot = try buildSnapshot(&store, a, 71);
+        defer a.free(snapshot);
+        const stream = try GroupStateSnapshotStream.init(snapshot);
+        if (attempt == 3) {
+            try validateGroupStateSnapshotStream(a, 71, stream);
+        } else {
+            try std.testing.expectError(error.InvalidGroupStateSnapshot, validateGroupStateSnapshotStream(a, 71, stream));
+        }
+    }
 }
 
 test "shard state snapshot v4 requires native authority and projects only verified native rows" {

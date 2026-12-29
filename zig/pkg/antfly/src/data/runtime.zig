@@ -27642,6 +27642,9 @@ pub const DataServer = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
+        var phase: enum { decision, descriptor, barrier, binding, mounted, predecessor, proposal, installed, receipt, revalidate } = .decision;
+        errdefer if (trace_statement_rounds and phase != .barrier)
+            std.log.warn("statement successor deferred group={d} phase={s}", .{ group, @tagName(phase) });
         const delivery = try authority.load(a, table, table_id, group, expected, request);
         const decision = try ActivationControl.Split.Decision.read(a, delivery.decision);
         const prior = decision.prior;
@@ -27680,6 +27683,7 @@ pub const DataServer = struct {
         var view = snapshot.snapshot.value;
         var point_ranges = [_]@TypeOf(projected){projected};
         view.ranges = &point_ranges;
+        phase = .descriptor;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         var desc = try owner.loadDescriptorFromRoutingSnapshot(a, group, table, view);
         defer desc.deinit(a);
@@ -27688,11 +27692,13 @@ pub const DataServer = struct {
         const selected = for (plan.next.ranges) |range| {
             if (range.group == group) break range;
         } else return error.InvalidTimelineOwner;
+        phase = .barrier;
         const raft_cut = if (selected.quepaxa == null) try self.captureStatementProof(group, .init(deadline)) else null;
         const raft_apply = if (raft_cut != null) try self.readTransactionBarrier(group, deadline) else null;
         if (raft_apply) |sm| if (sm.kernel_owner_source != owner) return error.StorageKernelOwnerUnavailable;
         var verifier = owner.statementVerifier(group, table, desc, .init(deadline));
         verifier.split_io = if (self.write_source.backend_runtime) |runtime| runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else std.Options.debug_io;
+        phase = .binding;
         const binding = try verifier.statementBinding();
         if (!binding.namespace.eql(.{ .table_id = table_id, .shard_id = fence.route.identity_namespace.shard_id, .range_id = fence.route.identity_namespace.range_id })) return error.InvalidTimelineOwner;
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
@@ -27705,6 +27711,7 @@ pub const DataServer = struct {
             .expected = expected,
             .request = request,
         };
+        phase = .mounted;
         if (selected.quepaxa != null) {
             const shards = self.quepaxa_shards orelse return error.InvalidTimelineOwner;
             const host = try shards.successorReceiver(group, table, child);
@@ -27736,8 +27743,10 @@ pub const DataServer = struct {
         };
         _ = try plan.next.validateMountedRange(mounted);
         if (signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
+        phase = .predecessor;
         const previous = try storePriorTarget(a, store, group, &plan);
         if (!previous.installed) {
+            phase = .proposal;
             const protocol = @import("../common/data_raft_protocol.zig");
             const floor = if (plan.prior.usesQuePaxa() or plan.next.usesQuePaxa()) protocol.statement_version else protocol.statement_v1_batch_floor;
             const preflight = try self.preflightStatementFloor(a, group, .init(deadline), floor);
@@ -27756,10 +27765,13 @@ pub const DataServer = struct {
             try self.waitForLocalRaftBatchApply(token, local_deadline, &cancellation);
             if (try self.readTransactionBarrier(group, deadline) != apply) return error.NotLeader;
         }
+        phase = .installed;
         const record = try store.installedStatementRoute(a, group);
         defer record.deinit();
         if (!std.meta.eql(try record.value.target().admissionDigest(a), try target.admissionDigest(a))) return error.InvalidTimelineOwner;
+        phase = .receipt;
         const ack = try parents.recover(a, &plan, mounted, &record.value, verifier, signer, null);
+        phase = .revalidate;
         if (!std.meta.eql(placement, try self.statementPlacement(group, before, .init(deadline)) orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
         try request.ensureActive();
         if (authority == .local and try authority.local.svc.statementLeaderTerm(request) != authority.local.term) return error.NotLeader;

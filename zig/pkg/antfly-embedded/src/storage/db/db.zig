@@ -32535,7 +32535,7 @@ pub const DB = struct {
     /// Transition-only access to exact stored document bytes. An inactive
     /// interval may contain old split rows or an interrupted copy. It is
     /// readable here only under the receiver's durable staging descriptor.
-    fn openTimelineMergeRead(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, version_floor: ?u64) !docstore_mod.DocStore.Txn {
+    fn openTimelineMergeRead(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, version_floor: ?u64, capacity: ?*MergeReplay.Capacity) !docstore_mod.DocStore.Txn {
         try self.lockApplySharedForPortableRuntime();
         defer self.core.unlockApplyShared();
         var read = try self.core.store.beginReadTxn();
@@ -32548,6 +32548,10 @@ pub const DB = struct {
             if (!byteRangesEqual(try held.donorRange(active), range)) return error.KeyOutOfRange;
             if (version_floor) |expected| if (expected != held.version_floor) return error.MergeCopyFenced;
         } else if (version_floor != null) return error.MergeCopyFenced;
+        if (capacity) |limits| {
+            var replay = MergeReplay{ .db = self };
+            if (replay.forConsumers() != null) limits.* = .init(self);
+        }
         return read;
     }
 
@@ -32556,10 +32560,14 @@ pub const DB = struct {
     pub fn timelineMergeDigest(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, version_floor: ?u64, deadline_ns: u64) ![32]u8 {
         if (comptime storage_engine.enabled) return storage_engine.call("timelineMergeDigest", .{ self, alloc, group, range, version_floor, deadline_ns });
         if (monotonicTimeNs() >= deadline_ns) return error.DeadlineExceeded;
-        var txn = try self.openTimelineMergeRead(alloc, group, range, version_floor);
+        // Only the receiver (version_floor set) must replay this image.
+        var limits = MergeReplay.Capacity{};
+        const capacity = if (version_floor != null) &limits else null;
+        var txn = try self.openTimelineMergeRead(alloc, group, range, version_floor, capacity);
         defer txn.abort();
         var hash = @import("merge_contract.zig").CopyHasher.init();
-        try scanTimelineMergeRows(alloc, &txn, range, null, .{ .image = .{ .hasher = &hash, .deadline_ns = deadline_ns } });
+        try scanTimelineMergeRows(alloc, &txn, range, null, .{ .image = .{ .hasher = &hash, .deadline_ns = deadline_ns, .capacity = capacity } });
+        try limits.flush();
         if (monotonicTimeNs() >= deadline_ns) return error.DeadlineExceeded;
         return hash.final(version_floor orelse try timelineVersionFloor(&txn));
     }
@@ -32568,7 +32576,7 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("timelineMergeDocumentsPage", .{ self, alloc, group, range, after_key });
         if (after_key) |after| if (after.len == 0 or after.len > TimelineDocument.max_cursor_bytes or !range.contains(after))
             return error.InvalidMergePage;
-        var txn = try self.openTimelineMergeRead(alloc, group, range, null);
+        var txn = try self.openTimelineMergeRead(alloc, group, range, null, null);
         defer txn.abort();
         var rows = std.ArrayListUnmanaged(TimelineDocument).empty;
         errdefer {
@@ -86604,11 +86612,55 @@ const MergeReplay = struct {
         return self;
     }
 
+    const hints = [_]change_journal_mod.TargetHint{ .full_text, .sparse_vector, .dense_vector, .graph, .algebraic, .enrichment };
+
+    fn pageFull(count: usize, bytes: usize, next: usize) bool {
+        return count == TimelineDocument.max_rows or bytes +| next > TimelineDocument.max_bytes;
+    }
+
+    /// The successor reserves every page until its one atomic commit.
+    /// Check feasibility during the receiver's pre-decision digest, before
+    /// rollback becomes illegal. Never turn transient occupancy into a veto.
+    const Capacity = struct {
+        memory: u64 = std.math.maxInt(u64),
+        journal: u64 = std.math.maxInt(u64),
+        shared: bool = false,
+        count: usize = 0,
+        bytes: usize = 0,
+
+        fn init(db: *DB) Capacity {
+            const cap = if (db.async_context.resource_manager) |manager| manager.memoryHardLimitForSlice(.derived_backlog) else 0;
+            return .{
+                .memory = if (cap == 0) std.math.maxInt(u64) else cap,
+                .journal = db.core.store.replayCreditCapacity(),
+                .shared = db.core.store.sharedReplayLane(),
+            };
+        }
+
+        fn add(self: *Capacity, len: usize) !void {
+            if (pageFull(self.count, self.bytes, len)) try self.flush();
+            self.count += 1;
+            self.bytes += len;
+        }
+
+        fn flush(self: *Capacity) !void {
+            if (self.count == 0) return;
+            const size = change_journal_mod.changedDocumentsSize(self.count, self.bytes);
+            const retained = @import("derived/backlog_tracker.zig").Tracker.retainedCharge(size);
+            const credit = docstore_mod.replayCreditUpperBound(size, if (self.shared) 0 else size, hints.len);
+            if (retained > self.memory or credit > self.journal) return error.UnsupportedTimelineEffect;
+            self.memory -= retained;
+            self.journal -= credit;
+            self.count = 0;
+            self.bytes = 0;
+        }
+    };
+
     fn payloadFor(alloc: Allocator, sequence: u64, keys: []const []const u8) ![]u8 {
         return change_journal_mod.encodeRecord(alloc, .{
             .sequence = sequence,
             .changed_doc_keys = keys,
-            .target_hints = &.{ .full_text, .sparse_vector, .dense_vector, .graph, .algebraic, .enrichment },
+            .target_hints = &hints,
         });
     }
 
@@ -86671,7 +86723,7 @@ fn scanTimelineMergeRows(
     range: types.ByteRange,
     after_key: ?[]const u8,
     output: union(enum) {
-        image: struct { hasher: *@import("merge_contract.zig").CopyHasher, deadline_ns: u64 },
+        image: struct { hasher: *@import("merge_contract.zig").CopyHasher, deadline_ns: u64, capacity: ?*MergeReplay.Capacity },
         proof: struct { hasher: *@import("merge_contract.zig").CopyHasher, last: ?[]const u8, keys: ?*std.ArrayListUnmanaged([]const u8) },
         page: *std.ArrayListUnmanaged(TimelineDocument),
     },
@@ -86707,13 +86759,14 @@ fn scanTimelineMergeRows(
             .image => |image| {
                 if (monotonicTimeNs() >= image.deadline_ns) return error.DeadlineExceeded;
                 if (TimelineDocument.size(document, row.value) > TimelineDocument.max_row_bytes) return error.InvalidMergePage;
+                if (image.capacity) |limits| try limits.add(document.len);
                 image.hasher.document(document, row.value);
             },
             .proof => |proof| {
                 const last = proof.last orelse return error.InvalidTimelineBaseline;
                 if (reached_last) return error.InvalidTimelineBaseline;
                 if (proof.keys) |keys| {
-                    if (keys.items.len == TimelineDocument.max_rows or bytes +| document.len > TimelineDocument.max_bytes) {
+                    if (MergeReplay.pageFull(keys.items.len, bytes, document.len)) {
                         if (keys.items.len == 0) return error.InvalidMergePage;
                         return;
                     }
@@ -182544,14 +182597,21 @@ test "db ordered timeline merge charges both replay pages and recovers every don
             var sample = try db.executor.admitBacklogBytes(encoded.len);
             const charge = sample.retained_bytes;
             sample.cancel();
+            // The first page fits, but no amount of draining could admit both.
+            var limits = MergeReplay.Capacity{ .memory = charge };
+            for (keys) |key| try limits.add(key.len);
+            try std.testing.expectEqual(0, limits.memory);
+            try std.testing.expectError(error.UnsupportedTimelineEffect, limits.flush());
             var occupied = try resources.reserveImmediate(.derived_backlog, resources.availableAdmissionBytes(.derived_backlog) - charge);
             defer occupied.release();
+            try std.testing.expectEqual(f.proof, try db.timelineMergeDigest(a, f.context.receiver_group_id, f.donor, f.version_floor, std.math.maxInt(u64)));
             try std.testing.expectError(error.ResourceBudgetExceeded, db.checkOrderedTimelineSuccessor(entry, bounds, &parents, receiver));
             try std.testing.expectError(error.ResourceBudgetExceeded, db.applyOrderedTimelineSuccessor(entry, bounds, &parents, receiver));
         }
         {
             db.core.store.setJournalCreditPolicy(1, 0);
             defer db.core.store.setJournalCreditPolicy(std.math.maxInt(u64), 0);
+            try std.testing.expectError(error.UnsupportedTimelineEffect, db.timelineMergeDigest(a, f.context.receiver_group_id, f.donor, f.version_floor, std.math.maxInt(u64)));
             try std.testing.expectError(error.JournalCreditCapacityExceeded, db.checkOrderedTimelineSuccessor(entry, bounds, &parents, receiver));
             try std.testing.expectError(error.JournalCreditCapacityExceeded, db.applyOrderedTimelineSuccessor(entry, bounds, &parents, receiver));
         }

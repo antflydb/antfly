@@ -1075,8 +1075,10 @@ pub fn Replica(comptime voters: usize) type {
                 } else if (split_owner == null) return error.WrongReplicaPlacement;
             }
             if (split_owner) |split| {
+                // A private split always starts at an interior key. Once
+                // published, a later merge may extend it to the first key.
                 if (binding.split_binding == null or (successor != null and split.publication == null) or
-                    !std.mem.eql(u8, split.table_name, binding.table) or split.start_key.len == 0 or
+                    !std.mem.eql(u8, split.table_name, binding.table) or (split.publication == null and split.start_key.len == 0) or
                     (split.end_key.len != 0 and std.mem.order(u8, split.start_key, split.end_key) != .lt))
                     return error.WrongReplicaPlacement;
                 try split.identity.validate();
