@@ -268,8 +268,8 @@ def _merge_and_rejoin(
     shard_count = 3 if rollback else 2
     table = backups._exercise_online_document_merge(
         cluster,
-        request_headers=(
-            {"Authorization": session.headers["Authorization"]}
+        request_auth=(
+            ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
             if row_access is not None
             else None
         ),

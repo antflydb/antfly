@@ -13587,13 +13587,24 @@ for intermediate encrypted builds or qualify every signed proof family.
 
 #### Local encrypted replica recovery
 
-Run the 53-case recovery check from the repository root with the E2E
-Python environment and the CLI under test.
+For encrypted replica and secondary index recovery, build a stripped
+Debug CLI without local inference. These tests use supplied vectors and
+HTTP fixtures for embeddings. Keep the default model runtime for tests
+that exercise local models. Run from the repository root with the E2E
+Python environment installed.
 
 ```sh
+(cd zig && python3 tools/run_bounded_zig_build.py -- build antfly \
+  -Dlocal-inference=false -Dstrip=true -j1)
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus encrypted-replica-recovery --binary zig/zig-out/bin/antfly
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-secondary-index-recovery --binary zig/zig-out/bin/antfly
 ```
+
+Use `--list-cases` with either focus to inspect its current cases without
+starting voters. The runner fingerprints the binary and checks the volume
+evidence recorded by each case.
 
 The [lost-volume test](e2e/antfly/test_backup_restore.py)
 restores document and relational tables on fresh voters of the same
