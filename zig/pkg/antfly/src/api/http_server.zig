@@ -17601,11 +17601,6 @@ pub const ApiHttpServer = struct {
         retained_preparation: *?@import("antfly_local_sources").api_relational_integrity_commit.Prepared,
     ) !?distributed_txn.CommitOutcome {
         std.debug.assert(retained_preparation.* == null);
-        // A failover receipt lookup must not evaluate current defaults,
-        // triggers or constraints. Its dedicated port rechecks access and
-        // admits only a previously committed payload.
-        if (request.batch_identity) |identity| if (identity.receipt_only)
-            return self.commitPreparedPublicBatch(alloc, source, tables, sync_level, request);
         const integrity = @import("antfly_local_sources").api_relational_integrity_commit;
         var integrity_reads = @import("sql/execution/policy_integrity_reads.zig").Cache.init(self, request);
         defer integrity_reads.deinit();
@@ -17815,21 +17810,6 @@ pub const ApiHttpServer = struct {
         const profile_id = beginBatchPhaseProfile();
         if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=schema writes={d}", .{ id, req.writes.len });
         defer if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=return", .{id});
-        const receipt_only = if (request.batch_identity) |identity| identity.receipt_only else false;
-        if (!receipt_only) self.validateTableWritesAgainstSchemaWithContext(request, table_name, req.writes) catch |err| switch (err) {
-            error.InvalidBatchRequest => return error.InvalidBatchRequest,
-            error.RelationalCheckViolation => return error.RelationalCheckViolation,
-            error.TableNotFound => return error.NotFound,
-            error.Timeout, error.CatalogRoutingSnapshotTimeout, error.DeadlineExceeded => return error.DeadlineExceeded,
-            error.Cancelled, error.Canceled => return error.Canceled,
-            error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.ResourceTemporarilyUnavailable => return error.Unavailable,
-            else => {
-                if (@import("antfly_local_sources").schema_relational_expression_errors.isInvalidInput(err)) return error.InvalidBatchRequest;
-                std.log.err("public table batch schema validation failed table={s} err={}", .{ table_name, err });
-                request.noteBatchFailure(err);
-                return error.InternalFailure;
-            },
-        };
         comptime {
             std.debug.assert(@sizeOf(db_mod.types.BatchWrite) == @sizeOf(db_mod.types.TransactionWrite));
             std.debug.assert(@alignOf(db_mod.types.BatchWrite) == @alignOf(db_mod.types.TransactionWrite));
@@ -17852,15 +17832,47 @@ pub const ApiHttpServer = struct {
             .integrity_commands = req.integrity_commands,
             .relational_integrity_generation_set = req.relational_integrity_generation_set,
         }};
-        // Cancellation is safe before commit begins. Once commitBatch enters
-        // the transaction protocol, preserve its typed outcome instead of
-        // reporting cancellation for a write that may already be durable.
-        try ensureTableOperationActive(request);
         var retained_preparation: ?@import("antfly_local_sources").api_relational_integrity_commit.Prepared = null;
         defer if (retained_preparation) |*prepared| prepared.deinit();
-        db_mod.types.write_stall_trace.phase(stall_batch, "public_commit");
-        if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=commit", .{id});
-        const outcome = (self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation) catch |err| switch (err) {
+        const submitted: anyerror!?distributed_txn.CommitOutcome = submit: {
+            // A lost reply can outlive the schema that accepted the rows.
+            // Probe the original request under current access before running
+            // defaults, checks or triggers. Only an explicit miss can fall
+            // through, and never while HA admits receipt lookups alone.
+            if (request.batch_identity) |key| {
+                if (key.receipt_only)
+                    break :submit self.commitPreparedPublicBatch(alloc, source, &tables, req.sync_level, request);
+                if (self.cfg.deployment_mode == .standalone and key.windowed_incarnation == null and req.sync_level == .write) {
+                    var probe = request;
+                    probe.batch_identity.?.receipt_only = true;
+                    if (self.commitPreparedPublicBatch(alloc, source, &tables, req.sync_level, probe)) |outcome|
+                        break :submit outcome
+                    else |err| if (err != error.IdentifiedReceiptAbsent) break :submit err;
+                }
+            }
+            self.validateTableWritesAgainstSchemaWithContext(request, table_name, req.writes) catch |err| switch (err) {
+                error.InvalidBatchRequest => return error.InvalidBatchRequest,
+                error.RelationalCheckViolation => return error.RelationalCheckViolation,
+                error.TableNotFound => return error.NotFound,
+                error.Timeout, error.CatalogRoutingSnapshotTimeout, error.DeadlineExceeded => return error.DeadlineExceeded,
+                error.Cancelled, error.Canceled => return error.Canceled,
+                error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.ResourceTemporarilyUnavailable => return error.Unavailable,
+                else => {
+                    if (@import("antfly_local_sources").schema_relational_expression_errors.isInvalidInput(err)) return error.InvalidBatchRequest;
+                    std.log.err("public table batch schema validation failed table={s} err={}", .{ table_name, err });
+                    request.noteBatchFailure(err);
+                    return error.InternalFailure;
+                },
+            };
+            // Cancellation is safe before commit begins. Once commitBatch enters
+            // the transaction protocol, preserve its typed outcome instead of
+            // reporting cancellation for a write that may already be durable.
+            try ensureTableOperationActive(request);
+            db_mod.types.write_stall_trace.phase(stall_batch, "public_commit");
+            if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=commit", .{id});
+            break :submit self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation);
+        };
+        const outcome = (submitted catch |err| switch (err) {
             error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return error.GraphCycle,
             error.IdentifiedGraphIndexRemoved => return error.IdentifiedGraphIndexRemoved,
             error.GraphConstraintCapacity, error.TransactionPrepareAbortedGraphCapacity => return error.GraphConstraintCapacity,
@@ -17877,7 +17889,7 @@ pub const ApiHttpServer = struct {
             error.ForeignKeyParentMissing => return error.ForeignKeyParentMissing,
             error.ForeignKeyReferenced => return error.ForeignKeyReferenced,
             error.ForeignKeyMatchFullViolation => return error.ForeignKeyMatchFullViolation,
-            error.Forbidden => return error.Forbidden,
+            error.Forbidden, error.SqlTemporaryRelationNotOwned => return error.Forbidden,
             error.RequestConflict => return error.RequestConflict,
             error.IdentifiedReceiptAbsent => return error.IdentifiedReceiptAbsent,
             error.RequestExpired => return error.RequestExpired,
@@ -54094,7 +54106,14 @@ test "api http server routes table batches through the batch commit hook" {
         try server.tableApi(ctx).executeTableBatch(std.testing.allocator, "docs", req);
         ctx.batch_identity.?.id = 18;
         try std.testing.expectError(error.IdentifiedReceiptAbsent, server.tableApi(ctx).executeTableBatch(std.testing.allocator, "docs", req));
-        try std.testing.expectEqual(@as(usize, 2), writes.searches);
+        ctx.batch_identity.?.id = 17;
+        ctx.batch_identity.?.receipt_only = false;
+        try server.tableApi(ctx).executeTableBatch(std.testing.allocator, "docs", req);
+        const previous = server.cfg.auth_enabled;
+        server.cfg.auth_enabled = true;
+        defer server.cfg.auth_enabled = previous;
+        try std.testing.expectError(error.Forbidden, server.tableApi(ctx).executeTableBatch(std.testing.allocator, "docs", req));
+        try std.testing.expectEqual(@as(usize, 3), writes.searches);
         try std.testing.expectEqual(@as(usize, 0), writes.batch_commit_calls);
         try std.testing.expectEqual(@as(usize, 0), writes.transaction_calls);
         try std.testing.expectEqual(@as(usize, 0), writes.batch_calls);

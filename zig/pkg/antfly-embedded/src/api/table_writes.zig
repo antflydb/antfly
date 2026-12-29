@@ -1563,11 +1563,10 @@ pub fn identifyDocument(
     const rows = try identifiedDocument(tables, sync);
     if (identity.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
     const table = tables[0].table_name;
-    const bytes = try @import("batch_internal.zig").encodeIdentifiedRows(alloc, table, rows);
-    defer alloc.free(bytes);
+    const digest = try @import("batch_internal.zig").identifiedFingerprint(alloc, table, rows);
     return .{
         .rows = rows,
-        .receipt = try db_mod.types.ClientReceipt.init(table, identity.group, identity.id, db_mod.types.mutation_admission.fingerprintOf(bytes)),
+        .receipt = try db_mod.types.ClientReceipt.init(table, identity.group, identity.id, digest),
     };
 }
 

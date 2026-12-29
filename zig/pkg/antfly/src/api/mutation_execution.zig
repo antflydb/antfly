@@ -46,6 +46,7 @@ pub fn execute(
     if (key) |identity| if (identity.receipt_only) {
         if (identity.windowed_incarnation != null or server.cfg.deployment_mode != .standalone)
             return error.IdentifiedReceiptAbsent;
+        try local.api_relational_integrity_commit.authorizePrimaryMutations(context, server.cfg.auth_enabled, tables);
         if (server.source.vtable.system_catalog != null) {
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();

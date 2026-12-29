@@ -1503,11 +1503,23 @@ pub fn Peer(comptime Log: type) type {
         }
 
         pub fn chooseSlotBoundAtPrefixUntil(self: *Self, admission: AppliedPrefix, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize, deadline_awake_ns: ?u64) !u64 {
+            return self.choosePayloadAtPrefix(admission, nonce, bytes, random, max_rounds, deadline_awake_ns);
+        }
+
+        pub fn chooseWindowedAtPrefixUntil(self: *Self, admission: AppliedPrefix, key: WindowedKey, bytes: []const u8, random: std.Random, max_rounds: usize, deadline_awake_ns: ?u64) !u64 {
+            return self.choosePayloadAtPrefix(admission, key, bytes, random, max_rounds, deadline_awake_ns);
+        }
+
+        fn choosePayloadAtPrefix(self: *Self, admission: AppliedPrefix, key: anytype, bytes: []const u8, random: std.Random, max_rounds: usize, deadline_awake_ns: ?u64) !u64 {
             try self.validateProposalSize(bytes.len);
             const started = blk: {
                 const protection = try self.lockForProposal(admission, deadline_awake_ns);
                 defer self.unlockAfterMutation(protection);
-                break :blk try self.log.proposeSlotBoundAfter(admission.cut.index, nonce, bytes);
+                break :blk try switch (@TypeOf(key)) {
+                    WindowedKey => self.log.proposeWindowedAfter(admission.cut.index, key, bytes),
+                    u64 => self.log.proposeSlotBoundAfter(admission.cut.index, key, bytes),
+                    else => @compileError("unsupported prefix identity"),
+                };
             };
             return self.finishPayloadAfter(started, random, max_rounds);
         }

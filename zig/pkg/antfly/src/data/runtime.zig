@@ -35109,7 +35109,7 @@ pub const DataServer = struct {
         table: []const u8,
         incoming: antfly.db.types.BatchRequest,
         cancellation: antfly.db.types.CancellationToken,
-        submission: ?*antfly.db.types.mutation_admission.Submission,
+        key: ?@import("quepaxa_table.zig").RequestKey,
         authority: MountedAdmission,
     ) !void {
         // An inbox must first acquire destination work. All other context
@@ -35124,7 +35124,7 @@ pub const DataServer = struct {
         req.seed_report = null;
         if (req.transaction) |txn| {
             if (txn == .cleanup and authority != .recovery and
-                (authority != .forwarded_catalog or submission != null or req.sync_level != .write)) return error.ShardWorkChanged;
+                (authority != .forwarded_catalog or key != null or req.sync_level != .write)) return error.ShardWorkChanged;
         }
         if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
         try fence.validate();
@@ -35133,10 +35133,8 @@ pub const DataServer = struct {
         const timeline = fence.statement_timeline orelse return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const group = fence.route.group_id;
-        const client = if (submission) |operation|
-            try @import("statement_entry.zig").Identified.bind(alloc, group, table, req, operation)
-        else
-            null;
+        const identity = if (key) |operation| try operation.bind(alloc, group, table, req) else null;
+        const client = if (identity) |bound| bound.durable() else null;
         const now = owner.catalog.budget(null).nowNs();
         const recovery = if (authority == .recovery) authority.recovery else null;
         const allowance = if (recovery) |operation| operation.deadline -| platform_time.monotonicNs() else 5 * std.time.ns_per_s;
@@ -35220,13 +35218,13 @@ pub const DataServer = struct {
                 .descriptor = desc,
                 .fence = candidate,
                 .participant = participant,
-                .evidence = if (client) |key| .{ .client = key.receipt.key } else .decision,
+                .evidence = if (client) |operation| .{ .client = operation.receipt.key } else .decision,
                 .sql_predecessor = authority == .sql_predecessor,
                 .deadline_ns = budget.deadline,
                 .cancellation = cancellation,
             }, .{ .proof = input.before, .observed = .{ .progress = input.probe, .participant = input.participant } }, .{ .mutation = .{
                 .rows = req,
-                .client = client,
+                .client = identity,
                 .decision = if (input.decision) |*plan| plan else null,
                 .clock = .{
                     .physical = proposal_time,
@@ -35449,8 +35447,8 @@ pub const DataServer = struct {
         if (self.quepaxa_shards) |shards| switch (shards.route(fence.route.group_id)) {
             .mounted => |table_host| {
                 if (fence.statement_timeline != null) {
-                    if (identity.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
-                    return @import("statement_recovery.zig").mountedDelivery(self.submitMountedStatementBatch(table_host, alloc, fence, table_name, req, cancellation, submission orelse return error.InvalidRequestIdentity, .ordinary));
+                    const key = try @import("quepaxa_table.zig").RequestKey.routed(fence.route.group_id, identity, submission);
+                    return @import("statement_recovery.zig").mountedDelivery(self.submitMountedStatementBatch(table_host, alloc, fence, table_name, req, cancellation, key, .ordinary));
                 }
                 table_host.batchRoutedIdentity(alloc, fence, table_name, req, cancellation, identity, submission) catch |err| switch (err) {
                     error.TopologyChanged, error.StorageReadTemporarilyUnavailable, error.PreDispatchDecisionAdmissionUnavailable => {
@@ -36212,9 +36210,10 @@ pub const DataServer = struct {
                 };
                 if (authority == .catalog and authority.catalog.statement_timeline != null) {
                     const statement_fence = try Mounted.forwardedFence(authority, group_id, req, forwarding, bounded);
-                    if (request.batch_identity) |key| if (key.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
-                    if (request.batch_identity != null and request.batch_submission == null) return error.InvalidRequestIdentity;
-                    return Mounted.forwardedResult(self.submitMountedStatementBatch(table_host, alloc, statement_fence, table_name, req, request.cancellation, request.batch_submission, .forwarded_catalog));
+                    const key = if (request.batch_identity) |identity|
+                        try @import("quepaxa_table.zig").RequestKey.routed(group_id, identity, request.batch_submission)
+                    else if (request.batch_submission != null) return error.InvalidRequestIdentity else null;
+                    return Mounted.forwardedResult(self.submitMountedStatementBatch(table_host, alloc, statement_fence, table_name, req, request.cancellation, key, .forwarded_catalog));
                 }
                 if (authority == .transaction and req.transaction != null and request.batch_identity == null and req.restore_staging_scope == null) {
                     // The authenticated private 2PC lane may arrive without a

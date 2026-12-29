@@ -13035,9 +13035,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn residentObservationMatches(entry: *const Entry, descriptor: *const LoadedDescriptor) bool {
-        return !entry.retired and !entry.opened_for_historical_apply and
-            entry.generation == descriptor.generation and entry.identity.eql(descriptor.identity) and
-            std.meta.eql(entry.sql_persistence, descriptor.sql_persistence) and catalogMatches(entry, descriptor.view(), false);
+        return matchesServingOwner(entry, descriptor.view(), .none);
     }
 
     /// The registry mutex and a validated descriptor pin this entry. Borrowing
@@ -13584,10 +13582,26 @@ pub const ProvisionedKernelOwnerSource = struct {
         needs_index_catalog: bool,
         entry: ?db_types.OrderedApplyReceipt,
     ) !Lease {
+        return try self.admitApplyOwner(group_id, table_name, raw_descriptor, if (needs_index_catalog) .graph else .rows, entry) orelse
+            error.RaftApplyWriterUnavailable;
+    }
+
+    /// Only ordered apply may claim an owner or consume a terminal failure.
+    /// Refresh shares the same bounded queue and second admission check, but
+    /// must leave both for the original apply to observe after the refresh.
+    fn admitApplyOwner(
+        self: *ProvisionedKernelOwnerSource,
+        group_id: u64,
+        table_name: []const u8,
+        raw_descriptor: descriptor_contract.Descriptor,
+        purpose: enum { rows, graph, refresh },
+        entry: ?db_types.OrderedApplyReceipt,
+    ) !?Lease {
         // Native-local owners are never data-Raft participants, including
         // warm owners that happen to share this registry.
         if (raw_descriptor.sql_persistence != null) return error.SqlRelationOwnerChanged;
-        var physical = self.lookupApplyOwnerCatalog(group_id, raw_descriptor);
+        const needs_index_catalog = purpose != .rows;
+        var physical = if (purpose != .refresh) self.lookupApplyOwnerCatalog(group_id, raw_descriptor) else null;
         defer if (physical) |*projection| projection.deinit();
 
         const key: ApplyOpenKey = .{ .group_id = group_id, .table_name = table_name };
@@ -13604,30 +13618,33 @@ pub const ProvisionedKernelOwnerSource = struct {
                 if (!self.mutex.tryLock()) return error.RaftApplyWriterUnavailable;
                 defer self.mutex.unlock();
                 if (!self.canAcquireApplyLocked(group_id, table_name)) return error.RaftApplyWriterUnavailable;
-                const request = self.findApplyOpenLocked(key, entry);
-                if (self.takeApplyProjectionFailureLocked(request)) |failed| {
-                    claimed = failed;
-                    return failed.projection_failure.?;
-                }
-                // Let the control executor finish refreshing the serving
-                // catalog before the entry borrows a historical owner.
-                if (request) |queued| if (queued.refresh_serving_catalog) return error.RaftApplyWriterUnavailable;
-                if (self.tryAcquireWarmApplyLocked(group_id, table_name, raw_descriptor, if (physical) |cut| cut.bytes else null, graph)) |lease| {
-                    claimed = self.claimApplyOpenLocked(lease.entry, request);
-                    return lease;
+                if (purpose != .refresh) {
+                    const request = self.findApplyOpenLocked(key, entry);
+                    if (self.takeApplyProjectionFailureLocked(request)) |failed| {
+                        claimed = failed;
+                        return failed.projection_failure.?;
+                    }
+                    // Let the control executor finish refreshing the serving
+                    // catalog before the entry borrows a historical owner.
+                    if (request) |queued| if (queued.refresh_serving_catalog) return error.RaftApplyWriterUnavailable;
+                    if (self.tryAcquireWarmApplyLocked(group_id, table_name, raw_descriptor, if (physical) |cut| cut.bytes else null, graph)) |lease| {
+                        claimed = self.claimApplyOpenLocked(lease.entry, request);
+                        return lease;
+                    }
                 }
                 if (!self.canQueueApplyOpenLocked(key)) return error.RaftApplyWriterUnavailable;
                 if (pending) |prepared| {
                     self.queueApplyOpenLocked(prepared);
                     pending = null;
-                    return error.RaftApplyWriterUnavailable;
+                    return null;
                 }
             }
             pending = ApplyOpen.init(self.alloc, self.replica_root_dir, group_id, table_name, raw_descriptor) catch
                 return error.RaftApplyWriterUnavailable;
             pending.?.entry = entry;
             pending.?.prepare_graph_indexes = needs_index_catalog;
-            if (physical == null) physical = self.lookupApplyOwnerCatalog(group_id, raw_descriptor);
+            pending.?.refresh_serving_catalog = purpose == .refresh;
+            if (purpose != .refresh and physical == null) physical = self.lookupApplyOwnerCatalog(group_id, raw_descriptor);
         }
     }
 
@@ -13654,27 +13671,8 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     fn refreshApplyCatalog(self: *ProvisionedKernelOwnerSource, owner: *Entry, descriptor: descriptor_contract.Descriptor, position: db_types.OrderedApplyReceipt) void {
         owner.apply_handoff_until_ns.store(0, .release);
-        self.requestApplyCatalogRefresh(owner.group_id, owner.table_name, descriptor, position);
-    }
-
-    fn requestApplyCatalogRefresh(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: descriptor_contract.Descriptor, entry: db_types.OrderedApplyReceipt) void {
-        const key: ApplyOpenKey = .{ .group_id = group_id, .table_name = table_name };
-        if (!self.mutex.tryLock()) return;
-        const may_queue = self.canAcquireApplyLocked(group_id, table_name) and self.canQueueApplyOpenLocked(key);
-        self.mutex.unlock();
-        if (!may_queue) return;
-
-        const request = ApplyOpen.init(self.alloc, self.replica_root_dir, group_id, table_name, descriptor) catch return;
-        request.entry = entry;
-        request.prepare_graph_indexes = true;
-        request.refresh_serving_catalog = true;
-        var queued = false;
-        defer if (!queued) request.deinit(self.alloc);
-        if (!self.mutex.tryLock()) return;
-        defer self.mutex.unlock();
-        if (!self.canAcquireApplyLocked(group_id, table_name) or !self.canQueueApplyOpenLocked(key)) return;
-        self.queueApplyOpenLocked(request);
-        queued = true;
+        const borrowed = self.admitApplyOwner(owner.group_id, owner.table_name, descriptor, .refresh, position) catch return;
+        std.debug.assert(borrowed == null);
     }
 
     fn queueApplyOpenLocked(self: *ProvisionedKernelOwnerSource, request: *ApplyOpen) void {
@@ -22621,6 +22619,19 @@ test "source owner observations require current catalog and physical identity" {
     try std.testing.expect(!Source.residentObservationMatches(&entry, &descriptor));
     entry.opened_for_historical_apply = false;
     try std.testing.expect(Source.residentObservationMatches(&entry, &descriptor));
+    descriptor.initial_child_bootstrap_json = @constCast("other");
+    try std.testing.expect(!Source.residentObservationMatches(&entry, &descriptor));
+    descriptor.initial_child_bootstrap_json = @constCast("");
+    descriptor.restore = .{ .backup_id = "backup", .location = "local", .snapshot_path = "snapshot", .artifact_sha256 = "sha" };
+    try std.testing.expect(!Source.residentObservationMatches(&entry, &descriptor));
+    entry.restore = descriptor.restore;
+    try std.testing.expect(Source.residentObservationMatches(&entry, &descriptor));
+    descriptor.restore = null;
+    try std.testing.expect(Source.residentObservationMatches(&entry, &descriptor));
+    entry.restore = null;
+    entry.closing = true;
+    try std.testing.expect(!Source.residentObservationMatches(&entry, &descriptor));
+    entry.closing = false;
     descriptor.generation += 1;
     try std.testing.expect(!Source.residentObservationMatches(&entry, &descriptor));
     descriptor.generation = entry.generation;

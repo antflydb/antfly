@@ -4596,7 +4596,9 @@ pub const ApiHttpClient = struct {
                 return error.RaftBatchWriteOutcomeUnknown;
         }
         if (resp.status != 201) {
-            const outcome = resp.header(internal_batch_forwarding.outcome_header);
+            if (identity != null and resp.header(internal_batch_forwarding.claim_header) != null)
+                return error.RaftBatchWriteOutcomeUnknown;
+            const outcome = resp.singleHeader(internal_batch_forwarding.outcome_header) catch return error.RaftBatchWriteOutcomeUnknown;
             if (resp.status == 202) {
                 const outcome_body = std.mem.trim(u8, resp.body, " \t\r\n");
                 if ((outcome != null and std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_committed_repair_required_v1)) or
@@ -4616,7 +4618,6 @@ pub const ApiHttpClient = struct {
                     if (std.mem.eql(u8, resp.body, "RequestConflict")) return error.RequestConflict;
                     if (std.mem.eql(u8, resp.body, "GraphConstraintNotReady")) return error.GraphConstraintNotReady;
                     if (windowed == null and identity.?.submission != null) {
-                        if (resp.header(internal_batch_forwarding.claim_header) != null) return error.RaftBatchWriteOutcomeUnknown;
                         inline for (.{ error.IntentConflict, error.VersionConflict }) |reason| {
                             if (std.mem.eql(u8, resp.body, @errorName(reason))) return reason;
                         }
@@ -4665,7 +4666,9 @@ pub const ApiHttpClient = struct {
                         return error.RaftBatchWriteOutcomeUnknown;
                     return error.OnlineMergeArtifactCatalogUncoordinated;
                 }
-                return remoteGroupConflictError(resp.body);
+                const conflict = remoteGroupConflictError(resp.body);
+                if (forwarding != null and conflict == error.UnexpectedHttpStatus) return error.RaftBatchWriteOutcomeUnknown;
+                return conflict;
             }
             if (resp.status == 429 and outcome == null and std.mem.eql(u8, std.mem.trim(u8, resp.body, " \t\r\n"), "HistoryFull"))
                 return error.HistoryFull;
@@ -4697,8 +4700,8 @@ pub const ApiHttpClient = struct {
                 }
                 return error.RaftBatchWriteOutcomeUnknown;
             }
-            const preview = resp.body[0..@min(resp.body.len, 256)];
-            std.log.warn("internal group batch returned unexpected status={} uri={s} body={s}", .{ resp.status, uri, preview });
+            std.log.warn("internal group batch returned unexpected status={} group_id={}", .{ resp.status, group_id });
+            if (forwarding != null) return error.RaftBatchWriteOutcomeUnknown;
             return error.UnexpectedHttpStatus;
         }
         if (identity != null and resp.header(internal_batch_forwarding.outcome_header) != null)

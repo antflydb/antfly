@@ -34,7 +34,7 @@ import requests
 import test_backup_restore as distributed
 import test_standby as ha
 from helpers import wait_until
-from replication_recovery_workload import withhold_batch_reply
+from replication_recovery_workload import RECOVERY_SCHEMA, withhold_batch_reply
 
 pytestmark = pytest.mark.e2e_resource("antfly_process")
 all_backends = pytest.mark.parametrize(
@@ -305,6 +305,43 @@ def test_identified_increment_survives_lost_reply_and_restart(replication_backen
     assert backend.lookup("source", mounting=True) == before_restart
     _assert_replay(backend, "lost", lost, {"counter": 2})
     _assert_replay(backend, "acknowledged", first, {"counter": 2})
+
+
+@pytest.mark.parametrize("replication_backend", ["standalone"], indirect=True)
+def test_identified_insert_replays_after_schema_change(replication_backend):
+    backend = replication_backend
+    original = {"sync_level": "write", "inserts": {"source": {"title": 1}}}
+    lost = backend.batch(original, key="before", lose_reply=True)
+    assert lost.status_code == 201, lost.text
+    assert backend.lookup("source")[0] == {"title": 1}
+
+    # Only the historical request violates the new schema.
+    current = {"title": "current"}
+    backend.seed({"source": current})
+    url = f"{backend.api_url}/tables/{backend.table}"
+    schema = {**RECOVERY_SCHEMA, "enforce_types": True}
+    updated = backend.session.put(url + "/schema", json=schema, timeout=30)
+    assert updated.status_code == 200, updated.text
+    version = updated.json()["schema"]["version"]
+
+    def migrated():
+        info = _get(backend.session, url).json()
+        return info["schema"]["version"] == version and not info.get("migration")
+
+    assert wait_until(migrated, timeout_s=120, interval_s=0.2)
+    before = backend.lookup("source")
+    assert before[0] == current
+    replay = backend.batch(original, key="before")
+    assert replay.status_code == 201, replay.text
+    assert replay.content == lost.content
+    assert backend.lookup("source") == before
+
+    changed = {"sync_level": "write", "inserts": {"source": {"title": 2}}}
+    _assert_payload_conflict(backend.batch(changed, key="before"))
+    fresh = backend.batch(original, key="fresh")
+    assert fresh.status_code == 400, fresh.text
+    assert fresh.text == "invalid batch request"
+    assert backend.lookup("source") == before
 
 
 class _ConcurrentBatch:

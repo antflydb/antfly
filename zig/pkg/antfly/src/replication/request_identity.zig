@@ -39,25 +39,38 @@ pub fn fromAdmitted(batch: []const u8) !?Digest {
 /// fingerprint remains first for log receipt lookup. Applying replicas
 /// need no side channel to record the exact client identity with the rows.
 pub const Statement = struct {
-    id: u128,
+    // A windowed identity is already scoped to the quorum log's
+    // incarnation and retry window. It must never become a client marker.
+    id: ?u128,
     fingerprint: Digest,
     fields: []const u8,
 
+    const window = "\"statement_windowed\":true,";
     const member = "\"statement_request_id\":\"";
 
     pub fn decode(bytes: []const u8) !?Statement {
         const fingerprint = try fromAdmitted(bytes) orelse return null;
         const tail = bytes[field.len + 2 * @sizeOf(Digest) + suffix.len ..];
+        if (!std.mem.eql(u8, bytes[field.len..][0..64], &std.fmt.bytesToHex(fingerprint, .lower)))
+            return error.InvalidReplicatedBatch;
+        if (std.mem.startsWith(u8, tail, window)) {
+            if (tail.len <= window.len) return error.InvalidReplicatedBatch;
+            return .{ .id = null, .fingerprint = fingerprint, .fields = tail[window.len..] };
+        }
         const end = member.len + 32;
         if (tail.len <= end + suffix.len or !std.mem.startsWith(u8, tail, member) or
             !std.mem.startsWith(u8, tail[end..], suffix)) return error.InvalidReplicatedBatch;
         var buf: [16]u8 = undefined;
         _ = std.fmt.hexToBytes(&buf, tail[member.len..end]) catch return error.InvalidReplicatedBatch;
         const id = std.mem.readInt(u128, &buf, .big);
-        if (id == 0 or !std.mem.eql(u8, tail[member.len..end], &std.fmt.bytesToHex(buf, .lower)) or
-            !std.mem.eql(u8, bytes[field.len..][0..64], &std.fmt.bytesToHex(fingerprint, .lower)))
+        if (id == 0 or !std.mem.eql(u8, tail[member.len..end], &std.fmt.bytesToHex(buf, .lower)))
             return error.InvalidReplicatedBatch;
         return .{ .id = id, .fingerprint = fingerprint, .fields = tail[end + suffix.len ..] };
+    }
+
+    pub fn encodeWindowed(a: std.mem.Allocator, fingerprint: Digest, batch: []const u8) ![]u8 {
+        if (batch.len < 2 or batch[0] != '{' or batch[batch.len - 1] != '}') return error.InvalidReplicatedBatch;
+        return std.mem.concat(a, u8, &.{ field, &std.fmt.bytesToHex(fingerprint, .lower), suffix, window, batch[1..] });
     }
 
     pub fn encode(a: std.mem.Allocator, id: u128, fingerprint: Digest, batch: []const u8) ![]u8 {

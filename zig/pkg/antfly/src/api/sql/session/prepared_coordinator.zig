@@ -1525,12 +1525,10 @@ fn rejectReservationAt(source: *Registry, a: A, routing: *const @import("../../t
 }
 
 fn identifiedGraphRequest(a: A, table: []const u8, batch: local.storage_db_types.BatchRequest, key: local.api_operation.ShardWriteIdentity) !registry.GraphRequest {
-    const bytes = try @import("../../../data/raft_batch.zig").encodeIdentifiedRows(a, table, batch);
-    defer a.free(bytes);
     return .{
         .shard_group = key.group,
         .request_id = key.id,
-        .fingerprint = @import("../../../replication/request_identity.zig").digest(bytes),
+        .fingerprint = try local.api_internal_batch.identifiedFingerprint(a, table, batch),
     };
 }
 

@@ -5938,7 +5938,7 @@ const QuePaxaWorkHandoff = struct {
         return .{ .mutation = .{
             .rows = rows,
             .clock = .{ .lineage = read.fence.statement_timeline.?.lineage, .physical = 1234 },
-            .client = key,
+            .client = .{ .command = key },
         } };
     }
 
@@ -6859,7 +6859,7 @@ const QuePaxaWorkHandoff = struct {
                 const history = rejected_cut.observed.progress.client_history;
                 try std.testing.expect(history == .rejected);
                 try std.testing.expectEqual(.intent_conflict, history.rejected.reason);
-                try std.testing.expectEqualDeep(receipt_action.mutation.client.?.receipt.digest, history.rejected.fingerprint);
+                try std.testing.expectEqualDeep(receipt_action.mutation.client.?.command.receipt.digest, history.rejected.fingerprint);
 
                 tables[0].routing_has_dag = true;
                 defer tables[0].routing_has_dag = false;

@@ -2189,13 +2189,10 @@ pub const Identified = struct {
     receipt: local.storage_db_types.ClientReceipt,
 
     pub fn bind(a: std.mem.Allocator, group: u64, table: []const u8, rows: Request, submission: *mutation.Submission) !Identified {
-        if (submission.result != null or rows.sync_level != .write or !rows.hasOnlyOrdinaryDocumentEffects())
-            return error.IdentifiedBatchUnsupported;
-        const canonical = try control_batch.encodeIdentifiedRows(a, table, rows);
-        defer a.free(canonical);
+        if (submission.result != null) return error.InvalidRequestIdentity;
         return .{
             .submission = submission,
-            .receipt = try local.storage_db_types.ClientReceipt.init(table, group, submission.id, mutation.fingerprintOf(canonical)),
+            .receipt = try local.storage_db_types.ClientReceipt.init(table, group, submission.id, try batch.identifiedFingerprint(a, table, rows)),
         };
     }
 
@@ -2295,7 +2292,7 @@ pub fn looksLikeEntry(bytes: []const u8) bool {
     if (sourceControl(bytes) or sealAction(bytes) != null or isMergeCopy(bytes)) return true;
     const tagged = request_identity.Statement.decode(bytes) catch return false;
     const data = if (tagged) |identity| identity.fields else if (bytes.len > 0 and bytes[0] == '{') bytes[1..] else return false;
-    if (tagged != null and std.mem.startsWith(u8, data, GraphClaim.prefix)) return true;
+    if (tagged != null and std.mem.startsWith(u8, data, GraphClaim.prefix)) return tagged.?.id != null;
     const prefix = "\"table\":\"";
     if (!std.mem.startsWith(u8, data, prefix)) return false;
     // At most six encoded bytes per byte of a validated table name.
@@ -2327,13 +2324,14 @@ pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
         defer a.free(plain);
         const claim = std.mem.startsWith(u8, identity.fields, GraphClaim.prefix);
         var owned = if (claim)
-            try GraphClaim.open(a, target, identity.id, bytes, plain)
+            try GraphClaim.open(a, target, identity.id orelse return error.InvalidReplicatedBatch, bytes, plain)
         else
             try decodeCommand(a, target, plain);
         errdefer owned.deinit(a);
         if (!claim and (owned.rows == null or owned.participant_body != null or owned.source != null or
             visibility.ArtifactEffect.isControl(owned.rows.?.req))) return error.InvalidReplicatedBatch;
-        owned.client_receipt = try local.storage_db_types.ClientReceipt.init(target.table, target.fence.route.group_id, identity.id, identity.fingerprint);
+        if (identity.id) |id|
+            owned.client_receipt = try local.storage_db_types.ClientReceipt.init(target.table, target.fence.route.group_id, id, identity.fingerprint);
         return owned;
     }
     if (std.mem.startsWith(u8, bytes, "{" ++ GraphClaim.prefix)) return error.InvalidReplicatedBatch;
@@ -3481,6 +3479,18 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, mixed_graph));
         try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, close, graph));
     }
+    {
+        const windowed = try identities.Statement.encodeWindowed(a, @splat(7), encoded);
+        defer a.free(windowed);
+        try std.testing.expect(looksLikeEntry(windowed));
+        try std.testing.expectEqualDeep(@as([32]u8, @splat(7)), (try identities.fromAdmitted(windowed)).?);
+        var recovered = try decode(a, target, windowed);
+        defer recovered.deinit(a);
+        try std.testing.expect(recovered.rows != null and recovered.client_receipt == null);
+        const nested_window = try identities.Statement.encodeWindowed(a, @splat(7), windowed);
+        defer a.free(nested_window);
+        try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, nested_window));
+    }
     const tagged = try identities.Statement.encode(a, 55, @splat(7), encoded);
     defer a.free(tagged);
     try std.testing.expect(looksLikeEntry(tagged));
@@ -3515,6 +3525,9 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         defer a.free(invalid);
         try std.testing.expectError(error.InvalidShardWorkClaim, decode(a, target, invalid));
     }
+    const windowed_close = try identities.Statement.encodeWindowed(a, @splat(7), plain_close);
+    defer a.free(windowed_close);
+    try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, windowed_close));
     const tagged_close = try identities.Statement.encode(a, 55, @splat(8), plain_close);
     defer a.free(tagged_close);
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, tagged_close));

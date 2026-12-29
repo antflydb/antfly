@@ -2632,6 +2632,14 @@ pub fn requiresDocumentVersionsEnvelope(req: db_types.BatchRequest) bool {
     return false;
 }
 
+pub fn identifiedFingerprint(alloc: std.mem.Allocator, table: []const u8, rows: db_types.BatchRequest) !db_types.mutation_admission.Digest {
+    if (rows.sync_level != .write or !rows.hasOnlyOrdinaryDocumentEffects())
+        return error.IdentifiedBatchUnsupported;
+    const bytes = try encodeIdentifiedRows(alloc, table, rows);
+    defer alloc.free(bytes);
+    return db_types.mutation_admission.fingerprintOf(bytes);
+}
+
 /// Canonical client bytes precede all backend preparation. Keep the outer
 /// field order and decimal tokens stable across storage and consensus modes.
 pub fn encodeIdentifiedRows(alloc: std.mem.Allocator, table: []const u8, incoming: db_types.BatchRequest) ![]u8 {

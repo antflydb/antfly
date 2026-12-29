@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Recover a lost public batch reply after synchronous standby promotion."""
+"""Verify identified batch receipts across synchronous standby outages and promotion."""
 
 import pytest
 import requests
@@ -34,6 +34,111 @@ def _increment(amount):
             }
         ],
     }
+
+
+def _submit(node, table, identity, payload):
+    return node._request(
+        "POST",
+        f"{node.url}{standby_tests.DB_API_ROOT}/tables/{table}/batch",
+        headers=identity,
+        json=payload,
+        timeout=30,
+    )
+
+
+def test_standby_identified_receipts_track_independent_acknowledgements(ha_cluster):
+    table = "ha_independent_receipts"
+    standby_tests._bootstrap_table_standby(ha_cluster, table)
+    primary, standby = ha_cluster.primary, ha_cluster.standby
+    group = primary.shard_id
+    assert group is not None
+    first = {"Idempotency-Key": f"{group}:seed"}
+    second = {"Idempotency-Key": f"{group}:increment"}
+    seed = {"sync_level": "write", "inserts": {"doc:counter": {"counter": 0}}}
+    increment = _increment(1)
+    seeded = {"status": "committed", "inserted": 1, "deleted": 0, "transformed": 0}
+    advanced = {"status": "committed", "inserted": 0, "deleted": 0, "transformed": 1}
+
+    def committed(response, expected):
+        assert response.status_code == 201, response.text
+        assert response.json() == expected
+
+    def pending(response):
+        assert response.status_code == 503, response.text
+        assert response.text == (
+            "write committed locally; standby durability acknowledgment pending"
+        )
+
+    def counter_version():
+        path = standby_tests.lookup_key_path(table, "doc:counter")
+        response = primary._request(
+            "GET",
+            f"{primary.url}{standby_tests.DB_API_ROOT}{path}",
+            params={"consistency": "read_index"},
+            timeout=10,
+        )
+        assert primary._check(response) == {"counter": 1}
+        return response.headers["X-Antfly-Version"]
+
+    def gate(lsn):
+        return primary.admin_post(
+            "/commit/check",
+            {
+                "target_lsn": lsn,
+                "sync_policy": standby_tests._sync_policy("remote_apply"),
+            },
+        )["gate"]
+
+    # Establish A's completed receipt even if its first reply missed the
+    # synchronous acknowledgement deadline. Do not replay until both sides agree.
+    original = _submit(primary, table, first, seed)
+    first_lsn, _ = standby_tests._wait_for_batch_durability(ha_cluster, original)
+    if original.status_code == 201:
+        committed(original, seeded)
+    else:
+        pending(original)
+    assert gate(first_lsn)["action"] == "acknowledge"
+    committed(_submit(primary, table, first, seed), seeded)
+    assert standby_tests._primary_lsn(ha_cluster) == first_lsn
+
+    # Keep the original primary and its append permission. Only remote
+    # application is withheld, so B must commit locally before returning 503.
+    standby.stop()
+    pending(_submit(primary, table, second, increment))
+    second_lsn = standby_tests._primary_lsn(ha_cluster)
+    assert second_lsn > first_lsn
+    version = counter_version()
+
+    for restart in (False, True):
+        if restart:
+            primary.restart()
+        blocked = gate(second_lsn)
+        assert blocked["action"] == "wait_for_standby", blocked
+        assert blocked["durability"]["status"] == "would_block", blocked
+        # A must remain independently replayable. An accidental re-execution
+        # of A would reset B's counter, and a second B would increment it.
+        committed(_submit(primary, table, first, seed), seeded)
+        assert counter_version() == version
+        pending(_submit(primary, table, second, increment))
+        assert counter_version() == version
+        assert standby_tests._primary_lsn(ha_cluster) == second_lsn
+
+    standby.start()
+    standby_tests._wait_for_standby_applied(
+        ha_cluster, second_lsn, require_live_replication=True
+    )
+    standby_tests._wait_for_primary_slot_applied(
+        ha_cluster, standby.slot_name, second_lsn
+    )
+    assert gate(second_lsn)["action"] == "acknowledge"
+    assert standby_tests._wait_for_standby_lookup(ha_cluster, table, "doc:counter") == {
+        "counter": 1
+    }
+    committed(_submit(primary, table, second, increment), advanced)
+    assert counter_version() == version
+    committed(_submit(primary, table, first, seed), seeded)
+    assert counter_version() == version
+    assert standby_tests._primary_lsn(ha_cluster) == second_lsn
 
 
 def test_standby_promotion_recovers_lost_identified_increment_reply(ha_cluster):
@@ -92,18 +197,9 @@ def test_standby_promotion_recovers_lost_identified_increment_reply(ha_cluster):
     assert promotion["switch_lsn"] == lsn + 1
     standby_tests._wait_for_promoted_primary_missing_lookup(ha_cluster, table, "absent")
 
-    def submit(node, identity, payload):
-        return node._request(
-            "POST",
-            f"{node.url}{standby_tests.DB_API_ROOT}/tables/{table}/batch",
-            headers=identity,
-            json=payload,
-            timeout=30,
-        )
-
     # A former primary must reject even a matching local receipt.
     for identity in (headers, fresh):
-        rejected = submit(primary, identity, batch)
+        rejected = _submit(primary, table, identity, batch)
         assert rejected.status_code == 409, rejected.text
         assert rejected.text == "fenced primary rejects writes"
     assert primary.lookup_key(table, "doc:counter", consistency="stale") == {
@@ -113,21 +209,21 @@ def test_standby_promotion_recovers_lost_identified_increment_reply(ha_cluster):
 
     before = standby.admin_get("/primary/status")["snapshot"]["current_lsn"]
     assert before == promotion["switch_lsn"]
-    replay = submit(standby, headers, batch)
+    replay = _submit(standby, table, headers, batch)
     assert replay.status_code == 201, replay.text
     assert replay.json() == expected
     assert standby.lookup_key(table, "doc:counter") == {"counter": 1}
-    collision = submit(standby, headers, _increment(8))
+    collision = _submit(standby, table, headers, _increment(8))
     assert collision.status_code == 409, collision.text
     assert collision.text == "Idempotency-Key was already used for a different batch"
 
     # The promoted node can recover receipts, but lacks a replacement
     # synchronous standby and cannot append an unseen mutation.
-    blocked = submit(standby, fresh, batch)
+    blocked = _submit(standby, table, fresh, batch)
     assert blocked.status_code == 503, blocked.text
     assert blocked.json()["code"] == "ha_mutation_not_replicated"
     assert blocked.json()["surface"] == "document_batch"
-    again = submit(standby, headers, batch)
+    again = _submit(standby, table, headers, batch)
     assert again.status_code == 201, again.text
     assert again.json() == replay.json()
     assert standby.lookup_key(table, "doc:counter") == {"counter": 1}
