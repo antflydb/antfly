@@ -8157,6 +8157,7 @@ extern "C" __global__ void __launch_bounds__(256) antfly_decode_attention_f16_pa
     const unsigned int begin = max(chunk * 128u, lo);
     const unsigned int end = min((chunk + 1u) * 128u, kv_len);
     const unsigned int n = end > begin ? end - begin : 0u;
+    if (n == 0u) return;
     for (unsigned int e = tid; e < hg * hd; e += 256u) { sq[e] = q[h0 * hd + e]; }
     __syncthreads();
     { const unsigned int lane = tid & 31u; const unsigned int warp = tid >> 5;
@@ -8294,24 +8295,27 @@ extern "C" __global__ void __launch_bounds__(256) antfly_decode_attention_f16_pa
 }
 // tile-codegen:end attention.decode_shared_cuda.0 family
 // tile-codegen:begin attention.decode_shared_cuda.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void __launch_bounds__(256) antfly_decode_attention_f16_combine(const float *__restrict__ scratch, float *out, AntflyDecodeParams p) {
+extern "C" __global__ void __launch_bounds__(256) antfly_decode_attention_f16_combine(const float *__restrict__ scratch, float *out, const unsigned int *__restrict__ steps, AntflyDecodeParams p) {
     __shared__ float cm[1024];
     __shared__ float cs[1024];
     const unsigned int h = blockIdx.y, tid = threadIdx.x;
     const unsigned int hd = p.head_dim;
     const unsigned int base = h * p.chunks * (p.head_dim + 2u);
-    for (unsigned int c = tid; c < p.chunks; c += 256u) { cm[c] = scratch[base + c * (hd + 2u) + hd]; cs[c] = scratch[base + c * (hd + 2u) + hd + 1u]; }
+    const unsigned int kv_len = p.device_len != 0u ? steps[2] : p.kv_len;
+    const unsigned int lo = (p.window != 0u && kv_len > p.window) ? kv_len - p.window : 0u;
+    const unsigned int first = lo / 128u, last = min(p.chunks, (kv_len + 128u - 1u) / 128u);
+    for (unsigned int c = first + tid; c < last; c += 256u) { cm[c] = scratch[base + c * (hd + 2u) + hd]; cs[c] = scratch[base + c * (hd + 2u) + hd + 1u]; }
     __syncthreads();
     float big = (-0x1.fffffep+127f);
-    for (unsigned int c = 0u; c < p.chunks; ++c) { big = fmaxf(big, cm[c]); }
+    for (unsigned int c = first; c < last; ++c) { big = fmaxf(big, cm[c]); }
     __syncthreads();
-    for (unsigned int c = tid; c < p.chunks; c += 256u) { cm[c] = antfly_dw_exp(__fsub_rn(cm[c], big)); }
+    for (unsigned int c = first + tid; c < last; c += 256u) { cm[c] = antfly_dw_exp(__fsub_rn(cm[c], big)); }
     __syncthreads();
     float total = 0.0f;
-    for (unsigned int c = 0u; c < p.chunks; ++c) { total = __fmaf_rn(cs[c], cm[c], total); }
+    for (unsigned int c = first; c < last; ++c) { total = __fmaf_rn(cs[c], cm[c], total); }
     for (unsigned int e = tid; e < hd; e += 256u) {
         float value = 0.0f;
-        for (unsigned int c = 0u; c < p.chunks; ++c) { value = __fmaf_rn(scratch[base + c * (hd + 2u) + e], cm[c], value); }
+        for (unsigned int c = first; c < last; ++c) { value = __fmaf_rn(scratch[base + c * (hd + 2u) + e], cm[c], value); }
         out[h * hd + e] = __fdiv_rn(value, total);
     }
 }

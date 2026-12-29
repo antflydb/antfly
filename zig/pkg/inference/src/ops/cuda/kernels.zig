@@ -11208,7 +11208,7 @@ pub const KernelModule = struct {
         try ctx.launchKernel(partial, try toU32(chunks), try toU32(r.num_heads), 1, shared_decode_threads, 1, 1, 0, ctx.stream, &partial_args, null);
         ctx.noteKernelLaunch();
         if (chunks > 1) {
-            var combine_args = [_]?*anyopaque{ @ptrCast(&scratch), @ptrCast(&out), @ptrCast(&params) };
+            var combine_args = [_]?*anyopaque{ @ptrCast(&scratch), @ptrCast(&out), @ptrCast(&steps), @ptrCast(&params) };
             try ctx.launchKernel(combine, 1, try toU32(r.num_heads), 1, shared_decode_threads, 1, 1, 0, ctx.stream, &combine_args, null);
             ctx.noteKernelLaunch();
         }
@@ -23092,6 +23092,91 @@ test "CUDA split-K paged value consumer matches the serial consumer on random sc
         }
         try std.testing.expect(max_abs_err < 5e-4);
         try std.testing.expect(max_rel_err < 5e-4);
+    }
+}
+
+test "CUDA shared decode attention over a reserved capacity equals its live-length grid bit for bit" {
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    var ctx = context_mod.CudaContext.initDefault() catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    var module = try KernelModule.load(&ctx);
+    defer module.unload(&ctx);
+    if (module.decode_attention_f16_partial == null or module.decode_attention_f16_combine == null or sharedDecodeDisabled()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    // The planned step's grid covers the reservation (here 97 chunks); the
+    // live keys fill one, two or many of them, behind and inside a window.
+    const capacity: usize = 4111 + 8192;
+    const Case = struct { heads: usize, kv_heads: usize, dim: usize, keys: usize, window: usize = 0 };
+    const cases = [_]Case{
+        .{ .heads = 16, .kv_heads = 2, .dim = 256, .keys = 1 },
+        .{ .heads = 16, .kv_heads = 2, .dim = 256, .keys = 130 },
+        .{ .heads = 16, .kv_heads = 2, .dim = 256, .keys = 4111 },
+        .{ .heads = 8, .kv_heads = 1, .dim = 512, .keys = 700 },
+        .{ .heads = 16, .kv_heads = 2, .dim = 256, .keys = 3000, .window = 512 },
+        .{ .heads = 16, .kv_heads = 2, .dim = 256, .keys = capacity },
+    };
+    var prng = std.Random.DefaultPrng.init(0x5d4c);
+    const random = prng.random();
+    for (cases) |case| {
+        const count = case.heads * case.dim;
+        const row = case.kv_heads * case.dim;
+        const host_q = try allocator.alloc(f32, count);
+        defer allocator.free(host_q);
+        const host_kv = try allocator.alloc(f16, capacity * row);
+        defer allocator.free(host_kv);
+        for (host_q) |*x| x.* = random.floatNorm(f32);
+        for (host_kv) |*x| x.* = @floatCast(random.floatNorm(f32) * 0.5);
+        var q = try buffer_mod.DeviceBuffer.alloc(&ctx, count * 4);
+        defer q.free(&ctx);
+        var kv = try buffer_mod.DeviceBuffer.alloc(&ctx, capacity * row * 2);
+        defer kv.free(&ctx);
+        var out = try buffer_mod.DeviceBuffer.alloc(&ctx, count * 4);
+        defer out.free(&ctx);
+        var steps = try buffer_mod.DeviceBuffer.alloc(&ctx, 5 * 4);
+        defer steps.free(&ctx);
+        var scratch = try buffer_mod.DeviceBuffer.alloc(&ctx, KernelModule.sharedDecodeScratchBytes(case.heads, case.dim, capacity));
+        defer scratch.free(&ctx);
+        try q.copyFromHost(&ctx, std.mem.sliceAsBytes(host_q));
+        try kv.copyFromHost(&ctx, std.mem.sliceAsBytes(host_kv));
+        const keys: u32 = @intCast(case.keys);
+        const words = [_]u32{ 0, keys - 1, keys, keys, 0 };
+        try steps.copyFromHost(&ctx, std.mem.sliceAsBytes(&words));
+        var results: [2][]u32 = undefined;
+        for (&results) |*r| r.* = try allocator.alloc(u32, count);
+        defer for (results) |r| allocator.free(r);
+        for ([_]bool{ true, false }, 0..) |device_len, pass| {
+            try module.launchFillF32(&ctx, out, count, -777);
+            const launched = try module.launchSharedDecode(&ctx, &.{
+                .dst = out,
+                .q = q,
+                .k = kv,
+                .v = kv,
+                .batch = 1,
+                .q_seq_len = 1,
+                // The device pass's host length is stale on purpose.
+                .kv_seq_len = if (device_len) 1 else case.keys,
+                .query_position_offset = if (device_len) 0 else case.keys - 1,
+                .num_heads = case.heads,
+                .num_kv_heads = case.kv_heads,
+                .head_dim = case.dim,
+                .sliding_window = case.window,
+                .decode_scalars = if (device_len) steps else .{},
+                .key_row_bytes = row * 2,
+                .base_key_row_bytes = row * 2,
+                .value_row_bytes = row * 2,
+                .format = 2,
+                .value_format = 2,
+                .physical_token_capacity = capacity,
+                .shared_scratch = scratch,
+            });
+            try std.testing.expect(launched);
+            try out.copyToHost(&ctx, std.mem.sliceAsBytes(results[pass]));
+            try ctx.synchronize();
+        }
+        try std.testing.expectEqualSlices(u32, results[1], results[0]);
     }
 }
 
