@@ -1574,6 +1574,7 @@ fn benchQuantCompilerQ4_0DownQ8Target(
     defer allocator.free(generated_host);
     try output.copyToHost(ctx, std.mem.sliceAsBytes(generated_host));
     try ctx.synchronize();
+    printOutputDigest("E4B FFN down q8_1", &.{std.mem.sliceAsBytes(generated_host)});
     const cpu_max_abs_diff = try maxAbsDiffFinite(generated_host, reference_host);
     if (cpu_max_abs_diff > correctness_tolerance_abs) return error.GeneratedCandidateMismatch;
     const baseline_max_abs_diff = try maxAbsDiffFinite(generated_host, baseline_host);
@@ -2095,6 +2096,16 @@ fn poisonDeviceOutput(
     @memset(poison, std.math.nan(f32));
     try buffer.copyFromHost(ctx, std.mem.sliceAsBytes(poison));
     try ctx.synchronize();
+}
+
+/// SHA-256 of a generated kernel's output bytes, so two builds of one
+/// program (e.g. different toolkits) can be compared bit for bit.
+fn printOutputDigest(label: []const u8, parts: []const []const u8) void {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    for (parts) |part| hasher.update(part);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    print("output_digest shape={s} sha256={s}\n", .{ label, std.fmt.bytesToHex(digest, .lower) });
 }
 
 fn maxAbsDiffFinite(a: []const f32, b: []const f32) !f32 {
