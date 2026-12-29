@@ -8432,13 +8432,6 @@ pub const CudaCompute = struct {
         if (!acceptsPhysicalImplementation(cb.vtable)) return null;
         const self: *const CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.gemma4.native_plan) |plan| return plan.geometry.prefillChunkRows(prompt_rows, requested_rows);
-        // Media embeddings otherwise run as a single query. Keep each chunk
-        // within the generated Q16 Flash schedule, including the final tail.
-        if (self.gemma4.dense_qualified and self.kernels.f16_gqa16_warp_split_enabled and self.kernels.q16_flash_prefill == .dense_q16) {
-            const limit = @import("antfly_tile").quant_cuda_renderer.FlashPrefillQueryLengthPolicy.paged_f16_q2_to_2048_256k.maxQueryRows();
-            const rows = if (requested_rows == 0) limit else @min(requested_rows, limit);
-            if (prompt_rows > rows) return rows;
-        }
         return null;
     }
 

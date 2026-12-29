@@ -1558,11 +1558,10 @@ pub fn loadA4bResidentFromHostStore(
         0;
     var runtime = CudaA4bRuntime{ .config = config, .packed_gate_up_min_rows = packed_gate_up_min_rows, .plane_min_rows = plane_min_rows, .block_min_rows = block_min_rows };
     self.kernels.routed_tile_min_rows = kernels_mod.routedTileMinRows();
-    // The resident path attends with the Q16 flash kernels from 512 rows
-    // (`ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL=off` restores the paged
-    // two-stage kernels). It changes greedy continuations and was
-    // requalified against llama.cpp (docs/design/inference/plan-execution.md).
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL") == null) self.kernels.q16_flash_prefill = .both;
+    // The resident path attends with the Q16 flash kernels from 512 rows.
+    // It changes greedy continuations and was requalified against llama.cpp
+    // (docs/design/inference/plan-execution.md).
+    self.kernels.q16_flash_prefill = .both;
     // The dense BF16 mirrors serve the vendor GEMM from 128 rows, where it
     // already ran on per-chunk dequantized weights with the same sums. Below
     // that a mirror would move the projections off the Q4_0 tensor-core

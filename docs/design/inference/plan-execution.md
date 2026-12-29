@@ -3017,9 +3017,9 @@ the device has room. All change the sums, so the A4B continuations were
 requalified against llama.cpp rather than against the earlier ids.
 
 - **Flash attention.** The Q16 flash kernels attend every chunk of 512
-  rows or more (`ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL=off` restores the
-  paged two-stage kernels). Attention at 3,477 tokens goes from 785 to
-  151 ms.
+  rows or more, the only route for Gemma 4 on SM121 (the environment
+  switch and its per-head and dense modes are removed). Attention at
+  3,477 tokens goes from 785 to 151 ms.
 - **Packed expert planes.** The routed tiles on the raw GGUF layout need a
   second MMA a block to reproduce the row kernels' half-block sums. The
   packed planes are a second copy of the expert weights laid out for one
