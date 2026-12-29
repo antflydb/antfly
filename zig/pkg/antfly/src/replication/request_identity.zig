@@ -20,21 +20,9 @@ pub const Digest = [32]u8;
 const field = "{\"request_digest\":\"";
 const suffix = "\",";
 
-pub fn digest(canonical: []const u8) Digest {
-    var hash: Digest = undefined;
-    std.crypto.hash.sha2.Sha256.hash(canonical, &hash, .{});
-    return hash;
-}
-
-/// Reservations compete with document mutations for the same request ID.
-/// Domain separation lets the receipt archive distinguish their outcomes
-/// without reopening the command payload.
-pub fn graphReservation(fingerprint: Digest) Digest {
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("antfly:graph-reservation:v1\x00");
-    hash.update(&fingerprint);
-    return hash.finalResult();
-}
+const admission = @import("antfly_local_sources").storage_db_types.mutation_admission;
+pub const digest = admission.fingerprintOf;
+pub const graphReservation = admission.graphReservation;
 
 /// The reserved prefix is inside the exact bytes attested by consensus.
 pub fn fromAdmitted(batch: []const u8) !?Digest {

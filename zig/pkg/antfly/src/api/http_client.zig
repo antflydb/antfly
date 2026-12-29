@@ -4662,11 +4662,6 @@ pub const ApiHttpClient = struct {
             {
                 return error.RaftBatchWriteOutcomeUnknown;
             }
-            if (resp.status == 409 and std.mem.eql(u8, resp.body, "IdentifiedGraphRequired")) {
-                if (identity != null and outcome != null and
-                    std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_not_proposed_v1)) return error.IdentifiedGraphRequired;
-                return error.RaftBatchWriteOutcomeUnknown;
-            }
             if (identity != null and outcome == null) {
                 if (resp.status == 409 and std.mem.eql(u8, resp.body, "RequestConflict")) return error.RequestConflict;
                 if (resp.status == 400 and std.mem.eql(u8, resp.body, "IdentifiedBatchUnsupported")) return error.IdentifiedBatchUnsupported;
@@ -7012,13 +7007,13 @@ test "online merge catalog rejection requires a not-proposed receipt before canc
     try std.testing.expectError(error.OnlineMergeArtifactCatalogUncoordinated, client.fetchGroupBatchWithForwarding("http://node:8080", 7, "docs", "{}", 1000, forwarding, null, null));
 }
 
-test "identified DAG routing requires a matching not-proposed receipt" {
+test "unrecognized routing responses never authorize a second identified proposal" {
     const alloc = std.testing.allocator;
     const Executor = struct {
         outcome: ?[]const u8 = null,
         fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return @import("http_route_helpers.zig").textResponseWithHeaders(allocator, 409, "IdentifiedGraphRequired", if (self.outcome) |outcome| &.{.{
+            return @import("http_route_helpers.zig").textResponseWithHeaders(allocator, 409, "unrecognized route", if (self.outcome) |outcome| &.{.{
                 .name = internal_batch_forwarding.outcome_header,
                 .value = outcome,
             }} else &.{});
@@ -7033,7 +7028,7 @@ test "identified DAG routing requires a matching not-proposed receipt" {
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchForwarded(uri, 7, "docs", "{}", 1000, forwarding, null, "{}", 42));
     executor.outcome = internal_batch_forwarding.outcome_not_proposed_v1;
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchWithForwarding(uri, 7, "docs", "{}", 1000, forwarding, null, "{}"));
-    try std.testing.expectError(error.IdentifiedGraphRequired, client.fetchGroupBatchForwarded(uri, 7, "docs", "{}", 1000, forwarding, null, "{}", 42));
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchForwarded(uri, 7, "docs", "{}", 1000, forwarding, null, "{}", 42));
 }
 
 fn isRetainedPreDecisionPressure(resp: http_common.HttpResponse) bool {

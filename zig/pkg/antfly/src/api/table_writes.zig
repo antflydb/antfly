@@ -23780,19 +23780,7 @@ pub const ProvisionedTableWriteSource = struct {
         if ((try batchGroupLocalRouted(ptr, alloc, scoped.route.group_id, table, request, scoped)) == null) return error.TableNotFound;
     }
 
-    fn requiresCoordinatedBatch(req: distributed_txn.TableCommitRequest) bool {
-        return req.sql_persistence != null or req.bound_catalog_incarnation != null or
-            req.document_revision_handoffs.len != 0 or req.source_admission != null or
-            req.dag_owners.len != 0 or req.range_guards.len != 0 or req.trigger_receipts.len != 0 or
-            req.graph_preparation != null or req.normalized_graph_rows or req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
-            req.integrity.len != 0 or req.integrity_commands.len != 0 or req.relational_activation != null or
-            req.relational_retirement != null or req.relational_index_maintenance != null or
-            req.relational_schema_version != null or req.schema_version != null or
-            req.trigger_minter != null or req.relation_owner_minter != null or
-            req.row_policy_principal_proof.len != 0 or req.row_policy_database.len != 0 or req.row_policy_admitted_at_seconds != 0 or
-            req.relational_integrity_generation_set != null or req.restore_staging_scope != null or
-            req.restore_staging_plan_id != null or req.relational_repair;
-    }
+    const requiresCoordinatedBatch = @import("antfly_local_sources").api_local_table_writes.requiresCoordinatedBatch;
 
     /// A transaction with one participant is already atomic at the shard DB
     /// boundary. Avoid materializing a durable begin/prepare/resolve protocol

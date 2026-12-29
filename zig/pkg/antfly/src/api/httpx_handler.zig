@@ -7201,10 +7201,6 @@ pub const AntflyApiHandler = struct {
             error.InvalidArgument => textResponse(ctx, 400, internal_batch_forwarding.invalid_batch_body),
             error.UnsupportedCommitRequirement => textResponse(ctx, 400, @errorName(err)),
             error.IdentifiedBatchUnsupported => textResponse(ctx, 400, "IdentifiedBatchUnsupported"),
-            error.IdentifiedGraphRequired => blk: {
-                try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_not_proposed_v1);
-                break :blk textResponse(ctx, 409, "IdentifiedGraphRequired");
-            },
             error.RequestConflict => textResponse(ctx, 409, "RequestConflict"),
             error.RequestExpired => textResponse(ctx, 410, "RequestExpired"),
             error.RequestFromFuture, error.WrongRequestScope => textResponse(ctx, 409, @errorName(err)),
@@ -8767,10 +8763,7 @@ pub const AntflyApiHandler = struct {
         return ctx.text("");
     }
 
-    const CommitResponseMode = enum {
-        transaction,
-        multi_batch,
-    };
+    const CommitResponseMode = @import("mutation_execution.zig").Mode;
 
     pub fn multiBatchWrite(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
@@ -8829,24 +8822,6 @@ pub const AntflyApiHandler = struct {
             // allocator-heavy stacks at this public failure boundary.
             if (@import("builtin").mode == .debug and !coordinated_failure_diagnostic_once.swap(true, .monotonic)) std.log.warn("public coordinated commit escaped phase={s} class={s}", .{ @tagName(response_mode), @errorName(failure) });
             return failure;
-        };
-    }
-
-    fn commitPublicTransactionMutation(
-        self: *AntflyApiHandler,
-        alloc: std.mem.Allocator,
-        identity: ?AuthenticatedIdentity,
-        context: operation_contract.RequestContext,
-        tables: []const distributed_txn.TableCommitRequest,
-        sync: db_mod.types.SyncLevel,
-        mode: CommitResponseMode,
-        writer: table_writes.TableWriteSource,
-    ) !?distributed_txn.CommitOutcome {
-        if (try @import("sql/session/prepared_coordinator.zig").commitGraphMutation(self.api_server, alloc, identity, context, tables, sync)) |outcome|
-            return outcome;
-        return switch (mode) {
-            .transaction => writer.commitTransactionWithContext(alloc, tables, sync, context),
-            .multi_batch => writer.commitBatchWithContext(alloc, tables, sync, context),
         };
     }
 
@@ -8918,7 +8893,7 @@ pub const AntflyApiHandler = struct {
         // as the single-table and SQL-session commit paths already do.
         const signed = self.api_server.signCurrentRowPolicyMutationParticipants(alloc, prepared.tables, commit_request) catch |err|
             return self.transactionPreparationError(ctx, err);
-        const outcome = (self.commitPublicTransactionMutation(alloc, authenticated_identity, commit_request, signed, commit_req.sync_level, response_mode, source) catch |err| switch (err) {
+        const outcome = (@import("mutation_execution.zig").execute(self.api_server, alloc, authenticated_identity, commit_request, signed, commit_req.sync_level, response_mode, source) catch |err| switch (err) {
             error.ChangefeedCapabilityUnsupported => return textResponse(ctx, 503, "transaction capability unavailable"),
             error.TransactionTooLarge => return textResponse(ctx, 413, "transaction exceeds preparation capacity; reduce the write set or split it into smaller transactions"),
             error.InvalidBatchRequest,

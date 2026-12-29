@@ -4293,12 +4293,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return request_identity.digest(canonical);
         }
 
-        fn requireOrdinaryRequest(original: Peer.CommittedRequest, fingerprint: request_identity.Digest) !void {
-            original.requireFingerprint(fingerprint) catch |err| {
-                if (std.meta.eql(original.fingerprint, @as(?request_identity.Digest, request_identity.graphReservation(fingerprint))))
-                    return error.IdentifiedGraphRequired;
-                return err;
+        fn receiptDecision(original: Peer.CommittedRequest, fingerprint: request_identity.Digest) !TableHost.GraphRequestClaim {
+            const durable = original.fingerprint orelse return error.RequestConflict;
+            return switch (types.mutation_admission.decide(fingerprint, .{ .committed = durable }, .{})) {
+                .replay => .ordinary_applied,
+                .resume_graph => .graph_reserved,
+                .conflict => error.RequestConflict,
+                else => error.RaftBatchWriteOutcomeUnknown,
             };
+        }
+
+        fn requireOrdinaryRequest(original: Peer.CommittedRequest, fingerprint: request_identity.Digest) !void {
+            if (try receiptDecision(original, fingerprint) != .ordinary_applied) return error.TopologyChanged;
         }
 
         fn batchIdentified(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, key: RequestKey) anyerror!void {
@@ -4339,12 +4345,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         }
 
         fn replayGraphRequest(self: *Self, original: Peer.CommittedRequest, fingerprint: request_identity.Digest) !TableHost.GraphRequestClaim {
-            const reservation = request_identity.graphReservation(fingerprint);
-            const reserved = std.meta.eql(original.fingerprint, @as(?request_identity.Digest, reservation));
-            if (!reserved) try original.requireFingerprint(fingerprint);
+            const decision = try receiptDecision(original, fingerprint);
             const outcome = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch return error.RaftBatchWriteOutcomeUnknown;
             _ = try outcome.requireSuccess();
-            return if (reserved) .graph_reserved else .ordinary_applied;
+            return decision;
         }
 
         // A graph reservation competes for the same id as an ordinary
@@ -6048,13 +6052,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        /// A matching receipt wins even if a DAG has since been activated.
-        /// Only a fresh, in-scope proposal may switch to graph reservation.
+        /// Revalidate the chosen plan under the proposal gate. This guard
+        /// has no authority to initiate or redirect a transaction.
         fn requirePlainIdentifiedRoute(self: *Self, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, rows: types.BatchRequest) !void {
-            if (!routing.has_dag or self.binding.native_first) return;
+            if (self.binding.native_first) return;
             try checkRouteScope(fence, routing);
             try checkRowKeys(routing, fence, rows);
-            return error.IdentifiedGraphRequired;
+            try types.mutation_admission.requireOrdinary(.{ .graph = routing.has_dag });
         }
 
         fn checkRouting(self: *@This(), table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, control: ?*const merge_write.OrderedAdmission, has_ordered_control: bool) !*const table_manager.TableRecord {

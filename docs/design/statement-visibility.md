@@ -77,6 +77,50 @@ No remembered combination of local revisions or read-triggered metadata
 write can establish this proof. Missing or foreign lineage fails admission.
 Only the separately built historical control measures the previous path.
 
+## Mutation admission and execution
+
+The write counterpart of a statement transaction is one authorized mutation
+plan. A caller supplies an authenticated principal, target, original effects
+and requested durability. This contract applies to single-primary storage,
+including [hot standby](local-replication-boundary.md#client-retries-and-promotion),
+and to distributed document groups.
+
+1. Check current authorization, role and target scope. The credential and
+   shard qualify a public key. Freeze the logical request fingerprint before
+   expanding transforms, assigning timestamps or preparing index inputs.
+2. At an authoritative applied cut, compare that identity with durable
+   history. A match replays the original outcome. A different payload is a
+   conflict. A prior graph claim resumes its original registry operation.
+   Missing evidence of completion requires a retry or an unknown outcome.
+   Only a proven absence permits a new proposal.
+3. For new work, collect constraint owners and participants from the same
+   metadata view. A single ordinary range can use one ordered mutation.
+   DAG, integrity, source and multi-range requirements use the corresponding
+   authoritative owners. Preserve the frozen participant set through recovery.
+4. Recheck the route, schema, owner and predecessor under conditional
+   submission. If they changed before dispatch, discard the plan. An
+   ambiguous acknowledgement requires receipt recovery. The HTTP layer
+   cannot turn an error into a second proposal or a different transaction.
+5. Record the outcome with the ordered effects. A durable decision can
+   precede participant resolution and index coverage. A caller requesting
+   full index visibility still waits for that coverage. Recovery can advance
+   bookkeeping without applying the same logical effects a second time.
+
+The database owns these decisions in the embedded mutation admission policy,
+the table write planner and the transaction executor. A replication adapter
+supplies authoritative history, an applied barrier, conditional ordering and
+completion. Raft proves a term, group incarnation and applied prefix.
+QuePaxa proves a configuration and quorum prefix. A change of leader cannot
+authorize a new command using a stale proof of absence. Windowed keys stay
+bound to their issuing history. They cannot silently become registry keys.
+
+Use the same public assertions on fresh Raft and QuePaxa groups. Discard
+the reply to an increment, install a DAG, retry from a different voter,
+then retry a changed payload. Repeat with a DAG mutation and a rejected
+cycle, remove the DAG, restart both majorities and read the final rows.
+Split and merge tests must move ownership between proposal and recovery.
+The [checklist](published-search-reads.md) records outstanding coverage.
+
 ## Write protocol
 
 1. Track a persistent logical clock and closed-through floor per range

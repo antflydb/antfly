@@ -34,6 +34,36 @@ pub const Plan = struct {
         horizons: []const u16 = &.{},
         filter: graph.CompiledPatternFilter,
     };
+    /// An ordered group control carries no row effects. Its only dependencies
+    /// are the group definitions and the asset chains declaring prior context.
+    /// Compile them through the normal projection planner without installing
+    /// a historical catalog or opening its indexes on the serving owner.
+    pub fn fromOrderedEnrichments(a: A, raw: []const u8) !Plan {
+        const catalog = @import("catalog/enrichment_catalog.zig");
+        const Template = struct {
+            artifact_name: []const u8,
+            upstream_artifact_name: []const u8,
+            group_source_json: []const u8,
+            prior_context_json: []const u8,
+        };
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const tmp = scratch.allocator();
+        var templates: std.ArrayList(Template) = .empty;
+        if (raw.len != 0) {
+            const configs = try std.json.parseFromSliceLeaky([]catalog.EnrichmentConfig, tmp, raw, .{});
+            for (configs) |cfg| {
+                if (cfg.kind != .asset) continue;
+                try templates.append(tmp, .{
+                    .artifact_name = cfg.name,
+                    .upstream_artifact_name = cfg.source_artifact_name,
+                    .group_source_json = cfg.group_source_json,
+                    .prior_context_json = cfg.prior_context_json,
+                });
+            }
+        }
+        return init(a, templates.items);
+    }
     pub fn init(a: A, templates: anytype) !Plan {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
@@ -66,6 +96,10 @@ pub const Plan = struct {
                     upstream = next;
                 }
             }
+            // Generated templates use execution order, whereas the ordered
+            // inventory uses declaration order. Persist the policy set in one
+            // order so independently projected replicas write the same bytes.
+            std.mem.sort(u16, horizons.items, {}, std.sort.asc(u16));
             try entries.append(owned, .{ .horizon = horizon, .horizons = try horizons.toOwnedSlice(owned), .name = name, .source = source, .configuration = groups.definitionDigest(name, source), .filter = if (source.filter == .null) .match_all else try graph.compilePatternFilter(owned, try groups.normalizedFilter(owned, source.filter)) });
         }
         return .{ .arena = arena, .entries = try entries.toOwnedSlice(owned) };

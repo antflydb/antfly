@@ -2106,7 +2106,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 const after_ordinary = replica_log.committed;
                 if (first) {
                     try mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, ordinary_id);
-                    try std.testing.expectError(error.IdentifiedGraphRequired, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
+                    try std.testing.expectError(error.TopologyChanged, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
                 }
                 try std.testing.expectEqual(.ordinary_applied, try client.claimGraphRequest(address, fence, table.name, ordinary, ordinary_id, .{}));
                 try std.testing.expectEqual(after_ordinary, replica_log.committed);
@@ -2115,7 +2115,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 const after_claim = after_ordinary + if (first) @as(u64, 1) else 0;
                 try std.testing.expectEqual(after_claim, replica_log.committed);
                 try std.testing.expectEqual(.graph_reserved, try client.claimGraphRequest(address, fence, table.name, reserved_batch, reserved_id, .{}));
-                try std.testing.expectError(error.IdentifiedGraphRequired, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
+                try std.testing.expectError(error.TopologyChanged, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
                 try std.testing.expectError(error.RequestConflict, client.claimGraphRequest(address, fence, table.name, ordinary, reserved_id, .{}));
                 try std.testing.expectError(error.RequestConflict, mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, reserved_id));
                 try std.testing.expectEqual(after_claim, replica_log.committed);
@@ -6761,7 +6761,7 @@ const QuePaxaWorkHandoff = struct {
                 tables[0].routing_has_dag = true;
                 defer tables[0].routing_has_dag = false;
                 try writer.batchGroupIdentified(a, request.fence, binding.table, identified, .none, .{ .group = group, .id = 4552 });
-                try std.testing.expectError(error.IdentifiedGraphRequired, writer.batchGroupIdentified(a, request.fence, binding.table, identified, .none, .{ .group = group, .id = 4553 }));
+                try std.testing.expectError(error.TopologyChanged, writer.batchGroupIdentified(a, request.fence, binding.table, identified, .none, .{ .group = group, .id = 4553 }));
             }
             try voters[1].expectRow(io, "{\"count\":5}");
             try std.testing.expectEqual(closed + 2, try voters[1].replica.appliedIndex());

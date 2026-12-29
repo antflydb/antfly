@@ -3613,6 +3613,9 @@ pub const DB = struct {
     physical_root_mode: OpenOptions.PhysicalRootMode,
     sql_persistence: ?@import("../../common/relation_persistence.zig").Descriptor = null,
     sql_native_instance: [16]u8 = @splat(0),
+    // Only keyed writes enter a stripe. The lease lasts through completion
+    // of the Lite group ticket, which can outlive exclusive apply admission.
+    client_admissions: [64]std.Io.Mutex = @splat(.init),
     graph_replacement_mutex: std.Io.Mutex = .init,
     graph_replacement_manager: ?*index_manager_mod.IndexManager = null,
     graph_replacement_catalog_generation: u64 = 0,
@@ -9669,6 +9672,13 @@ pub const DB = struct {
         return error.StorageBusy;
     }
 
+    /// The caller owns authorization. The receipt was derived from the
+    /// original document request, before evaluating transforms or defaults.
+    pub fn batchIdentified(self: *DB, req: types.BatchRequest, receipt: types.ClientReceipt, cancellation: types.CancellationToken) anyerror!void {
+        if (req.sync_level != .write or !req.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+        try self.batchInternal(req, null, .{ .client_receipt = receipt, .visibility_cancellation = cancellation });
+    }
+
     pub fn batch(self: *DB, req: types.BatchRequest) anyerror!void {
         if (benchMetricsEnabled()) {
             var profile = BatchProfile{};
@@ -12050,6 +12060,7 @@ pub const DB = struct {
             .wait_for_sync_level = false,
             .bypass_replication_write_gate = true,
             .replication_applied_lsn_marker = sequence,
+            .client_receipt = mutation.client_receipt,
             .require_inherited_publication = mutation.accepted_inherited_publication,
             .journaled_finalize_outcome = mutation.journaled_finalize_outcome,
         };
@@ -14488,6 +14499,57 @@ pub const DB = struct {
         return sequence;
     }
 
+    /// A replay is still a write-gated operation. A promoted primary can
+    /// acknowledge only the receipts actually present in its durable prefix.
+    fn replayClientReceipt(self: *DB, client: types.ClientReceipt, opts: BatchExecutionOptions) !bool {
+        var transition = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
+        defer if (transition) |*lease| lease.release();
+        if (!opts.bypass_replication_write_gate) try self.enforceReplicationWriteGate();
+        const history = try apply_receipts.clientHistory(self.alloc, self.core.store, client);
+        switch (types.mutation_admission.decide(client.digest, history, .{})) {
+            .ordinary => return false,
+            .conflict => return error.RequestConflict,
+            .replay => {},
+            else => return error.CommitDecisionUnknown,
+        }
+        if (opts.ordered_apply_receipt == null and opts.replication_applied_lsn_marker == null) {
+            // A failed synchronous publish can leave a committed local row.
+            // Recover its durability obligation before reporting success.
+            if (self.local_execution.replication_async_batch_mirror) |mirror| {
+                if (replicationMirrorSyncEnabled(mirror)) {
+                    try self.flushDurableReplicationOutboxes();
+                    // The recovery hint is conservative and can remain set
+                    // after the last page has been acknowledged.
+                    var read = try self.core.store.beginReadTxn();
+                    defer read.abort();
+                    if (try durable_outbox_store.hasPendingTxn(&read)) return error.CommitDecisionUnknown;
+                }
+            }
+            return true;
+        }
+        // A duplicate at a later log position consumes the position without
+        // applying its document effects. Publish both cursors atomically.
+        var lease = try self.acquireMetadataMutation(opts.ordered_apply_receipt != null);
+        defer lease.release();
+        var prepared = @import("../statement_range.zig").MetadataReceipt{};
+        var writes: std.ArrayList(docstore_mod.KVPair) = .empty;
+        defer writes.deinit(self.alloc);
+        if (opts.ordered_apply_receipt) |position| {
+            const control = if (opts.timeline_clock) |clock| clock.lineage else null;
+            if (try prepared.prepareAt(self.core.store, position, .{ .control = control }, .{
+                .root = self.root_incarnation,
+                .namespace = self.core.identity_namespace,
+            })) |markers| try writes.appendSlice(self.alloc, markers);
+        }
+        var buf: [replication_applied_lsn_value_len]u8 = undefined;
+        if (opts.replication_applied_lsn_marker) |lsn| {
+            if (lsn > try apply_receipts.readReplicationAppliedSequence(self.alloc, self.core.store))
+                try writes.append(self.alloc, replicationAppliedSequenceWrite(lsn, &buf));
+        }
+        if (writes.items.len != 0) try self.core.store.putBatch(writes.items, &.{});
+        return true;
+    }
+
     /// Prepared relational work is optimistic: schema or index publication may
     /// invalidate it before commit. Retry the complete preparation outside the
     /// apply lock instead of falling back to parse/extract/encode while holding
@@ -14497,6 +14559,17 @@ pub const DB = struct {
         if (req.logical_publication_control != null or req.logical_publication_gc != null) return error.OrderedApplyRequired;
         if (comptime storage_engine.enabled) return storage_engine.call("batchInternal", .{ self, req, profile, opts });
         if (!self.stable_address) self.bindContextOwner();
+        const stripe = if (opts.client_receipt) |receipt| &self.client_admissions[receipt.key[0] % self.client_admissions.len] else null;
+        const stripe_io = self.backend_runtime.io() orelse std.Options.debug_io;
+        if (stripe) |lease| {
+            try opts.visibility_cancellation.check();
+            lease.lockUncancelable(stripe_io);
+        }
+        defer if (stripe) |lease| lease.unlock(stripe_io);
+        if (opts.client_receipt) |receipt| {
+            try opts.visibility_cancellation.check();
+            if (try self.replayClientReceipt(receipt, opts)) return;
+        }
         const profile_span = write_stage_profile.begin(.write);
         defer profile_span.end();
         if (self.text_merge_runtime) |runtime| runtime.mergeAtCapBeforeWrite();
@@ -14568,7 +14641,7 @@ pub const DB = struct {
         }
     }
 
-    const SqlLockMutationLease = struct {
+    const MetadataMutationLease = struct {
         snapshot: snapshot_admission_mod.SnapshotAdmission.MutationLease,
         core: *db_core.DBCore,
         fn release(self: *@This()) void {
@@ -14577,7 +14650,7 @@ pub const DB = struct {
         }
     };
 
-    fn acquireSqlLockMutation(self: *DB, ordered: bool) !SqlLockMutationLease {
+    fn acquireMetadataMutation(self: *DB, ordered: bool) !MetadataMutationLease {
         var snapshot_mutation = if (ordered)
             self.core.snapshot_admission.tryAcquireMutation() orelse return error.RaftApplyWriterUnavailable
         else
@@ -14621,7 +14694,7 @@ pub const DB = struct {
         {
             // Both admissions precede every mutation. A busy native owner
             // leaves the exact Raft entry pending for the progress driver.
-            var admission = try self.acquireSqlLockMutation(opts.ordered_apply_receipt != null);
+            var admission = try self.acquireMetadataMutation(opts.ordered_apply_receipt != null);
             defer admission.release();
             // A delayed native request must not reopen custody after terminal
             // owner/Ref GC. Ordered apply retains its committed admission time.
@@ -208227,7 +208300,7 @@ test "db ordered timeline grouped controls publish once inside the ordered prefi
     const source_index = @import("group_source_index.zig");
     var directory = try TestDirectory.init("group-ordered-statement");
     defer directory.cleanup();
-    var db = try DB.open(a, directory.path(), .{
+    const options: OpenOptions = .{
         .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
         .online_source_authority = .raft,
         .primary_backend = .{ .lsm = .{} },
@@ -208235,7 +208308,8 @@ test "db ordered timeline grouped controls publish once inside the ordered prefi
         .start_optional_runtimes = false,
         .start_independent_maintenance = false,
         .executor = .{ .backend = .manual },
-    });
+    };
+    var db = try DB.open(a, directory.path(), options);
     defer db.close();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -208272,6 +208346,33 @@ test "db ordered timeline grouped controls publish once inside the ordered prefi
         defer read.abort();
         break :blk (try state.pendingFor(tmp, &read, group, partition)).?;
     };
+    // The other replica has installed the inventory and timeline, but its
+    // local serving projection has not yet seen the group declaration.
+    // Reapplying without a catalog refresh must leave the prefix intact.
+    {
+        var other = try TestDirectory.init("group-ordered-follower");
+        defer other.cleanup();
+        var follower = try DB.open(a, other.path(), options);
+        defer follower.close();
+        try follower.setSchemaJson(a, "{}");
+        const replica: vis.Owner = .{ .lineage = owner.lineage, .incarnation = follower.statementBinding().domain().? };
+        const first = (try follower.applyOrderedTimelineBaseline(.{ .owner = replica, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(1), bounds)).progress;
+        const installed: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+        try follower.applyOrderedTimelineMutation(.{ .artifact_catalog = catalog }, installed, clock, true);
+        for (0..2) |_| {
+            try std.testing.expectError(error.StorageOwnerAdmissionPending, follower.applyOrderedTimelineMutation(invalidate, enrollment, clock, true));
+            try std.testing.expectEqual(installed, (try follower.orderedApplyReceipt()).?);
+        }
+        _ = try follower.upsertEnrichments(&.{.{ .name = "turns", .kind = .group, .source = cfg }});
+        for (0..2) |_| try follower.applyOrderedTimelineMutation(invalidate, enrollment, clock, true);
+        var read = try follower.core.store.beginReadTxn();
+        defer read.abort();
+        const current = try vis.Progress.load(&read, replica);
+        try std.testing.expectEqual(enrollment, current.position);
+        try std.testing.expectEqual(first.last, current.last);
+        try std.testing.expectEqual(first.closed, current.closed);
+        try std.testing.expectEqualDeep(pending, (try state.pendingFor(tmp, &read, group, partition)).?);
+    }
     const claim: contract.Claim = .{ .group = group, .pending = pending, .owner = groups.digest("worker"), .now_ms = 100, .ttl_ms = 1000 };
     try db.applyOrderedTimelineMutation(.{ .group_source = .{ .namespace = catalog.namespace, .definition = definition, .artifact = "turns", .action = .claim, .claim = claim } }, .{ .term = 1, .index = 4 }, clock, true);
     var prior = try db.core.store.beginReadTxn();
@@ -208326,7 +208427,82 @@ test "db ordered timeline grouped controls publish once inside the ordered prefi
     try std.testing.expectEqual(initial.closed, current.closed);
 }
 
+test "db ordered timeline grouped controls replay the committed definition when serving is ahead" {
+    const a = std.testing.allocator;
+    const vis = apply_receipts.visibility;
+    const groups = @import("group_sources.zig");
+    const state = @import("group_source_state.zig");
+    const propagation = @import("group_source_propagation.zig");
+    const source_index = @import("group_source_index.zig");
+    var directory = try TestDirectory.init("group-ordered-ahead");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+        .executor = .{ .backend = .manual },
+    });
+    defer db.close();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    try db.setSchemaJson(a, "{}");
+    var turns = types.EnrichmentConfig{ .name = "turns", .kind = .group, .source = .{ .group_by = "thread", .order_by = "ordinal", .segment_by = "turn", .field = "text" } };
+    const message = types.EnrichmentConfig{ .name = "message", .kind = .asset, .source_artifact_name = "turns", .content_type = "text/plain", .producer_json = "{\"type\":\"copy\"}" };
+    var summary = types.EnrichmentConfig{ .name = "summary", .kind = .asset, .source_artifact_name = "message", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"mock\"}}", .prior_context = .{ .artifact = "turns", .render = "{{text}}", .horizon_segments = 2 } };
+    _ = try db.upsertEnrichments(&.{ turns, message, summary });
+    const owner: vis.Owner = .{ .lineage = @splat(6), .incarnation = db.statementBinding().domain().? };
+    const range = db.core.byteRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+    const initial = (try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(1), bounds)).progress;
+    const clock: vis.RowClock = .{ .lineage = owner.lineage, .physical = 42 };
+    const first = (try db.artifactInventoryDesired(tmp, 16)).command;
+    try db.applyOrderedTimelineMutation(.{ .artifact_catalog = first }, .{ .term = 1, .index = 2 }, clock, true);
+    const source: state.Owner = .{ .namespace = first.namespace, .incarnation = 8 };
+    const partition: source_index.Partition = .{ .group = "thread", .segment = "turn", .cell = 0 };
+    const previous: source_index.Definition = .{ .table_incarnation = 1, .configuration = groups.definitionDigest("turns", turns.source.?) };
+
+    // Refresh sees B before the committed control for A reaches this voter.
+    turns.source.?.field = "body";
+    summary.prior_context.?.horizon_segments = 8;
+    _ = try db.upsertEnrichments(&.{ turns, summary });
+    const next = (try db.artifactInventoryDesired(tmp, 16)).command;
+    const replacement: source_index.Definition = .{ .table_incarnation = 1, .configuration = groups.definitionDigest("turns", turns.source.?) };
+    try std.testing.expect(!std.meta.eql(previous, replacement));
+    try std.testing.expectEqual(first.binding, next.previous.?);
+    for ([_]source_index.Definition{ previous, replacement }, [_]u16{ 2, 8 }, 0..) |definition, horizon, i| {
+        if (i == 1) try db.applyOrderedTimelineMutation(.{ .artifact_catalog = next }, .{ .term = 1, .index = 4 }, clock, true);
+        const event: source_index.Invalidation = .{ .definition = definition, .partition = partition, .document = "one", .source_revision = 1, .ordinal = 1 };
+        const request: types.BatchRequest = .{ .group_source = .{ .namespace = first.namespace, .definition = definition, .artifact = "turns", .action = .invalidate, .invalidate = .{ .owner = source, .event = event } } };
+        const position: OrderedApplyReceipt = .{ .term = 1, .index = if (i == 0) 3 else 5 };
+        for (0..2) |_| try std.testing.expect((try db.applyOrderedTimelineMutationWithAdmission(request, position, clock, true, false)) == null);
+        const status = try db.artifactInventoryStatus();
+        try std.testing.expectEqual(next.binding.digest, status.local.digest);
+        try std.testing.expectEqual(if (i == 0) first.binding else next.binding, status.ordered.?);
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        const current = try vis.Progress.load(&read, owner);
+        try std.testing.expectEqual(position, current.position);
+        try std.testing.expectEqual(initial.last, current.last);
+        try std.testing.expectEqual(initial.closed, current.closed);
+        const applied = (try propagation.currentProgress(tmp, &read, source, event)).?;
+        try std.testing.expectEqualSlices(u16, &.{horizon}, applied.horizons.?);
+        if (i == 0) try std.testing.expect((try state.pendingFor(tmp, &read, .{ .definition = replacement, .key = partition.group }, partition)) == null);
+    }
+}
+
 test "db ordered timeline grouped retirement resumes a dropped source with no active group plan" {
+    try checkOrderedGroupRetirement(false);
+}
+
+test "db ordered timeline grouped retirement keeps the baseline pin of a re-added serving source" {
+    try checkOrderedGroupRetirement(true);
+}
+
+fn checkOrderedGroupRetirement(readded: bool) !void {
     const a = std.testing.allocator;
     const vis = apply_receipts.visibility;
     const contract = @import("group_source_contract.zig");
@@ -208347,7 +208523,12 @@ test "db ordered timeline grouped retirement resumes a dropped source with no ac
     defer arena.deinit();
     const tmp = arena.allocator();
     try db.setSchemaJson(a, "{}");
-    try db.addEnrichment(.{ .name = "turns", .kind = .group, .source = .{ .group_by = "thread", .order_by = "ordinal", .segment_by = "turn", .field = "text" } });
+    // On a pristine embedded root, the first write can be what persists
+    // the namespace. Give pre-activation DDL the same identity as the voter.
+    if (try doc_identity.loadNamespaceFromStore(db.core.store) == null)
+        try doc_identity.writeNamespaceToStore(db.core.store, db.core.identity_namespace);
+    const turns = types.EnrichmentConfig{ .name = "turns", .kind = .group, .source = .{ .group_by = "thread", .order_by = "ordinal", .segment_by = "turn", .field = "text" } };
+    try db.addEnrichment(turns);
     try std.testing.expect(try db.deleteEnrichment(.group, "turns"));
     try std.testing.expect(!db.core.index_manager.hasGroupSources());
     const owner: vis.Owner = .{ .lineage = @splat(6), .incarnation = db.statementBinding().domain().? };
@@ -208380,11 +208561,16 @@ test "db ordered timeline grouped retirement resumes a dropped source with no ac
     } };
     var stale = control;
     stale.group_source.?.backfill.?.page.?.incarnation ^= 1;
+    const baseline = @import("group_source_baseline.zig");
+    const definition: @import("group_source_index.zig").Definition = .{ .table_incarnation = 1, .configuration = @import("group_sources.zig").definitionDigest("turns", turns.source.?) };
+    const pin = try baseline.selectedKey(tmp, definition);
+    if (readded) _ = try db.upsertEnrichments(&.{turns});
     const entry: OrderedApplyReceipt = .{ .term = 1, .index = 3 };
     try db.applyOrderedTimelineMutation(stale, entry, clock, true);
     var before = try db.core.store.beginReadTxn();
     defer before.abort();
     const pending = try retirement.load(tmp, &before, page.generation);
+    _ = try before.get(pin);
     try std.testing.expect(!pending.done);
     try std.testing.expectEqualStrings(page.cursor, pending.cursor);
     try std.testing.expectEqual(entry, (try vis.Progress.load(&before, owner)).position);
@@ -208395,6 +208581,12 @@ test "db ordered timeline grouped retirement resumes a dropped source with no ac
     var read = try db.core.store.beginReadTxn();
     defer read.abort();
     const progress = try retirement.load(tmp, &read, page.generation);
+    if (readded) {
+        _ = try read.get(pin);
+        const reset = try baseline.load(tmp, &read, definition, 0);
+        try std.testing.expectEqual(page.incarnation, reset.incarnation);
+        try std.testing.expectEqual(.clear, reset.phase);
+    } else try std.testing.expectError(error.NotFound, read.get(pin));
     try std.testing.expectEqual(page.done, progress.done);
     try std.testing.expectEqualStrings(page.next, progress.cursor);
     try std.testing.expectEqualDeep(pending, try retirement.load(tmp, &before, page.generation));
@@ -212712,7 +212904,7 @@ test "SQL ordered lock admission yields without holding snapshot or writer owner
         // Replay inspection coexists with readers. Mutation admission yields,
         // without leaking its independently acquired snapshot lease.
         try std.testing.expect(!try db.orderedMutationAlreadyApplied(identity));
-        try std.testing.expectError(error.RaftApplyWriterUnavailable, db.acquireSqlLockMutation(true));
+        try std.testing.expectError(error.RaftApplyWriterUnavailable, db.acquireMetadataMutation(true));
         var capture = db.core.snapshot_admission.tryAcquireCapture().?;
         capture.release();
     }
@@ -212724,10 +212916,10 @@ test "SQL ordered lock admission yields without holding snapshot or writer owner
     {
         var capture = db.core.snapshot_admission.acquireCapture();
         defer capture.release();
-        try std.testing.expectError(error.RaftApplyWriterUnavailable, db.acquireSqlLockMutation(true));
+        try std.testing.expectError(error.RaftApplyWriterUnavailable, db.acquireMetadataMutation(true));
     }
     {
-        var mutation = try db.acquireSqlLockMutation(true);
+        var mutation = try db.acquireMetadataMutation(true);
         defer mutation.release();
         try std.testing.expect(!db.core.tryLockApplyShared());
         try std.testing.expect(db.core.snapshot_admission.tryAcquireCapture() == null);
@@ -219689,6 +219881,225 @@ test "privacy scoped readiness status isolates shared catch-up telemetry" {
     pending.projection_checkpoint_status = "rebuilding";
     try std.testing.expect(DB.denseCatchUpAffectsIndex(pending, progress));
     try std.testing.expect(!DB.denseCatchUpAffectsIndex(pending, .{}));
+}
+
+const ClientReceiptCounter = struct {
+    const options: OpenOptions = .{
+        .identity_namespace = .{ .table_id = 4, .shard_id = 8, .range_id = 8 },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    const seed: types.BatchRequest = .{ .writes = &.{.{ .key = "counter", .value = "{\"count\":1}" }} };
+    const increment: types.BatchRequest = .{ .transforms = &.{.{
+        .key = "counter",
+        .operations = &.{.{ .op = .inc, .path = "count", .value_json = "1" }},
+    }} };
+    const changed: types.BatchRequest = .{ .transforms = &.{.{
+        .key = "counter",
+        .operations = &.{.{ .op = .inc, .path = "count", .value_json = "8" }},
+    }} };
+
+    fn receipt(id: u128, request: types.BatchRequest) !types.ClientReceipt {
+        const a = std.testing.allocator;
+        const bytes = try std.json.Stringify.valueAlloc(a, request, .{});
+        defer a.free(bytes);
+        return types.ClientReceipt.init("docs", 8, id, types.mutation_admission.fingerprintOf(bytes));
+    }
+
+    fn expectCounter(db: *DB, count: f64, edited: bool) !void {
+        const a = std.testing.allocator;
+        const raw = (try db.get(a, "counter")) orelse return error.TestUnexpectedResult;
+        defer a.free(raw);
+        var parsed = try std.json.parseFromSlice(struct { count: f64, edited: bool = false }, a, raw, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(count, parsed.value.count);
+        try std.testing.expectEqual(edited, parsed.value.edited);
+    }
+};
+
+test "db standalone client receipt survives reopen while derived replay is behind" {
+    const t = std.testing;
+    const a = t.allocator;
+    const C = ClientReceiptCounter;
+    var dir = try TestDirectory.init("standalone-client-receipt");
+    defer dir.cleanup();
+    var options = C.options;
+    options.defer_derived_replay_on_open = true;
+    var request = C.increment;
+    request.writes = &.{.{ .key = "vector", .value = "{\"_embeddings\":{\"dense_idx\":[1,0]}}" }};
+    const receipt = try C.receipt(17, request);
+    var version: u64 = 0;
+    var cut: u64 = 0;
+    {
+        var db = try DB.open(a, dir.path(), options);
+        defer db.close();
+        try db.addIndex(.{ .name = "dense_idx", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}" });
+        try db.batch(C.seed);
+        try db.batchIdentified(request, receipt, .none);
+        const checkpoint = try db.core.loadProjectionCheckpoint(a, "dense_idx");
+        const target = try db.probeDerivedReplayTargetSequence(a, db.core.replaySource(), .{ .name = "dense_idx", .kind = .dense_vector }, checkpoint.applied_sequence);
+        try t.expect(checkpoint.applied_sequence < target);
+        version = try documentVersionForTest(a, &db, "counter");
+        cut = try db.primaryReplayCut();
+        try db.batchIdentified(request, receipt, .none);
+        try C.expectCounter(&db, 2, false);
+        try t.expectEqual(checkpoint.applied_sequence, (try db.core.loadProjectionCheckpoint(a, "dense_idx")).applied_sequence);
+        try t.expectEqual(cut, try db.primaryReplayCut());
+        // Probe a single acquisition so the stopped worker cannot turn
+        // minimum-revision coverage into a deadline-dependent assertion.
+        const bounded: types.SearchRequest = .{
+            .index_name = "dense_idx",
+            .dense = .{ .vector = &.{ 1, 0 }, .k = 1 },
+            .limit = 1,
+            .read_mode = .at_least,
+            .minimum_revision = target,
+        };
+        var executing = false;
+        try t.expectError(error.IndexRebuilding, db.captureDenseStatement(a, bounded, bounded.dense.?, false, &executing));
+        try t.expect(!executing);
+    }
+    var reopened = try DB.open(a, dir.path(), options);
+    defer reopened.close();
+    try reopened.batchIdentified(request, receipt, .none);
+    try t.expectError(error.RequestConflict, reopened.batchIdentified(C.changed, try C.receipt(17, C.changed), .none));
+    try C.expectCounter(&reopened, 2, false);
+    try t.expectEqual(version, try documentVersionForTest(a, &reopened, "counter"));
+    try t.expectEqual(cut, try reopened.primaryReplayCut());
+}
+
+test "storage.hot_standby client receipt fences lost acknowledgements and survives promotion" {
+    const t = std.testing;
+    const a = t.allocator;
+    const C = ClientReceiptCounter;
+    const contract = @import("replication_contract.zig");
+    const outbox = @import("durable_outbox.zig");
+    const ingress = @import("replication_ingress.zig");
+    const Mirror = struct {
+        published: ?[32]u8 = null,
+
+        fn next(_: *anyopaque) u64 {
+            return 1;
+        }
+        fn identity(_: *anyopaque) contract.Publisher.Identity {
+            return .{ .table_id = 4, .shard_id = 8, .timeline_id = 1, .epoch = 1 };
+        }
+        fn publish(mirror: contract.AsyncEffectMirror, kind: outbox.Kind, payload: []const u8, namespace: doc_identity.Namespace) !u64 {
+            const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
+            try t.expectEqual(outbox.Kind.batch, kind);
+            try t.expect(namespace.eql(C.options.identity_namespace.?));
+            if (self.published != null) return error.UnexpectedPublish;
+            self.published = types.mutation_admission.fingerprintOf(payload);
+            return 1;
+        }
+        fn recover(mirror: contract.AsyncEffectMirror, kind: outbox.Kind, pending: outbox.DurableReplicationOutbox, _: doc_identity.Namespace) !u64 {
+            const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
+            try t.expectEqual(outbox.Kind.batch, kind);
+            try t.expectEqual(self.published.?, types.mutation_admission.fingerprintOf(pending.payload));
+            return pending.from_lsn;
+        }
+        fn preflight(_: contract.AsyncEffectMirror, _: bool) !void {}
+        fn complete(_: contract.AsyncEffectMirror, lsn: u64) !void {
+            try t.expectEqual(@as(u64, 1), lsn);
+            return error.TestAcknowledgementFailed;
+        }
+        fn bind(self: *@This()) contract.AsyncEffectMirror {
+            return .{
+                .publisher = .{ .ptr = self, .vtable = &.{ .next_lsn = next, .identity = identity, .publish = publish, .recover = recover, .preflight = preflight, .complete = complete } },
+                .requirements = .{ .synchronous = true, .durable_outbox = true },
+            };
+        }
+        fn deny(_: *const anyopaque) anyerror!void {
+            return error.NotLeader;
+        }
+        fn record(lsn: u64, payload: []const u8) replication_record_mod.RecordView {
+            return .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .table_id = 4, .shard_id = 8, .timeline_id = 1, .epoch = 1, .lsn = lsn, .previous_lsn = lsn - 1, .payload = payload };
+        }
+    };
+    var primary_dir = try TestDirectory.init("client-receipt-primary");
+    defer primary_dir.cleanup();
+    var standby_dir = try TestDirectory.init("client-receipt-standby");
+    defer standby_dir.cleanup();
+    var mirror: Mirror = .{};
+    const fenced: contract.WriteGate = .{ .borrowed = .{ .ptr = &mirror, .check_fn = Mirror.deny, .allows_background_work = false } };
+    const receipt = try C.receipt(7, C.increment);
+    const changed = try C.receipt(7, C.changed);
+    const fresh = try C.receipt(8, C.increment);
+    var primary = try DB.open(a, primary_dir.path(), C.options);
+    defer primary.close();
+    try primary.batch(C.seed);
+    primary.local_execution.replication_async_batch_mirror = mirror.bind();
+    defer primary.local_execution.replication_async_batch_mirror = null;
+    try t.expectError(error.TestAcknowledgementFailed, primary.batchIdentified(C.increment, receipt, .none));
+    try C.expectCounter(&primary, 2, false);
+    var page = try durable_outbox_store.readPending(a, primary.core.store);
+    defer page.deinit(a);
+    try t.expectEqual(@as(usize, 1), page.entries.len);
+    const pending = try decodeDurableReplicationOutbox(page.entries[0].value);
+    try t.expectEqual(mirror.published.?, types.mutation_admission.fingerprintOf(pending.payload));
+    var version: u64 = 0;
+    var cut: u64 = 0;
+    {
+        var standby = try DB.open(a, standby_dir.path(), C.options);
+        defer standby.close();
+        try standby.batch(C.seed);
+        standby.local_execution.replication_write_gate = fenced;
+        const first = Mirror.record(pending.from_lsn, pending.payload);
+        try ingress.applyRecord(&standby, first);
+        try ingress.applyRecord(&standby, first);
+        try t.expectEqual(@as(u64, 1), try standby.replicationAppliedSequence());
+        try C.expectCounter(&standby, 2, false);
+        try t.expectEqualDeep(types.mutation_admission.History{ .committed = receipt.digest }, try apply_receipts.clientHistory(a, standby.core.store, receipt));
+        try t.expectError(error.NotLeader, standby.batchIdentified(C.increment, receipt, .none));
+        // The primary still owes the acknowledgement even after standby apply.
+        try t.expectError(error.TestAcknowledgementFailed, primary.batchIdentified(C.increment, receipt, .none));
+        primary.local_execution.replication_write_gate = fenced;
+        try t.expectError(error.NotLeader, primary.batchIdentified(C.increment, receipt, .none));
+        try t.expectError(error.NotLeader, primary.batchIdentified(C.increment, fresh, .none));
+        try C.expectCounter(&primary, 2, false);
+
+        // Redelivery at a newer LSN must consume that position without
+        // overwriting an intervening edit with the original postimage.
+        const edit = try replication_effects_mod.encodeBatchMutationRequestAlloc(a, .{
+            .writes = &.{.{ .key = "counter", .value = "{\"count\":2,\"edited\":true}" }},
+        });
+        defer a.free(edit);
+        try ingress.applyRecord(&standby, Mirror.record(2, edit));
+        version = try documentVersionForTest(a, &standby, "counter");
+        cut = try standby.primaryReplayCut();
+        try ingress.applyRecord(&standby, Mirror.record(3, pending.payload));
+        try t.expectEqual(@as(u64, 3), try standby.replicationAppliedSequence());
+        try C.expectCounter(&standby, 2, true);
+        try t.expectEqual(version, try documentVersionForTest(a, &standby, "counter"));
+        try t.expectEqual(cut, try standby.primaryReplayCut());
+        try ingress.applyRecord(&standby, .{
+            .kind = .timeline_switch,
+            .payload_codec = .json,
+            .cluster_id = 1,
+            .table_id = 4,
+            .shard_id = 8,
+            .timeline_id = 2,
+            .epoch = 2,
+            .lsn = 4,
+            .previous_lsn = 3,
+            .payload =
+            \\{"parent_timeline_id":1,"new_timeline_id":2,"parent_epoch":1,"new_epoch":2,"required_lsn":3,"forced":false,"data_loss_possible":false}
+            ,
+        });
+    }
+    var promoted = try DB.open(a, standby_dir.path(), C.options);
+    defer promoted.close();
+    try t.expectEqual(@as(u64, 4), try promoted.replicationAppliedSequence());
+    try promoted.batchIdentified(C.increment, receipt, .none);
+    try t.expectError(error.RequestConflict, promoted.batchIdentified(C.changed, changed, .none));
+    try C.expectCounter(&promoted, 2, true);
+    try t.expectEqual(version, try documentVersionForTest(a, &promoted, "counter"));
+    try t.expectEqual(cut, try promoted.primaryReplayCut());
+    try promoted.batchIdentified(C.increment, fresh, .none);
+    try promoted.batchIdentified(C.increment, receipt, .none);
+    try C.expectCounter(&promoted, 3, true);
+    try t.expectEqual(@as(u64, 4), try promoted.replicationAppliedSequence());
 }
 
 test "db standby DAG fence replays a durable ordered acquire and release" {

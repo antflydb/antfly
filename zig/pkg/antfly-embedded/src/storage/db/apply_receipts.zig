@@ -22,6 +22,25 @@ const docstore_mod = @import("../docstore.zig");
 const internal_keys = @import("../internal_keys.zig");
 pub const OrderedApplyReceipt = @import("types.zig").OrderedApplyReceipt;
 
+const policy = @import("mutation_admission.zig");
+pub const ClientKey = [internal_keys.client_receipt_prefix.len + @sizeOf(policy.Digest)]u8;
+
+pub fn clientKey(client: policy.ClientReceipt) ClientKey {
+    return internal_keys.client_receipt_prefix ++ client.key;
+}
+
+/// Client retries are independent of replaying an ordered position. Never
+/// rotate this entry when a different client or a new leader makes progress.
+pub fn clientHistory(alloc: Allocator, store: *docstore_mod.DocStore, client: policy.ClientReceipt) !policy.History {
+    const bytes = store.get(alloc, &clientKey(client)) catch |err| switch (err) {
+        error.NotFound => return .absent,
+        else => return err,
+    };
+    defer alloc.free(bytes);
+    if (bytes.len != @sizeOf(policy.Digest)) return error.CorruptOutcomeMarker;
+    return .{ .committed = bytes[0..@sizeOf(policy.Digest)].* };
+}
+
 pub const ordered_apply_receipt_value_len = 2 * @sizeOf(u64);
 
 pub fn orderedApplyReceiptWrite(

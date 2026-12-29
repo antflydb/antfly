@@ -1249,14 +1249,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 preencoded_replication_batch_payload = (if (req.artifact_catalog != null)
                     replication_effects_mod.encodeArtifactCatalogMutationRequestAlloc(preparation_alloc, req, opts.ordered_apply_receipt orelse return error.InvalidArtifactCatalogCommand)
                 else if (opts.ordered_apply_receipt) |entry|
-                    replication_effects_mod.encodeRaftBatchMutationRequestAlloc(preparation_alloc, opts.restore_replication_request orelse effective_req, entry)
+                    replication_effects_mod.encodeRaftBatchMutationRequestWithClientReceiptAlloc(preparation_alloc, opts.restore_replication_request orelse effective_req, entry, opts.client_receipt)
                 else
-                    replication_effects_mod.encodeBatchMutationRequestAlloc(preparation_alloc, opts.restore_replication_request orelse effective_req)) catch |err| blk: {
+                    replication_effects_mod.encodeBatchMutationRequestWithClientReceiptAlloc(preparation_alloc, opts.restore_replication_request orelse effective_req, opts.client_receipt)) catch |err| blk: {
                     if (err == error.OutOfMemory) return err;
                     // Non-resource encoding failures retain best-effort async
                     // behavior. Admission failures must never retry allocation
                     // uncharged after commit.
-                    if (scoped_replication or replicationMirrorSyncEnabled(mirror)) return err;
+                    if (opts.client_receipt != null or scoped_replication or replicationMirrorSyncEnabled(mirror)) return err;
                     break :blk null;
                 };
             };
@@ -1417,6 +1417,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
+            // The optimistic lookup precedes preparation. A restore can
+            // invalidate it before apply, so confirm absence in this owner.
+            if (opts.client_receipt) |client| {
+                const history = try @import("apply_receipts.zig").clientHistory(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store, client);
+                if (history != .absent) return error.CommitDecisionUnknown;
+            }
             const Receipt = @import("../statement_range.zig").MetadataReceipt;
             var timeline_receipt: Receipt = .{};
             var ordered_writes: []const docstore_mod.KVPair = &.{};
@@ -3434,9 +3440,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (effect.value != null) try transferred_group_changed.append(group_alloc, info.document) else try transferred_group_deleted.append(group_alloc, info.document);
                 }
             }
-            // A retired declaration can overtake a queued worker command.
-            // Its durable queues drive a fresh visit. A missing local projection,
-            // even an empty one during GC, must instead leave the log pending.
+            // Rows use the serving write plan. An isolated control instead
+            // belongs to the last catalog installed in its ordered prefix.
+            var historical_groups: ?group_mutations.Plan = null;
+            defer if (historical_groups) |*historical| historical.deinit();
+            var control_plan = group_plan;
+            var retirement_digest: ?[32]u8 = null;
             const group_control: @TypeOf(opts.group_source_command) = selected: {
                 const command = opts.group_source_command orelse break :selected null;
                 if (!timeline_group) break :selected command;
@@ -3449,11 +3458,27 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (!catalog.binding.activatesWithCatalog() or authority.epoch != catalog.binding.epoch or
                     !std.meta.eql(authority.namespace, command.namespace) or
                     !std.meta.eql(authority.catalog_digest, catalog.binding.digest)) break :selected null;
-                if (!preparation.write_plan.?.plan().matchesArtifactInventory(catalog.catalogs) or
-                    !std.meta.eql((try inventory.catalogs(&group_overlay)).digest(), catalog.binding.digest))
-                    return error.StorageOwnerAdmissionPending;
-                if (command.action == .retire) break :selected command;
-                if (group_plan) |plan| for (plan.entries) |entry| {
+                const local = try inventory.catalogs(&group_overlay);
+                const local_digest = local.digest();
+                if (!preparation.write_plan.?.plan().matchesArtifactInventory(local)) return error.StorageOwnerAdmissionPending;
+                if (!std.meta.eql(local_digest, catalog.binding.digest)) {
+                    // Owner refresh may already have projected a later descriptor.
+                    // Never treat an absent or partially published local plan as
+                    // evidence of a newer one, including during retirement.
+                    const seal = (try inventory.publicationIdentity(&group_overlay)) orelse return error.StorageOwnerAdmissionPending;
+                    if (!std.meta.eql(seal.digest, local_digest) or local.enrichments.len == 0) return error.StorageOwnerAdmissionPending;
+                    if (!std.mem.eql(u8, local.enrichments, catalog.catalogs.enrichments)) {
+                        historical_groups = try group_mutations.Plan.fromOrderedEnrichments(group_alloc, catalog.catalogs.enrichments);
+                        control_plan = &historical_groups.?;
+                    }
+                }
+                if (command.action == .retire) {
+                    retirement_digest = try S.ownerField(self, "core").*.index_manager.artifact_semantic_cache.get(group_alloc, catalog.catalogs);
+                    break :selected command;
+                }
+                // An ordered retirement may have overtaken a queued command.
+                // Its durable queues drive a fresh visit.
+                if (control_plan) |plan| for (plan.entries) |entry| {
                     if (std.mem.eql(u8, entry.name, command.artifact) and std.meta.eql(entry.configuration, command.definition.configuration))
                         break :selected command;
                 };
@@ -3463,13 +3488,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // candidates. Every replica consumes the same portable clock tick,
             // even if a stale covering hint is absent on one of them. Imported
             // clocks may be ahead of this owner's Raft log after range handoff.
-            if (group_plan) |plan| if (plan.entries.len != 0 and (effective_req.writes.len != 0 or effective_req.deletes.len != 0 or (if (group_control) |command| command.action == .backfill else false))) {
+            if (control_plan) |plan| if (plan.entries.len != 0 and (effective_req.writes.len != 0 or effective_req.deletes.len != 0 or (if (group_control) |command| command.action == .backfill else false))) {
                 const table = try group_mutations.tableIdentity(&group_overlay, S.ownerField(self, "core").*.identity_namespace.table_id, S.ownerField(self, "root_incarnation").*);
                 _ = try group_overlay.eventRevision(.{ .table_incarnation = table, .configuration = plan.entries[0].configuration });
             };
             if (group_control) |command| apply_group: {
                 const empty_groups = group_mutations.Plan{ .arena = undefined, .entries = &.{} };
-                const plan = group_plan orelse &empty_groups;
+                const plan = control_plan orelse &empty_groups;
                 var matched = false;
                 var matched_entry: ?group_mutations.Plan.Entry = null;
                 for (plan.entries) |entry| if (std.mem.eql(u8, entry.name, command.artifact) and std.mem.eql(u8, &entry.configuration, &command.definition.configuration)) {
@@ -3527,7 +3552,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // Reads already cache this digest by exact catalog bytes.
                     // Reuse the same content fence for each retirement page;
                     // unchanged large alias catalogs need no canonical rebuild.
-                    const retired = try @import("group_source_retirement.zig").applyPage(internal_keys, group_alloc, &group_overlay, plan, table, @import("group_source_baseline.zig").retirementGeneration(@import("group_source_baseline.zig").sourceGeneration(S.ownerField(self, "core").*.index_manager.activeSchemaVersion() orelse 0, namespace, S.ownerField(self, "core").*.byteRange().start, S.ownerField(self, "core").*.byteRange().end, S.ownerField(self, "root_incarnation").*), try S.ownerField(self, "core").*.index_manager.artifact_semantic_cache.get(group_alloc, try @import("artifact_inventory.zig").catalogs(&group_overlay))), command.backfill.?.page.?, .{ .start = S.ownerField(self, "core").*.byteRange().start, .end = S.ownerField(self, "core").*.byteRange().end });
+                    const digest = retirement_digest orelse try S.ownerField(self, "core").*.index_manager.artifact_semantic_cache.get(group_alloc, try @import("artifact_inventory.zig").catalogs(&group_overlay));
+                    const retired = try @import("group_source_retirement.zig").applyPage(internal_keys, group_alloc, &group_overlay, plan, table, @import("group_source_baseline.zig").retirementGeneration(@import("group_source_baseline.zig").sourceGeneration(S.ownerField(self, "core").*.index_manager.activeSchemaVersion() orelse 0, namespace, S.ownerField(self, "core").*.byteRange().start, S.ownerField(self, "core").*.byteRange().end, S.ownerField(self, "root_incarnation").*), digest), command.backfill.?.page.?, .{ .start = S.ownerField(self, "core").*.byteRange().start, .end = S.ownerField(self, "core").*.byteRange().end });
+                    // Serving DDL may have re-added a definition *after* this
+                    // ordered retirement. Recreate its empty baseline pin in
+                    // the same batch, as DDL would after applying this page.
+                    // Never restore removed readiness, members or snapshots.
+                    if (historical_groups != null) if (group_plan) |serving| {
+                        const baseline = @import("group_source_baseline.zig");
+                        for (serving.entries) |live| {
+                            const definition = @import("group_source_index.zig").Definition{ .table_incarnation = table, .configuration = live.configuration };
+                            const key = try baseline.selectedKey(group_alloc, definition);
+                            if (group_overlay.effects.get(key)) |value| {
+                                if (value == null) try baseline.pinIncarnation(group_alloc, &group_overlay, definition);
+                            }
+                        }
+                    };
                     group_staged.deleted = retired.deleted_sources;
                     for (retired.changed_artifacts) |key| try appendUniqueOwnedKeyIndexed(S.ownerField(self, "alloc").*, &changed_graph_artifact_keys, &changed_graph_artifact_key_set, key);
                 } else if (command.action == .backfill) {
@@ -3992,6 +4032,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (lsn != 0) {
                     try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, replicationAppliedSequenceWrite(lsn, &replication_applied_lsn_value_buf));
                 }
+            }
+            // Commit the original identity with rows, replay cursor and outbox.
+            // Both buffers remain live until the primary ticket is consumed.
+            var client_key: @import("apply_receipts.zig").ClientKey = undefined;
+            if (opts.client_receipt) |*client| {
+                client_key = @import("apply_receipts.zig").clientKey(client.*);
+                try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = &client_key, .value = &client.digest });
             }
             // Transaction completion owns its own idempotency boundary.
             // Ordinary mutations include the range head in the row commit.

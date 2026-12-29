@@ -129,6 +129,7 @@ pub const BoundTableWriteSource = struct {
                 .commit_transaction_with_cancellation = commitTransactionWithCancellation,
                 .commit_batch = commitBatch,
                 .commit_batch_with_cancellation = commitBatchWithCancellation,
+                .commit_identified_batch = commitIdentifiedBatch,
                 .commit_transaction_with_id = commitTransactionWithId,
                 .commit_transaction_with_id_with_cancellation = commitTransactionWithIdAndCancellation,
                 .acknowledge_transaction_commit = acknowledgeTransactionCommit,
@@ -734,6 +735,31 @@ pub const BoundTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
     ) !?distributed_txn.CommitOutcome {
         return try commitBatchWithCancellation(ptr, alloc, tables, sync_level, .none);
+    }
+
+    fn commitIdentifiedBatch(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync: db_mod.types.SyncLevel,
+        cancellation: db_mod.types.CancellationToken,
+        identity: @import("operation.zig").ShardWriteIdentity,
+    ) !distributed_txn.CommitOutcome {
+        const self: *BoundTableWriteSource = @ptrCast(@alignCast(ptr));
+        const rows = try identifiedDocument(tables, sync);
+        if (identity.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
+        if (!std.mem.eql(u8, self.table_name, tables[0].table_name) or
+            identity.group != (self.owner_group_id orelse return error.IdentifiedBatchUnsupported)) return error.TopologyChanged;
+        const bytes = try @import("batch_internal.zig").encodeIdentifiedRows(alloc, self.table_name, rows);
+        defer alloc.free(bytes);
+        const receipt = try db_mod.types.ClientReceipt.init(self.table_name, identity.group, identity.id, db_mod.types.mutation_admission.fingerprintOf(bytes));
+        const db = try self.activeDb();
+        if (comptime !@hasDecl(db_mod.DB, "batchIdentified")) return error.IdentifiedBatchUnsupported;
+        db.batchIdentified(rows, receipt, cancellation) catch |err| switch (err) {
+            error.IntentConflict, error.VersionConflict => return .{ .conflict = boundConflict(tables[0], err) },
+            else => return err,
+        };
+        return .{ .committed = .{ .participant_count = 1 } };
     }
 
     pub fn commitBatchWithCancellation(
@@ -1494,6 +1520,38 @@ pub fn nextTxnId(io: ?Io) db_mod.types.TxnId {
     std.mem.writeInt(u64, txn_id[0..8], nextTxnTimestamp(null), .big);
     std.mem.writeInt(u64, txn_id[8..16], nonce, .big);
     return txn_id;
+}
+
+/// Shared constraint inventory. A new authority belongs here, above the
+/// local, Raft and QuePaxa adapters. The execution owner still validates
+/// schema, range membership and every attached proof on submission.
+pub fn constraintsFor(req: distributed_txn.TableCommitRequest) db_mod.types.mutation_admission.Constraints {
+    return .{
+        .source = req.source_admission != null,
+        .graph = req.dag_owners.len != 0 or req.graph_preparation != null or req.normalized_graph_rows or
+            req.graph_writes.len != 0 or req.graph_deletes.len != 0,
+        .integrity = req.integrity.len != 0 or req.integrity_commands.len != 0 or req.relational_activation != null or
+            req.relational_retirement != null or req.relational_index_maintenance != null or
+            req.relational_integrity_generation_set != null or req.relational_repair,
+        .participants = req.sql_persistence != null or req.bound_catalog_incarnation != null or
+            req.document_revision_handoffs.len != 0 or req.range_guards.len != 0 or req.trigger_receipts.len != 0 or
+            req.relational_schema_version != null or req.schema_version != null or req.trigger_minter != null or
+            req.relation_owner_minter != null or req.row_policy_principal_proof.len != 0 or req.row_policy_database.len != 0 or
+            req.row_policy_admitted_at_seconds != 0 or req.restore_staging_scope != null or req.restore_staging_plan_id != null,
+    };
+}
+
+pub fn requiresCoordinatedBatch(req: distributed_txn.TableCommitRequest) bool {
+    return constraintsFor(req).coordinated();
+}
+
+pub fn identifiedDocument(tables: []const distributed_txn.TableCommitRequest, sync: db_mod.types.SyncLevel) !db_mod.types.BatchRequest {
+    if (tables.len != 1 or sync != .write or requiresCoordinatedBatch(tables[0]) or tables[0].predicates.len != 0)
+        return error.IdentifiedBatchUnsupported;
+    var rows = routedDocumentBatch(tables[0], sync);
+    rows.seed_report = null;
+    if (!rows.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+    return rows;
 }
 
 pub fn boundFastBatchRequest(table: distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel) ?db_mod.types.BatchRequest {

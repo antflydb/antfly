@@ -1558,7 +1558,7 @@ fn identifiedGraphRequest(a: A, table: []const u8, batch: local.storage_db_types
 /// A merge or split can invalidate the shard named by a retry. Its durable
 /// graph outcome is still in the metadata registry and can be recovered
 /// without reserving the key on the new route.
-pub fn recoverIdentifiedGraphAfterRouteChange(
+pub fn recoverIdentifiedMutation(
     server: *http.ApiHttpServer,
     a: A,
     user: ?http.AuthenticatedIdentity,
@@ -1568,9 +1568,7 @@ pub fn recoverIdentifiedGraphAfterRouteChange(
     key: local.api_operation.ShardWriteIdentity,
 ) !?distributed.CommitOutcome {
     if (server.cfg.dag_preparation == null or tables.len != 1 or sync != .write) return null;
-    var batch = local.api_local_table_writes.routedDocumentBatch(tables[0], sync);
-    batch.seed_report = null;
-    if (!batch.hasOnlyOrdinaryDocumentEffects()) return null;
+    const batch = local.api_local_table_writes.identifiedDocument(tables, sync) catch return null;
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -1591,18 +1589,8 @@ pub fn commitGraphMutation(
     tables: []const distributed.TableCommitRequest,
     sync: local.storage_db_types.SyncLevel,
 ) !?distributed.CommitOutcome {
-    if (tables.len == 0 or server.cfg.dag_preparation == null) return null;
+    if (tables.len == 0 or server.cfg.dag_preparation == null) return error.GraphConstraintNotReady;
     const catalog = server.catalogSource();
-    if (context.batch_identity == null) {
-        const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
-        try context.ensureActive();
-        var route_budget = catalog.budget(deadline);
-        route_budget.cancellation = context.cancellation;
-        const has_dag = catalog.batchHasDag(a, tables, route_budget) catch |err|
-            return distributed.preDispatchRoutingError(err, .{});
-        if (!has_dag) return null;
-    }
-
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -1611,10 +1599,7 @@ pub fn commitGraphMutation(
     var id: [16]u8 = undefined;
     var claimed_table: u64 = 0;
     const identified: ?registry.GraphRequest = if (context.batch_identity) |key| identified: {
-        if (tables.len != 1 or sync != .write) return error.IdentifiedBatchUnsupported;
-        var batch = local.api_local_table_writes.routedDocumentBatch(tables[0], sync);
-        batch.seed_report = null;
-        if (!batch.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+        const batch = try local.api_local_table_writes.identifiedDocument(tables, sync);
         const request = try identifiedGraphRequest(scratch, tables[0].table_name, batch, key);
         id = request.operationId();
         const cut = try source.snapshot(scratch, .{ .graph_request = id });

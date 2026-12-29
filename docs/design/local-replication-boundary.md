@@ -58,6 +58,32 @@ factory captures policy, wait context, and telemetry pointers; copying a binding
 preserves its configuration snapshot without an allocation or mutable global
 policy. Semantic equality belongs to the adapter.
 
+## Client retries and promotion
+
+[Mutation admission](statement-visibility.md#mutation-admission-and-execution)
+distinguishes the client key from the ordered apply cursor, replication LSN
+and index watermark. Local storage owns the receipt. A keyed write stores
+the original digest in the primary batch with its postimages and required
+outbox entries. A keyed admission remains exclusive through group durability.
+An unkeyed write keeps its existing payload and batching behavior.
+
+The log carries the original client identity alongside the expanded rows.
+An old reader that ignores unknown fields must reject the versioned
+envelope. A standby installs the receipt and its LSN with the row effects.
+Redelivery of the same identity at another log position consumes the new
+position without overwriting later edits. A different payload cannot
+reuse that identity. A synchronous write still owes any unfulfilled
+replication acknowledgement even if the primary can already read its row.
+
+A role change fences the former primary and checks the promoted prefix.
+If the standby received the mutation and receipt, retry returns the stored
+outcome even if a graph constraint became active or replay still lags.
+A minimum-revision read must independently satisfy its requested floor.
+An asynchronous promotion across a missing suffix may lose a committed
+write and its receipt. No local retry protocol can reconstruct that missing
+suffix. Keep the failover loss signal, slot ownership and epoch fences
+under the replication controller.
+
 ## Commit and recovery ordering
 
 Fail-closed preflight still runs under the publication lock before local commit.

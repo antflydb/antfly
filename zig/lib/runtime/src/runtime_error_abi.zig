@@ -44,10 +44,6 @@ test "identified batch failures preserve meaning across API and data callbacks" 
     try std.testing.expectEqual(@backingInt(Code.conflict), conflict.code);
     try std.testing.expectEqual(@as(c_int, 1236), conflict.detail);
     try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
-    const graph_required = statusFromError(error.IdentifiedGraphRequired);
-    try std.testing.expectEqual(@backingInt(Code.conflict), graph_required.code);
-    try std.testing.expectEqual(@as(c_int, 1249), graph_required.detail);
-    try std.testing.expectEqual(error.IdentifiedGraphRequired, errorFromStatus(graph_required));
 }
 
 test "windowed batch rejections preserve terminal retry semantics across callbacks" {
@@ -1381,7 +1377,7 @@ pub const Detail = enum(c_int) {
     request_from_future = 1246,
     wrong_request_scope = 1247,
     upstream_response_truncated = 1248,
-    identified_graph_required = 1249,
+    // 1249 is retired. Admission is decided before transport.
     quorum_unavailable = 1250,
     conflicting_split_transition = 1251,
     constraint_validation_failed = 1252,
@@ -2719,7 +2715,6 @@ pub fn statusFromError(err: anyerror) Status {
         error.ManagedPrimaryKeyPolicyUnavailable => status(.unavailable, .managed_primary_key_policy_unavailable),
         error.UnsupportedTableCommand => status(.unsupported, .unsupported_table_command),
         error.IdentifiedBatchUnsupported => status(.unsupported, .identified_batch_unsupported),
-        error.IdentifiedGraphRequired => status(.conflict, .identified_graph_required),
         error.RequestConflict => status(.conflict, .request_conflict),
         error.RequestExpired => status(.conflict, .request_expired),
         error.RequestFromFuture => status(.conflict, .request_from_future),
@@ -4271,7 +4266,6 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .ambiguous_text_index => "AmbiguousTextIndex",
         .unsupported_table_command => "UnsupportedTableCommand",
         .identified_batch_unsupported => "IdentifiedBatchUnsupported",
-        .identified_graph_required => "IdentifiedGraphRequired",
         .request_conflict => "RequestConflict",
         .request_expired => "RequestExpired",
         .request_from_future => "RequestFromFuture",

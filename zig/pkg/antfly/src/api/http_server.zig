@@ -17566,30 +17566,8 @@ pub const ApiHttpServer = struct {
         sync_level: db_mod.types.SyncLevel,
         request: api_operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
-        const graph = @import("sql/session/prepared_coordinator.zig");
         const credential: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
-        const user = if (credential) |value| value.* else null;
-        request.ensureDeadlineActive() catch |err| return if (err == error.DeadlineExceeded) error.PreDecisionDeadlineExceeded else err;
-        if (request.batch_identity) |identity| {
-            // A windowed key authorizes one shard history. The graph
-            // coordinator's opaque reservation cannot replace that proof.
-            if (identity.windowed_incarnation != null)
-                return try source.commitBatchWithContext(alloc, tables, sync_level, request);
-            if (source.commitBatchWithContext(alloc, tables, sync_level, request)) |outcome| {
-                return outcome;
-            } else |err| switch (err) {
-                error.IdentifiedGraphRequired => {},
-                error.TopologyChanged, error.IdentifiedBatchUnsupported => {
-                    if (err == error.IdentifiedBatchUnsupported and self.cfg.graph_request_claim == null) return err;
-                    if (try graph.recoverIdentifiedGraphAfterRouteChange(self, alloc, user, request, tables, sync_level, identity)) |outcome| return outcome;
-                    return err;
-                },
-                else => return err,
-            }
-        }
-        if (try graph.commitGraphMutation(self, alloc, user, request, tables, sync_level)) |outcome| return outcome;
-        if (request.batch_identity != null) return error.GraphConstraintNotReady;
-        return source.commitBatchWithContext(alloc, tables, sync_level, request);
+        return @import("mutation_execution.zig").execute(self, alloc, if (credential) |value| value.* else null, request, tables, sync_level, .multi_batch, source);
     }
 
     /// Only use at read-only preparation boundaries, never around commit.
@@ -17898,7 +17876,7 @@ pub const ApiHttpServer = struct {
             error.RequestExpired => return error.RequestExpired,
             error.WrongRequestScope => return error.WrongRequestScope,
             error.RequestFromFuture => return error.RequestFromFuture,
-            error.IdentifiedBatchUnsupported, error.IdentifiedGraphRequired, error.UnsupportedTableCommand, error.UnsupportedWriteGuarantee => {
+            error.IdentifiedBatchUnsupported, error.UnsupportedTableCommand, error.UnsupportedWriteGuarantee => {
                 if (request.batch_identity != null) return error.IdentifiedBatchUnsupported;
                 request.noteBatchFailure(err);
                 return error.InternalFailure;

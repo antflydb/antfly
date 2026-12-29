@@ -18,6 +18,8 @@ const filter_predicate = @import("query/predicate.zig");
 const Allocator = std.mem.Allocator;
 /// Shared transient/permanent classification and operator hints for
 /// enrichment and repair failures.
+pub const mutation_admission = @import("mutation_admission.zig");
+pub const ClientReceipt = mutation_admission.ClientReceipt;
 pub const repair_failure = @import("repair_failure.zig");
 pub const SparseOrdinalSelection = @import("../../sparse/ordinal_lookup.zig").Selection;
 pub const SparseOrdinalWorkBudget = @import("../../sparse/ordinal_lookup.zig").WorkBudget;

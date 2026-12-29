@@ -185,6 +185,7 @@ pub const GlobalReplayKind = enum(u8) {
     statement_timeline = 0x5f,
     // The existing context dependency inbox already occupies 0x5e on disk.
     ocr_recovery = 0x60,
+    client_receipt = 0x61,
     promoted_keys_state = 0x44,
     graph_expiration = 0x54,
     outcome_receipt = 0x55,
@@ -317,6 +318,7 @@ pub const replication_applied_lsn_key = globalReplayPrefix(.replication_applied)
 pub const ordered_document_applied_entry_key = globalReplayPrefix(.ordered_document_applied);
 /// Exported-write outcome markers: `prefix ++ writer_id` holds the sequence of
 /// that writer's last applied call. See `db/apply_receipts.zig`.
+pub const client_receipt_prefix = globalReplayPrefix(.client_receipt);
 pub const outcome_receipt_prefix = globalReplayPrefix(.outcome_receipt);
 pub const artifact_presence_key = globalReplayPrefix(.artifact_presence);
 /// Last replay sequence carrying primary upserts, deletes or replacements.

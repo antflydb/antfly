@@ -1384,6 +1384,8 @@ pub const BatchExecutionOptions = struct {
     bypass_replication_write_gate: bool = false,
     replication_applied_lsn_marker: ?u64 = null,
     online_source_applied_index: ?u64 = null,
+    /// Captured from the authorized original request before transformations.
+    client_receipt: ?types.ClientReceipt = null,
     ordered_apply_receipt: ?OrderedApplyReceipt = null,
     /// Local scheduling context, never supplied by a client or the log.
     ordered_worker: bool = false,

@@ -1,0 +1,72 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Database mutation execution, shared by the table, multi-batch and
+//! transaction APIs. Adapters supply authenticated inputs and a replication
+//! port. A failed proposal is never an instruction to try a different write.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const policy = local.storage_db_types.mutation_admission;
+const http = @import("http_server.zig");
+const txn = @import("distributed_txn.zig");
+const coordinator = @import("sql/session/prepared_coordinator.zig");
+
+pub const Mode = enum { transaction, multi_batch };
+
+pub fn execute(
+    server: *http.ApiHttpServer,
+    a: std.mem.Allocator,
+    user: ?http.AuthenticatedIdentity,
+    context: local.api_operation.RequestContext,
+    tables: []const txn.TableCommitRequest,
+    sync: local.storage_db_types.SyncLevel,
+    mode: Mode,
+    writer: local.api_local_table_writes.TableWriteSource,
+) !?txn.CommitOutcome {
+    context.ensureActive() catch |err| return if (err == error.DeadlineExceeded) error.PreDecisionDeadlineExceeded else err;
+    const key = context.batch_identity;
+    if (key != null and (mode != .multi_batch or sync != .write or tables.len != 1))
+        return error.IdentifiedBatchUnsupported;
+
+    // Windowed keys belong to an exact shard history. They cannot be
+    // exchanged for a long-lived reservation in the transaction registry.
+    const windowed = if (key) |id| id.windowed_incarnation != null else false;
+    if (!windowed and tables.len != 0 and server.cfg.dag_preparation != null) {
+        const catalog = server.catalogSource();
+        const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
+        var budget = catalog.budget(deadline);
+        budget.cancellation = context.cancellation;
+        const graph = catalog.batchHasDag(a, tables, budget) catch |err|
+            return txn.preDispatchRoutingError(err, .{});
+        // Retired decisions remain authoritative after a graph is dropped
+        // or a split moves the request out of its original shard. Do not
+        // propose an ordinary mutation to discover historical coordination.
+        if (!graph and key != null and (server.cfg.graph_request_claim != null or server.cfg.deployment_mode != .standalone)) {
+            if (try coordinator.recoverIdentifiedMutation(server, a, user, context, tables, sync, key.?)) |outcome|
+                return outcome;
+        }
+        if (policy.plan(.{ .graph = graph }) == .coordinate) {
+            if (try coordinator.commitGraphMutation(server, a, user, context, tables, sync)) |outcome|
+                return outcome;
+            // A change between selection and participant capture requires a
+            // fresh cut. Never downgrade an already selected constraint.
+            return error.GraphConstraintNotReady;
+        }
+    }
+    return switch (mode) {
+        .transaction => writer.commitTransactionWithContext(a, tables, sync, context),
+        .multi_batch => writer.commitBatchWithContext(a, tables, sync, context),
+    };
+}

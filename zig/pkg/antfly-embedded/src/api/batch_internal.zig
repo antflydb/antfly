@@ -2632,6 +2632,18 @@ pub fn requiresDocumentVersionsEnvelope(req: db_types.BatchRequest) bool {
     return false;
 }
 
+/// Canonical client bytes precede all backend preparation. Keep the outer
+/// field order and decimal tokens stable across storage and consensus modes.
+pub fn encodeIdentifiedRows(alloc: std.mem.Allocator, table: []const u8, incoming: db_types.BatchRequest) ![]u8 {
+    var request = incoming;
+    request.seed_report = null;
+    if (request.timeline_merge_timestamps.len != 0 or request.timeline_merge_vectors.len != 0) return error.InvalidBatchRequest;
+    if (request.commit_requires == .direct_enrichments) request.prepared_enrichments_json = null;
+    const encoded = try encodeBatchRequest(alloc, request);
+    defer alloc.free(encoded);
+    return std.fmt.allocPrint(alloc, "{{\"table\":{f},\"batch\":{s}}}", .{ std.json.fmt(table, .{}), encoded });
+}
+
 pub fn encodeBatchRequest(alloc: std.mem.Allocator, req: db_types.BatchRequest) ![]u8 {
     return encodeProducerBatchRequest(alloc, req, false) catch |err| switch (err) {
         // This memory writer can fail only when allocation fails.
