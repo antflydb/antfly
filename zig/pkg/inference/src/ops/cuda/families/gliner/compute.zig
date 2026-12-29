@@ -56,6 +56,9 @@ pub const State = struct {
     encoder_attention: bool = false,
     mixed_attention: bool = false,
     boundary_inference: bool = false,
+    /// Boundary encoder matrices are stored in BF16: its norms and GELU also
+    /// store BF16 copies of their outputs for the linears that read them.
+    boundary_bf16_activations: bool = false,
     /// Boundary (relative) attention of width 64 runs the F16 tensor-core
     /// tiles of `mixed_attention` while the projections keep F32 weights.
     tensor_core_boundary_attention: bool = false,

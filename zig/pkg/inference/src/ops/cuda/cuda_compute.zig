@@ -1364,6 +1364,7 @@ pub const RuntimeStats = struct {
     gliner25_gemm_fp32_attention_calls: usize = 0,
     gliner25_compact_fp32_attention_calls: usize = 0,
     gliner25_pointer_fp32_attention_calls: usize = 0,
+    boundary_bf16_mirror_epilogues: usize = 0,
     gliner25_fused_fp32_bias_calls: usize = 0,
     deberta_stream_f16_attention_calls: usize = 0,
     deberta_stream_f16_attention_fallbacks: usize = 0,

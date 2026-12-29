@@ -364,6 +364,7 @@ test {
     _ = @import("cross_entropy.zig");
     _ = @import("row_rms_bf16.zig");
     _ = @import("block_decoder_bf16.zig");
+    _ = @import("bf16_mirror_epilogues.zig");
     _ = @import("bf16_rows_projection.zig");
     _ = @import("q4_0_tiled_projection.zig");
     _ = @import("sdpa_f32_hd72.zig");

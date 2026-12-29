@@ -2872,6 +2872,8 @@ pub const KernelModule = struct {
     deberta_attention_fused_f32: driver_mod.CUfunction = null,
     deberta_attention_stream_f32: driver_mod.CUfunction = null,
     gliner25_attention_softmax_f32: driver_mod.CUfunction = null,
+    layer_norm_residual_f32_bf16_mirror: driver_mod.CUfunction = null,
+    gelu_erf_f32_bf16_mirror: driver_mod.CUfunction = null,
     gliner25_attention_pointer_views_f32: driver_mod.CUfunction = null,
     deberta_attention_stream_f16: driver_mod.CUfunction = null,
     /// Generated tensor-core DeBERTa prefill schedule. It consumes graph
@@ -3187,6 +3189,8 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd512_f32")) return cuda_kernel_renderer.generated_flash_prefill_q16_hd512_kernel_id;
         if (std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm89_e4b_hd512_f32")) return cuda_kernel_renderer.generated_flash_prefill_e4b_hd512_kernel_id;
         if (std.mem.eql(u8, field, "gliner25_attention_softmax_f32")) return "antfly_gliner25_attention_softmax_f32_v2";
+        if (std.mem.eql(u8, field, "layer_norm_residual_f32_bf16_mirror")) return "antfly_layer_norm_residual_f32_bf16_mirror";
+        if (std.mem.eql(u8, field, "gelu_erf_f32_bf16_mirror")) return "antfly_gelu_erf_f32_bf16_mirror";
         if (std.mem.eql(u8, field, "gliner25_attention_pointer_views_f32")) return "antfly_gliner25_attention_pointer_views_f32_v1";
         return "antfly_" ++ field;
     }
@@ -13281,6 +13285,49 @@ pub const KernelModule = struct {
         var params: [15]?*anyopaque = undefined;
         for (&pointers, 0..) |*pointer, i| params[i] = @ptrCast(pointer);
         for (&dimensions, 0..) |*dimension, i| params[i + 10] = @ptrCast(dimension);
+        try launch1d(function, ctx, count, &params);
+    }
+
+    /// `normalization.layer_norm_bf16_mirror`: centered LayerNorm of `a`, or of
+    /// `a + b` when `b` is given, into `output` and its BF16 copy `mirror`, in
+    /// the boundary operators' row-norm order (eight warp rows per block).
+    pub fn launchLayerNormResidualF32Bf16Mirror(self: *const KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, mirror: buffer_mod.DeviceBuffer, a: buffer_mod.DeviceBuffer, b: ?buffer_mod.DeviceBuffer, gamma: buffer_mod.DeviceBuffer, beta: buffer_mod.DeviceBuffer, rows: usize, width: usize, eps: f32) !void {
+        const function = self.layer_norm_residual_f32_bf16_mirror orelse return error.CudaKernelUnavailable;
+        const count = try checkedTensorElements(rows, width);
+        if (count == 0) return;
+        try checkBytes(output, count);
+        try checkRawBytes(mirror, try checkedTensorElements(count, @sizeOf(u16)));
+        try checkBytes(a, count);
+        if (b) |residual| try checkBytes(residual, count);
+        try checkBytes(gamma, width);
+        try checkBytes(beta, width);
+        var pointers = [_]driver_mod.CUdeviceptr{ output.ptr, mirror.ptr, a.ptr, if (b) |residual| residual.ptr else 0, gamma.ptr, beta.ptr };
+        var row_count = try toU32(rows);
+        var row_width = try toU32(width);
+        var epsilon = eps;
+        var residual_flag: u32 = @intFromBool(b != null);
+        var params: [10]?*anyopaque = undefined;
+        for (&pointers, 0..) |*pointer, i| params[i] = @ptrCast(pointer);
+        params[6] = @ptrCast(&row_count);
+        params[7] = @ptrCast(&row_width);
+        params[8] = @ptrCast(&epsilon);
+        params[9] = @ptrCast(&residual_flag);
+        try launchBlocks(function, ctx, (rows + 7) / 8, 256, &params);
+    }
+
+    /// `elementwise.gelu_erf_bf16_mirror`: exact GELU into `output` and its
+    /// BF16 copy `mirror`.
+    pub fn launchGeluErfF32Bf16Mirror(self: *const KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, mirror: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, count: usize) !void {
+        const function = self.gelu_erf_f32_bf16_mirror orelse return error.CudaKernelUnavailable;
+        if (count == 0) return;
+        try checkBytes(output, count);
+        try checkRawBytes(mirror, try checkedTensorElements(count, @sizeOf(u16)));
+        try checkBytes(input, count);
+        var pointers = [_]driver_mod.CUdeviceptr{ output.ptr, mirror.ptr, input.ptr };
+        var elements = try toU32(count);
+        var params: [4]?*anyopaque = undefined;
+        for (&pointers, 0..) |*pointer, i| params[i] = @ptrCast(pointer);
+        params[3] = @ptrCast(&elements);
         try launch1d(function, ctx, count, &params);
     }
 

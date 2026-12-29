@@ -17205,6 +17205,7 @@ extern "C" __global__ void antfly_row_softmax_f32_vec4_block1024(
 // tile-codegen:end normalization.direct.2 family
 #include "../kernels/relative_attention_training.cuh"
 #include "../kernels/gliner25_attention_fp32.cuh"
+#include "../kernels/bf16_mirror_epilogues.cuh"
 
 // Laya inference kernels. Keep outside compiler-owned generated regions.
 // tile-codegen:begin attention.block.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)

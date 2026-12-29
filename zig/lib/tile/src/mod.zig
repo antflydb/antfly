@@ -56,6 +56,7 @@ pub const transducer_step = @import("transducer_step.zig");
 pub const head_norm = @import("head_norm.zig");
 pub const row_rms_bf16 = @import("row_rms_bf16.zig");
 pub const block_decoder_bf16 = @import("block_decoder_bf16.zig");
+pub const bf16_mirror_epilogues = @import("bf16_mirror_epilogues.zig");
 pub const bf16_rows_projection = @import("bf16_rows_projection.zig");
 pub const q4_0_tiled_projection = @import("q4_0_tiled_projection.zig");
 pub const sdpa_f32_hd72 = @import("sdpa_f32_hd72.zig");
