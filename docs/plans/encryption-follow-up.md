@@ -102,6 +102,94 @@ macOS library also passed 25 native tests with Rust 1.95.0, including all
 five [protected storage tests](../../rs/crates/embedded/tests/protected.rs),
 six SQLx tests and 14 concurrency and error handling tests.
 
+### December 29 UTC after merging main through `8ba98bcc24`
+
+The [main SDK job](https://github.com/antflydb/antfly/actions/runs/52620035001/job/162832169556)
+failed in Python discovery. On macOS arm64 the follow-up branch ran
+`python3 -m unittest discover -s scripts/ci -p 'test_*.py'` with the
+locked end-to-end environment. Of 531 tests, 530 passed. The opt-in
+Zig dependency cache read passed separately with Zig 0.17.0 using a
+local archive and offline seed. The [architecture checks](../../scripts/ci/test_zig_scratch_policy.py)
+and [local evidence tests](../../scripts/test_local_transport.py) also
+passed together under pytest, with 1,716 tests and 1,082 subtests.
+The local result does not change the status of the hosted workflow.
+
+The following builds used Zig 0.17.0 on macOS arm64 with
+`-Doptimize=Debug -Dlocal-inference=false -Dstrip=true -j1`. The source
+manifests and executable IDs below are SHA-256 prefixes.
+
+- CLI `0d0445d50519` from source manifest `0ef4c94713f0` passed
+  the [remote document tests](../../zig/e2e/antfly/test_remote_document_revocation.py).
+  Each backend exercised 13 read paths. For a projected left join, the
+  owner completed a read with HTTP 200. Replacing the row filter before
+  delivery produced HTTP 403. Revoking the key during an empty reply
+  produced 403 as well. Retrying with the old key returned 401 without
+  another owner request. Authorized controls retained both left rows
+  and excluded the private join columns.
+- The same CLI passed the encrypted three-shard graph and generated
+  text tests on Raft and QuePaxa. The [template test](../../zig/e2e/antfly/test_context_sources_auth.py)
+  changed a grant during the first fetch. The request ended before the
+  second download or embedding call. Both an ordinary directory and an
+  encrypted volume passed the refusal and subsequent authorized retry.
+- The loopback storage proxy `444fa098d770` and this CLI passed the
+  strict GCS and S3 fixtures under `require_mlkem1024_mldsa87`.
+  Both rejected classical key exchange, ML-KEM-768 and classical
+  authentication. These observations cover the local endpoints only.
+- Source manifest `b620b42e24a4` passed 26 selected runtime checks,
+  including a refused snapshot policy, deadline expiry during a response
+  and cancellation while waiting for publication. All nine SQL relation
+  access tests passed, including narrowing the nullable side of a mixed
+  join while retaining authorization for a hidden predicate.
+- Object-store runner `24905e6f89a9` from that manifest passed 273 tests.
+  We ran the five environment-dependent cases separately with local GCS
+  emulators, MinIO, Azurite and the proxy. Both explicit and inherited
+  TLS settings passed. The empty policy control failed as expected.
+  [The provider notes](../../zig/ENCRYPTION.md) distinguish the two GCS
+  emulators and the operations each one implements.
+
+The [backup recovery changes](https://github.com/antflydb/antfly/commit/e8969d20ed)
+passed 141 build steps on the same platform. The source manifest was
+`628c0071481f` and the CLI was `474e5ccc546e`. The cluster, standalone
+and cohort targets passed 163 tests. We ran the remaining S3 case
+separately with MinIO and the same storage runner (`8f7c2ce46017`).
+These cases include the following recovery decisions.
+
+- A released existence-only reservation stays in place when a conflicting
+  aggregate sends the journal to quarantine. Both sets of table data
+  remain readable. Unrecognized lease bytes defer the operation.
+- A changed artifact ID blocks local and remote journal retirement.
+  A replacement between a remote read and delete also survives.
+  The normal remote path charges the journal read, cursor removal and
+  conditional delete to the cleanup budget.
+- Cancellation after a marker, lease or head read stops the next
+  mutation. On cohort recovery, a worker accepts progress by another
+  worker only if the revision and cursor agree on the number of
+  completed cancellation steps.
+
+With CLI `474e5ccc546e`, both Raft and QuePaxa passed these cluster tests.
+
+- Four [leader discovery cases](../../zig/e2e/antfly/test_metadata_mutation_discovery.py)
+  passed in 101 seconds. Backup and restore found the leader past a
+  stalled topology read. After a lost admission reply and a failed
+  read, one receipt and one backup survived a cold metadata restart.
+- Six [distributed privacy cases](../../zig/e2e/antfly/test_distributed_privacy.py)
+  passed in 152 seconds. Monitoring and search redaction survived cold
+  majorities. Losing a successful submission reply did not cause a
+  second submission.
+
+All three [managed SQL cases](../../zig/e2e/antfly/test_managed_enrollment.py)
+passed with the same CLI in 941 seconds. A mixed join used a preserved
+public key to narrow a nullable managed relation. The prepared statement
+returned an unmatched left row with a null right value, rejected reads
+after revocation and worked again after regrant. An absent left key could
+not be used to bypass the grant check.
+
+The checkpoint suite from manifest `292cc668a45c` passed 128 tests.
+The [reporter restart case](../../zig/pkg/antfly/src/metadata/managed_checkpoint_pending.zig)
+reloads the durable rows after each approval and retries the same vote.
+A retry writes no new rows. The successor requires every refreshed voter
+to approve the original cut before publication clears the pending rows.
+
 ### December 29 UTC verifier pins, restore memory and provider identity
 
 The branch includes main through `b0f31d975d`. On macOS arm64 the

@@ -4486,6 +4486,18 @@ with an approved recovery inventory. In particular, the tested GCS
 emulator accepted a stale `ifGenerationMatch` on DELETE. Do not use that
 emulator to establish safe deletion or key retirement.
 
+The [GCS client tests](lib/objectstore/src/gcs.zig) check simple-upload
+content metadata and generation preconditions independently. Run both
+when qualifying a provider. In the local run, `fake-gcs-server` passed
+the content-type check. Google's
+[Storage Testbench](https://github.com/googleapis/storage-testbench/tree/34353fbbb0764379aa207b24116ebae313a2946d)
+passed the generation check, including rejection of a stale delete, but
+omitted the content type on a simple upload. The same stripped Debug
+client suite passed local MinIO and Azurite round trips. The proxy
+fixture exercised explicit and inherited TLS policy with synthetic
+identities. These fixtures cannot establish hosted identity or retention
+behavior.
+
 Stripped macOS arm64 package `5fbe0fb171ee` passed both the local S3
 restore and the signed KMS archive recovery tests with three negative
 controls. The first two proxies kept the ML-DSA-87 certificate and
@@ -13327,6 +13339,13 @@ the `quepaxa-history-archive/<incarnation>/<application>/<group>/<epoch>/<node>`
 wrapping scope. Archive publication verifies the archived cut and the
 original WAL before reclaiming the retired generation.
 
+Collect at least the entire voter directory for a QuePaxa voter WAL.
+A walk rooted at `wal/` alone misses transfers beside that directory.
+The recovery verifier applies the same rule to retained catalog and
+agent copies and detached data voters. It uses the enrolled WAL owner
+when the original group and node path is absent. For a selected
+`quepaxa-wal-<generation>/wal/`, begin the walk above the generation.
+
 A canceled data or catalog repair can leave
 `quepaxa-voter-snapshot.partial` at the voter root. That snapshot can
 carry a separately wrapped key even before a generation is selected.
@@ -13997,8 +14016,10 @@ clear its key dependencies.
 
 #### Derived access on encrypted volumes, Raft and QuePaxa
 
-Run the 24 mounted-volume, 36 encrypted Raft and 20 encrypted QuePaxa
-cases with the packaged CLI.
+Run the 29 mounted-volume, 45 encrypted Raft and 50 encrypted QuePaxa
+cases with the packaged CLI. The [inventory check](../scripts/test_local_transport.py)
+compares each suite with pytest collection. Earlier run counts below
+refer to the tests available on the named build.
 
 ```sh
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
@@ -14011,7 +14032,7 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
 
 Stripped Debug CLI `6abe72794353` passed all 20 APFS cases and all 31
 encrypted Raft cases on macOS arm64. The APFS run used explicit selectors.
-Its report matches the complete volume fixture inventory. The Raft run
+Its report matched the volume fixture inventory at that time. The Raft run
 selected the entire variant. A prior APFS run on `52d48993609d` returned
 an unknown write outcome during three-shard producer setup. The suite
 failed that run and used a new fixture for the subsequent run.
@@ -20193,7 +20214,14 @@ position. A cold reopen also verifies the prefix against the log. Reports
 from earlier builds without these checkpoints cannot qualify a new run.
 The volume report links every source PVC to the rolling inventory and
 requires distinct replacement claims, physical volumes and sealed
-archive digests.
+archive digests. Each capture authenticates its voter, WAL incarnation,
+binary, ordered shard groups, placement, rotation receipt, checkpoint
+when present, and source volume identity as associated data. Replay
+checks `capture_sha256` against that identity and the sealed archive's
+length and digest. This rejects a swap of two otherwise valid captures
+in a pinned report. The live worker alone has the transient decryption
+key. Regenerate volume reports that predate this field. No database or
+backup conversion is required for this evidence change.
 
 On Kubernetes v1.37.0, the stripped Debug Linux arm64 binary
 `2c349093904afe18f0d32f2900a9783c55b6b8cb0d2dbf1aa4dd9289d4ee78b4`
