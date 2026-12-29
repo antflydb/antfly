@@ -2826,6 +2826,7 @@ const OwnedRead = struct {
 
     fn validateCursor(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request) !void {
         try request.check();
+        if (!self.detached) try self.authority.request.check();
         try self.authority.credential.validate();
         var admission: ?http.RequestAdmission.Lease = if (self.detached) try self.adapter.server.acquireSqlExecution(false) else null;
         defer if (admission) |*lease| lease.release();
@@ -2909,6 +2910,14 @@ const OwnedRead = struct {
     fn validationContext(self: *OwnedRead, alloc: std.mem.Allocator, authority: *Authority) !operation.RequestContext {
         var context = try authority.context();
         if (self.adapter.server.cfg.user_manager != authority.credential.manager) return error.Unauthorized;
+        // An attached portal still owns its original snapshot. Its catalog
+        // and grant checks share that lifetime even on a later Execute or
+        // Describe. Both contexts already use the platform clock. Narrow
+        // only this check so a shorter fetch cannot shorten later fetches.
+        if (!self.detached) if (self.native_adapter.context.deadline_ns) |initial| {
+            context.deadline_ns = @min(context.deadline_ns orelse initial, initial);
+            context.ensureDeadlineActive() catch |err| return requestError(authority.request, err);
+        };
         try self.retained.requireTemporaryOwner(authority.credential, authority.request, &context);
         try self.validateViewBindings(alloc, context);
         return context;
@@ -2948,7 +2957,6 @@ const OwnedRead = struct {
         attached.session_id = self.session_id;
         try self.retained.checkInContext(alloc, self.authority.credential, attached, false, context);
         try self.authority.request.check();
-        try request.check();
     }
 
     fn validateViewBindings(self: *OwnedRead, alloc: std.mem.Allocator, context: operation.RequestContext) !void {
@@ -3454,9 +3462,11 @@ const RetainedRead = struct {
             }
             try before.recheck(try tenant_grants.capture(a, self.adapter.server, caller.?, context));
         }
-        // Native and graph bindings also wait on the catalog. A grant
-        // change during any lookup must block release before either hint advances.
+        // A grant change, cancellation or snapshot expiry during the final
+        // catalog lookup must stop delivery before either hint advances.
         try credential.confirmReadRevision(revision);
+        try request.check();
+        context.ensureDeadlineActive() catch |err| return requestError(request, err);
         self.validated = revision;
         self.validated_stamp = cut.stamp;
     }
@@ -7375,6 +7385,48 @@ test "SQL pgwire native prepared streams validate catalog changes without a redu
     // sample the catalog stamp on a warm execution. A new revision after
     // Bind re-enters the compatibility path before delivering any rows.
     source.catalog_epoch = .{ .incarnation = @splat(1), .revision = 1 };
+    {
+        // A second Execute can have a different timeout. The validation
+        // calls made before and after a page must respect both deadlines.
+        const credential = try Credential.authenticate(a, &manager, "copy-reader", "secret");
+        defer Credential.release(credential, a);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var canceled = std.atomic.Value(bool).init(false);
+        const now = std.Io.Clock.awake.now(std.testing.io);
+        var request: wire.Request = .{
+            .statement = "SELECT id FROM usage_records",
+            .limit = 1,
+            .io = std.testing.io,
+            .deadline = .{ .clock = .awake, .raw = now.addDuration(.fromSeconds(120)) },
+            .cancel_requested = &canceled,
+        };
+        const description = try adapter.backend().vtable.describe(&adapter, arena.allocator(), .{ .context = credential, .release = Credential.release }, request);
+        request.binding_guard = description.binding_guard;
+        request.setting_epoch = description.setting_epoch;
+        const stream = (try OwnedRead.open(&adapter, a, credential, request)) orelse return error.TestUnexpectedResult;
+        defer stream.close(stream.context);
+        {
+            var first = try stream.next(stream.context, arena.allocator(), request, 1);
+            defer first.result.deinit();
+            try std.testing.expect(!first.exhausted and first.result.rowCount() == 1);
+        }
+        const owner: *OwnedRead = @ptrCast(@alignCast(stream.context));
+        const initial = owner.native_adapter.context.deadline_ns orelse return error.TestUnexpectedResult;
+        var resumed = owner.authority;
+        resumed.request.deadline.raw = now.addDuration(.fromSeconds(60));
+        const shorter = try owner.validationContext(arena.allocator(), &resumed);
+        try std.testing.expect(shorter.deadline_io == null and shorter.deadline_ns.? < initial);
+        resumed.request.deadline.raw.nanoseconds = std.math.maxInt(i96);
+        const longer = try owner.validationContext(arena.allocator(), &resumed);
+        try std.testing.expectEqual(initial, longer.deadline_ns.?);
+        // Expire the retained platform budget without a timing race.
+        owner.native_adapter.context.deadline_ns = 0;
+        try std.testing.expectError(error.QueryCanceled, stream.validate.?(stream.context, arena.allocator(), resumed.request));
+        stream.detach.?(stream.context);
+        const detached = try owner.validationContext(arena.allocator(), &resumed);
+        try std.testing.expect(detached.deadline_ns == null);
+    }
     const Frames = struct {
         const Change = enum { none, unrelated, layout };
         var admission_attempts: usize = 0;
@@ -8060,6 +8112,7 @@ test "SQL pgwire retained reads track the serving policy of hidden join keys in 
         grants: enum { both, left, right } = .both,
         revision: u64 = 10,
         changed_native: bool = false,
+        cancel_binding: ?*std.atomic.Value(bool) = null,
         withdraw: ?*usermgr.UserManager = null,
         managed_calls: usize = 0,
 
@@ -8070,6 +8123,7 @@ test "SQL pgwire retained reads track the serving policy of hidden join keys in 
             if (request.cursor_bindings.len != 0) {
                 try t.expect(ctx.row_policy_install_authority);
                 try t.expectEqual(@as(?u64, self.revision), request.expected_revision);
+                if (self.cancel_binding) |signal| signal.store(true, .release);
                 if (self.withdraw) |manager| try manager.removePermissionFromUser("alice", "peer", .table);
                 return std.json.Stringify.valueAlloc(a, Domain.ResolvedMany{
                     .revision = if (self.changed_native) self.revision + 1 else self.revision,
@@ -8215,6 +8269,22 @@ test "SQL pgwire retained reads track the serving policy of hidden join keys in 
     fake.changed_native = true;
     try t.expectError(error.CatalogGenerationChanged, retained.check(a, credential, req, false));
     fake.changed_native = false;
+    // Cancel during the last native policy lookup, after checking both
+    // managed columns. A new revision may only be cached on a complete pass.
+    const previous = retained.validated;
+    try manager.addRoleToSubject("bob", "auditor");
+    try t.expect(!std.meta.eql(previous, credential.readRevision()));
+    fake.cancel_binding = &cancel;
+    try t.expectError(error.QueryCanceled, retained.check(a, credential, req, false));
+    try t.expect(cancel.load(.acquire));
+    try t.expectEqualDeep(previous, retained.validated);
+    fake.cancel_binding = null;
+    cancel.store(false, .release);
+    fake.grants = .left;
+    try t.expectError(error.Forbidden, retained.check(a, credential, req, false));
+    fake.grants = .both;
+    try retained.check(a, credential, req, false);
+    try t.expectEqualDeep(credential.readRevision(), retained.validated);
     fake.withdraw = &manager;
     try t.expectError(error.Forbidden, retained.check(a, credential, req, false));
     try t.expect(!std.meta.eql(retained.validated, credential.readRevision()));

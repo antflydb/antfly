@@ -5022,7 +5022,14 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             retained.index("tryself.checkInContext("),
         )
         context = method("OwnedRead", "validationContext")
-        self.assertIn("tryself.retained.requireTemporaryOwner(", context)
+        self.assertLess(
+            context.index(
+                "if(!self.detached)if(self.native_adapter.context.deadline_ns)|initial|{"
+                "context.deadline_ns=@min(context.deadline_nsorelseinitial,initial);"
+                "context.ensureDeadlineActive()"
+            ),
+            context.index("tryself.retained.requireTemporaryOwner("),
+        )
         for delivery in ("validateCursor", "checkPageAccess"):
             body = method("OwnedRead", delivery)
             self.assertLess(
@@ -5038,6 +5045,8 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertTrue(
             check.endswith(
                 "}trycredential.confirmReadRevision(revision);"
+                "tryrequest.check();"
+                "context.ensureDeadlineActive()catch|err|returnrequestError(request,err);"
                 "self.validated=revision;self.validated_stamp=cut.stamp;}"
             )
         )
