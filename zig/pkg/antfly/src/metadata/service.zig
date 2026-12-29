@@ -2279,8 +2279,8 @@ pub fn linearizableCatalogRoutingSnapshot(
         error.DeadlineExceeded => return error.CatalogRoutingSnapshotTimeout,
         else => return err,
     };
-    const platform_clock = @import("../api/table_catalog.zig").RoutingBudget{};
-    return try svc.catalogRoutingSnapshot(platform_clock.deadlineFrom(.{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation }));
+    const host_budget = @import("../api/table_catalog.zig").RoutingBudget{};
+    return try svc.catalogRoutingSnapshot(host_budget.deadlineFrom(.{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation }));
 }
 
 fn logMetadataRunRoundPhase(name: []const u8, elapsed_ns: u64) void {

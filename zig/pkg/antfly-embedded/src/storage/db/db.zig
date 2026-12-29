@@ -68386,9 +68386,9 @@ pub const DB = struct {
             return DB.hydrateNativeMemberPage(&page, req, result, worker_stop);
         }
 
-        fn countMixed(ctx: ?*anyopaque, a: Allocator, snapshot: *const index_mod.IndexSnapshot, docs: *const @import("../../encoding/roaring.zig").RoaringBitmap, control: PresenceControl, req: *const types.SearchRequest) anyerror!u32 {
+        fn countMixed(ctx: ?*anyopaque, a: Allocator, index_view: *const index_mod.IndexSnapshot, docs: *const @import("../../encoding/roaring.zig").RoaringBitmap, control: PresenceControl, req: *const types.SearchRequest) anyerror!u32 {
             const reader = from(ctx);
-            return countPresentTextMembersAt(reader.db, a, snapshot, docs, control, req, .{ .txn = &reader.txn, .schema = reader.schema });
+            return countPresentTextMembersAt(reader.db, a, index_view, docs, control, req, .{ .txn = &reader.txn, .schema = reader.schema });
         }
 
         fn requireBatch(_: ?*anyopaque, _: Allocator, _: types.SearchHit) anyerror!bool {
@@ -69335,7 +69335,7 @@ pub const DB = struct {
         // Key-only masks were resolved above without a scan.
         fn mixedScope(statement: *@This(), a: Allocator, req: types.SearchRequest) !doc_set.ResolvedDocFilter {
             const reader = &statement.reader;
-            var scan = PrimaryScan{
+            var primary_scan = PrimaryScan{
                 .db = reader.db,
                 .request = req,
                 .txn = &reader.txn,
@@ -69349,17 +69349,17 @@ pub const DB = struct {
                 .policy = if (statement.policy) |*lease| lease else null,
             };
             const grant = req.authorization_filter_query_json;
-            scan.request.authorization_filter_query_json = "";
+            primary_scan.request.authorization_filter_query_json = "";
             if (grant.len != 0) {
                 if (!statement.scope_bound) return error.RetainedReadSequenceMismatch;
-                var authority = scan;
+                var authority = primary_scan;
                 authority.request.filter_query_json = grant;
                 authority.request.exclusion_query_json = "";
                 const allowed = doc_set.ResolvedDocFilter{ .include = try authority.matchingOrdinals(a) };
                 if (req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0) return allowed;
-                scan.parent_scope = allowed;
+                primary_scan.parent_scope = allowed;
             }
-            return .{ .include = try scan.matchingOrdinals(a) };
+            return .{ .include = try primary_scan.matchingOrdinals(a) };
         }
 
         pub fn supportsReductionPage(req: types.SearchRequest) bool {

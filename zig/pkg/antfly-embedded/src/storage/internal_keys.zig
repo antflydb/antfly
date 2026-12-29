@@ -179,11 +179,12 @@ pub const GlobalReplayKind = enum(u8) {
     table_storage = 0x40,
     shared_pdf_consumer = 0x42,
     shared_pdf_attempt = 0x43,
-    ocr_recovery = 0x5e,
     refused_extraction = 0x5d,
     context_dependency = 0x5e,
     // Recovery scans this entire prefix to detect a missing visibility head.
     statement_timeline = 0x5f,
+    // The existing context dependency inbox already occupies 0x5e on disk.
+    ocr_recovery = 0x60,
     promoted_keys_state = 0x44,
     graph_expiration = 0x54,
     outcome_receipt = 0x55,

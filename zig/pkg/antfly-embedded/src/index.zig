@@ -5117,7 +5117,7 @@ pub const IndexWriter = struct {
             .alloc = self.alloc,
             .ref_count = 1, // writer holds one ref
             .epoch = self.next_epoch,
-            .segments = numberSegments(new_segments, if (retired.len == 0) carried_count else 0),
+            .segments = numberSegments(new_segments, carried_count),
             .global_total_field_len = global_field_lens,
             .term_doc_freq_cache_mu = .unlocked,
             .term_doc_freq_cache = .empty,

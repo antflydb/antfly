@@ -923,7 +923,7 @@ pub const NativeInput = struct {
         if (self.expected.group_id != group or self.expected.through_index != index) return error.InvalidSnapshot;
         self.managed = std.mem.startsWith(u8, header, native_snapshot.managed_magic);
         if (!self.managed and admission != .quepaxa) return error.UnsupportedSnapshotFormat;
-        if (self.managed and admission == .quepaxa and !protocol.supportsPortableSnapshotFloor(version))
+        if (self.managed and admission == .quepaxa and !protocol.isQuePaxaDirectoryMarker(version))
             return error.UnsupportedSnapshotFormat;
 
         self.expected_digest = null;

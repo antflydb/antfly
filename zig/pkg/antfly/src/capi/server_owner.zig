@@ -11166,7 +11166,7 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
     const eligible = if (prepared.portable_backend == .raft)
         protocol.isRaftDirectoryMarker(marker)
     else
-        protocol.isMountedStatementFloor(marker) or protocol.supportsPortableSnapshotFloor(marker);
+        protocol.isQuePaxaDirectoryMarker(marker);
     if (prepared.portable_backend != null and capture.managed_source != null and
         (capture.release_lease == null or prepared.prepared.owner.snapshot_authority == null or
             !eligible))

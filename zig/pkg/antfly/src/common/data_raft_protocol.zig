@@ -229,6 +229,12 @@ pub fn isRaftDirectoryMarker(version: u16) bool {
     return supportsRaftPortableSnapshotFloor(version) or isMountedStatementFloor(version);
 }
 
+/// A mounted table retains its statement marker after transfer admission.
+/// The peer still has to establish portable checkpoint support separately.
+pub fn isQuePaxaDirectoryMarker(version: u16) bool {
+    return supportsPortableSnapshotFloor(version) or isMountedStatementFloor(version);
+}
+
 pub fn supportsPortableSnapshotFloor(version: u16) bool {
     return version == quepaxa_portable_native_snapshot_protocol_version or supportsRaftPortableSnapshotFloor(version);
 }
@@ -466,6 +472,9 @@ test "upstream split finalization and draft artifact gates use distinct protocol
     try testing.expect(!validBatchBarrier(maximum_decodable_batch_protocol_version + 1));
     try testing.expect(validBatchBarrier(statement_version));
     try testing.expect(!supportsPortableSnapshotFloor(statement_version));
+    try testing.expect(isQuePaxaDirectoryMarker(statement_version));
+    try testing.expect(isQuePaxaDirectoryMarker(quepaxa_portable_native_snapshot_protocol_version));
+    try testing.expect(!isQuePaxaDirectoryMarker(quepaxa_generation_successor_decoder_version));
     for ([_]u16{ 127, 128, 129, 130, 131, 132, 133, 134 }) |obsolete| {
         try testing.expect(!validBatchBarrier(obsolete));
         try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(obsolete, statement_version));
