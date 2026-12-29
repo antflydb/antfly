@@ -2138,18 +2138,8 @@ fn AdapterFor(comptime Group: type) type {
         fn activatedSnapshotSource(self: *Group, index: u64) !AdminSnapshotSource {
             var source = snapshotSource(self, index);
             // Do not trigger repeated registration probes before enrollment.
-            if (try self.store.topologyActivation(self.peer.log.config.group)) |active| {
-                const version = if (active.satisfies(self.topologyActivation(topology_protocol.native_fk_lifetime_version)))
-                    topology_protocol.native_fk_lifetime_version
-                else if (active.satisfies(self.topologyActivation(topology_protocol.split_vector_bootstrap_version)))
-                    topology_protocol.split_vector_bootstrap_version
-                else if (active.satisfies(self.topologyActivation(ProofPolicy.native_initial_child.version())))
-                    ProofPolicy.native_initial_child.version()
-                else
-                    ProofPolicy.sql_binding.version();
-                if (active.satisfies(self.topologyActivation(version)))
-                    source.snapshot_status.store_registration_protocol_version = version;
-            }
+            if (try self.store.topologyActivation(self.peer.log.config.group)) |active|
+                source.snapshot_status.store_registration_protocol_version = self.storeRegistrationVersion(active);
             return source;
         }
 
