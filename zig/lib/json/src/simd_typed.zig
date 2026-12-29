@@ -360,6 +360,11 @@ pub const Parser = struct {
         }
         if (seen & layout.required != layout.required) return error.MissingField;
         if (dest == null) return;
+        if (seen == 0) {
+            const initial: [*]const u8 = @ptrCast(layout.empty.?);
+            @memcpy(dest.?[0..layout.size], initial[0..layout.size]);
+            return;
+        }
         var missing = layout.defaults & ~seen;
         while (missing != 0) : (missing &= missing - 1) {
             const field = &layout.fields[@ctz(missing)];

@@ -1142,3 +1142,20 @@ test "ignored literal tokens must match completely" {
         try std.testing.expectError(error.UnexpectedToken, openApi.parseFromSlice(T, a, input, opts));
     }
 }
+
+test "empty and unknown-only records restore nested typed defaults" {
+    const Nested = struct { count: i64 = -7 };
+    const T = struct {
+        name: ?[]const u8 = "seed",
+        child: ?Nested = .{},
+        values: []const u32 = &.{ 3, 5 },
+        empty: ?bool = null,
+    };
+    const result = try openApi.parseFromSlice([]const T, std.testing.allocator,
+        \\[{},{"ignored":[true,{"k":2}]},{"child":null,"name":null}]
+    , .{ .ignore_unknown_fields = true });
+    defer result.deinit();
+    try std.testing.expectEqualDeep(T{}, result.value[0]);
+    try std.testing.expectEqualDeep(T{}, result.value[1]);
+    try std.testing.expectEqualDeep(T{ .child = null, .name = null }, result.value[2]);
+}

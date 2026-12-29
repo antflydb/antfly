@@ -67,6 +67,10 @@ pub const Layout = struct {
     slots: []const u8,
     required: u64,
     defaults: u64,
+    // Records with no required fields can initialize an empty object in a
+    // single copy. Keep the typed value so optional tags and pointers retain
+    // their Zig representation, including non-null defaults.
+    empty: ?*const anyopaque,
     size: usize,
     // Let Zig establish the optional payload address and tag for each type.
     set_optional: *const fn ([*]u8, bool) ?[*]u8,
@@ -185,17 +189,26 @@ pub fn get(comptime T: type) *const Layout {
         }
         const table = slots;
         const values = fields;
-        const result = Layout{ .fields = &values, .slots = &table, .required = required, .defaults = std.math.maxInt(u64) >> @intCast(64 - n) & ~required, .size = @sizeOf(T), .set_optional = struct {
-            fn set(address: [*]u8, present: bool) ?[*]u8 {
-                const ptr: *?T = @ptrCast(@alignCast(address));
-                if (!present) {
-                    ptr.* = null;
-                    return null;
+        const empty: ?*const T = if (required == 0) &T{} else null;
+        const result = Layout{
+            .empty = empty,
+            .fields = &values,
+            .slots = &table,
+            .required = required,
+            .defaults = std.math.maxInt(u64) >> @intCast(64 - n) & ~required,
+            .size = @sizeOf(T),
+            .set_optional = struct {
+                fn set(address: [*]u8, present: bool) ?[*]u8 {
+                    const ptr: *?T = @ptrCast(@alignCast(address));
+                    if (!present) {
+                        ptr.* = null;
+                        return null;
+                    }
+                    ptr.* = @as(T, undefined);
+                    return @ptrCast(&ptr.*.?);
                 }
-                ptr.* = @as(T, undefined);
-                return @ptrCast(&ptr.*.?);
-            }
-        }.set };
+            }.set,
+        };
         break :blk &result;
     };
 }
