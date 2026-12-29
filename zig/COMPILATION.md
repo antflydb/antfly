@@ -426,6 +426,49 @@ ambiguous, configuration lists the matching steps, groups identical descriptions
 with a count, and exits.
 `--maxrss` sets the aggregate compiler budget.
 
+### Stripped Debug on Apple Silicon
+
+From `zig/`, build the remote-only server on a native Apple Silicon host
+with Zig 0.17.0 and the default storage settings.
+
+```sh
+python3 tools/run_bounded_zig_build.py -- build antfly -Doptimize=debug \
+  -Dstrip=true -Dlocal-inference=false -j6 --summary all
+```
+
+A 36 GiB Mac provided a 28.8 GiB compiler budget. One cold run per row
+on `d62a26821d` used separate empty local caches, a shared toolchain,
+`-Dmetal=false -Dcuda=false`, and a temporary linker map. The smaller
+reservations were applied via `-Dmemory-overrides` for the experiment.
+Other work was running on the machine. Timing varies with scheduling.
+
+| Jobs | Reservations | Wall time | Server size |
+| ---: | --- | ---: | ---: |
+| 2 | Previous | 352 s | 819.4 MiB |
+| 2 | Smaller | 400 s | 819.4 MiB |
+| 6 | Previous | 353 s | 819.4 MiB |
+| 6 | Smaller | 222 s | 819.4 MiB |
+| 6 | Smaller, compact Debug | 245 s | 746.3 MiB |
+
+The four regular binaries had identical SHA-256 digests. At six jobs, the
+storage engine and adapter compiled together. The sampled sum of process
+RSS peaked at 14.3 GiB versus 10.6 GiB with the previous reservations.
+One-second samples can miss short peaks and count shared memory twice.
+Largest individual sampled compiler peaks across regular runs were 10.93 GiB
+for API, 9.66 for storage adapter, 7.96 for storage engine, 7.67 for distributed
+and 4.00 for serverless. These compilers now reserve 14, 14, 14, 11 and 7 GiB
+respectively. The wrapper still controls the overall budget.
+
+`-Dcompact-debug=true` additionally omits unwind tables from Debug modules
+in the server link, including shared providers. This preserves safety checks
+but can impair crash reports, profilers and stack traces. Leave it off when
+diagnosing failures. This option requires the same native, stripped,
+remote-only Debug profile with libc, default storage settings and no
+ThreadSanitizer or TLA instrumentation. Release and unstripped builds
+retain their existing reservations and unwind settings.
+
+### Release reservations and symbols
+
 On native ARM64 GNU/Linux, a stripped fast product build reserves 16 GiB for
 inference when the inference modules also use fast optimization and
 ThreadSanitizer is off. Other inference modes or ThreadSanitizer use the

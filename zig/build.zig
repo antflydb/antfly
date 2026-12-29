@@ -1512,6 +1512,21 @@ pub fn create(b: *std.Build) ?Artifacts {
     // The macOS final link adds runtime archives that need the same strip policy.
     @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
     @import("antfly_platform").strip_policy.apply(b, strip);
+    if (b.option(bool, "compact-debug", "Omit unwind tables in the stripped native Apple Silicon Debug server without local inference") orelse false) {
+        if (!production_antfly_imports.darwin_remote_debug)
+            std.process.fatal("-Dcompact-debug requires native Apple Silicon Zig 0.17.0, -Doptimize=debug -Dstrip=true -Dlocal-inference=false and the default storage profile", .{});
+        // Follow the final native link so the entry object and all its Debug
+        // providers agree. Leave optimized host tools and compiler runtimes alone.
+        var steps = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
+        defer steps.deinit();
+        @import("build_support/compile_memory.zig").collectSteps(install_antfly, &steps, false);
+        var iter = steps.keyIterator();
+        while (iter.next()) |step| {
+            const artifact = step.*.cast(std.Build.Step.Compile) orelse continue;
+            if (artifact.root_module.optimize != .debug) continue;
+            for (artifact.root_module.getGraph().modules) |mod| mod.unwind_tables = .none;
+        }
+    }
     @import("build_support/antfly/test_cache_lifetime.zig").add(b, unit_gate);
     @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
     return .{ .runtime = runtime, .inference = inference_graph, .wasm = wasm.artifact, .inference_steps = inference_steps };

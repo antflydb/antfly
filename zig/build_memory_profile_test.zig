@@ -81,3 +81,27 @@ test {
     _ = embedded;
     _ = @import("lib/platform/strip.zig");
 }
+
+test "stripped native Apple Silicon remote Debug permits two large server compilers" {
+    if (!std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0")) return error.SkipZigTest;
+    const policy = @import("build_support/compile_memory.zig").DarwinRemoteDebug;
+    const mac = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .cpu_model = .baseline, .os_tag = .macos });
+    const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .cpu_model = .baseline, .os_tag = .linux });
+    const measured = policy.matches(mac, mac, .debug, true, false, false);
+    try std.testing.expect(measured);
+    try std.testing.expect(!policy.matches(mac, mac, .debug, false, false, false));
+    try std.testing.expect(!policy.matches(mac, mac, .debug, true, true, false));
+    try std.testing.expect(!policy.matches(mac, mac, .debug, true, false, true));
+    try std.testing.expect(!policy.matches(mac, mac, .fast, true, false, false));
+    try std.testing.expect(!policy.matches(mac, linux, .debug, true, false, false));
+    try std.testing.expect(!policy.matches(linux, mac, .debug, true, false, false));
+    var profile: runtime.CompileMemoryProfile = .{ .host = mac, .target = mac, .optimize = .debug, .strip = true, .cpu_inference = true, .darwin_remote_debug = measured };
+    const api = runtime.runtimeCompileMaxRss(.api_kernel, profile);
+    try std.testing.expectEqual(14 * gib, api);
+    try std.testing.expectEqual(api, runtime.runtimeCompileMaxRss(.storage_kernel, profile));
+    try std.testing.expect(api + policy.large <= 36 * gib * 8 / 10);
+    try std.testing.expectEqual(11 * gib, runtime.runtimeCompileMaxRss(.distributed, profile));
+    try std.testing.expectEqual(7 * gib, runtime.runtimeCompileMaxRss(.serverless, profile));
+    profile.darwin_remote_debug = false;
+    try std.testing.expectEqual(28 * gib, runtime.runtimeCompileMaxRss(.api_kernel, profile));
+}

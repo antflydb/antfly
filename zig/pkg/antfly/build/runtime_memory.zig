@@ -43,6 +43,7 @@ pub const CompileMemoryProfile = struct {
     sanitize_thread: bool = false,
     // The builder verifies target, backend settings and any required SDK.
     linux_cpu_debug_archives: bool = false,
+    darwin_remote_debug: bool = false,
     macos_metal_blas_release: bool = false,
     macos_shared_storage_sdk27: bool = false,
     linux_macos_sdk26_release: bool = false,
@@ -67,6 +68,15 @@ fn baselineLinuxDebug(profile: CompileMemoryProfile) bool {
 }
 
 pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProfile) usize {
+    if (profile.darwin_remote_debug and profile.optimize == .debug) {
+        const gib = 1024 * 1024 * 1024;
+        switch (unit) {
+            .api_kernel, .storage_kernel => return @import("../../../build_support/compile_memory.zig").DarwinRemoteDebug.large,
+            .distributed => return 11 * gib, // measured 7.67 GiB
+            .serverless => return 7 * gib, // measured 4.00 GiB
+            else => {},
+        }
+    }
     // The release server retains symbols for diagnostics. Size its fast
     // compilers separately from stripped products and native Darwin builds.
     if (profile.host.os.tag == .linux and profile.optimize == .fast and !profile.strip) {

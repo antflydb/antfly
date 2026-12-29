@@ -15,6 +15,21 @@
 
 const std = @import("std");
 
+/// Stripped remote-only server on a 36 GiB Apple Silicon host. Two 14 GiB
+/// claims fit the bounded wrapper's 28.8 GiB budget. Peak compiler RSS was
+/// 10.93 GiB for API, 9.66 for the storage adapter and 7.96 for the engine.
+pub const DarwinRemoteDebug = struct {
+    pub const large = 14 * 1024 * 1024 * 1024;
+
+    pub fn matches(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, local_inference: bool, sanitize_thread: bool) bool {
+        return std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
+            host.os.tag == .macos and host.cpu.arch == .aarch64 and
+            target.os.tag == .macos and target.cpu.arch == .aarch64 and
+            target.cpu.model == host.cpu.model and target.cpu.features.eql(host.cpu.features) and
+            optimize == .debug and strip and !local_inference and !sanitize_thread;
+    }
+};
+
 /// Compiler reservations from the native GNU ARM64 Nix release build on the Spark.
 pub const Arm64GnuRelease = struct {
     const gib = 1024 * 1024 * 1024;

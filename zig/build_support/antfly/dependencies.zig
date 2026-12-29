@@ -1522,6 +1522,9 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .inference_host = inference_host_mod,
         .inference_engine = inference_engine_mod,
         .shared_inference_core = shared_inference_core,
+        .darwin_remote_debug = !with_tla and link_libc and !shared_lake_execution and !shared_image_operations and
+            shared_pdf_templates and !shared_pdf_sessions_requested and
+            @import("../compile_memory.zig").DarwinRemoteDebug.matches(b.graph.host.result, target.result, optimize, strip, local_inference, sanitize_thread),
         .darwin_release_memory = darwin_release_memory,
         .linux_cpu_debug_archives = linux_cpu_debug_archives,
         .darwin_shared_storage_sdk27 = darwin_shared_storage_sdk27,
