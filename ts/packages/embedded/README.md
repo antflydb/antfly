@@ -284,7 +284,10 @@ artifacts, and scratch files. [Directory encryption](../../../zig/CAPI.md#encryp
 `db.backupToFile(path, { tables: ["orders"] })` include the default table and
 the requested named tables. Both produce **plaintext** even from a keyed
 database. The file method streams and atomically replaces the destination.
-Older libraries without the file export symbol buffer the full archive. Use `db.backupEncryptedFile(path, archiveKeyring, { tables: ["orders"] })`
+Older libraries without `antfly_db_backup_file` buffer the full archive and
+require a new path. They raise `UnsupportedError` if the target already
+exists, leaving the original file intact.
+Use `db.backupEncryptedFile(path, archiveKeyring, { tables: ["orders"] })`
 for streaming encrypted export. Keep import and restore buffers unchanged
 until the promise settles.
 
@@ -302,6 +305,13 @@ await db.importEncryptedFile("orders.afe", archiveKeyring, {
 A portable `.afb` backup (`backup()`) round-trips across storage kinds: it
 restores into either kind with the module-level `restore`/`restoreFile`, and
 imports into an *empty* database of either kind with `importBackup()`.
+Use `await db.importBackupFile(path, { sourceSha256: digest })` to stream
+a plaintext `.afb` into the empty database under its own storage keys.
+The optional digest is the trusted SHA-256 of the entire file in hex.
+Keep the archive and keyrings outside the destination directory because
+import replaces that directory. Libraries without streaming file import
+raise `UnsupportedError`.
+
 `restore(path, backup, { storage, replace })` and
 `restoreFile(path, backupPath, { storage, replace })` select the destination
 kind with `storage` (default `Storage.Lite`); the `.aflite` suffix is only

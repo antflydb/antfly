@@ -15,6 +15,7 @@
 
 """Exercise the Zig workflow's actual Git path filter against tracked inputs."""
 
+import ast
 import json
 import os
 import re
@@ -30,6 +31,36 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ZigValidationScopeTests(unittest.TestCase):
+    def test_recovery_builds_do_not_require_local_inference(self):
+        fixture = ROOT / "zig/e2e/antfly/test_managed_raft_upgrade.py"
+        driver = next(
+            node
+            for node in ast.parse(fixture.read_text()).body
+            if isinstance(node, ast.FunctionDef) and node.name == "managed_raft_driver"
+        )
+        recovery_args = [
+            arg.value
+            for node in ast.walk(driver)
+            if isinstance(node, ast.List)
+            for arg in node.elts
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+        ]
+        backup = (ROOT / "scripts/test-backup-s3-integration.sh").read_text()
+        backup_args = shlex.split(backup.rsplit("zig build ", 1)[1])
+        for args, step in (
+            (recovery_args, "install-managed-raft-recovery-tests"),
+            (backup_args, "antfly-api-storage-authority-test"),
+        ):
+            self.assertIn(step, args)
+            for prefix, value in (
+                ("-Dlocal-inference=", "false"),
+                ("-Dstrip=", "true"),
+                ("-j", "1"),
+            ):
+                self.assertEqual(
+                    [arg for arg in args if arg.startswith(prefix)], [prefix + value]
+                )
+
     def test_sdk_zig_outputs_use_the_existing_build_volume(self):
         workflow = (ROOT / ".github/workflows/sdks-ci.yml").read_text()
         block = workflow.split("      - name: Prepare SDK build caches\n", 1)[1]
@@ -65,6 +96,77 @@ class ZigValidationScopeTests(unittest.TestCase):
                 f"ZIG_GLOBAL_CACHE_DIR={checkout}/zig/.zig-cache/global",
                 env_file.read_text(),
             )
+
+    def test_owner_qualification_reuses_stripped_lake_and_audits_archives(self):
+        workflow = (ROOT / ".github/workflows/zig-owner-qualification.yml").read_text()
+        fixture = (ROOT / "scripts/test-lake-s3-integration.sh").read_text()
+        builds = [
+            shlex.split(line)
+            for line in workflow.splitlines()
+            if "tools/run_bounded_zig_build.py -- build" in line or "zig build " in line
+        ]
+        native = next(
+            args for args in builds if "lake-execution-abi-integration-test" in args
+        )
+        archives = next(args for args in builds if "runtime-archives" in args)
+        self.assertIn("opaque-read-session-test", archives)
+        self.assertIn("tools/check_owner_archive_symbols.py --report", workflow)
+        self.assertIn("run: scripts/test-lake-s3-integration.sh", workflow)
+        self.assertIn('env -i PATH="${PATH}" HOME="${fixture_dir}"', fixture)
+        replay = shlex.split(
+            fixture.split("tools/run_bounded_zig_build.py -- build", 1)[1]
+            .split("2>&1", 1)[0]
+            .replace("\\\n", " ")
+        )
+        self.assertIn("lake-execution-abi-integration-test", replay)
+        self.assertIn("LAKE_S3_QUALIFIED source=s3", fixture)
+        self.assertTrue(
+            any("storage-fd-admission-link-test" in args for args in builds)
+        )
+        for args in [*builds, replay]:
+            self.assertEqual(
+                [arg for arg in args if arg.startswith("-Dstrip=")], ["-Dstrip=true"]
+            )
+        self.assertEqual(
+            sorted(arg for arg in native if arg.startswith("-D")),
+            sorted(arg for arg in replay if arg.startswith("-D")),
+        )
+
+    def test_lake_fixture_selects_only_the_requested_inference_mode(self):
+        fixture = (ROOT / "scripts/test-lake-s3-integration.sh").read_text()
+        # Exercise the real argument handling and final flags without starting
+        # MinIO or building any compiler targets.
+        command = fixture.split("tools/run_bounded_zig_build.py -- build", 1)[1]
+        script = (
+            fixture.split("repo_root=", 1)[0]
+            + "printf '%s\\n' "
+            + command.split("2>&1", 1)[0]
+        )
+        for options, expected in (
+            ([], []),
+            (["--no-local-inference"], ["-Dlocal-inference=false"]),
+            (["-Dstrip=false"], None),
+            (["--no-local-inference", "-j8"], None),
+        ):
+            with self.subTest(options=options):
+                result = subprocess.run(
+                    ["bash", "-c", script, "fixture", *options],
+                    capture_output=True,
+                    text=True,
+                )
+                if expected is None:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertFalse(result.stdout)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = result.stdout.splitlines()
+                self.assertEqual(
+                    [a for a in args if a.startswith("-Dlocal-inference=")], expected
+                )
+                self.assertEqual(
+                    [a for a in args if a.startswith("-Dstrip=")], ["-Dstrip=true"]
+                )
+                self.assertEqual([a for a in args if a.startswith("-j")], ["-j1"])
 
     def test_owner_cache_policy_overrides_setup_zig_defaults(self):
         workflow = (ROOT / ".github/workflows/zig-owner-qualification.yml").read_text()
@@ -880,6 +982,42 @@ class ZigValidationScopeTests(unittest.TestCase):
         lock = (ROOT / "zig/e2e/antfly/uv.lock").read_text()
         self.assertIn('source = { editable = "../../../py/packages/embedded" }', lock)
 
+    def test_retirement_evidence_and_native_proofs_share_the_locked_interpreter(self):
+        workflow = (ROOT / ".github/workflows/zig-tests.yml").read_text()
+
+        def step(name):
+            return workflow.split("      - name: " + name + "\n", 1)[1].split(
+                "\n      - name: ", 1
+            )[0]
+
+        proofs = step("Verify managed Raft proofs and terminal journal retirement")
+        self.assertIn('python_bin="$(uv run --locked --project e2e/antfly ', proofs)
+        self.assertIn('ANTFLY_RETAINED_TEST_PYTHON="$python_bin"', proofs)
+        for name, expected in (
+            (
+                "Verify encryption dependency reports and recovery with the candidate CLI",
+                [
+                    "scripts/test_checkpoint_archive.py",
+                    "scripts/test_checkpoint_journal_retention.py",
+                    "scripts/test_verify_key_retirement_evidence.py",
+                    "scripts/test_verify_aws_storage_encryption.py",
+                    "scripts/test_verify_gcp_disk_retirement.py",
+                ],
+            ),
+            (
+                "Check portable backup measurements with the E2E cluster fixtures",
+                ["scripts/bench/test_cluster_portable_backup.py"],
+            ),
+        ):
+            command = shlex.split(step(name).split("run: >-\n", 1)[1])
+            self.assertIn("--locked", command)
+            self.assertEqual(command[command.index("--project") + 1], "zig/e2e/antfly")
+            for fixture in expected:
+                self.assertIn(fixture, command)
+        native = step("Verify managed rotation and retirement with the installed C ABI")
+        self.assertIn("ANTFLY_LIBRARY:", native)
+        self.assertIn("scripts/bench/test_embedded_archive_export.py", native)
+
     def test_embedded_sdk_and_driver_inputs_select_the_capi_producer(self):
         workflow = (ROOT / ".github/workflows/zig-tests.yml").read_text()
         command = workflow.split('if ! "$helper"')[2].split("\n          then", 1)[0]
@@ -902,6 +1040,13 @@ class ZigValidationScopeTests(unittest.TestCase):
             "examples/grepstein/main.go",
             "scripts/pgwire_drivers/rust/src/main.rs",
             "scripts/test_pgwire_drivers.py",
+            "scripts/recovery/checkpoint_archive.py",
+            "scripts/test_checkpoint_archive.py",
+            "scripts/test_checkpoint_journal_retention.py",
+            "scripts/bench/cluster_portable_backup.py",
+            "scripts/bench/test_cluster_portable_backup.py",
+            "scripts/bench/embedded_archive_export.py",
+            "scripts/bench/test_embedded_archive_export.py",
         }
         unrelated = {
             "go/pkg/sdk/client.go",

@@ -76,6 +76,7 @@ pub const ProjectionArtifactState = enum {
 pub const writeHistoricalRestorePrimary = @import("managed_primary_transfer.zig").writeHistoricalRestore;
 pub const writeUnpublishedManagedPrimary = @import("managed_primary_transfer.zig").writeUnpublished;
 pub const enrollPinnedPrimary = @import("managed_primary_transfer.zig").enrollPinnedPrimary;
+pub const StreamingEnrollment = @import("managed_primary_transfer.zig").StreamingEnrollment;
 pub const PortablePrimary = @import("managed_primary_transfer.zig").PortablePrimary;
 pub const republishManagedPrimary = @import("managed_primary_transfer.zig").republish;
 pub const verifyManagedPrimaryCheckpoint = @import("managed_primary_transfer.zig").verifyCheckpoint;
@@ -2099,6 +2100,269 @@ pub fn writeFileDurable(io: Io, path: []const u8, body: []const u8) !u64 {
     const parent = std.fs.path.dirname(path) orelse if (std.fs.path.isAbsolute(path)) "/" else ".";
     try fs_paths.syncDirPortable(io, parent);
     return body.len;
+}
+
+test "db republish managed primary mapped manifest matches canonical encoding in an exact allocation" {
+    const a = std.testing.allocator;
+    const inventory = @import("../lsm/manifest.zig");
+    const Map = struct {
+        path: [32]u8 = undefined,
+
+        pub fn map(self: *@This(), run: inventory.BorrowedRunMeta) !inventory.RunMeta {
+            var out = inventory.borrowedRunMeta(run);
+            out.path = try std.fmt.bufPrint(&self.path, "runs/{d}.tbl", .{run.id});
+            return out;
+        }
+    };
+    var runs: [2]inventory.BorrowedRunMeta = @splat(.{
+        .id = 19,
+        .level = 2,
+        .size_bytes = 8192,
+        .path = "/source/19.tbl",
+        .smallest_namespace_name = "docs",
+        .smallest_key = "a",
+        .largest_namespace_name = "meta",
+        .largest_key = "last",
+        .entry_count = 4,
+        .visibility_id = 6,
+        .tombstone_count = 1,
+    });
+    runs[1].id = 1;
+    runs[1].smallest_namespace_name = null;
+    runs[1].largest_namespace_name = null;
+    runs[1].path = "/source/1.tbl";
+    var canonical = [_]inventory.RunMeta{ inventory.borrowedRunMeta(runs[0]), inventory.borrowedRunMeta(runs[1]) };
+    canonical[0].path = "runs/19.tbl";
+    canonical[1].path = "runs/1.tbl";
+    for (0..runs.len + 1) |count| {
+        const expected = try inventory.encodeAlloc(a, .{ .next_run_id = 20, .runs = canonical[0..count] });
+        defer a.free(expected);
+        const budget = try a.alloc(u8, expected.len);
+        defer a.free(budget);
+        var bounded = std.heap.FixedBufferAllocator.init(budget);
+        var mapper: Map = .{};
+        try std.testing.expectError(error.FileTooBig, inventory.encodeMappedCheckpointAlloc(bounded.allocator(), 20, runs[0..count], &mapper, expected.len - 1));
+        const mapped = try inventory.encodeMappedCheckpointAlloc(bounded.allocator(), 20, runs[0..count], &mapper, expected.len);
+        try std.testing.expectEqualSlices(u8, expected, mapped);
+    }
+}
+
+test "db republish managed primary enrolls a one-pass plaintext checkpoint in native wire order" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const table = @import("../lsm/table_file.zig");
+    const inventory = @import("../lsm/manifest.zig");
+    const Stream = struct {
+        remaining: []const u8,
+        peeked: bool = false,
+        change_footer: bool = false,
+
+        pub fn peek(self: *@This(), offset: u64, dest: []u8) !void {
+            if (self.peeked or dest.len != @sizeOf(ArtifactCipher.Reader.Footer) or offset + dest.len != self.remaining.len)
+                return error.EndOfStream;
+            @memcpy(dest, self.remaining[@intCast(offset)..]);
+            self.peeked = true;
+        }
+
+        pub fn read(self: *@This(), dest: []u8) !void {
+            const limit: usize = if (self.peeked) ArtifactCipher.batch_bytes / ArtifactCipher.batch_blocks else ArtifactCipher.block_len;
+            if (dest.len > limit or dest.len > self.remaining.len) return error.EndOfStream;
+            @memcpy(dest, self.remaining[0..dest.len]);
+            self.remaining = self.remaining[dest.len..];
+            if (self.change_footer and self.remaining.len == 0) dest[0] ^= 1;
+        }
+
+        fn encode(allocator: Allocator, value: []const u8) ![]u8 {
+            const entries = [_]table.Entry{.{ .key = "private-run-key", .value = value }};
+            var filter = try table.buildFilterAlloc(allocator, &entries, table.default_filter_config);
+            defer filter.deinit(allocator);
+            return table.encodeWithFilterAllocOptions(allocator, &entries, filter, .{ .block_compression = .none });
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "enroll.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "enroll.json", a);
+    defer a.free(path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = path };
+    const key = directory_key.Managed{ .io = io, .provider = ring.provider(), .owner = "recipient" };
+    const small = try Stream.encode(a, "private");
+    defer a.free(small);
+    // The SST footer straddles the page boundary after a full output batch.
+    const length = (ArtifactCipher.batch_blocks + 1) * ArtifactCipher.block_len + table.header_len + 11 - (small.len - "private".len);
+    const value = try a.alloc(u8, length);
+    defer a.free(value);
+    @memset(value, 'x');
+    const large = try Stream.encode(a, value);
+    defer a.free(large);
+    try std.testing.expectEqual(@as(usize, 11), (large.len - table.header_len) % ArtifactCipher.block_len);
+    const first = inventory.RunMeta{
+        .id = 9,
+        .size_bytes = small.len,
+        .level = 0,
+        .path = "/donor/runs/9.tbl",
+        .smallest_namespace_name = null,
+        .largest_namespace_name = null,
+        .smallest_key = "private-run-key",
+        .largest_key = "private-run-key",
+        .entry_count = 1,
+    };
+    var second = first;
+    second.id = 3;
+    second.size_bytes = large.len;
+    second.path = "/donor/runs/3.tbl";
+    const cut = inventory.Manifest{ .next_run_id = 10, .runs = &.{ first, second } };
+    var enrolled = try StreamingEnrollment.init(a, key, try inventory.encodeMainlineFixture(a, cut, 10), 2);
+    defer enrolled.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, enrolled.manifest, "private-run-key") == null);
+    var material = try directory_key.open(a, key, enrolled.envelope);
+    defer material.deinit();
+    var scope = DirectoryProtection.initForManaged(io, &material);
+    defer scope.deinit();
+    const plain = try wal_checkpoint.open(a, &scope, enrolled.manifest);
+    defer a.free(plain);
+    defer std.crypto.secureZero(u8, plain);
+    var parsed = try inventory.decodeAlloc(a, plain);
+    defer parsed.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), parsed.runs.len);
+    try std.testing.expectEqualStrings("runs/9.tbl", parsed.runs[0].path);
+    try std.testing.expectEqualStrings("runs/3.tbl", parsed.runs[1].path);
+
+    // Feed the enrolled generation into a second voter. It may only borrow
+    // the donor controls during initialization.
+    const target = directory_key.Managed{ .io = io, .provider = ring.provider(), .owner = "replacement" };
+    var replacement = blk: {
+        const envelope = try a.dupe(u8, enrolled.envelope);
+        defer a.free(envelope);
+        const ciphertext = try a.dupe(u8, enrolled.manifest);
+        var control: StreamingEnrollment.EncryptedControl = .{ .bytes = ciphertext, .owned = ciphertext };
+        const prepared = try StreamingEnrollment.initManagedControl(a, key, envelope, &control, target, 2);
+        try std.testing.expect(control.owned == null and control.bytes.len == 0);
+        break :blk prepared;
+    };
+    defer replacement.deinit();
+    var renewed = try directory_key.open(a, target, replacement.envelope);
+    defer renewed.deinit();
+    try std.testing.expect(!std.mem.eql(u8, &renewed.store_id, &material.store_id));
+    try std.testing.expect(!std.crypto.timing_safe.eql([32]u8, renewed.key, material.key));
+    var renewed_scope = DirectoryProtection.initForManaged(io, &renewed);
+    defer renewed_scope.deinit();
+    const renewed_plain = try wal_checkpoint.open(a, &renewed_scope, replacement.manifest);
+    defer a.free(renewed_plain);
+    defer std.crypto.secureZero(u8, renewed_plain);
+    try std.testing.expectEqualSlices(u8, plain, renewed_plain);
+    var donor_run: ?[]u8 = null;
+    defer if (donor_run) |bytes| a.free(bytes);
+
+    // Neither run may resolve a key. The second one must also reuse the
+    // page writer allocated by the first run.
+    ring.path = "";
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    for ([_][]const u8{ large, small }, 0..) |bytes, index| {
+        const run = parsed.runs[1 - index];
+        var input = Stream{ .remaining = bytes };
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        try enrolled.writeRun(if (index == 0) a else empty.allocator(), run.id, bytes.len, &input, &out.writer, .none);
+        try std.testing.expectEqual(@as(usize, 0), input.remaining.len);
+        try std.testing.expect(!input.peeked);
+        try std.testing.expectEqual(run.size_bytes, out.written().len);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "private-run-key") == null);
+        var reader = try ArtifactCipher.Reader.open(.{ .contiguous = out.written() }, &scope.runs.?, run.id);
+        defer reader.deinit();
+        try std.testing.expectEqual(.aes_256_gcm, reader.suite);
+        const decoded = try a.alloc(u8, bytes.len);
+        defer a.free(decoded);
+        try reader.readInto(0, decoded);
+        try std.testing.expectEqualSlices(u8, bytes, decoded);
+
+        if (index == 0) donor_run = try a.dupe(u8, out.written());
+        var wire = Stream{ .remaining = out.written() };
+        var received: std.Io.Writer.Allocating = .init(a);
+        defer received.deinit();
+        try replacement.writeRun(if (index == 0) a else empty.allocator(), run.id, run.size_bytes, &wire, &received.writer, .none);
+        try std.testing.expect(wire.peeked and wire.remaining.len == 0);
+        try std.testing.expectEqual(run.size_bytes, received.written().len);
+        try std.testing.expect(std.mem.indexOf(u8, received.written(), "private-run-key") == null);
+        const transferred = @import("../../segment_source.zig").Source{ .contiguous = received.written() };
+        try std.testing.expectError(error.AuthenticationFailed, ArtifactCipher.Reader.open(transferred, &scope.runs.?, run.id));
+        var fresh = try ArtifactCipher.Reader.open(transferred, &renewed_scope.runs.?, run.id);
+        defer fresh.deinit();
+        @memset(decoded, 0);
+        try fresh.readInto(0, decoded);
+        try std.testing.expectEqualSlices(u8, bytes, decoded);
+    }
+    try enrolled.finish();
+    try replacement.finish();
+    ring.path = path;
+
+    try std.testing.expectError(error.LsmSplitRequiresDistinctStore, StreamingEnrollment.initManaged(a, key, enrolled.envelope, enrolled.manifest, key, 2));
+    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.initManaged(a, key, enrolled.envelope, plain, target, 2));
+    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.initManaged(a, key, enrolled.envelope, enrolled.manifest, target, 1));
+    const damaged = try a.dupe(u8, enrolled.manifest);
+    damaged[damaged.len - 1] ^= 1;
+    var invalid: StreamingEnrollment.EncryptedControl = .{ .bytes = damaged, .owned = damaged };
+    try std.testing.expectError(error.AuthenticationFailed, StreamingEnrollment.initManagedControl(a, key, enrolled.envelope, &invalid, target, 2));
+    try std.testing.expect(invalid.owned == null and invalid.bytes.len == 0);
+
+    // A damaged page after a full output batch and a different footer on
+    // the forward read both invalidate the entire unpublished generation.
+    const WireFault = enum { late_page, footer_tag, changed_footer, short };
+    for (std.enums.values(WireFault)) |fault| {
+        var failed = try StreamingEnrollment.initManaged(a, key, enrolled.envelope, enrolled.manifest, target, 2);
+        defer failed.deinit();
+        const copy = try a.dupe(u8, donor_run.?);
+        defer a.free(copy);
+        if (fault == .late_page) copy[ArtifactCipher.batch_bytes] ^= 1;
+        if (fault == .footer_tag) copy[copy.len - 1] ^= 1;
+        var wire = Stream{ .remaining = if (fault == .short) copy[0 .. copy.len - 1] else copy, .change_footer = fault == .changed_footer };
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        const expected: anyerror = switch (fault) {
+            .late_page, .footer_tag => error.AuthenticationFailed,
+            .changed_footer => error.InvalidTableFile,
+            .short => error.EndOfStream,
+        };
+        try std.testing.expectError(expected, failed.writeRun(a, 3, copy.len, &wire, &out.writer, .none));
+        try std.testing.expectError(error.InvalidNativeCheckpoint, failed.finish());
+        try std.testing.expectEqual(@as(usize, if (fault == .late_page or fault == .changed_footer) ArtifactCipher.batch_bytes else 0), out.written().len);
+    }
+
+    const single = inventory.Manifest{ .next_run_id = 10, .runs = &.{first} };
+    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.init(a, key, try inventory.encodeAlloc(a, single), 2));
+    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.init(a, key, try inventory.encodeAlloc(a, .{ .next_run_id = 10, .runs = &.{ first, first } }), 2));
+    var obsolete = single;
+    obsolete.obsolete_paths = &.{.{ .path = "runs/8.tbl", .delete_after_ns = 1 }};
+    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.init(a, key, try inventory.encodeAlloc(a, obsolete), 1));
+    const Fault = enum { missing, id, size, header, footer, metadata, short, canceled };
+    for (std.enums.values(Fault)) |fault| {
+        var failing = try StreamingEnrollment.init(a, key, try inventory.encodeAlloc(a, single), 1);
+        defer failing.deinit();
+        if (fault != .missing) {
+            const bytes = try a.dupe(u8, small);
+            defer a.free(bytes);
+            switch (fault) {
+                .header => bytes[0] ^= 1,
+                .footer => bytes[bytes.len - 1] ^= 1,
+                .metadata => bytes[bytes.len - table.footer_len - 1] ^= 1,
+                else => {},
+            }
+            var input = Stream{ .remaining = if (fault == .short) bytes[0 .. bytes.len - 1] else bytes };
+            var out: std.Io.Writer.Allocating = .init(a);
+            defer out.deinit();
+            const canceled = std.atomic.Value(bool).init(fault == .canceled);
+            const expected: anyerror = switch (fault) {
+                .id => error.InvalidNativeCheckpoint,
+                .short => error.EndOfStream,
+                .canceled => error.Canceled,
+                else => error.InvalidTableFile,
+            };
+            try std.testing.expectError(expected, failing.writeRun(a, if (fault == .id) 3 else 9, if (fault == .size) bytes.len - 1 else bytes.len, &input, &out.writer, .fromAtomic(&canceled)));
+        }
+        try std.testing.expectError(error.InvalidNativeCheckpoint, failing.finish());
+    }
 }
 
 test "native backup private staging resumes only an existing unaliased file" {

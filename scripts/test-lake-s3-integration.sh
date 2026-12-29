@@ -15,6 +15,13 @@
 # limitations under the License.
 
 set -euo pipefail
+# CI reuses the preceding owner's full build. Storage-only runs can omit
+# the model runtime without changing the other integration-test settings.
+case "$#:${1-}" in
+  0:) ;;
+  1:--no-local-inference) set -- -Dlocal-inference=false ;;
+  *) echo "usage: $0 [--no-local-inference]" >&2; exit 2 ;;
+esac
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version="v0.0.0-20250422221226-0d7408fc9969"
 access_key="antfly-lake-fixture"
@@ -59,7 +66,9 @@ cleanup() {
 trap cleanup EXIT
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 endpoint="127.0.0.1:${port}"
-env -i PATH="${PATH}" MINIO_ROOT_USER="${access_key}" MINIO_ROOT_PASSWORD="${secret_key}" MINIO_BROWSER=off MINIO_UPDATE=off \
+# MinIO also initializes its client config. A numeric container user may
+# have no passwd entry, and both configs belong to the disposable fixture.
+env -i PATH="${PATH}" HOME="${fixture_dir}" MINIO_ROOT_USER="${access_key}" MINIO_ROOT_PASSWORD="${secret_key}" MINIO_BROWSER=off MINIO_UPDATE=off \
   "${minio}" --config-dir "${fixture_dir}/config" server --address "${endpoint}" "${fixture_dir}/data" > "${report_dir}/minio.log" 2>&1 &
 minio_pid=$!
 ready=false
@@ -71,22 +80,27 @@ done
 if [[ "${ready}" != true ]]; then echo "MinIO readiness failed; inspect ${report_dir}/minio.log" >&2; exit 1; fi
 # The fixture uses versioned object I/O, including delete markers on catalog
 # HEAD. These are throwaway local credentials, never production configuration.
-curl --fail --silent --show-error --aws-sigv4 'aws:amz:us-east-1:s3' --user "${access_key}:${secret_key}" \
-  --request PUT "http://${endpoint}/${bucket}" > /dev/null
-curl --fail --silent --show-error --aws-sigv4 'aws:amz:us-east-1:s3' --user "${access_key}:${secret_key}" \
-  --request PUT --data '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>' \
-  "http://${endpoint}/${bucket}?versioning" > /dev/null
+# Older curl releases need the explicit S3 content digest and empty query value.
+put_fixture() {
+  local query="$1" payload="$2" digest
+  digest="$(printf %s "${payload}" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+  curl --fail --silent --show-error --aws-sigv4 'aws:amz:us-east-1:s3' --user "${access_key}:${secret_key}" \
+    --header "x-amz-content-sha256: ${digest}" --request PUT --data "${payload}" \
+    "http://${endpoint}/${bucket}${query}" > /dev/null
+}
+put_fixture '' ''
+put_fixture '?versioning=' '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>'
 export ANTFLY_LAKE_S3_INTEGRATION=1 OBJECTSTORE_S3_TEST_BUCKET="${bucket}"
 export AWS_ENDPOINT_URL="http://${endpoint}" AWS_ACCESS_KEY_ID="${access_key}" AWS_SECRET_ACCESS_KEY="${secret_key}" AWS_REGION=us-east-1
 export ZIG_LOCAL_CACHE_DIR="${repo_root}/zig/.zig-cache" ZIG_GLOBAL_CACHE_DIR="${repo_root}/zig/.zig-cache/global"
 cd "${repo_root}/zig"
 python3 tools/run_bounded_zig_build.py -- build lake-execution-abi-integration-test \
-  -Doptimize=debug -Dstrip=false -Dcpu=baseline -Dshared-image-operations=true -Dshared-lake-execution=true \
-  -Dmetal=false -Dcuda=false -Dsystem-blas=false --summary all -j1 2>&1 | tee "${report_dir}/test.log"
+  -Doptimize=debug -Dstrip=true -Dcpu=baseline -Dshared-image-operations=true -Dshared-lake-execution=true \
+  -Dmetal=false -Dcuda=false -Dsystem-blas=false "$@" --summary all -j1 2>&1 | tee "${report_dir}/test.log"
 # An environment-gated skip must never be reported as cloud/transport success.
-python3 - "${report_dir}" <<'PYREPORT'
+python3 - "${report_dir}" "$@" <<'PYREPORT'
 import json, pathlib, platform, sys
 root = pathlib.Path(sys.argv[1])
 assert "LAKE_S3_QUALIFIED source=s3 artifacts=s3 catalog=managed pinned=7 head=8 missing_head=fenced incarnation=fenced retired=fenced" in (root / "test.log").read_text(), "missing successful real S3 completion marker"
-(root / "result.json").write_text(json.dumps({"passed": True, "scope": "local MinIO S3-compatible object/catalog/pin reopen; not AWS/GCS or cloud retention qualification", "host": platform.platform(), "source_module": json.loads((root / "source-module.json").read_text()), "binary_sha256": (root / "binary-sha256.txt").read_text().strip(), "pinned_snapshot": 7, "later_head": 8, "missing_head_fenced": True, "wrong_incarnation_fenced": True, "retirement_fenced": True}, indent=2) + "\n")
+(root / "result.json").write_text(json.dumps({"passed": True, "scope": "local MinIO S3-compatible object/catalog/pin reopen; not AWS/GCS or cloud retention qualification", "host": platform.platform(), "local_inference": "-Dlocal-inference=false" not in sys.argv[2:], "source_module": json.loads((root / "source-module.json").read_text()), "binary_sha256": (root / "binary-sha256.txt").read_text().strip(), "pinned_snapshot": 7, "later_head": 8, "missing_head_fenced": True, "wrong_incarnation_fenced": True, "retirement_fenced": True}, indent=2) + "\n")
 PYREPORT

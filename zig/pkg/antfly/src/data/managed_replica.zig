@@ -3093,12 +3093,12 @@ pub const Replica = struct {
         defer layout.deinit(a);
         const group_dir = try std.fmt.allocPrint(a, "data-apply-groups/group-{d}", .{group});
         defer a.free(group_dir);
-        const scoped_root = try std.fs.path.join(a, &.{ layout.root_dir, "managed-apply" });
-        defer a.free(scoped_root);
-        const legacy = try hasPath(io, node.replica_root_dir, group_dir, .directory);
+        // The node-wide projection belongs to ordinary groups. Never adopt
+        // that layout or start a second owner for the same group.
+        if (try hasPath(io, node.replica_root_dir, group_dir, .directory)) return error.InvalidReplicaState;
+        const apply_root = try std.fs.path.join(a, &.{ layout.root_dir, "managed-apply" });
+        defer a.free(apply_root);
         const scoped = try hasPath(io, layout.root_dir, "managed-apply", .directory);
-        if (legacy and (scoped or voters != null or native != null)) return error.InvalidReplicaState;
-        const apply_root = if (legacy) node.replica_root_dir else scoped_root;
         if (native != null) {
             const ordinary_path = try @import("../raft/storage/backup_restore.zig").groupDbPathFromReplicaRoot(a, node.replica_root_dir, group);
             defer a.free(ordinary_path);
@@ -3106,14 +3106,12 @@ pub const Replica = struct {
                 return error.InvalidReplicaState;
         }
 
-        // A previous installation must retain all three envelopes. New
-        // groups are isolated from the node-wide store and its spool even on
-        // nodes that already host ordinary projections or a legacy owner.
+        // A previous installation must retain all three envelopes.
         const sentinel = try hasEnvelope(a, io, apply_root, "data-apply-store");
         const projection_exists = try hasEnvelope(a, io, apply_root, group_dir);
         const wal_exists = try hasEnvelope(a, io, layout.log_dir, "state-wal");
         if (sentinel != projection_exists or sentinel != wal_exists or
-            (!sentinel and (legacy or scoped or record.bootstrap_mode != .empty or
+            (!sentinel and (scoped or record.bootstrap_mode != .empty or
                 try hasPath(io, std.fs.path.dirname(layout.root_dir).?, std.fs.path.basename(layout.root_dir), .directory))))
             return error.InvalidReplicaState;
 
@@ -3143,7 +3141,7 @@ pub const Replica = struct {
         }
         // Retry the directory barrier on reopen if the previous initializer
         // published the name but could not confirm its durability.
-        if (!legacy) try fs_paths.syncDirPortable(io, std.fs.path.dirname(layout.root_dir).?);
+        try fs_paths.syncDirPortable(io, std.fs.path.dirname(layout.root_dir).?);
         var replica = try openOwners(a, io, node, placement, layout, apply_root, &keys, snapshot_keys, .{ .managed_row_log = voters != null });
         errdefer replica.deinit();
         if (slot) |transition| {
@@ -7058,8 +7056,8 @@ test "controlled data replica requires catalog and physical authority for both d
     }
     try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, config.openControlledRaftHost(a, io, authority, &cut, 31));
 
-    // Restore the prior node-wide layout. Its original encrypted stores
-    // remain readable in place and dual layouts fail closed.
+    // Even a complete set of authentic envelopes cannot authorize mounting
+    // the projection at the node root, with or without a scoped directory.
     for ([_][]const u8{ "data-apply-store", "data-apply-groups", "snapshot-spool" }) |leaf| {
         const from = try std.fs.path.join(a, &.{ apply_root, leaf });
         defer a.free(from);
@@ -7067,6 +7065,9 @@ test "controlled data replica requires catalog and physical authority for both d
     }
     try std.testing.expectError(error.InvalidReplicaState, config.openControlledReplica(a, io, authority, &cut, 31));
     try tmp.dir.deleteDir(io, apply_root);
+    try std.testing.expectError(error.InvalidReplicaState, config.openControlledReplica(a, io, authority, &cut, 31));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, apply_root, .{}));
+    _ = try tmp.dir.statFile(io, "data-apply-groups/group-31/directory.key", .{});
 }
 
 test "managed relational activation survives cold reopen and rejects mismatched stores" {
@@ -7348,6 +7349,12 @@ test "controlled data replica isolates two encrypted groups beside an ordinary p
         try std.testing.expectEqual(@as(u64, 1), (try plain.latestBatch(33)).?.commit_index);
         try std.testing.expectError(error.InvalidManagedApplyIdentity, first.projectionBuilder().applyBatch(.{ .group_id = 32, .commit_index = 1, .entries_bytes = encoded }));
         try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, Replica.open(a, io, node, authority, &cut, 33));
+        // Changing the catalog policy alone cannot enroll a plaintext
+        // projection in place. It must remain available for migration.
+        tables[2].storage.primary_key_policy_id = first_id;
+        try std.testing.expectError(error.InvalidReplicaState, Replica.open(a, io, node, authority, &cut, 33));
+        tables[2].storage.primary_key_policy_id = null;
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "group-33", .{}));
         try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "data-apply-store/directory.key", .{}));
     }
     const first_path = "group-31/node-4/managed-apply/data-apply-store/directory.key";
@@ -7367,4 +7374,10 @@ test "controlled data replica isolates two encrypted groups beside an ordinary p
     defer reopened.deinit();
     try std.testing.expectEqual(@as(u64, 1), reopened.wal.completedAppliedIndex());
     try std.testing.expectEqual(@as(u64, 1), (try reopened.projection.latestBatch(32)).?.commit_index);
+    // Reopen the released plaintext layout beside the managed projection.
+    const existing: apply.RaftApplyStoreConfig = if (linked) .{ .root_dir = root, .create_if_missing = false } else .{ .root_dir = root, .io = io, .create_if_missing = false };
+    var reopened_plain = try apply.RaftApplyStore.init(a, existing);
+    defer reopened_plain.deinit();
+    try std.testing.expectEqual(@as(u64, 1), (try reopened_plain.latestBatch(33)).?.commit_index);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "data-apply-groups/group-33/directory.key", .{}));
 }

@@ -23,6 +23,7 @@ const signing = @import("antfly_local_sources").storage_db_root_signing_identity
 pub const max_command_bytes = 1024 * 1024;
 pub const Command = union(enum) {
     claim: boots.Claim,
+    settle_lost_native: @import("lost_native_settlement.zig").Request,
     advance: struct { expected: boots.Record, after: ?u64 },
     begin_drain: struct { node_id: u64, instance: [16]u8 },
     finish_drain: boots.Record,
@@ -36,7 +37,7 @@ pub const Command = union(enum) {
     pub fn node(self: Command) u64 {
         return switch (self) {
             .claim => |value| value.node_id,
-            .advance => |value| value.expected.node_id,
+            inline .advance, .settle_lost_native => |value| value.expected.node_id,
             .begin_drain => |value| value.node_id,
             .finish_drain => |value| value.node_id,
             .initialized, .adopted => |value| value.identity.node_id,
@@ -49,7 +50,7 @@ pub const Command = union(enum) {
     pub fn instance(self: Command) [16]u8 {
         return switch (self) {
             .claim => |value| value.instance,
-            .advance => |value| value.expected.instance,
+            inline .advance, .settle_lost_native => |value| value.expected.instance,
             .begin_drain => |value| value.instance,
             .finish_drain => |value| value.instance,
             .initialized, .adopted => |value| value.binding.native_instance,
@@ -63,6 +64,7 @@ pub const Command = union(enum) {
         if (std.mem.allEqual(u8, &self.instance(), 0)) return error.InvalidSqlRelationPersistence;
         switch (self) {
             .claim => |value| _ = try value.digest(),
+            .settle_lost_native => |value| try value.validate(),
             .advance => |value| {
                 try value.expected.validate();
                 if (value.expected.phase != .recovering or
@@ -190,6 +192,11 @@ pub const Request = struct {
             ((self.command == .finish_drain) == std.mem.allEqual(u8, &self.clean_digest, 0)))
             return error.InvalidSqlRelationPersistence;
         try self.command.validate();
+        if (self.command == .settle_lost_native) {
+            const loss = self.command.settle_lost_native;
+            if (loss.before.metadata_group_id != self.metadata_group_id) return error.SqlRelationOwnerChanged;
+            try loss.expected.requireRegistration(.{ .identity = self.identity, .reporter_incarnation = self.reporter_incarnation, .instance = self.native_instance });
+        }
         const hybrid = if (self.bindingProof()) |proof| proof.version == 2 else false;
         if (hybrid != (self.sql_binding_mldsa87 != null)) return error.InvalidSqlRelationPersistence;
         if (self.command == .initialized or self.command == .adopted) {
@@ -227,6 +234,8 @@ pub const Request = struct {
         try value.requireRegistration(.{ .identity = self.identity, .reporter_incarnation = self.reporter_incarnation, .instance = self.native_instance });
         const applied = switch (self.command) {
             .claim => |claim| value.generation == (std.math.add(u64, claim.expected_generation, 1) catch return error.CatalogGenerationExhausted),
+            .settle_lost_native => |loss| value.generation == loss.expected.generation and
+                observation.native_settlement_digest != null and std.mem.eql(u8, &observation.native_settlement_digest.?, &try self.digest()),
             .advance => |advance| value.generation == advance.expected.generation and
                 (if (advance.after) |after| value.phase == .ready or (value.phase == .recovering and value.recovery_after != null and value.recovery_after.? >= after) else value.phase == .ready),
             .begin_drain => value.phase == .draining or value.phase == .clean,
@@ -247,6 +256,7 @@ pub const Request = struct {
     pub fn observationQuery(self: Request) boots.Query {
         return .{
             .node = self.command.node(),
+            .native_settlement = if (self.command == .settle_lost_native) self.command.settle_lost_native.before.digest() catch null else null,
             .unpublished_retirement = if (self.command == .retire_unpublished) .{ .scope = self.command.retire_unpublished.scope, .table_id = self.command.retire_unpublished.table_id } else null,
             .binding_table = if (self.command == .initialized) self.command.initialized.binding.table_id else if (self.command == .adopted) self.command.adopted.binding.table_id else if (self.command == .initialized_empty) self.command.initialized_empty.proof.binding.table_id else if (self.command == .reserve_empty) self.command.reserve_empty.table_id else null,
             .report_group = if (self.command == .group_report) self.command.group_report.report.group_id else null,

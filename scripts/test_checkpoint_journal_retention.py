@@ -29,6 +29,7 @@ from types import SimpleNamespace
 
 if __name__ != "__main__":
     import pytest
+    from test_checkpoint_archive import verified_checkpoint_report
 
 import collect_raft_snapshot_inventory
 import verify_key_retirement_evidence as fleet
@@ -47,7 +48,7 @@ def _invoke(main, *args):
     return code, json.loads(output.getvalue())
 
 
-def _qualify_retirement(work, cli, store, owner, ring, preview, target):
+def _qualify_retirement(work, cli, store, owner, ring, verified, target):
     """Run both public verifiers against the collector's exact output on disk."""
     # Model an inventory pinned separately from both CLI reports. Neither
     # collection nor replay can decide that an unregistered copy is gone.
@@ -74,8 +75,8 @@ def _qualify_retirement(work, cli, store, owner, ring, preview, target):
             standby_inventory.main, "--standalone-metadata-store", store, *approval
         )
     else:
-        receipt = work / "preview.json"
-        receipt.write_text(json.dumps(preview))
+        receipt = work / "verify.json"
+        receipt.write_text(json.dumps(verified))
         _, candidate = _invoke(
             collect_raft_snapshot_inventory.main,
             "--checkpoint-journal",
@@ -89,7 +90,7 @@ def _qualify_retirement(work, cli, store, owner, ring, preview, target):
     approved = hashlib.sha256(inventory.read_bytes()).hexdigest()
     copies = candidate["copies"]
     envelope, *controls = copies
-    journal = preview["journal"]
+    journal = verified["journal"]
     if not metadata:
         assert envelope["managed_checkpoint_journal"] == journal
     assert {"wal_protection", "wal_current"} <= {row["kind"] for row in controls}
@@ -107,13 +108,20 @@ def _qualify_retirement(work, cli, store, owner, ring, preview, target):
         target,
     )
     wrapper = journal["wrapping_key_id"]
-    blocked = target == wrapper
+    manifests = [
+        (role, page[role]["key_dependency"])
+        for page in verified.get("archive_dependencies", [])
+        for role in ("source", "converted")
+    ]
+    archive_keys = {descriptor["key_reference"] for _, descriptor in manifests}
+    blocked = target == wrapper or target in archive_keys
     expected = "retirement_dependency" if blocked else "verified_clear"
     assert (code, report["status"]) == (int(blocked), expected), report
-    assert all(
-        row["status"] == ("requires_key" if blocked else "verified_other_key")
-        for row in report["copies"]
-    )
+    for row in report["copies"]:
+        required = target == wrapper or (
+            row["ref"] == envelope["ref"] and target in archive_keys
+        )
+        assert row["status"] == ("requires_key" if required else "verified_other_key")
     (coverage,) = report["directory_envelope_coverage"]
     refs = "metadata_wal_refs" if metadata else "operator_wal_refs"
     assert coverage[refs] == sorted(row["ref"] for row in controls)
@@ -195,9 +203,9 @@ def _qualify_retirement(work, cli, store, owner, ring, preview, target):
     assert (replay_code, replay["status"]) == (code, expected), replay
     manifest = replay["dependency_manifest"]
     assert str(ring) not in json.dumps([candidate, report, replay])
-    (key,) = manifest["key_index"]
-    assert key["key_reference"] == wrapper
-    assert len(key["resources"]) == len(copies)
+    keys = {key["key_reference"]: key for key in manifest["key_index"]}
+    assert set(keys) == {wrapper} | archive_keys
+    assert len(keys[wrapper]["resources"]) == len(copies)
     (local,) = manifest["scopes"]
     assert local["replica_envelopes_sha256"] == digest
     by_ref = {row["resource"]["ref"]: row for row in local["resources"]}
@@ -205,12 +213,20 @@ def _qualify_retirement(work, cli, store, owner, ring, preview, target):
     for row in copies:
         resource = by_ref[row["ref"]]
         assert resource["sha256"] == row["sha256"]
-        (component,) = resource["components"]
-        assert component["envelope"] == journal["key_dependency"]
-        assert component["matched_retiring_keys"] == ([target] if blocked else [])
+        components = resource["components"]
+        expected = [journal["key_dependency"]]
+        if row is envelope:
+            expected.extend(descriptor for _, descriptor in manifests)
+        assert len(components) == len(expected)
+        for component in components:
+            expected.remove(component["envelope"])
+            assert component["matched_retiring_keys"] == (
+                [target] if component["key_reference"] == target else []
+            )
+        assert not expected
 
 
-def _qualify_packaged(cli, directory, owner, ring, observed, mode):
+def _qualify_packaged(cli, directory, owner, ring, observed, mode, online):
     store = Path(directory)
     preview = json.loads(observed)
     assert (
@@ -247,7 +263,15 @@ def _qualify_packaged(cli, directory, owner, ring, observed, mode):
             preview = recovered
         else:
             assert mode == "contract"
-        _qualify_retirement(work, cli, store, owner, ring, preview, "journal-before")
+        verified = json.loads(online)
+        for field in ("binding", "generation", "next", "journal"):
+            assert verified[field] == preview[field]
+        assert len(verified["archive_dependencies"]) == 1
+        page = verified["archive_dependencies"][0]
+        assert page["source"]["key_dependency"]["key_reference"] == "k"
+        assert page["converted"]["key_dependency"]["key_reference"] == "k-next"
+        for target in ("journal-before", "journal-after", "k", "k-next", "unrelated"):
+            _qualify_retirement(work, cli, store, owner, ring, verified, target)
 
 
 if __name__ == "__main__":
@@ -307,12 +331,15 @@ def operator_store(tmp_path, monkeypatch, capsys, *, metadata=False):
         **common,
     )
     if metadata:
+        verified = dict(journal=journal)
         items = standby_inventory.standalone_directory(store, {}, 1)
     else:
+        verified = verified_checkpoint_report(copy.deepcopy(journal))
         items = checkpoint_journal_inventory(
             store,
             owner,
             copy.deepcopy(journal),
+            verification=verified,
             ref="control",
             recovery_profile="control",
         )
@@ -383,19 +410,10 @@ def operator_store(tmp_path, monkeypatch, capsys, *, metadata=False):
             generations=generations,
         )
 
-    ref = dict(data_group=37, operation=[1] * 32)
-    preview = dict(
-        binding=dict(ref=ref, voters=3),
-        generation=12,
-        next=dict(ref=ref, generation=12, phase="verify", pending_command=None),
-        journal=journal,
-        failure=None,
-        confirmed=None,
-    )
     return SimpleNamespace(
         binary=binary,
         ring=ring,
-        preview=preview,
+        verified=verified,
         store=store,
         key=key,
         journal=journal,
@@ -407,7 +425,17 @@ def operator_store(tmp_path, monkeypatch, capsys, *, metadata=False):
     )
 
 
-@pytest.mark.parametrize("target", ["journal-before", "already-retired"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        "journal-before",
+        "source-current",
+        "converted-current",
+        "source-retained",
+        "converted-retained",
+        "already-retired",
+    ],
+)
 def test_operator_journal_cli_replays_pinned_dependencies(operator, target):
     _qualify_retirement(
         operator.store.parent,
@@ -415,7 +443,7 @@ def test_operator_journal_cli_replays_pinned_dependencies(operator, target):
         operator.store,
         operator.owner,
         operator.ring,
-        operator.preview,
+        operator.verified,
         target,
     )
     assert operator.calls.count("verify-directory-key") == 1
@@ -433,7 +461,7 @@ def test_standalone_metadata_cli_replays_pinned_dependencies(
         metadata.store,
         metadata.owner,
         metadata.ring,
-        metadata.preview,
+        metadata.verified,
         target,
     )
     assert metadata.calls.count("verify-directory-key") == 1
@@ -441,22 +469,42 @@ def test_standalone_metadata_cli_replays_pinned_dependencies(
 
 
 @pytest.mark.parametrize(
-    "fault", ["owner", "failed", "cursor", "duplicate", "extra", "missing"]
+    "fault",
+    [
+        "owner",
+        "failed",
+        "cursor",
+        "duplicate",
+        "extra",
+        "missing",
+        "preview",
+        "regressed_cut",
+        "truncated",
+    ],
 )
 def test_operator_journal_collector_rejects_incomplete_recovery(operator, fault):
-    receipt = operator.store.parent / "preview.json"
+    receipt = operator.store.parent / "verify.json"
     owner = operator.owner
     if fault == "owner":
         owner = "another/operator"
     elif fault == "failed":
-        operator.preview["failure"] = "CheckpointActivationChanged"
+        operator.verified["failure"] = "CheckpointActivationChanged"
     elif fault == "cursor":
-        operator.preview["generation"] += 1
+        operator.verified["generation"] += 1
     elif fault == "extra":
         (operator.store / "wal" / "directory.key").write_bytes(b"other")
     elif fault == "missing":
-        del operator.preview["journal"]
-    receipt.write_text(json.dumps(operator.preview))
+        del operator.verified["journal"]
+    elif fault == "preview":
+        operator.verified.update(confirmed=None, archive_dependencies=None)
+    elif fault == "regressed_cut":
+        prior = operator.verified["archive_dependencies"][1]["converted"]
+        prior["key_dependency"]["member"] = (
+            "ab" * 16 + "/group-37/index-11/term-8/donor-1"
+        )
+    elif fault == "truncated":
+        operator.verified["archive_dependencies"].pop()
+    receipt.write_text(json.dumps(operator.verified))
     entries = [(operator.store, owner, receipt)] * (2 if fault == "duplicate" else 1)
     with pytest.raises(ValueError):
         collect_raft_snapshot_inventory.collect([], checkpoint_journals=entries)
@@ -465,8 +513,8 @@ def test_operator_journal_collector_rejects_incomplete_recovery(operator, fault)
 def test_operator_journal_augments_but_cannot_replace_a_planned_voter(operator):
     from test_collect_raft_snapshot_inventory import voter
 
-    receipt = operator.store.parent / "preview.json"
-    receipt.write_text(json.dumps(operator.preview))
+    receipt = operator.store.parent / "verify.json"
+    receipt.write_text(json.dumps(operator.verified))
     entries = [(operator.store, operator.owner, receipt)]
     with pytest.raises(ValueError, match="incomplete live roster"):
         collect_raft_snapshot_inventory.collect(
@@ -534,6 +582,23 @@ def test_operator_journal_reopens_approved_key_and_all_logged_controls(operator)
         operator.replay(clear)
 
 
+def test_report_only_archive_requires_inventory_even_without_wal_coverage(operator):
+    code, report = operator.collect("unrelated")
+    assert code == 0
+    del report["directory_envelope_coverage"][0]["operator_wal_refs"]
+    entry = dict(
+        audit=fleet.LOCAL,
+        scope=dict(repository_roots=[], directory_envelope_roots=[str(operator.store)]),
+        inventory_sha256=report["inventory_sha256"],
+        retiring_keys=["unrelated"],
+        retiring_archive_ciphers=[],
+    )
+    start = fleet.timestamp(report["started_at"])
+    end = fleet.timestamp(report["completed_at"])
+    with pytest.raises(ValueError, match="pinned inventory"):
+        fleet.match_report(entry, report, start, end, end, None)
+
+
 @pytest.mark.parametrize("name", ["writer.lock", "wal.lock"])
 @pytest.mark.parametrize("late", [False, True])
 @pytest.mark.parametrize("metadata", [False, True])
@@ -560,7 +625,19 @@ def test_mounted_journal_must_stay_idle_through_retirement(
 
 @pytest.mark.parametrize(
     "fault",
-    ["owner", "graph", "digest", "destroyed", "descriptors", "legacy", "wrong_family"],
+    [
+        "owner",
+        "graph",
+        "digest",
+        "destroyed",
+        "descriptors",
+        "legacy",
+        "wrong_family",
+        "missing_verification",
+        "missing_journal",
+        "different_journal",
+        "wal_verification",
+    ],
 )
 def test_operator_journal_requires_an_independently_approved_enrollment(
     operator, fault
@@ -578,6 +655,14 @@ def test_operator_journal_requires_an_independently_approved_enrollment(
         del item["managed_checkpoint_journal"]["key_dependency"]
     elif fault == "wrong_family":
         item["path"] = str(operator.store / "data-apply-store" / "directory.key")
+    elif fault == "missing_verification":
+        del item["managed_checkpoint_verification"]
+    elif fault == "missing_journal":
+        del item["managed_checkpoint_journal"]
+    elif fault == "different_journal":
+        item["managed_checkpoint_verification"]["journal"]["store_id"] = "cd" * 16
+    elif fault == "wal_verification":
+        operator.items[1]["managed_checkpoint_verification"] = operator.verified
     with pytest.raises(ValueError):
         collector.inventory(
             json.dumps(dict(version=1, copies=operator.items)),
@@ -585,13 +670,22 @@ def test_operator_journal_requires_an_independently_approved_enrollment(
         )
 
 
-@pytest.mark.parametrize("fault", ["missing_control", "receipt", "envelope", "busy"])
+@pytest.mark.parametrize(
+    "fault", ["missing_control", "receipt", "marker", "envelope", "busy"]
+)
 def test_operator_journal_cannot_clear_from_a_saved_receipt(operator, fault):
     with (operator.store / "writer.lock").open("xb") as lock:
         if fault == "missing_control":
             operator.items.pop()
-        elif fault == "receipt":
-            operator.items[0]["managed_checkpoint_journal"]["store_id"] = "cd" * 16
+        elif fault in ("receipt", "marker"):
+            field, value = (
+                ("store_id", "cd" * 16)
+                if fault == "receipt"
+                else ("expected_inherited_journal_marker_sha256", "cd" * 32)
+            )
+            item = operator.items[0]
+            item["managed_checkpoint_journal"][field] = value
+            item["managed_checkpoint_verification"]["journal"][field] = value
         elif fault == "envelope":
             # Even a stale successful CLI reply cannot establish the bytes on disk.
             operator.key.write_bytes(b"renamed envelope")
@@ -599,10 +693,29 @@ def test_operator_journal_cannot_clear_from_a_saved_receipt(operator, fault):
             fcntl.flock(lock, fcntl.LOCK_EX)
         code, report = operator.collect("unrelated")
         assert (code, report["status"]) == (2, "unverified")
-        assert (
-            report["directory_envelope_coverage"][0]["reason"]
-            == "incomplete_operator_wal_controls"
+        expected = (
+            "unverified_directory_envelope"
+            if fault in ("receipt", "marker")
+            else "incomplete_operator_wal_controls"
         )
+        assert report["directory_envelope_coverage"][0]["reason"] == expected
+
+
+@pytest.mark.parametrize("fault", ["missing", "reassigned", "wal"])
+def test_operator_journal_replay_requires_exact_approved_archive(operator, fault):
+    code, report = operator.collect("unrelated")
+    assert code == 0 and operator.replay(report)["verified_envelopes"] == 1
+    envelope, wal, *_ = report["copies"]
+    field = "managed_checkpoint_verification"
+    if fault == "missing":
+        del envelope[field]
+    elif fault == "reassigned":
+        pages = envelope[field]["archive_dependencies"]
+        pages[-1]["source"]["key_dependency"]["key_reference"] = "new-key"
+    else:
+        wal[field] = envelope[field]
+    with pytest.raises(ValueError):
+        operator.replay(report)
 
 
 def test_operator_journal_requires_directory_coverage_and_replays_exact_store(operator):
@@ -623,5 +736,9 @@ def test_operator_journal_report_does_not_replace_missing_wal(operator):
     (operator.store / "wal/index").unlink()
     with pytest.raises(ValueError, match="required WAL"):
         checkpoint_journal_inventory(
-            operator.store, operator.owner, operator.journal, ref="op"
+            operator.store,
+            operator.owner,
+            operator.journal,
+            verification=operator.verified,
+            ref="op",
         )

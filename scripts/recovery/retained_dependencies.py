@@ -23,6 +23,7 @@ from .archives import (
     managed_table_inventory,
     validate_archive_metadata,
 )
+from .checkpoint_archive import checkpoint_archive_dependencies
 from .index_controls import (
     validated_index_wal_counts,
     WAL_RECEIPTS,
@@ -511,6 +512,26 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         elif fmt == "directory_index_artifact":
             suites = suite(copy.get("index_cipher"), RUN_CIPHERS.values())
         elif fmt == "directory_key":
+            if "managed_checkpoint_verification" in copy:
+                verification = copy["managed_checkpoint_verification"]
+                if not isinstance(verification, dict) or not isinstance(
+                    verification.get("journal"), dict
+                ):
+                    raise ValueError("missing checkpoint archive verification")
+                journal = verification["journal"]
+                if (
+                    envelope is None
+                    or EnvelopeDependency.read(journal, fmt, owner=owner, required=True)
+                    != envelope
+                    or journal.get("store_id") != copy.get("object_id")
+                    or journal.get("wrapping_key_id") != copy["wrapping_key_id"]
+                ):
+                    raise ValueError(
+                        "checkpoint archive differs from operator envelope"
+                    )
+                components.extend(
+                    checkpoint_archive_dependencies(verification, journal=journal)
+                )
             for slot, descriptor in spools.items():
                 add(
                     "restore_spool",

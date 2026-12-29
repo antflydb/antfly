@@ -192,6 +192,17 @@ Inspect the authenticated cursor and save its generation before continuing.
 - If `next.pending_command` is present, use remote `retry` with the same
   binding and generation. It replays the recorded command. Avoid starting
   another reservation or changing candidate files.
+- If a pending `collect` or `publish` cannot complete after an election,
+  wait for the full successor roster to report a stable higher term. Obtain
+  `current` and `ballot` from the new leader's `ballot` action. Save both
+  with the exact journal `generation` and pass that input to remote
+  `supersede`. The membership and converted checkpoint must be unchanged.
+  The operator keeps the original pending command until it reads back the
+  replacement ballot from the same metadata reservation. If publication
+  already won, use `retry` to recover its archive. After an uncertain reply,
+  run `preview` again and use the latest generation. A successful
+  `supersede` returns to `install`. Confirm every installed slot again,
+  collect the new ballot and obtain fresh voter approvals.
 - Use local `pause` and `resume` at a confirmed boundary. Pausing keeps the
   reservation and the committed prefix intact.
 - If a voter restarts or the leader changes during collection, obtain the
@@ -215,14 +226,25 @@ and blocks retirement. Preserve those files for reconciliation. Keep the
 old keys available until recovery and inventory have independently
 confirmed all retained copies.
 
-After a successful cold `preview`, save its JSON output outside the
-journal directory. Stop the writer and add one entry per physical copy
-to the collection command. Use the owner ID approved at enrollment.
+After a cold `preview`, confirm the saved binding and generation. Run
+`verify` against the metadata service with that same binding and
+generation. Save its successful JSON output outside the journal directory.
+Stop the writer and add one entry per physical copy to the collection
+command. Use the owner ID approved at enrollment.
 
 ```sh
 python3 scripts/collect_raft_snapshot_inventory.py \
-  --checkpoint-journal "$JOURNAL" "$OWNER" "$PREVIEW_FILE"
+  --checkpoint-journal "$JOURNAL" "$OWNER" "$VERIFY_FILE"
 ```
+
+The local preview identifies the journal and cannot establish which
+archived manifests encrypted recovery will read. The collector requires
+the verified publication and the complete chain of `archive_dependencies`
+back to the initial activation. Each revision contributes the wrapping
+keys for both the source and converted manifest. Retain both keys even
+after rewrapping the live snapshot. Run the Python tools in the E2E
+environment with `blake3` installed so they can check the operation binding.
+An incomplete verification or missing history blocks retirement.
 
 Combine the candidate directory and WAL control rows with the complete
 voter and backup inventory. Supply the directory as a

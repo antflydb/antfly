@@ -20,6 +20,42 @@ pub const platform_time = @import("antfly_platform").time;
 pub const restore_poll_interval_ms: u64 = 1000;
 pub const restore_poll_ambiguous_grace_polls: u8 = 5;
 pub const RestorePollDisposition = enum { use_data, retry, invalid };
+const RestoreResponse = antfly_client.openapi.ApiResponse(antfly_client.types.RestoreJob);
+
+/// A detached lookup and all later polls share one deadline. For a new
+/// restore, waiting starts once the admission response is available.
+pub const WaitBudget = struct {
+    started_ns: u64,
+    timeout_ns: u64,
+
+    pub fn start(timeout_ms: u64) WaitBudget {
+        return .{
+            .started_ns = platform_time.monotonicNs(),
+            .timeout_ns = timeout_ms *| std.time.ns_per_ms,
+        };
+    }
+
+    pub fn remainingNsAt(self: WaitBudget, now_ns: u64) error{RestoreWaitTimeout}!u64 {
+        const elapsed_ns = now_ns -| self.started_ns;
+        if (elapsed_ns >= self.timeout_ns) return error.RestoreWaitTimeout;
+        return self.timeout_ns - elapsed_ns;
+    }
+
+    pub fn fetch(self: WaitBudget, client: *antfly_client.AntflyClient, job_id: []const u8) !RestoreResponse {
+        const left_ns = try self.remainingNsAt(platform_time.monotonicNs());
+        // httpx uses zero to disable its timeout. Round up, then enforce
+        // the precise deadline again after receiving and decoding the body.
+        const left_ms = 1 + (left_ns - 1) / std.time.ns_per_ms;
+        var response = client.getRestoreJobResponseWithTimeout(job_id, left_ms) catch |err| {
+            if (err == error.Timeout) return error.RestoreWaitTimeout;
+            _ = try self.remainingNsAt(platform_time.monotonicNs());
+            return err;
+        };
+        errdefer response.deinit();
+        _ = try self.remainingNsAt(platform_time.monotonicNs());
+        return response;
+    }
+};
 
 pub const RestorePollState = struct {
     consecutive_ambiguous_polls: u8 = 0,
@@ -57,16 +93,16 @@ pub fn waitForRestoreJob(
     job_id: []const u8,
     timeout_ms: u64,
 ) !antfly_client.openapi.ApiResponse(antfly_client.types.RestoreJob) {
-    return pollRestore(client, io, job_id, null, timeout_ms);
+    return pollRestore(client, io, job_id, null, WaitBudget.start(timeout_ms));
 }
 
 pub fn waitForAcceptedRestore(
     client: *antfly_client.AntflyClient,
     io: std.Io,
     initial: antfly_client.types.RestoreJob,
-    timeout_ms: u64,
+    budget: WaitBudget,
 ) !antfly_client.openapi.ApiResponse(antfly_client.types.RestoreJob) {
-    return pollRestore(client, io, initial.job_id, initial, timeout_ms);
+    return pollRestore(client, io, initial.job_id, initial, budget);
 }
 
 fn pollRestore(
@@ -74,13 +110,11 @@ fn pollRestore(
     io: std.Io,
     job_id: []const u8,
     initial: ?antfly_client.types.RestoreJob,
-    timeout_ms: u64,
+    budget: WaitBudget,
 ) !antfly_client.openapi.ApiResponse(antfly_client.types.RestoreJob) {
-    const started_ns = platform_time.monotonicNs();
-    const timeout_ns = std.math.mul(u64, timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
     var poll_state = RestorePollState{};
     while (true) {
-        var response = try client.getRestoreJobResponse(job_id);
+        var response = try budget.fetch(client, job_id);
         const disposition = poll_state.observe(response.status_code, response.data != null);
         if (response.data) |*data| {
             std.debug.assert(disposition == .use_data);
@@ -96,10 +130,8 @@ fn pollRestore(
             // upstreams can fail transiently while the restore remains live.
         }
         response.deinit();
-        const elapsed_ns = platform_time.monotonicNs() -| started_ns;
-        if (elapsed_ns >= timeout_ns) return error.RestoreWaitTimeout;
         const poll_ns = restore_poll_interval_ms * std.time.ns_per_ms;
-        const delay_ns = @min(poll_ns, timeout_ns - elapsed_ns);
+        const delay_ns = @min(poll_ns, try budget.remainingNsAt(platform_time.monotonicNs()));
         io.sleep(std.Io.Duration.fromNanoseconds(@intCast(delay_ns)), .awake) catch return error.RestoreWaitInterrupted;
     }
 }

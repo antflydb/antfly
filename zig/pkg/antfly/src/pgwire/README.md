@@ -299,6 +299,33 @@ not an alias for a JSON SQL response; ordinary nonstreaming execution rejects it
 As in PostgreSQL, `TO STDIN` is accepted as an alternative spelling for client
 output; the TO/FROM direction determines the operation, not the stream token.
 
+## Connection admission
+
+After authenticating a SQL client, pgwire loads login settings and enrolls
+the connection before sending `ReadyForQuery`. Enrollment can durably register
+the session and bind its notification PID. A failed startup therefore can
+leave a pending enrollment even though the server has executed no client SQL.
+
+The server retries a temporarily unavailable login settings or discovery
+read at most twice within the original deadline. A confirmed PID collision
+allows another PID. A lost write acknowledgment never triggers a fresh
+enrollment attempt. Within the same deadline, the server can continue if
+the durable state confirms the exact write. Session creation requires the
+expected idle session and its expiry entry. Notification registration
+requires a successful receipt for the same command, a current lease and
+the matching live PID binding. A lost reply to the session update also
+requires an exact match for the change to that PID. An unrelated session
+or a matching PID alone cannot confirm enrollment.
+
+| Startup response | Client action |
+| --- | --- |
+| `53300` for a catalog read or a refusal before proposal, with `retryable=true` | Retry connection admission within the existing connection budget. |
+| `57P03` for a direct quorum refusal, with `retryable=true` | Wait for service availability before reconnecting. |
+| `40003` with `retryable=false` | Stop automatic retries. An unknown enrollment can have committed. Preserve any receipt in `DETAIL` for reconciliation. A lease change can also return this code. |
+
+These rules apply before the first `ReadyForQuery`. A startup refusal never
+authorizes replaying an earlier SQL statement.
+
 ## DDL admission and readiness
 
 Standalone completes initial durable relation catalog publication before opening

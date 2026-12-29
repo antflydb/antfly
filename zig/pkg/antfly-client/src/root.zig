@@ -578,6 +578,37 @@ test "backup and restore client preserves admission identity and rejects an unco
     }
 }
 
+test "backup and restore client pins portable admission as the restore worker changes" {
+    const initial: types.RestoreJob = .{
+        .job_id = "9007199254740993",
+        .idempotency_key = "portable-admission",
+        .attempt_id = 1,
+        .scope = "table",
+        .table_name = "docs",
+        .backup_id = "daily",
+        .phase = "running",
+        .cancel_requested = false,
+        .durability_pending_table_count = 0,
+        .published_table_count = 0,
+        .completed_table_count = 0,
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+    };
+    var terminal = initial;
+    terminal.attempt_id += 1;
+    terminal.phase = "succeeded";
+    terminal.completed_table_count = 1;
+    terminal.published_table_count = 1;
+    try AntflyClient.verifyRestoreProgress(initial, terminal);
+    inline for (.{ "job_id", "scope", "backup_id", "table_name", "idempotency_key" }) |field| {
+        var changed = terminal;
+        @field(changed, field) = "different";
+        try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.verifyRestoreProgress(initial, changed));
+    }
+    terminal.destination_primary_key_policy_id = "0123456789abcdef0123456789abcdef";
+    try std.testing.expectError(error.RestoreDestinationKeyPolicyMismatch, AntflyClient.verifyRestoreProgress(initial, terminal));
+}
+
 test "backup and restore client forbids transport replay and keeps ambiguous generation IDs" {
     const a = std.testing.allocator;
     const io = std.testing.io;

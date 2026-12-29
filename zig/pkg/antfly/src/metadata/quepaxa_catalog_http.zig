@@ -887,6 +887,8 @@ fn AdapterFor(comptime Group: type) type {
                     required_version != topology_protocol.index_delivery_version and
                     required_version != topology_protocol.quepaxa_index_receipt_version and
                     required_version != topology_protocol.quepaxa_index_delivery_version and
+                    required_version != topology_protocol.index_command_fence_version and
+                    required_version != topology_protocol.lost_native_settlement_version and
                     required_version != topology_protocol.fenced_initial_create_version and
                     required_version != topology_protocol.fenced_fk_generation_version and
                     !Catalog.isNativeRelationDecoder(required_version) and
@@ -963,6 +965,11 @@ fn AdapterFor(comptime Group: type) type {
                     return cut;
                 }
                 const supported = if (Catalog.splitVectorRegistration(command) and required == topology_protocol.split_vector_bootstrap_version)
+                    activation != null and activation.?.satisfies(self.group.topologyActivation(required))
+                else if (required == topology_protocol.lost_native_settlement_version and
+                    (Catalog.lostNativeSettlement(command) or (self.restore_control and command == .apply_restore_staging and try @import("catalog_lifecycle.zig").hasNativeDropReservation(self.group.peer.alloc, command))))
+                    activation != null and activation.?.satisfies(self.group.topologyActivation(required))
+                else if (required == topology_protocol.index_command_fence_version and Catalog.indexCommandFenceDecoder(command) == required)
                     activation != null and activation.?.satisfies(self.group.topologyActivation(required))
                 else if (private_relation)
                     activation != null and activation.?.satisfies(self.group.topologyActivation(Catalog.restore_topology_version))

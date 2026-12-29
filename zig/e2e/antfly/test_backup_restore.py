@@ -113,6 +113,12 @@ with pytest.MonkeyPatch.context() as patch:
     from recovery.evidence import canonical_json_sha256, data_root_id, voter_key_index
     from recovery.generations import current_generations, recovery_generation
     from recovery.key_dependency import restore_decoder_owner
+    from recovery.replica_directories import (
+        CATALOG_JOBS,
+        DATA_JOBS,
+        add_catalog_jobs,
+        job_directory,
+    )
     from recovery.retained_inventory import (
         restore_primary_envelopes,
         directory_envelope_members,
@@ -1596,9 +1602,17 @@ def _wait_for_relational_index_publication(
     scope = "/databases/default/namespaces/public" if qualified else ""
     status_url = f"{base}{scope}/tables/{table}/indexes/{index}/publication"
     last_status = None
+    refreshed_owner = False
+
+    def published_schema():
+        schema = _check_response(session.get(f"{base}/tables/{table}", timeout=5))[
+            "schema"
+        ]
+        assert schema["version"] == receipt["schema_version"]
+        return schema
 
     def published():
-        nonlocal last_status
+        nonlocal last_status, refreshed_owner
         if cluster is not None:
             cluster.assert_processes_alive()
         try:
@@ -1611,13 +1625,27 @@ def _wait_for_relational_index_publication(
             return False
         if response.status_code in (503, 504):
             return False
+        if (
+            not refreshed_owner
+            and response.status_code == 409
+            and response.json() == {"error": "CatalogGenerationChanged"}
+        ):
+            # A concurrent publication can advance the schema between the two
+            # guarded status reads. Re-observe only the expected successor.
+            # The original token and immutable table ID must still match.
+            published_schema()
+            refreshed_owner = True
+            return False
         last_status = _check_response(response)
+        if last_status["publication_token"] != token:
+            pytest.fail("index publication token changed during observation")
+        assert last_status["index_type"] == "relational"
         assert last_status["index_name"] == index
         assert last_status["table_id"] == receipt["table_id"]
-        assert last_status["state"] not in ("failed", "canceled"), last_status
+        assert last_status["state"] not in ("failed", "canceled")
         return (
             last_status["state"] == "published"
-            and not last_status["replication_pending"]
+            and last_status["replication_pending"] is False
         )
 
     if not wait_until(published, timeout_s=90):
@@ -1628,7 +1656,7 @@ def _wait_for_relational_index_publication(
         }
         logs = cluster.debug_logs() if cluster is not None else ""
         pytest.fail(f"index publication stalled: {json.dumps(status)}\n{logs}")
-    schema = _check_response(session.get(f"{base}/tables/{table}", timeout=5))["schema"]
+    schema = published_schema()
     (definition,) = (
         entry
         for entry in (schema.get("relational_indexes") or [])
@@ -11512,6 +11540,7 @@ def _rewrap_stopped_groups(
     held=None,
     history_ring=None,
     expect_open=False,
+    expect_issuer=False,
 ):
     root = root.resolve(strict=True)
     key_id = json.loads(successor.read_text())["active"]
@@ -11577,8 +11606,16 @@ def _rewrap_stopped_groups(
         }
         for name in before
     }
-    count = 1 + 2 * len(groups)
-    assert len(before) == count
+    directories = [_session_directory(root, identity)]
+    if expect_issuer:
+        issuer = job_directory(DATA_JOBS, directories[0][1])
+        directories.append((root / issuer.path, issuer.owner))
+    for group in groups:
+        directories.extend(
+            _table_directory_stores(root, group, identity, cluster.backend)
+        )
+    assert set(before) == {str(path.relative_to(root)) for path, _ in directories}
+    count = len(directories)
     command.extend(["--plan", plan, "--expect-plan-sha256", file_sha256(plan).hex()])
     assert set(json.loads(invoke())["pending"]) == set(before)
     # Discard the first reply. A new process must recover progress from
@@ -11595,11 +11632,6 @@ def _rewrap_stopped_groups(
         assert row["store_id"] == before[name]["store_id"]
         assert row["wrapping_key_id"] == key_id
         assert row["sha256"] != before[name]["sha256"]
-    directories = [_session_directory(root, identity)]
-    for group in groups:
-        directories.extend(
-            _table_directory_stores(root, group, identity, cluster.backend)
-        )
     for path, owner in directories:
         _verify_directory_key(cluster.cli_binary, path, owner, successor, key_id)
         _verify_directory_key(
@@ -11874,6 +11906,28 @@ def _prepare_rotated_recovery(cluster, copies, roots, successor):
     return _check_voter_fleet(manifest, roots, report, [prior], 2, rotated=True)
 
 
+def _rewrap_retained_store(binary, directory, copies, profiles, successor, old, new):
+    """Change only the detached envelope and its dependents' envelope pins."""
+    path = str(directory / "directory.key")
+    (envelope,) = (row for row in copies if row["path"] == path)
+    owner = envelope["owner"]
+    profile = envelope["recovery_profile"]
+    current = Path(profiles[profile]["keyring"])
+    before = envelope_rotation.verify(binary, directory, owner, current, (old,))
+    assert before["sha256"] == envelope["sha256"]
+    envelope_rotation.rewrap(binary, directory, owner, current, successor)
+    after = envelope_rotation.verified_successor(
+        binary, directory, owner, current, successor, {"id": old}, {"id": new}, before
+    )
+    envelope["sha256"] = after["sha256"]
+    profiles[profile] = {"keyring": str(successor)}
+    for row in copies:
+        if row.get("envelope") == path:
+            assert row["envelope_sha256"] == before["sha256"]
+            assert row["recovery_profile"] == profile
+            row["envelope_sha256"] = after["sha256"]
+
+
 def _verify_rotated_recovery(
     cluster, plan, successor, voters, lost_scope, retained_primary, markers
 ):
@@ -11993,51 +12047,106 @@ def _verify_rotated_recovery(
     assert "dependency_manifest" not in rejected
     assert "approved voter rotation" in rejected["fleet"]["voter_recovery"]["reason"]
 
-    if retained_primary is not None:
-        # The new quorum has advanced both indexes and can recover without
-        # the old key. Its clearance must not extend to the pre-loss image.
-        root, copies, rings = retained_primary
-        _assert_markers_absent(root, markers)
-        envelopes = [row for row in copies if row["format"] == "directory_key"]
-        assert {Path(row["path"]).parent for row in envelopes} == {
-            root,
-            root / "change_journal",
-        }
-        for row in envelopes:
-            _verify_directory_key(
-                cluster.cli_binary,
-                Path(row["path"]).parent,
-                row["owner"],
-                successor,
-                None,
-                require_unavailable=True,
+    def verify_lost(prior=None):
+        # Even a fully rewrapped table cannot attest to the rest of the lost disk.
+        started, lost = lost_scope
+        complete = dict(
+            settings,
+            not_before=min(started, settings["not_before"]),
+            scopes=[*settings["scopes"], lost],
+            fleet_retiring_keys=sorted(
+                set(settings["fleet_retiring_keys"] + lost["retiring_keys"])
+            ),
+        )
+        blocked = verify(complete, 2)
+        assert blocked["status"] == "unverified"
+        assert "dependency_manifest" not in blocked
+        assert blocked["fleet"]["unverified_scopes"] == ["lost"]
+        if prior is not None:
+            decisions = {row["key"]: row for row in blocked["fleet"]["keys"]}
+            assert decisions[prior["key"]]["status"] == "unverified"
+            assert decisions[prior["key"]]["dependencies"] == prior["dependencies"]
+
+    if retained_primary is None:
+        verify_lost()
+        return
+
+    # The quorum can recover without the predecessor. The detached table and
+    # its independent change journal still require it until each is rewrapped.
+    root, copies, rings = retained_primary
+    journal = root / "change_journal"
+    envelopes = [row for row in copies if row["format"] == "directory_key"]
+    assert {Path(row["path"]).parent for row in envelopes} == {root, journal}
+    for row in envelopes:
+        _verify_directory_key(
+            cluster.cli_binary,
+            Path(row["path"]).parent,
+            row["owner"],
+            successor,
+            None,
+            require_unavailable=True,
+        )
+    supplied = json.loads(rings.read_bytes())
+    profile_names = {row["recovery_profile"] for row in envelopes}
+    profiles = {name: supplied[name] for name in profile_names}
+    rings = plan.parent / "retained-mixed-profiles.json"
+    inventory = plan.parent / "retained-mixed.json"
+    retiring = settings["fleet_retiring_keys"]
+    (old,) = retiring
+    new = json.loads(successor.read_bytes())["active"]
+    # Derive the expected dependencies from the physical layout, independently
+    # of the envelope and profile links being checked.
+    all_refs = {row["ref"] for row in copies}
+    journal_refs = {
+        row["ref"] for row in copies if Path(row["path"]).is_relative_to(journal)
+    }
+    assert journal_refs and journal_refs < all_refs
+    for directory, required in (
+        (None, all_refs),
+        (root, journal_refs),
+        (journal, set()),
+    ):
+        if directory is not None:
+            _rewrap_retained_store(
+                cluster.cli_binary, directory, copies, profiles, successor, old, new
             )
-        inventory = plan.parent / "retained-mixed.json"
+        _assert_markers_absent(root, markers)
+        rings.write_text(json.dumps(profiles))
         inventory.write_text(json.dumps(dict(version=1, copies=copies)))
-        retiring = settings["fleet_retiring_keys"]
         coverage, report = _audit_stopped_volume(
-            cluster, root, inventory, rings, retiring, copies, lost=False
+            cluster,
+            root,
+            inventory,
+            rings,
+            retiring,
+            copies,
+            lost=False,
+            required=required,
         )
         assert coverage["envelope_count"] == 2 and coverage["secondary_index_sha256"]
         _assert_independent_journals(
             copies, {row["ref"]: row for row in report["copies"]}
         )
-        settings["scopes"].append(
-            _stopped_volume_scope("retained", root, inventory, report, retiring)
+        settings["scopes"] = [
+            scope,
+            _stopped_volume_scope("retained", root, inventory, report, retiring),
+        ]
+        if directory is None:
+            # A complete live roster still leaves the offline envelopes unaccounted for.
+            unclassified = verify(settings, 2)
+            assert "dependency_manifest" not in unclassified
+            assert unclassified["fleet"]["unverified_scopes"] == []
+            assert (
+                "directory envelope missing"
+                in unclassified["fleet"]["voter_recovery"]["reason"]
+            )
+            settings["voter_recovery"]["retained_directories"] = {
+                "retained": [row["ref"] for row in envelopes]
+            }
+        retained = verify(settings, 1 if required else 0)
+        assert retained["status"] == (
+            "retirement_dependency" if required else "verified_clear"
         )
-        # A complete live roster still leaves the offline envelopes unaccounted for.
-        unclassified = verify(settings, 2)
-        assert "dependency_manifest" not in unclassified
-        assert unclassified["fleet"]["unverified_scopes"] == []
-        assert (
-            "directory envelope missing"
-            in unclassified["fleet"]["voter_recovery"]["reason"]
-        )
-        settings["voter_recovery"]["retained_directories"] = {
-            "retained": [row["ref"] for row in envelopes]
-        }
-        retained = verify(settings, 1)
-        assert retained["status"] == "retirement_dependency"
         recovery = retained["fleet"]["voter_recovery"]
         assert recovery["status"] == "verified"
         assert recovery["store_count"] == len(expected)
@@ -12051,25 +12160,18 @@ def _verify_rotated_recovery(
             item["resource"]["ref"]: item["sha256"] for item in archive["resources"]
         } == {row["ref"]: row["sha256"] for row in copies}
         (prior,) = retained["fleet"]["keys"]
+        assert prior["key"] == old and prior["status"] == retained["status"]
         assert {(dep["scope_id"], dep["ref"]) for dep in prior["dependencies"]} == {
-            ("retained", row["ref"]) for row in copies
+            ("retained", ref) for ref in required
         }
-
-    # A retained table cannot attest to the rest of the lost voter disk.
-    started, lost = lost_scope
-    settings["not_before"] = min(started, settings["not_before"])
-    settings["scopes"].append(lost)
-    settings["fleet_retiring_keys"] = sorted(
-        set(settings["fleet_retiring_keys"] + lost["retiring_keys"])
-    )
-    blocked = verify(settings, 2)
-    assert blocked["status"] == "unverified"
-    assert "dependency_manifest" not in blocked
-    assert blocked["fleet"]["unverified_scopes"] == ["lost"]
-    if retained_primary is not None:
-        decisions = {row["key"]: row for row in blocked["fleet"]["keys"]}
-        assert decisions[prior["key"]]["status"] == "unverified"
-        assert decisions[prior["key"]]["dependencies"] == prior["dependencies"]
+        refs = [item["resource"]["ref"] for item in archive["resources"]]
+        assert {
+            (refs[use["resource_index"]], key["key_reference"])
+            for key in retained["dependency_manifest"]["key_index"]
+            for use in key["resources"]
+            if use["scope_id"] == "retained"
+        } == {(ref, old if ref in required else new) for ref in all_refs}
+        verify_lost(prior)
 
 
 def _exercise_raft_replacement(
@@ -13283,7 +13385,11 @@ def _check_voter_fleet(
         # Even an otherwise valid inventory cannot stand in for the
         # independently approved, resumable rotation of every voter.
         stale = json.loads(plan.read_bytes())
-        stale["scopes"][0]["voter_rotations"][0]["completion_sha256"] = "0" * 64
+        # A zero pin is rejected before inventory reconciliation. Supply a
+        # well-formed pin for the wrong receipt to exercise the fleet verdict.
+        stale["scopes"][0]["voter_rotations"][0]["completion_sha256"] = hashlib.sha256(
+            b"another voter's rotation receipt"
+        ).hexdigest()
         stale_path = inventory.parent / "stale-rotation.json"
         stale_path.write_text(json.dumps(stale))
         rejected = subprocess.run(
@@ -14130,8 +14236,146 @@ def _quepaxa_catalog_samples(cluster, incarnation, *, offline=None, cut=None):
     )
 
 
+def _catalog_job_request(endpoint, path, *, body=None):
+    # Job IDs belong to the accepting process. A proxy or redirect could
+    # silently turn a cold read into a read from a surviving voter.
+    with requests.Session() as client:
+        client.trust_env = False
+        return client.request(
+            "GET" if body is None else "POST",
+            endpoint + ANTFLY_PUBLIC_API_ROOT + "/tables/rolling_catalog" + path,
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            json=body,
+            allow_redirects=False,
+            timeout=10,
+        )
+
+
+def _queue_catalog_jobs(endpoint, root, marker, *, repair_first):
+    def ready():
+        response = _catalog_job_request(endpoint, "")
+        if response.status_code in (404, 502, 503, 504):
+            return False
+        assert response.status_code == 200, response.status_code
+        return True
+
+    assert wait_until(ready, timeout_s=30)
+    journal = root / CATALOG_JOBS
+    assert not journal.exists()
+    routes = [
+        ("/repair/jobs", "cursor"),
+        ("/artifacts/summary/reprocess-jobs", "from_key"),
+    ]
+    jobs = {}
+    # Exercise either store opening the shared journal first. Never retry
+    # a POST that could already have allocated a durable job ID.
+    for path, field in routes if repair_first else reversed(routes):
+        value = f"{marker}-{field}"
+        response = _catalog_job_request(
+            endpoint, path, body={"advance": False, field: value}
+        )
+        assert response.status_code == 202, response.status_code
+        job = response.json()
+        assert job["phase"] == "queued" and job[field] == value
+        assert "owner_table_id" not in job and 2**51 <= job["job_id"] < 2**53
+        assert (journal / "directory.key").is_file()
+        jobs[f"{path}/{job['job_id']}"] = job
+    return jobs
+
+
+def _check_catalog_jobs(endpoint, issued, foreign, *, cluster=None):
+    assert len(issued) == len(foreign) == 2 and issued.keys().isdisjoint(foreign)
+    outcome = None
+
+    def read(path, job, local):
+        nonlocal outcome
+        try:
+            response = _catalog_job_request(endpoint, path)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            outcome = type(exc).__name__
+            return False
+        outcome = response.status_code
+        if response.status_code in (502, 503, 504):
+            return False
+        if local:
+            assert response.status_code == 200, response.status_code
+            assert response.json() == job
+        else:
+            assert response.status_code == 404, response.status_code
+            assert str(job["job_id"]) not in response.text
+            assert (job.get("from_key") or job["cursor"]) not in response.text
+            assert (
+                '"job_id"' not in response.text
+                and '"owner_table_id"' not in response.text
+            )
+        return True
+
+    for local, jobs in ((True, issued), (False, foreign)):
+        for path, job in jobs.items():
+            if not wait_until(partial(read, path, job, local), timeout_s=30):
+                role = "local" if local else "foreign"
+                operation = path.rsplit("/", 1)[0]
+                import re
+
+                errors = set(
+                    re.findall(
+                        r"context dependency read failed err=([A-Za-z0-9_]{1,96})\b",
+                        cluster.debug_logs() if cluster is not None else "",
+                    )
+                )
+                pytest.fail(
+                    f"{role} catalog {operation} status unavailable ({outcome}, {sorted(errors)})"
+                )
+
+
+@pytest.mark.parametrize("change", ["redirect", "cursor", "foreign", "leak", "marker"])
+def test_cold_catalog_jobs_require_exact_issuer_state(monkeypatch, change):
+    from types import SimpleNamespace
+
+    endpoint = "http://metadata-voter-2"
+    base = endpoint + ANTFLY_PUBLIC_API_ROOT + "/tables/rolling_catalog"
+    issued = {
+        "/repair/jobs/21": {"job_id": 21, "cursor": "repair"},
+        "/artifacts/summary/reprocess-jobs/22": {"job_id": 22, "from_key": "summary"},
+    }
+    foreign = {
+        "/repair/jobs/31": {"job_id": 31, "cursor": "private"},
+        "/artifacts/summary/reprocess-jobs/32": {"job_id": 32, "from_key": "private"},
+    }
+    seen = []
+
+    def request(session, method, url, *, auth, json, allow_redirects, timeout):
+        assert not session.trust_env and not allow_redirects and timeout > 0
+        assert auth == ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        assert method == "GET" and json is None and url.startswith(base)
+        path = url.removeprefix(base)
+        seen.append(path)
+        job = issued.get(path)
+        status, text = (200, "") if job else (404, "not found")
+        if invalid:
+            if change == "redirect":
+                status = 307
+            elif change == "cursor" and job and "cursor" in job:
+                job = job | {"cursor": "stale"}
+            elif change == "foreign" and path in foreign:
+                status, job = 200, foreign[path]
+            elif change == "leak" and path in foreign:
+                text = str(foreign[path]["job_id"])
+            elif change == "marker" and path in foreign:
+                text = "private"
+        return SimpleNamespace(status_code=status, text=text, json=lambda: job)
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    invalid = False
+    _check_catalog_jobs(endpoint, issued, foreign)
+    assert seen == [*issued, *foreign]
+    invalid = True
+    with pytest.raises(AssertionError):
+        _check_catalog_jobs(endpoint, issued, foreign)
+
+
 def _rolling_catalog_rotation(monkeypatch, request, backend):
-    """Keep a writable majority while replacing catalog and account keys."""
+    """Keep a writable majority while replacing catalog, issuer and account keys."""
     from encrypted_volumes import encrypted_image
     from test_encrypted_volume_recovery import keyring
 
@@ -14228,6 +14472,26 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                 if raft_catalog_caught_up(statuses, [1, 2, 3], incarnation, cut):
                     return statuses
 
+            endpoints = cluster.metadata_admin_urls
+            job_marker = secrets.token_hex(32)
+            markers = [
+                *embedded_markers(marker.encode()),
+                *embedded_markers(job_marker.encode()),
+            ]
+            jobs = {
+                index: _queue_catalog_jobs(
+                    endpoint,
+                    cluster.root / f"metadata-{index + 1}-replicas",
+                    f"{job_marker}-{index + 1}",
+                    repair_first=index % 2 == 0,
+                )
+                for index, endpoint in enumerate(endpoints)
+            }
+            for index, endpoint in enumerate(endpoints):
+                _check_catalog_jobs(
+                    endpoint, jobs[index], jobs[(index + 1) % 3], cluster=cluster
+                )
+
             cut = wait_until(position, timeout_s=30) if raft else 1
             prior_prefix = None
             prior_after = None
@@ -14235,6 +14499,7 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
             order = [leader, *(i for i in range(3) if i != leader)]
             identities = set()
             accounts = {}
+            envelopes = {}
             steps = []
             for amount, index in enumerate(order, 1):
                 if raft:
@@ -14261,7 +14526,13 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                 proc = cluster.metadata_procs[index]
                 proc.kill()
                 proc.wait(timeout=10)
-                _assert_markers_absent(root, [marker.encode()])
+                _assert_markers_absent(root, markers)
+                # Metadata-only voters must never manufacture a local data
+                # store while checking a job's publication audience.
+                assert not list(root.glob("group-*/table-db"))
+                for mount in (root, auth_root):
+                    found, required, _, _ = directory_envelope_members(mount)
+                    assert not [p.relative_to(mount) for p in required - found]
                 command, plan = _metadata_rotation_plan(*inputs, auth_root=auth_root)
                 auth = AuthMount.capture(auth_root, auth_root.stat(), "auth")
                 assert plan["auth"] == auth.document()
@@ -14273,6 +14544,7 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                         for t in catalog_targets(node, incarnation.encode().hex())
                     }
                 )
+                add_catalog_jobs(stores)
                 stores["auth"] = auth.target()
                 assert plan["stores"].keys() == stores.keys()
                 records = _catalog_account_counts(
@@ -14325,6 +14597,11 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     cut = during[0]["index"]
                     assert cut > before[0]["index"]
                 assert cut and cut > previous
+                projection = step("--advance")
+                assert projection["pending"] == [CATALOG_JOBS, "auth"]
+                for label in projection["pending"]:
+                    assert projection["stores"][label] == plan["stores"][label]
+                assert step() == projection
                 catalog_only = step("--advance")
                 assert catalog_only["pending"] == ["auth"]
                 assert catalog_only["stores"]["auth"] == plan["stores"]["auth"]
@@ -14343,6 +14620,11 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     assert row == completed["stores"][label]
                     assert row["store_id"] == plan["stores"][label]["store_id"]
                     identities.add(row["store_id"])
+                    envelopes[path / "directory.key"] = (
+                        target.owner,
+                        role + "-next",
+                        row["sha256"],
+                    )
                     _verify_directory_key(
                         binary,
                         path,
@@ -14386,12 +14668,17 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                         node,
                         prior_prefix,
                     )
+                _check_catalog_jobs(
+                    endpoints[index], jobs[index], jobs[(index + 1) % 3]
+                )
                 steps.append([node, cut])
-            assert len(identities) == 9
+            assert len(identities) == len(envelopes) == 12
             auth_ring.rename(work / "withdrawn-AUTH.json")
+            rings["METADATA"].rename(work / "withdrawn-METADATA.json")
+            survivors = (order[0], order[2])
             cluster.restart_cold_majority(
                 metadata=True,
-                voters=(order[0], order[2]),
+                voters=survivors,
                 inspect_stopped=partial(
                     _audit_rolling_catalog,
                     binary,
@@ -14400,12 +14687,16 @@ def _rolling_catalog_rotation(monkeypatch, request, backend):
                     incarnation,
                     accounts,
                     next_rings,
+                    envelopes,
+                    markers,
                 ),
             )
             with cluster.connect_after_recovery() as db:
                 assert wait_until(
                     partial(_frozen_read, db, query, [(3, marker)]), timeout_s=45
                 )
+            for index, peer in (survivors, survivors[::-1]):
+                _check_catalog_jobs(endpoints[index], jobs[index], jobs[peer])
         finally:
             cluster.stop()
     request.node.user_properties.append(
@@ -14460,8 +14751,10 @@ def test_rolling_catalog_account_audit_rejects_invalid_recovery(monkeypatch, cha
         _catalog_account_counts("antfly", auth, "AUTH-next", receipt)
 
 
-def _audit_rolling_catalog(binary, backend, work, incarnation, accounts, next_rings):
-    """Verify every stopped account store and its catalog using successor keys only."""
+def _audit_rolling_catalog(
+    binary, backend, work, incarnation, accounts, next_rings, envelopes, markers
+):
+    """Match every stopped store to its approved successor receipt after restart."""
     scripts = REPO_ROOT.parent / "scripts"
     collect = [
         sys.executable,
@@ -14473,8 +14766,8 @@ def _audit_rolling_catalog(binary, backend, work, incarnation, accounts, next_ri
     if backend == "quepaxa":
         collect.extend(["--incarnation", incarnation])
     roots = []
-    expected = {}
     for node, (root, auth, receipt, records) in accounts.items():
+        _assert_markers_absent(root, markers)
         roots.extend([root, auth.root])
         collect.extend(["--voter", str(node), root])
         if backend == "quepaxa":
@@ -14484,15 +14777,15 @@ def _audit_rolling_catalog(binary, backend, work, incarnation, accounts, next_ri
             _catalog_account_counts(binary, auth, next_rings["AUTH"], receipt)
             == records
         )
-        expected[auth.root / "directory.key"] = (auth.owner, receipt["sha256"])
     inventory = work / "rolling-inventory.json"
     inventory.write_bytes(subprocess.check_output(collect, timeout=30))
     copies = json.loads(inventory.read_bytes())["copies"]
+    directories = [row for row in copies if row["format"] == "directory_key"]
+    assert len(directories) == len(envelopes)
     assert {
-        Path(row["path"]): (row["owner"], row["sha256"])
-        for row in copies
-        if row["format"] == "directory_key" and row["recovery_profile"] == "AUTH-next"
-    } == expected
+        Path(row["path"]): (row["owner"], row["recovery_profile"], row["sha256"])
+        for row in directories
+    } == envelopes
     profiles = work / "rolling-profiles.json"
     profiles.write_text(
         json.dumps(
@@ -14523,7 +14816,7 @@ def _audit_rolling_catalog(binary, backend, work, incarnation, accounts, next_ri
     assert report["status"] == "verified_clear"
     assert sorted(
         item["envelope_count"] for item in report["directory_envelope_coverage"]
-    ) == [1, 1, 1, 2, 2, 2]
+    ) == [1, 1, 1, 3, 3, 3]
 
 
 def _metadata_rotation_plan(
@@ -23334,22 +23627,20 @@ def _rolled_plaintext_raft(
 
 
 @e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
-    reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
-)
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize("target_backend", ["raft", "quepaxa"])
 @pytest.mark.parametrize("roll_order", _RAFT_ROLL_ORDERS)
 def test_released_plaintext_raft_rolling_encrypted_transfer(
-    monkeypatch, storage_mode, target_backend, roll_order
+    monkeypatch,
+    request,
+    pinned_plaintext_writer,
+    storage_mode,
+    target_backend,
+    roll_order,
 ):
     """Export the actual post-upgrade roots, including the mixed-version writes."""
     from encrypted_volumes import encrypted_disk
 
-    released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
-    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    assert not os.path.samefile(released, current)
     with encrypted_disk("rolled-to-keyed") as (work, volume_offline):
         _cross_backend_table_recovery(
             work,
@@ -23363,27 +23654,21 @@ def test_released_plaintext_raft_rolling_encrypted_transfer(
             raft_recipient=target_backend == "raft",
             protect_raft_replica=target_backend == "raft",
             evolve_index=storage_mode == "document",
-            released_raft_binary=released,
+            released_raft_binary=pinned_plaintext_writer,
             roll_order=roll_order,
+            transfer_request=request,
         )
 
 
 @e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
-    reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
-)
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize("backup_format", ["encrypted-portable", "native"])
 def test_released_plaintext_raft_to_encrypted_quepaxa(
-    monkeypatch, storage_mode, backup_format
+    monkeypatch, request, pinned_plaintext_writer, storage_mode, backup_format
 ):
-    from encrypted_volumes import encrypted_image
+    from encrypted_volumes import encrypted_disk
 
-    released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
-    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    assert not os.path.samefile(released, current)
-    with encrypted_image("released-raft") as work:
+    with encrypted_disk("released-raft") as (work, volume_offline):
         _cross_backend_table_recovery(
             work,
             monkeypatch,
@@ -23392,27 +23677,26 @@ def test_released_plaintext_raft_to_encrypted_quepaxa(
             backup_format,
             False,
             storage_mode,
-            None,
-            released_raft_binary=released,
+            volume_offline,
+            released_raft_binary=pinned_plaintext_writer,
+            transfer_request=request,
         )
 
 
 @e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
-    reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
-)
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize("backup_format", ["encrypted-portable", "native"])
 @pytest.mark.parametrize("protection", ["primary", "transfer"])
 def test_released_plaintext_raft_to_keyed_raft(
-    monkeypatch, storage_mode, backup_format, protection
+    monkeypatch,
+    request,
+    pinned_plaintext_writer,
+    storage_mode,
+    backup_format,
+    protection,
 ):
     from encrypted_volumes import encrypted_disk
 
-    released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
-    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    assert not os.path.samefile(released, current)
     with encrypted_disk("released-to-keyed-raft") as (work, volume_offline):
         _cross_backend_table_recovery(
             work,
@@ -23426,7 +23710,8 @@ def test_released_plaintext_raft_to_keyed_raft(
             raft_recipient=True,
             protect_raft_replica=protection == "transfer",
             evolve_index=storage_mode == "document",
-            released_raft_binary=released,
+            released_raft_binary=pinned_plaintext_writer,
+            transfer_request=request,
         )
 
 
@@ -23787,7 +24072,9 @@ def _lose_voter_volume(
     return (lost["started_at"], scope), retained
 
 
-def _audit_stopped_volume(cluster, replica, inventory, rings, key_ids, copies, *, lost):
+def _audit_stopped_volume(
+    cluster, replica, inventory, rings, key_ids, copies, *, lost, required=None
+):
     result = subprocess.run(
         [
             sys.executable,
@@ -23806,15 +24093,22 @@ def _audit_stopped_volume(cluster, replica, inventory, rings, key_ids, copies, *
         capture_output=True,
         timeout=60,
     )
-    assert result.returncode == (2 if lost else 1), (
+    if required is None:
+        required = {row["ref"] for row in copies}
+    code = 2 if lost else int(bool(required))
+    assert result.returncode == code, (
         result.stderr,
         result.stdout[:1024],
     )
     report = json.loads(result.stdout)
-    assert report["status"] == ("unverified" if lost else "retirement_dependency")
-    assert {row["ref"]: row["status"] for row in report["copies"]} == dict.fromkeys(
-        (item["ref"] for item in copies), "unverified" if lost else "requires_key"
+    statuses = ("verified_clear", "retirement_dependency", "unverified")
+    assert report["status"] == statuses[code]
+    expected = dict.fromkeys(
+        (row["ref"] for row in copies), "unverified" if lost else "verified_other_key"
     )
+    if not lost:
+        expected.update(dict.fromkeys(required, "requires_key"))
+    assert {row["ref"]: row["status"] for row in report["copies"]} == expected
     (coverage,) = report["directory_envelope_coverage"]
     assert coverage["path"] == str(replica)
     assert coverage["status"] == ("unverified" if lost else "verified")
@@ -24195,6 +24489,7 @@ def _cross_backend_table_recovery(
     released_raft_binary=None,
     roll_order=None,
     lose_source_volume=False,
+    transfer_request=None,
 ):
     from test_encrypted_volume_recovery import keyring, recovery_cli
 
@@ -24916,6 +25211,38 @@ def _cross_backend_table_recovery(
             # Allow new artifacts created by index repair during recovery.
             for path, digest in recovery_envelopes.items():
                 assert file_sha256(path) == digest, path
+            if transfer_request is not None:
+                assert released_raft_binary and plaintext_migration
+                assert volume_offline is not None and (
+                    raft_recipient or target.backend == "quepaxa"
+                )
+                target.assert_processes_alive()
+                restarted = {*target.metadata_procs, *target.data_procs}
+                assert len(restarted) == len(stopping) and restarted.isdisjoint(
+                    stopping
+                )
+                verified_stores = len(store_ids) if raft_recipient else len(stores)
+                assert len(recovery_envelopes) >= verified_stores
+                observed = {
+                    "roll_order": roll_order or "direct",
+                    "backend": target.backend,
+                    "storage_mode": storage_mode,
+                    "backup_format": backup_format,
+                    "protection": "primary"
+                    if raft_recipient and not protect_raft_replica
+                    else "transfer",
+                    "shards": len(topology[1]),
+                    "plaintext_primaries": len(source_primaries),
+                    "verified_data_stores": verified_stores,
+                    "unchanged_envelopes": len(recovery_envelopes),
+                    "restarted_processes": len(restarted),
+                    "cold_rows_per_voter": len(documents) + 1,
+                    "rejected_rows_per_voter": len(rejected_rows),
+                }
+                transfer_request.node.user_properties.append(
+                    ("released_transfer", json.dumps(observed, sort_keys=True))
+                )
+                record_volume_evidence(transfer_request, archive_remount=True)
             if rejoin_relational_index:
                 _rejoin_migrated_relational_index(
                     target,

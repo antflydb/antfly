@@ -50,6 +50,124 @@ def test_open_table_rejects_success_without_a_handle(monkeypatch: pytest.MonkeyP
     assert closed == [7]
 
 
+def test_legacy_afb_export_only_publishes_new_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    archive = tmp_path / "new.afb"
+    keyring = tmp_path / "keyring.afb"
+    keyring.write_bytes(b"mounted-keys")
+
+    class Target:
+        calls = 0
+
+        def __fspath__(self) -> str:
+            self.calls += 1
+            return str(archive if self.calls == 1 else keyring)
+
+    class Library:
+        def antfly_db_close(self, handle):
+            pass
+
+        def antfly_db_backup(self, handle, out):
+            self.buffer = (ctypes.c_uint8 * 7).from_buffer_copy(b"archive")
+            target = ctypes.cast(out, ctypes.POINTER(_ffi.AntflyBuffer)).contents
+            target.ptr = self.buffer
+            target.len = len(self.buffer)
+            return errors.OK
+
+        def antfly_buffer_free(self, out):
+            assert bytes(self.buffer) == bytes(7)
+
+    library = Library()
+    monkeypatch.setattr(_ffi, "get_lib", lambda: library)
+    with Database(7) as database:
+        target = Target()
+        database.backup_to_file(target)
+        assert target.calls == 1
+        assert archive.read_bytes() == b"archive"
+        archive.write_bytes(b"earlier backup")
+        for path in (archive, keyring):
+            with pytest.raises(errors.UnsupportedError, match="antfly_db_backup_file"):
+                database.backup_to_file(path)
+            assert database._active == 0
+    assert archive.read_bytes() == b"earlier backup"
+    assert keyring.read_bytes() == b"mounted-keys"
+    assert set(tmp_path.iterdir()) == {archive, keyring}
+
+
+def test_encrypted_import_validates_and_uses_the_filesystem_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    class Source:
+        def __fspath__(self) -> str:
+            return "actual.afe"
+
+    class Library:
+        def antfly_db_close(self, handle):
+            pass
+
+        def antfly_db_import_encrypted_file(self, handle, archive, keys, staging):
+            calls.append((archive, keys, staging))
+            return errors.OK
+
+    monkeypatch.setattr(_ffi, "get_lib", lambda: Library())
+    with Database(7) as database:
+        database.import_encrypted_file(Source(), keyring="keys.json")
+        for archive, keys in (("bad.afb", "keys"), ("bad\0.afe", "keys"), ("valid.afe", "")):
+            with pytest.raises(errors.InvalidArgumentError):
+                database.import_encrypted_file(archive, keyring=keys)
+        assert database._active == 0
+    assert calls == [(b"actual.afe", b"keys.json", None)]
+
+
+def test_mounted_afb_import_requires_streaming_support(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Library:
+        def antfly_db_close(self, handle):
+            pass
+
+    library = Library()
+    monkeypatch.setattr(_ffi, "get_lib", lambda: library)
+    with Database(7) as database:
+        with pytest.raises(errors.UnsupportedError, match="antfly_db_import_backup_file"):
+            database.import_backup_file("old.afb")
+        assert database._active == 0
+
+
+def test_mounted_afb_import_keeps_the_pin_and_releases_the_handle(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    class Library:
+        def antfly_db_close(self, handle):
+            pass
+
+        def antfly_db_import_backup_file(self, handle, path, pin):
+            calls.append((handle.value, path, ctypes.string_at(pin.ptr, pin.len) if pin.len else None))
+            return errors.OUTCOME_UNKNOWN if pin.len else errors.OK
+
+        def antfly_last_error_outcome_receipt(self, out):
+            return errors.NOT_FOUND
+
+        def antfly_last_error_code(self):
+            return errors.OUTCOME_UNKNOWN
+
+        def antfly_last_error_detail(self):
+            return b"verify publication"
+
+    library = Library()
+    monkeypatch.setattr(_ffi, "_lib", library)
+    monkeypatch.setattr(_ffi, "get_lib", lambda: library)
+    with Database(7) as database:
+        for pin in ("", "a" * 63, "ñ" * 64, "0" * 65):
+            with pytest.raises(errors.InvalidArgumentError):
+                database.import_backup_file("bad.afb", source_sha256=pin)
+        for path in ("", "a\0b.afb", "input.afe"):
+            with pytest.raises(errors.InvalidArgumentError):
+                database.import_backup_file(path)
+        database.import_backup_file(Path("plain.afb"))
+        with pytest.raises(errors.OutcomeUnknownError, match="verify publication"):
+            database.import_backup_file("pinned.afb", source_sha256="1F" * 32)
+        assert database._active == 0
+    assert calls == [(7, b"plain.afb", None), (7, b"pinned.afb", b"1F" * 32)]
+
+
 def test_error_code_name_and_description_are_stable() -> None:
     assert errors.error_code_name(errors.BUSY) == "ANTFLY_BUSY"
     assert "retry" in errors.error_code_description(errors.BUSY)

@@ -5536,6 +5536,9 @@ fn compatible(a: api.LiteResolvedOpenOptions, b: api.LiteResolvedOpenOptions) bo
 
 pub const Connection = struct {
     path: []const u8,
+    // Two connections sharing a mounted file can have distinct keyring paths.
+    // Retain only the path needed to keep replacement exports off this input.
+    file_keyring_path: ?[]const u8 = null,
     options: api.LiteResolvedOpenOptions,
     gate: *PathGate,
     owner: *Owner,
@@ -6110,6 +6113,7 @@ pub const Connection = struct {
         self.gate.mutex.unlock(io);
         if (last) owner.deinit();
         releaseGate(self.gate);
+        if (self.file_keyring_path) |path| alloc.free(path);
         alloc.destroy(self);
     }
 };
@@ -6125,6 +6129,9 @@ pub fn open(path: []const u8, options: api.LiteResolvedOpenOptions, create: bool
     // Own string options before opening a generation: its lazy table opens
     // retain these settings after the caller's options buffer disappears.
     var resolved_options = options;
+    const keyring_path = if (options.file_keyring_path) |p| try @import("../common/secret_keyring.zig").Keyring.ownPath(alloc, h.handleLockIo(), p) else null;
+    errdefer if (keyring_path) |p| alloc.free(p);
+    resolved_options.file_keyring_path = null;
     var mounted = if (options.file_key_provider != null) try alloc.create(native.FileKey) else null;
     defer if (mounted) |key| {
         key.deinit();
@@ -6252,7 +6259,7 @@ pub fn open(path: []const u8, options: api.LiteResolvedOpenOptions, create: bool
         }
         gate.owners.appendAssumeCapacity(owner);
     }
-    connection.* = .{ .path = gate.path, .gate = gate, .owner = owner, .options = owner.options, .current = owner.current };
+    connection.* = .{ .path = gate.path, .file_keyring_path = keyring_path, .gate = gate, .owner = owner, .options = owner.options, .current = owner.current };
     connection.options.busy_timeout_ms = options.busy_timeout_ms;
     owner.connections.appendAssumeCapacity(connection);
     wrapper.* = .{ .alloc = alloc, .db = undefined, .db_live = false, .open_mode = options.open_mode, .lite_connection = connection };

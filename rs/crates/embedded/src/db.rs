@@ -49,6 +49,13 @@ pub const THREADING_SERIALIZED: u32 = sys::ANTFLY_THREADING_SERIALIZED;
 /// (and size async runtimes' blocking pools the same way).
 pub const MIN_THREAD_STACK_SIZE: usize = sys::ANTFLY_MIN_THREAD_STACK_SIZE;
 
+fn archive_pin(source_sha256: &str) -> Result<&[u8]> {
+    if source_sha256.len() != 64 || !source_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(source_sha256.as_bytes())
+}
+
 /// Reports the loaded libantfly threading contract, like
 /// `sqlite3_threadsafe()`.
 pub fn threading_mode() -> u32 {
@@ -486,13 +493,11 @@ impl Database {
         staging_dir: impl AsRef<Path>,
         source_sha256: &str,
     ) -> Result<()> {
-        if source_sha256.len() != 64 || !source_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(Error::InvalidArgument);
-        }
+        let pin = archive_pin(source_sha256)?;
         let path = path_to_cstring(path.as_ref())?;
         let keyring = path_to_cstring(keyring.as_ref())?;
         let stage = path_to_cstring(staging_dir.as_ref())?;
-        self.with_input(source_sha256.as_bytes(), |handle, digest| unsafe {
+        self.with_input(pin, |handle, digest| unsafe {
             sys::antfly_db_import_encrypted_file_pinned(
                 handle,
                 path.as_ptr(),
@@ -510,6 +515,29 @@ impl Database {
     pub fn import_backup(&self, backup: impl AsRef<[u8]>) -> Result<()> {
         self.with_input(backup.as_ref(), |h, input| unsafe {
             sys::antfly_db_import_backup(h, input)
+        })
+    }
+
+    /// Stream a plaintext `.afb` into this empty, writable database under its
+    /// current storage policy. Supply the trusted SHA-256 of the entire file
+    /// (including its checksum) as 64 hex digits to pin it before publication.
+    /// Requires a native library exporting `antfly_db_import_backup_file`.
+    /// On [`Error::OutcomeUnknown`], inspect the handle before retrying.
+    pub fn import_backup_file(
+        &self,
+        path: impl AsRef<Path>,
+        source_sha256: Option<&str>,
+    ) -> Result<()> {
+        if !path_has_suffix(path.as_ref(), ".afb") {
+            return Err(Error::InvalidArgument);
+        }
+        let path = path_to_cstring(path.as_ref())?;
+        let pin = source_sha256
+            .map(archive_pin)
+            .transpose()?
+            .unwrap_or_default();
+        self.with_input(pin, |handle, digest| unsafe {
+            sys::antfly_db_import_backup_file(handle, path.as_ptr(), digest)
         })
     }
 

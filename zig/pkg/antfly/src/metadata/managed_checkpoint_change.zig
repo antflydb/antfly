@@ -85,6 +85,9 @@ pub const Ballot = struct {
 pub const ObservedArchive = struct {
     revision: u64,
     checksum: Digest,
+    /// An optional read selector within this pinned terminal's history.
+    /// Never present on a publication proposal or retained in the journal.
+    inventory: ?policy.Handoff = null,
 
     pub fn require(self: ObservedArchive, published: policy.Activation, checksum: Digest) !void {
         if (self.revision != published.revision or std.mem.allEqual(u8, &self.checksum, 0) or
@@ -115,7 +118,7 @@ pub const Receipt = struct {
 pub const Command = union(enum) {
     start: Start,
     /// Consult an existing reservation without proposing a new command.
-    inspect: struct { ref: Reference, slot: ?Slot = null },
+    inspect: struct { ref: Reference, slot: ?Slot = null, collected: bool = false },
     install: struct { ref: Reference, candidate: files.Installation },
     collect: struct { ref: Reference, ballot: Ballot },
     approve: struct { ref: Reference, cut: activation.Cut, node: u64, proof: activation.Approval },
@@ -227,6 +230,7 @@ pub fn readStart(a: A, reader: anytype, group: u64, data: u64) !?Start {
 pub const Authority = struct {
     current: policy.Activation,
     previous: cohort.Cohort,
+    initial_wrapping: ?Digest = null,
     catalog_revision: u64,
     commit_index: u64,
     voters: []const activation.Voter,
@@ -271,16 +275,21 @@ pub const Progress = struct {
     observed: bool = false,
     live: ?Observation = null,
     receipt: ?Receipt = null,
+    /// Recomputed from the stored ballot, independently of command_sha256
+    /// which correlates this response with the inspection request.
+    collected_sha256: ?Digest = null,
     installed: u16 = 0,
     approvals: u16 = 0,
     decision: ?successor.Decision = null,
     published: ?policy.Activation = null,
     checksum: ?Digest = null,
+    archive_page: ?archive.ManifestPage = null,
     /// Ephemeral request correlation on the authenticated control reply.
     /// Never use this digest as an installation receipt or archive proof.
     command_sha256: ?Digest = null,
 
-    pub const max_wire_bytes = 16 * 1024;
+    // Leave room for two maximally escaped AFSE names plus their signed cuts.
+    pub const max_wire_bytes = 32 * 1024;
 
     pub fn commandDigest(bytes: []const u8) Digest {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -318,6 +327,10 @@ pub fn publishedProgress(a: A, reader: anytype, terminal: archive.Terminal, comm
         .installed = @intCast(verified.plan.slots.len),
         .published = terminal.published,
         .checksum = verified.checksum,
+        .archive_page = if (command.publish.observed_archive) |pin|
+            if (pin.inventory) |selected| try verified.inventory(a, reader, selected) else null
+        else
+            null,
     };
 }
 
@@ -445,7 +458,15 @@ pub fn prepare(a: A, reader: anytype, group: u64, authority: Authority, prior: ?
         for (prepared.voters, 0..) |voter, i| live.reporters[i] = voter.reporter;
         try live.validate();
         result.progress.live = live;
-        if (command.inspect.slot) |slot| {
+        if (command.inspect.collected) {
+            if (command.inspect.slot != null) return error.InvalidCheckpointActivation;
+            try @import("managed_checkpoint_pending.zig").inspectCollected(a, reader, .{
+                .group = group,
+                .cluster = current.predecessor.scope.metadata_incarnation,
+                .revision = authority.catalog_revision,
+                .snapshot_index = authority.commit_index,
+            }, ref, authority.initial_wrapping, &result.progress);
+        } else if (command.inspect.slot) |slot| {
             try slot.validate(prepared.count);
             const address: Address = .{ .data = data, .part = .file, .slot = slot.index };
             const installed = (try readCandidate(a, reader, group, address)) orelse return error.IncompleteCheckpointActivation;
@@ -509,8 +530,12 @@ pub fn prepare(a: A, reader: anytype, group: u64, authority: Authority, prior: ?
         if (try readCandidate(a, reader, group, addr)) |old| {
             if (!std.meta.eql(old.recipient(), candidate.recipient()) or
                 !std.meta.eql(old.offer.plan, candidate.offer.plan)) return error.CheckpointActivationChanged;
-            if (old.placement.reporter_incarnation == candidate.placement.reporter_incarnation)
+            if (old.placement.reporter_incarnation == candidate.placement.reporter_incarnation) {
+                // A no-op acknowledges the submitted command digest. A later
+                // slot inspection must reconstruct that digest from storage.
+                if (!std.mem.eql(u8, try addr.required(reader, group), bytes)) return error.CheckpointActivationChanged;
                 return result;
+            }
             // A new reporter must re-establish the exact same file. Votes
             // over the previous reporter set cannot be carried forward.
             if (pending != null) try clearApprovals(a, reader, group, data, prepared.count, &result);
@@ -530,10 +555,11 @@ pub fn prepare(a: A, reader: anytype, group: u64, authority: Authority, prior: ?
         const slot = try slotOf(current.voters, incoming.node);
         const addr: Address = .{ .data = data, .slot = slot, .part = .approval };
         _ = try decision.verifyApproval(current, incoming.node, &incoming.proof);
+        const encoded = incoming.proof.encode();
         if (try addr.read(reader, group)) |existing| {
-            const proof = try activation.Approval.decode(existing);
-            _ = try decision.verifyApproval(current, incoming.node, &proof);
-        } else try result.set(a, group, addr, try a.dupe(u8, &incoming.proof.encode()));
+            // The exact bytes above have already passed both verifiers.
+            if (!std.mem.eql(u8, existing, &encoded)) return error.CheckpointActivationChanged;
+        } else try result.set(a, group, addr, try a.dupe(u8, &encoded));
         return result;
     }
     const candidates = try a.alloc(files.Installation, prepared.count);
@@ -544,12 +570,15 @@ pub fn prepare(a: A, reader: anytype, group: u64, authority: Authority, prior: ?
     if (command.* == .collect) {
         const target = try files.resolveTarget(a, reader, current, candidates, decision.target.converted);
         if (!std.meta.eql(target, decision.target)) return error.CheckpointActivationChanged;
+        const raw = try StoredBallot.encode(a, ballot, current.voters);
         if (pending) |old| {
-            if (std.meta.eql(old.decision, decision)) return result;
+            if (std.meta.eql(old.decision, decision)) {
+                if (!std.mem.eql(u8, try ballot_key.required(reader, group), raw)) return error.CheckpointActivationChanged;
+                return result;
+            }
             try requireRefresh(decision, old.decision);
             try clearApprovals(a, reader, group, data, candidates.len, &result);
         }
-        const raw = try StoredBallot.encode(a, ballot, current.voters);
         try result.set(a, group, ballot_key, raw);
         result.progress.decision = decision;
         return result;
@@ -700,10 +729,44 @@ pub const testing = if (@import("builtin").is_test) struct {
             try t.expectEqual(file.recipient(), inspected.progress.receipt.?.recipient);
             try t.expectEqual(Progress.commandDigest(try std.json.Stringify.valueAlloc(scratch, install, .{})), inspected.progress.receipt.?.evidence_sha256);
             try t.expectEqual(@as(usize, 0), (try txn.propose(auth, install)).changes.items.len);
+            // A changed stored proof still has the same placement, recipient
+            // and plan. It must never yield a receipt for the submitted proof.
+            const address = Address{ .data = ref.data_group, .part = .file, .slot = file.placement.replica_id };
+            var buf: [max_key_bytes]u8 = undefined;
+            const row = txn.rows.getPtr(try address.key(&buf, group)).?;
+            const original = row.*;
+            var other = file.*;
+            other.offer.signature[0] ^= 1;
+            row.* = try std.json.Stringify.valueAlloc(scratch, other, .{});
+            try t.expectError(error.CheckpointActivationChanged, txn.propose(auth, install));
+            row.* = original;
             install.install.candidate.wrapping_sha256[0] ^= 1;
             try t.expectError(error.CheckpointActivationChanged, txn.propose(auth, install));
         }
         try (try txn.propose(auth, collect)).applyRows(&txn);
+        {
+            const query = Command{ .inspect = .{ .ref = ref, .collected = true } };
+            const expected = Progress.commandDigest(try std.json.Stringify.valueAlloc(scratch, collect, .{}));
+            try t.expectEqual(expected, (try txn.propose(auth, query)).progress.collected_sha256.?);
+            var behind = auth;
+            behind.commit_index = auth.catalog_revision - 1;
+            try t.expectError(error.CheckpointActivationChanged, txn.propose(behind, query));
+            var foreign = auth;
+            foreign.initial_wrapping = commit.installations[0].wrapping_sha256;
+            foreign.initial_wrapping.?[0] ^= 1;
+            try t.expectError(error.StoreRootEnrollmentChanged, txn.propose(foreign, query));
+            const address = Address{ .data = ref.data_group, .part = .ballot };
+            var buf: [max_key_bytes]u8 = undefined;
+            const row = txn.rows.getPtr(try address.key(&buf, group)).?;
+            const original = row.*;
+            const reporters = try scratch.dupe(activation.Voter, auth.voters);
+            reporters[0].reporter += 1;
+            row.* = try StoredBallot.encode(scratch, collect.collect.ballot, reporters);
+            try t.expectError(error.CheckpointActivationChanged, txn.propose(auth, collect));
+            try t.expectError(error.CheckpointActivationChanged, txn.propose(auth, query));
+            row.* = original;
+            try t.expectEqual(@as(usize, 0), (try txn.propose(auth, collect)).changes.items.len);
+        }
         const publish = Command{ .publish = .{ .ref = ref, .decision = commit.decision } };
         for (commit.approvals, c.voters, 0..) |*proof, voter, i| {
             const probe: Command = .{ .inspect = .{ .ref = ref, .slot = .{ .part = .approval, .index = @intCast(i + 1) } } };
@@ -723,6 +786,15 @@ pub const testing = if (@import("builtin").is_test) struct {
             try t.expectEqual(@as(usize, 0), inspected.changes.items.len);
             try t.expectEqual(Progress.commandDigest(try std.json.Stringify.valueAlloc(scratch, approval, .{})), inspected.progress.receipt.?.evidence_sha256);
             try t.expectEqual(@as(usize, 0), (try txn.propose(auth, approval)).changes.items.len);
+            const address = Address{ .data = ref.data_group, .part = .approval, .slot = i + 1 };
+            var buf: [max_key_bytes]u8 = undefined;
+            const row = txn.rows.getPtr(try address.key(&buf, group)).?;
+            const original = row.*;
+            var other = proof.encode();
+            other[other.len - 1] ^= 1;
+            row.* = &other;
+            try t.expectError(error.CheckpointActivationChanged, txn.propose(auth, approval));
+            row.* = original;
         }
         const ready = try txn.propose(auth, publish);
         try t.expectEqual(commit.published, ready.progress.published.?);

@@ -157,16 +157,48 @@ pub fn encodeAlloc(allocator: std.mem.Allocator, manifest: Manifest) ![]u8 {
 }
 
 fn encodeAllocVersion(allocator: std.mem.Allocator, manifest: Manifest, encoded_version: u32) ![]u8 {
+    return encodeRuns(allocator, manifest.next_run_id, manifest.runs, manifest.obsolete_paths, encoded_version, null, 0);
+}
+
+/// Re-encode an immutable checkpoint without a second metadata array. The
+/// mapper must be deterministic and may reuse a path buffer between calls.
+/// Size the result before copying any private bounds into the output.
+pub fn encodeMappedCheckpointAlloc(allocator: std.mem.Allocator, next_run_id: u64, runs: []const BorrowedRunMeta, mapper: anytype, limit: usize) ![]u8 {
+    var size: usize = magic.len + 3 * @sizeOf(u32) + @sizeOf(u64) + checksum_len;
+    if (size > limit) return error.FileTooBig;
+    for (runs) |borrowed| {
+        const run = try mapper.map(borrowed);
+        for ([_]usize{
+            @sizeOf(@TypeOf(runHeader(run))),
+            run.path.len,
+            if (run.smallest_namespace_name) |name| name.len else 0,
+            run.smallest_key.len,
+            if (run.largest_namespace_name) |name| name.len else 0,
+            run.largest_key.len,
+        }) |n| {
+            if (n > limit - size) return error.FileTooBig;
+            size += n;
+        }
+    }
+    return encodeRuns(allocator, next_run_id, runs, &.{}, version, mapper, size);
+}
+
+fn encodeRuns(allocator: std.mem.Allocator, next_run_id: u64, runs: anytype, obsolete_paths: []const ObsoletePathMeta, encoded_version: u32, mapper: anytype, capacity: usize) ![]u8 {
     if (encoded_version != version and encoded_version != 10 and encoded_version != legacy_version) return error.UnsupportedVersion;
     var bytes = std.ArrayListUnmanaged(u8).empty;
-    errdefer bytes.deinit(allocator);
+    errdefer {
+        if (capacity != 0) std.crypto.secureZero(u8, bytes.items);
+        bytes.deinit(allocator);
+    }
+    if (capacity != 0) try bytes.ensureTotalCapacityPrecise(allocator, capacity);
 
     try bytes.appendSlice(allocator, magic);
     try appendU32(allocator, &bytes, encoded_version);
-    try appendU64(allocator, &bytes, manifest.next_run_id);
-    try appendU32(allocator, &bytes, @intCast(manifest.runs.len));
-    try appendU32(allocator, &bytes, @intCast(manifest.obsolete_paths.len));
-    for (manifest.runs) |run| {
+    try appendU64(allocator, &bytes, next_run_id);
+    try appendU32(allocator, &bytes, @intCast(runs.len));
+    try appendU32(allocator, &bytes, @intCast(obsolete_paths.len));
+    for (runs) |item| {
+        const run = if (comptime @TypeOf(mapper) == @TypeOf(null)) item else try mapper.map(item);
         if (encoded_version == version) {
             try bytes.appendSlice(allocator, &runHeader(run));
         } else {
@@ -190,13 +222,13 @@ fn encodeAllocVersion(allocator: std.mem.Allocator, manifest: Manifest, encoded_
         if (run.largest_namespace_name) |name| try bytes.appendSlice(allocator, name);
         try bytes.appendSlice(allocator, run.largest_key);
     }
-    for (manifest.obsolete_paths) |obsolete| {
+    for (obsolete_paths) |obsolete| {
         try appendU64(allocator, &bytes, obsolete.delete_after_ns);
         try appendU32(allocator, &bytes, @intCast(obsolete.path.len));
         try bytes.appendSlice(allocator, obsolete.path);
     }
     try appendU32(allocator, &bytes, Crc32.hash(bytes.items));
-
+    std.debug.assert(capacity == 0 or bytes.items.len == capacity);
     return try bytes.toOwnedSlice(allocator);
 }
 

@@ -210,7 +210,9 @@ pub fn prepareSqlCatalog(svc: anytype, alloc: std.mem.Allocator, context: operat
     }
     if (request.view != null or request.relation != null) {
         try context.ensureActive();
-        const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_catalog_journal_version);
+        const retirement = request.relation != null and request.relation.? == .sql_index_retirement;
+        if (retirement) try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, protocol.index_command_fence_version);
+        const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (retirement) protocol.index_command_fence_version else protocol.sql_catalog_journal_version);
         try svc.ensureLinearizableReadWithContext(context);
         try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
         const store = svc.projectedStore() orelse return error.MissingMetadataStore;
@@ -258,7 +260,19 @@ pub fn mutateSqlCatalog(svc: anytype, alloc: std.mem.Allocator, context: operati
         try @import("../metadata/service.zig").ensureSqlReplicationCatalogCapabilityWithContext(svc, context, catalog.subscriptionDecoderVersion(command));
     }
     if (command.sql_publication_ddl != null) try @import("../metadata/service.zig").ensureSqlPublicationCaptureCapabilityWithContext(svc, context);
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (command.sql_publication_ddl != null) protocol.sql_publication_capture_version else if (command.sql_subscription_ddl != null) catalog.subscriptionDecoderVersion(command) else if (command.sql_collation_ddl != null) protocol.sql_collation_catalog_version else label_version orelse protocol.sql_catalog_journal_version);
+    const retirement = command.sql_relation != null and command.sql_relation.?.change == .sql_index_retirement;
+    if (retirement) try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, protocol.index_command_fence_version);
+    const required = if (retirement)
+        protocol.index_command_fence_version
+    else if (command.sql_publication_ddl != null)
+        protocol.sql_publication_capture_version
+    else if (command.sql_subscription_ddl != null)
+        catalog.subscriptionDecoderVersion(command)
+    else if (command.sql_collation_ddl != null)
+        protocol.sql_collation_catalog_version
+    else
+        label_version orelse protocol.sql_catalog_journal_version;
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     return ddl_journal.submit(
         svc,
         alloc,
@@ -800,6 +814,8 @@ test "system catalog sequence service uses actual outcomes and preserves proposa
         proposals: usize = 0,
         waits: usize = 0,
         wait_failure: bool = false,
+        observation_failure: bool = false,
+        observations: usize = 0,
         cancel_on_validate: ?*std.atomic.Value(bool) = null,
         fail_reply: ?*t.FailingAllocator = null,
         pub fn ensureSqlSequenceDecoderReadyWithContext(_: *@This(), _: operation.RequestContext) !void {}
@@ -817,6 +833,10 @@ test "system catalog sequence service uses actual outcomes and preserves proposa
         }
         pub fn ensureLinearizableReadWithContext(self: *@This(), _: operation.RequestContext) !void {
             try t.expect(!self.locked);
+            if (self.waits != 0) {
+                self.observations += 1;
+                if (self.observation_failure) return error.MetadataSnapshotUnavailable;
+            }
         }
         pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), _: operation.RequestContext, ready: bool) !void {
             try t.expect(ready and self.locked);
@@ -884,10 +904,33 @@ test "system catalog sequence service uses actual outcomes and preserves proposa
         try t.expectError(error.CatalogGenerationChanged, parsed.value.result());
         try t.expectEqual(@as(usize, 1), svc.proposals);
     }
+    // A lost apply acknowledgment permits one linearizable observation
+    // of this admission. The preflight identity is never evidence of success.
     svc = .{ .wait_failure = true };
-    try t.expectError(error.MetadataMutationOutcomeUnknown, mutateSqlSequence(&svc, t.allocator, context, request));
-    try t.expectEqual(@as(usize, 1), svc.proposals);
-    try t.expectEqual(@as(usize, 0), svc.store.reads);
+    {
+        const bytes = try mutateSqlSequence(&svc, t.allocator, context, request);
+        defer t.allocator.free(bytes);
+        var parsed = try std.json.parseFromSlice(sequence.Outcome, t.allocator, bytes, .{});
+        defer parsed.deinit();
+        try t.expectEqualDeep(svc.store.observed, parsed.value);
+        try t.expectEqual(@as(usize, 1), svc.proposals);
+        try t.expectEqual(@as(usize, 1), svc.waits);
+        try t.expectEqual(@as(usize, 1), svc.observations);
+        try t.expectEqual(@as(usize, 1), svc.store.reads);
+    }
+    for ([_]Svc{
+        .{ .wait_failure = true, .observation_failure = true },
+        .{ .wait_failure = true, .store = .{ .missing = true } },
+        .{ .wait_failure = true, .store = .{ .unavailable = true } },
+    }) |initial| {
+        svc = initial;
+        try t.expectError(error.MetadataMutationOutcomeUnknown, mutateSqlSequence(&svc, t.allocator, context, request));
+        try t.expectEqual(@as(usize, 1), svc.proposals);
+        try t.expectEqual(@as(usize, 1), svc.waits);
+        try t.expectEqual(@as(usize, 1), svc.observations);
+        try t.expectEqual(@as(usize, @intFromBool(!svc.observation_failure)), svc.store.reads);
+        try t.expect(!svc.locked);
+    }
     svc = .{ .store = .{ .missing = true } };
     try t.expectError(error.MetadataMutationOutcomeUnknown, mutateSqlSequence(&svc, t.allocator, context, request));
     try t.expectEqual(@as(usize, 1), svc.proposals);
@@ -1465,7 +1508,12 @@ pub fn beginRelationalIndexPublication(svc: anytype, alloc: std.mem.Allocator, c
     const bytes = try std.json.Stringify.valueAlloc(alloc, request.begin, .{});
     defer alloc.free(bytes);
     if (bytes.len > publication.max_command_bytes) return error.CatalogCommandTooLarge;
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.index_publication_head_version);
+    const required = request.begin.plan.beginDecoderVersion();
+    // The retained plan outlives this request. Observe the durable activation
+    // before taking the mutation lock, then recheck the current membership.
+    if (required == protocol.index_command_fence_version)
+        try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, required);
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;
@@ -1490,6 +1538,9 @@ test "relational index publication admission releases its gate and recovers lost
     const publication = @import("../metadata/relational_index/publication.zig");
     const Mock = struct {
         metadata_group_id: u64 = 13,
+        decoder_ceiling: u16 = protocol.index_publication_head_version,
+        required: u16 = 0,
+        activated: u16 = 0,
         locked: bool = false,
         proposals: usize = 0,
         lose_reply: bool = false,
@@ -1508,7 +1559,13 @@ test "relational index publication admission releases its gate and recovers lost
                 return std.json.Stringify.valueAlloc(a, publication.AdmissionStatus{ .metadata_incarnation = request.metadata_incarnation, .head = if (self.admitted) self.head else null, .replication_pending = self.pending }, .{});
             }
         };
-        pub fn ensureTableTopologyProtocolReadyWithContext(_: *@This(), _: operation.RequestContext, version: u16) !u16 {
+        pub fn ensureCatalogDecoderActivation(self: *@This(), context: operation.RequestContext, version: u16) !void {
+            try std.testing.expect(!self.locked);
+            self.activated = try self.ensureTableTopologyProtocolReadyWithContext(context, version);
+        }
+        pub fn ensureTableTopologyProtocolReadyWithContext(self: *@This(), _: operation.RequestContext, version: u16) !u16 {
+            self.required = version;
+            if (version > self.decoder_ceiling) return error.TableTopologyProtocolUpgradeRequired;
             return version;
         }
         pub fn ensureLinearizableReadWithContext(_: *@This(), _: operation.RequestContext) !void {}
@@ -1520,8 +1577,9 @@ test "relational index publication admission releases its gate and recovers lost
             std.debug.assert(self.locked);
             self.locked = false;
         }
-        pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), _: operation.RequestContext, _: u16) !void {
+        pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), _: operation.RequestContext, version: u16) !void {
             try std.testing.expect(self.locked);
+            try std.testing.expectEqual(self.required, version);
         }
         pub fn projectedStore(self: *@This()) ?*Store {
             return &self.store;
@@ -1553,6 +1611,8 @@ test "relational index publication admission releases its gate and recovers lost
     try std.testing.expectEqual(@as(usize, 0), svc.proposals);
     const bytes = try beginRelationalIndexPublication(&svc, alloc, context, request);
     defer alloc.free(bytes);
+    try std.testing.expectEqual(protocol.index_publication_head_version, svc.required);
+    try std.testing.expectEqual(0, svc.activated);
     var status = try std.json.parseFromSlice(publication.AdmissionStatus, alloc, bytes, .{});
     defer status.deinit();
     try std.testing.expect(try status.value.isAdmitted(observation));
@@ -1574,6 +1634,48 @@ test "relational index publication admission releases its gate and recovers lost
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, beginRelationalIndexPublication(&svc, alloc, context, request));
     try std.testing.expectEqual(@as(usize, 1), svc.proposals);
     try std.testing.expect(!svc.locked);
+
+    // A scoped retry cannot silently fall back to an unscoped plan while
+    // the last voter is upgrading. It can proceed on the original identity.
+    var scoped = request;
+    const fence = publication.testing.commandFence();
+    scoped.metadata_incarnation = std.fmt.bytesToHex(fence.backend.incarnation, .lower);
+    scoped.begin.plan.format_version = publication.Plan.scoped_format_version;
+    scoped.begin.plan.index_command_fence = fence;
+    var scoped_prepared = try scoped.begin.plan.prepare(alloc);
+    defer scoped_prepared.deinit();
+    svc = .{ .decoder_ceiling = protocol.index_command_fence_version - 1, .store = .{ .head = scoped_prepared.head } };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, beginRelationalIndexPublication(&svc, alloc, context, scoped));
+    try std.testing.expectEqual(protocol.index_command_fence_version, svc.required);
+    try std.testing.expectEqual(0, svc.activated);
+    try std.testing.expectEqual(0, svc.proposals);
+    try std.testing.expect(!svc.locked);
+    svc.decoder_ceiling = protocol.index_command_fence_version;
+    const admitted = try beginRelationalIndexPublication(&svc, alloc, context, scoped);
+    defer alloc.free(admitted);
+    try std.testing.expectEqual(protocol.index_command_fence_version, svc.activated);
+    try std.testing.expectEqual(1, svc.proposals);
+    try std.testing.expect(!svc.locked);
+
+    // A service-issued UNLOGGED plan has no SQL command field, but its
+    // owner can only advance via an initialized-image receipt.
+    var unlogged = request;
+    var owners = [_]publication.Owner{plan.owners[0]};
+    owners[0].receipt_authority = .native;
+    unlogged.begin.plan.owners = &owners;
+    unlogged.begin.plan.before.sql_persistence = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 1, .generation_instance = @splat(8), .data_generation = 1 };
+    unlogged.begin.plan.after.sql_persistence = unlogged.begin.plan.before.sql_persistence;
+    var native = try unlogged.begin.plan.prepare(alloc);
+    defer native.deinit();
+    svc = .{ .decoder_ceiling = protocol.index_command_fence_version - 1, .store = .{ .head = native.head } };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, beginRelationalIndexPublication(&svc, alloc, context, unlogged));
+    try std.testing.expectEqual(0, svc.activated);
+    try std.testing.expectEqual(0, svc.proposals);
+    svc.decoder_ceiling = protocol.index_command_fence_version;
+    const native_admitted = try beginRelationalIndexPublication(&svc, alloc, context, unlogged);
+    defer alloc.free(native_admitted);
+    try std.testing.expectEqual(protocol.index_command_fence_version, svc.activated);
+    try std.testing.expectEqual(1, svc.proposals);
 }
 
 pub fn relationalIndexAdmissionStatusJson(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("../metadata/relational_index/publication.zig").AdmissionRequest) ![]u8 {
@@ -1690,7 +1792,7 @@ pub fn acknowledgeRelationalIndexOwner(svc: anytype, alloc: std.mem.Allocator, c
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.validate();
-    const required = if (request.signed.mldsa87 != null or request.owner_mldsa87 != null) ProofPolicy.index_publication.version() else protocol.index_publication_head_version;
+    const required = request.decoderVersion();
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
@@ -2245,10 +2347,7 @@ pub fn acceptRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, conte
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.signed.verify();
-    const required: u16 = if (request.signed.closure_mldsa87 != null or (request.consumed != null and request.consumed.?.consumption_mldsa87 != null)) ProofPolicy.index_publication.version() else for (request.signed.data.parts.items) |part| {
-        if (part.target.claim_mldsa87 != null) break ProofPolicy.index_publication.version();
-    } else protocol.index_delivery_version;
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, @max(request.decoderVersion(), required));
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, request.decoderVersion());
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;
@@ -2277,7 +2376,7 @@ pub fn completeRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, con
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.validate();
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, @max(request.decoderVersion(), if (request.consumed.consumption_mldsa87 != null) ProofPolicy.index_publication.version() else protocol.index_delivery_version));
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, request.decoderVersion());
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;
