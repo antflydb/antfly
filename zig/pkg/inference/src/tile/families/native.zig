@@ -83,6 +83,9 @@ pub const regions = r.regions(&.{
     r.shared(r.nativeFamily("src/ops/cuda/prototypes/bf16_activation_programs.cu", "", "projection.gated", @import("native/cuda_projection_epilogue.zig").gated), &.{.{ .operation = "projection.silu_product", .source = "../../lib/tile/src/fexpr.zig", .scope = .phase, .precision = "F32 SiLU and product, single F16 or BF16 rounding", .schedule = "contiguous input planes, dense or strided publication" }}),
     r.cudaFamily("projection.epilogue", @import("native/cuda_projection_epilogue.zig")),
     r.shared(r.nativeFamily("src/ops/cuda/prototypes/bf16_activation_programs.cu", "", "normalization.narrow", @import("native/cuda_normalization_epilogue.zig").narrow), &.{.{ .operation = "normalization.rms", .source = "../../lib/tile/src/native_math.zig", .scope = .phase, .precision = "F32 scale then weight, single F16 or BF16 rounding", .schedule = "256-thread shared tree, direct projection input" }}),
+    r.nativeFamily("src/ops/cuda/prototypes/bf16_activation_programs.cu", "", "activation.bf16_publication", struct {
+        pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").bf16_activation.cuda_source, .cuda);
+    }),
     r.cudaFamily("normalization.epilogue", @import("native/cuda_normalization_epilogue.zig")),
     r.metalFamily("rms_norm", @import("native/metal_rms_norm.zig")),
     r.cudaFamily("rms_norm", @import("native/cuda_rms_norm.zig")),
