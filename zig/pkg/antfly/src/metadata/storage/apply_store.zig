@@ -81648,6 +81648,128 @@ fn requireSnapshotAuthority(alloc: std.mem.Allocator, view: BorrowedTableProject
     return .portable;
 }
 
+// Exercise the service's recovery loop over real metadata snapshots. Only the
+// election, transport and per-replica result of native apply are modeled.
+const MergeReceiptRecovery = struct {
+    const Service = @import("../service.zig").MetadataHttpService;
+    const dependencies = @import("antfly_local_sources");
+    const Context = dependencies.api_operation.RequestContext;
+    const Http = dependencies.common_http_http_common;
+    const Visibility = dependencies.storage_db_apply_receipts.visibility;
+    const Signer = dependencies.storage_db_root_signing_identity.State;
+    const Split = statement_activation.Split;
+    const Range = statement_activation.Range;
+    const Position = dependencies.storage_db_apply_receipts.OrderedApplyReceipt;
+
+    // A committed handoff has one log position but a separate native
+    // binding on each replica. No receipt is kept in the applied image.
+    const Applied = struct {
+        fence: struct { route: struct { group_id: u64 } },
+        installed: Position,
+        copy_predecessor: u64 = 0,
+        plan_digest: [32]u8,
+        record: Visibility.SuccessorRecord,
+        native: Visibility.InstalledBaseline,
+
+        fn init(plan: *const Split.Prepared, range: Range, cut: Split.Successor) !@This() {
+            const floor = try Visibility.successorFloor(cut.entry.owner, cut.parents());
+            const position = Position{ .term = cut.entry.term, .index = cut.entry.index };
+            return .{
+                .fence = .{ .route = .{ .group_id = range.group } },
+                .installed = position,
+                .plan_digest = plan.plan,
+                .record = try Visibility.successorRecord(cut.entry, cut.bounds, cut.parents(), cut.receiver),
+                .native = .{
+                    .binding = .{ .root = range.primary_root, .namespace = .{ .table_id = plan.next.table, .shard_id = range.shard, .range_id = range.range } },
+                    .progress = .{ .owner = cut.entry.owner, .position = position, .last = floor, .closed = floor },
+                },
+            };
+        }
+
+        pub fn verifySplitSide(self: *const @This(), _: std.mem.Allocator, plan: *const Split.Prepared, side: enum { prior, next }) !void {
+            if (side != .next or plan.kind != .merge or plan.destination != self.fence.route.group_id or
+                !std.meta.eql(self.plan_digest, plan.plan)) return error.InvalidTimelineOwner;
+        }
+
+        pub fn verifyOrderedTimelineSuccessor(self: *const @This(), entry: Visibility.Entry, bounds: [32]u8, parents: []const Visibility.Progress, role: Visibility.Receiver) !Visibility.InstalledBaseline {
+            if (parents.len != 2 or !std.meta.eql(self.record, try Visibility.successorRecord(entry, bounds, parents, role)))
+                return error.InvalidTimelineBaseline;
+            return self.native;
+        }
+    };
+
+    alloc: std.mem.Allocator,
+    metadata_group_id: u64,
+    internal_service_secret: ?[]const u8 = null,
+    internal_service_issuer: ?[]const u8 = null,
+    store: *ApplyStore,
+    term: u64,
+    active_term: *u64,
+    leader: Range,
+    signer: Signer,
+    image: Applied,
+    drop_reply: bool = false,
+    recovered: usize = 0,
+    published: usize = 0,
+
+    pub fn statementIo(_: *@This()) std.Io {
+        return std.testing.io;
+    }
+
+    fn noNetwork(_: *anyopaque, _: std.mem.Allocator, _: Http.HttpRequest) anyerror!Http.HttpResponse {
+        return error.UnexpectedNetworkRequest;
+    }
+
+    pub fn statementExecutor(self: *@This()) Http.RequestExecutor {
+        return .{ .ptr = self, .vtable = &.{ .execute = noNetwork } };
+    }
+
+    pub fn projectedStore(self: *@This()) ?*ApplyStore {
+        return self.store;
+    }
+
+    pub fn statementLeaderTerm(self: *@This(), request: Context) !u64 {
+        try request.ensureActive();
+        if (self.active_term.* != self.term) return error.NotLeader;
+        return self.term;
+    }
+
+    pub fn ensureLinearizableReadWithContext(self: *@This(), request: Context) !void {
+        _ = try self.statementLeaderTerm(request);
+    }
+
+    pub fn submitStatement(self: *@This(), term: u64, command: TransitionCommand, request: Context) !void {
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+        if (command != .publish_statement_split) return error.UnexpectedCommand;
+        try self.store.applyStandaloneCommand(self.metadata_group_id, command);
+        self.published += 1;
+    }
+
+    fn deliver(ptr: *anyopaque, node: u64, term: u64, _: []const u8, table: u64, receiver: u64, digest: [32]u8, request: Context) anyerror!?Split.Installed {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (node != self.leader.placement.node) return error.NotLeader;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const delivery = try Service.loadStatementSplitDelivery(self, a, term, table, receiver, digest, request);
+        const decision = try Split.Decision.read(a, delivery.decision);
+        const plan = try decision.split.prepare(a, StatementActivationReceipt.from(decision.prior), decision.prior);
+        const parents = try Split.Parents.select(&plan, receiver, &decision, delivery.parent_key, delivery.other_parent_key);
+        const ack = try parents.recover(a, &plan, self.leader, &self.image, &self.image, self.signer, null);
+        self.recovered += 1;
+        if (self.drop_reply) {
+            self.active_term.* += 1;
+            return error.LostReply;
+        }
+        return ack;
+    }
+
+    fn resumeTransfer(self: *@This()) !void {
+        var after: u64 = 0;
+        try Service.resumeStatementSplit(self, &after, .{ .ptr = self, .deliver = deliver }, .none);
+    }
+};
+
 fn checkPublishedStatementDonor(
     merger: *ApplyStore,
     request: statement_activation.Split.Freeze,
@@ -81735,10 +81857,38 @@ fn checkPublishedStatementDonor(
         .progress = .{ .owner = cut.entry.owner, .position = position, .last = floor, .closed = floor },
     }, elected);
     const publication = try (Split.Publication{ .table = request.prior.table, .decision = digest, .owners = &.{installed} }).encode(a);
+    // Both voters applied the same position before the leader lost its
+    // response. Only the metadata decision and local applied records survive.
+    const old = request.split.destination;
+    const old_cut = try Split.successorPair(&plan, old, proofs, .{ signer.public_key, signer.public_key }, sequence, position);
+    const applied = try MergeReceiptRecovery.Applied.init(&plan, mounted, cut);
+    var active_term: u64 = 40;
+    var initial = MergeReceiptRecovery{
+        .alloc = alloc,
+        .metadata_group_id = group,
+        .store = &source,
+        .term = active_term,
+        .active_term = &active_term,
+        .leader = old,
+        .signer = signer,
+        .image = try MergeReceiptRecovery.Applied.init(&plan, old, old_cut),
+        .drop_reply = true,
+    };
+    // A second candidate may cause the loop to observe the election before
+    // returning the original delivery error. Neither permits publication.
+    if (initial.resumeTransfer()) |_| {
+        return error.ExpectedLostReply;
+    } else |err| switch (err) {
+        error.NotLeader, error.LostReply => {},
+        else => return err,
+    }
+    try std.testing.expectEqual(1, initial.recovered);
+    try std.testing.expectEqual(0, initial.published);
+    try std.testing.expectEqual(41, active_term);
+    try std.testing.expect(!try source.statementSplitPublished(group, request.prior.table, digest, .{}));
     const decided_image = try source.snapshotBuilder().buildSnapshot(a, group);
     {
-        // Lose the metadata leader between the installation receipt and
-        // publication. A delayed watermark update must leave the receipt valid.
+        // A delayed watermark update must leave the receipt valid.
         var cold = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/decided-merge", .{tmp.sub_path}) });
         defer cold.deinit();
         try std.testing.expect(try cold.snapshotBuilder().installSnapshot(alloc, group, 11, decided_image));
@@ -81752,8 +81902,48 @@ fn checkPublishedStatementDonor(
         try std.testing.expectEqualSlices(u8, decision, delivery.decision);
         try std.testing.expectEqual(signer.public_key, delivery.parent_key);
         try std.testing.expectEqual(signer.public_key, delivery.other_parent_key.?);
-        try cold.applyStandaloneCommand(group, .{ .publish_statement_split = publication });
+        var replacement = MergeReceiptRecovery{
+            .alloc = alloc,
+            .metadata_group_id = group,
+            .store = &cold,
+            .term = active_term,
+            .active_term = &active_term,
+            .leader = mounted,
+            .signer = elected,
+            .image = applied,
+        };
+        try std.testing.expect(initial.leader.placement.node != replacement.leader.placement.node);
+        try std.testing.expect(initial.leader.primary_root != replacement.leader.primary_root);
+        try std.testing.expectEqualDeep(initial.image.installed, replacement.image.installed);
+        const recovery_request = MergeReceiptRecovery.Service.statementRound(std.testing.io, .none);
+        try std.testing.expectError(error.NotLeader, MergeReceiptRecovery.Service.publishStatementSplit(&initial, initial.term, .{
+            .table = request.prior.table,
+            .decision = digest,
+            .owners = &.{installed},
+        }, recovery_request));
+        // A matching log position from the former leader cannot stand in
+        // for the new replica's own ordered successor record.
+        replacement.image = initial.image;
+        try std.testing.expectError(error.InvalidTimelineBaseline, MergeReceiptRecovery.deliver(
+            &replacement,
+            mounted.placement.node,
+            active_term,
+            "",
+            request.prior.table,
+            plan.destination,
+            digest,
+            recovery_request,
+        ));
+        replacement.image = applied;
+        // Recover via the normal decision queue without a cached receipt.
+        try replacement.resumeTransfer();
+        try std.testing.expectEqual(1, replacement.recovered);
+        try std.testing.expectEqual(1, replacement.published);
+        try std.testing.expect(try cold.statementSplitPublished(group, request.prior.table, digest, .{}));
         try cold.requireStatementActivation(group, plan.next, .{});
+        try replacement.resumeTransfer();
+        try std.testing.expectEqual(1, replacement.recovered);
+        try std.testing.expectEqual(1, replacement.published);
     }
     try source.applyStandaloneCommand(group, .{ .publish_statement_split = publication });
     try source.requireStatementActivation(group, plan.next, .{});

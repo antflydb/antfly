@@ -4416,11 +4416,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        /// Catalog, transport and publication work use the same ordered
+        /// Artifact and LEANN work use the same ordered
         /// statement cut as ordinary writes. A local work lease is additional
         /// authority. Recapture both on a certified prefix rejection only.
         const LocalStatement = union(enum) {
-            artifact: struct { req: types.BatchRequest, work: BatchWork },
+            maintenance: struct { req: types.BatchRequest, work: BatchWork },
             control: MountedControl,
         };
 
@@ -4435,7 +4435,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         ) !void {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const generation = switch (input) {
-                .artifact => |artifact| artifact.work.mount_generation orelse return error.InvalidTimelineOwner,
+                .maintenance => |maintenance| maintenance.work.mount_generation orelse return error.InvalidTimelineOwner,
                 .control => |control| control.mount_generation,
             };
             const commands = @import("statement_entry.zig");
@@ -4462,7 +4462,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .descriptor = descriptor,
                     .fence = bound,
                     .participant = null,
-                    .work = if (input == .artifact) .{ .token = input.artifact.work.token, .receipt = input.artifact.work.receipt } else null,
+                    .work = if (input == .maintenance) .{ .token = input.maintenance.work.token, .receipt = input.maintenance.work.receipt } else null,
                     .control = if (input == .control) input.control else null,
                     .deadline_ns = until_ns,
                     .cancellation = quorum.cancellation,
@@ -4489,7 +4489,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     };
                     return;
                 }
-                const req = input.artifact.req;
+                const req = input.maintenance.req;
                 const physical: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
                 const request = try runtime.DataServer.raftBatchRequestForActiveProtocol(req, protocol.statement_version, physical);
                 const bytes = try commands.proposeRows(a, proposal, cut.proof, cut.observed.progress, now, .{
@@ -4518,9 +4518,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             try fence.requireStatementReady();
             const installed = fence.statement_timeline != null;
             if (installed and (work_token == null or identity != null or generation_control or private_control != null or index_root_generation != null or
-                fence.protocol == metadata.CatalogRouteFence.decision_protocol or
-                (req.artifact_catalog == null and req.artifact_publication == null and req.artifact_publication_transport == null)))
-                return error.TopologyChanged;
+                fence.protocol == metadata.CatalogRouteFence.decision_protocol)) return error.TopologyChanged;
+            if (installed or req.leann_record != null) try validateMaintenanceRoute(incoming, fence, assignment);
             if (fence.route.execution != .replicated or fence.route.group_id != group or fence.table_id != self.binding.table_id or
                 fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
@@ -4606,10 +4605,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 })) return error.IdentityNamespaceMismatch;
             } else if (req.leann_record != null) {
                 if (comptime !linked_storage) return error.UnsupportedTableCommand;
-                if (work_token == null) return error.ShardWorkChanged;
-                if (self.binding.native_first or req.sync_level != .write or identity != null or
-                    fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
-                try types.validateLeannRecordCommand(req);
+                if (self.binding.native_first or identity != null) return error.UnsupportedTableCommand;
             } else if (req.graph_endpoint_cleanup) {
                 if (work_token == null) return error.ShardWorkChanged;
                 if (self.binding.native_first or !req.graph_endpoint_cleanup_planned or req.sync_level != .write or
@@ -4747,7 +4743,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (required != 0) try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, required });
             try self.apply.requireProposalJournalReaders(req);
 
-            if (installed) return self.submitLocalStatement(a, table, fence, .{ .artifact = .{ .req = req, .work = assignment.? } }, quorum, required_protocol);
+            if (installed) return self.submitLocalStatement(a, table, fence, .{ .maintenance = .{ .req = req, .work = assignment.? } }, quorum, required_protocol);
 
             var prepared_json: ?[]u8 = null;
             defer if (prepared_json) |bytes| a.free(bytes);
@@ -7283,11 +7279,65 @@ fn validateSqlLockRoute(command: sql_locks.Command, fence: metadata.CatalogRoute
         return error.TopologyChanged;
 }
 
+// Other installed writes must use the statement coordinator. Validate
+// LEANN before dispatch so a second control cannot select a different arm.
+fn validateMaintenanceRoute(req: types.BatchRequest, fence: metadata.CatalogRouteFence, assignment: ?BatchWork) !void {
+    if (req.leann_record == null) {
+        if (req.artifact_catalog == null and req.artifact_publication == null and req.artifact_publication_transport == null)
+            return error.TopologyChanged;
+        return;
+    }
+    try fence.validate();
+    try fence.requireStatementReady();
+    const work = assignment orelse return error.ShardWorkChanged;
+    if (work.token.group != fence.route.group_id) return error.ShardWorkChanged;
+    if (fence.statement_timeline != null and (work.mount_generation orelse 0) == 0) return error.InvalidTimelineOwner;
+    if (fence.protocol == metadata.CatalogRouteFence.decision_protocol or req.sync_level != .write or
+        (fence.statement_timeline != null and req.timestamp_ns != 0)) return error.UnsupportedTableCommand;
+    try types.validateLeannRecordCommand(req);
+}
+
 fn validatePolicyControl(req: types.BatchRequest, fence: metadata.CatalogRouteFence) !void {
     try local.api_internal_batch.validateRowPolicyPublicationRequest(req);
     const command = req.row_policy_publication orelse return error.InvalidBatchRequest;
     if (command.table_id != fence.table_id or command.owner_group_id != fence.route.group_id or
         fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.TopologyChanged;
+}
+
+test "QuePaxa installed maintenance admits only isolated LEANN under the selected mounted owner" {
+    const realm: metadata.MetadataClusterIncarnation = @splat('a');
+    var fence: metadata.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .catalog_revision = 1,
+        .table_id = 2,
+        .topology_epoch = 1,
+        .route = .{ .group_id = 3, .range_id = 4, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 4 } },
+        .requires_statement_timeline = true,
+        .statement_timeline = try local.common_topology_records.TableRecord.StatementTimeline.derive(realm, 2, 1),
+    };
+    var work: BatchWork = .{
+        .token = .{ .group = 3, .application = 42, .incarnation = @splat(1), .configuration = 2, .node = 4, .generation = 7, .decision = 1 },
+        .mount_generation = 8,
+    };
+    const req: types.BatchRequest = .{ .leann_record = .{ .index_name = "idx", .record = "chunk" }, .sync_level = .write };
+    try validateMaintenanceRoute(req, fence, work);
+    try std.testing.expectEqual(protocol.statement_version, writeProtocol(req, protocol.statement_version));
+    try std.testing.expectError(error.TopologyChanged, validateMaintenanceRoute(.{ .deletes = &.{"doc"} }, fence, work));
+    var mixed = req;
+    mixed.deletes = &.{"doc"};
+    try std.testing.expectError(error.InvalidBatchRequest, validateMaintenanceRoute(mixed, fence, work));
+    try std.testing.expectError(error.ShardWorkChanged, validateMaintenanceRoute(req, fence, null));
+    work.token.group = 4;
+    try std.testing.expectError(error.ShardWorkChanged, validateMaintenanceRoute(req, fence, work));
+    work.token.group = 3;
+    work.mount_generation = null;
+    try std.testing.expectError(error.InvalidTimelineOwner, validateMaintenanceRoute(req, fence, work));
+    work.mount_generation = 9;
+    fence.metadata_incarnation = @as([32]u8, @splat('b'));
+    try std.testing.expectError(error.InvalidCatalogRouteFence, validateMaintenanceRoute(req, fence, work));
+    fence.statement_timeline = null;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, validateMaintenanceRoute(req, fence, work));
 }
 
 test "QuePaxa policy installs reject ordinary ingress and mismatched or mixed controls" {

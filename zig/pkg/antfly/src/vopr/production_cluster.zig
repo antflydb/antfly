@@ -1910,9 +1910,10 @@ pub const Fixture = struct {
                 self.failures +|= 1;
                 if (self.failures <= 6 or self.failures & (self.failures - 1) == 0) {
                     const code: []const u8 = for ([_][]const u8{
-                        "group_leader_unavailable", "not_leader",                         "unsupported_operation", "method_not_allowed",
-                        "invalid_request",          "unauthorized",                       "forbidden",             "group_not_found",
-                        "not_found",                "statement_installation_unavailable", "conflict",              "timeout",
+                        "group_leader_unavailable", "not_leader",                         "unsupported_operation",    "method_not_allowed",
+                        "invalid_request",          "unauthorized",                       "forbidden",                "group_not_found",
+                        "not_found",                "statement_installation_unavailable", "conflict",                 "timeout",
+                        "TransitionOperationBusy",  "TransactionTopologyBusy",            "group leader unavailable",
                     }) |label| {
                         if (std.mem.indexOf(u8, response.body, label) != null) break label;
                     } else "unclassified";

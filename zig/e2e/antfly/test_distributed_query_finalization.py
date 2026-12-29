@@ -40,13 +40,29 @@ shared_snapshot_backends = _replication_backends(shared_document_artifacts=True)
 QUERY = {"full_text_search": {"query": "text:Lovelace"}, "limit": 2, "fields": ["text"]}
 
 
-def _query(api_url: str, table: str, body: dict, *, retain: bool = False) -> dict:
+def _query(
+    api_url: str,
+    table: str,
+    body: dict,
+    *,
+    retain: bool = False,
+    allow_rebuilding: bool = False,
+) -> dict:
     response = requests.post(
         f"{api_url}/tables/{table}/query",
         json=body,
         headers={"Prefer": "retained-snapshot"} if retain else {},
         timeout=30,
     )
+    if allow_rebuilding and response.status_code == 503:
+        pending = response.json()
+        if (
+            isinstance(pending, dict)
+            and pending.get("code") == "index_rebuilding"
+            and pending.get("retryable") is True
+        ):
+            # Only the two readiness probes use wait_until's HTTP retry policy.
+            response.raise_for_status()
     assert response.status_code == 200, response.text[:512]
     return response.json()["responses"][0]
 
@@ -112,9 +128,12 @@ def test_distributed_member_sort_cursor_keeps_both_identities(
         alias: {"title": "triangularkey"},
     }
     with requests.Session() as session:
-        _batch_cluster_docs_when_writable(
+        receipt = _batch_cluster_docs_when_writable(
             cluster, session, table, inserts=docs, sync_level="full_index", timeout_s=60
         )
+    if receipt is not None:
+        assert receipt["status"] in ("committed", "committed_pending"), receipt
+        assert receipt["inserted"] == len(docs) and not receipt.get("failure"), receipt
     query = {
         "full_text_index": "full_text_index_v0",
         "full_text_search": {"field": "_all", "match": "triangularkey"},
@@ -122,7 +141,16 @@ def test_distributed_member_sort_cursor_keeps_both_identities(
         "fields": ["body", "title"],
         "limit": 3,
     }
-    assert wait_until(lambda: len(_hits(api, table, query)) == 3, timeout_s=30)
+    if receipt is not None and receipt["status"] == "committed":
+        assert len(_hits(api, table, query)) == 3
+    else:
+        # A 202 or an uncertain commit reconciled by primary reads has no
+        # full_index visibility receipt. Observe publication without rewriting.
+        def members_ready():
+            page = _query(api, table, query, allow_rebuilding=True)
+            return len(page["hits"]["hits"]) == 3
+
+        assert wait_until(members_ready, timeout_s=30), cluster.debug_logs()
     # An owner can reject the grouping locally or across the group RPC.
     # Either route must preserve the typed capability error.
     unsupported = {
@@ -202,9 +230,10 @@ def test_distributed_member_sort_cursor_keeps_both_identities(
     # Snapshot capture can report a retryable index_rebuilding while the
     # last replica catches up. Replay every page on the first ready snapshot.
     response = wait_until(
-        lambda: _query(api, table, ordered, retain=True), timeout_s=30
+        lambda: _query(api, table, ordered, retain=True, allow_rebuilding=True),
+        timeout_s=30,
     )
-    assert response is not None
+    assert response is not None, cluster.debug_logs()
     expected = response["hits"]["hits"]
     assert [h["_sort"] for h in live["hits"]["hits"]] == [h["_sort"] for h in expected]
     assert [h["_source"] for h in live["hits"]["hits"]] == [

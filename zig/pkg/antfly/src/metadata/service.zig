@@ -12953,8 +12953,10 @@ pub const MetadataHttpService = struct {
         if (!check.active or !try store.statementSplitMatches(group, check, budget)) return error.InvalidTableTransitionFence;
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
         try request.ensureActive();
+        // The leader and record are current. PREPARE must wait for this
+        // term's parent barrier. Retrying authority discovery cannot help.
         if (row.phase == .prepare and !splitBarrierComplete(self, barrierRound(term, check.generation, input.digest, check.record)))
-            return error.ReadUnavailable;
+            return error.TransitionOperationBusy;
         return .{ .metadata_group = group, .incarnation = incarnation, .record = check.record, .generation = check.generation, .source = source, .step = step, .activation = input.digest };
     }
 
@@ -24463,7 +24465,7 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
         const routes_test = @import("http_routes.zig");
         var ask = routes_test.StatementPreparationRequest{ .table = 99, .name = "docs", .split_receiver = owner.group, .digest = step.activation, .source_step = .{ .transition = 7, .attempt = 1, .destination = 101, .boundary = routes_test.StatementSourceStep.keyDigest(step.record.split_key.?), .kind = .prepare } };
         const grant_alloc = recovery.allocator();
-        try std.testing.expectError(error.ReadUnavailable, svc.statementSourceGrant(grant_alloc, decision_term, ask, request));
+        try std.testing.expectError(error.TransitionOperationBusy, svc.statementSourceGrant(grant_alloc, decision_term, ask, request));
         var barrier_transport = transport;
         barrier_transport.barrier_local = Receiver.barrier;
         receiver.active = step.activation;

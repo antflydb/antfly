@@ -2325,6 +2325,7 @@ pub const MetadataHttpServer = struct {
             const lookup = self.source.vtable.statement_source orelse return ctx.status(503).text("split source unavailable");
             const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
                 error.InvalidTableTransitionFence, error.InvalidTimelineOwner => return ctx.status(409).text("split source changed"),
+                error.TransitionOperationBusy => return ctx.status(503).text(@errorName(err)),
                 else => return metadataReadError(ctx, err),
             };
             try ctx.setHeader("Cache-Control", "no-store");

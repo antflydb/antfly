@@ -2637,8 +2637,20 @@ pub const SparseIndex = struct {
         return self.owner.nativeCatalogScope();
     }
 
-    pub fn beginReadTxn(self: *SparseIndex) !backend_erased.ReadTxn {
+    pub const ReadTxn = backend_erased.ReadTxn;
+
+    pub fn beginReadTxn(self: *SparseIndex) !ReadTxn {
         return try self.store.beginRead();
+    }
+
+    /// Exclusive ordinal bound of this snapshot, including any deleted gaps.
+    pub fn nextDocNumAt(txn: *ReadTxn) !u64 {
+        const data = txn.get(metaKey(meta_next_doc_num)) catch |err| switch (err) {
+            error.NotFound => return 0,
+            else => return err,
+        };
+        if (data.len != 8) return error.InvalidSparseDocMapSegment;
+        return std.mem.readInt(u64, data[0..8], .little);
     }
 
     fn beginWriteTxn(self: *SparseIndex) !backend_erased.WriteTxn {
@@ -5239,11 +5251,13 @@ pub const SparseIndex = struct {
     }
 
     fn resolveDocIdByDocNum(self: *SparseIndex, alloc: Allocator, txn: anytype, doc_num: u32) ![]u8 {
-        if (self.docNumDeleted(txn, doc_num)) return error.NotFound;
+        if (try self.docNumDeletedChecked(txn, doc_num)) return error.NotFound;
         var rev_buf: [256]u8 = undefined;
         if (txnGet(txn, self.dbi, revKey(&rev_buf, doc_num))) |doc_id| {
             return alloc.dupe(u8, doc_id);
-        } else |_| {}
+        } else |err| {
+            if (err != error.NotFound) return err;
+        }
 
         const LookupContext = struct {
             wanted_doc_num: u64,
@@ -5285,7 +5299,7 @@ pub const SparseIndex = struct {
         defer alloc.free(decoded.term_ids);
         defer alloc.free(decoded.weights);
         if (decoded.doc_num > std.math.maxInt(u32)) return error.DocNumOverflow;
-        if (self.docNumDeleted(txn, decoded.doc_num)) return;
+        if (try self.docNumDeletedChecked(txn, decoded.doc_num)) return;
 
         const doc_num_u32: u32 = @intCast(decoded.doc_num);
         const gop = try collected.selected_doc_nums.getOrPut(alloc, doc_num_u32);
@@ -5412,13 +5426,6 @@ pub const SparseIndex = struct {
         return collected;
     }
 
-    fn docNumDeleted(self: *SparseIndex, txn: anytype, doc_num: u64) bool {
-        _ = self;
-        var tombstone_buf: [16]u8 = undefined;
-        _ = txnGet(txn, {}, docTombstoneKey(&tombstone_buf, doc_num)) catch return false;
-        return true;
-    }
-
     fn docNumDeletedChecked(self: *SparseIndex, txn: anytype, doc_num: u64) !bool {
         _ = self;
         var tombstone_buf: [16]u8 = undefined;
@@ -5434,7 +5441,7 @@ pub const SparseIndex = struct {
         defer wanted.deinit(alloc);
 
         for (candidates, 0..) |candidate, i| {
-            if (self.docNumDeleted(txn, candidate.doc_num)) continue;
+            if (try self.docNumDeletedChecked(txn, candidate.doc_num)) continue;
             try wanted.put(alloc, candidate.doc_num, i);
         }
         if (wanted.count() == 0) return;
@@ -5442,7 +5449,10 @@ pub const SparseIndex = struct {
         for (candidates) |*candidate| {
             if (!wanted.contains(candidate.doc_num)) continue;
             var rev_buf: [256]u8 = undefined;
-            const doc_id = txnGet(txn, self.dbi, revKey(&rev_buf, candidate.doc_num)) catch continue;
+            const doc_id = txnGet(txn, self.dbi, revKey(&rev_buf, candidate.doc_num)) catch |err| switch (err) {
+                error.NotFound => continue,
+                else => return err,
+            };
             candidate.doc_id = try alloc.dupe(u8, doc_id);
             _ = wanted.remove(candidate.doc_num);
             if (wanted.count() == 0) return;
@@ -5592,14 +5602,30 @@ pub const SparseIndex = struct {
         constraints: SearchConstraints,
     ) ![]SearchResult {
         try checkSearchCancellation(constraints.cancellation);
+        var txn = try self.beginReadTxn();
+        defer txn.abort();
+        return self.searchConstrainedAt(&txn, alloc, query_vec, k, constraints);
+    }
+
+    /// Borrow a transaction from this index for one synchronous search.
+    /// Keep the index and its backend alive through txn.abort(). Concurrent
+    /// searches need separate handles. Predicate callbacks must use the same
+    /// logical snapshot. All returned document IDs are owned by alloc.
+    pub fn searchConstrainedAt(
+        self: *SparseIndex,
+        txn: *ReadTxn,
+        alloc: Allocator,
+        query_vec: *const SparseVector,
+        k: u32,
+        constraints: SearchConstraints,
+    ) ![]SearchResult {
+        try checkSearchCancellation(constraints.cancellation);
         const profile_enabled = sparseSearchProfileEnabled();
         const total_start_ns = if (profile_enabled) nowNs() else 0;
         var profile: SearchProfile = .{};
-        var txn = try self.beginReadTxn();
-        defer txn.abort();
 
         const filter_start_ns = if (profile_enabled) nowNs() else 0;
-        var filter_doc_nums = try self.resolveDocNumSetAlloc(alloc, &txn, constraints.filter_doc_ids);
+        var filter_doc_nums = try self.resolveDocNumSetAlloc(alloc, txn, constraints.filter_doc_ids);
         defer filter_doc_nums.deinit(alloc);
         if (constraints.filter_doc_ids.len > 0 and filter_doc_nums.count() == 0) {
             return try alloc.alloc(SearchResult, 0);
@@ -5610,7 +5636,7 @@ pub const SparseIndex = struct {
             return try alloc.alloc(SearchResult, 0);
         }
 
-        var exclude_doc_nums = try self.resolveDocNumSetAlloc(alloc, &txn, constraints.exclude_doc_ids);
+        var exclude_doc_nums = try self.resolveDocNumSetAlloc(alloc, txn, constraints.exclude_doc_ids);
         defer exclude_doc_nums.deinit(alloc);
         var direct_exclude_doc_nums = try self.docNumSetFromSliceAlloc(alloc, constraints.exclude_doc_nums);
         defer direct_exclude_doc_nums.deinit(alloc);
@@ -5618,7 +5644,7 @@ pub const SparseIndex = struct {
 
         const Lookup = struct {
             index: *SparseIndex,
-            txn: @TypeOf(&txn),
+            txn: *ReadTxn,
             cancellation: ?CancellationToken,
             fn block(raw: *anyopaque, a: Allocator, prefix: []const u8, high: u32, rows: *const @import("../encoding/roaring.zig").RoaringBitmap, result: *@import("../encoding/roaring.zig").RoaringBitmap) !bool {
                 const ctx: *@This() = @ptrCast(@alignCast(raw));
@@ -5652,8 +5678,8 @@ pub const SparseIndex = struct {
                 return ctx.index.docNumForDocIdTxn(ctx.txn, key);
             }
         };
-        var lookup: Lookup = .{ .index = self, .txn = &txn, .cancellation = constraints.cancellation };
-        const complete_native_map = try completeLocatorMap(&txn);
+        var lookup: Lookup = .{ .index = self, .txn = txn, .cancellation = constraints.cancellation };
+        const complete_native_map = try completeLocatorMap(txn);
         var ordinal_state: AdaptiveOrdinalConstraints = .{ .a = alloc, .predicate = constraints.key_predicate, .lookup = .{ .ptr = &lookup, .one = Lookup.lookup, .block = Lookup.block, .bounded_block = Lookup.boundedBlock, .native_range = if (complete_native_map) Lookup.nativeRange else null } };
         defer ordinal_state.deinit();
         try ordinal_state.load();
@@ -5680,7 +5706,7 @@ pub const SparseIndex = struct {
         defer scores.deinit();
         var incarnations: IncarnationCache = .{};
         defer incarnations.deinit(alloc);
-        var visibility = try VisibilityReader.init(&txn);
+        var visibility = try VisibilityReader.init(txn);
         defer visibility.deinit();
 
         // Point-seek the native reverse identity only for postings reached by
@@ -5696,7 +5722,7 @@ pub const SparseIndex = struct {
         const ScoreSource = enum { segment, delta };
         const AccumulateContext = struct {
             alloc: Allocator,
-            txn: @TypeOf(&txn),
+            txn: *ReadTxn,
             incarnations: *IncarnationCache,
             visibility: *VisibilityReader,
             segment_id: ?u64 = null,
@@ -5772,7 +5798,7 @@ pub const SparseIndex = struct {
                 const residual = if (ctx.ordinals.resolvedAt(doc_num)) null else ctx.key_predicate;
                 if (ctx.owned_keys != null or residual != null) {
                     if (ctx.decisions.values.get(doc_num)) |allowed| return allowed;
-                    if (ctx.index.docNumDeleted(ctx.visibility, doc_num)) return false;
+                    if (try ctx.index.docNumDeletedChecked(ctx.visibility, doc_num)) return false;
                     var owned: ?[]u8 = null;
                     defer if (owned) |id| ctx.alloc.free(id);
                     const id = if (ctx.decisions.complete) blk: {
@@ -5806,7 +5832,7 @@ pub const SparseIndex = struct {
                 if (ctx.filter_doc_nums.count() > 0 and !ctx.filter_doc_nums.contains(doc_num)) return false;
                 if (ctx.direct_filter_doc_nums.count() > 0 and !ctx.direct_filter_doc_nums.contains(doc_num)) return false;
                 if (ctx.exclude_doc_nums.contains(doc_num) or ctx.direct_exclude_doc_nums.contains(doc_num)) return false;
-                if (ctx.index.docNumDeleted(ctx.visibility, doc_num)) return false;
+                if (try ctx.index.docNumDeletedChecked(ctx.visibility, doc_num)) return false;
                 if (stream.segment) |id| if (!try ctx.incarnations.matches(ctx.alloc, ctx.visibility, id, stream.version, doc_num)) return false;
                 return ctx.allowsKey(doc_num);
             }
@@ -6015,19 +6041,19 @@ pub const SparseIndex = struct {
             }
         };
 
-        var page_reader: PageReader = .{ .txn = &txn, .io = if (constraints.score_spill) |options| options.io else null };
+        var page_reader: PageReader = .{ .txn = txn, .io = if (constraints.score_spill) |options| options.io else null };
         defer page_reader.deinit();
         var fast_entries: ?[]ScoreEntry = null;
         defer if (fast_entries) |values| alloc.free(values);
         if (decisions.complete) {
-            if (try collectPostingStreams(alloc, &txn, query_vec, constraints.cancellation, 64 * 1024 * 1024, &page_reader, if (ordinal_state.include) |*bitmap| bitmap else null)) |input| {
+            if (try collectPostingStreams(alloc, txn, query_vec, constraints.cancellation, 64 * 1024 * 1024, &page_reader, if (ordinal_state.include) |*bitmap| bitmap else null)) |input| {
                 defer {
                     for (input) |*stream| stream.deinit();
                     alloc.free(input);
                 }
                 var context = AccumulateContext{
                     .alloc = alloc,
-                    .txn = &txn,
+                    .txn = txn,
                     .incarnations = &incarnations,
                     .visibility = &visibility,
                     .query_weight = 0,
@@ -6046,13 +6072,9 @@ pub const SparseIndex = struct {
                     .decisions = &decisions,
                 };
                 var scoring_stats: daat.Stats = .{};
-                const span_data = txn.get(metaKey(meta_next_doc_num)) catch |err| switch (err) {
-                    error.NotFound => &.{},
-                    else => return err,
-                };
-                const span: u64 = if (span_data.len == 8) std.mem.readInt(u64, span_data[0..8], .little) else 0;
+                const span = try nextDocNumAt(txn);
                 if (page_reader.io != null and txn.vtable.fork_read != null and span >= 8192 and span <= 0x1_0000_0000 and k != 0 and (ordinal_state.include == null or ordinal_state.include.?.cardinality() >= 8192)) {
-                    var parallel: Parallel = .{ .io = page_reader.io.?, .parent = &txn, .base = context, .input = input, .span = span, .k = k, .workspace = constraints.parallel_workspace_bytes, .a = alloc };
+                    var parallel: Parallel = .{ .io = page_reader.io.?, .parent = txn, .base = context, .input = input, .span = span, .k = k, .workspace = constraints.parallel_workspace_bytes, .a = alloc };
                     fast_entries = try parallel.execute(constraints.parallel_tasks);
                     if (fast_entries != null) scoring_stats.scored = parallel.scored;
                 }
@@ -6080,7 +6102,7 @@ pub const SparseIndex = struct {
                 for (query_vec.indices, 0..) |term_id, qi| {
                     var ctx = AccumulateContext{
                         .alloc = alloc,
-                        .txn = &txn,
+                        .txn = txn,
                         .incarnations = &incarnations,
                         .visibility = &visibility,
                         .segment_id = segmentIdFromKey(segment_entry.key) orelse return error.InvalidSparseSegment,
@@ -6101,7 +6123,7 @@ pub const SparseIndex = struct {
                         .decisions = &decisions,
                     };
                     const segment_decode_start_ns = if (profile_enabled) nowNs() else 0;
-                    try forEachStoredSegmentChunk(alloc, &txn, ctx.segment_id.?, segment_entry.value, term_id, &ctx, AccumulateContext.visit);
+                    try forEachStoredSegmentChunk(alloc, txn, ctx.segment_id.?, segment_entry.value, term_id, &ctx, AccumulateContext.visit);
                     if (profile_enabled) profile.segment_decode_ns += nowNs() - segment_decode_start_ns;
                 }
                 const segment_next_start_ns = if (profile_enabled) nowNs() else 0;
@@ -6115,7 +6137,10 @@ pub const SparseIndex = struct {
                 // Check term metadata
                 var meta_key_buf: [256]u8 = undefined;
                 const mk = invMetaKey(&meta_key_buf, term_id);
-                const meta_data = txn.get(mk) catch continue;
+                const meta_data = txn.get(mk) catch |err| switch (err) {
+                    error.NotFound => continue,
+                    else => return err,
+                };
                 const tm = try decodeTermMeta(meta_data);
 
                 // Scan all chunks for this term
@@ -6123,7 +6148,10 @@ pub const SparseIndex = struct {
                     if (ci % 32 == 0) try checkSearchCancellation(constraints.cancellation);
                     var ck_buf: [256]u8 = undefined;
                     const ck = invChunkKey(&ck_buf, term_id, @intCast(ci));
-                    const chunk_data = txn.get(ck) catch continue;
+                    const chunk_data = txn.get(ck) catch |err| switch (err) {
+                        error.NotFound => continue,
+                        else => return err,
+                    };
 
                     if (!try chunkMayMatch(chunk_data, if (ordinal_state.include) |*bitmap| bitmap else null)) continue;
                     const delta_start_ns = if (profile_enabled) nowNs() else 0;
@@ -6133,7 +6161,7 @@ pub const SparseIndex = struct {
 
                     var ctx = AccumulateContext{
                         .alloc = alloc,
-                        .txn = &txn,
+                        .txn = txn,
                         .incarnations = &incarnations,
                         .visibility = &visibility,
                         .query_weight = query_weight,
@@ -6162,14 +6190,14 @@ pub const SparseIndex = struct {
         defer heap.deinit(alloc);
         // New checkpoints prove complete reverse identities. Tombstones must be
         // removed before heap admission or deleted winners could hide live hits.
-        const bounded = try completeLocatorMap(&txn);
+        const bounded = try completeLocatorMap(txn);
         const sort_start_ns = if (profile_enabled) nowNs() else 0;
         if (fast_entries) |values| try entries.appendSlice(alloc, values) else {
             try scores.finish();
             while (try scores.next(constraints.cancellation)) |entry| {
                 try checkSearchCancellation(constraints.cancellation);
                 if (profile_enabled) profile.scored_docs += 1;
-                if (self.docNumDeleted(&visibility, entry.doc_num)) continue;
+                if (try self.docNumDeletedChecked(&visibility, entry.doc_num)) continue;
                 if (!bounded) {
                     try entries.append(alloc, entry);
                 } else if (heap.items.len < k) {
@@ -6218,7 +6246,7 @@ pub const SparseIndex = struct {
                     .score = entry.score,
                 };
             }
-            try self.resolveSearchCandidateDocIds(alloc, &txn, candidates);
+            try self.resolveSearchCandidateDocIds(alloc, txn, candidates);
 
             for (candidates) |*candidate| {
                 if (valid >= n) break;
@@ -7777,6 +7805,103 @@ fn expectIncarnationSearch(index: *SparseIndex, term: u32, expected: []const str
         } else return error.TestUnexpectedResult;
         try std.testing.expectApproxEqAbs(item.score, score, @as(f32, 0.05));
     }
+}
+
+test "sparse incarnation pinned search retains postings and ordinal bounds across update and delete" {
+    const a = std.testing.allocator;
+    var pb: [256]u8 = undefined;
+    const path = tmpPath(&pb, "pinned-search");
+    defer cleanupTmp(path);
+    var index = try SparseIndex.open(a, path, .{ .backend = .lsm });
+    defer index.close();
+    try index.batchWithOptions(&.{
+        .{ .doc_id = "a", .doc_num = 1, .vec = .{ .indices = &.{1}, .values = &.{2} } },
+        .{ .doc_id = "b", .doc_num = 2, .vec = .{ .indices = &.{1}, .values = &.{5} } },
+        .{ .doc_id = "z", .doc_num = 3, .vec = .{ .indices = &.{1}, .values = &.{9} } },
+    }, &.{}, .{ .backend_batch_options = .{ .mode = .bulk_ingest }, .prefer_bulk_build = true, .assume_new_doc_ids = true });
+
+    const query: SparseVector = .{ .indices = &.{1}, .values = &.{1} };
+    const constraints: SearchConstraints = .{
+        .owned_keys = .{ .start = "a", .end = "m" },
+        .filter_doc_ids = &.{ "a", "b", "c", "z" },
+    };
+    const historical = blk: {
+        var pinned = try index.beginReadTxn();
+        defer pinned.abort();
+        // Mutate before the first search. Neither the segment's old ordinal
+        // nor the deleted document may be resolved through the live index.
+        try index.batch(&.{
+            .{ .doc_id = "a", .doc_num = 1, .vec = .{ .indices = &.{1}, .values = &.{8} } },
+            .{ .doc_id = "c", .doc_num = 8, .vec = .{ .indices = &.{1}, .values = &.{1} } },
+        }, &.{"b"});
+        try std.testing.expectEqual(@as(u64, 4), try SparseIndex.nextDocNumAt(&pinned));
+        const current = try index.searchConstrained(a, &query, 4, constraints);
+        defer SparseIndex.freeResults(a, current);
+        try std.testing.expectEqual(2, current.len);
+        try std.testing.expectEqualStrings("a", current[0].doc_id);
+        try std.testing.expectApproxEqAbs(@as(f32, 8), current[0].score, 0.05);
+        try std.testing.expectEqualStrings("c", current[1].doc_id);
+        const top = try index.searchConstrainedAt(&pinned, a, &query, 1, constraints);
+        defer SparseIndex.freeResults(a, top);
+        try std.testing.expectEqual(1, top.len);
+        try std.testing.expectEqualStrings("b", top[0].doc_id);
+        break :blk try index.searchConstrainedAt(&pinned, a, &query, 4, constraints);
+    };
+    defer SparseIndex.freeResults(a, historical);
+    // IDs must remain valid after the caller releases its read transaction.
+    try std.testing.expectEqual(2, historical.len);
+    try std.testing.expectEqualStrings("b", historical[0].doc_id);
+    try std.testing.expectApproxEqAbs(@as(f32, 5), historical[0].score, 0.05);
+    try std.testing.expectEqualStrings("a", historical[1].doc_id);
+    try std.testing.expectApproxEqAbs(@as(f32, 2), historical[1].score, 0.05);
+    var current = try index.beginReadTxn();
+    defer current.abort();
+    try std.testing.expectEqual(@as(u64, 9), try SparseIndex.nextDocNumAt(&current));
+}
+
+test "sparse incarnation pinned search reports failed posting and identity reads" {
+    const Fault = struct {
+        source: *SparseIndex.ReadTxn,
+        fail_key: []const u8,
+
+        fn abort(_: Allocator, _: *anyopaque) void {
+            unreachable; // A borrowed search cannot close the caller's handle.
+        }
+        fn get(raw: *anyopaque, key: []const u8) anyerror![]const u8 {
+            const ctx: *@This() = @ptrCast(@alignCast(raw));
+            // Exercise the mutable posting fallback without a locator manifest.
+            if (std.mem.eql(u8, key, metaKey(meta_complete_locators))) return error.NotFound;
+            if (std.mem.eql(u8, key, ctx.fail_key)) return error.InjectedReadFailure;
+            return ctx.source.get(key);
+        }
+        fn cursor(_: Allocator, raw: *anyopaque) anyerror!backend_erased.Cursor {
+            const ctx: *@This() = @ptrCast(@alignCast(raw));
+            return ctx.source.openCursor();
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = tmpPath(&path_buf, "pinned-read-failure");
+    defer cleanupTmp(path);
+    var index = try SparseIndex.open(alloc, path, .{ .backend = .lsm });
+    defer index.close();
+    const query: SparseVector = .{ .indices = &.{1}, .values = &.{1} };
+    try index.batch(&.{.{ .doc_id = "doc", .doc_num = 7, .vec = query }}, &.{});
+    var source = try index.beginReadTxn();
+    defer source.abort();
+    var state: Fault = .{ .source = &source, .fail_key = "" };
+    var read: SparseIndex.ReadTxn = .{ .allocator = alloc, .ptr = &state, .vtable = &.{ .abort = Fault.abort, .get = Fault.get, .open_cursor = Fault.cursor } };
+    var keys: [4][16]u8 = undefined;
+    for ([_][]const u8{ invMetaKey(&keys[0], 1), invChunkKey(&keys[1], 1, 0), docTombstoneKey(&keys[2], 7), revKey(&keys[3], 7) }) |key| {
+        state.fail_key = key;
+        try std.testing.expectError(error.InjectedReadFailure, index.searchConstrainedAt(&read, alloc, &query, 1, .{}));
+    }
+    state.fail_key = "";
+    const hits = try index.searchConstrainedAt(&read, alloc, &query, 1, .{});
+    defer SparseIndex.freeResults(alloc, hits);
+    try std.testing.expectEqual(1, hits.len);
+    try std.testing.expectEqualStrings("doc", hits[0].doc_id);
 }
 
 test "sparse incarnation replacement preserves exact scores across compaction late mutation and reopen" {

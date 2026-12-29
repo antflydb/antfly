@@ -784,6 +784,9 @@ pub const MetadataHttpClient = struct {
         // cannot make that obsolete installation request authoritative.
         if (resp.status == 409 and std.mem.eql(u8, path, routes.Routes.internal_statement_preparation))
             return error.InvalidTableTransitionFence;
+        if (Result == routes.StatementSourceGrant and resp.status == 503 and
+            std.mem.eql(u8, resp.body, @errorName(error.TransitionOperationBusy)))
+            return error.TransitionOperationBusy;
         try requireCatalogReadStatus(resp);
         var parsed = try parseJson(Result, self.alloc, resp.body);
         errdefer parsed.deinit();
@@ -3597,6 +3600,39 @@ fn consumerTests() type {
             try std.testing.expect(result.value.changed);
             try std.testing.expectEqual(metadata_api.CatalogRoutingChangeResult.Disposition.advanced, result.value.effectiveDisposition());
             try std.testing.expectEqual(@as(u64, 18), result.value.token.revision);
+        }
+
+        test "metadata route authority client preserves split barrier admission without misclassifying an unknown outcome" {
+            const Executor = struct {
+                status: u16 = 503,
+                body: []const u8 = "TransitionOperationBusy",
+                calls: usize = 0,
+
+                fn execute(raw: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.internal_statement_preparation));
+                    self.calls += 1;
+                    return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
+                }
+            };
+            var executor: Executor = .{};
+            var client = MetadataHttpClient.init(std.testing.allocator, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+            _ = client.withInternalServiceAuth("cluster-secret", "cluster-a");
+            const request: routes.StatementPreparationRequest = .{
+                .table = 17,
+                .name = "docs",
+                .digest = @splat(1),
+                .split_receiver = 9,
+                .source_step = .{ .transition = 10, .attempt = 1, .destination = 11, .kind = .prepare, .boundary = routes.StatementSourceStep.keyDigest("m") },
+            };
+            const budget: RequestBudget = .{ .deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s };
+            const uri = "http://127.0.0.1:9000";
+            try std.testing.expectError(error.TransitionOperationBusy, client.fetchStatementSource(uri, request, budget));
+            executor.body = "unclassified";
+            try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchStatementSource(uri, request, budget));
+            executor.status = 409;
+            try std.testing.expectError(error.InvalidTableTransitionFence, client.fetchStatementSource(uri, request, budget));
+            try std.testing.expectEqual(3, executor.calls);
         }
 
         test "metadata route authority client forwards the query and decodes a route plan" {

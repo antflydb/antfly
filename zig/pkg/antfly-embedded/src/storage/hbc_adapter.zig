@@ -9886,9 +9886,10 @@ pub const HBCIndex = struct {
     /// Set for `algorithm: leann` indexes. Writes, deletes, searches, stats
     /// and sync route here; the HBC tree underneath stays empty.
     leann: ?*leann_store_mod.LeannStore = null,
-    // The dense apply guard serializes head replacement. Later statements
-    // share one immutable decode per generation, including after catalog
-    // publication. Readers of an older generation retain their own refs.
+    // Weak reuse slot. Only serving cuts and active statements own roots.
+    // The dense apply guard serializes captures. Synchronize a final release
+    // with a capture taking a new reference, never with graph decode or free.
+    leann_statement_mutex: std.atomic.Mutex = .unlocked,
     leann_statement: ?*NamespaceRead = null,
     external_vector_scratch_loader: ?ExternalVectorScratchLoader = null,
     external_previous_vector_scratch_loader: ?ExternalVectorScratchLoader = null,
@@ -10348,7 +10349,12 @@ pub const HBCIndex = struct {
             return self;
         }
         pub fn release(self: *@This()) void {
-            if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            if (self.root == .leann) {
+                while (!self.owner.leann_statement_mutex.tryLock()) std.atomic.spinLoopHint();
+                defer self.owner.leann_statement_mutex.unlock();
+                if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+                if (self.owner.leann_statement == self) self.owner.leann_statement = null;
+            } else if (self.refs.fetchSub(1, .acq_rel) != 1) return;
             if (self.runtime.load(.acquire)) |index| {
                 index.close();
                 self.owner.alloc.destroy(index);
@@ -10417,10 +10423,12 @@ pub const HBCIndex = struct {
         var adopted = false;
         defer if (!adopted) incoming.deinit();
         if (self.leann == null or !self.supportsNamespaceRead()) return null;
-        if (self.leann_statement) |root| {
-            if (root.revision == revision and root.root.leann.same(&incoming)) return root.retain();
-            self.leann_statement = null;
-            root.release();
+        {
+            if (!self.leann_statement_mutex.tryLock()) return error.DensePublicationBusy;
+            defer self.leann_statement_mutex.unlock();
+            if (self.leann_statement) |root| {
+                if (root.revision == revision and root.root.leann.same(&incoming)) return root.retain();
+            }
         }
         const result = try self.alloc.create(NamespaceRead);
         errdefer self.alloc.destroy(result);
@@ -10445,8 +10453,10 @@ pub const HBCIndex = struct {
             .graph_memory = memory,
         };
         adopted = true;
+        while (!self.leann_statement_mutex.tryLock()) std.atomic.spinLoopHint();
         self.leann_statement = result;
-        return result.retain();
+        self.leann_statement_mutex.unlock();
+        return result;
     }
 
     pub fn captureNamespaceRead(self: *HBCIndex, revision: u64) !?*NamespaceRead {
@@ -13234,10 +13244,8 @@ pub const HBCIndex = struct {
         }
         if (self.native_posting_startup_snapshot) |*snapshot| snapshot.deinit();
         self.native_posting_startup_snapshot = null;
-        if (self.leann_statement) |root| {
-            root.release();
-            self.leann_statement = null;
-        }
+        // The catalog lease outlives every pin borrowing its graph scope.
+        std.debug.assert(self.leann_statement == null);
         if (self.leann) |store| {
             store.deinit();
             self.leann = null;

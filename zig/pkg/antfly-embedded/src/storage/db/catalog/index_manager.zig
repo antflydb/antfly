@@ -2923,6 +2923,15 @@ pub const IndexManager = struct {
                 .namespace => |pin| pin.revision,
             };
         }
+        /// A replica may commit the matching graph after its primary
+        /// watermark. Keep the scan as a fallback while trying the new file.
+        pub fn leannScan(self: *const @This()) bool {
+            return self.* == .namespace and self.namespace.root == .leann and self.namespace.root.leann.file == null;
+        }
+        fn promotesLeann(self: *const @This(), previous: *const @This()) bool {
+            return previous.leannScan() and self.* == .namespace and self.namespace.root == .leann and
+                self.namespace.root.leann.file != null and self.namespace.revision == previous.namespace.revision;
+        }
         fn owner(self: *const @This()) *hbc_mod.HBCIndex {
             return switch (self.*) {
                 .postings => |pin| pin.index,
@@ -3152,7 +3161,8 @@ pub const IndexManager = struct {
                 if (self.acquireHybrid(text.binding.instance)) |retained| {
                     var old = retained;
                     defer old.release(self);
-                    if (old.text.revision >= text.revision and std.meta.eql(old.text.binding, text.binding)) return;
+                    if (old.text.revision >= text.revision and std.meta.eql(old.text.binding, text.binding) and
+                        !dense.ann.promotesLeann(&old.ann)) return;
                 }
                 const txn = dense.documentReadTxn() catch return;
                 const a = text.alloc;
@@ -3185,7 +3195,8 @@ pub const IndexManager = struct {
                 return;
             }
             const install = old == null or old.?.text.revision < text.revision or
-                !std.meta.eql(old.?.text.binding, text.binding) or old.?.incarnation != self.capture_incarnation;
+                !std.meta.eql(old.?.text.binding, text.binding) or old.?.incarnation != self.capture_incarnation or
+                dense.ann.promotesLeann(&old.?.ann);
             if (install) self.hybrid_cut = HybridCut.retain(self, text, blocks, dense.ann);
             self.hybrid_mutex.unlock();
             if (install) if (old) |*pair| pair.release(self);
@@ -67065,6 +67076,123 @@ fn checkPersistentBackfillAfterElision(hbc_json: []const u8) !void {
     defer results.deinit();
     try std.testing.expect(results.items.items.len > 0);
     try std.testing.expectEqual(after_backfill, embedder.documents);
+}
+
+test "LEANN statement reader keeps its primary across delete and releases the last file pin" {
+    const a = std.testing.allocator;
+    const config =
+        \\{"field":"embedding","dims":8,"metric":"l2_squared","algorithm":"leann","external":true,"leann":{"max_degree":8}}
+    ;
+    for ([_]bool{ false, true }) |replicated| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+        defer a.free(path);
+        var store = try docstore_mod.DocStore.open(a, path, .{});
+        defer store.close();
+        var manager = try IndexManager.initWithOptions(a, path, .{ .leann_replication = replicated });
+        defer manager.deinit();
+        manager.primary_store = &store;
+        manager.updateRange(.{ .start = "", .end = "" });
+        try manager.addAllNoBackfill(&store, &.{.{ .name = "profiles", .kind = .dense_vector, .config_json = config, .coverage_generation = 7 }});
+        manager.artifact_projection_root = 11;
+        const entry = manager.denseIndex("profiles").?;
+        const graph = entry.index.leann.?;
+        const vector: [8]f32 = @splat(1);
+        const document = try internal_keys.documentKeyAlloc(a, "old");
+        defer a.free(document);
+        const ordinal = try internal_keys.identityLiveDocToOrdinalKeyAlloc(a, "old");
+        defer a.free(ordinal);
+        const forward = try denseDocMappingKey(a, "profiles", "old");
+        defer a.free(forward);
+        const reverse = try denseVectorIdMappingKey(a, "profiles", 17);
+        defer a.free(reverse);
+        const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, "old", "profiles");
+        defer a.free(key);
+        const raw = try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(a, &vector);
+        defer a.free(raw);
+        {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            try @import("../artifact_publication.zig").stageAuthority(&txn, .{
+                .mode = .activate,
+                .namespace = @splat(1),
+                .authority_epoch = 1,
+                .catalog_digest = @splat(2),
+                .producer_name = "",
+                .producer_generation = 0,
+                .sources = &.{},
+                .mutations = &.{},
+                .publication_digest = @splat(0),
+            });
+            try txn.put(document, "{}");
+            try txn.put(ordinal, &.{ 0, 0, 0, 7 });
+            try txn.put(forward, &.{ 17, 0, 0, 0, 0, 0, 0, 0 });
+            try txn.put(reverse, "old");
+            try txn.put(key, raw);
+            try txn.commit();
+        }
+        try store.ensureReplayNextSequenceAtLeast(2);
+        const Item = struct { vector_id: u64, metadata: []const u8, vector: []const f32 };
+        try graph.apply(&[_]Item{.{ .vector_id = 17, .metadata = "old", .vector = &vector }}, &.{});
+        const config_hash = types.indexConfigHash(entry.config);
+        try manager.publishLeannReplaySeal(.{ .index_name = "profiles", .sequence = 1, .config_hash = config_hash });
+        // A graph ahead of durable primary progress is not a serving cut.
+        try std.testing.expect(try manager.captureNamespaceDenseNow(entry, 1) == null);
+        try apply_state.saveProjectionCheckpoint(&store, "profiles", .{ .applied_sequence = 1, .config_hash = config_hash });
+        const budget = manager.denseFileBudget();
+        const before = budget.stats().used_bytes;
+        {
+            var pin = (try manager.captureNamespaceDenseNow(entry, 1)) orelse return error.MissingFirstPublication;
+            defer pin.deinit();
+            const charged = budget.stats().used_bytes;
+            try std.testing.expect(charged > before);
+            var other = (try manager.captureNamespaceDenseNow(entry, 1)) orelse return error.MissingFirstPublication;
+            defer other.deinit();
+            try std.testing.expect(pin.ann.namespace == other.ann.namespace);
+            try std.testing.expectEqual(charged, budget.stats().used_bytes);
+            entry.publishVector(&pin, 1, 11, 1, null);
+            try std.testing.expectEqual(replicated, pin.ann.leannScan());
+            if (replicated) {
+                var plan = (try graph.planRecord(a)) orelse return error.TestUnexpectedResult;
+                defer plan.deinit(a);
+                try std.testing.expect(try graph.applyRecord(plan.record, 5, null) == .applied);
+                try graph.sync();
+                var ready = (try manager.captureNamespaceDenseNow(entry, 1)) orelse return error.MissingFirstPublication;
+                defer ready.deinit();
+                try std.testing.expect(!ready.ann.leannScan());
+                entry.publishVector(&ready, 1, 11, 1, null);
+                entry.publishVector(&pin, 1, 11, 1, null);
+                var latest = entry.acquireStatement(null) orelse return error.MissingFirstPublication;
+                defer latest.release(entry);
+                try std.testing.expect(latest.ann.namespace == ready.ann.namespace);
+                try std.testing.expect(pin.ann.leannScan());
+            }
+            manager.releaseTextCuts();
+            try std.testing.expectEqual(charged, budget.stats().used_bytes);
+            for ([_][]const u8{ key, forward, reverse, ordinal, document }) |row| try store.delete(row);
+            try graph.apply(&[_]Item{}, &.{17});
+            try graph.sync();
+            try pin.prepareReader();
+            try other.prepareReader();
+            const view = pin.namespace_entry.?;
+            try std.testing.expect(view.index == other.namespace_entry.?.index);
+            try std.testing.expectEqual(replicated, view.index.leann.?.statement_count != null);
+            const req = hbc_mod.SearchRequest{ .query = &vector, .k = 1, .filter_ids = &.{17}, .distance_under = 1 };
+            try std.testing.expectError(error.DenseSnapshotNeedsPrimary, manager.searchDenseEntryWithRequest(view, req));
+            pin.activate();
+            defer pin.deactivate();
+            try std.testing.expectEqual(@as(?u64, 17), try pin.lookupScopedVectorId("old"));
+            const exact = try IndexManager.loadStatementLeann(pin.source.context, a, 17, "old");
+            defer a.free(exact);
+            try std.testing.expectEqualSlices(f32, &vector, exact);
+            var results = try manager.searchDenseEntryWithRequest(view, req);
+            defer results.deinit();
+            try std.testing.expectEqual(@as(usize, 1), results.items.items.len);
+            try std.testing.expectEqual(@as(u64, 17), results.items.items[0].vector_id);
+        }
+        try std.testing.expectEqual(before, budget.stats().used_bytes);
+    }
 }
 
 test "LEANN replay publishes the accepted source seal and dirty graph once per completed window" {

@@ -1216,7 +1216,7 @@ fn checkOwner(fence: *const Fence, rows: ?Request) !void {
 
 fn checkMutation(a: std.mem.Allocator, payload: Stamp.Payload, rows: ?Request) !void {
     if (rows) |req| {
-        if (visibility.ArtifactEffect.namespace(req) != null) {
+        if (visibility.ArtifactEffect.isControl(req)) {
             if (payload != .rows) return error.UnsupportedTimelineEffect;
             return visibility.ArtifactEffect.requireIsolated(a, req, payload.rows);
         }
@@ -1850,7 +1850,7 @@ pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
         var rows = try decodeCommand(a, target, plain);
         errdefer rows.deinit(a);
         if (rows.rows == null or rows.participant_body != null or rows.source != null or
-            visibility.ArtifactEffect.namespace(rows.rows.?.req) != null) return error.InvalidReplicatedBatch;
+            visibility.ArtifactEffect.isControl(rows.rows.?.req)) return error.InvalidReplicatedBatch;
         return rows;
     }
     if (!sourceControl(bytes)) return decodeCommand(a, target, bytes);
@@ -2540,6 +2540,24 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
     try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, public_req));
     try std.testing.expect(looksLikeEntry(encoded));
     const identities = @import("../replication/request_identity.zig");
+    {
+        const graph: Request = .{
+            .sync_level = .write,
+            .leann_record = .{ .index_name = "ann", .record = "immutable" },
+        };
+        const ordered_graph = try encode(a, target, payload, graph);
+        defer a.free(ordered_graph);
+        var decoded_graph = try decode(a, target, ordered_graph);
+        defer decoded_graph.deinit(a);
+        try std.testing.expectEqualStrings("immutable", decoded_graph.rows.?.req.leann_record.?.record);
+        const tagged_graph = try identities.addToBatch(a, @splat(8), ordered_graph);
+        defer a.free(tagged_graph);
+        try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, tagged_graph));
+        var mixed_graph = graph;
+        mixed_graph.writes = req.writes;
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, mixed_graph));
+        try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, close, graph));
+    }
     const tagged = try identities.addToBatch(a, @splat(7), encoded);
     defer a.free(tagged);
     try std.testing.expect(looksLikeEntry(tagged));

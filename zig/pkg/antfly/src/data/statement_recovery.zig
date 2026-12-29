@@ -752,6 +752,126 @@ test "retained read client search cohort restarts every completion phase from du
     try std.testing.expectEqual(4, fresh.sends);
 }
 
+test "retained read client search cohort replaces both range leaders after lost completion replies" {
+    const Plan = @import("statement_entry.zig").DecisionPlan;
+    const id: [16]u8 = @splat(8);
+    const Ranges = struct {
+        state: [2]Probe,
+        leaders: [2]Proof,
+        applied: [4]u8 = @splat(0),
+
+        fn slot(group: u64) !usize {
+            return switch (group) {
+                11 => 0,
+                22 => 1,
+                else => error.InvalidTimelineOwner,
+            };
+        }
+    };
+    const Witness = struct {
+        ranges: *Ranges,
+        held: [2]Proof,
+
+        pub fn read(self: *const @This(), group: u64, txn: [16]u8) !Probe {
+            if (!std.meta.eql(id, txn)) return error.InvalidTimelineDecision;
+            const i = try Ranges.slot(group);
+            try checkParticipantReadStart(self.held[i], self.ranges.leaders[i]);
+            return self.ranges.state[i];
+        }
+    };
+    const Driver = struct {
+        witness: Witness,
+        lose: ?Action = null,
+
+        pub fn beginOperation(self: *@This()) !void {
+            try checkContinuation(self.witness.held[0], self.witness.ranges.leaders[0]);
+        }
+
+        pub fn coordinator(self: *@This()) !Probe {
+            try self.beginOperation();
+            return self.witness.read(11, id);
+        }
+
+        pub fn read(self: *@This(), group: u64, _: Action) !Probe {
+            return self.witness.read(group, id);
+        }
+
+        pub fn send(self: *@This(), group: u64, action: Action) !void {
+            try self.beginOperation();
+            const i = try Ranges.slot(group);
+            const here = try self.witness.read(group, id);
+            const ranges = self.witness.ranges;
+            const index: usize = switch (action) {
+                .resolve => blk: {
+                    try std.testing.expect(i == 1 and here.phase == .prepared);
+                    const plan = try Plan.collect(id, true, ranges.state[0].timestamp, here, &self.witness);
+                    ranges.state[i].phase = .committed;
+                    ranges.state[i].timestamp = plan.resolve.timestamp;
+                    ranges.state[i].logical = plan.resolve.logical.?;
+                    break :blk 0;
+                },
+                .seal, .retire => blk: {
+                    _ = try Plan.collectCompletion(id, group, here, &self.witness);
+                    if (action == .seal) {
+                        try std.testing.expect(i == 0 and here.certified == 0);
+                        ranges.state[0].certified = 1;
+                        break :blk 1;
+                    }
+                    ranges.state[i].retired = 1;
+                    break :blk if (i == 1) 2 else 3;
+                },
+                .purge => return error.UnexpectedPurge,
+            };
+            ranges.leaders[i].applied_index += 1;
+            ranges.applied[index] += 1;
+            if (self.lose == action) return error.LostReply;
+        }
+    };
+
+    var decision = Probe{ .phase = .committed, .timestamp = 9, .count = 2, .logical = @splat(7) };
+    decision.groups[0] = 11;
+    decision.groups[1] = 22;
+    var vote = decision;
+    vote.phase = .prepared;
+    vote.ordinal = 1;
+    vote.logical = @splat(5);
+    for ([_]Action{ .resolve, .seal, .retire }) |loss| {
+        var ranges = Ranges{
+            .state = .{ decision, vote },
+            .leaders = .{
+                .{ .incarnation = 2, .term = 3, .local_mount = 5, .applied_index = 10 },
+                .{ .incarnation = 7, .term = 8, .local_mount = 9, .applied_index = 20 },
+            },
+        };
+        var first = Driver{ .witness = .{ .ranges = &ranges, .held = ranges.leaders }, .lose = loss };
+        try std.testing.expectError(error.LostReply, resumeDecision(&first, decision, 0));
+        const applied = ranges.applied;
+
+        // The transaction roster is immutable across changes of physical
+        // leaders. Replacing just the coordinator cannot renew a peer read.
+        for (&ranges.leaders) |*proof| {
+            proof.term += 1;
+            proof.incarnation += 10;
+            proof.local_mount = proof.local_mount.? + 10;
+        }
+        try std.testing.expectError(error.NotLeader, resumeDecision(&first, decision, 0));
+        var next = Driver{ .witness = first.witness };
+        next.witness.held[0] = ranges.leaders[0];
+        try std.testing.expectError(error.NotLeader, resumeDecision(&next, decision, 0));
+        try std.testing.expectEqualDeep(applied, ranges.applied);
+
+        next.witness.held[1] = ranges.leaders[1];
+        var moved = decision;
+        moved.groups[1] = 23;
+        try std.testing.expectError(error.InvalidTimelineDecision, resumeDecision(&next, moved, 0));
+        try resumeDecision(&next, decision, 0);
+        try resumeDecision(&next, decision, 0);
+        try std.testing.expectEqualDeep([4]u8{ 1, 1, 1, 1 }, ranges.applied);
+        try std.testing.expectEqual(1, ranges.state[0].certified);
+        for (ranges.state) |state| try std.testing.expect(state.retired == 1 and sameDecision(decision, state));
+    }
+}
+
 test "retained read client search cohort recovers a partial roster without satisfying a full index wait" {
     const ordered = @import("statement_entry.zig");
     const types = @import("antfly_local_sources").storage_db_types;

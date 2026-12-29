@@ -18083,18 +18083,24 @@ pub const DataServer = struct {
     fn runLeannReplicationPlan(server: *DataServer, job: *LeannReplicationJob, authority: ShardWork) !bool {
         const a = server.alloc;
         const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&server.background_jobs_shutdown);
-        const fence = if (authority == .quepaxa) scoped: {
-            const source = server.write_source.catalog;
-            var route_budget = source.budget(null);
-            route_budget.deadline_ns = route_budget.nowNs() +| 5 * std.time.ns_per_s;
-            route_budget.cancellation = cancellation;
-            var route = try captureShardWriteFence(a, source, job.group_id, job.table, route_budget);
-            antfly.public_api.table_catalog.narrowRouteFenceBudget(&route, route_budget);
-            break :scoped route;
-        } else null;
+        // Capture the route once for planning and all of its records. Neither
+        // a new assignment nor a new marker may inherit a partially sent plan.
+        var budget = server.dataRaftBudget(5 * std.time.ns_per_s);
+        budget.cancellation = cancellation;
+        try budget.checkpoint();
+        const source = server.write_source.catalog;
+        const route_budget = source.translateBudget(budget);
+        var fence = try captureShardWriteFence(a, source, job.group_id, job.table, route_budget);
+        try fence.validate();
+        try fence.requireStatementReady();
+        if (fence.route.execution != .replicated or fence.protocol == antfly.metadata_api.CatalogRouteFence.decision_protocol)
+            return error.TopologyChanged;
+        fence.admission_deadline_ns = budget.deadline_ns;
+        fence.admission_deadline_io = budget.io;
+        fence.admission_cancellation = cancellation;
         var reads = server.read_source.source();
         reads.route_fence = fence;
-        const budget = server.dataRaftBudget(5 * std.time.ns_per_s);
+        try budget.checkpoint();
         var response = (try reads.lookupGroupLocal(a, job.group_id, job.table, "", .{
             .relational_topology_json = "{\"mode\":\"leann_plan\"}",
             .execution_deadline_ns = budget.deadline_ns,
@@ -18107,8 +18113,9 @@ pub const DataServer = struct {
         if (plan.value.proposals.len == 0) return false;
 
         const decoder = std.base64.standard.Decoder;
+        const signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(cancellation);
         for (plan.value.proposals) |proposal| for (proposal.records_base64) |encoded| {
-            try cancellation.check();
+            try budget.checkpoint();
             const record = try a.alloc(u8, try decoder.calcSizeForSlice(encoded));
             defer a.free(record);
             try decoder.decode(record, encoded);
@@ -18117,21 +18124,26 @@ pub const DataServer = struct {
                 .sync_level = .write,
             };
             // A generation's chunks must apply before its publishing record.
+            try budget.checkpoint();
             switch (authority) {
                 .raft => |local| try server.proposeRaftBatchGroupWithLeaderWait(a, job.group_id, job.table, request, .{
                     .discovery = .cached,
                     .allow_remote_forward = false,
+                    .fail_on_remote_leader = true,
+                    .campaign_allowed = false,
                     .required_local_work = local,
+                    .write_route_fence = fence,
+                    .cancellation = &signal,
                     .visibility_cancellation = cancellation,
-                    .admission_deadline_ns = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s,
-                }, 5 * std.time.ns_per_s),
+                    .admission_deadline_ns = budget.deadline_ns,
+                }, budget.deadline_ns.? -| budget.nowNs()),
                 .quepaxa => |token| {
                     const host = server.quepaxa_shards orelse return error.NotLeader;
                     const mounted = switch (host.route(job.group_id)) {
                         .mounted => |value| value,
                         else => return error.NotLeader,
                     };
-                    try mounted.batchOwned(a, fence.?, job.table, request, cancellation, token);
+                    try mounted.batchOwned(a, fence, job.table, request, cancellation, token);
                 },
                 .standalone => unreachable,
             }
@@ -28105,7 +28117,7 @@ pub const DataServer = struct {
             const index = endpoints.index(attempt);
             var client = source.metadataClient(a);
             const grant = client.fetchStatementSource(source.base_uris[index], input, budget) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence => return err,
+                error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence, error.TransitionOperationBusy => return err,
                 else => {
                     last_error = err;
                     continue;
@@ -38446,6 +38458,18 @@ pub const DataServer = struct {
         return error.TopologyChanged;
     }
 
+    fn requireLeannWork(group_id: u64, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute) !void {
+        const fence = route.write_route_fence orelse return error.InvalidCatalogRouteFence;
+        try fence.validate();
+        try fence.requireStatementReady();
+        if (fence.route.execution != .replicated or fence.route.group_id != group_id) return error.TopologyChanged;
+        if (route.required_local_work == null or route.allow_remote_forward or route.write_identity != null or
+            route.initial_child_bootstrap != null or route.received_forwarded_request) return error.ShardWorkChanged;
+        if (fence.protocol == antfly.metadata_api.CatalogRouteFence.decision_protocol or req.sync_level != .write or
+            (fence.statement_timeline != null and req.timestamp_ns != 0)) return error.UnsupportedTableCommand;
+        try antfly.db.types.validateLeannRecordCommand(req);
+    }
+
     /// Retry an invalidated packet within the original proposal deadline.
     /// Only ordinary batches can perform first-time seed validation at apply.
     /// A participant must report conflicts while the coordinator can abort.
@@ -38458,6 +38482,7 @@ pub const DataServer = struct {
         route: DataRaftBatchRoute,
         leader_wait_ns: u64,
     ) !void {
+        if (incoming_req.leann_record != null) try requireLeannWork(group_id, incoming_req, route);
         // A group ID cannot authorize user rows before the timeline is installed.
         // Reject before owner selection, forwarding or protocol activation. Public
         // options such as direct enrichment do not confer private authority.
@@ -39210,7 +39235,7 @@ pub const DataServer = struct {
                 const bind_projection = linked_storage and req.restore_staging_scope == null and route.initial_child_bootstrap == null and !completion_command and proposal_fence != null and
                     proposal_fence.?.statement_timeline != null and
                     (paired_begin or (req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
-                        req.artifact_publication != null or req.artifact_publication_transport != null);
+                        req.artifact_publication != null or req.artifact_publication_transport != null or req.leann_record != null);
                 var projection: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
                 defer if (projection) |*point| point.deinit(alloc);
                 if (req.restore_staging_scope) |scope| {
@@ -89660,6 +89685,38 @@ fn implementationTests() type {
             const cleanup = @import("../common/data_raft_protocol.zig").batch_graph_cleanup_neutral_protocol_version;
             try std.testing.expectEqual(cleanup, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, .{ .graph_endpoint_cleanup = true, .graph_endpoint_cleanup_planned = true }));
             try std.testing.expectEqual(version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, .{ .deletes = &.{"hub"} }));
+        }
+
+        test "Raft LEANN work requires the planned route, current marker and exclusive local dispatch" {
+            const realm: antfly.metadata_api.MetadataClusterIncarnation = @splat('a');
+            const req: antfly.db.types.BatchRequest = .{ .leann_record = .{ .index_name = "idx", .record = "chunk" }, .sync_level = .write };
+            var route: DataRaftBatchRoute = .{
+                .discovery = .cached,
+                .allow_remote_forward = false,
+                .required_local_work = .{ .term = 4, .replica_epoch = 2 },
+            };
+            try std.testing.expectError(error.InvalidCatalogRouteFence, DataServer.requireLeannWork(3, req, route));
+            route.write_route_fence = .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = realm,
+                .catalog_revision = 1,
+                .table_id = 2,
+                .topology_epoch = 1,
+                .route = .{ .group_id = 3, .range_id = 4, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 4 } },
+                .requires_statement_timeline = true,
+            };
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, DataServer.requireLeannWork(3, req, route));
+            route.write_route_fence.?.statement_timeline = try antfly.metadata.table_manager.TableRecord.StatementTimeline.derive(realm, 2, 1);
+            try DataServer.requireLeannWork(3, req, route);
+            try std.testing.expectError(error.TopologyChanged, DataServer.requireLeannWork(9, req, route));
+            var mixed = req;
+            mixed.deletes = &.{"doc"};
+            try std.testing.expectError(error.InvalidBatchRequest, DataServer.requireLeannWork(3, mixed, route));
+            route.allow_remote_forward = true;
+            try std.testing.expectError(error.ShardWorkChanged, DataServer.requireLeannWork(3, req, route));
+            route.allow_remote_forward = false;
+            route.required_local_work = null;
+            try std.testing.expectError(error.ShardWorkChanged, DataServer.requireLeannWork(3, req, route));
         }
 
         test "leann replication round requires an attached replication owner and its protocol version" {

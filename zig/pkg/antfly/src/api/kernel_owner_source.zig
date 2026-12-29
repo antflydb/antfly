@@ -12877,6 +12877,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         // retains the inspection debt and retries. Explicit structural changes
         // and admitted repair work keep their writer-preference contract.
         return self.acquireDescriptorOnce(group_id, table_name, path, descriptor, .exclusive_if_idle, residency, reconcile_controls) catch |err| switch (err) {
+            // A protected apply handoff and an in-flight catalog publication
+            // temporarily exclude inspection. Retain the queued repair as busy
+            // without applying the failure backoff to an idle-only probe.
+            error.StorageReadTemporarilyUnavailable => if (residency == .transient) null else return err,
             error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerStaleDescriptor => null,
             else => return err,
         };
@@ -19185,6 +19189,10 @@ test "committed owner apply resumes the historical open after serving refresh" {
     try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", request.path, serving, .shared, .resident, .{}));
     {
         var idle = try source.acquireApplyControlOwner(request, &failure);
+        idle.entry.apply_handoff_until_ns.store(std.math.maxInt(u64), .release);
+        try std.testing.expect((try source.acquireDescriptorForReconcile(1, "docs", request.path, serving, false, .transient, .{})) == null);
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, source.acquireDescriptorForReconcile(1, "docs", request.path, serving, false, .resident, .{}));
+        try std.testing.expect(!idle.entry.retired and !idle.entry.catalog_drain_pending);
         idle.entry.apply_handoff_until_ns.store(0, .release);
         idle.entry.artifact_inspection_after_ns.store(std.math.maxInt(u64), .release);
         idle.deinit();

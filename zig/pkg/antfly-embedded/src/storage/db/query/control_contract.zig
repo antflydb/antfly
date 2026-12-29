@@ -245,35 +245,23 @@ pub const DenseSearchProfile = struct {
 };
 
 /// Shared conversion for the locked dispatcher and the statement reader.
+/// Direct queries and named full-text lists share the same leaf payloads.
+/// Convert once for both statement admission and execution. Match-all
+/// stays unbound because it also selects a primary scan or a vector list.
 pub fn simpleTextQuery(query: types.Query) ?types.TextQuery {
     return switch (query) {
-        .phrase => |phrase| .{ .phrase = .{
-            .field = phrase.field,
-            .terms = phrase.terms,
-            .max_edits = phrase.max_edits,
-            .auto_fuzzy = phrase.auto_fuzzy,
-            .boost = phrase.boost,
-        } },
-        .term => |term| .{ .term = .{
-            .field = term.field,
-            .term = term.term,
-            .boost = term.boost,
-        } },
-        .match => |match| .{ .match = .{
-            .field = match.field,
-            .text = match.text,
-            .analyzer = match.analyzer,
-            .boost = match.boost,
-        } },
-        .match_phrase => |phrase| .{ .match_phrase = .{
-            .field = phrase.field,
-            .text = phrase.text,
-            .analyzer = phrase.analyzer,
-            .max_edits = phrase.max_edits,
-            .auto_fuzzy = phrase.auto_fuzzy,
-            .boost = phrase.boost,
-        } },
-        else => null,
+        .match_all, .dense_knn, .sparse_knn, .graph => null,
+        .match_none => .{ .match_none = {} },
+        inline else => |leaf, tag| blk: {
+            const name = @tagName(tag);
+            const Payload = @FieldType(types.TextQuery, name);
+            comptime std.debug.assert(std.meta.fields(Payload).len == std.meta.fields(@TypeOf(leaf)).len);
+            var value: Payload = undefined;
+            inline for (std.meta.fields(Payload)) |field| {
+                @field(value, field.name) = @field(leaf, field.name);
+            }
+            break :blk @unionInit(types.TextQuery, name, value);
+        },
     };
 }
 

@@ -734,6 +734,9 @@ pub const ProfiledDenseSearchResult = struct {
 };
 
 pub const SparseSearchExecutor = struct {
+    /// Borrowed from the statement. Every postings, mapping and visibility
+    /// lookup must use this transaction, including adaptive retries.
+    pinned: ?*sparse_mod.SparseIndex.ReadTxn = null,
     /// Native providers can page groups in the shaper and defer direct
     /// member bodies until the visible candidate window is final.
     hydrate_native_members: ?HydrateNativeMembers = null,
@@ -16571,105 +16574,7 @@ pub fn searchText(
     return switch (req.query) {
         .match_none => try dispatcher.func(dispatcher.ctx, alloc, req, .{ .match_none = {} }),
         .match_all => try dispatcher.func(dispatcher.ctx, alloc, req, .{ .match_all = {} }),
-        .phrase, .term, .match => try dispatcher.func(dispatcher.ctx, alloc, req, simpleTextQuery(req.query).?),
-        .multi_phrase => |phrase| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .multi_phrase = .{
-            .field = phrase.field,
-            .terms = phrase.terms,
-            .max_edits = phrase.max_edits,
-            .auto_fuzzy = phrase.auto_fuzzy,
-            .boost = phrase.boost,
-        } }),
-        .fuzzy => |fuzzy| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .fuzzy = .{
-            .field = fuzzy.field,
-            .term = fuzzy.term,
-            .max_edits = fuzzy.max_edits,
-            .prefix_len = fuzzy.prefix_len,
-            .auto_fuzzy = fuzzy.auto_fuzzy,
-            .boost = fuzzy.boost,
-        } }),
-        .numeric_range => |range_query| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .numeric_range = .{
-            .field = range_query.field,
-            .min = range_query.min,
-            .max = range_query.max,
-            .inclusive_min = range_query.inclusive_min,
-            .inclusive_max = range_query.inclusive_max,
-            .boost = range_query.boost,
-        } }),
-        .date_range => |range_query| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .date_range = .{
-            .field = range_query.field,
-            .start_ns = range_query.start_ns,
-            .end_ns = range_query.end_ns,
-            .inclusive_start = range_query.inclusive_start,
-            .inclusive_end = range_query.inclusive_end,
-            .boost = range_query.boost,
-        } }),
-        .doc_id => |doc_id| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .doc_id = .{
-            .ids = doc_id.ids,
-            .boost = doc_id.boost,
-        } }),
-        .bool_field => |bool_field| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .bool_field = .{
-            .field = bool_field.field,
-            .value = bool_field.value,
-            .boost = bool_field.boost,
-        } }),
-        .geo_distance => |geo_distance| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .geo_distance = .{
-            .field = geo_distance.field,
-            .lon = geo_distance.lon,
-            .lat = geo_distance.lat,
-            .radius_meters = geo_distance.radius_meters,
-            .boost = geo_distance.boost,
-        } }),
-        .geo_bbox => |geo_bbox| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .geo_bbox = .{
-            .field = geo_bbox.field,
-            .min_lat = geo_bbox.min_lat,
-            .min_lon = geo_bbox.min_lon,
-            .max_lat = geo_bbox.max_lat,
-            .max_lon = geo_bbox.max_lon,
-            .boost = geo_bbox.boost,
-        } }),
-        .term_range => |range_query| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .term_range = .{
-            .field = range_query.field,
-            .min = range_query.min,
-            .max = range_query.max,
-            .inclusive_min = range_query.inclusive_min,
-            .inclusive_max = range_query.inclusive_max,
-            .boost = range_query.boost,
-        } }),
-        .ip_range => |ip_range| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .ip_range = .{
-            .field = ip_range.field,
-            .cidr = ip_range.cidr,
-            .boost = ip_range.boost,
-        } }),
-        .geo_shape => |geo_shape| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .geo_shape = .{
-            .field = geo_shape.field,
-            .relation = geo_shape.relation,
-            .polygons = geo_shape.polygons,
-            .boost = geo_shape.boost,
-        } }),
-        .match_phrase => |phrase| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .match_phrase = .{
-            .field = phrase.field,
-            .text = phrase.text,
-            .analyzer = phrase.analyzer,
-            .max_edits = phrase.max_edits,
-            .auto_fuzzy = phrase.auto_fuzzy,
-            .boost = phrase.boost,
-        } }),
-        .prefix => |prefix| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .prefix = .{
-            .field = prefix.field,
-            .prefix = prefix.prefix,
-            .boost = prefix.boost,
-        } }),
-        .wildcard => |wildcard| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .wildcard = .{
-            .field = wildcard.field,
-            .pattern = wildcard.pattern,
-            .boost = wildcard.boost,
-        } }),
-        .regexp => |regexp| try dispatcher.func(dispatcher.ctx, alloc, req, .{ .regexp = .{
-            .field = regexp.field,
-            .pattern = regexp.pattern,
-            .boost = regexp.boost,
-        } }),
-        else => unreachable,
+        else => try dispatcher.func(dispatcher.ctx, alloc, req, simpleTextQuery(req.query) orelse return error.UnsupportedQueryRequest),
     };
 }
 
@@ -23223,14 +23128,14 @@ pub fn searchSparse(
             .{ .keys = &native_constraints.legacy_filter, .numbers = &native_constraints.filter_doc_nums, .owned = &native_constraints.filter_doc_nums_owned },
             .{ .keys = &native_constraints.legacy_exclude, .numbers = &native_constraints.exclude_doc_nums, .owned = &native_constraints.exclude_doc_nums_owned },
         };
-        var read = if (project_parents == null) try entry.index.beginReadTxn() else null;
+        var read = if (project_parents == null and executor.pinned == null) try entry.index.beginReadTxn() else null;
         defer if (read) |*txn| txn.abort();
         for (sides) |side| {
             if (side.keys.* != .doc_keys) continue;
             const numbers = if (project_parents) |project|
                 try project(executor.ctx, alloc, entry.config.name, side.keys.doc_keys, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns })
             else
-                try entry.index.docNumsForDocIdsAlloc(alloc, &read.?, side.keys.doc_keys);
+                try entry.index.docNumsForDocIdsAlloc(alloc, executor.pinned orelse &read.?, side.keys.doc_keys);
             defer alloc.free(numbers);
             try mergeResidualDocNumsAlloc(alloc, side.numbers, side.owned, numbers);
         }
@@ -23253,6 +23158,8 @@ pub fn searchSparse(
     const page = VectorPage.init(req, chunk_backed, multi_source_members, full_candidate_window, executor.hydrate_native_members);
     const bounded_sparse_candidate_count: u64 = if (native_constraints.positive_filter)
         @as(u64, native_constraints.filter_doc_ids.len) +| @as(u64, native_constraints.filter_doc_nums.len)
+    else if (executor.pinned) |txn|
+        try sparse_mod.SparseIndex.nextDocNumAt(txn)
     else
         entry.index.next_doc_num;
     const bounded_candidate_count = boundedU32(bounded_sparse_candidate_count);
@@ -23289,7 +23196,7 @@ pub fn searchSparse(
     while (true) {
         const effective_k = candidate_window;
         const index_search_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
-        const raw_hits = try entry.index.searchConstrained(alloc, &query, effective_k, .{
+        const constraints: sparse_mod.SearchConstraints = .{
             .owned_keys = if (bounded) owned_keys else null,
             .score_spill = executor.score_spill,
             .filter_doc_ids = native_constraints.filter_doc_ids,
@@ -23298,7 +23205,11 @@ pub fn searchSparse(
             .exclude_doc_nums = native_constraints.exclude_doc_nums,
             .key_predicate = if (req.native_key_predicate) |predicate| .{ .ptr = predicate.ptr, .allows = predicate.allows, .select_ordinals = predicate.select_ordinals, .select_constraints = predicate.select_constraints, .constraint_revision = predicate.constraint_revision, .select_range = predicate.select_range } else null,
             .cancellation = req.cancellation,
-        });
+        };
+        const raw_hits = if (executor.pinned) |txn|
+            try entry.index.searchConstrainedAt(txn, alloc, &query, effective_k, constraints)
+        else
+            try entry.index.searchConstrained(alloc, &query, effective_k, constraints);
         defer sparse_mod.SparseIndex.freeResults(alloc, raw_hits);
         try checkSearchRequestDeadline(req);
         if (bench_query_profile) index_search_ns += platform_time.monotonicNs() - index_search_start_ns;

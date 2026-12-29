@@ -1683,8 +1683,15 @@ const SplitResolvedGroupsProgressContext = struct {
 fn splitResolvedGroupsProgressPredicate(cluster: *MetadataHttpClusterVopr, ptr: *anyopaque) anyerror!bool {
     _ = cluster;
     const ctx: *SplitResolvedGroupsProgressContext = @ptrCast(@alignCast(ptr));
-    ctx.result.left_group = (try api_table_catalog.resolveGroupForKey(std.testing.allocator, ctx.catalog, ctx.table_name, "doc:a")) orelse 0;
-    ctx.result.right_group = (try api_table_catalog.resolveGroupForKey(std.testing.allocator, ctx.catalog, ctx.table_name, "doc:z")) orelse 0;
+    // Observe one *published* routing cut after handoff. Two eventual
+    // lookups can both keep hitting the isolated former leader, or join
+    // opposite sides of a topology update that never coexisted.
+    const alloc = std.testing.allocator;
+    var published = (try api_table_catalog.authoritativeTableRoutingSnapshot(alloc, ctx.catalog, ctx.table_name, null)) orelse return false;
+    defer published.deinit(alloc);
+    const left = published.resolveRouteForKey("doc:a") orelse return false;
+    const right = published.resolveRouteForKey("doc:z") orelse return false;
+    ctx.result = .{ .left_group = left.group_id, .right_group = right.group_id };
     return ctx.result.left_group != 0 and ctx.result.right_group != 0 and ctx.result.left_group != ctx.result.right_group;
 }
 
@@ -7351,7 +7358,7 @@ pub const MetadataAdminVoprSource = struct {
                 var owner = try statementOwner(ptr, request);
                 defer owner.close();
                 return read(&owner, alloc, request, input) catch |err| {
-                    if (err != error.NotLeader)
+                    if (err != error.NotLeader and err != error.TransitionOperationBusy)
                         std.log.warn("simulated grant failure type={s} err={s}", .{ @typeName(Result), @errorName(err) });
                     return err;
                 };
