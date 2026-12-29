@@ -370,6 +370,15 @@ pub const Network = struct {
         self.bindConnectionIdentity(source, destination, bytes) catch return error.SystemResources;
         const sequence = self.allocatePacketSequence(source) catch return error.SystemResources;
         const packet_id = ids.derive("vopr-io.packet", source.id, sequence);
+        // Temporary qualification probe for exact, synthetic VOPR replay.
+        // No payloads, header values or paths leave the simulator.
+        if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace) {
+            const category = for ([_][]const u8{ "statement", "install", "history", "placement", "raft", "routing", "table", "status", "transaction", "HTTP/1" }) |label| {
+                if (std.mem.indexOf(u8, bytes, label) != null) break label;
+            } else "unknown";
+            const prefix_len = std.mem.indexOf(u8, bytes, "\r\n\r\n") orelse @min(64, bytes.len);
+            std.debug.print("simulation frame id={d} from={d} bytes={d} family={s} head={d} body={d} semantic={d}\n", .{ packet_id, source.id, bytes.len, category, ids.digest(bytes[0..prefix_len]), ids.digest(bytes[prefix_len..]), ids.digest(bytes) });
+        }
         self.packets.append(self.allocator, .{
             .id = packet_id,
             .sequence = sequence,

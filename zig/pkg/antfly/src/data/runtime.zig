@@ -37083,8 +37083,22 @@ pub const DataServer = struct {
         // endpoint. Never use the generic admin-snapshot routing fallback or
         // rotate through placement candidates when the leader is unknown.
         const metadata = self.remote_metadata orelse return error.GroupLeaderUnavailable;
-        const peers = try self.acquireControlPeers(metadata, group, observed, .{ .clock = clock, .cancellation = context.cancellation });
+        const peers = self.acquireControlPeers(metadata, group, observed, .{ .clock = clock, .cancellation = context.cancellation }) catch |err| {
+            if (comptime kind == .owner and @import("builtin").is_test) std.log.warn("history owner group={d} node={d} phase=peers hosted={} observed={?} elapsed_ms={d} err={s}", .{
+                group, observed.node, observed.hosted, observed.leader, (clock.nowNs() -| now) / std.time.ns_per_ms, @errorName(err),
+            });
+            return err;
+        };
         defer peers.release();
+        if (comptime kind == .owner and @import("builtin").is_test) {
+            const entry = peers.groups.get(group);
+            const reported = if (entry) |g| g.leader else null;
+            const target_id = if (observed.hosted) observed.leader else reported;
+            std.log.warn("history owner group={d} node={d} phase=route hosted={} observed={?} present={} reported={?} forward={?} readable={} endpoint={} elapsed_ms={d}", .{
+                group,                                     observed.node,                            observed.hosted,                             observed.leader, entry != null, reported, if (entry) |g| g.forward_leader else null,
+                peers.readable(group, target_id orelse 0), peers.nodes.contains(target_id orelse 0), (clock.nowNs() -| now) / std.time.ns_per_ms,
+            });
+        }
         const quepaxa_probe = kind == .owner and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group);
         if (remote_only and !quepaxa_probe) return error.StorageReadTemporarilyUnavailable;
         try context.ensureActive();
@@ -37106,7 +37120,12 @@ pub const DataServer = struct {
         const target = try self.controlRouteTarget(peers, group, observed);
         const uri = (try peers.nodeUri(alloc, target)) orelse return error.GroupLeaderUnavailable;
         defer alloc.free(uri);
-        return fetchHistoryOperation(&client, uri, fence, table, kind, input, context);
+        return fetchHistoryOperation(&client, uri, fence, table, kind, input, context) catch |err| {
+            if (comptime kind == .owner and @import("builtin").is_test) std.log.warn("history owner group={d} node={d} phase=rpc target={d} elapsed_ms={d} err={s}", .{
+                group, observed.node, target, (clock.nowNs() -| now) / std.time.ns_per_ms, @errorName(err),
+            });
+            return err;
+        };
     }
 
     fn fetchHistoryOperation(client: *antfly.public_api.ApiHttpClient, uri: []const u8, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, comptime kind: HistoryOperation, input: historyRequestType(kind), context: antfly.public_api.operation.RequestContext) !historyResultType(kind) {
@@ -37243,7 +37262,13 @@ pub const DataServer = struct {
     }
     fn historyOwnerRoutedOperation(ptr: *anyopaque, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, input: historyRequestType(.owner), context: antfly.public_api.operation.RequestContext) !historyResultType(.owner) {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        return self.historyRoutedOperation(alloc, fence, table, .owner, input, context);
+        const started = if (@import("builtin").is_test) self.dataRaftMonotonicNs() else 0;
+        return self.historyRoutedOperation(alloc, fence, table, .owner, input, context) catch |err| {
+            if (comptime @import("builtin").is_test) std.log.warn("history owner group={d} phase=result elapsed_ms={d} err={s}", .{
+                fence.route.group_id, (self.dataRaftMonotonicNs() -| started) / std.time.ns_per_ms, @errorName(err),
+            });
+            return err;
+        };
     }
     fn historyOwnerOperation(ptr: *anyopaque, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, input: historyRequestType(.owner), context: antfly.public_api.operation.RequestContext) !historyResultType(.owner) {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
@@ -37343,6 +37368,7 @@ pub const DataServer = struct {
         fence.admission_cancellation = context.cancellation;
         if (kind == .owner and self.historyOwnerRequiresRemote(fence.route.group_id))
             return error.StorageReadTemporarilyUnavailable;
+        var reported_retry = false;
         while (true) {
             try context.ensureActive();
             var result = (switch (kind) {
@@ -37359,6 +37385,10 @@ pub const DataServer = struct {
                 .control, .source_plan_control, .source_plan_observe, .source_plan_chunk, .source_checkpoint_observe, .source_scope_observe, .source_producer_closure_observe, .source_producer_control, .legacy_terminal_control, .legacy_inventory_observe, .source_scope_control, .source_retirement_control => unreachable,
             }) catch |err| switch (err) {
                 error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageBusy, error.StorageKernelOwnerTransitionRequired, error.StorageOwnerAdmissionPending, error.ResourceBudgetExceeded => {
+                    if (comptime kind == .owner and @import("builtin").is_test) {
+                        if (!reported_retry) std.log.warn("history owner group={d} phase=local_retry err={s}", .{ fence.route.group_id, @errorName(err) });
+                        reported_retry = true;
+                    }
                     var retry_clock: @import("antfly_local_sources").api_query_contract.operation_trace.HistoryPreflight.Timer = .{};
                     if (comptime kind == .owner) retry_clock.enter(.retry_wait_ns);
                     defer if (comptime kind == .owner) retry_clock.finish();

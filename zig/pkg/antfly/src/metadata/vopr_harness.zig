@@ -3926,15 +3926,22 @@ const StatementOwner = struct {
     }
 
     fn step(self: *StatementOwner) !bool {
+        var stage: []const u8 = "decoder";
+        errdefer std.debug.print("vopr statement owner deferred stage={s} term={} node={}\n", .{ stage, self.term, self.node.index });
         const installer = StatementService.StatementInstaller{ .ptr = self, .deliver = deliver };
         try self.requireDecoder(.{});
         const cancellation = api_operation.CancellationToken.fromAtomic(&self.state.canceled);
         const parents = StatementService.resumeStatementParents(self, &self.state.parent_after, null, installer, cancellation);
         const split = StatementService.resumeStatementSplit(self, &self.state.split_after, null, cancellation);
+        stage = "resume";
         try StatementService.resumeStatementFor(self, &self.state.cursor, installer, cancellation);
+        stage = "split";
         try split;
+        stage = "parents";
         try parents;
+        stage = "copy";
         try self.copyProgress();
+        stage = "verify";
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
@@ -12640,6 +12647,10 @@ fn publicDocumentSplit(scenario: *PublicDocumentScenario) !void {
     _ = try scenario.waitGroupLeader(right_group, 3);
     try gateway.expectAbsent(left_group);
     try gateway.expectAbsent(right_group);
+    errdefer {
+        scenario.traceSplitGroup(left_group);
+        scenario.traceSplitGroup(right_group);
+    }
     const client_base = gateway.api_url.?;
     try scenario.maintainAll();
     for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
@@ -16409,6 +16420,10 @@ const PublicDocumentScenario = struct {
         const groups = try waitForSplitResolvedGroups(quorum, fixture.data_servers[source].read_source.catalog, "docs", verify.route_rounds);
         try std.testing.expectEqual(group, groups.left_group);
         try std.testing.expect(groups.right_group != group);
+        errdefer {
+            self.traceSplitGroup(groups.left_group);
+            self.traceSplitGroup(groups.right_group);
+        }
         for ([_]u64{ groups.left_group, groups.right_group }, [_]usize{ verify.left_active_count, verify.right_active_count }) |id, required| {
             _ = try self.waitGroupLeaderWithin(id, 3, verify.leader_rounds);
             var active: usize = 0;
@@ -16438,10 +16453,55 @@ const PublicDocumentScenario = struct {
         try self.finishSplitWithin(id, transition, 512);
     }
 
+    // Compare the local Raft truth to the route advertised to the control
+    // plane. No RPCs, extra control rounds or changes to the retry policy.
+    fn traceSplitGroup(self: *PublicDocumentScenario, group: u64) void {
+        const fixture = self.fixture;
+        const current = self.leader() catch return;
+        const stores = current.listProjectedStores(fixture.alloc) catch return;
+        defer current.freeProjectedStores(fixture.alloc, stores);
+        for (&fixture.data_servers, 0..) |*server, i| {
+            if (!fixture.data_server_live[i]) continue;
+            const raft = server.data_raft orelse continue;
+            const host = raft.host.http_host.host;
+            const status = host.raftStatus(group) orelse continue;
+            var advertised = false;
+            var endpoint_current = false;
+            var reported_term: u64 = 0;
+            for (stores) |store| {
+                if (store.node_id != i + 1) continue;
+                endpoint_current = std.mem.eql(u8, store.api_url, fixture.data_api_uris[i]) and
+                    std.mem.eql(u8, store.raft_url, fixture.data_raft_uris[i]);
+                for (store.group_statuses) |report| {
+                    if (report.group_id != group) continue;
+                    advertised = report.local_leader;
+                    reported_term = report.raft_term;
+                }
+            }
+            std.debug.print("vopr split t={} round={} group={} replica={} role={s} term={} leader={?d} last={} commit={} applied={} advertised_leader={} advertised_term={} endpoint_current={} ticks={}\n", .{
+                fixture.sim.monotonic_ns, fixture.driver_rounds, group,             status.id,                     @tagName(status.soft.role),
+                status.hard.current_term, status.soft.leader_id, status.last_index, status.hard.commit_index,      status.applied_index,
+                advertised,               reported_term,         endpoint_current,  fixture.raft_driver_rounds[i],
+            });
+        }
+    }
+
+    fn traceSplitTransition(self: *PublicDocumentScenario, transition: u64) void {
+        const current = self.leader() catch return;
+        const rows = current.listProjectedSplitTransitions(self.fixture.alloc) catch return;
+        defer current.freeProjectedSplitTransitions(self.fixture.alloc, rows);
+        const row = rows[findSplitTransition(rows, transition) orelse return];
+        std.debug.print("vopr split id={} phase={s} metadata_node={}\n", .{ transition, @tagName(row.phase), current.index });
+        self.traceSplitGroup(row.source_group_id);
+        self.traceSplitGroup(row.destination_group_id);
+    }
+
     fn finishSplitWithin(self: *PublicDocumentScenario, id: u64, transition: u64, rounds: usize) !void {
         const metadata = self.fixture.metadata.?;
-        for (0..rounds) |_| {
+        errdefer self.traceSplitTransition(transition);
+        for (0..rounds) |round| {
             if (try metadata.externalDataSplitFinalized(transition)) break;
+            if (round == 0 or (round >= 8 and round & (round - 1) == 0)) self.traceSplitTransition(transition);
             try self.fixture.runOneControlRound();
         } else return error.PublicScenarioSplitTimeout;
         try metadata.retireTableSplit(id, transition);

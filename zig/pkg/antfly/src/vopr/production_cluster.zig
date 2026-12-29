@@ -358,6 +358,7 @@ pub const Fixture = struct {
     http_disconnect_probe: http_disconnect.Probe = undefined,
     transition_executor: io_http_executor.IoHttpExecutor = undefined,
     transition_executor_live: bool = false,
+    transition_probe: TransitionProbe = undefined,
     backend_runtimes: [node_count]background_runtime.BackendRuntimeHandle = undefined,
     backend_runtime_count: usize = 0,
     durable_job_lanes: [node_count]vopr_durable_job_lane.Lane = undefined,
@@ -1740,7 +1741,7 @@ pub const Fixture = struct {
             try self.waitForInitialDataLeaders();
             self.phase = .leaders_ready;
         }
-        try self.installExternalTransitionRouting();
+        try self.installExternalTransitionRouting(mode == .public_scenario);
         self.client = api_http_client.ApiHttpClient.init(
             alloc,
             if (self.liveAuthorizationEnabled())
@@ -1864,7 +1865,58 @@ pub const Fixture = struct {
         self.data_api_ports[index] = (try parseHttpBaseUriAddress(self.data_api_uris[index])).getPort();
     }
 
-    fn installExternalTransitionRouting(self: *Fixture) !void {
+    // This fixture's hosted adapter erases the response status on failure.
+    // Sample only the status and an allowlisted cause, never the URI or body.
+    const TransitionProbe = struct {
+        fixture: *Fixture,
+        inner: common_http.RequestExecutor,
+        failures: u64 = 0,
+
+        fn executor(self: *@This()) common_http.RequestExecutor {
+            return .{
+                .ptr = self,
+                .vtable = &.{ .execute = execute },
+                .realtime_ns_fn = if (self.inner.realtime_ns_fn != null) realtimeNs else null,
+                .clock_io = self.inner.clock_io,
+            };
+        }
+
+        fn realtimeNs(ptr: *anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.realtimeNs().?;
+        }
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: common_http.HttpRequest) anyerror!common_http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const fixture = self.fixture;
+            var target: ?usize = null;
+            for (fixture.data_api_uris, 0..) |uri, i| {
+                if (fixture.data_api_uri_live[i] and std.mem.startsWith(u8, request.uri, uri)) target = i + 1;
+            }
+            const start = fixture.sim.monotonic_ns;
+            const response = try self.inner.execute(alloc, request);
+            if (response.status >= 400) {
+                self.failures +|= 1;
+                if (self.failures <= 6 or self.failures & (self.failures - 1) == 0) {
+                    const code: []const u8 = for ([_][]const u8{
+                        "group_leader_unavailable", "not_leader",                         "unsupported_operation", "method_not_allowed",
+                        "invalid_request",          "unauthorized",                       "forbidden",             "group_not_found",
+                        "not_found",                "statement_installation_unavailable", "conflict",              "timeout",
+                    }) |label| {
+                        if (std.mem.indexOf(u8, response.body, label) != null) break label;
+                    } else "unclassified";
+                    std.debug.print("vopr private transition t={} elapsed={} round={} attempt={} target={?d} status={} cause={s}\n", .{
+                        start, fixture.sim.monotonic_ns -| start, fixture.driver_rounds, self.failures, target, response.status, code,
+                    });
+                }
+            }
+            return response;
+        }
+    };
+
+    fn installExternalTransitionRouting(self: *Fixture, capture_failures: bool) !void {
+        self.transition_probe = .{ .fixture = self, .inner = self.transition_executor.executor() };
+        const executor = if (capture_failures) self.transition_probe.executor() else self.transition_probe.inner;
         for (0..node_count) |index| {
             self.transition_routers[index] = api_table_router.CatalogBackedGroupRouter.init(
                 try self.metadata.?.externalCatalogSource(index),
@@ -1874,7 +1926,7 @@ pub const Fixture = struct {
                 self.alloc,
                 try self.metadata.?.externalCatalogSource(index),
                 self.transition_routers[index].router(),
-                self.transition_executor.executor(),
+                executor,
                 .{ .ptr = self, .readiness = externalTransitionReadiness },
                 null,
             );
@@ -2631,10 +2683,14 @@ pub const Fixture = struct {
         std.debug.assert(!self.control_round_active);
         self.control_round_active = true;
         defer self.control_round_active = false;
+        var stage: []const u8 = "data";
+        errdefer std.debug.print("vopr control t={} round={} stage={s}\n", .{ self.sim.monotonic_ns, self.driver_rounds, stage });
         try self.runDataControlRound();
+        stage = "statement";
         // Run the same recovery owner outside the Raft driver. An install
         // must be able to commit on the independent data driver while we wait.
         if (try self.metadata.?.runStatementRound()) self.statements_ready = true;
+        stage = "metadata";
         self.noteStandbyScalingWait("metadata quorum progress", 0);
         try self.metadata.?.cluster.stepAll();
         if (self.metadata.?.cluster.currentMetadataLeaderIndex() == null and self.driver_rounds % 8 == 7) {
@@ -2680,6 +2736,7 @@ pub const Fixture = struct {
         var rounds: usize = 0;
         while (!self.driver_stop) {
             self.metadata.?.cluster.stepAll() catch |err| {
+                std.debug.print("vopr metadata driver t={} err={s}\n", .{ self.sim.monotonic_ns, @errorName(err) });
                 self.driver_failure = err;
                 self.driver_stop = true;
                 return;
@@ -2721,6 +2778,7 @@ pub const Fixture = struct {
             }
             self.raft_driver_active[index] = true;
             const advanced = self.data_servers[index].tryRunRaftProgressRoundOnly() catch |err| {
+                std.debug.print("vopr data driver t={} node={} err={s}\n", .{ self.sim.monotonic_ns, index + 1, @errorName(err) });
                 self.raft_driver_active[index] = false;
                 self.driver_failure = err;
                 self.driver_stop = true;
