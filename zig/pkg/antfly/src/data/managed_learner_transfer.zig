@@ -250,8 +250,10 @@ pub fn sendTo(mount: *Mount, recipient_info: *const Recipient, expected: *const 
     }
     var sender = try wire.Link.initMembership(a, link.io, mount.driver.local_root, replacement, current.owner, endpoints[0..count], link.executor, .{ .ptr = mount, .accept = reject }, link.max_bytes);
     defer sender.deinit();
-    // Opening the signing channel did local I/O. Recheck the authenticated
-    // catalog and reporter set before reacquiring the Raft lock.
+    // Wait outside the Raft lock, then recheck the catalog, reporter set
+    // and exact leader cut after any in-flight delivery has drained.
+    const delivery = try link.reserveLearnerDelivery(current.prefix.message.to);
+    defer delivery.release();
     const observer = try requireObserver(mount);
     const live = try observer.read(observer.ptr, a, mount.driver.ref);
     {
