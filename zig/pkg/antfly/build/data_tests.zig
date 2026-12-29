@@ -248,6 +248,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data raft native snapshot requires an install completion receipt",
         "data runtime native FK retirement preserves source ownership and exact cold path",
         "data raft read safety barrier rejects pre-restart responses for both read paths",
+        "data raft read safety barrier excludes persisted but uninstalled snapshots",
         "data raft ticker advances consensus independently of control rounds",
         "local raft admission leaves global metadata refresh to control",
         "restore publication recovers a cold owner through Raft admission",

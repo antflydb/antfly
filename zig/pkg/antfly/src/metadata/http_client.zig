@@ -290,6 +290,7 @@ pub const MetadataHttpClient = struct {
         defer resp.deinit(self.alloc);
         // Unknown internal routes are the capability signal during a rolling
         // upgrade. Treat both common server spellings as unsupported.
+        try requireSnapshotAccess(resp.status);
         if (resp.status == 404 or resp.status == 405) return error.UnsupportedOperation;
         try mapStatus(resp.status, null, null, null);
         var parsed = try parseJson(metadata_api.AdminSnapshot, self.alloc, resp.body);
@@ -320,12 +321,36 @@ pub const MetadataHttpClient = struct {
     }
 
     fn fetchPagedSnapshotAt(self: *MetadataHttpClient, base_uri: []const u8, control: bool, linearizable: bool, budget: ?RequestBudget, path: []const u8) !std.json.Parsed(metadata_api.AdminSnapshot) {
+        var request: snapshot_transfer.Request = .{ .control = control, .linearizable = linearizable };
+        var snapshot = self.receiveSnapshotPages(base_uri, &request, budget, path) catch |err| {
+            // A retained token already proves capability. Losing the route
+            // mid-transfer cannot authorize an unpaged read at another cut.
+            if (err == error.UnsupportedOperation and request.token != 0) return error.CatalogGenerationChanged;
+            return err;
+        };
+        errdefer snapshot.deinit();
+        // Token release deliberately has its own cleanup budget. The caller
+        // must still be active after decoding and that final synchronous RPC.
+        try ensureRequestBudget(budget);
+        return snapshot;
+    }
+
+    fn requireSnapshotAccess(status: u16) !void {
+        if (status == 401 or status == 403) return error.Forbidden;
+    }
+
+    fn snapshotPageHeader(comptime T: type, response: http_common.HttpResponse, name: []const u8) !T {
+        const field = (response.singleHeader(name) catch return error.InvalidResponse) orelse return error.InvalidResponse;
+        for (field) |byte| if (!std.ascii.isDigit(byte)) return error.InvalidResponse;
+        return std.fmt.parseInt(T, field, 10) catch return error.InvalidResponse;
+    }
+
+    fn receiveSnapshotPages(self: *MetadataHttpClient, base_uri: []const u8, request: *snapshot_transfer.Request, budget: ?RequestBudget, path: []const u8) !std.json.Parsed(metadata_api.AdminSnapshot) {
         const uri = try join(self.alloc, base_uri, path);
         defer self.alloc.free(uri);
-        var request: snapshot_transfer.Request = .{ .control = control, .linearizable = linearizable };
         defer if (request.token != 0) {
             request.release = true;
-            const body = std.json.Stringify.valueAlloc(self.alloc, request, .{}) catch null;
+            const body = std.json.Stringify.valueAlloc(self.alloc, request.*, .{}) catch null;
             if (body) |bytes| {
                 defer self.alloc.free(bytes);
                 // Releasing a retained transfer is cleanup, not a continuation of
@@ -342,7 +367,7 @@ pub const MetadataHttpClient = struct {
         var total: ?usize = null;
         var admission_retries: usize = 0;
         while (true) {
-            const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+            const body = try std.json.Stringify.valueAlloc(self.alloc, request.*, .{});
             defer self.alloc.free(body);
             const headers = [_]http_common.RequestHeader{.{
                 .name = runtime_status_protocol.snapshot_profile_header,
@@ -350,6 +375,7 @@ pub const MetadataHttpClient = struct {
             }};
             var response = try self.executeWithRetryBudget(.{ .method = .POST, .uri = uri, .body = body, .content_type = "application/json", .headers = &headers, .timeout_ms = default_request_timeout_ms }, budget);
             defer response.deinit(self.alloc);
+            try requireSnapshotAccess(response.status);
             if (response.status == 413) return error.ResourceRequestTooLarge;
             if (response.status == 503 and response.header(http_common.metadata_not_leader_header) == null) {
                 // Capture admission is replay-safe: no token has been issued.
@@ -361,10 +387,15 @@ pub const MetadataHttpClient = struct {
                 continue;
             }
             try mapResponseStatus(response, error.InvalidRequest, error.UnsupportedOperation, error.CatalogGenerationChanged);
-            const token = try std.fmt.parseInt(u64, response.header("X-Antfly-Snapshot-Token") orelse return error.InvalidResponse, 10);
-            const size = try std.fmt.parseInt(usize, response.header("X-Antfly-Snapshot-Bytes") orelse return error.InvalidResponse, 10);
-            if (token == 0 or (request.token != 0 and request.token != token) or (total != null and total.? != size) or size > snapshot_transfer.max_snapshot_bytes or response.body.len > snapshot_transfer.page_bytes or response.body.len == 0 or bytes.items.len + response.body.len > size) return error.InvalidResponse;
+            const token = try snapshotPageHeader(u64, response, "X-Antfly-Snapshot-Token");
+            if (token == 0 or (request.token != 0 and request.token != token)) return error.InvalidResponse;
+            // The server already owns a retained view. Arm cleanup before
+            // parsing the rest of the first page, and never replace the
+            // original token on a conflicting continuation.
             request.token = token;
+            try ensureRequestBudget(budget);
+            const size = try snapshotPageHeader(usize, response, "X-Antfly-Snapshot-Bytes");
+            if ((total != null and total.? != size) or size > snapshot_transfer.max_snapshot_bytes or response.body.len > snapshot_transfer.page_bytes or response.body.len == 0 or bytes.items.len + response.body.len > size) return error.InvalidResponse;
             total = size;
             try bytes.appendSlice(self.alloc, response.body);
             if (bytes.items.len == size) return parseJson(metadata_api.AdminSnapshot, self.alloc, bytes.items);
@@ -697,6 +728,8 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer resp.deinit(self.alloc);
+        if (Result == metadata_api.CatalogRoutingSnapshot or Result == metadata_api.RaftSnapshotPolicy)
+            try requireSnapshotAccess(resp.status);
         try requireCatalogReadStatus(resp);
         var parsed = try parseJson(Result, self.alloc, resp.body);
         errdefer parsed.deinit();
@@ -2765,6 +2798,7 @@ pub const MetadataHttpClient = struct {
             .timeout_ms = default_request_timeout_ms,
         }, budget);
         defer resp.deinit(self.alloc);
+        if (T == metadata_api.AdminSnapshot) try requireSnapshotAccess(resp.status);
         if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
         var parsed = try parseJson(T, self.alloc, resp.body);
         errdefer parsed.deinit();
@@ -2792,6 +2826,7 @@ pub const MetadataHttpClient = struct {
             .timeout_ms = default_request_timeout_ms,
         }, budget);
         defer resp.deinit(self.alloc);
+        if (T == metadata_api.MetadataHead) try requireSnapshotAccess(resp.status);
         if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
         const parsed = try std.json.parseFromSlice(T, self.alloc, resp.body, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
@@ -4317,46 +4352,77 @@ fn consumerTests() type {
 
         test "metadata http client paged snapshot bounds admission and releases after cancellation" {
             const Capture = struct {
-                const Mode = enum { complete, cancel, exhausted };
+                const Mode = enum { complete, cancel, exhausted, cancel_final, cancel_release, expire_release, lost_route, lost_method, denied, missing_size, empty_page, duplicate_token, invalid_token, switched_token };
                 mode: Mode,
                 cancellation: *http_common.RequestCancellation,
+                clock: *@import("vopr").vopr_io.VoprIo,
                 captures: usize = 0,
+                continuations: usize = 0,
                 releases: usize = 0,
+                release_token: ?u64 = null,
 
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    // A missing continuation must never issue a v0.2 read.
+                    try std.testing.expect(std.mem.endsWith(u8, req.uri, snapshot_transfer.path));
                     var request = try std.json.parseFromSlice(snapshot_transfer.Request, alloc, req.body, .{});
                     defer request.deinit();
                     try std.testing.expect(request.value.control);
                     if (request.value.release) {
-                        try std.testing.expectEqual(@as(u64, 2), request.value.token);
+                        // Check the attempted token outside best-effort cleanup.
+                        self.release_token = request.value.token;
                         try std.testing.expect(req.cancellation == null);
                         try std.testing.expect(req.timeout_ms.? <= 1000);
                         self.releases += 1;
+                        if (self.mode == .cancel_release) self.cancellation.cancel();
+                        if (self.mode == .expire_release) self.clock.monotonic_ns += std.time.ns_per_s;
                         return .{ .status = 200, .body = try alloc.dupe(u8, "") };
                     }
-                    self.captures += 1;
-                    try std.testing.expectEqual(@as(u64, 0), request.value.token);
-                    if (self.captures == 1 or self.mode == .exhausted) {
-                        const headers = try alloc.alloc(http_common.Header, 1);
-                        headers[0] = .{ .name = try alloc.dupe(u8, "Retry-After"), .value = try alloc.dupe(u8, "0") };
-                        return .{ .status = 503, .headers = headers, .body = try alloc.dupe(u8, "capacity exhausted") };
+                    if (request.value.token == 0) {
+                        self.captures += 1;
+                        if (self.captures == 1 or self.mode == .exhausted) {
+                            const headers = try alloc.alloc(http_common.Header, 1);
+                            headers[0] = .{ .name = try alloc.dupe(u8, "Retry-After"), .value = try alloc.dupe(u8, "0") };
+                            return .{ .status = 503, .headers = headers, .body = try alloc.dupe(u8, "capacity exhausted") };
+                        }
+                    } else {
+                        self.continuations += 1;
+                        try std.testing.expectEqual(@as(u64, 2), request.value.token);
+                        try std.testing.expectEqual(@as(usize, 1), request.value.offset);
+                        switch (self.mode) {
+                            .lost_route => return .{ .status = 404 },
+                            .lost_method => return .{ .status = 405 },
+                            .denied => return .{ .status = 403 },
+                            .cancel_final => self.cancellation.cancel(),
+                            else => {},
+                        }
                     }
                     const snapshot =
                         \\{"status":{"metadata_group_id":91,"metadata_epoch":3,"metrics":{}},"tables":[],"ranges":[],"stores":[],"placement_intents":[],"split_transitions":[],"merge_transitions":[]}
                     ;
-                    const headers = try alloc.alloc(std.meta.Elem(@TypeOf(@as(http_common.HttpResponse, undefined).headers)), 2);
-                    headers[0] = .{ .name = try alloc.dupe(u8, "X-Antfly-Snapshot-Token"), .value = try alloc.dupe(u8, "2") };
-                    headers[1] = .{ .name = try alloc.dupe(u8, "X-Antfly-Snapshot-Bytes"), .value = try std.fmt.allocPrint(alloc, "{d}", .{snapshot.len}) };
+                    const headers = try alloc.alloc(http_common.Header, if (self.mode == .missing_size) 1 else 2);
+                    const token: []const u8 = switch (self.mode) {
+                        .invalid_token => "2_0",
+                        .switched_token => if (request.value.token != 0) "4" else "2",
+                        else => "2",
+                    };
+                    headers[0] = .{ .name = try alloc.dupe(u8, "X-Antfly-Snapshot-Token"), .value = try alloc.dupe(u8, token) };
+                    if (headers.len == 2) headers[1] = if (self.mode == .duplicate_token)
+                        .{ .name = try alloc.dupe(u8, "x-antfly-snapshot-token"), .value = try alloc.dupe(u8, "4") }
+                    else
+                        .{ .name = try alloc.dupe(u8, "X-Antfly-Snapshot-Bytes"), .value = try std.fmt.allocPrint(alloc, "{d}", .{snapshot.len}) };
                     if (self.mode == .cancel) self.cancellation.cancel();
-                    return .{ .status = 200, .headers = headers, .body = try alloc.dupe(u8, if (self.mode == .cancel) snapshot[0..1] else snapshot) };
+                    const page: []const u8 = if (request.value.token == 0) snapshot[0..1] else snapshot[1..];
+                    return .{ .status = 200, .headers = headers, .body = try alloc.dupe(u8, if (self.mode == .empty_page) "" else page) };
                 }
             };
-            for ([_]Capture.Mode{ .complete, .cancel, .exhausted }) |mode| {
+            for (std.enums.values(Capture.Mode)) |mode| {
+                var sim = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 17 * std.time.ns_per_s });
+                defer sim.deinit();
                 var cancellation = http_common.RequestCancellation{};
-                var capture: Capture = .{ .mode = mode, .cancellation = &cancellation };
+                var capture: Capture = .{ .mode = mode, .cancellation = &cancellation, .clock = &sim };
                 var client = MetadataHttpClient.init(std.testing.allocator, .{ .ptr = &capture, .vtable = &.{ .execute = Capture.execute } });
-                const budget: RequestBudget = .{ .deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s, .cancellation = &cancellation };
+                const budget: RequestBudget = .{ .deadline_ns = 18 * std.time.ns_per_s, .io = sim.io(), .cancellation = &cancellation };
                 const result = client.fetchPagedSnapshot("http://metadata.invalid", true, false, budget);
                 switch (mode) {
                     .complete => {
@@ -4364,10 +4430,18 @@ fn consumerTests() type {
                         defer parsed.deinit();
                         try std.testing.expectEqual(@as(u64, 91), parsed.value.status.metadata_group_id);
                     },
-                    .cancel => try std.testing.expectError(error.Cancelled, result),
+                    .cancel, .cancel_final, .cancel_release => try std.testing.expectError(error.Cancelled, result),
+                    .expire_release => try std.testing.expectError(error.Timeout, result),
+                    .lost_route, .lost_method => try std.testing.expectError(error.CatalogGenerationChanged, result),
+                    .denied => try std.testing.expectError(error.Forbidden, result),
                     .exhausted => try std.testing.expectError(error.ResourceTemporarilyUnavailable, result),
+                    .missing_size, .empty_page, .duplicate_token, .invalid_token, .switched_token => try std.testing.expectError(error.InvalidResponse, result),
                 }
-                try std.testing.expectEqual(@as(usize, if (mode == .exhausted) 0 else 1), capture.releases);
+                const no_token = mode == .exhausted or mode == .duplicate_token or mode == .invalid_token;
+                const first_page_only = no_token or mode == .cancel or mode == .missing_size or mode == .empty_page;
+                try std.testing.expectEqual(@as(usize, if (first_page_only) 0 else 1), capture.continuations);
+                try std.testing.expectEqual(@as(usize, if (no_token) 0 else 1), capture.releases);
+                try std.testing.expectEqual(@as(?u64, if (no_token) null else 2), capture.release_token);
                 try std.testing.expectEqual(@as(usize, if (mode == .exhausted) max_snapshot_admission_retries + 1 else 2), capture.captures);
             }
         }

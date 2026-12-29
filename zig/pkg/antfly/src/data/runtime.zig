@@ -2076,7 +2076,9 @@ pub const RaftTableApplyStateMachine = struct {
         if (allow_missing_bounds) {
             try self.write_source.installNativeQuePaxaSnapshotGroupLocal(alloc, projection_store, group_id, applied_index, encoded);
         } else {
-            self.write_source.installNativeRaftSnapshotGroupLocal(alloc, projection_store, group_id, applied_index, encoded) catch |err| switch (err) {
+            // Only the linked kernel can report a superseded snapshot.
+            // The in-process source has a narrower inferred error set.
+            self.write_source.installNativeRaftSnapshotGroupLocal(alloc, projection_store, group_id, applied_index, encoded) catch |err| switch (@as(anyerror, err)) {
                 // The receiver verified the exact installed cut and the
                 // newer native effects retained by the projection. Replay
                 // the WAL suffix normally without republishing the old cut.
@@ -53041,6 +53043,7 @@ const RemoteMetadataSource = struct {
             const scratch = arena.allocator();
             var metadata_client = self.metadataClient(scratch);
             const head = metadata_client.fetchHeadWithBudget(self.base_uris[index], attempt_budget) catch |err| {
+                if (err == error.Forbidden) return err;
                 last_err = err;
                 continue;
             };
@@ -53049,6 +53052,7 @@ const RemoteMetadataSource = struct {
                 continue;
             };
             const result = callFn(self, &metadata_client, self.base_uris[index], ctx, attempt_budget) catch |err| {
+                if (T == antfly.metadata_api.AdminSnapshot and @as(anyerror, err) == error.Forbidden) return err;
                 // These are authoritative report rejections, including the
                 // instruction to repair an obsolete delta base. A follower's
                 // later NotLeader must never hide that recovery signal.
@@ -53139,6 +53143,7 @@ const RemoteMetadataSource = struct {
                 defer arena.deinit();
                 var metadata_client = self.metadataClient(arena.allocator());
                 var parsed = metadata_client.fetchPagedSnapshot(self.base_uris[index], true, true, budget) catch |err| {
+                    if (err == error.Forbidden) return err;
                     if (err == error.UnsupportedOperation) {
                         self.noteLinearizableSnapshotUnsupported(index, self.awakeNs());
                         unsupported_count += 1;
@@ -53213,7 +53218,7 @@ const RemoteMetadataSource = struct {
             const scratch = arena.allocator();
             var metadata_client = self.metadataClient(scratch);
             const head = metadata_client.fetchHeadWithBudget(self.base_uris[index], budget) catch |err| {
-                if (err == error.Cancelled or err == error.Timeout) return err;
+                if (err == error.Forbidden or err == error.Cancelled or err == error.Timeout) return err;
                 last_err = err;
                 continue;
             };
@@ -53361,7 +53366,7 @@ const RemoteMetadataSource = struct {
             const scratch = arena.allocator();
             var metadata_client = self.metadataClient(scratch);
             var parsed = self.fetchControlView(&metadata_client, index, budget, view) catch |err| {
-                if (err == error.Cancelled or err == error.Timeout) return err;
+                if (err == error.Forbidden or err == error.Cancelled or err == error.Timeout) return err;
                 last_err = err;
                 continue;
             };
@@ -53966,7 +53971,9 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         try routing_budget.checkpoint();
         var signal = antfly.common.http.http_common.RequestCancellation.fromToken(routing_budget.cancellation);
-        const deadline_ns = routing_budget.deadline_ns orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
+        // Raft policy discovery supplies a platform deadline. Divide only
+        // the remaining time between peers on the client's own awake clock.
+        const deadline_ns = self.catalogSource().deadlineFrom(routing_budget) orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
         const outer_budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = deadline_ns, .io = self.io, .cancellation = &signal };
         const endpoints = try self.metadataReadOrderWithBudget(outer_budget);
         var last_err: anyerror = error.MissingMetadataApi;
@@ -53987,6 +53994,7 @@ const RemoteMetadataSource = struct {
             }) catch |err| {
                 try routing_budget.checkpoint();
                 if (err == error.Cancelled or err == error.Canceled) return error.Canceled;
+                if (Result == antfly.metadata_api.RaftSnapshotPolicy and err == error.Forbidden) return err;
                 if (comptime Result == antfly.metadata_api.DecisionAdmission or Result == antfly.metadata_api.RaftSnapshotPolicy) {
                     if (err == error.UnsupportedOperation) {
                         unsupported += 1;
@@ -54280,6 +54288,7 @@ const RemoteMetadataSource = struct {
                 metadata_client.fetchLinearizableTableRoutingSnapshot(self.base_uris[index], table_name, attempt_budget)
             else
                 metadata_client.fetchTableRoutingSnapshot(self.base_uris[index], table_name, attempt_budget)) catch |err| {
+                if (err == error.Forbidden) return err;
                 if (err == error.UnsupportedOperation) {
                     if (minimum != null) {
                         last_err = error.StorageReadTemporarilyUnavailable;
@@ -54328,6 +54337,7 @@ const RemoteMetadataSource = struct {
             defer arena.deinit();
             var metadata_client = self.metadataClient(arena.allocator());
             var legacy = self.fetchLegacyTableRoutingSnapshotAtEndpoint(&metadata_client, index, table_name, attempt_budget, linearizable) catch |err| {
+                if (err == error.Forbidden) return err;
                 last_err = normalizeCatalogRoutingSnapshotError(err);
                 continue;
             };
@@ -54404,6 +54414,7 @@ const RemoteMetadataSource = struct {
                     else
                         metadata_client.fetchRoutingSnapshotWithBudget(self.base_uris[index], attempt_budget)) catch |err| {
                         try routing_budget.checkpoint();
+                        if (err == error.Forbidden) return err;
                         if (err == error.Canceled or err == error.Cancelled) return error.Canceled;
                         if (err == error.UnsupportedOperation) {
                             // Capability advertisements can outlive a rolling
@@ -54419,6 +54430,7 @@ const RemoteMetadataSource = struct {
                                 routing_budget,
                             ) catch |legacy_err| {
                                 try routing_budget.checkpoint();
+                                if (legacy_err == error.Forbidden) return legacy_err;
                                 if (legacy_err == error.Canceled or legacy_err == error.Cancelled) return error.Canceled;
                                 if (isCatalogRoutingTimeout(legacy_err)) {
                                     last_err = error.CatalogRoutingSnapshotTimeout;
@@ -54459,6 +54471,7 @@ const RemoteMetadataSource = struct {
                         routing_budget,
                     ) catch |err| {
                         try routing_budget.checkpoint();
+                        if (err == error.Forbidden) return err;
                         if (err == error.Canceled or err == error.Cancelled) return error.Canceled;
                         if (isCatalogRoutingTimeout(err)) {
                             last_err = error.CatalogRoutingSnapshotTimeout;
@@ -79021,6 +79034,104 @@ fn consumerTests() type {
             try std.testing.expect(fixture.timeout_ms.? > 0 and fixture.timeout_ms.? <= 500);
             try std.testing.expectEqual(@as(usize, 1), fixture.calls);
             try std.testing.expectEqual(@as(u64, 8), result.status.metadata_epoch);
+        }
+
+        test "remote metadata deadline cannot turn a refused snapshot into a peer retry" {
+            const Fake = struct {
+                const Http = antfly.common.http;
+                status: u16,
+                legacy: bool = false,
+                grant_head: bool = false,
+                probes: usize = 0,
+                refusals: usize = 0,
+
+                fn execute(raw: *anyopaque, a: std.mem.Allocator, req: Http.HttpRequest) !Http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (self.grant_head and std.mem.endsWith(u8, req.uri, @import("../metadata/http_routes.zig").Routes.head)) {
+                        return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(a, RemoteMetadataSource.snapshotHead(&SnapshotDeadlineTest.snapshot(8)), .{}) };
+                    }
+                    if (self.legacy and std.mem.endsWith(u8, req.uri, @import("../metadata/snapshot_transfer.zig").path)) {
+                        self.probes += 1;
+                        return .{ .status = 404 };
+                    }
+                    self.refusals += 1;
+                    return .{ .status = self.status };
+                }
+            };
+            for ([_]u16{ 401, 403 }) |status| {
+                var fake = Fake{ .status = status };
+                var source = try RemoteMetadataSource.initWithRequestExecutors(std.testing.allocator, &.{ "http://one.invalid", "http://two.invalid" }, &.{.{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } }}, std.testing.io);
+                defer source.deinit();
+                try std.testing.expectError(error.Forbidden, source.fetchRemoteHead(null));
+                try std.testing.expectEqual(@as(usize, 1), fake.refusals);
+                fake.grant_head = true;
+                const head = RemoteMetadataSource.snapshotHead(&SnapshotDeadlineTest.snapshot(8));
+                for (std.enums.values(RemoteMetadataSource.ControlView)) |view| {
+                    fake.refusals = 0;
+                    try std.testing.expectError(error.Forbidden, source.fetchSnapshotRemoteViewWithBudget(head, null, view));
+                    try std.testing.expectEqual(@as(usize, 1), fake.refusals);
+                }
+                fake.refusals = 0;
+                const budget = source.catalogSource().budget(source.awakeNs() + std.time.ns_per_s);
+                try std.testing.expectError(error.Forbidden, RemoteMetadataSource.remoteTableRoutingWithBudget(&source, "docs", budget, false));
+                try std.testing.expectEqual(@as(usize, 1), fake.refusals);
+                for ([_]bool{ false, true }) |legacy| {
+                    fake = .{ .status = status, .grant_head = true, .legacy = legacy };
+                    try std.testing.expectError(error.Forbidden, RemoteMetadataSource.remoteLinearizableSnapshot(&source, .{}));
+                    try std.testing.expectEqual(@as(usize, 1), fake.refusals);
+                    try std.testing.expectError(error.Forbidden, RemoteMetadataSource.remoteAdminSnapshot(&source));
+                    try std.testing.expectEqual(@as(usize, 2), fake.refusals);
+                    try std.testing.expectEqual(@as(usize, if (legacy) 2 else 0), fake.probes);
+                    try std.testing.expect(source.cached_snapshot == null and source.diagnostic_snapshot == null);
+                }
+            }
+        }
+
+        test "remote metadata deadline preserves Raft snapshot policy refusals and remaining budget" {
+            const Policy = antfly.metadata_api.RaftSnapshotPolicy;
+            const routes = @import("../metadata/http_routes.zig");
+            const Probe = struct {
+                clock: *SnapshotDeadlineTest.VoprIo,
+                first: u16,
+                calls: usize = 0,
+
+                fn execute(raw: *anyopaque, a: std.mem.Allocator, req: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.internal_raft_snapshot_policy));
+                    // Two peers share 100 ms. The first attempt costs 10 ms.
+                    const expected: u32 = if (self.calls == 0) 50 else 90;
+                    try std.testing.expectEqual(@as(?u32, expected), req.timeout_ms);
+                    try std.testing.expectEqual(expected, try std.fmt.parseUnsigned(u32, req.header(routes.routing_remaining_ms_header).?, 10));
+                    self.calls += 1;
+                    if (self.calls == 1) {
+                        try self.clock.advance(10 * std.time.ns_per_ms);
+                        return .{ .status = self.first };
+                    }
+                    if (self.first == 404) return .{ .status = 405 };
+                    const decision = Policy{ .metadata_group_id = 9, .metadata_incarnation = @splat('1'), .group_id = 77, .table_id = 12, .format = .managed };
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(a, decision, .{}) };
+                }
+            };
+            for ([_]u64{ 2, 62 }) |seconds| {
+                var caller = try SnapshotDeadlineTest.VoprIo.init(.{ .monotonic_ns = 32 * std.time.ns_per_s });
+                defer caller.deinit();
+                const budget = antfly.public_api.table_catalog.RoutingBudget.initIo(32 * std.time.ns_per_s + 100 * std.time.ns_per_ms, caller.io());
+                for ([_]u16{ 401, 403, 404, 503 }) |status| {
+                    var clock = try SnapshotDeadlineTest.VoprIo.init(.{ .monotonic_ns = @intCast(seconds * std.time.ns_per_s) });
+                    defer clock.deinit();
+                    var probe: Probe = .{ .clock = &clock, .first = status };
+                    var source = try RemoteMetadataSource.initWithRequestExecutors(std.testing.allocator, &.{ "http://one.invalid", "http://two.invalid" }, &.{.{ .ptr = &probe, .vtable = &.{ .execute = Probe.execute } }}, clock.io());
+                    defer source.deinit();
+                    const result = RemoteMetadataSource.remoteAdmission(Policy, &source, @as(u64, 77), budget);
+                    switch (status) {
+                        401, 403 => try std.testing.expectError(error.Forbidden, result),
+                        404 => try std.testing.expectError(error.UnsupportedOperation, result),
+                        503 => try std.testing.expect((try result).format == .managed),
+                        else => unreachable,
+                    }
+                    try std.testing.expectEqual(@as(usize, if (status == 401 or status == 403) 1 else 2), probe.calls);
+                }
+            }
         }
 
         test "remote metadata deadline expires in the caller clock during the response" {
