@@ -1479,35 +1479,6 @@ fn resumeIdentifiedGraph(source: *Registry, a: A, request: registry.GraphRequest
     return try identifiedGraphOutcome(recovered.decision.?, recovered.participants.len);
 }
 
-fn claimIdentifiedGraph(server: *http.ApiHttpServer, a: A, table: []const u8, batch: local.storage_db_types.BatchRequest, request: registry.GraphRequest, context: local.api_operation.RequestContext) !struct { outcome: @import("../../graph_request_claim.zig").Claim, table_id: u64 } {
-    const catalog_mod = @import("../../table_catalog.zig");
-    const router_mod = @import("../../table_router.zig");
-    const catalog = server.catalogSource();
-    const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
-    var routing = (try catalog_mod.authoritativeTableRoutingSnapshot(a, catalog, table, deadline)) orelse return error.TopologyChanged;
-    defer routing.deinit(a);
-    const range = for (routing.ranges) |candidate| {
-        if (candidate.group_id == request.shard_group) break candidate;
-    } else return error.TopologyChanged;
-    const fence = routing.fenceForRoute(routing.routeForRange(range));
-    var fallback = router_mod.CatalogBackedGroupRouter.init(catalog, server.localSessionNodeId());
-    const router = (server.cfg.session_router orelse fallback.router()).withBudget(.{
-        .clock = catalog.budget(deadline),
-        .cancellation = context.cancellation,
-    });
-    var destination = (try router_mod.resolveCapturedGroupRoute(a, catalog, router, fence, .prefer_leader)) orelse return error.PreDispatchDecisionAdmissionUnavailable;
-    defer destination.deinit(a);
-    const outcome = switch (destination) {
-        .local => try (server.cfg.graph_request_claim orelse return error.IdentifiedBatchUnsupported).claim(a, fence, table, batch, request.request_id, context),
-        .remote => |remote| claim: {
-            var client = @import("../../http_client.zig").ApiHttpClient.init(a, server.cfg.session_executor orelse return error.HttpExecutorUnavailable);
-            _ = client.withInternalServiceAuth(server.cfg.internal_service_secret, server.cfg.internal_service_issuer);
-            break :claim try client.claimGraphRequest(remote.base_uri, fence, table, batch, request.request_id, context);
-        },
-    };
-    return .{ .outcome = outcome, .table_id = fence.table_id };
-}
-
 /// The catalog compares the exact shard and table under its writer and
 /// arbitrates the rejection against any concurrently admitted coordinator.
 fn rejectUnadmittedGraph(source: *Registry, a: A, table: []const u8, table_id: u64, request: registry.GraphRequest) !?distributed.CommitOutcome {
@@ -1603,6 +1574,7 @@ pub fn recoverIdentifiedMutation(
 /// Commit an already authorized public mutation through the DAG authority.
 pub fn commitGraphMutation(
     server: *http.ApiHttpServer,
+    writer: local.api_local_table_writes.TableWriteSource,
     a: A,
     user: ?http.AuthenticatedIdentity,
     context: local.api_operation.RequestContext,
@@ -1624,11 +1596,11 @@ pub fn commitGraphMutation(
         id = request.operationId();
         const cut = try source.snapshot(scratch, .{ .graph_request = id });
         if (try resumeIdentifiedGraph(&source, scratch, request, cut)) |outcome| return outcome;
-        const claim = claimIdentifiedGraph(server, scratch, tables[0].table_name, batch, request, context) catch |err| return switch (err) {
+        const claim = (writer.orderIdentified(scratch, tables, context, .reserve_graph) catch |err| return switch (err) {
             error.RaftBatchWriteOutcomeUnknown => error.CommitDecisionUnknown,
             else => err,
-        };
-        switch (claim.outcome) {
+        }) orelse return error.IdentifiedBatchUnsupported;
+        switch (claim.claim) {
             .ordinary_applied => return .{ .committed = .{ .participant_count = 1 } },
             .graph_reserved => claimed_table = claim.table_id,
         }

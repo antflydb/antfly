@@ -5805,7 +5805,12 @@ pub fn dataApplyStoreProjection(
                 return encodeRaftReturnProjectionFailure(alloc, out_result, err);
             const receipt = found orelse return .ok;
             defer receipt.deinit(alloc);
-            const value: data_raft_projection_wire.ReturnReceipt = .{ .index = receipt.index, .outcome = receipt.outcome()[0..4].* };
+            const value: data_raft_projection_wire.ReturnReceipt = .{
+                .index = receipt.index,
+                .outcome = receipt.outcome()[0..4].*,
+                .fingerprint = receipt.fingerprint,
+            };
+            if (lookup.match == .history) break :blk alloc.dupe(u8, &value.encodeHistory()) catch return .out_of_memory;
             break :blk alloc.dupe(u8, &value.encode()) catch return .out_of_memory;
         },
         .quepaxa_work_assignment => blk: {

@@ -2180,6 +2180,30 @@ const GraphClaim = struct {
     }
 };
 
+const mutation = local.storage_db_types.mutation_admission;
+
+/// Derived once from the original packet. Never recompute this identity
+/// from a frozen transform or from a retry against another schema.
+pub const Identified = struct {
+    submission: *mutation.Submission,
+    receipt: local.storage_db_types.ClientReceipt,
+
+    pub fn bind(a: std.mem.Allocator, group: u64, table: []const u8, rows: Request, submission: *mutation.Submission) !Identified {
+        if (submission.result != null or rows.sync_level != .write or !rows.hasOnlyOrdinaryDocumentEffects())
+            return error.IdentifiedBatchUnsupported;
+        const canonical = try control_batch.encodeIdentifiedRows(a, table, rows);
+        defer a.free(canonical);
+        return .{
+            .submission = submission,
+            .receipt = try local.storage_db_types.ClientReceipt.init(table, group, submission.id, mutation.fingerprintOf(canonical)),
+        };
+    }
+
+    pub fn needsRows(self: Identified, history: mutation.History) bool {
+        return history == .absent and self.submission.intent == .rows;
+    }
+};
+
 pub const ClientProposal = union(enum) {
     replay: local.storage_db_types.mutation_admission.Claim,
     command: []u8,
@@ -2199,20 +2223,17 @@ pub fn proposeIdentified(
     rows: Request,
     id: u128,
     fingerprint: request_identity.Digest,
-    graph: bool,
-    constraints: local.storage_db_types.mutation_admission.Constraints,
+    intent: mutation.Intent,
 ) !ClientProposal {
     try admitMutation(target, before, probe, now, last_index, clock);
-    const policy = local.storage_db_types.mutation_admission;
-    const result = policy.decide(fingerprint, probe.client_history, constraints);
-    if (try policy.recorded(result)) |prior| {
-        // A durable reservation without a graph decision can only be
-        // resolved by the original coordinator authority, never as rows.
-        if (!graph and prior == .graph_reserved) return error.IdentifiedGraphReservation;
+    // Both adapters validate new intent against authoritative routing
+    // under the owner gate. A replay always retains its original intent.
+    if (try mutation.recorded(mutation.decide(fingerprint, probe.client_history, .{}))) |prior|
         return .{ .replay = prior };
+    if (intent == .reserve_graph) {
+        if (probe.progress.seal != null) return error.TopologyChanged;
+        return .{ .command = try graphReservation(a, target, id, probe.progress.closed, fingerprint) };
     }
-    try policy.checkSelection(graph, constraints);
-    if (graph) return .{ .command = try graphReservation(a, target, id, probe.progress.closed, fingerprint) };
     const plain = try proposeRows(a, target, before, probe, now, clock, rows);
     defer a.free(plain);
     return .{ .command = try identifiedRows(a, id, fingerprint, plain) };
@@ -2601,26 +2622,31 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
         var rows = Request{ .timestamp_ns = 17, .writes = &.{.{ .key = "x", .value = "{}" }} };
         if (comptime @hasField(Request, "source_producer")) rows.source_producer = .ordinary;
         const fingerprint = request_identity.digest("increment");
-        const proposal = try proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, false, .{});
+        const proposal = try proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, .rows);
         defer a.free(proposal.command);
         var command = try decode(a, target, proposal.command);
         defer command.deinit(a);
         try std.testing.expectEqual(fingerprint, command.client_receipt.?.digest);
-        try std.testing.expectError(error.ReadUnavailable, proposeIdentified(a, target, proof, keyed, ready, 8, clock, rows, 42, fingerprint, false, .{}));
+        try std.testing.expectError(error.ReadUnavailable, proposeIdentified(a, target, proof, keyed, ready, 8, clock, rows, 42, fingerprint, .rows));
         var lost = ready;
         lost.local_leader = false;
-        if (proposeIdentified(a, target, proof, keyed, lost, 7, clock, rows, 42, fingerprint, false, .{})) |unexpected| {
+        if (proposeIdentified(a, target, proof, keyed, lost, 7, clock, rows, 42, fingerprint, .rows)) |unexpected| {
             if (unexpected == .command) a.free(unexpected.command);
             return error.TestUnexpectedResult;
         } else |err| try std.testing.expect(err == error.ReadUnavailable or err == error.NotLeader);
-        try std.testing.expectError(error.TopologyChanged, proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, false, .{ .graph = true }));
+        try std.testing.expectError(error.TopologyChanged, mutation.Intent.rows.validate(.{ .graph = true }));
+        const reservation = try proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, .reserve_graph);
+        defer a.free(reservation.command);
+        var reserved = try decode(a, target, reservation.command);
+        defer reserved.deinit(a);
+        try std.testing.expectEqual(request_identity.graphReservation(fingerprint), reserved.client_receipt.?.digest);
         keyed.client_history = .{ .committed = fingerprint };
-        try std.testing.expect((try proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, true, .{ .graph = true })).replay == .ordinary_applied);
+        try std.testing.expect((try proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, .reserve_graph)).replay == .ordinary_applied);
         keyed.client_history = .{ .committed = request_identity.graphReservation(fingerprint) };
-        try std.testing.expect((try proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, true, .{})).replay == .graph_reserved);
-        try std.testing.expectError(error.IdentifiedGraphReservation, proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, false, .{}));
-        try std.testing.expectError(error.ReadUnavailable, proposeIdentified(a, target, proof, keyed, ready, 8, clock, rows, 42, fingerprint, false, .{}));
-        try std.testing.expectError(error.RequestConflict, proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, @splat(9), false, .{}));
+        try std.testing.expect((try proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, .reserve_graph)).replay == .graph_reserved);
+        try std.testing.expect((try proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, .rows)).replay == .graph_reserved);
+        try std.testing.expectError(error.ReadUnavailable, proposeIdentified(a, target, proof, keyed, ready, 8, clock, rows, 42, fingerprint, .rows));
+        try std.testing.expectError(error.RequestConflict, proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, @splat(9), .rows));
     }
     {
         var digest: [32]u8 = undefined;

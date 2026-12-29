@@ -729,6 +729,15 @@ pub const TableWriteSource = struct {
             cancellation: db_mod.types.CancellationToken,
         ) anyerror!?void = null,
 
+        /// An exact shard can order the rows or reserve their identity for
+        /// a coordinator. Neither outcome may be inferred from HTTP success.
+        order_identified: ?*const fn (
+            *anyopaque,
+            std.mem.Allocator,
+            []const distributed_txn.TableCommitRequest,
+            operation.RequestContext,
+            db_mod.types.mutation_admission.Intent,
+        ) anyerror!?db_mod.types.mutation_admission.Applied = null,
         commit_identified_batch: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -1185,6 +1194,22 @@ pub const TableWriteSource = struct {
         if (context.batch_identity) |identity|
             return try self.commitIdentifiedBatch(alloc, tables, sync_level, cancellation, identity);
         return self.commitBatchWithCancellation(alloc, tables, sync_level, cancellation);
+    }
+
+    pub fn orderIdentified(
+        self: TableWriteSource,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        context: operation.RequestContext,
+        intent: db_mod.types.mutation_admission.Intent,
+    ) !?db_mod.types.mutation_admission.Applied {
+        const callback = self.vtable.order_identified orelse return null;
+        try context.ensureActive();
+        const identity = context.batch_identity orelse return error.InvalidRequestIdentity;
+        if (identity.windowed_incarnation != null or identity.receipt_only or identity.id == 0) return error.IdentifiedBatchUnsupported;
+        const producer = try self.transactionProducer(tables);
+        if (producer != .ordinary and producer != .unlabelled) return error.IdentifiedBatchUnsupported;
+        return BoundaryAbi.call("order_identified", self.boundary_dispatch, callback, .{ self.ptr, alloc, tables, context, intent });
     }
 
     pub fn commitIdentifiedBatch(

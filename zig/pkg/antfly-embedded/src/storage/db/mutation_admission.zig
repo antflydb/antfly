@@ -122,6 +122,61 @@ pub const History = union(enum) {
 /// constitutes a successful document mutation on its own.
 pub const Claim = enum { ordinary_applied, graph_reserved };
 
+/// The planner selects an intent. Only the applied outcome determines what
+/// the caller may report. In particular a reservation is never a row commit.
+pub const Intent = enum {
+    rows,
+    reserve_graph,
+
+    pub fn applied(self: Intent) Claim {
+        return switch (self) {
+            .rows => .ordinary_applied,
+            .reserve_graph => .graph_reserved,
+        };
+    }
+
+    pub fn validate(self: Intent, constraints: Constraints) !void {
+        switch (self) {
+            .rows => try requireOrdinary(constraints),
+            .reserve_graph => if (!constraints.graph) return error.GraphConstraintNotReady,
+        }
+    }
+};
+
+pub const Applied = struct {
+    claim: Claim,
+    table_id: u64,
+};
+
+/// Borrowed for one synchronous submission, including any forwarding hop.
+/// Keep this separate from persisted client identity and replicated bytes.
+/// A receipt can report the opposite of the requested intent after a schema
+/// change. No caller may infer an outcome from an attempted operation.
+pub const Submission = struct {
+    id: u128,
+    intent: Intent,
+    result: ?Claim = null,
+
+    pub fn completed(self: Submission) !Claim {
+        return self.result orelse error.RaftBatchWriteOutcomeUnknown;
+    }
+
+    pub fn requireRows(self: Submission) !void {
+        if (try self.completed() != .ordinary_applied) return error.TopologyChanged;
+    }
+};
+
+/// Both an applied quorum prefix and a handed-off prefix certify an exact
+/// command result. The digest must match before exposing a terminal error.
+/// Raw entries with no client digest have no authority over a logical retry.
+pub fn replayOutcome(fingerprint: Digest, original: ?Digest, outcome: anytype) !Claim {
+    const durable = original orelse return error.RequestConflict;
+    const claim = try recorded(decide(fingerprint, .{ .committed = durable }, .{})) orelse
+        return error.RaftBatchWriteOutcomeUnknown;
+    _ = try outcome.requireSuccess();
+    return claim;
+}
+
 pub const Decision = union(enum) {
     replay,
     conflict,
@@ -166,12 +221,6 @@ pub fn recorded(decision: Decision) !?Claim {
     };
 }
 
-pub fn checkSelection(graph_claim: bool, constraints: Constraints) !void {
-    if (graph_claim) {
-        if (!constraints.graph) return error.GraphConstraintNotReady;
-    } else try requireOrdinary(constraints);
-}
-
 pub fn requireOrdinary(constraints: Constraints) !void {
     if (plan(constraints) != .ordinary) return error.TopologyChanged;
 }
@@ -193,8 +242,8 @@ test "mutation admission preserves original outcomes across constraint and leade
     try expect(try recorded(decide(id, .{ .committed = id }, .{ .graph = true })) == .ordinary_applied);
     try expect(try recorded(decide(id, .{ .committed = graphReservation(id) }, .{})) == .graph_reserved);
     try std.testing.expectError(error.RequestConflict, recorded(.conflict));
-    try std.testing.expectError(error.GraphConstraintNotReady, checkSelection(true, .{}));
-    try std.testing.expectError(error.TopologyChanged, checkSelection(false, .{ .graph = true }));
+    try std.testing.expectError(error.GraphConstraintNotReady, Intent.reserve_graph.validate(.{}));
+    try std.testing.expectError(error.TopologyChanged, Intent.rows.validate(.{ .graph = true }));
     for ([_]Constraints{ .{ .graph = true }, .{ .participants = true }, .{ .source = true }, .{ .integrity = true } }) |constraints| {
         try expect(decide(id, .absent, constraints) == .coordinate);
         try expect(decide(id, .pending, constraints) == .retry);
@@ -212,4 +261,27 @@ test "mutation admission preserves original outcomes across constraint and leade
     }
     try expect(try History.decode(@splat(0)) == .pending);
     try std.testing.expectError(error.CorruptOutcomeMarker, History.decode(@splat(255)));
+}
+
+test "mutation admission binds replay to the recorded digest and applied result" {
+    const Outcome = struct {
+        rejected: bool = false,
+        pub fn requireSuccess(self: @This()) !void {
+            if (self.rejected) return error.VersionConflict;
+        }
+    };
+    const fp = fingerprintOf("increment");
+    const ok = Outcome{};
+    const rejected = Outcome{ .rejected = true };
+    var request = Submission{ .id = 7, .intent = .rows };
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, request.completed());
+    request.result = try replayOutcome(fp, graphReservation(fp), ok);
+    try std.testing.expectEqual(Claim.graph_reserved, try request.completed());
+    try std.testing.expectError(error.TopologyChanged, request.requireRows());
+    request.intent = .reserve_graph;
+    request.result = try replayOutcome(fp, fp, ok);
+    try request.requireRows();
+    try std.testing.expectError(error.RequestConflict, replayOutcome(fp, null, ok));
+    try std.testing.expectError(error.RequestConflict, replayOutcome(fp, fingerprintOf("different"), rejected));
+    try std.testing.expectError(error.VersionConflict, replayOutcome(fp, fp, rejected));
 }

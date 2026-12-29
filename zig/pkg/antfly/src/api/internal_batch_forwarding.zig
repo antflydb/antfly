@@ -44,7 +44,20 @@ pub const request_id_header = "X-Antfly-Raft-Request-Id";
 pub const request_scope_header = "X-Antfly-Request-Scope";
 pub const WindowedScope = @import("windowed_request_scope.zig").WindowedScope;
 
+pub const mutation = @import("antfly_local_sources").storage_db_types.mutation_admission;
+pub const intent_header = "X-Antfly-Mutation-Intent";
+pub const claim_header = "X-Antfly-Mutation-Claim";
+
+pub fn parseRequestId(encoded: []const u8) !u128 {
+    if (encoded.len != 32) return error.InvalidBatchRequest;
+    for (encoded) |byte| if (!std.ascii.isHex(byte)) return error.InvalidBatchRequest;
+    const id = std.fmt.parseInt(u128, encoded, 16) catch return error.InvalidBatchRequest;
+    if (id == 0) return error.InvalidBatchRequest;
+    return id;
+}
+
 pub const RequestIdentity = struct {
+    submission: ?*mutation.Submission = null,
     id: u128,
     windowed_scope: ?WindowedScope = null,
 };

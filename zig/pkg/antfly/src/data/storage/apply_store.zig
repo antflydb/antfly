@@ -1728,12 +1728,17 @@ pub const ApplyStore = struct {
             break :blk try return_receipts.decodeRaftRecord(&key, record, manifest.cut, through);
         };
         if (!original.matches(match)) return error.RequestConflict;
-        return .{ .index = original.index, .outcome_bytes = try alloc.dupe(u8, &original.outcome) };
+        return .{
+            .index = original.index,
+            .outcome_bytes = try alloc.dupe(u8, &original.outcome),
+            .fingerprint = original.request_digest,
+        };
     }
 
     pub const ReturnReceipt = struct {
         index: u64,
         outcome_bytes: []u8,
+        fingerprint: ?[32]u8,
 
         pub fn outcome(self: ReturnReceipt) []const u8 {
             return self.outcome_bytes;
@@ -5762,6 +5767,11 @@ test "data raft fresh return receipt survives reopen and cannot disappear from s
     try std.testing.expectEqual(entry.index, receipt.index);
     try std.testing.expectEqual(@as(?anyerror, error.IntentConflict), try @import("../../replication/return_outcome.zig").decode(receipt.outcome()));
     try std.testing.expectError(error.RequestConflict, store.raftReturnReceiptMatching(a, group, plan, id, .{ .logical = @splat(44) }));
+    const history = (try store.raftReturnReceiptMatching(a, group, plan, id, .history)).?;
+    defer history.deinit(a);
+    try std.testing.expectEqual(fingerprint, history.fingerprint.?);
+    try std.testing.expectEqual(entry.index, history.index);
+    try std.testing.expectEqualSlices(u8, receipt.outcome(), history.outcome());
 
     const shard = store.batchShard(group);
     const owner = (try store.readableGroupStoreLocked(shard, group)).?;

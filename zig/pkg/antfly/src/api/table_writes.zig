@@ -6336,7 +6336,7 @@ pub const ReplicatedBatcher = struct {
             []const u8,
             db_mod.types.BatchRequest,
             db_mod.types.CancellationToken,
-            u128,
+            *db_mod.types.mutation_admission.Submission,
         ) anyerror!void = null,
         /// Deliver ordered transaction evidence to a participant, including
         /// across disjoint voter sets. Unknown outcomes return to the caller
@@ -6423,18 +6423,37 @@ pub const ReplicatedBatcher = struct {
         cancellation: db_mod.types.CancellationToken,
         identity: @import("antfly_local_sources").api_operation.ShardWriteIdentity,
     ) !void {
+        const claim = try self.orderGroup(alloc, fence, table_name, req, cancellation, identity, .rows);
+        if (claim != .ordinary_applied) return error.TopologyChanged;
+    }
+
+    pub fn orderGroup(
+        self: ReplicatedBatcher,
+        alloc: std.mem.Allocator,
+        fence: metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        req: db_mod.types.BatchRequest,
+        cancellation: db_mod.types.CancellationToken,
+        identity: @import("antfly_local_sources").api_operation.ShardWriteIdentity,
+        intent: db_mod.types.mutation_admission.Intent,
+    ) !db_mod.types.mutation_admission.Claim {
         try fence.validate();
         if (identity.group != fence.route.group_id) return error.TopologyChanged;
+        if (identity.id == 0 or identity.receipt_only or req.sync_level != .write or !req.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
         if (identity.windowed_incarnation) |incarnation| {
+            if (intent != .rows) return error.IdentifiedBatchUnsupported;
             const fn_ptr = self.vtable.batch_group_windowed orelse return error.IdentifiedBatchUnsupported;
-            return BoundaryAbi.call("batch_group_windowed", self.boundary_dispatch, fn_ptr, .{
+            try BoundaryAbi.call("batch_group_windowed", self.boundary_dispatch, fn_ptr, .{
                 self.ptr, alloc, fence, table_name, req, cancellation, identity.id, incarnation,
             });
+            return .ordinary_applied;
         }
         const fn_ptr = self.vtable.batch_group_identified orelse return error.IdentifiedBatchUnsupported;
-        return BoundaryAbi.call("batch_group_identified", self.boundary_dispatch, fn_ptr, .{
-            self.ptr, alloc, fence, table_name, req, cancellation, identity.id,
+        var submission: db_mod.types.mutation_admission.Submission = .{ .id = identity.id, .intent = intent };
+        try BoundaryAbi.call("batch_group_identified", self.boundary_dispatch, fn_ptr, .{
+            self.ptr, alloc, fence, table_name, req, cancellation, &submission,
         });
+        return submission.completed();
     }
 
     pub fn batchGroupParticipant(
@@ -21253,6 +21272,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .commit_transaction_with_context = commitTransactionWithContext,
                 .commit_batch = commitBatch,
                 .commit_batch_with_cancellation = commitBatchWithCancellation,
+                .order_identified = orderIdentified,
                 .commit_identified_batch = commitIdentifiedBatch,
                 .commit_batch_with_context = commitBatchWithContext,
                 .commit_transaction_with_id = commitTransactionWithId,
@@ -23935,6 +23955,19 @@ pub const ProvisionedTableWriteSource = struct {
             error.IdentifiedBatchUnsupported;
     }
 
+    fn orderIdentified(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+        intent: db_mod.types.mutation_admission.Intent,
+    ) !?db_mod.types.mutation_admission.Applied {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        if (self.replicated_batcher == null) return null;
+        try enforceReplicationWriteGateOptional(self.replication_write_gate);
+        return try self.dispatchRoutedSingleGroup(alloc, tables, .write, context, intent) orelse error.IdentifiedBatchUnsupported;
+    }
+
     fn commitRoutedSingleGroupBatch(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -23942,11 +23975,32 @@ pub const ProvisionedTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         context: @import("antfly_local_sources").api_operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
-        const identity = context.batch_identity;
         if (tables.len == 0) return .{ .committed = .{ .participant_count = 0 } };
-        if (tables.len != 1) return null;
+        const applied = (self.dispatchRoutedSingleGroup(alloc, tables, sync_level, context, .rows) catch |err| switch (err) {
+            error.IntentConflict, error.VersionConflict => return .{ .conflict = boundConflict(tables[0], err) },
+            else => return err,
+        }) orelse return null;
+        if (applied.claim != .ordinary_applied) return error.TopologyChanged;
+        return .{ .committed = .{ .participant_count = @intFromBool(applied.table_id != 0) } };
+    }
+
+    fn dispatchRoutedSingleGroup(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+        intent: db_mod.types.mutation_admission.Intent,
+    ) !?db_mod.types.mutation_admission.Applied {
+        const identity = context.batch_identity;
+        const req = if (identity != null)
+            try @import("antfly_local_sources").api_local_table_writes.identifiedDocument(tables, sync_level)
+        else blk: {
+            if (intent != .rows) return error.InvalidRequestIdentity;
+            if (tables.len != 1 or requiresCoordinatedBatch(tables[0]) or tables[0].predicates.len != 0) return null;
+            break :blk routedDocumentBatch(tables[0], sync_level);
+        };
         const table_req = tables[0];
-        if (requiresCoordinatedBatch(table_req) or table_req.predicates.len != 0) return null;
 
         var budget = self.catalog.budget(null);
         const deadline = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
@@ -23989,23 +24043,21 @@ pub const ProvisionedTableWriteSource = struct {
         const route = selected_route orelse if (table_req.commit_requires == .direct_enrichments)
             routing.resolveRouteForKey("") orelse return error.NotFound
         else
-            return .{ .committed = .{ .participant_count = 0 } };
+            return .{ .claim = .ordinary_applied, .table_id = 0 };
 
         const batcher = self.replicated_batcher orelse return null;
-        const req = routedDocumentBatch(table_req, sync_level);
         context.ensureDeadlineActive() catch |err| return if (err == error.DeadlineExceeded) error.PreDecisionDeadlineExceeded else err;
         var fence = routing.fenceForRoute(route);
         fence.admission_deadline_ns = context.deadline_ns;
         fence.admission_deadline_io = context.deadline_io;
-        const result = if (identity) |identified|
-            batcher.batchGroupIdentified(alloc, fence, table_req.table_name, req, context.cancellation, identified)
-        else
-            batcher.batchGroupRoutedWithCancellation(alloc, fence, table_req.table_name, req, context.cancellation);
-        result catch |err| switch (err) {
-            error.IntentConflict, error.VersionConflict => return .{ .conflict = boundConflict(table_req, err) },
-            else => return err,
+        fence.admission_cancellation = context.cancellation;
+        const claim = if (identity) |identified|
+            try batcher.orderGroup(alloc, fence, table_req.table_name, req, context.cancellation, identified, intent)
+        else blk: {
+            try batcher.batchGroupRoutedWithCancellation(alloc, fence, table_req.table_name, req, context.cancellation);
+            break :blk db_mod.types.mutation_admission.Claim.ordinary_applied;
         };
-        return .{ .committed = .{ .participant_count = 1 } };
+        return .{ .claim = claim, .table_id = fence.table_id };
     }
 
     fn batchGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_mod.types.BatchRequest, route: metadata_api.CatalogRouteFence) !?void {

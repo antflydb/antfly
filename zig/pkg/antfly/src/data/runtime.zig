@@ -590,14 +590,10 @@ const DataRaftBatchRoute = struct {
     write_route_fence: ?antfly.metadata_api.CatalogRouteFence = null,
     /// Borrowed client identity. The receiving engine validates support for
     /// the identified batch before accepting it.
-    write_identity: ?struct {
-        id: u128,
-        canonical: []const u8,
-        receipt: antfly.db.types.ClientReceipt,
-        // Only the graph claim RPC can request a reservation. A follower
-        // cannot re-encode this as a normal forwarded document write.
-        claim: ?*antfly.db.types.mutation_admission.Claim = null,
-    } = null,
+    write_identity: ?@import("statement_entry.zig").Identified = null,
+    // Only a leader that checked the imported prefix may admit a fresh
+    // client command in this incarnation.
+    checked_return: ?u64 = null,
     /// Exact private bootstrap for an unpublished initial FK child. Only the
     /// metadata-authorized initial-child control path may supply this.
     initial_child_bootstrap: ?@import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap = null,
@@ -21252,8 +21248,6 @@ pub const DataServer = struct {
         api_server_cfg.native_history_publication = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyPublicationOperation } else null;
         api_server_cfg.native_history_roots = if (linked_storage and (self.data_raft != null or self.remote_metadata != null)) self.historyRootsSource() else null;
         api_server_cfg.backend_runtime = self.backend_runtime;
-        if (self.data_raft != null or self.quepaxa_shards != null)
-            api_server_cfg.graph_request_claim = .{ .ptr = self, .claim_fn = claimGraphRequest };
         if (self.quepaxa_shards != null or self.remote_metadata != null)
             api_server_cfg.windowed_batch_key_issuer = .{ .ptr = self, .issue_fn = issueQuePaxaWindowedKey };
         if (self.quepaxa_shards != null) {
@@ -21652,20 +21646,6 @@ pub const DataServer = struct {
         try context.ensureActive();
         if (host.workRoutingMount(group, request, work) == null) return error.GroupLeaderUnavailable;
         return work.encode();
-    }
-
-    fn claimGraphRequest(ptr: *anyopaque, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, req: antfly.db.types.BatchRequest, cancellation: antfly.db.types.CancellationToken, id: u128) !@import("../api/graph_request_claim.zig").Claim {
-        const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (self.hotStandbyWriteGate()) |gate| try gate.check();
-        if (self.quepaxa_shards) |shards| switch (shards.route(fence.route.group_id)) {
-            .mounted => |host| return host.claimGraphRequest(alloc, fence, table, req, cancellation, id),
-            .unavailable => return error.StorageReadTemporarilyUnavailable,
-            .raft => {},
-        };
-        if (fence.statement_timeline == null) return error.IdentifiedBatchUnsupported;
-        var outcome: antfly.db.types.mutation_admission.Claim = .graph_reserved;
-        try self.commitRoutedIdentifiedBatch(alloc, fence, table, req, cancellation, id, null, &outcome);
-        return outcome;
     }
 
     fn issueLocalQuePaxaWindowedKey(ptr: *anyopaque, group: u64, table: []const u8, context: antfly.public_api.operation.RequestContext) !antfly.public_api.operation.ShardWriteIdentity {
@@ -35132,7 +35112,7 @@ pub const DataServer = struct {
         table: []const u8,
         incoming: antfly.db.types.BatchRequest,
         cancellation: antfly.db.types.CancellationToken,
-        id: ?u128,
+        submission: ?*antfly.db.types.mutation_admission.Submission,
         authority: MountedAdmission,
     ) !void {
         // An inbox must first acquire destination work. All other context
@@ -35147,7 +35127,7 @@ pub const DataServer = struct {
         req.seed_report = null;
         if (req.transaction) |txn| {
             if (txn == .cleanup and authority != .recovery and
-                (authority != .forwarded_catalog or id != null or req.sync_level != .write)) return error.ShardWorkChanged;
+                (authority != .forwarded_catalog or submission != null or req.sync_level != .write)) return error.ShardWorkChanged;
         }
         if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
         try fence.validate();
@@ -35156,6 +35136,10 @@ pub const DataServer = struct {
         const timeline = fence.statement_timeline orelse return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const group = fence.route.group_id;
+        const client = if (submission) |operation|
+            try @import("statement_entry.zig").Identified.bind(alloc, group, table, req, operation)
+        else
+            null;
         const now = owner.catalog.budget(null).nowNs();
         const recovery = if (authority == .recovery) authority.recovery else null;
         const allowance = if (recovery) |operation| operation.deadline -| platform_time.monotonicNs() else 5 * std.time.ns_per_s;
@@ -35197,6 +35181,7 @@ pub const DataServer = struct {
             const admission = self.sampleStatementAdmission(alloc, group, table, candidate, desc, req, .{
                 .discovery = .catalog,
                 .decision_receipt = decision_receipt,
+                .write_identity = client,
                 .delivered_projection = delivered_projection,
                 .visibility_cancellation = cancellation,
                 .write_route_fence = candidate,
@@ -35238,12 +35223,13 @@ pub const DataServer = struct {
                 .descriptor = desc,
                 .fence = candidate,
                 .participant = participant,
+                .evidence = if (client) |key| .{ .client = key.receipt.key } else .decision,
                 .sql_predecessor = authority == .sql_predecessor,
                 .deadline_ns = budget.deadline,
                 .cancellation = cancellation,
             }, .{ .proof = input.before, .observed = .{ .progress = input.probe, .participant = input.participant } }, .{ .mutation = .{
                 .rows = req,
-                .request_id = id,
+                .client = client,
                 .decision = if (input.decision) |*plan| plan else null,
                 .clock = .{
                     .physical = proposal_time,
@@ -35418,10 +35404,10 @@ pub const DataServer = struct {
         table_name: []const u8,
         req: antfly.db.types.BatchRequest,
         cancellation: antfly.db.types.CancellationToken,
-        id: u128,
+        submission: *antfly.db.types.mutation_admission.Submission,
     ) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        return self.batchGroupWithIdentity(alloc, fence, table_name, req, cancellation, .{ .group = fence.route.group_id, .id = id });
+        return self.batchGroupWithIdentity(alloc, fence, table_name, req, cancellation, .{ .group = fence.route.group_id, .id = submission.id }, submission);
     }
 
     fn batchGroupWindowed(
@@ -35439,7 +35425,7 @@ pub const DataServer = struct {
             .group = fence.route.group_id,
             .id = id,
             .windowed_incarnation = incarnation,
-        });
+        }, null);
     }
 
     fn batchGroupWithIdentity(
@@ -35450,11 +35436,14 @@ pub const DataServer = struct {
         req: antfly.db.types.BatchRequest,
         cancellation: antfly.db.types.CancellationToken,
         identity: antfly.public_api.operation.ShardWriteIdentity,
+        submission: ?*antfly.db.types.mutation_admission.Submission,
     ) !void {
+        if (self.hotStandbyWriteGate()) |gate| try gate.check();
         if (fence.route.execution != .replicated) return error.IdentifiedBatchUnsupported;
         if (identity.group != fence.route.group_id) return error.TopologyChanged;
         const transport_identity: antfly.public_api.internal_batch_forwarding.RequestIdentity = .{
             .id = identity.id,
+            .submission = submission,
             .windowed_scope = if (identity.windowed_incarnation) |incarnation| .{
                 .group = identity.group,
                 .incarnation = incarnation,
@@ -35464,9 +35453,9 @@ pub const DataServer = struct {
             .mounted => |table_host| {
                 if (fence.statement_timeline != null) {
                     if (identity.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
-                    return @import("statement_recovery.zig").mountedDelivery(self.submitMountedStatementBatch(table_host, alloc, fence, table_name, req, cancellation, identity.id, .ordinary));
+                    return @import("statement_recovery.zig").mountedDelivery(self.submitMountedStatementBatch(table_host, alloc, fence, table_name, req, cancellation, submission orelse return error.InvalidRequestIdentity, .ordinary));
                 }
-                table_host.batchRoutedIdentity(alloc, fence, table_name, req, cancellation, identity) catch |err| switch (err) {
+                table_host.batchRoutedIdentity(alloc, fence, table_name, req, cancellation, identity, submission) catch |err| switch (err) {
                     error.TopologyChanged, error.StorageReadTemporarilyUnavailable, error.PreDispatchDecisionAdmissionUnavailable => {
                         if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, transport_identity, .placement)) return;
                         return err;
@@ -35485,19 +35474,7 @@ pub const DataServer = struct {
             if (try self.forwardQuePaxaPlacementBatch(alloc, fence, table_name, req, cancellation, transport_identity, .placement)) return;
             return error.StorageReadTemporarilyUnavailable;
         }
-        return self.commitNativeReturnBatch(alloc, fence, table_name, req, cancellation, identity.id);
-    }
-
-    pub fn commitNativeReturnBatch(
-        self: *DataServer,
-        alloc: std.mem.Allocator,
-        fence: antfly.metadata_api.CatalogRouteFence,
-        table_name: []const u8,
-        req: antfly.db.types.BatchRequest,
-        cancellation: antfly.db.types.CancellationToken,
-        id: u128,
-    ) !void {
-        return self.commitRoutedIdentifiedBatch(alloc, fence, table_name, req, cancellation, id, null, null);
+        return self.commitRoutedIdentifiedBatch(alloc, fence, table_name, req, cancellation, submission orelse return error.InvalidRequestIdentity, null);
     }
 
     fn commitRoutedIdentifiedBatch(
@@ -35507,34 +35484,31 @@ pub const DataServer = struct {
         table_name: []const u8,
         req: antfly.db.types.BatchRequest,
         cancellation: antfly.db.types.CancellationToken,
-        id: u128,
+        submission: *antfly.db.types.mutation_admission.Submission,
         hop: ?antfly.public_api.internal_batch_forwarding.Context,
-        claim: ?*antfly.db.types.mutation_admission.Claim,
     ) !void {
-        if (fence.route.execution != .replicated or req.sync_level != .write or id == 0) return error.IdentifiedBatchUnsupported;
+        if (fence.route.execution != .replicated or fence.protocol == antfly.metadata_api.CatalogRouteFence.decision_protocol)
+            return error.IdentifiedBatchUnsupported;
         const raft = self.data_raft orelse return error.IdentifiedBatchUnsupported;
-        const provider = raft.host.owned_wal_replica_provider;
-        if (claim != null and (hop != null or fence.statement_timeline == null)) return error.InvalidBatchRequest;
         const group = fence.route.group_id;
-        if (self.quepaxa_shards) |shards| {
-            if (shards.route(group) != .raft) return error.TopologyChanged;
-        }
-        const canonical = try data_raft_batch.encodeIdentifiedRows(alloc, table_name, req);
-        defer alloc.free(canonical);
+        if (self.quepaxa_shards) |shards| if (shards.route(group) != .raft) return error.TopologyChanged;
+        var rows = req;
+        rows.seed_report = null;
+        const client = try @import("statement_entry.zig").Identified.bind(alloc, group, table_name, rows, submission);
 
         const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
         const input_deadline = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io });
         const hop_budget_ns = if (hop) |received| dataRaftForwardedLeaderWaitNs(received) else data_raft_batch_leader_wait_ns;
         if (hop_budget_ns == 0) return error.LeaderUnavailable;
         const deadline = @min(input_deadline orelse std.math.maxInt(u64), clock.nowNs() +| hop_budget_ns);
-        // Returned queues can carry pre-handoff requests that predate
-        // statement receipts. Only that adapter needs the handoff ledger.
-        if (fence.statement_timeline == null) {
-            const catalog_now = self.write_source.catalog.budget(null).nowNs();
-            const admission_deadline = catalog_now +| (deadline -| clock.nowNs());
+        // A signed handoff imports an immutable prefix. Look it up once under
+        // current catalog and leader authority, before preparing postimages.
+        // The normal proposal path verifies this same mount before submission.
+        var checked_return: ?u64 = null;
+        if (raft.host.owned_wal_replica_provider) |wal| if (wal.hasNativeReturn(group)) {
+            const admission_deadline = self.write_source.catalog.budget(null).nowNs() +| (deadline -| clock.nowNs());
             var admission = try self.write_source.acquireProposalAdmission(alloc, table_name, fence, admission_deadline, cancellation, .ordinary);
             defer admission.deinit();
-
             while (!self.data_raft_mutex.tryLock()) {
                 try cancellation.check();
                 try fence.admission_cancellation.check();
@@ -35545,26 +35519,17 @@ pub const DataServer = struct {
             try cancellation.check();
             try fence.admission_cancellation.check();
             if (clock.nowNs() >= deadline) return error.LeaderUnavailable;
-            const local_raft = raft.host.http_host.host;
-            if (local_raft.hasReplica(group)) {
-                const wal = provider orelse return error.IdentifiedBatchUnsupported;
-                if (!wal.hasNativeReturn(group)) return error.IdentifiedBatchUnsupported;
-            }
-            if (local_raft.isLocalLeader(group)) {
-                if (try local_raft.replayReturnedRequest(group, id, canonical)) |receipt| {
-                    _ = try receipt.requireSuccess();
+            const host = raft.host.http_host.host;
+            if (host.isLocalLeader(group)) {
+                if (try host.lookupReturnedRequest(group, submission.id)) |record| {
+                    submission.result = try antfly.db.types.mutation_admission.replayOutcome(client.receipt.digest, record.fingerprint, record.outcome);
                     return;
                 }
-                const wal = provider orelse return error.IdentifiedBatchUnsupported;
                 if (!wal.supportsNativeReturnIdentifiedRows(group)) return error.IdentifiedBatchUnsupported;
-            } else if (hop != null or self.api_server_cfg.internal_service_secret == null) {
-                return error.LeaderUnavailable;
+                checked_return = host.runtime_host.group_incarnations.get(group) orelse return error.TopologyChanged;
             }
-        }
-
-        var rows = req;
-        rows.seed_report = null;
-        if (!rows.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+        };
+        if (fence.statement_timeline == null and submission.intent != .rows) return error.IdentifiedBatchUnsupported;
         // A Raft receiver must lead locally. A source without a local
         // replica can use placement discovery to reach either engine.
         // Receiving peers do not campaign or relay identified batches.
@@ -35575,17 +35540,13 @@ pub const DataServer = struct {
             .discovery = if (hop == null) .catalog else .cached,
             .received_forwarded_request = hop != null,
             .campaign_allowed = false,
-            .allow_remote_forward = claim == null and hop == null and self.api_server_cfg.internal_service_secret != null,
-            .fail_on_remote_leader = claim != null or hop != null or self.api_server_cfg.internal_service_secret == null,
+            .allow_remote_forward = hop == null and self.api_server_cfg.internal_service_secret != null,
+            .fail_on_remote_leader = hop != null or self.api_server_cfg.internal_service_secret == null,
             .cancellation = if (forwarded_cancellation.ptr != null) &signal else null,
             .visibility_cancellation = cancellation,
             .write_route_fence = fence,
-            .write_identity = .{
-                .id = id,
-                .canonical = canonical,
-                .receipt = try antfly.db.types.ClientReceipt.init(table_name, group, id, antfly.db.types.mutation_admission.fingerprintOf(canonical)),
-                .claim = claim,
-            },
+            .write_identity = client,
+            .checked_return = checked_return,
         }) catch |err| switch (err) {
             error.NotLeader => return error.LeaderUnavailable,
             else => return err,
@@ -36252,8 +36213,8 @@ pub const DataServer = struct {
                 if (authority == .catalog and authority.catalog.statement_timeline != null) {
                     const statement_fence = try Mounted.forwardedFence(authority, group_id, req, forwarding, bounded);
                     if (request.batch_identity) |key| if (key.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
-                    const id = if (request.batch_identity) |identity| identity.id else null;
-                    return Mounted.forwardedResult(self.submitMountedStatementBatch(table_host, alloc, statement_fence, table_name, req, request.cancellation, id, .forwarded_catalog));
+                    if (request.batch_identity != null and request.batch_submission == null) return error.InvalidRequestIdentity;
+                    return Mounted.forwardedResult(self.submitMountedStatementBatch(table_host, alloc, statement_fence, table_name, req, request.cancellation, request.batch_submission, .forwarded_catalog));
                 }
                 if (authority == .transaction and req.transaction != null and request.batch_identity == null and req.restore_staging_scope == null) {
                     // The authenticated private 2PC lane may arrive without a
@@ -36315,7 +36276,7 @@ pub const DataServer = struct {
                 else => return error.IdentifiedBatchUnsupported,
             };
             if (identity.group != group_id or fence.route.group_id != group_id) return error.TopologyChanged;
-            try self.commitRoutedIdentifiedBatch(alloc, fence, table_name, req, request.cancellation, identity.id, forwarding, null);
+            try self.commitRoutedIdentifiedBatch(alloc, fence, table_name, req, request.cancellation, request.batch_submission orelse return error.InvalidRequestIdentity, forwarding);
             return {};
         }
         if (req.sql_lock) |command| {
@@ -39647,7 +39608,7 @@ pub const DataServer = struct {
                     if (seed_preparation == null) {
                         if (proposal_fence != null and proposal_fence.?.statement_timeline != null and
                             requirements.needsStatementPacket(req)) seeds.packet_required = true;
-                        seed_preparation = (route.write_identity == null or route.write_identity.?.claim == null) and seeds.allowed and switch (requirements.seed_preparation) {
+                        seed_preparation = (route.write_identity == null or route.write_identity.?.submission.intent == .rows) and seeds.allowed and switch (requirements.seed_preparation) {
                             .none => false,
                             .explicit, .vote => true,
                             .check_mappings => seeds.packet_required or seedMappingsSignal(self, group_id, table_name),
@@ -40041,7 +40002,8 @@ pub const DataServer = struct {
                             // Physical admission and original ownership are
                             // required for every request. Only new rows need
                             // preflight against current source/index policy.
-                            if (write.probe.client_history == .absent and client.claim == null and !constraints.coordinated()) {
+                            if (write.probe.client_history == .absent) try client.submission.intent.validate(constraints);
+                            if (client.needsRows(write.probe.client_history)) {
                                 var admission_context = completion_context;
                                 if (route.cancellation) |signal| admission_context.cancellation = signal.token();
                                 const owners = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
@@ -40129,22 +40091,16 @@ pub const DataServer = struct {
                         if ((req.sql_lock != null or source_permit != null) and (sql_authorization_term != status.hard.current_term or
                             sql_authorization_epoch != raft.host.http_host.host.runtime_host.group_incarnations.get(group_id))) continue;
                         if (self.dataRaftMonotonicNs() >= deadline_ns) return error.DeadlineExceeded;
-                        if (route.write_identity) |identity| {
+                        if (route.write_identity != null) {
                             try route.visibility_cancellation.check();
                             try ensureDataRaftBatchRouteActive(route);
-                            if (self.quepaxa_shards) |shards| {
-                                if (shards.route(group_id) != .raft) return error.TopologyChanged;
-                            }
+                            if (self.quepaxa_shards) |shards| if (shards.route(group_id) != .raft) return error.TopologyChanged;
                             const provider = raft.host.owned_wal_replica_provider;
                             if (provider != null and provider.?.hasNativeReturn(group_id)) {
-                                if (try raft.host.http_host.host.replayReturnedRequest(group_id, identity.id, identity.canonical)) |replayed| {
-                                    _ = try replayed.requireSuccess();
-                                    if (identity.claim) |out| out.* = .ordinary_applied;
-                                    return;
-                                }
-                            }
-                            if (stamped == null and (provider == null or !provider.?.supportsNativeReturnIdentifiedRows(group_id)))
-                                return error.IdentifiedBatchUnsupported;
+                                const epoch = route.checked_return orelse return error.TopologyChanged;
+                                if (raft.host.http_host.host.runtime_host.group_incarnations.get(group_id) != epoch)
+                                    return error.TopologyChanged;
+                            } else if (stamped == null) return error.IdentifiedBatchUnsupported;
                         }
                         // A change to any applying voter or learner invalidates
                         // the attempt before a protocol barrier or control append.
@@ -40298,11 +40254,11 @@ pub const DataServer = struct {
                                 .history_commit_ns = if (@import("history_clock_entry.zig").eligible(proposal_req)) std.math.cast(i64, proposal_time) orelse return error.InvalidBatchRequest else null,
                             };
                             const bytes = (if (route.write_identity) |client| identified: {
-                                const selection = commands.proposeIdentified(alloc, target, input.before, input.probe, current, status.last_index, row_clock, proposal_req, client.id, client.receipt.digest, client.claim != null, client_constraints orelse return error.TopologyChanged) catch |err| break :identified err;
+                                const selection = commands.proposeIdentified(alloc, target, input.before, input.probe, current, status.last_index, row_clock, proposal_req, client.submission.id, client.receipt.digest, client.submission.intent) catch |err| break :identified err;
                                 switch (selection) {
                                     .command => |command| break :identified command,
                                     .replay => |result| {
-                                        if (client.claim) |out| out.* = result;
+                                        client.submission.result = result;
                                         return;
                                     },
                                 }
@@ -40339,15 +40295,16 @@ pub const DataServer = struct {
                                 !before.matches(self.encodingPositionLocked(group_id, protocol_activation_entry.?))) continue :proposal_attempt;
                         }
                         if (route.row_dispatch) |state| state.* = .submitted;
-                        const receipt = if (if (stamped == null) route.write_identity else null) |identity| identified: {
+                        const receipt = if (if (stamped == null or route.checked_return != null) route.write_identity else null) |identity| identified: {
                             const requests = @import("../replication/request_identity.zig");
-                            const wire = try requests.RaftRequest.encode(alloc, identity.id, requests.digest(identity.canonical), encoded);
-                            defer alloc.free(wire);
+                            const id = identity.submission.id;
+                            const wire = if (stamped == null) try requests.RaftRequest.encode(alloc, id, identity.receipt.digest, encoded) else null;
+                            defer if (wire) |bytes| alloc.free(bytes);
                             try route.visibility_cancellation.check();
                             try ensureDataRaftBatchRouteActive(route);
                             const result = raft.host.http_host.host.proposeIdentified(group_id, .{
-                                .request_id = identity.id,
-                                .bytes = wire,
+                                .request_id = id,
+                                .bytes = wire orelse encoded,
                             }) catch |err| switch (err) {
                                 error.ProposalNotAccepted => return error.RaftBatchWriteOutcomeUnknown,
                                 else => return err,
@@ -40356,6 +40313,7 @@ pub const DataServer = struct {
                                 .accepted => |value| break :identified value,
                                 .replayed => |value| {
                                     _ = try value.requireSuccess();
+                                    identity.submission.result = identity.submission.intent.applied();
                                     return;
                                 },
                             }
@@ -40488,6 +40446,7 @@ pub const DataServer = struct {
                     };
                     if (route.local_write) |observed| observed.result = result;
                     _ = try result.requireSuccess();
+                    if (route.write_identity) |identity| identity.submission.result = identity.submission.intent.applied();
                     if (stamped) |*write| if (write.decision) |*plan| {
                         if (write.participant) |*observed| confirmDecisionReceipt(route.decision_receipt, proposal_fence.?, proposal_req, observed, plan);
                     };
@@ -40611,7 +40570,7 @@ pub const DataServer = struct {
                                     .table_name = table_name,
                                 });
                                 if (route.row_dispatch) |state| state.* = .submitted;
-                                var response = client.fetchGroupBatchForwarded(
+                                var response = client.fetchGroupBatchWithIdentity(
                                     base_uri,
                                     group_id,
                                     table_name,
@@ -40620,7 +40579,7 @@ pub const DataServer = struct {
                                     forwarding,
                                     route.cancellation,
                                     encoded_route_fence,
-                                    if (route.write_identity) |identity| identity.id else null,
+                                    if (route.write_identity) |identity| .{ .id = identity.submission.id, .submission = identity.submission } else null,
                                 ) catch |err| {
                                     // The forwarding client requires an explicit not-proposed
                                     // marker before returning an owner admission refusal.
@@ -40987,7 +40946,7 @@ pub const DataServer = struct {
             deadline_ns,
             route,
             .{ .raft_placement = request_campaign_consumed },
-            if (route.write_identity) |identity| .{ .id = identity.id } else null,
+            if (route.write_identity) |identity| .{ .id = identity.submission.id, .submission = identity.submission } else null,
         );
     }
 
@@ -89975,7 +89934,8 @@ fn consumerTests() type {
             };
             const route: DataRaftBatchRoute = .{ .discovery = .catalog };
             try std.testing.expect(RaftEncodingPosition.eligible(req, route));
-            try std.testing.expect(!RaftEncodingPosition.eligible(req, .{ .discovery = .catalog, .write_identity = .{ .id = 5, .canonical = "row", .receipt = try antfly.db.types.ClientReceipt.init("docs", 1, 5, @splat(1)) } }));
+            var submission: antfly.db.types.mutation_admission.Submission = .{ .id = 5, .intent = .rows };
+            try std.testing.expect(!RaftEncodingPosition.eligible(req, .{ .discovery = .catalog, .write_identity = .{ .submission = &submission, .receipt = try antfly.db.types.ClientReceipt.init("docs", 1, 5, @splat(1)) } }));
             try std.testing.expect(!RaftEncodingPosition.eligible(req, .{ .discovery = .cached, .required_local_work = .{ .term = 7, .replica_epoch = 1 } }));
             req.activate_range_tracking = true;
             try std.testing.expect(!RaftEncodingPosition.eligible(req, route));

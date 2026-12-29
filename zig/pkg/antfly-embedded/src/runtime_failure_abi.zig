@@ -1192,7 +1192,7 @@ pub const Status = enum(u32) {
     timeline_dag_busy = 1237,
     timeline_dag_attempt_conflict = 1238,
     timeline_dag_invalid_mutation = 1239,
-    identified_graph_reservation = 1240,
+    // 1240 retired. An applied reservation is a successful typed receipt.
     identified_receipt_absent = 1241,
     sync_policy_unsatisfied = 1242,
     identified_batch_unsupported = 1243,

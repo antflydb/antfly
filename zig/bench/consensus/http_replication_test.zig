@@ -2087,6 +2087,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, crossed_req
     try electReturnedRaftLeader(&returned, 0);
     try expectReturnedRaftReplay(&returned[0], command, canonical);
     for (returned[1..]) |*voter| {
+        try std.testing.expectError(error.NotLeader, voter.managed.?.http_host.host.lookupReturnedRequest(group_id, 11));
         try std.testing.expectError(error.ProposalDropped, voter.managed.?.http_host.host.propose(group_id, command));
         try std.testing.expectError(error.NotLeader, voter.managed.?.http_host.host.proposeIdentified(group_id, .{
             .request_id = 11,
@@ -2297,6 +2298,10 @@ fn expectReturnedRaftReplay(voter: *ReturnedRaftVoter, command: []const u8, cano
     const before = try voter.durable().storage().lastIndex();
     const replay = try host.proposeIdentified(group_id, .{ .request_id = 11, .bytes = command });
     try std.testing.expectEqual(1, try replay.replayed.requireSuccess());
+    const record = (try host.lookupReturnedRequest(group_id, 11)) orelse return error.MissingReturnReceipt;
+    try std.testing.expectEqual(antfly.replication.request_identity.digest(canonical), record.fingerprint.?);
+    try std.testing.expectEqual(1, try record.outcome.requireSuccess());
+    try std.testing.expect((try host.lookupReturnedRequest(group_id, 99)) == null);
     const logical = (try host.replayReturnedRequest(group_id, 11, canonical)) orelse return error.MissingReturnReceipt;
     try std.testing.expectEqual(1, try logical.requireSuccess());
     try std.testing.expectError(error.RequestConflict, host.replayReturnedRequest(group_id, 11, command));

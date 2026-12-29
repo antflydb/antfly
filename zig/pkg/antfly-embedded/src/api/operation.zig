@@ -187,6 +187,9 @@ pub const RequestContext = struct {
     model_catalog_guard: ?[32]u8 = null,
     bound_catalog_incarnation: ?[16]u8 = null,
     batch_identity: ?ShardWriteIdentity = null,
+    /// Owned by the authenticated forwarding handler until synchronous
+    /// delivery returns. Never a user-provided or persisted authority.
+    batch_submission: ?*@import("../storage/db/types.zig").mutation_admission.Submission = null,
     batch_failure: ?*BatchFailure = null,
 
     /// Borrowed native admission observer; never decoded from request JSON.

@@ -22,7 +22,12 @@ const writes = @import("../common/replicated_write.zig");
 
 pub const Invocation = union(enum) {
     admitted: []const u8,
-    canonical: []const u8,
+    history,
+};
+
+pub const ReturnedRequest = struct {
+    fingerprint: ?request_identity.Digest,
+    outcome: writes.CommandResult,
 };
 
 /// Borrowed durable application verifier for an explicitly authorized shard.
@@ -35,7 +40,7 @@ pub const Application = struct {
 
     pub const VTable = struct {
         verify: *const fn (*anyopaque, u64, u64, [32]u8, u64) anyerror!void,
-        outcome: *const fn (*anyopaque, std.mem.Allocator, u64, [32]u8, u128, Invocation) anyerror!?writes.CommandResult,
+        lookup: *const fn (*anyopaque, std.mem.Allocator, u64, [32]u8, u128, Invocation) anyerror!?ReturnedRequest,
     };
 
     pub fn verifyRaftReturn(self: Application, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
@@ -118,11 +123,12 @@ pub const Guard = struct {
     }
 
     pub fn outcome(self: *const Guard, command: writes.Command) !?writes.CommandResult {
-        return self.lookup(command.request_id, .{ .admitted = command.bytes });
+        const record = (try self.lookup(command.request_id, .{ .admitted = command.bytes })) orelse return null;
+        return record.outcome;
     }
 
-    pub fn lookup(self: *const Guard, request_id: u128, invocation: Invocation) !?writes.CommandResult {
-        return self.application.vtable.outcome(self.application.ptr, self.alloc, self.group, self.plan, request_id, invocation);
+    pub fn lookup(self: *const Guard, request_id: u128, invocation: Invocation) !?ReturnedRequest {
+        return self.application.vtable.lookup(self.application.ptr, self.alloc, self.group, self.plan, request_id, invocation);
     }
 
     fn check(ptr: *anyopaque, context: raft.core.ProposalAdmission.Context) !void {
@@ -145,15 +151,21 @@ pub const Guard = struct {
                     return error.InvalidBatchRequest;
                 var rows = try @import("../data/raft_batch.zig").decodeReturnedRows(self.alloc, request.admitted);
                 defer rows.deinit(self.alloc);
-                if (try self.outcome(.{ .request_id = request.id, .bytes = entry.data }) != null)
-                    return error.ReturnRequestAlreadyApplied;
-                continue;
+            } else if (self.application.format == .native and context.request_id != null) {
+                // The owner checks the installed route, applied prefix and
+                // exact bytes of its statement permit below. An identity
+                // alone cannot authorize a stamped proposal.
+                if (!self.identified_rows or self.downstream == null) return error.IdentifiedBatchUnsupported;
+                const statements = @import("../data/statement_entry.zig");
+                if (entry.data.len > statements.max_bytes) return error.InvalidBatchRequest;
+                const statement = try request_identity.Statement.decode(entry.data) orelse return error.IdentifiedBatchUnsupported;
+                if (statement.id != context.request_id) return error.ReturnRequestIdentityRequired;
+                if (!statements.looksLikeEntry(entry.data)) return error.InvalidReplicatedBatch;
             }
             if (context.request_id) |id| {
                 if (context.proposed_entries.len != 1) return error.ReturnRequestIdentityRequired;
                 if (try self.outcome(.{ .request_id = id, .bytes = entry.data }) != null)
                     return error.ReturnRequestAlreadyApplied;
-                if (self.application.format == .native) return error.IdentifiedBatchUnsupported;
             } else {
                 if (self.application.format != .native or try request_identity.fromAdmitted(entry.data) != null)
                     return error.ReturnRequestIdentityRequired;
@@ -162,3 +174,97 @@ pub const Guard = struct {
         if (self.downstream) |next| try next.check(next.ptr, context);
     }
 };
+
+test "returned statements require a local matching identity, unused key and exact owner permit" {
+    const Fixture = struct {
+        permit: ?[]const u8 = null,
+        known: ?request_identity.Digest = null,
+
+        const Receipt = struct {
+            fingerprint: ?request_identity.Digest,
+            index: u64 = 3,
+
+            pub fn outcome(_: @This()) []const u8 {
+                return &.{ 0, 0, 0, 0 };
+            }
+
+            pub fn deinit(_: @This(), _: std.mem.Allocator) void {}
+        };
+
+        pub fn verifyNativeRaftReturn(_: *@This(), _: u64, _: u64, _: [32]u8, _: u64) !void {}
+
+        pub fn raftReturnReceiptMatching(self: *@This(), _: std.mem.Allocator, group: u64, plan: [32]u8, id: u128, match: @import("../storage/data_raft_projection_wire.zig").ReturnReceiptMatch) !?Receipt {
+            if (group != 2 or id != 11 or !std.mem.allEqual(u8, &plan, 8)) return error.ConflictingHandoff;
+            if (match == .encoded) return error.InvalidRequestIdentity;
+            const original = self.known orelse return null;
+            if (match == .logical and !std.mem.eql(u8, &original, &match.logical)) return error.RequestConflict;
+            return .{ .fingerprint = original };
+        }
+
+        fn admit(ptr: *anyopaque, context: raft.core.ProposalAdmission.Context) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try @import("../data/merge_membership_admission.zig").checkWithInstall(std.testing.allocator, .{
+                .applied_index = 3,
+                .statement_head = .{ .position = .{ .term = 1, .index = 3 }, .seal = null },
+            }, context, self.permit);
+        }
+    };
+    const a = std.testing.allocator;
+    const digest = request_identity.digest("ordinary request");
+    const bytes = try request_identity.Statement.encode(a, 11, digest, "{\"table\":\"docs\",\"batch\":null,\"statement_v1\":{}}");
+    defer a.free(bytes);
+    const entry: raft.core.Entry = .{ .index = 4, .data = bytes };
+    var context: raft.core.ProposalAdmission.Context = .{
+        .group_id = 2,
+        .conf_state = .{},
+        .applied_index = 3,
+        .pending_conf_index = 0,
+        .first_index = 4,
+        .retained_entries = &.{},
+        .proposed_entries = &.{entry},
+        .origin = .local,
+        .request_id = 11,
+    };
+    var fixture: Fixture = .{};
+    var guard: Guard = .{
+        .alloc = a,
+        .group = 2,
+        .plan = @splat(8),
+        .application = @import("../data/raft_return_writer.zig").nativeApplication(&fixture),
+        .downstream = null,
+        .identified_rows = true,
+    };
+    const hook = guard.admission();
+    try std.testing.expectError(error.IdentifiedBatchUnsupported, hook.check(hook.ptr, context));
+    guard.downstream = .{ .ptr = &fixture, .check = Fixture.admit };
+    try std.testing.expectError(error.MembershipChangeFenced, hook.check(hook.ptr, context));
+    fixture.permit = "unrelated command";
+    try std.testing.expectError(error.MembershipChangeFenced, hook.check(hook.ptr, context));
+    fixture.permit = bytes;
+    try hook.check(hook.ptr, context);
+    guard.identified_rows = false;
+    try std.testing.expectError(error.IdentifiedBatchUnsupported, hook.check(hook.ptr, context));
+    guard.identified_rows = true;
+    context.origin = .forwarded;
+    try std.testing.expectError(error.ReturnRequestIdentityRequired, hook.check(hook.ptr, context));
+    context.origin = .local;
+    context.request_id = null;
+    try std.testing.expectError(error.ReturnRequestIdentityRequired, hook.check(hook.ptr, context));
+    context.request_id = 12;
+    try std.testing.expectError(error.ReturnRequestIdentityRequired, hook.check(hook.ptr, context));
+    context.request_id = 11;
+    context.proposed_entries = &.{ entry, entry };
+    try std.testing.expectError(error.ReturnRequestIdentityRequired, hook.check(hook.ptr, context));
+    const unrelated = try request_identity.Statement.encode(a, 11, digest, "{\"table\":\"docs\",\"batch\":{}}");
+    defer a.free(unrelated);
+    context.proposed_entries = &.{.{ .data = unrelated }};
+    try std.testing.expectError(error.InvalidReplicatedBatch, hook.check(hook.ptr, context));
+    context.proposed_entries = &.{entry};
+    fixture.known = digest;
+    try std.testing.expectError(error.ReturnRequestAlreadyApplied, hook.check(hook.ptr, context));
+    fixture.known = request_identity.graphReservation(digest);
+    try std.testing.expectError(error.RequestConflict, hook.check(hook.ptr, context));
+    const record = (try guard.lookup(11, .history)) orelse return error.MissingReturnReceipt;
+    try std.testing.expectEqualDeep(fixture.known, record.fingerprint);
+    try std.testing.expectEqual(3, try record.outcome.requireSuccess());
+}

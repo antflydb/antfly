@@ -272,13 +272,21 @@ pub const RaftApplyStore = struct {
             .after_key = .fromSlice(&lookup),
         });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
-        const receipt = (try projection_wire.ReturnReceipt.decode(response.slice())) orelse return null;
-        return .{ .index = receipt.index, .outcome_bytes = try alloc.dupe(u8, &receipt.outcome) };
+        const receipt = (if (match == .history)
+            try projection_wire.ReturnReceipt.decodeHistory(response.slice())
+        else
+            try projection_wire.ReturnReceipt.decode(response.slice())) orelse return null;
+        return .{
+            .index = receipt.index,
+            .outcome_bytes = try alloc.dupe(u8, &receipt.outcome),
+            .fingerprint = receipt.fingerprint,
+        };
     }
 
     pub const ReturnReceipt = struct {
         index: u64,
         outcome_bytes: []u8,
+        fingerprint: ?[32]u8,
 
         pub fn outcome(self: ReturnReceipt) []const u8 {
             return self.outcome_bytes;

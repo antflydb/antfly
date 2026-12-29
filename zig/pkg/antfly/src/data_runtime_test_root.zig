@@ -1794,12 +1794,6 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
         _ = reads.withLocalReadSource(bound.owner.readSource());
         const http = app.public_api.http_server;
         const service_key = "quepaxa-multishard-internal-test-key";
-        const ClaimPort = struct {
-            fn claim(ptr: *anyopaque, alloc: std.mem.Allocator, fence: app.metadata_api.CatalogRouteFence, table_name: []const u8, req: app.db.types.BatchRequest, cancellation: app.db.types.CancellationToken, id: u128) !mounted.TableHost.GraphRequestClaim {
-                const shard_host: *mounted.TableHost = @ptrCast(@alignCast(ptr));
-                return shard_host.claimGraphRequest(alloc, fence, table_name, req, cancellation, id);
-            }
-        };
         const IssuePort = struct {
             fn issue(ptr: *anyopaque, group: u64, table: []const u8, request: app.public_api.operation.RequestContext) !app.public_api.operation.ShardWriteIdentity {
                 const shard_host: *mounted.TableHost = @ptrCast(@alignCast(ptr));
@@ -1811,7 +1805,6 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
             .routed_raft_batch_writer = table_host.forwardedWriter(),
             .internal_service_secret = service_key,
             .internal_service_issuer = "quepaxa-table-test",
-            .graph_request_claim = .{ .ptr = &table_host, .claim_fn = ClaimPort.claim },
             .windowed_batch_key_issuer = .{ .ptr = &table_host, .issue_fn = IssuePort.issue },
             .local_windowed_batch_key_issuer = .{ .ptr = &table_host, .issue_fn = IssuePort.issue },
         }, .{
@@ -2091,6 +2084,20 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
 
         const claim_fence = routing.fenceForRoute(routing.resolveRouteForKey("claimed").?);
         const ClaimChecks = struct {
+            fn submit(allocator: std.mem.Allocator, client: *app.public_api.ApiHttpClient, address: []const u8, fence: app.metadata_api.CatalogRouteFence, table: []const u8, req: app.db.types.BatchRequest, id: u128, intent: app.db.types.mutation_admission.Intent) !app.db.types.mutation_admission.Claim {
+                const fence_json = try std.json.Stringify.valueAlloc(allocator, fence, .{});
+                defer allocator.free(fence_json);
+                const body = try @import("antfly_local_sources").api_internal_batch.encodeRoutedBatchRequest(allocator, req);
+                defer allocator.free(body);
+                var order = app.db.types.mutation_admission.Submission{ .id = id, .intent = intent };
+                var response = try client.fetchGroupBatchWithIdentity(address, fence.route.group_id, table, body, 3000, .{
+                    .remaining_ms = 3000,
+                    .forwards_remaining = 0,
+                    .campaign_allowed = false,
+                }, null, fence_json, .{ .id = id, .submission = &order });
+                defer response.deinit(allocator);
+                return order.completed();
+            }
             fn run(mounted_host: *mounted.TableHost, alloc: std.mem.Allocator, client: *app.public_api.ApiHttpClient, address: []const u8, fence: app.metadata_api.CatalogRouteFence, table: *app.metadata.table_manager.TableRecord, replica_log: *Log, first: bool) !u64 {
                 const ordinary = app.db.types.BatchRequest{ .deletes = &.{"absent"}, .sync_level = .write };
                 const reserved_batch = app.db.types.BatchRequest{ .writes = &.{.{ .key = "claimed", .value = "{\"count\":41}" }}, .sync_level = .write };
@@ -2099,7 +2106,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 const before_claim = replica_log.committed;
                 if (first) {
                     try mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, ordinary_id);
-                    try std.testing.expectError(error.GraphConstraintNotReady, client.claimGraphRequest(address, fence, table.name, reserved_batch, reserved_id, .{}));
+                    try std.testing.expectError(error.GraphConstraintNotReady, submit(alloc, client, address, fence, table.name, reserved_batch, reserved_id, .reserve_graph));
                     try std.testing.expectEqual(before_claim + 1, replica_log.committed);
                     table.routing_has_dag = true;
                 }
@@ -2107,16 +2114,17 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 if (first) {
                     try mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, ordinary_id);
                     try std.testing.expectError(error.TopologyChanged, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
+                    try std.testing.expectEqual(.graph_reserved, try submit(alloc, client, address, fence, table.name, reserved_batch, reserved_id, .rows));
                 }
-                try std.testing.expectEqual(.ordinary_applied, try client.claimGraphRequest(address, fence, table.name, ordinary, ordinary_id, .{}));
+                try std.testing.expectEqual(.ordinary_applied, try submit(alloc, client, address, fence, table.name, ordinary, ordinary_id, .reserve_graph));
                 try std.testing.expectEqual(after_ordinary, replica_log.committed);
-                try std.testing.expectEqual(.graph_reserved, try client.claimGraphRequest(address, fence, table.name, reserved_batch, reserved_id, .{}));
+                try std.testing.expectEqual(.graph_reserved, try submit(alloc, client, address, fence, table.name, reserved_batch, reserved_id, .reserve_graph));
                 table.routing_has_dag = false;
                 const after_claim = after_ordinary + if (first) @as(u64, 1) else 0;
                 try std.testing.expectEqual(after_claim, replica_log.committed);
-                try std.testing.expectEqual(.graph_reserved, try client.claimGraphRequest(address, fence, table.name, reserved_batch, reserved_id, .{}));
+                try std.testing.expectEqual(.graph_reserved, try submit(alloc, client, address, fence, table.name, reserved_batch, reserved_id, .reserve_graph));
                 try std.testing.expectError(error.TopologyChanged, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
-                try std.testing.expectError(error.RequestConflict, client.claimGraphRequest(address, fence, table.name, ordinary, reserved_id, .{}));
+                try std.testing.expectError(error.RequestConflict, submit(alloc, client, address, fence, table.name, ordinary, reserved_id, .reserve_graph));
                 try std.testing.expectError(error.RequestConflict, mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, reserved_id));
                 try std.testing.expectEqual(after_claim, replica_log.committed);
                 return after_claim;
@@ -2138,7 +2146,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
             const unauthorized_batch: app.db.types.BatchRequest = .{ .deletes = &.{"claimed"}, .sync_level = .write };
             const before = log.committed;
             _ = client.withInternalServiceAuth("wrong-quepaxa-internal-test-key", "quepaxa-table-test");
-            try std.testing.expectError(error.Unauthorized, client.claimGraphRequest(address, claim_fence, "docs", unauthorized_batch, 703, .{}));
+            try std.testing.expectError(error.Unauthorized, ClaimChecks.submit(a, &client, address, claim_fence, "docs", unauthorized_batch, 703, .reserve_graph));
             try std.testing.expectEqual(before, log.committed);
             _ = client.withInternalServiceAuth(service_key, "quepaxa-table-test");
             var verification = try io.concurrent(ClaimChecks.run, .{ &table_host, a, &client, address, claim_fence, &tables[0], &log, pass == 0 });
@@ -3098,11 +3106,11 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                         server.data_raft = null;
                         server.deinit();
                     }
-                    try server.commitNativeReturnBatch(a, return_fence, shard_binding.table, replay_batch, .none, return_request);
+                    try server.replicatedBatcher().batchGroupIdentified(a, return_fence, shard_binding.table, replay_batch, .none, .{ .group = group, .id = return_request });
                     var changed = replay_batch;
                     changed.writes = &.{.{ .key = "zulu", .value = "{\"count\":99}" }};
-                    try std.testing.expectError(error.RequestConflict, server.commitNativeReturnBatch(a, return_fence, shard_binding.table, changed, .none, return_request));
-                    try std.testing.expectError(error.IdentifiedBatchUnsupported, server.commitNativeReturnBatch(a, return_fence, shard_binding.table, replay_batch, .none, return_request + 1));
+                    try std.testing.expectError(error.RequestConflict, server.replicatedBatcher().batchGroupIdentified(a, return_fence, shard_binding.table, changed, .none, .{ .group = group, .id = return_request }));
+                    try std.testing.expectError(error.IdentifiedBatchUnsupported, server.replicatedBatcher().batchGroupIdentified(a, return_fence, shard_binding.table, replay_batch, .none, .{ .group = group, .id = return_request + 1 }));
                     try std.testing.expectEqual(before, try reader.cfg.storage.lastIndex());
                     if (phase == .reopen_after_write) {
                         var reopened_row = (try target_bound.owner.readSource().lookupGroupLocal(a, group, shard_binding.table, "zulu", .{}, .read_index)) orelse return error.MissingDocument;
@@ -3151,7 +3159,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                     var updated_row = (try target_bound.owner.readSource().lookupGroupLocal(a, group, shard_binding.table, "zulu", .{}, .read_index)) orelse return error.MissingDocument;
                     defer updated_row.deinit(a);
                     try std.testing.expectEqualStrings("{\"count\":26}", updated_row.json);
-                    try server.commitNativeReturnBatch(a, return_fence, shard_binding.table, replay_batch, .none, return_request);
+                    try server.replicatedBatcher().batchGroupIdentified(a, return_fence, shard_binding.table, replay_batch, .none, .{ .group = group, .id = return_request });
                     try std.testing.expectEqual(accepted.accepted_index, try reader.cfg.storage.lastIndex());
                 }
             };
@@ -7965,7 +7973,7 @@ const QuePaxaWorkHandoff = struct {
 
         // The identified route requires peer credentials, including when
         // the public API itself has authentication disabled.
-        const unauthenticated_uri = try std.fmt.allocPrint(a, "{s}/internal/v1/groups/{d}/tables/docs/batch-identified-v1", .{ leader_uri, group });
+        const unauthenticated_uri = try std.fmt.allocPrint(a, "{s}/internal/v1/groups/{d}/tables/docs/batch-identified-v2", .{ leader_uri, group });
         defer a.free(unauthenticated_uri);
         var executor = app.raft.transport.std_http_executor.StdHttpExecutor.init(a, .{});
         defer executor.deinit();

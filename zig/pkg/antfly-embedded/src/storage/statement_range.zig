@@ -1095,7 +1095,13 @@ pub fn stageHistoricalReset(txn: *@import("docstore.zig").DocStore.Txn, source: 
             }
             if (row.key.len != decision_prefix.len + 16 or !std.mem.startsWith(u8, row.key, &decision_prefix))
                 return error.InvalidTimelineRecord;
-            try decisions.append(txn.alloc, row.key[decision_prefix.len..][0..16].*);
+            const id = row.key[decision_prefix.len..][0..16].*;
+            // Acknowledged registry decisions may survive a same-owner split.
+            // A historical reset would orphan their retained external records
+            // by removing the outcome required for recovery and redelivery.
+            const terminal = (try outcome(txn, id)) orelse return error.MissingTimelineDecision;
+            if (terminal.ordinal == null) return error.TimelineDrainRequired;
+            try decisions.append(txn.alloc, id);
         }
     }
     for (decisions.items) |id| try txn.delete(&decisionKey(id));

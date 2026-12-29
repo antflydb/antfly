@@ -4353,68 +4353,6 @@ pub const ApiHttpClient = struct {
         return result;
     }
 
-    pub fn claimGraphRequest(
-        self: *ApiHttpClient,
-        base_uri: []const u8,
-        fence: route_metadata_api.CatalogRouteFence,
-        table: []const u8,
-        batch: @import("antfly_local_sources").storage_db_types.BatchRequest,
-        id: u128,
-        context: @import("antfly_local_sources").api_operation.RequestContext,
-    ) !@import("graph_request_claim.zig").Claim {
-        if (self.internal_service == null) return error.Unauthorized;
-        try fence.validate();
-        try context.ensureActive();
-        if (id == 0 or table.len == 0 or table.len > 1024 or fence.route.execution != .replicated or fence.protocol == route_metadata_api.CatalogRouteFence.decision_protocol) return error.InvalidCatalogRouteFence;
-        if (batch.sync_level != .write or !batch.hasOnlyOrdinaryDocumentEffects()) return error.InvalidBatchRequest;
-        const encoded_table = try percentEncodePathComponent(self.alloc, table);
-        defer self.alloc.free(encoded_table);
-        const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}{s}{s}", .{ routes.Routes.internal_groups_prefix, fence.route.group_id, routes.Routes.tables_prefix, encoded_table, routes.Routes.graph_request_claim_suffix });
-        defer self.alloc.free(path);
-        const uri = try self.joinRoute(base_uri, path);
-        defer self.alloc.free(uri);
-        const body = try @import("antfly_local_sources").api_internal_batch.encodeRoutedBatchRequest(self.alloc, batch);
-        defer self.alloc.free(body);
-        if (body.len > @import("antfly_public_limits").max_request_body_bytes) return error.InvalidBatchRequest;
-        const route_json = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
-        defer self.alloc.free(route_json);
-        if (route_json.len > 16384) return error.InvalidCatalogRouteFence;
-        const timeout_ms = @min(try context.remainingTimeoutMs() orelse route_metadata_api.catalog_route_default_deadline_ms, route_metadata_api.catalog_route_max_deadline_ms);
-        var id_buffer: [32]u8 = undefined;
-        var timeout_buffer: [10]u8 = undefined;
-        const cancellation: http_common.RequestCancellation = .{ .borrowed_token = context.cancellation };
-        var response = self.executeRequest(.{
-            .method = .POST,
-            .uri = uri,
-            .content_type = "application/json",
-            .body = body,
-            .headers = &.{
-                .{ .name = internal_batch_forwarding.request_id_header, .value = try std.fmt.bufPrint(&id_buffer, "{x:0>32}", .{id}) },
-                .{ .name = route_metadata_api.catalog_route_fence_header, .value = route_json },
-                .{ .name = route_metadata_api.catalog_route_deadline_ms_header, .value = try std.fmt.bufPrint(&timeout_buffer, "{d}", .{timeout_ms}) },
-            },
-            .timeout_ms = timeout_ms,
-            .cancellation = &cancellation,
-            .max_response_bytes = 256,
-        }) catch return error.RaftBatchWriteOutcomeUnknown;
-        defer response.deinit(self.alloc);
-        if (response.status == 401 or response.status == 403) return error.Unauthorized;
-        const ack = response.header(route_metadata_api.catalog_route_fence_ack_header) orelse return error.RaftBatchWriteOutcomeUnknown;
-        if (!std.mem.eql(u8, ack, route_metadata_api.catalog_route_fence_ack_value) or
-            response.header(internal_batch_forwarding.outcome_header) != null) return error.RaftBatchWriteOutcomeUnknown;
-        if (response.status == 200) {
-            context.ensureActive() catch return error.RaftBatchWriteOutcomeUnknown;
-            return std.meta.stringToEnum(@import("graph_request_claim.zig").Claim, response.body) orelse error.RaftBatchWriteOutcomeUnknown;
-        }
-        if (response.status == 501 and std.mem.eql(u8, response.body, "IdentifiedBatchUnsupported")) return error.IdentifiedBatchUnsupported;
-        if (response.status == 409) {
-            inline for (.{ error.RequestConflict, error.GraphConstraintNotReady, error.TopologyChanged }) |err| {
-                if (std.mem.eql(u8, response.body, @errorName(err))) return err;
-            }
-        }
-        return error.RaftBatchWriteOutcomeUnknown;
-    }
-
     pub fn fetchGroupBatchWithForwarding(
         self: *ApiHttpClient,
         base_uri: []const u8,
@@ -4592,6 +4530,16 @@ pub const ApiHttpClient = struct {
             };
             header_count += 1;
         }
+        if (identity) |key| {
+            if (key.submission) |submission| {
+                if (key.id != submission.id or windowed != null or submission.result != null) return error.InvalidRequestIdentity;
+            }
+            if (windowed == null) {
+                const intent = if (key.submission) |submission| submission.intent else internal_batch_forwarding.mutation.Intent.rows;
+                request_headers[header_count] = .{ .name = internal_batch_forwarding.intent_header, .value = @tagName(intent) };
+                header_count += 1;
+            }
+        }
         if (windowed) |scope| {
             scope_buf = scope.encode();
             request_headers[header_count] = .{
@@ -4640,6 +4588,7 @@ pub const ApiHttpClient = struct {
             return err;
         };
         defer resp.deinit(self.alloc);
+        if (identity != null and (resp.status == 401 or resp.status == 403)) return error.Unauthorized;
         if (encoded_route_fence != null and resp.status >= 200 and resp.status < 300) {
             const ack = resp.header(route_metadata_api.catalog_route_fence_ack_header) orelse
                 return error.RaftBatchWriteOutcomeUnknown;
@@ -4664,7 +4613,7 @@ pub const ApiHttpClient = struct {
             }
             if (identity != null and outcome == null) {
                 if (resp.status == 409 and std.mem.eql(u8, resp.body, "RequestConflict")) return error.RequestConflict;
-                if (resp.status == 409 and std.mem.eql(u8, resp.body, "IdentifiedGraphReservation")) return error.IdentifiedGraphReservation;
+                if (resp.status == 409 and std.mem.eql(u8, resp.body, "GraphConstraintNotReady")) return error.GraphConstraintNotReady;
                 if (resp.status == 400 and std.mem.eql(u8, resp.body, "IdentifiedBatchUnsupported")) return error.IdentifiedBatchUnsupported;
             }
             if (windowed != null and outcome == null) {
@@ -4746,6 +4695,13 @@ pub const ApiHttpClient = struct {
         }
         if (identity != null and resp.header(internal_batch_forwarding.outcome_header) != null)
             return error.RaftBatchWriteOutcomeUnknown;
+        if (identity) |key| if (windowed == null) {
+            const raw_claim = resp.header(internal_batch_forwarding.claim_header) orelse return error.RaftBatchWriteOutcomeUnknown;
+            const claim = std.meta.stringToEnum(internal_batch_forwarding.mutation.Claim, raw_claim) orelse return error.RaftBatchWriteOutcomeUnknown;
+            if (key.submission) |submission| {
+                submission.result = claim;
+            } else if (claim != .ordinary_applied) return error.TopologyChanged;
+        };
         const response = BatchResponse{
             .owner_allocator = resp.owner_allocator orelse self.alloc,
             .status = resp.status,

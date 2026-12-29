@@ -96,7 +96,7 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     IdentifiedBatchUnsupported,
     UnsupportedCommitRequirement,
     RequestConflict,
-    IdentifiedGraphReservation,
+    GraphConstraintNotReady,
     RequestExpired,
     RequestFromFuture,
     WrongRequestScope,
@@ -772,6 +772,11 @@ pub const Operations = struct {
         forwarding: internal_batch_forwarding.Context,
         receipt: ?*?metadata_api.CatalogRouteFence.DecisionReceipt,
     ) Error!batch_api.BatchResult {
+        if (request.batch_submission) |submission| {
+            const identity = request.batch_identity orelse return error.InvalidArgument;
+            if (identity.id != submission.id or identity.windowed_incarnation != null or submission.result != null)
+                return error.InvalidArgument;
+        }
         if (request.batch_identity) |identity| {
             if (identity.group != group_id or identity.id == 0 or request.catalog_route_fence_json.len == 0 or
                 input.sync_level != .write or !input.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
@@ -986,7 +991,7 @@ pub const Operations = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IdentifiedBatchUnsupported => return error.IdentifiedBatchUnsupported,
             error.RequestConflict => return error.RequestConflict,
-            error.IdentifiedGraphReservation => return error.IdentifiedGraphReservation,
+            error.GraphConstraintNotReady => return error.GraphConstraintNotReady,
             error.RequestExpired => return error.RequestExpired,
             error.RequestFromFuture => return error.RequestFromFuture,
             error.WrongRequestScope => return error.WrongRequestScope,

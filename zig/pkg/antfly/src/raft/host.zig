@@ -1376,13 +1376,25 @@ pub const Host = struct {
         return .{ .accepted = try self.acceptLocalProposal(group_id, command.bytes, command.request_id) };
     }
 
+    pub const ReturnedRequest = returned.ReturnedRequest;
+
     /// Call under the Raft owner lock after authenticating the request.
-    /// Canonical client bytes can recover a receipt but cannot enter the log.
-    pub fn replayReturnedRequest(self: *Host, group_id: u64, request_id: u128, canonical: []const u8) !?writes.CommandResult {
+    /// The currently mounted guard selects the authoritative receipt set.
+    pub fn lookupReturnedRequest(self: *Host, group_id: u64, request_id: u128) !?ReturnedRequest {
         if (!self.isLocalLeader(group_id)) return error.NotLeader;
         const group = self.runtime_host.group(group_id) orelse return error.UnknownGroup;
         const guard = returned.Guard.fromAdmission(group.cfg.raft_config.proposal_admission) orelse return null;
-        return guard.lookup(request_id, .{ .canonical = canonical });
+        return guard.lookup(request_id, .history);
+    }
+
+    /// Exact canonical replay for raw clients. Graph coordination belongs
+    /// to the mutation admission policy on the routed document path.
+    pub fn replayReturnedRequest(self: *Host, group_id: u64, request_id: u128, canonical: []const u8) !?writes.CommandResult {
+        const record = (try self.lookupReturnedRequest(group_id, request_id)) orelse return null;
+        const fingerprint = record.fingerprint orelse return error.RequestConflict;
+        if (!std.mem.eql(u8, &fingerprint, &@import("../replication/request_identity.zig").digest(canonical)))
+            return error.RequestConflict;
+        return record.outcome;
     }
 
     fn acceptLocalProposal(self: *Host, group_id: u64, data: []const u8, request_id: ?u128) !writes.AcceptedProposal {

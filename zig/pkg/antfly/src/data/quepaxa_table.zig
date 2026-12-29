@@ -434,8 +434,6 @@ const RemoteWorkProbe = @import("quepaxa_work_probe.zig").RemoteWorkProbe;
 /// Keep the application mount, its peer and its sink alive until unmount returns.
 /// mountReplica also drains inbound peer RPCs. Join background workers separately.
 pub const TableHost = struct {
-    pub const GraphRequestClaim = @import("../api/graph_request_claim.zig").Claim;
-
     alloc: std.mem.Allocator,
     io: std.Io,
     node: u64,
@@ -452,9 +450,8 @@ pub const TableHost = struct {
         generation: u64,
         reads: ReadSafetyBarrier,
         writes: writes.ReplicatedBatcher,
-        identified_batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, RequestKey) anyerror!void,
+        identified_batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, RequestKey, ?*types.mutation_admission.Submission) anyerror!void,
         issue_windowed_key: *const fn (*anyopaque, []const u8, operation.RequestContext) anyerror!WindowedKey,
-        claim_graph_request: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, u128) anyerror!GraphRequestClaim,
         ordered_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, MountedControl) anyerror!void,
         work: Work,
         generation_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, TopologyCommand, types.CancellationToken) anyerror!void,
@@ -762,7 +759,7 @@ pub const TableHost = struct {
             rows: types.BatchRequest,
             clock: local.storage_db_apply_receipts.visibility.RowClock,
             decision: ?*const @import("statement_entry.zig").DecisionPlan = null,
-            request_id: ?u128 = null,
+            client: ?@import("statement_entry.zig").Identified = null,
         },
         close: @import("statement_close.zig").CloseSchedule.Target,
     };
@@ -1075,7 +1072,6 @@ pub const TableHost = struct {
             .writes = table.batcher(),
             .identified_batch = @TypeOf(table.*).batchIdentified,
             .issue_windowed_key = @TypeOf(table.*).issueWindowedKey,
-            .claim_graph_request = @TypeOf(table.*).claimGraphRequest,
             .ordered_control = @TypeOf(table.*).submitOrderedControl,
             .work = table.workDispatch(),
             .generation_control = @TypeOf(table.*).generationControl,
@@ -1349,20 +1345,22 @@ pub const TableHost = struct {
     /// Submit an identified document batch through the mounted shard's normal
     /// admission. Callers scope the identity to their authenticated request.
     pub fn batchIdentified(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128) !void {
-        return self.batchWithIdentity(a, fence, table, req, cancellation, .{ .command = id });
+        var submission = types.mutation_admission.Submission{ .id = id, .intent = .rows };
+        try self.batchWithIdentity(a, fence, table, req, cancellation, .{ .command = id }, &submission);
+        try submission.requireRows();
     }
 
     /// Submit using a key authenticated and scoped by the caller.
     pub fn batchWindowed(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, key: WindowedKey) !void {
-        return self.batchWithIdentity(a, fence, table, req, cancellation, .{ .windowed = key });
+        return self.batchWithIdentity(a, fence, table, req, cancellation, .{ .windowed = key }, null);
     }
 
-    fn batchWithIdentity(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, key: RequestKey) !void {
+    fn batchWithIdentity(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, key: RequestKey, submission: ?*types.mutation_admission.Submission) !void {
         // A retained voter can briefly have no mount during a cutover. No
         // proposal was dispatched, so return the stable retryable error.
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.StorageReadTemporarilyUnavailable;
         defer self.release(entry);
-        entry.identified_batch(entry.writes.ptr, a, fence, table, req, cancellation, key) catch |err| return switch (err) {
+        entry.identified_batch(entry.writes.ptr, a, fence, table, req, cancellation, key, submission) catch |err| return switch (err) {
             error.UnsupportedTableCommand, error.UnsupportedRaftBatchProtocolVersion, error.UnsupportedWriteGuarantee => error.IdentifiedBatchUnsupported,
             else => err,
         };
@@ -1372,14 +1370,6 @@ pub const TableHost = struct {
         const entry = (try self.acquire(group)) orelse return error.StorageReadTemporarilyUnavailable;
         defer self.release(entry);
         return entry.issue_windowed_key(entry.writes.ptr, table, context);
-    }
-
-    /// Reserve the ordinary row request ID for graph coordination, or replay
-    /// an earlier ordinary result for that ID. The reservation has no row effects.
-    pub fn claimGraphRequest(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128) !GraphRequestClaim {
-        const entry = (try self.acquire(fence.route.group_id)) orelse return error.StorageReadTemporarilyUnavailable;
-        defer self.release(entry);
-        return entry.claim_graph_request(entry.writes.ptr, a, fence, table, req, cancellation, id);
     }
 
     pub fn controlReturnSource(self: *TableHost, a: std.mem.Allocator, group: u64, table: []const u8, command: return_source.Command, context: operation.RequestContext) ![]u8 {
@@ -1543,9 +1533,9 @@ pub const TableHost = struct {
         } };
     }
 
-    fn routedIdentified(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128) anyerror!void {
+    fn routedIdentified(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, submission: *types.mutation_admission.Submission) anyerror!void {
         const self: *TableHost = @ptrCast(@alignCast(ptr));
-        return self.batchIdentified(alloc, fence, table, req, cancellation, id);
+        return self.batchWithIdentity(alloc, fence, table, req, cancellation, .{ .command = submission.id }, submission);
     }
 
     fn routedWindowed(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128, incarnation: [32]u8) anyerror!void {
@@ -1557,13 +1547,17 @@ pub const TableHost = struct {
         });
     }
 
-    pub fn batchRoutedIdentity(self: *TableHost, alloc: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, identity: operation.ShardWriteIdentity) !void {
+    pub fn batchRoutedIdentity(self: *TableHost, alloc: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, identity: operation.ShardWriteIdentity, submission: ?*types.mutation_admission.Submission) !void {
         if (identity.group != fence.route.group_id) return error.TopologyChanged;
         if (identity.windowed_incarnation) |incarnation| return self.batchWindowed(alloc, fence, table, req, cancellation, .{
             .group = identity.group,
             .incarnation = incarnation,
             .request = identity.id,
         });
+        if (submission) |command| {
+            if (command.id != identity.id) return error.InvalidRequestIdentity;
+            return self.batchWithIdentity(alloc, fence, table, req, cancellation, .{ .command = identity.id }, command);
+        }
         return self.batchIdentified(alloc, fence, table, req, cancellation, identity.id);
     }
 
@@ -1578,7 +1572,7 @@ pub const TableHost = struct {
         const fence = try forwardedFence(authority, group, req, hop, request);
         if (fence.statement_timeline != null or (fence.protocol == metadata.CatalogRouteFence.decision_protocol and !request.internal_dag_source_resolution)) return error.TopologyChanged;
         const batch = if (request.batch_identity) |identity|
-            self.batchRoutedIdentity(a, fence, table, req, request.cancellation, identity)
+            self.batchRoutedIdentity(a, fence, table, req, request.cancellation, identity, request.batch_submission)
         else
             self.batcher().batchGroupRoutedWithCancellation(a, fence, table, req, request.cancellation);
         return forwardedResult(batch);
@@ -2904,7 +2898,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (action == .mutation) {
                 const rows = action.mutation.rows;
                 if (rows.relational_topology != null) {
-                    if (self.binding.native_first or action.mutation.request_id != null or action.mutation.decision != null or read.participant != null)
+                    if (self.binding.native_first or action.mutation.client != null or action.mutation.decision != null or read.participant != null)
                         return error.UnsupportedTableCommand;
                     if (read.sql_predecessor)
                         try commands.validateSqlPredecessor(rows, &read.fence)
@@ -2915,31 +2909,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 } else try requireRows(rows);
                 if (try runtime.DataServer.requiredSharedBatchProtocolVersion(alloc, rows) > active) return error.UnsupportedRaftBatchProtocolVersion;
             }
-            const identity: ?RequestIdentity = if (action == .mutation and action.mutation.request_id != null) blk: {
-                const id = action.mutation.request_id.?;
-                if (id == 0) return error.InvalidRequestIdentity;
-                const rows = action.mutation.rows;
-                if (rows.sync_level != .write or read.participant != null or action.mutation.decision != null) return error.IdentifiedBatchUnsupported;
-                break :blk .{ .key = .{ .command = id }, .digest = try identifiedFingerprint(alloc, read.table, rows, id) };
-            } else null;
-            if (identity) |request| {
-                if (try self.peer.committedRequest(alloc, request.key.id())) |original| {
-                    if (original.index > prefix.cut.index) return error.PrefixChanged;
-                    // Still verify the current owner and client digest. The
-                    // immutable decision predates any new producer plan.
-                    var replay_admission = try self.admitStatement(alloc, read, &action.mutation.rows, target, .committed_receipt);
-                    defer replay_admission.deinit();
-                    if (try self.replayIdentifiedRequest(original, request.digest) == .graph_reserved)
-                        return error.IdentifiedGraphReservation;
-                    return original.index;
-                }
+            const client = if (action == .mutation) action.mutation.client else null;
+            if (client) |operation_key| {
+                if (read.participant != null or action.mutation.decision != null or
+                    read.evidence != .client or !std.meta.eql(read.evidence.client, operation_key.receipt.key))
+                    return error.InvalidRequestIdentity;
             }
             // Keep the original identity above. Admission must see the
             // actual packet whose postimages will enter the log.
             var ordered: ?types.BatchRequest = null;
             var frozen_vote: ?[]u8 = null;
             defer if (frozen_vote) |packet| alloc.free(packet);
-            const plain = switch (action) {
+            const bytes = switch (action) {
                 .source => unreachable,
                 .mutation => |write| blk: {
                     if (!std.meta.eql(read.participant, try commands.transactionId(write.rows))) return error.InvalidTimelineVote;
@@ -2949,7 +2930,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     // proposal if another operation changed the applied prefix.
                     var request = write.rows;
                     const prepare = request.transaction != null and request.transaction.? == .prepare;
-                    if ((request.transaction == null or prepare) and request.prepared_enrichments_json == null and request.relational_topology == null) {
+                    const prepare_rows = if (client) |key| key.needsRows(probe.client_history) else true;
+                    if (prepare_rows and (request.transaction == null or prepare) and request.prepared_enrichments_json == null and request.relational_topology == null) {
                         const requirements = try runtime.DataServer.sharedBatchRequirements(alloc, request);
                         const freeze = request.commit_requires == .direct_enrichments or switch (requirements.seed_preparation) {
                             .none => false,
@@ -2969,8 +2951,25 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             try read.cancellation.check();
                         }
                     }
-                    const admitted = try runtime.DataServer.raftBatchRequestForActiveProtocol(request, active, write.clock.physical);
+                    const admitted = if (prepare_rows) try runtime.DataServer.raftBatchRequestForActiveProtocol(request, active, write.clock.physical) else request;
                     ordered = admitted;
+                    if (client) |key| {
+                        // The same applied-prefix probe as Raft decides replay
+                        // and creates the exact statement command. Mount
+                        // admission still checks owner, scope and constraint
+                        // authority before conditional quorum submission.
+                        const selection = commands.proposeIdentified(alloc, target, expected.proof, probe, now, prefix.cut.index, write.clock, admitted, key.submission.id, key.receipt.digest, key.submission.intent) catch |err|
+                            return @import("statement_recovery.zig").beforeMountedProposal(err);
+                        switch (selection) {
+                            .command => |command| break :blk command,
+                            .replay => |prior| {
+                                var gate = try self.admitStatement(alloc, read, &write.rows, target, .committed_receipt);
+                                defer gate.deinit();
+                                key.submission.result = prior;
+                                return prefix.cut.index;
+                            },
+                        }
+                    }
                     break :blk commands.proposeMutation(alloc, target, expected.proof, probe, now, prefix.cut.index, write.clock, admitted, current.observed.participant, write.decision) catch |err|
                         return @import("statement_recovery.zig").beforeMountedProposal(err);
                 },
@@ -2980,17 +2979,20 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     break :blk try commands.encode(alloc, target, .{ .close = through }, null);
                 },
             };
-            defer alloc.free(plain);
-            const bytes = if (identity) |request| try commands.identifiedRows(alloc, request.key.id(), request.digest, plain) else plain;
-            defer if (identity != null) alloc.free(bytes);
+            defer alloc.free(bytes);
             if (bytes.len > commands.max_bytes) return error.InvalidReplicatedBatch;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            const id: StatementProposal = if (identity) |request| .{ .identified = request.key.id() } else .{ .fresh = random.int(u128) | 1 };
-            return self.chooseStatement(alloc, read, if (ordered) |*rows| rows else null, target, quorum, prefix, id, bytes, random) catch |err| switch (err) {
+            const id: StatementProposal = if (client) |key| switch (key.submission.intent) {
+                .rows => .{ .identified = key.submission.id },
+                .reserve_graph => .{ .graph_reservation = key.submission.id },
+            } else .{ .fresh = random.int(u128) | 1 };
+            const index = self.chooseStatement(alloc, read, if (ordered) |*rows| rows else null, target, quorum, prefix, id, bytes, random) catch |err| switch (err) {
                 error.MountedVoteRejected => return if (frozen_vote != null) error.StaleMountedVote else error.VersionConflict,
                 else => return err,
             };
+            if (client) |key| key.submission.result = key.submission.intent.applied();
+            return index;
         }
 
         fn chooseStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, quorum: ConsensusWait, prefix: Peer.AppliedPrefix, proposal: StatementProposal, bytes: []const u8, random: std.Random) !u64 {
@@ -3091,8 +3093,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const ordered_control = read.control != null or predecessor != null or rows.group_source != null;
                 // Replays and reservations check the original keys without
                 // authorizing a new row mutation against today's DAG.
-                if (purpose == .graph_reservation or purpose == .identified_proposal)
-                    try types.mutation_admission.checkSelection(purpose == .graph_reservation, .{ .graph = routing.has_dag });
+                if (purpose == .graph_reservation or purpose == .identified_proposal) {
+                    const intent: types.mutation_admission.Intent = if (purpose == .graph_reservation) .reserve_graph else .rows;
+                    try intent.validate(.{ .graph = routing.has_dag });
+                }
                 const proposal = purpose == .proposal or purpose == .identified_proposal;
                 _ = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or !proposal);
                 if (predecessor) |private| {
@@ -4291,23 +4295,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return request_identity.digest(canonical);
         }
 
-        fn receiptDecision(original: Peer.CommittedRequest, fingerprint: request_identity.Digest) !TableHost.GraphRequestClaim {
-            const durable = original.fingerprint orelse return error.RequestConflict;
-            const policy = types.mutation_admission;
-            return try policy.recorded(policy.decide(fingerprint, .{ .committed = durable }, .{})) orelse error.RaftBatchWriteOutcomeUnknown;
-        }
-
-        fn requireOrdinaryRequest(original: Peer.CommittedRequest, fingerprint: request_identity.Digest) !void {
-            if (try receiptDecision(original, fingerprint) != .ordinary_applied) return error.TopologyChanged;
-        }
-
-        fn batchIdentified(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, key: RequestKey) anyerror!void {
+        fn batchIdentified(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, key: RequestKey, submission: ?*types.mutation_admission.Submission) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (key == .windowed) try key.windowed.requireScope(self.peer.log.config.group, self.peer.log.config.incarnation);
             var req = incoming;
             req.seed_report = null;
             const fingerprint = try identifiedFingerprint(a, table, req, key.id());
-            const identity: RequestIdentity = .{ .key = key, .digest = fingerprint };
+            if (submission) |command| {
+                if (key != .command or command.id != key.id() or command.result != null) return error.InvalidRequestIdentity;
+                if (command.intent == .reserve_graph and self.binding.native_first) return error.IdentifiedBatchUnsupported;
+            }
+            const identity: RequestIdentity = .{ .key = key, .digest = fingerprint, .submission = submission };
             return self.batchRouted(a, fence, table, req, cancellation, null, false, identity, null, null);
         }
 
@@ -4338,142 +4336,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return .{ .group = config.group, .incarnation = incarnation, .request = @TypeOf(self.peer.log.*).windowedRequest(proof.applied_index, nonce) };
         }
 
-        fn replayIdentifiedRequest(self: *Self, original: Peer.CommittedRequest, fingerprint: request_identity.Digest) !TableHost.GraphRequestClaim {
-            const decision = try receiptDecision(original, fingerprint);
-            const outcome = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch return error.RaftBatchWriteOutcomeUnknown;
-            _ = try outcome.requireSuccess();
-            return decision;
-        }
-
-        // A graph reservation competes for the same id as an ordinary
-        // write. Bind it to an applied native prefix without advancing the
-        // safe time, executing the rows, or appending a raw protocol marker.
-        fn claimStatementGraphRequest(self: *Self, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128, fingerprint: request_identity.Digest) !TableHost.GraphRequestClaim {
-            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
-            const owner = self.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-            const catalog_clock = owner.catalog.budget(owner.catalog.routeFenceDeadline(fence));
-            const remaining = if (catalog_clock.deadline_ns) |until| until -| catalog_clock.nowNs() else 5 * std.time.ns_per_s;
-            if (remaining == 0) return error.DeadlineExceeded;
-            const deadline = @import("antfly_platform").time.monotonicNs() +| remaining;
-            var read = TableHost.StatementRead{
-                .owner = owner,
-                .table = table,
-                .descriptor = try owner.loadDescriptorWithContext(a, fence.route.group_id, table, .{ .deadline_ns = deadline, .cancellation = cancellation }),
-                .fence = fence,
-                .participant = null,
-                .deadline_ns = deadline,
-                .cancellation = cancellation,
+        /// Windowed and non-statement groups keep their durable result
+        /// in the quorum log. Their command identity has the same semantics
+        /// as a prefix imported by a successor owner.
+        fn replayRequest(self: *Self, original: Peer.CommittedRequest, identity: RequestIdentity) !void {
+            const outcome = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch |err| switch (err) {
+                error.RequestExpired => return err,
+                else => return error.RaftBatchWriteOutcomeUnknown,
             };
-            defer read.descriptor.deinit(a);
-            const quorum = try self.statementWait(&read);
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            while (true) {
-                _ = try quorum.nextWait();
-                var prefix: Peer.AppliedPrefix = undefined;
-                const cut = try captureMountedStatement(self, &read, &prefix);
-                const target = try self.mountedTarget(a, &read, prefix);
-                if (try self.peer.committedRequest(a, id)) |original| {
-                    if (original.index > prefix.cut.index) continue;
-                    var gate = try self.admitStatement(a, &read, &req, target, .committed_receipt);
-                    defer gate.deinit();
-                    return self.replayIdentifiedRequest(original, fingerprint);
-                }
-                const progress = cut.observed.progress.progress;
-                if (progress.seal != null) return error.TopologyChanged;
-                const bytes = try @import("statement_entry.zig").graphReservation(a, target, id, progress.closed, fingerprint);
-                defer a.free(bytes);
-                _ = self.chooseStatement(a, &read, &req, target, quorum, prefix, .{ .graph_reservation = id }, bytes, entropy.interface()) catch |err| switch (err) {
-                    error.PrefixChanged => continue,
-                    else => return err,
-                };
-                return .graph_reserved;
-            }
-        }
-
-        fn claimGraphRequest(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, id: u128) anyerror!TableHost.GraphRequestClaim {
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            var req = incoming;
-            req.seed_report = null;
-            const fingerprint = try identifiedFingerprint(a, table, req, id);
-            const reservation = request_identity.graphReservation(fingerprint);
-            const group = self.peer.log.config.group;
-            if (!self.publicServing() or self.binding.native_first or !self.sink.supportsCommandResults()) return error.IdentifiedBatchUnsupported;
-            if (fence.protocol == metadata.CatalogRouteFence.decision_protocol or fence.route.execution != .replicated or
-                fence.route.group_id != group or fence.table_id != self.binding.table_id or fence.metadata_group_id != self.binding.metadata_group or
-                !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
-                !std.mem.eql(u8, self.binding.table, table)) return error.TopologyChanged;
-            if (fence.statement_timeline != null) return self.claimStatementGraphRequest(a, fence, table, req, cancellation, id, fingerprint);
-            const source = &self.apply.write_source;
-            const deadline = source.catalog.routeFenceDeadline(fence) orelse source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
-            var clock = catalog.RoutingBudget.initIo(null, self.peer.io);
-            clock.deadline_ns = clock.deadlineFrom(source.catalog.budget(deadline));
-            clock.cancellation = fence.admission_cancellation;
-            var quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const random = entropy.interface();
-            while (true) {
-                try checkActive(source, fence, cancellation, deadline);
-                const prefix = quorum.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds }) catch |err| switch (err) {
-                    error.ConfigurationSealed => return error.TopologyChanged,
-                    error.NotLeader,
-                    error.QuorumUnavailable,
-                    error.ReadSlotUnavailable,
-                    error.PayloadUnavailable,
-                    error.ProposalBudgetExhausted,
-                    error.ReadApplyBudgetExhausted,
-                    error.RaftApplyWriterUnavailable,
-                    error.StorageOwnerAdmissionPending,
-                    error.ConcurrencyUnavailable,
-                    => return error.StorageReadTemporarilyUnavailable,
-                    else => return replicaStorageAvailabilityError(err),
-                };
-                const chosen = proposed: {
-                    var routing: catalog.AuthoritativeTableRoutingSnapshot = undefined;
-                    var admission = try source.acquireProposalWithRouting(a, table, fence, deadline, cancellation, .ordinary, &routing);
-                    defer admission.deinit();
-                    defer routing.deinit(a);
-                    try checkRouteScope(fence, &routing);
-                    try checkRowKeys(&routing, fence, req);
-                    if (try self.peer.committedRequest(a, id)) |original| {
-                        if (original.index > prefix) continue;
-                        return self.replayIdentifiedRequest(original, fingerprint);
-                    }
-                    if (!routing.has_dag or prefix == 0) return error.GraphConstraintNotReady;
-                    const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
-                    if (record.sql_persistence != null or record.sql_materialized_view_id != null or
-                        record.storage.engine != .local or record.storage_migration != null) return error.IdentifiedBatchUnsupported;
-                    const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-                    const active = try projection.raftBatchProtocolVersionForRequest(group);
-                    if (active < row_protocol) return error.GraphConstraintNotReady;
-                    // Reasserting the current protocol is an ordered no-op.
-                    // The exact prefix CAS prevents accidentally lowering a
-                    // newer protocol or overwriting an ordinary row decision.
-                    const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, active);
-                    defer a.free(barrier);
-                    const encoded = try request_identity.addToBatch(a, reservation, barrier);
-                    errdefer a.free(encoded);
-                    try checkActive(source, fence, cancellation, deadline);
-                    quorum.write_position = .{ .group = group, .slot = prefix +| 1 };
-                    const index = quorum.run(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }) catch |err| {
-                        switch (err) {
-                            error.PrefixChanged, error.RequestConflict => {
-                                a.free(encoded);
-                                continue;
-                            },
-                            error.PreDispatchDecisionAdmissionUnavailable, error.FrameTooLarge, error.ConfigurationSealed => return err,
-                            else => return unknownWriteOutcome(group, prefix +| 1, .submit, err),
-                        }
-                    };
-                    break :proposed .{ .index = index, .bytes = encoded };
-                };
-                defer a.free(chosen.bytes);
-                quorum.run(.admission, Peer.applyThrough, .{ self.peer, chosen.index, self.sink, self.max_entries }) catch |err|
-                    return unknownWriteOutcome(group, chosen.index, .apply, err);
-                const result = self.peer.commandResult(chosen.index, id, chosen.bytes, self.sink) catch |err|
-                    return unknownWriteOutcome(group, chosen.index, .apply, err);
-                _ = try result.requireSuccess();
-                return .graph_reserved;
-            }
+            const claim = try types.mutation_admission.replayOutcome(identity.digest, original.fingerprint, outcome);
+            if (identity.submission) |command| {
+                command.result = claim;
+            } else if (claim != .ordinary_applied) return error.TopologyChanged;
         }
 
         pub fn batchOwned(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken) !void {
@@ -4858,7 +4732,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             defer if (prepared_json) |bytes| a.free(bytes);
             // A seed vote needs the same ordered read barrier and frozen
             // effects as a direct vote. Resolution has only resolved rows.
-            if (req.commit_requires == .direct_enrichments or requirements.seed_preparation == .vote) {
+            if ((identity == null or identity.?.intent() == .rows) and (req.commit_requires == .direct_enrichments or requirements.seed_preparation == .vote)) {
                 if (self.binding.native_first) return error.CommitRequirementUnavailable;
                 if (req.prepared_enrichments_json == null) {
                     if (comptime !linked_storage) return error.CommitRequirementUnavailable;
@@ -4881,13 +4755,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         if (identity) |identified| {
                             if (try self.identifiedReceipt(a, identified.key)) |original| {
                                 if (original.index > prefix) continue;
-                                try requireOrdinaryRequest(original, identified.digest);
-                                const result = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch |err| switch (err) {
-                                    error.RequestExpired => return err,
-                                    else => return error.RaftBatchWriteOutcomeUnknown,
-                                };
-                                _ = try result.requireSuccess();
-                                return;
+                                return self.replayRequest(original, identified);
                             }
                         }
                         const remaining = deadline -| source.catalog.budget(null).nowNs();
@@ -5101,20 +4969,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             // applying admission rules for a new mutation.
                             try checkRouteScope(fence, &routing);
                             try checkRowKeys(&routing, fence, req);
-                            try requireOrdinaryRequest(original, identity.digest);
-                            // The quorum read has already applied the original
-                            // command through the same durable result sink.
-                            const result = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch |err| switch (err) {
-                                error.RequestExpired => return err,
-                                else => return error.RaftBatchWriteOutcomeUnknown,
-                            };
-                            _ = try result.requireSuccess();
-                            return;
+                            return self.replayRequest(original, identity);
                         }
-                        if (!self.binding.native_first) try types.mutation_admission.checkSelection(false, .{ .graph = routing.has_dag });
+                        if (!self.binding.native_first) try identity.intent().validate(.{ .graph = routing.has_dag });
                     }
+                    const reserve = work.identity != null and work.identity.?.intent() == .reserve_graph;
                     const online_merge = if (work.control) |private| private.* == .merge else false;
-                    const record = try self.checkRouting(table, fence, &routing, req, work.control, work.ordered_control != null);
+                    const record = try self.checkRouting(table, fence, &routing, req, work.control, work.ordered_control != null or reserve);
+                    if (reserve) {
+                        try checkRowKeys(&routing, fence, req);
+                        if (prefix == 0) return error.GraphConstraintNotReady;
+                    }
                     if (req.resolver_review) |command| {
                         const key = try command.ownerDocumentAlloc(a);
                         defer a.free(key);
@@ -5141,7 +5006,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     // closed, so use the same preflight rule as Raft.
                     // The ordered index reducer checks its own phase and
                     // source fence, including after ordinary writes close.
-                    const preflight_write = work.ordered_control == null and
+                    const preflight_write = !reserve and work.ordered_control == null and
                         ((req.relational_topology == null and req.relational_index_owner_control == null) or runtime.needsDenseRepairWritePreflight(req));
                     var owner = self.preflightRows(a, req, fence, routing.snapshot.value, deadline, cancellation, preflight_write) catch |err|
                         return rowPreDispatchError(replicaStorageAvailabilityError(err), work);
@@ -5320,14 +5185,20 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         repair_prefix = true;
                         continue;
                     }
-                    encoded = if (work.ordered_control) |control|
+                    // Legacy log-only mounts share admission, prefix CAS,
+                    // delivery and receipt replay with other queue entries.
+                    // Reserve by reasserting the current decoder floor. No
+                    // user row may be executed by a reservation.
+                    encoded = if (reserve)
+                        try @import("raft_batch.zig").encodeProtocolBarrier(a, table, active)
+                    else if (work.ordered_control) |control|
                         try control.command.encode(a, table, if (owner) |*value| value.view() else return error.ChangefeedCapabilityUnsupported, active)
                     else
                         try self.encodeRows(a, req, active, if (owner) |*value| value.view() else null);
                     if (work.identity) |identity| {
                         const batch = encoded;
                         defer a.free(batch);
-                        encoded = try request_identity.addToBatch(a, identity.digest, batch);
+                        encoded = try request_identity.addToBatch(a, if (reserve) request_identity.graphReservation(identity.digest) else identity.digest, batch);
                     }
                     if (shared) self.peer.validateProposalSize(encoded.len) catch |err| {
                         a.free(encoded);
@@ -5409,6 +5280,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     }
                 }
                 _ = try result.requireSuccess();
+                if (work.identity) |identity| if (identity.submission) |command| {
+                    command.result = command.intent.applied();
+                };
                 return;
             }
         }
@@ -6362,7 +6236,15 @@ const RequestKey = union(enum) {
     }
 };
 
-const RequestIdentity = struct { key: RequestKey, digest: request_identity.Digest };
+const RequestIdentity = struct {
+    key: RequestKey,
+    digest: request_identity.Digest,
+    submission: ?*types.mutation_admission.Submission = null,
+
+    fn intent(self: RequestIdentity) types.mutation_admission.Intent {
+        return if (self.submission) |command| command.intent else .rows;
+    }
+};
 
 const QueuedRows = struct {
     // Carry admission through retries. A second command classifier here can

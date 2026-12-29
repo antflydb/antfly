@@ -2536,7 +2536,6 @@ pub const AntflyApiHandler = struct {
         try server.post(table_prefix ++ routes.identified_batch_suffix, httpx.Handler.bind(self, internalGroupIdentifiedBatch));
         try server.post(table_prefix ++ routes.windowed_batch_suffix, httpx.Handler.bind(self, internalGroupWindowedBatch));
         try server.post(table_prefix ++ routes.windowed_batch_key_suffix, httpx.Handler.bind(self, internalGroupWindowedBatchKey));
-        try server.post(table_prefix ++ routes.graph_request_claim_suffix, httpx.Handler.bind(self, internalGroupGraphRequestClaim));
         try server.post(table_prefix ++ routes.txn_begin_suffix, httpx.Handler.bind(self, internalTxnBegin));
         try server.post(table_prefix ++ routes.txn_prepare_suffix, httpx.Handler.bind(self, internalTxnPrepare));
         try server.post(table_prefix ++ routes.txn_resolve_suffix, httpx.Handler.bind(self, internalTxnResolve));
@@ -7057,7 +7056,7 @@ pub const AntflyApiHandler = struct {
     }
 
     fn internalGroupRoutedBatch(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
-        if (ctx.header(internal_batch_forwarding.request_id_header) != null or ctx.header(internal_batch_forwarding.request_scope_header) != null)
+        if (ctx.header(internal_batch_forwarding.request_id_header) != null or ctx.header(internal_batch_forwarding.request_scope_header) != null or ctx.header(internal_batch_forwarding.intent_header) != null)
             return textResponse(ctx, 400, "raft request identity requires identified endpoint");
         return self.internalGroupForwardedBatch(ctx, null);
     }
@@ -7103,50 +7102,24 @@ pub const AntflyApiHandler = struct {
         if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
         const encoded = ctx.header(internal_batch_forwarding.request_id_header) orelse
             return textResponse(ctx, 400, "missing raft request identity");
-        const id = @import("graph_request_claim.zig").parseRequestId(encoded) catch return textResponse(ctx, 400, "invalid raft request identity");
+        const id = internal_batch_forwarding.parseRequestId(encoded) catch return textResponse(ctx, 400, "invalid raft request identity");
         var request: internal_batch_forwarding.RequestIdentity = .{ .id = id };
-        if (windowed) {
+        var submission: internal_batch_forwarding.mutation.Submission = undefined;
+        const encoded_intent = ctx.header(internal_batch_forwarding.intent_header);
+        if (!windowed) {
+            if (ctx.header(internal_batch_forwarding.request_scope_header) != null) return textResponse(ctx, 400, "unexpected request scope");
+            const intent = std.meta.stringToEnum(internal_batch_forwarding.mutation.Intent, encoded_intent orelse "") orelse
+                return textResponse(ctx, 400, "invalid mutation intent");
+            submission = .{ .id = id, .intent = intent };
+            request.submission = &submission;
+        } else {
+            if (encoded_intent != null) return textResponse(ctx, 400, "unexpected mutation intent");
             const encoded_scope = ctx.header(internal_batch_forwarding.request_scope_header) orelse
                 return textResponse(ctx, 400, "missing request scope");
             request.windowed_scope = internal_batch_forwarding.WindowedScope.decode(encoded_scope) catch
                 return textResponse(ctx, 400, "invalid request scope");
         }
         return self.internalGroupForwardedBatch(ctx, request);
-    }
-
-    fn internalGroupGraphRequestClaim(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
-        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
-        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
-        defer identity.deinit(self.api_server.alloc);
-        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
-
-        var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
-        defer params.deinit(ctx.allocator);
-        const encoded_id = ctx.header(internal_batch_forwarding.request_id_header) orelse "";
-        const id = @import("graph_request_claim.zig").parseRequestId(encoded_id) catch return textResponse(ctx, 400, "invalid request identity");
-        const context = operationContext(ctx, null);
-        const encoded_fence = context.catalog_route_fence_json;
-        if (encoded_fence.len == 0 or encoded_fence.len > 16384) return textResponse(ctx, 400, "invalid catalog route fence");
-        const fence = std.json.parseFromSlice(metadata_api.CatalogRouteFence, ctx.allocator, encoded_fence, .{}) catch
-            return textResponse(ctx, 400, "invalid catalog route fence");
-        defer fence.deinit();
-        if (fence.value.route.group_id != params.group_id) return textResponse(ctx, 400, "invalid catalog route fence");
-        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing graph claim batch");
-        if (body.len > http_server_mod.public_api_max_request_body_bytes) return textResponse(ctx, 413, "graph claim batch too large");
-        var batch = batch_api.parseInternalBatchRequest(ctx.allocator, body) catch |err| return switch (err) {
-            error.OutOfMemory => return err,
-            error.ValueTooLong => textResponse(ctx, 413, "value too large"),
-            else => textResponse(ctx, 400, "invalid graph claim batch"),
-        };
-        defer batch.deinit(ctx.allocator);
-        const port = self.api_server.cfg.graph_request_claim orelse return textResponse(ctx, 501, "IdentifiedBatchUnsupported");
-        const result = port.claim(ctx.allocator, fence.value, params.table_name, batch.req, id, context) catch |err| return switch (err) {
-            error.InvalidCatalogRouteFence, error.InvalidCatalogRouteFenceProtocol, error.UnsupportedCatalogRouteFence, error.InvalidBatchRequest => textResponse(ctx, 400, "invalid graph claim"),
-            error.IdentifiedBatchUnsupported => textResponse(ctx, 501, @errorName(err)),
-            error.RequestConflict, error.GraphConstraintNotReady, error.TopologyChanged => textResponse(ctx, 409, @errorName(err)),
-            else => textResponse(ctx, 503, "graph claim outcome unknown"),
-        };
-        return textResponse(ctx, 200, @tagName(result));
     }
 
     fn internalGroupForwardedBatch(self: *AntflyApiHandler, ctx: *httpx.Context, write_identity: ?internal_batch_forwarding.RequestIdentity) !httpx.Response {
@@ -7192,6 +7165,7 @@ pub const AntflyApiHandler = struct {
             routed_req.seed_report = seed_collector.sink();
         var request = operationContext(ctx, null);
         request.internal_dag_source_resolution = dag_resolution;
+        request.batch_submission = if (write_identity) |key| key.submission else null;
         if (write_identity) |key| request.batch_identity = .{
             .group = params.group_id,
             .id = key.id,
@@ -7213,7 +7187,7 @@ pub const AntflyApiHandler = struct {
             error.UnsupportedCommitRequirement => textResponse(ctx, 400, @errorName(err)),
             error.IdentifiedBatchUnsupported => textResponse(ctx, 400, "IdentifiedBatchUnsupported"),
             error.RequestConflict => textResponse(ctx, 409, "RequestConflict"),
-            error.IdentifiedGraphReservation => textResponse(ctx, 409, "IdentifiedGraphReservation"),
+            error.GraphConstraintNotReady => textResponse(ctx, 409, @errorName(err)),
             error.RequestExpired => textResponse(ctx, 410, "RequestExpired"),
             error.RequestFromFuture, error.WrongRequestScope => textResponse(ctx, 409, @errorName(err)),
             error.DecisionNotProposed => blk: {
@@ -7263,6 +7237,13 @@ pub const AntflyApiHandler = struct {
             },
             else => internalBatchFailureResponse(ctx, err),
         };
+        if (request.batch_submission) |submission| {
+            const claim = submission.completed() catch {
+                try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_unknown_v1);
+                return textResponse(ctx, 409, "write outcome unknown");
+            };
+            try ctx.setHeader(internal_batch_forwarding.claim_header, @tagName(claim));
+        }
         _ = ctx.status(201);
         if (decision_receipt) |confirmed| return ctx.json(.{
             .inserted = result.inserted,

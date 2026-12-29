@@ -128,6 +128,8 @@ pub const StatementPredecessor = struct {
 pub const ReturnReceiptMatch = union(enum) {
     encoded: u256,
     logical: [32]u8,
+    /// Read the durable identity and outcome together for mutation admission.
+    history,
 };
 
 /// One immutable imported receipt. Keep request conflicts distinct from a
@@ -152,6 +154,10 @@ pub const ReturnLookup = struct {
                 result[48] = 1;
                 result[49..81].* = digest;
             },
+            .history => {
+                result[48] = 2;
+                @memset(result[49..81], 0);
+            },
         }
         return result;
     }
@@ -164,6 +170,7 @@ pub const ReturnLookup = struct {
             .match = switch (bytes[48]) {
                 0 => .{ .encoded = std.mem.readInt(u256, bytes[49..81], .big) },
                 1 => .{ .logical = bytes[49..81].* },
+                2 => if (std.mem.allEqual(u8, bytes[49..81], 0)) .history else return error.InvalidProjectionWire,
                 else => return error.InvalidProjectionWire,
             },
         };
@@ -208,8 +215,10 @@ pub const ReturnStatus = enum(u8) {
 pub const ReturnReceipt = struct {
     index: u64,
     outcome: [4]u8,
+    fingerprint: ?[32]u8 = null,
 
     pub const encoded_len = 13;
+    pub const history_len = encoded_len + 1 + 32;
 
     pub fn encode(self: ReturnReceipt) [encoded_len]u8 {
         var result: [encoded_len]u8 = undefined;
@@ -229,6 +238,29 @@ pub const ReturnReceipt = struct {
         const index = std.mem.readInt(u64, bytes[1..9], .little);
         if (index == 0) return error.InvalidProjectionWire;
         return .{ .index = index, .outcome = bytes[9..13].* };
+    }
+
+    /// Only a history request exchanges the original fingerprint. A raw
+    /// receipt without a fingerprint still occupies its request ID.
+    pub fn encodeHistory(self: ReturnReceipt) [history_len]u8 {
+        var result: [history_len]u8 = undefined;
+        result[0..encoded_len].* = self.encode();
+        result[encoded_len] = @intFromBool(self.fingerprint != null);
+        result[encoded_len + 1 ..].* = self.fingerprint orelse @splat(0);
+        return result;
+    }
+
+    pub fn decodeHistory(bytes: []const u8) !?ReturnReceipt {
+        if (bytes.len <= 1) return decode(bytes);
+        if (bytes.len != history_len) return error.InvalidProjectionWire;
+        var receipt = (try decode(bytes[0..encoded_len])) orelse return error.InvalidProjectionWire;
+        const digest = bytes[encoded_len + 1 ..][0..32].*;
+        receipt.fingerprint = switch (bytes[encoded_len]) {
+            0 => if (std.mem.allEqual(u8, &digest, 0)) null else return error.InvalidProjectionWire,
+            1 => digest,
+            else => return error.InvalidProjectionWire,
+        };
+        return receipt;
     }
 };
 
@@ -687,6 +719,35 @@ const Reader = struct {
 
 fn freeBytes(alloc: std.mem.Allocator, value: []u8) void {
     if (value.len > 0) alloc.free(value);
+}
+
+test "return history carries the original identity and result without changing exact match responses" {
+    const lookup: ReturnLookup = .{ .plan = @splat(42), .request = 17, .match = .history };
+    var encoded = lookup.encode();
+    try std.testing.expectEqualDeep(lookup, try ReturnLookup.decode(&encoded));
+    encoded[49] = 1;
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnLookup.decode(&encoded));
+    encoded[48] = 3;
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnLookup.decode(&encoded));
+
+    const receipt: ReturnReceipt = .{ .index = 7, .outcome = .{ 4, 3, 2, 1 }, .fingerprint = @as([32]u8, @splat(9)) };
+    const history = receipt.encodeHistory();
+    try std.testing.expectEqualDeep(receipt, (try ReturnReceipt.decodeHistory(&history)).?);
+    var raw = receipt;
+    raw.fingerprint = null;
+    try std.testing.expectEqualDeep(raw, (try ReturnReceipt.decodeHistory(&raw.encodeHistory())).?);
+    try std.testing.expectEqualDeep(raw, (try ReturnReceipt.decode(&receipt.encode())).?);
+    try std.testing.expect((try ReturnReceipt.decodeHistory("")) == null);
+    try std.testing.expectError(error.ConflictingHandoff, ReturnReceipt.decodeHistory(&.{@backingInt(ReturnStatus.conflicting_handoff)}));
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnReceipt.decodeHistory(&receipt.encode()));
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnReceipt.decode(&history));
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnReceipt.decodeHistory(history[0 .. history.len - 1]));
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnReceipt.decodeHistory(&(history ++ [_]u8{0})));
+    var malformed = history;
+    malformed[ReturnReceipt.encoded_len] = 0;
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnReceipt.decodeHistory(&malformed));
+    malformed[ReturnReceipt.encoded_len] = 2;
+    try std.testing.expectError(error.InvalidProjectionWire, ReturnReceipt.decodeHistory(&malformed));
 }
 
 test "projection wire round trips bounded pages and deltas" {

@@ -2837,6 +2837,24 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
     };
 
+    // An ordered entry can use a prepared graph or an exact duplicate
+    // verified by storage. Only the former authorizes other positions.
+    const GraphReplay = union(enum) {
+        none,
+        indexes,
+        receipt: db_types.OrderedApplyReceipt,
+
+        fn required(needs_indexes: bool, position: ?db_types.OrderedApplyReceipt) GraphReplay {
+            if (!needs_indexes) return .none;
+            return if (position) |at| .{ .receipt = at } else .indexes;
+        }
+
+        fn permits(self: GraphReplay, demand: GraphReplay) bool {
+            return demand == .none or self == .indexes or
+                (self == .receipt and demand == .receipt and std.meta.eql(self.receipt, demand.receipt));
+        }
+    };
+
     const Entry = struct {
         // A matching warm lease can prove a newer projection without a
         // reopen, even if removal and recreation coalesced to identical
@@ -2878,10 +2896,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         opened_for_historical_apply: bool = false,
         restore_scope_digest: ?[32]u8 = null,
         frozen_population_scope: ?[32]u8 = null,
-        graph_replay_indexes_prepared: bool = false,
-        // A covered open is useful for this one receipt. It never grants
-        // a later write permission to run without the graph namespace.
-        graph_replay_covered: ?db_types.OrderedApplyReceipt = null,
+        graph_replay: GraphReplay = .none,
         // Exact descriptor/target proof, owned by this physical generation.
         // Shared repair steps may reuse it until a structural follow-up is due.
         repair_target: ?[]u8 = null,
@@ -3309,7 +3324,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     .retired = entry.retired,
                     .closing = entry.closing,
                     .handoff = @tagName(entry.startup_handoff),
-                    .graph_ready = entry.graph_replay_indexes_prepared,
+                    .graph_ready = entry.graph_replay == .indexes,
                 };
             }
             break :blk null;
@@ -3346,7 +3361,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         return self.acquireProjectedDescriptorOnce(request.group_id, request.table_name, request.path, request.descriptor, &physical, .shared, .resident, .{
             .historical_raft_apply = true,
             .apply_open = request,
-            .prepare_graph_indexes = request.prepare_graph_indexes,
+            .graph_replay = GraphReplay.required(request.prepare_graph_indexes, request.entry),
         }) catch |err| {
             // Graph replay installs missing namespaces only. A cold replica
             // may not yet have the asset producers for those namespaces.
@@ -5210,7 +5225,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             // the control worker before attaching the state machine.
             const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
             defer alloc.free(path);
-            break :blk self.acquireDescriptorOnce(group_id, table_name, path, descriptor, .shared, .resident, .{ .historical_raft_apply = true, .prepare_graph_indexes = needs_index_catalog }) catch |err| switch (err) {
+            break :blk self.acquireDescriptorOnce(group_id, table_name, path, descriptor, .shared, .resident, .{
+                .historical_raft_apply = true,
+                .graph_replay = GraphReplay.required(needs_index_catalog, position),
+            }) catch |err| switch (err) {
                 error.StorageKernelOwnerTransitionRequired => return error.StorageBusy,
                 else => return err,
             };
@@ -5460,16 +5478,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         raft_term: u64,
         raft_index: u64,
     ) !@import("antfly_local_sources").api_local_table_writes.table_write_source.history_ordered.Outcome {
-        var lease = if (!@import("builtin").is_test or self.apply_control_started.load(.acquire))
-            try self.acquireApplyOnlyWithCatalog(group_id, table_name, descriptor, false, .{ .term = raft_term, .index = raft_index })
-        else blk: {
-            const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
-            defer alloc.free(path);
-            break :blk self.acquireDescriptorOnce(group_id, table_name, path, descriptor, .shared, .resident, .{ .historical_raft_apply = true, .prepare_graph_indexes = false }) catch |err| switch (err) {
-                error.StorageKernelOwnerTransitionRequired => return error.StorageBusy,
-                else => return err,
-            };
-        };
+        var lease = try self.acquireOrderedApplyLease(alloc, group_id, table_name, descriptor, false, .{ .term = raft_term, .index = raft_index });
         defer lease.deinit();
         const json = try std.json.Stringify.valueAlloc(alloc, command, .{});
         defer alloc.free(json);
@@ -5495,16 +5504,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try command.validate();
         if (self.online_source_authority != .raft) return error.HistoryAuthorityRequired;
         if (command.intent.owner.group_id != group_id) return error.HistoryResynchronizationRequired;
-        var lease = if (!@import("builtin").is_test or self.apply_control_started.load(.acquire))
-            try self.acquireApplyOnlyWithCatalog(group_id, table_name, descriptor, false, .{ .term = raft_term, .index = raft_index })
-        else blk: {
-            const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
-            defer alloc.free(path);
-            break :blk self.acquireDescriptorOnce(group_id, table_name, path, descriptor, .shared, .resident, .{ .historical_raft_apply = true, .prepare_graph_indexes = false }) catch |err| switch (err) {
-                error.StorageKernelOwnerTransitionRequired => return error.StorageBusy,
-                else => return err,
-            };
-        };
+        var lease = try self.acquireOrderedApplyLease(alloc, group_id, table_name, descriptor, false, .{ .term = raft_term, .index = raft_index });
         defer lease.deinit();
         const outcome = try lease.owner().orderedSourceScopeControl(alloc, table_name, command, raft_term, raft_index);
         lease.entry.apply_handoff_until_ns.store(0, .release);
@@ -5524,16 +5524,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try command.validate();
         if (self.online_source_authority != .raft) return error.HistoryAuthorityRequired;
         if (command.owner.group_id != group_id) return error.HistoryResynchronizationRequired;
-        var lease = if (!@import("builtin").is_test or self.apply_control_started.load(.acquire))
-            try self.acquireApplyOnlyWithCatalog(group_id, table_name, descriptor, false, .{ .term = raft_term, .index = raft_index })
-        else blk: {
-            const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
-            defer alloc.free(path);
-            break :blk self.acquireDescriptorOnce(group_id, table_name, path, descriptor, .shared, .resident, .{ .historical_raft_apply = true, .prepare_graph_indexes = false }) catch |err| switch (err) {
-                error.StorageKernelOwnerTransitionRequired => return error.StorageBusy,
-                else => return err,
-            };
-        };
+        var lease = try self.acquireOrderedApplyLease(alloc, group_id, table_name, descriptor, false, .{ .term = raft_term, .index = raft_index });
         defer lease.deinit();
         const outcome = try lease.owner().orderedLegacyTerminalResolution(alloc, table_name, command, raft_term, raft_index);
         lease.entry.apply_handoff_until_ns.store(0, .release);
@@ -5553,16 +5544,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try owner.validate();
         if (self.online_source_authority != .raft) return error.HistoryAuthorityRequired;
         if (owner.group_id != group_id) return error.HistoryResynchronizationRequired;
-        var lease = if (!@import("builtin").is_test or self.apply_control_started.load(.acquire))
-            try self.acquireApplyOnlyWithCatalog(group_id, table_name, descriptor, false, .{ .term = raft_term, .index = raft_index })
-        else blk: {
-            const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
-            defer alloc.free(path);
-            break :blk self.acquireDescriptorOnce(group_id, table_name, path, descriptor, .shared, .resident, .{ .historical_raft_apply = true, .prepare_graph_indexes = false }) catch |err| switch (err) {
-                error.StorageKernelOwnerTransitionRequired => return error.StorageBusy,
-                else => return err,
-            };
-        };
+        var lease = try self.acquireOrderedApplyLease(alloc, group_id, table_name, descriptor, false, .{ .term = raft_term, .index = raft_index });
         defer lease.deinit();
         const outcome = try lease.owner().orderedSourceProducerClosure(alloc, table_name, owner, raft_term, raft_index);
         lease.entry.apply_handoff_until_ns.store(0, .release);
@@ -5582,16 +5564,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         _ = try command.proof();
         if (self.online_source_authority != .raft) return error.HistoryAuthorityRequired;
         if (command.intent.owner.group_id != group_id) return error.HistoryResynchronizationRequired;
-        var lease = if (!@import("builtin").is_test or self.apply_control_started.load(.acquire))
-            try self.acquireApplyOnlyWithCatalog(group_id, table_name, descriptor, false, .{ .term = raft_term, .index = raft_index })
-        else blk: {
-            const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
-            defer alloc.free(path);
-            break :blk self.acquireDescriptorOnce(group_id, table_name, path, descriptor, .shared, .resident, .{ .historical_raft_apply = true, .prepare_graph_indexes = false }) catch |err| switch (err) {
-                error.StorageKernelOwnerTransitionRequired => return error.StorageBusy,
-                else => return err,
-            };
-        };
+        var lease = try self.acquireOrderedApplyLease(alloc, group_id, table_name, descriptor, false, .{ .term = raft_term, .index = raft_index });
         defer lease.deinit();
         const outcome = try lease.owner().orderedSourceRetirement(alloc, table_name, command, raft_term, raft_index);
         lease.entry.apply_handoff_until_ns.store(0, .release);
@@ -5608,16 +5581,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         raft_term: u64,
         raft_index: u64,
     ) !@import("antfly_local_sources").storage_source_plan_control.Outcome {
-        var lease = if (!@import("builtin").is_test or self.apply_control_started.load(.acquire))
-            try self.acquireApplyOnlyWithCatalog(group_id, table_name, descriptor, false, .{ .term = raft_term, .index = raft_index })
-        else blk: {
-            const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
-            defer alloc.free(path);
-            break :blk self.acquireDescriptorOnce(group_id, table_name, path, descriptor, .shared, .resident, .{ .historical_raft_apply = true, .prepare_graph_indexes = false }) catch |err| switch (err) {
-                error.StorageKernelOwnerTransitionRequired => return error.StorageBusy,
-                else => return err,
-            };
-        };
+        var lease = try self.acquireOrderedApplyLease(alloc, group_id, table_name, descriptor, false, .{ .term = raft_term, .index = raft_index });
         defer lease.deinit();
         const json = try std.json.Stringify.valueAlloc(alloc, command, .{});
         defer alloc.free(json);
@@ -7135,7 +7099,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (target_index_name != null or (state != .complete and state != .repair_pending)) return;
         lock(&self.mutex.state);
         entry.catalog_deferred = false;
-        if (state == .complete and !entry.opened_for_historical_apply) entry.graph_replay_indexes_prepared = true;
+        if (state == .complete and !entry.opened_for_historical_apply) entry.graph_replay = .indexes;
         self.mutex.unlock();
     }
 
@@ -8726,7 +8690,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         /// progress-only controls may borrow a configured current owner.
         require_historical_owner: bool = false,
         apply_open: ?*const ApplyOpen = null,
-        prepare_graph_indexes: bool = false,
+        graph_replay: GraphReplay = .none,
         allow_deferred_catalog: bool = false,
 
         fn primaryRequest(self: *const ReadControls) ?*OpeningPointRequest {
@@ -12696,11 +12660,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn acquireOwnerControlled(self: StatementVerifier, cancellation: ?db_types.CancellationToken) !Lease {
             var controls = self.readControls();
             if (cancellation) |token| controls.cancellation = token;
-            try controls.check();
             // A committed SSD2 describes the successor before it appears
             // in the public catalog. Never replace that descriptor with
             // the old source bounds or discover a daughter through reads.
             if (self.split_io) |io| {
+                try controls.check();
                 const descriptor = self.descriptor.view();
                 std.Io.Dir.cwd().access(io, self.descriptor.path, .{}) catch |err| switch (err) {
                     error.FileNotFound => return error.ApplicationSnapshotRecoveryRequired,
@@ -12715,17 +12679,10 @@ pub const ProvisionedKernelOwnerSource = struct {
                 const current = lease.entry;
                 if (current.retired or current.closing or current.frozen_population_scope != null or
                     current.group_id != self.group or !std.mem.eql(u8, current.table_name, self.table) or
-                    !descriptorMatches(current, descriptor, false)) return error.InvalidTimelineOwner;
+                    !exactApplyDescriptor(current, descriptor)) return error.InvalidTimelineOwner;
                 return lease;
             }
-            var held = try self.source.acquireWithControls(self.group, self.table, controls);
-            errdefer held.deinit();
-            try controls.check();
-            lock(&self.source.mutex.state);
-            defer self.source.mutex.unlock();
-            if (held.entry.frozen_population_scope != null or !residentObservationMatches(held.entry, &self.descriptor))
-                return error.InvalidTimelineOwner;
-            return held;
+            return self.source.acquireStatementOwner(self.group, self.table, self.descriptor, controls, null);
         }
 
         /// Hold the hidden mount once for both the namespace and cursor.
@@ -13078,12 +13035,9 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn residentObservationMatches(entry: *const Entry, descriptor: *const LoadedDescriptor) bool {
-        return !entry.retired and !entry.opened_for_historical_apply and std.meta.eql(entry.sql_persistence, descriptor.sql_persistence) and entry.generation == descriptor.generation and
-            entry.identity.eql(descriptor.identity) and
-            std.mem.eql(u8, entry.schema_json, descriptor.schema_json) and
-            std.mem.eql(u8, entry.indexes_json, descriptor.indexes_json) and
-            descriptor_contract.initialRangesEqual(entry.initial_range, descriptor.initial_range) and
-            std.meta.eql(entry.table_storage, descriptor.table_storage);
+        return !entry.retired and !entry.opened_for_historical_apply and
+            entry.generation == descriptor.generation and entry.identity.eql(descriptor.identity) and
+            std.meta.eql(entry.sql_persistence, descriptor.sql_persistence) and catalogMatches(entry, descriptor.view(), false);
     }
 
     /// The registry mutex and a validated descriptor pin this entry. Borrowing
@@ -13462,7 +13416,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     users = entry.active_users;
                     pending = entry.pending_apply_releases.load(.acquire);
                     historical = entry.opened_for_historical_apply;
-                    graph_prepared = entry.graph_replay_indexes_prepared;
+                    graph_prepared = entry.graph_replay == .indexes;
                     cause = if (entry.closing) "closing" else if (entry.retired) "retired" else if (entry.exclusive_active) "exclusive" else if (entry.exclusive_pending) "exclusive_pending" else if (entry.catalog_drain_pending) "drain" else "resident";
                     break;
                 }
@@ -13560,19 +13514,32 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn descriptorMatches(entry: *const Entry, descriptor: descriptor_contract.Descriptor, inherit_admitted_restore: bool) bool {
-        const restore_matches = restoreBindingMatches(entry.restore, descriptor.restore, inherit_admitted_restore);
-        return entry.generation == descriptor.lsm_root_generation and
-            entry.identity.eql(descriptor.identity) and
-            restore_matches and
-            std.mem.eql(u8, entry.schema_json, descriptor.schema_json) and
-            std.mem.eql(u8, entry.indexes_json, descriptor.indexes_json) and
-            std.mem.eql(u8, entry.restore_bootstrap_json, descriptor.restore_bootstrap_json) and
+        return entry.generation == descriptor.lsm_root_generation and entry.identity.eql(descriptor.identity) and
+            restoreBindingMatches(entry.restore, descriptor.restore, inherit_admitted_restore) and
+            controlBindingMatches(entry, descriptor) and catalogMatches(entry, descriptor, false);
+    }
+
+    // Bootstrap and lifetime controls must agree even for a durable-only
+    // open, which intentionally ignores mutable schema and index hints.
+    fn controlBindingMatches(entry: *const Entry, descriptor: descriptor_contract.Descriptor) bool {
+        return std.mem.eql(u8, entry.restore_bootstrap_json, descriptor.restore_bootstrap_json) and
             std.mem.eql(u8, entry.initial_child_bootstrap_json, descriptor.initial_child_bootstrap_json) and
-            descriptor_contract.initialRangesEqual(entry.initial_range, descriptor.initial_range) and
             entry.restore_cancel_recovery == descriptor.restore_cancel_recovery and
             entry.restore_ha_replay == descriptor.restore_ha_replay and
-            std.meta.eql(entry.sql_persistence, descriptor.sql_persistence) and
-            std.meta.eql(entry.table_storage, descriptor.table_storage);
+            std.meta.eql(entry.sql_persistence, descriptor.sql_persistence);
+    }
+
+    // Only a transition read may inherit omitted settings from the pinned root.
+    fn catalogMatches(entry: *const Entry, descriptor: descriptor_contract.Descriptor, transition: bool) bool {
+        return std.mem.eql(u8, entry.schema_json, descriptor.schema_json) and
+            std.mem.eql(u8, entry.indexes_json, descriptor.indexes_json) and
+            ((transition and descriptor.table_storage == null) or std.meta.eql(entry.table_storage, descriptor.table_storage)) and
+            ((transition and descriptor.initial_range == null) or descriptor_contract.initialRangesEqual(entry.initial_range, descriptor.initial_range));
+    }
+
+    fn matchesServingOwner(entry: *const Entry, descriptor: descriptor_contract.Descriptor, graph: GraphReplay) bool {
+        return !entry.retired and !entry.closing and !entry.opened_for_historical_apply and
+            entry.graph_replay.permits(graph) and descriptorMatches(entry, descriptor, true);
     }
 
     fn restoreBindingMatches(
@@ -13623,67 +13590,45 @@ pub const ProvisionedKernelOwnerSource = struct {
         var physical = self.lookupApplyOwnerCatalog(group_id, raw_descriptor);
         defer if (physical) |*projection| projection.deinit();
 
-        if (!self.mutex.tryLock()) return error.RaftApplyWriterUnavailable;
-        if (!self.canAcquireApplyLocked(group_id, table_name)) {
-            self.mutex.unlock();
-            return error.RaftApplyWriterUnavailable;
-        }
-        var claimed_open: ?*ApplyOpen = null;
-        defer if (claimed_open) |reclaimed| reclaimed.deinit(self.alloc);
         const key: ApplyOpenKey = .{ .group_id = group_id, .table_name = table_name };
-        var request = self.findApplyOpenLocked(key, entry);
-        if (self.takeApplyProjectionFailureLocked(request)) |failed| {
-            claimed_open = failed;
-            self.mutex.unlock();
-            return failed.projection_failure.?;
+        const graph = GraphReplay.required(needs_index_catalog, entry);
+        var claimed: ?*ApplyOpen = null;
+        defer if (claimed) |request| request.deinit(self.alloc);
+        var pending: ?*ApplyOpen = null;
+        defer if (pending) |request| request.deinit(self.alloc);
+
+        // At most two probes. Clone large descriptors outside the registry,
+        // then repeat the same admission checks before transferring ownership.
+        while (true) {
+            {
+                if (!self.mutex.tryLock()) return error.RaftApplyWriterUnavailable;
+                defer self.mutex.unlock();
+                if (!self.canAcquireApplyLocked(group_id, table_name)) return error.RaftApplyWriterUnavailable;
+                const request = self.findApplyOpenLocked(key, entry);
+                if (self.takeApplyProjectionFailureLocked(request)) |failed| {
+                    claimed = failed;
+                    return failed.projection_failure.?;
+                }
+                // Let the control executor finish refreshing the serving
+                // catalog before the entry borrows a historical owner.
+                if (request) |queued| if (queued.refresh_serving_catalog) return error.RaftApplyWriterUnavailable;
+                if (self.tryAcquireWarmApplyLocked(group_id, table_name, raw_descriptor, if (physical) |cut| cut.bytes else null, graph)) |lease| {
+                    claimed = self.claimApplyOpenLocked(lease.entry, request);
+                    return lease;
+                }
+                if (!self.canQueueApplyOpenLocked(key)) return error.RaftApplyWriterUnavailable;
+                if (pending) |prepared| {
+                    self.queueApplyOpenLocked(prepared);
+                    pending = null;
+                    return error.RaftApplyWriterUnavailable;
+                }
+            }
+            pending = ApplyOpen.init(self.alloc, self.replica_root_dir, group_id, table_name, raw_descriptor) catch
+                return error.RaftApplyWriterUnavailable;
+            pending.?.entry = entry;
+            pending.?.prepare_graph_indexes = needs_index_catalog;
+            if (physical == null) physical = self.lookupApplyOwnerCatalog(group_id, raw_descriptor);
         }
-        if (request) |pending| if (pending.refresh_serving_catalog) {
-            // Replaying the entry keeps borrowing the historical owner.
-            // Let the control executor finish refreshing the serving catalog.
-            self.mutex.unlock();
-            return error.RaftApplyWriterUnavailable;
-        };
-        if (self.tryAcquireWarmApplyLocked(group_id, table_name, raw_descriptor, if (physical) |cut| cut.bytes else null, needs_index_catalog, entry)) |lease| {
-            claimed_open = self.claimApplyOpenLocked(lease.entry, request);
-            self.mutex.unlock();
-            return lease;
-        }
-        const may_queue = self.canQueueApplyOpenLocked(key);
-        self.mutex.unlock();
-        if (!may_queue) return error.RaftApplyWriterUnavailable;
-        // A committed descriptor may carry large schema and index JSON. Clone
-        // it outside the owner registry mutex, then recheck the exact binding
-        // before enqueueing; another control worker may have opened it meanwhile.
-        const pending = ApplyOpen.init(self.alloc, self.replica_root_dir, group_id, table_name, raw_descriptor) catch
-            return error.RaftApplyWriterUnavailable;
-        // Prepare graph namespaces on the control executor before deriving
-        // document field edges or applying graph mutations. Historical opens
-        // keep newer schemas and sibling indexes intact.
-        pending.entry = entry;
-        pending.prepare_graph_indexes = needs_index_catalog;
-        var pending_owned = true;
-        defer if (pending_owned) pending.deinit(self.alloc);
-        // Refresh outside the registry lock; the owner pin covers a cache
-        // replacement between this lookup and the admission recheck.
-        if (physical == null)
-            physical = self.lookupApplyOwnerCatalog(group_id, raw_descriptor);
-        if (!self.mutex.tryLock()) return error.RaftApplyWriterUnavailable;
-        defer self.mutex.unlock();
-        if (!self.canAcquireApplyLocked(group_id, table_name)) return error.RaftApplyWriterUnavailable;
-        request = self.findApplyOpenLocked(key, entry);
-        if (self.takeApplyProjectionFailureLocked(request)) |failed| {
-            claimed_open = failed;
-            return failed.projection_failure.?;
-        }
-        if (request) |queued| if (queued.refresh_serving_catalog) return error.RaftApplyWriterUnavailable;
-        if (self.tryAcquireWarmApplyLocked(group_id, table_name, raw_descriptor, if (physical) |cut| cut.bytes else null, needs_index_catalog, entry)) |lease| {
-            claimed_open = self.claimApplyOpenLocked(lease.entry, request);
-            return lease;
-        }
-        if (!self.canQueueApplyOpenLocked(key)) return error.RaftApplyWriterUnavailable;
-        self.queueApplyOpenLocked(pending);
-        pending_owned = false;
-        return error.RaftApplyWriterUnavailable;
     }
 
     // A follower can own the ordered producer before its serving catalog
@@ -13790,13 +13735,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         table_name: []const u8,
         raw_descriptor: descriptor_contract.Descriptor,
         projected: ?[]const u8,
-        needs_index_catalog: bool,
-        position: ?db_types.OrderedApplyReceipt,
+        graph: GraphReplay,
     ) ?Lease {
         for (self.entries.items) |entry| {
             if (entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name)) continue;
-            if (needs_index_catalog and !entry.graph_replay_indexes_prepared and
-                (position == null or !std.meta.eql(entry.graph_replay_covered, position))) continue;
+            if (!entry.graph_replay.permits(graph)) continue;
             if (entry.retired or entry.closing) continue;
             var descriptor = raw_descriptor;
             descriptor.indexes_json = projected orelse blk: {
@@ -14051,9 +13994,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 // would let the delayed capture mutate durable definitions.
                 const unchanged = for (self.entries.items) |entry| {
                     if (entry.group_id == group_id and std.mem.eql(u8, entry.table_name, table_name) and
-                        !entry.retired and !entry.closing and !entry.opened_for_historical_apply and
-                        (!controls.prepare_graph_indexes or entry.graph_replay_indexes_prepared) and
-                        descriptorMatches(entry, descriptor, true)) break true;
+                        matchesServingOwner(entry, descriptor, controls.graph_replay)) break true;
                 } else false;
                 if (!unchanged) return error.StorageKernelOwnerStaleDescriptor;
             }
@@ -14074,10 +14015,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             // During another group's recovery, only an exact warm lease may
             // bypass lifecycle serialization. Never initiate retirement or
             // reconfiguration through this path. All normal fences below apply.
-            if (peer != null and (entry.retired or
-                controls.native_adoption != null or controls.historical_raft_apply or controls.require_historical_owner or
-                entry.opened_for_historical_apply or (controls.prepare_graph_indexes and !entry.graph_replay_indexes_prepared) or
-                !descriptorMatches(entry, descriptor, true))) return self.coldSlotBusyLocked(controls, peer.?.group);
+            if (peer != null and (controls.native_adoption != null or controls.historical_raft_apply or controls.require_historical_owner or
+                !matchesServingOwner(entry, descriptor, controls.graph_replay))) return self.coldSlotBusyLocked(controls, peer.?.group);
             // A cached owner opened before restore intent must drain as well.
             // Compare the admitted binding in memory; warm hits need no marker I/O.
             // Ordinary descriptor acquisition may inherit an admitted restore
@@ -14114,19 +14053,11 @@ pub const ProvisionedKernelOwnerSource = struct {
             }
             if (entry.catalog_deferred and !entry.opened_for_historical_apply and !controls.allow_deferred_catalog and !controls.historical_raft_apply)
                 return error.StorageReadTemporarilyUnavailable;
-            const control_binding_changed = controls.native_adoption != null or
-                !std.mem.eql(u8, entry.restore_bootstrap_json, descriptor.restore_bootstrap_json) or
-                !std.meta.eql(entry.sql_persistence, descriptor.sql_persistence) or
-                !std.mem.eql(u8, entry.initial_child_bootstrap_json, descriptor.initial_child_bootstrap_json) or
-                entry.restore_cancel_recovery != descriptor.restore_cancel_recovery or
-                entry.restore_ha_replay != descriptor.restore_ha_replay;
-            if ((controls.prepare_graph_indexes and !entry.graph_replay_indexes_prepared) or
+            const control_binding_changed = controls.native_adoption != null or !controlBindingMatches(entry, descriptor);
+            if (!entry.graph_replay.permits(controls.graph_replay) or
                 (!controls.historical_raft_apply and entry.opened_for_historical_apply) or
                 (controls.require_historical_owner and !entry.opened_for_historical_apply) or
-                (!controls.durable_catalog and (!std.mem.eql(u8, entry.schema_json, descriptor.schema_json) or
-                    !std.mem.eql(u8, entry.indexes_json, descriptor.indexes_json) or
-                    ((!transition or descriptor.table_storage != null) and !std.meta.eql(entry.table_storage, descriptor.table_storage)) or
-                    ((!transition or descriptor.initial_range != null) and !descriptor_contract.initialRangesEqual(entry.initial_range, descriptor.initial_range)))) or control_binding_changed)
+                (!controls.durable_catalog and !catalogMatches(entry, descriptor, transition)) or control_binding_changed)
             {
                 // Compatible acquisitions take the shared path below.
                 // Protect only the replacement of the prepared owner.
@@ -14275,11 +14206,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         });
         var catalog_deferred: u8 = 0;
         var missing_graph_index: u8 = 0;
-        const position = if (controls.apply_open) |request| request.entry else null;
-        var replay: ?abi.OpenRequest.GraphReplay = if (controls.prepare_graph_indexes and position != null)
-            .{ .term = position.?.term, .index = position.?.index }
-        else
-            null;
+        var replay: ?abi.OpenRequest.GraphReplay = switch (controls.graph_replay) {
+            .receipt => |at| .{ .term = at.term, .index = at.index },
+            .none, .indexes => null,
+        };
         var lifetime_json: []const u8 = "";
         defer if (lifetime_json.len != 0) self.alloc.free(lifetime_json);
         var lifetime_context_json: []const u8 = "";
@@ -14386,7 +14316,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .sql_preparation_issuer = .fromSlice(self.sql_preparation_issuer orelse ""),
             .row_policy_authority_secret = .fromSlice(self.row_policy_authority_secret orelse ""),
             .row_policy_authority_issuer = .fromSlice(self.row_policy_authority_issuer orelse ""),
-            .historical_raft_apply = if (controls.prepare_graph_indexes) 2 else @intFromBool(controls.historical_raft_apply),
+            .historical_raft_apply = if (controls.graph_replay != .none) 2 else @intFromBool(controls.historical_raft_apply),
             .catalog_mode = if (controls.native_adoption != null) .lifetime_recovery else if (controls.durable_catalog) .durable_only else .descriptor,
             .owner_catalog_deferred_out = &catalog_deferred,
             .missing_graph_index_out = &missing_graph_index,
@@ -14478,9 +14408,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         entry.owner = owner;
         entry.apply_handoff_until_ns = .init(if (controls.apply_open != null) platform_time.monotonicNs() +| apply_handoff_timeout_ns else 0);
         entry.apply_projection = if (controls.historical_raft_apply) physical.pin() else null;
-        entry.graph_replay_covered = if (replay != null and replay.?.covered == 1) position else null;
-        entry.graph_replay_indexes_prepared = (controls.prepare_graph_indexes and entry.graph_replay_covered == null) or
-            (!controls.historical_raft_apply and missing_graph_index == 0);
+        entry.graph_replay = if (replay != null and replay.?.covered == 1)
+            controls.graph_replay
+        else if (controls.graph_replay != .none or (!controls.historical_raft_apply and missing_graph_index == 0))
+            .indexes
+        else
+            .none;
         entry.catalog_deferred = catalog_deferred != 0;
         entry.resident = residency == .resident or foreground_handoff;
         entry.observeInstalledCatalog(controls);
@@ -19593,7 +19526,7 @@ test "committed owner apply resumes the historical open after serving refresh" {
     var opened = try source.acquireApplyControlOwner(request, &failure);
     defer opened.deinit();
     try std.testing.expect(opened.entry.opened_for_historical_apply);
-    try std.testing.expect(opened.entry.graph_replay_indexes_prepared);
+    try std.testing.expect(opened.entry.graph_replay == .indexes);
     try std.testing.expectEqualStrings(historical.schema_json, opened.entry.schema_json);
     // The first ordered artifact grants a bounded replay turn. A later
     // artifact cannot renew it even if the historical owner is still warm.
@@ -20454,8 +20387,16 @@ test "committed owner apply restricts a retired graph replay to the covered rece
     var failure: ?anyerror = null;
     var opened = try source.acquireApplyControlOwner(request, &failure);
     defer opened.deinit();
-    try t.expect(!opened.entry.graph_replay_indexes_prepared);
-    try t.expectEqualDeep(request.entry, opened.entry.graph_replay_covered);
+    try t.expect(opened.entry.graph_replay == .receipt);
+    try t.expectEqualDeep(request.entry.?, opened.entry.graph_replay.receipt);
+    // The executor may retry an open before ordered apply has claimed it.
+    // Reuse the same verified receipt, never drain the owner for this retry.
+    {
+        var repeated = try source.acquireApplyControlOwner(request, &failure);
+        defer repeated.deinit();
+        try t.expect(repeated.entry == opened.entry);
+        try t.expect(!opened.entry.catalog_drain_pending);
+    }
     var replay = try source.acquireApplyOnlyWithCatalog(1, "docs", old, true, request.entry);
     defer replay.deinit();
     try t.expect(replay.entry == opened.entry);
@@ -20503,7 +20444,7 @@ test "source owner graph replay prepares its pinned index catalog" {
     }, 1, 2);
     const path = try std.fmt.allocPrint(alloc, "{s}/group-1/table-db", .{root});
     defer alloc.free(path);
-    var lease = try source.acquireDescriptorOnce(1, "docs", path, graph, .shared, .resident, .{ .historical_raft_apply = true, .prepare_graph_indexes = true });
+    var lease = try source.acquireDescriptorOnce(1, "docs", path, graph, .shared, .resident, .{ .historical_raft_apply = true, .graph_replay = .indexes });
     defer lease.deinit();
     const reconciled = try lease.owner().reconcile("docs", old.schema_json, "{\"links\":{\"type\":\"graph\"},\"new_idx\":{\"type\":\"full_text\"}}", null, false);
     try std.testing.expectEqual(@as(u64, 0), reconciled.indexes_added);
@@ -20549,7 +20490,7 @@ test "source owner graph replay lets a prepared decision drain before graph admi
     {
         var current = try source.acquireDescriptorOnce(1, "docs", path, graph, .shared, .resident, .{});
         defer current.deinit();
-        try std.testing.expect(!current.entry.graph_replay_indexes_prepared);
+        try std.testing.expect(current.entry.graph_replay == .none);
     }
     try applyCommittedForTest(&source, a, 1, "docs", graph, .{
         .transaction = .{ .resolve = .{ .txn_id = id, .status = .committed, .commit_version = 2 } },

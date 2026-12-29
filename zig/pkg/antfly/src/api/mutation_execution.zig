@@ -71,12 +71,12 @@ pub fn execute(
         // Retired decisions remain authoritative after a graph is dropped
         // or a split moves the request out of its original shard. Do not
         // propose an ordinary mutation to discover historical coordination.
-        if (!graph and key != null and (server.cfg.graph_request_claim != null or server.cfg.deployment_mode != .standalone)) {
+        if (!graph and key != null and server.cfg.deployment_mode != .standalone) {
             if (try coordinator.recoverIdentifiedMutation(server, a, user, context, tables, sync, key.?, .registry)) |outcome|
                 return outcome;
         }
         if (policy.plan(.{ .graph = graph }) == .coordinate) {
-            if (try coordinator.commitGraphMutation(server, a, user, context, tables, sync)) |outcome|
+            if (try coordinator.commitGraphMutation(server, writer, a, user, context, tables, sync)) |outcome|
                 return outcome;
             // A change between selection and participant capture requires a
             // fresh cut. Never downgrade an already selected constraint.
@@ -85,15 +85,21 @@ pub fn execute(
     }
     return switch (mode) {
         .transaction => writer.commitTransactionWithContext(a, tables, sync, context),
-        .multi_batch => writer.commitBatchWithContext(a, tables, sync, context) catch |err| {
-            if (err != error.IdentifiedGraphReservation) return err;
-            // The original owner verified the reservation at an applied
-            // prefix. Resolve only that identity. Never dispatch a second
-            // mutation or try to claim the key on another shard.
-            if (windowed or key == null) return error.CommitDecisionUnknown;
-            if (try coordinator.recoverIdentifiedMutation(server, a, user, context, tables, sync, key.?, .applied_reservation)) |outcome|
-                return outcome;
-            return error.CommitDecisionUnknown;
+        .multi_batch => blk: {
+            if (key != null and !windowed) {
+                const applied = writer.orderIdentified(a, tables, context, .rows) catch |err| switch (err) {
+                    error.IntentConflict, error.VersionConflict => return .{ .conflict = local.api_local_table_writes.boundConflict(tables[0], err) },
+                    else => return err,
+                };
+                if (applied) |result| switch (result.claim) {
+                    .ordinary_applied => return .{ .committed = .{ .participant_count = 1 } },
+                    // A reservation can outlive its constraint. Resolve only
+                    // its original identity, never a new attempt at the rows.
+                    .graph_reserved => return try coordinator.recoverIdentifiedMutation(server, a, user, context, tables, sync, key.?, .applied_reservation) orelse
+                        error.CommitDecisionUnknown,
+                };
+            }
+            break :blk writer.commitBatchWithContext(a, tables, sync, context);
         },
     };
 }

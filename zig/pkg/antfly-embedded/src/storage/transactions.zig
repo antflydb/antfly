@@ -884,14 +884,7 @@ pub const ParticipantState = struct {
             result.certified = decision.certified;
             // Read the resolution index in the very same primary view. A
             // terminal decision alone does not authorize coordinator GC.
-            const resolved = try resolvedParticipantsInRead(alloc, txn, id);
-            defer freeParticipantList(alloc, resolved);
-            for (resolved) |name| {
-                for (members) |member| {
-                    if (std.mem.eql(u8, name, member)) break;
-                } else return error.InvalidTimelineDecision;
-            }
-            result.retired = resolved.len == members.len;
+            result.retired = try deliverySetComplete(alloc, txn, id, members);
             if (result.phase == .committed and !result.retired) result.replay_sequence = record.replay_sequence;
             if (result.retired and index == 0 and !result.certified) return error.InvalidTimelineDecision;
         }
@@ -899,12 +892,58 @@ pub const ParticipantState = struct {
     }
 };
 
+fn deliverySetComplete(alloc: Allocator, read: anytype, id: TxnId, members: []const []const u8) !bool {
+    // The resolution reader validates the indexed entries and deduplicates
+    // the union with legacy ACKs. Equal counts alone cannot establish the set.
+    const resolved = try resolvedParticipantsInRead(alloc, read, id);
+    defer freeParticipantList(alloc, resolved);
+    for (resolved) |name| {
+        if (name.len == 0) return error.InvalidTimelineDecision;
+        for (members) |member| {
+            if (std.mem.eql(u8, name, member)) break;
+        } else return error.InvalidTimelineDecision;
+    }
+    return resolved.len == members.len;
+}
+
+// A metadata-owned decision has no native ordinal. A legacy outcome without
+// an ordinal is indistinguishable until the retained external record proves
+// ownership, activation and terminal resolution at this exact applied cut.
+fn registryRetiredForHandoff(alloc: Allocator, read: anytype, owner: RecoveryOwner, id: TxnId) !bool {
+    const held = try range_visibility.recoveryOwner(read) orelse return error.MissingTimelineBaseline;
+    if (!std.meta.eql(held, owner)) return error.InvalidTimelineOwner;
+    const record = try decodeRecord((try optionalTopologyValue(read, &makeRecordKey(id))) orelse return false);
+    const registry = record.external_decision_owner orelse return false;
+    if (record.status == .pending) return false;
+    _ = try externalVisibility(read, id, record, registry);
+
+    // A DAG source or voting authority retains the roster until its global
+    // release. An abort preceding BEGIN can instead have one local member.
+    const key = makeSidecarKey(participants_prefix, id);
+    const count = try participantListCountInRead(read, &key);
+    if (count == 0) return false;
+    if (count > 64 or try participantListCountInRead(read, &makeSidecarKey(resolved_participants_prefix, id)) > count)
+        return error.InvalidTimelineDecision;
+    const members = try decodeParticipantList(alloc, try read.get(&key));
+    defer freeParticipantList(alloc, members);
+    if (try optionalTopologyValue(read, &makeSidecarKey(participant_index_prefix, id))) |raw| {
+        const index = try ParticipantIndex.decode(raw);
+        if (index.enlisted != count) return error.InvalidTimelineDecision;
+        for (members) |member| {
+            const enrolled = (try optionalTopologyValue(read, &makeParticipantIndexKey(participant_index_prefix, id, member))) orelse
+                return error.InvalidTimelineDecision;
+            if (!std.mem.eql(u8, enrolled, member)) return error.InvalidTimelineDecision;
+        }
+    }
+    return deliverySetComplete(alloc, read, id, members);
+}
+
 /// A retained outcome alone is insufficient. Require the matching
 /// participant journal and its complete delivery set in the same view.
 /// ParticipantState also requires coordinator certification at ordinal 0.
 pub fn retiredForHandoff(alloc: Allocator, read: anytype, owner: RecoveryOwner, id: TxnId) !bool {
     const evidence = try range_visibility.outcome(read, id) orelse return false;
-    const ordinal = evidence.ordinal orelse return false;
+    const ordinal = evidence.ordinal orelse return registryRetiredForHandoff(alloc, read, owner, id);
     const members = try decodeParticipantList(alloc, try read.get(&makeSidecarKey(participants_prefix, id)));
     defer freeParticipantList(alloc, members);
     if (ordinal >= members.len) return error.InvalidTimelineDecision;
@@ -12670,6 +12709,10 @@ const ExternalStatementFixture = struct {
     }
 
     fn begin(store: *DocStore, manager: *TxnManager) !void {
+        return beginWithRoster(store, manager, &.{"owner"});
+    }
+
+    fn beginWithRoster(store: *DocStore, manager: *TxnManager, roster: []const []const u8) !void {
         {
             var txn = try store.beginWriteTxn();
             errdefer txn.abort();
@@ -12677,11 +12720,17 @@ const ExternalStatementFixture = struct {
             try txn.commit();
         }
         var metadata: range_visibility.MetadataReceipt = .{};
-        try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(id, 10, 1, &.{"owner"}, true, true, .{
+        try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(id, 10, 1, roster, true, true, .{
             .external_decision_owner = registry,
             .ordered_begin = true,
             .writes = try markers(store, &metadata, 2),
         });
+    }
+
+    fn expectBlocked(store: *DocStore) !void {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectError(error.TimelineDrainRequired, range_visibility.drainedParent(&read, entry(1).owner));
     }
 
     fn checkRecovery(manager: *TxnManager) !void {
@@ -12722,7 +12771,7 @@ test "docstore statement timeline external prepared commit keeps metadata versio
         defer store.close();
         var manager = try TxnManager.init(a, &store);
         defer manager.deinit();
-        try H.begin(&store, &manager);
+        try H.beginWithRoster(&store, &manager, &.{ "owner", "peer" });
         try std.testing.expect(try manager.readExternalTimelineVote(H.id, H.registry, owner) == null);
         const rows = [_]WriteIntent{.{ .key = "held", .value = "value" }};
         var extra = MutationExtraBatch{ .external_decision_owner = H.registry, .timeline_vote = H.prepare(3) };
@@ -12730,6 +12779,7 @@ test "docstore statement timeline external prepared commit keeps metadata versio
         try std.testing.expectError(error.InvalidTimelineOwner, manager.writeIntentsExtraBatch(H.id, &rows, &.{}, extra));
         extra.timeline_vote = H.prepare(3);
         try manager.writeIntentsExtraBatch(H.id, &rows, &.{}, extra);
+        try H.expectBlocked(&store);
         try std.testing.expectError(error.ExternalTransactionDecisionChanged, manager.readExternalTimelineVote(H.id, changed, owner));
         var displaced = owner;
         displaced.incarnation[0] ^= 1;
@@ -12757,9 +12807,15 @@ test "docstore statement timeline external prepared commit keeps metadata versio
         try std.testing.expectError(error.InvalidTimelineDecision, verifyDecisionReplay(&store, H.id, 77, H.decision(5, VisibilityTime.tick(8))));
         try std.testing.expectError(error.ExternalTransactionDecisionRequired, manager.markParticipantsResolvedExtraBatch(H.id, &.{"owner"}, .{}));
         try std.testing.expectError(error.InvalidTimelinePosition, manager.markParticipantsResolvedExtraBatch(H.id, &.{"owner"}, .{ .external_decision_owner = H.registry }));
+        try H.expectBlocked(&store);
         try manager.markParticipantsResolvedExtraBatch(H.id, &.{"owner"}, .{
             .external_decision_owner = H.registry,
             .writes = try H.markers(&store, &metadata, 6),
+        });
+        try H.expectBlocked(&store);
+        try manager.markParticipantsResolvedExtraBatch(H.id, &.{"peer"}, .{
+            .external_decision_owner = H.registry,
+            .writes = try H.markers(&store, &metadata, 7),
         });
         try std.testing.expect(!try manager.cleanupTransactionMetadataIfEligible(H.id, 2000, 2000));
     }
@@ -12768,7 +12824,31 @@ test "docstore statement timeline external prepared commit keeps metadata versio
     var manager = try TxnManager.init(a, &store);
     defer manager.deinit();
     try H.checkRecovery(&manager);
-    _ = try manager.resolveIntentsWithExtraBatch(H.id, .committed, 77, .{ .external_decision_owner = H.registry, .timeline_decision = H.decision(7, at) });
+    {
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        try std.testing.expectError(error.TimelineDrainRequired, range_visibility.stageHistoricalReset(&txn, H.binding));
+        try std.testing.expectEqual(at, (try range_visibility.outcome(&txn, H.id)).?.commit.?);
+    }
+    // Cold handoff needs the exact ACK names, not only a complete counter.
+    {
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        try txn.delete(&makeParticipantIndexKey(resolved_index_prefix, H.id, "peer"));
+        try txn.put(&makeParticipantIndexKey(resolved_index_prefix, H.id, "outsider"), "outsider");
+        try std.testing.expectError(error.InvalidTimelineDecision, range_visibility.drainedParent(&txn, owner));
+    }
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        const head = try range_visibility.drainedParent(&read, owner);
+        try std.testing.expectEqual(@as(u64, 7), head.position.index);
+        try std.testing.expectEqual(at, head.last);
+        var displaced = owner;
+        displaced.lineage[0] ^= 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, retiredForHandoff(a, &read, displaced, H.id));
+    }
+    _ = try manager.resolveIntentsWithExtraBatch(H.id, .committed, 77, .{ .external_decision_owner = H.registry, .timeline_decision = H.decision(8, at) });
     var read = try store.beginReadTxn();
     defer read.abort();
     var bytes: [16]u8 = undefined;
@@ -12846,9 +12926,18 @@ test "docstore statement timeline external zero row DAG votes attach once and pr
     try std.testing.expectEqual(VisibilityTime.tick(3), (try manager.readExternalTimelineVote(H.id, H.registry, H.entry(8).owner)).?);
     _ = try manager.resolveIntentsWithExtraBatch(H.id, .aborted, 26, .{ .external_decision_owner = H.registry, .timeline_decision = H.decision(9, null) });
     try verifyDecisionReplay(&store, H.id, 26, H.decision(9, null));
+    try H.expectBlocked(&store);
+    try manager.markParticipantsResolvedExtraBatch(H.id, &.{"owner"}, .{
+        .external_decision_owner = H.registry,
+        .writes = try H.markers(&store, &metadata, 10),
+    });
     var read = try store.beginReadTxn();
     defer read.abort();
     try std.testing.expectError(error.MissingTimelineVote, range_visibility.readReservation(&read, H.id));
+    // Both the prepared DAG abort and the pre-BEGIN abort are now final.
+    const head = try range_visibility.drainedParent(&read, H.entry(10).owner);
+    try std.testing.expectEqual(@as(u64, 10), head.position.index);
+    try std.testing.expectEqual(VisibilityTime.tick(3), head.last);
 }
 
 test "external prepared coordinator retains LSM vote across cold timeout and requires exact resolution authority" {

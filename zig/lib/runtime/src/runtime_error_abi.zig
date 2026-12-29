@@ -44,7 +44,7 @@ test "identified batch failures preserve meaning across API and data callbacks" 
     try std.testing.expectEqual(@backingInt(Code.conflict), conflict.code);
     try std.testing.expectEqual(@as(c_int, 1236), conflict.detail);
     try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
-    for ([_]anyerror{ error.IdentifiedGraphReservation, error.IdentifiedReceiptAbsent, error.SyncPolicyUnsatisfied }) |err|
+    for ([_]anyerror{ error.IdentifiedReceiptAbsent, error.SyncPolicyUnsatisfied }) |err|
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
 }
 
@@ -1525,7 +1525,7 @@ pub const Detail = enum(c_int) {
     timeline_dag_attempt_conflict = 1392,
     timeline_dag_invalid_mutation = 1393,
     unsupported_table_command = 1394,
-    identified_graph_reservation = 1395,
+    // 1395 retired. Applied reservations travel with their receipt.
     identified_receipt_absent = 1396,
     sync_policy_unsatisfied = 1397,
 };
@@ -2721,7 +2721,6 @@ pub fn statusFromError(err: anyerror) Status {
         error.UnsupportedTableCommand => status(.unsupported, .unsupported_table_command),
         error.IdentifiedBatchUnsupported => status(.unsupported, .identified_batch_unsupported),
         error.RequestConflict => status(.conflict, .request_conflict),
-        error.IdentifiedGraphReservation => status(.conflict, .identified_graph_reservation),
         error.IdentifiedReceiptAbsent => status(.not_found, .identified_receipt_absent),
         error.SyncPolicyUnsatisfied => status(.unavailable, .sync_policy_unsatisfied),
         error.RequestExpired => status(.conflict, .request_expired),
@@ -4275,7 +4274,6 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .unsupported_table_command => "UnsupportedTableCommand",
         .identified_batch_unsupported => "IdentifiedBatchUnsupported",
         .request_conflict => "RequestConflict",
-        .identified_graph_reservation => "IdentifiedGraphReservation",
         .identified_receipt_absent => "IdentifiedReceiptAbsent",
         .sync_policy_unsatisfied => "SyncPolicyUnsatisfied",
         .request_expired => "RequestExpired",
