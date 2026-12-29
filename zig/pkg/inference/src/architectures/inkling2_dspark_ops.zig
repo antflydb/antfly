@@ -129,9 +129,12 @@ pub const Draft = struct {
     embed_norm: CT,
     unembed: CT,
     layers: [num_layers][@typeInfo(LayerWeight).@"enum".field_names.len]CT,
-    /// The anchor's embedding row on the raw backend, kept until the next
-    /// proposal so a recorded block can read it.
-    anchor_row: ?CT,
+    /// The anchor's embedding row `[1, width]`: each proposal uploads it
+    /// from the host table on the raw backend and copies it here, so a
+    /// recorded block always reads this one tensor.
+    anchor_row: CT,
+    /// The last upload, kept until the next proposal's so its copy completes.
+    anchor_upload: ?CT,
     final_norm: CT,
     context_norm: CT,
     rnn: CT,
@@ -196,7 +199,7 @@ pub const Draft = struct {
         self.padded_vocab = text.vocab_size;
         self.logit_cap = text.final_logit_softcapping;
         self.model = model;
-        self.anchor_row = null;
+        self.anchor_upload = null;
         self.embed_norm = model.embed_norm;
         self.unembed = model.unembed;
         self.loaded = 0;
@@ -271,15 +274,16 @@ pub const Draft = struct {
         for (1..block_rows) |r| @memcpy(template[r * width * 2 ..][0 .. width * 2], mask);
         self.block = try S.keep(&owned, allocator, try uploadBf16(cb, template, block_rows, width));
         self.zero_state = try S.keep(&owned, allocator, try zerosBf16(cb, allocator, 1, rank));
+        self.anchor_row = try S.keep(&owned, allocator, try zerosBf16(cb, allocator, 1, width));
         owned.clearRetainingCapacity();
         return self;
     }
 
     pub fn deinit(self: *Draft, cb: *const ComputeBackend) void {
         self.endRequest(cb);
-        if (self.anchor_row) |t| cb.free(t);
+        if (self.anchor_upload) |t| cb.free(t);
         for (self.layers) |layer| for (layer) |t| cb.free(t);
-        for ([_]CT{ self.final_norm, self.context_norm, self.rnn, self.rnn_bias, self.previous, self.folded, self.fold_bias, self.block, self.zero_state }) |t| cb.free(t);
+        for ([_]CT{ self.final_norm, self.context_norm, self.rnn, self.rnn_bias, self.previous, self.folded, self.fold_bias, self.block, self.zero_state, self.anchor_row }) |t| cb.free(t);
     }
 
     /// Reserve a request's caches for `capacity` tokens and feature planes
@@ -414,9 +418,11 @@ pub const Draft = struct {
         const position = self.position;
         // The block: the anchor's normalized embedding, then the masks.
         const fresh = try self.model.tokenRows(raw_cb, &.{anchor});
-        if (self.anchor_row) |old| raw_cb.free(old);
-        self.anchor_row = fresh;
-        const source = if (plan_mod.PlanCompute.fromBackend(cb)) |plan| try temps.need(try plan.adoptAs(fresh, plan_mod.key("inkling2-dspark-anchor-row", &.{}))) else fresh;
+        if (self.anchor_upload) |old| raw_cb.free(old);
+        self.anchor_upload = fresh;
+        if (!try raw_cb.copyElements(&.{ .dst = self.anchor_row, .dst_first = 0, .src = fresh, .src_first = 0, .count = width }))
+            return error.UnsupportedOperation;
+        const source = if (plan_mod.PlanCompute.fromBackend(cb)) |plan| try temps.need(try plan.adoptAs(self.anchor_row, plan_mod.key("inkling2-dspark-anchor-row", &.{}))) else self.anchor_row;
         const anchor_row = try temps.needAt(@src(), try cb.indexedRowRms(&.{ .table = source, .gamma = self.embed_norm, .ids = &.{0}, .table_rows = 1, .width = width, .epsilon = self.eps }));
         try temps.copy(self.block, 0, anchor_row, 0, width);
         var residual = self.block;

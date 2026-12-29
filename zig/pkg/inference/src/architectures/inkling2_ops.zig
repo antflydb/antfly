@@ -427,10 +427,13 @@ pub const Sequence = struct {
     /// synchronizes the stream on CUDA).
     page_tables: [2]?CT = .{ null, null },
     page_ids: [2]std.ArrayList(i32) = .{ .empty, .empty },
-    /// The current step's token embedding rows, uploaded from the host
-    /// table before the forward (`Step.tokenEmbeddings`) and kept until the
-    /// next step replaces them, so a recorded forward can read them.
-    token_rows: ?CT = null,
+    /// The step's token embedding rows, `[max_append_rows, hidden]`: each
+    /// step uploads its rows from the host table (`Step.tokenEmbeddings`)
+    /// and copies them here before the forward, so a recorded forward always
+    /// reads this one tensor.
+    token_rows: CT,
+    /// The last upload, kept until the next step's so its copy completes.
+    token_upload: ?CT = null,
 
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, max_tokens: u32) !Sequence {
         return initRows(cb, allocator, model, max_tokens, 1);
@@ -504,6 +507,9 @@ pub const Sequence = struct {
         try made.append(allocator, self.prelude);
         self.bank = try zerosBf16(cb, allocator, 2 * block_rows, hidden);
         try made.append(allocator, self.bank);
+        self.token_rows = try zerosBf16(cb, allocator, block_rows, hidden);
+        try made.append(allocator, self.token_rows);
+        self.token_upload = null;
         self.windows = @splat(@splat(@splat(null)));
         self.window_side = 0;
         self.attention_rows = null;
@@ -530,7 +536,8 @@ pub const Sequence = struct {
         for ([_]CT{ self.stack, self.prelude, self.bank }) |t| cb.free(t);
         for (self.windows) |side| for (side) |kinds| for (kinds) |maybe| if (maybe) |t| cb.free(t);
         if (self.attention_rows) |t| cb.free(t);
-        if (self.token_rows) |t| cb.free(t);
+        cb.free(self.token_rows);
+        if (self.token_upload) |t| cb.free(t);
         for (&self.page_tables, &self.page_ids) |table, *ids| {
             if (table) |t| cb.free(t);
             ids.deinit(self.allocator);
@@ -658,20 +665,26 @@ const Step = struct {
     }
 
     /// Each token's embedding row with its norm, BF16 `[tokens.len,
-    /// hidden]`: the rows are gathered on the host and uploaded on the raw
-    /// backend (they outlive the forward), adopted by role under a plan so
-    /// one recording reads each step's rows, and normalized on `self.cb`.
+    /// hidden]`. The rows are gathered on the host, uploaded on the raw
+    /// backend and copied into `seq.token_rows` there, before and outside
+    /// the forward; under a plan that tensor is adopted by role, so one
+    /// recording reads each step's rows. The norm runs on `self.cb`.
     fn tokenEmbeddings(self: *Step, tokens: []const u32) !CT {
         const model = self.model;
         const text = model.text;
+        const width: usize = text.hidden_size;
+        if (tokens.len > self.seq.max_append_rows) return error.InvalidInkling2Context;
         const fresh = try model.tokenRows(self.raw_cb, tokens);
-        if (self.seq.token_rows) |old| self.raw_cb.free(old);
-        self.seq.token_rows = fresh;
-        const source = if (plan_mod.PlanCompute.fromBackend(self.cb)) |plan| try self.keep(try plan.adoptAs(fresh, plan_mod.key("inkling2-token-rows", &.{}))) else fresh;
+        if (self.seq.token_upload) |old| self.raw_cb.free(old);
+        self.seq.token_upload = fresh;
+        if (!try self.raw_cb.copyElements(&.{ .dst = self.seq.token_rows, .dst_first = 0, .src = fresh, .src_first = 0, .count = tokens.len * width }))
+            return error.UnsupportedOperation;
+        const table = self.seq.token_rows;
+        const source = if (plan_mod.PlanCompute.fromBackend(self.cb)) |plan| try self.keep(try plan.adoptAs(table, plan_mod.key("inkling2-token-rows", &.{}))) else table;
         const ids = try self.allocator.alloc(u32, tokens.len);
         defer self.allocator.free(ids);
         for (ids, 0..) |*id, index| id.* = @intCast(index);
-        return self.needAt(@src(), try self.cb.indexedRowRms(&.{ .table = source, .gamma = model.embed_norm, .ids = ids, .table_rows = @intCast(tokens.len), .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
+        return self.needAt(@src(), try self.cb.indexedRowRms(&.{ .table = source, .gamma = model.embed_norm, .ids = ids, .table_rows = self.seq.max_append_rows, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
     }
 
     /// Host storage for `rows` stack row ids, valid until the step ends.
