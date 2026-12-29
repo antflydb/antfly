@@ -7453,7 +7453,6 @@ pub const MetadataAdminVoprSource = struct {
             // VOPR's public catalog façade does not own the private
             // publication/coordination protocols. Keep these explicit so a
             // newly added Call remains visible to exhaustive compilation.
-            .shuffle_join_lease_read,
             .shuffle_join_lease_upsert,
             .shuffle_join_lease_remove,
             .managed_table_file,
