@@ -312,7 +312,9 @@ pub fn build(b: *std.Build) void {
 
     const exe = @import("build/commands.zig").addCommands(workflow_ctx, true);
     const compile_check = b.addExecutable(.{ .name = "antfly-inference-check", .root_module = exe.root_module });
-    b.step("check", "Type-check the inference executable without emitting a binary").dependOn(&compile_check.step);
+    const check_step = b.step("check", "Type-check the inference executable without emitting a binary");
+    check_step.dependOn(&compile_check.step);
+    check_step.dependOn(&@import("build/commands.zig").addArchConfigAudit(workflow_ctx).step);
 
     exe.root_module.strip = strip;
     const kernel_jit_package_exe = b.addExecutable(.{

@@ -505,7 +505,7 @@ fn whisperReducedByDefault(config: anytype) bool {
 /// publication. Generic compute policy never consults model-named variables.
 fn resolveSeq2seqPolicy(architecture: ArchConfig, initial: seq2seq_policy.Seq2seq) seq2seq_policy.Seq2seq {
     var policy = initial;
-    if (architecture != .whisper) return policy;
+    if (std.meta.activeTag(architecture) != .whisper) return policy;
     if (comptime !built.has(.whisper)) return policy;
     // Whisper takes the reduced route (F16 weights, the row-pair decoder
     // GEMV, F16 tensor-core encoder attention and a half cross cache) unless
@@ -725,7 +725,7 @@ pub const LoadOptions = struct {
 /// Selection borrows the prepared producer, after its source store has moved.
 /// The original LoadedModel no longer owns an inventory at this boundary.
 pub fn nativeExecutionPlan(prepared: *const host_weights.PreparedWeights, options: LoadOptions) ?@import("../execution/gemma4_native_plan.zig").Plan {
-    if (prepared.architecture != .gpt) return null;
+    if (std.meta.activeTag(prepared.architecture) != .gpt) return null;
     const policy = @import("../execution/gemma4_native_plan.zig");
     const explicit = platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") != null;
     const automatic = options.allow_automatic_plan and policy.automaticArtifact(prepared.architecture.gpt, if (prepared.weights.tensor_store) |store| store.ggufFile() else null);

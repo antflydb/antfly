@@ -270,7 +270,7 @@ fn extractWindows(cb: *const compute.ComputeBackend, a: A, config: executor.Enco
         defer cb.free(hidden);
         return core.runFromHidden(cb, a, hidden, config.hiddenSize(), batches[0].samples[0], &item.compiled, options, head_options);
     }
-    if (config != .deberta or batches.len == 0 or batches.len > 8) return error.InvalidExtractionInput;
+    if (std.meta.activeTag(config) != .deberta or batches.len == 0 or batches.len > 8) return error.InvalidExtractionInput;
     var sequence_length: usize = 0;
     for (batches) |batch| sequence_length = @max(sequence_length, batch.samples[0].input_ids.len);
     if (sequence_length == 0 or sequence_length > 512) return error.InvalidExtractionInput;

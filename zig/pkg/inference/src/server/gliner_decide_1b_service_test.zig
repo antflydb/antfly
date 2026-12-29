@@ -1198,7 +1198,7 @@ fn directKernelPerformance() !void {
     defer if (handle_live) handle.release();
     const loaded = handle.get();
     const session_config = try factory.getGlinerSpanConfig(loaded.session);
-    if (session_config != .modern_bert) return error.InvalidFamilyReference;
+    if (std.meta.activeTag(session_config) != .modern_bert) return error.InvalidFamilyReference;
     const config = span_executor.EncoderConfig{ .modern_bert = session_config.modern_bert };
     const cached = try expectCachedWithActiveHandles(&node, directory, .metal, 1);
     const resident_model = try modelOwned(&node);

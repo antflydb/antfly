@@ -1020,7 +1020,7 @@ pub fn extractionBatchItems(request: *const wire.Request, request_plan: *const P
 }
 
 fn executePiiBatches(cb: *const compute.ComputeBackend, allocator: Allocator, config: EncoderConfig, request: *const wire.Request, request_plan: *const Plan, options: Options, writer: *wire.ResponseWriter) !void {
-    if (config != .deberta) return error.UnsupportedGlinerSpanV2Task;
+    if (std.meta.activeTag(config) != .deberta) return error.UnsupportedGlinerSpanV2Task;
     const core = @import("gliner_span_extraction.zig");
     var remaining_values = options.pipeline.max_output_values;
     var offset: usize = 0;

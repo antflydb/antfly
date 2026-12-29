@@ -1170,7 +1170,7 @@ test "context generation keeps GGUF EOS defaults with a minimal model sidecar" {
 pub fn applyQualifiedGlinerSpecialtyExecutionPolicy(arch_config: *ArchConfig, profile: gliner_specialty.Profile) !void {
     if (profile != .pii) return;
     if (comptime !hasPayload(.gliner)) return error.UnsupportedGlinerSpecialtyArtifact;
-    if (arch_config.* != .gliner) return error.UnsupportedGlinerSpecialtyArtifact;
+    if (std.meta.activeTag(arch_config.*) != .gliner) return error.UnsupportedGlinerSpecialtyArtifact;
     arch_config.gliner.metal_require_f32_weight_mirrors = true;
 }
 

@@ -298,7 +298,7 @@ fn prepareLayaResidentImpl(session: Session, published: Session, control: ?Infer
     if (session.vtable != &arch_vtable or !@import("../ops/metal/families/laya.zig").enabled()) return;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
     // Packed rows use the generic masked encoder, not the fused resident kernels.
-    if (self.backend_type != .metal or self.arch_config != .modern_bert or self.arch_config.modern_bert.laya == null or isPackedLaya(self)) return;
+    if (self.backend_type != .metal or std.meta.activeTag(self.arch_config) != .modern_bert or self.arch_config.modern_bert.laya == null or isPackedLaya(self)) return;
     if (!@import("../ops/metal/families/laya.zig").enabledFor(self.arch_config.modern_bert.laya.?)) return;
     try @import("../models/resident_preparation.zig").prepareLaya(.{ .ptr = self, .session = session, .create = createPreparationBackend }, published, self.allocator, self.arch_config.modern_bert, control);
 }
@@ -1902,7 +1902,7 @@ fn publishMetalProviderOutsideExecution(session: Session, arch: *ArchSession, co
 /// `ANTFLY_METAL_BERT_TENSOR_ATTENTION=0` restores the generic one-query
 /// kernel.
 fn bertTensorAttention(self: *const ArchSession) bool {
-    if (self.arch_config != .bert) return false;
+    if (std.meta.activeTag(self.arch_config) != .bert) return false;
     return bertTensorAttentionEnabled(platform.env.getenv("ANTFLY_METAL_BERT_TENSOR_ATTENTION"));
 }
 
@@ -3267,7 +3267,7 @@ pub fn gemmaCudaOwnedTextWidth(session: Session) ?usize {
     if (provider.ptr != session.ptr or provider.services != &archComputeServices) return null;
     const actual: *const ArchSession = @ptrCast(@alignCast(session.ptr));
     if (&actual.model_lifetime != model) return null;
-    if (actual.backend_type != .cuda or actual.arch_config != .embedding_gemma2 or actual.task == .classifier or actual.task == .extractor) return null;
+    if (actual.backend_type != .cuda or std.meta.activeTag(actual.arch_config) != .embedding_gemma2 or actual.task == .classifier or actual.task == .extractor) return null;
     const config = actual.arch_config.embedding_gemma2.resident orelse return null;
     config.validate() catch return null;
     if (!config.isOfficialTextTopology()) return null;
@@ -3308,7 +3308,7 @@ pub fn validateNativePanelPreparationReceiver(session: Session) !void {
     if (session.compute_backend_provider) |provider| if (provider.services != &archComputeServices or provider.ptr != session.ptr) return error.ForeignNativeWeightModel;
     const actual: *ArchSession = @ptrCast(@alignCast(model.owner));
     if (&actual.model_lifetime != model) return error.ForeignNativeWeightModel;
-    if (actual.backend_type != .native or actual.arch_config != .embedding_gemma2) return;
+    if (actual.backend_type != .native or std.meta.activeTag(actual.arch_config) != .embedding_gemma2) return;
     const cache_binding = if (actual.backend_data.native.tier_cache) |*cache| cache.admission else null;
     const raw = session.run_admission == null and model.model_lease == null and model.resource_pin == null and model.admission_domain == null and cache_binding == null;
     if (raw) return;
@@ -3326,7 +3326,7 @@ pub fn nativePanelPreparationModelData(session: Session) ?*native_mod.WeightStor
     const model = session.model_lifetime orelse return null;
     if (provider.services != &archComputeServices or provider.ptr != session.ptr or model.owner != provider.ptr or model.destroy_fn != archClose or session.execution_gate != &model.execution_gate) return null;
     const owner: *ArchSession = @ptrCast(@alignCast(provider.ptr));
-    if (&owner.model_lifetime != model or owner.backend_type != .native or owner.arch_config != .embedding_gemma2 or owner.graph_runtime_strategy != null) return null;
+    if (&owner.model_lifetime != model or owner.backend_type != .native or std.meta.activeTag(owner.arch_config) != .embedding_gemma2 or owner.graph_runtime_strategy != null) return null;
     const domain = model.admission_domain orelse return null;
     if (domain.controller() != session.run_admission.?.controller) return null;
     return &owner.backend_data.native;
@@ -3589,7 +3589,7 @@ pub fn nativeMatrixScratchCandidate(session: Session, inputs: @import("prepared_
     const domain = model.retainAdmissionDomain(policy.controller) orelse return null;
     defer domain.release();
     const owner: *const ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (owner.arch_config != .modern_bert) return null;
+    if (std.meta.activeTag(owner.arch_config) != .modern_bert) return null;
     if (comptime !built.hasAny(&.{ .modern_bert, .gliner })) return built.notBuilt(.modern_bert);
     const cfg = owner.arch_config.modern_bert;
     const laya = cfg.laya orelse return null;
@@ -3636,7 +3636,7 @@ pub fn nativeMatrixScratchMatches(session: Session, geometry: ops.kernel_descrip
     if (comptime !build_options.enable_native) return false;
     const data = nativeWeightPreparationModelData(session) orelse return false;
     const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (owner.arch_config != .modern_bert) return false;
+    if (std.meta.activeTag(owner.arch_config) != .modern_bert) return false;
     if (comptime !built.hasAny(&.{ .modern_bert, .gliner })) return built.notBuilt(.modern_bert);
     const cfg = owner.arch_config.modern_bert;
     const laya = cfg.laya orelse return false;
@@ -3750,7 +3750,7 @@ pub fn nativePackedMatrixReady(session: Session, geometry: ops.kernel_descriptor
     if (!try nativeMatrixScratchMatches(session, geometry)) return false;
     const data = nativeWeightPreparationModelData(session) orelse return false;
     const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (owner.arch_config != .modern_bert) return false;
+    if (std.meta.activeTag(owner.arch_config) != .modern_bert) return false;
     if (comptime !built.hasAny(&.{ .modern_bert, .gliner })) return built.notBuilt(.modern_bert);
     const cfg = owner.arch_config.modern_bert;
     const laya = cfg.laya orelse return false;
@@ -3793,7 +3793,7 @@ pub fn nativePackedMatrixReady(session: Session, geometry: ops.kernel_descriptor
 pub fn collectNativeMatrixScratchCallOutsideExecution(session: Session, inputs: []const Tensor, allocator: std.mem.Allocator, current: @import("cleanup_context.zig").Context) !?NativeMatrixScratchCall {
     if (session.vtable != &arch_vtable or nativeWeightPreparationModelData(session) == null) return null;
     const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (owner.arch_config != .modern_bert) return null;
+    if (std.meta.activeTag(owner.arch_config) != .modern_bert) return null;
     const laya = owner.arch_config.modern_bert.laya orelse return null;
     if (!laya.packing.enabled()) return null;
     const cache = owner.laya_trunk_cache orelse return null;
@@ -4237,7 +4237,7 @@ fn archRunResidentWithControl(
 /// strategies retain their chosen runtime and decline this eager resident seam.
 /// Host wrappers remain responsible for their explicit final host outputs.
 fn archRunMediaResident(self: *ArchSession, inputs: []const Tensor, allocator: std.mem.Allocator, control: ?InferenceExecutionControl) !?ResidentOutputs {
-    if (self.arch_config != .clip and self.arch_config != .clap) return null;
+    if (std.meta.activeTag(self.arch_config) != .clip and std.meta.activeTag(self.arch_config) != .clap) return null;
     if (graphRuntimeStrategyEnabled(self.graph_runtime_strategy)) return null;
     if (inputs.len == 0) return error.MissingInputs;
     const first = inputs[0];
@@ -4321,7 +4321,7 @@ fn eagerResidentRunForPublication(ptr: *anyopaque, inputs: []const Tensor, alloc
 }
 
 fn archRunIncrementalEncoderResident(self: *ArchSession, inputs: []const Tensor, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, publication_epoch: ?*const @import("retirement_sink.zig").Epoch) !?ResidentOutputs {
-    if (self.arch_config != .whisper or inputs.len != 1) return null;
+    if (std.meta.activeTag(self.arch_config) != .whisper or inputs.len != 1) return null;
     const first = inputs[0];
     if (first.dtype != .f32 or !std.mem.eql(u8, first.name, "input_features")) return null;
     const config = self.arch_config.whisper;
@@ -4588,7 +4588,7 @@ fn archRunResidentImpl(ptr: *anyopaque, inputs: []const Tensor, allocator: std.m
     };
     if (current_context) |*active| {
         if (comptime !build_options.enable_native) return error.ForeignNativeWeightModel;
-        if (self.backend_type != .native or self.arch_config != .embedding_gemma2 or active.native_weights == null or active.cleanup.boundary == null or active.recurrent_state != null or active.workspace_uses != null) return error.ForeignNativeWeightModel;
+        if (self.backend_type != .native or std.meta.activeTag(self.arch_config) != .embedding_gemma2 or active.native_weights == null or active.cleanup.boundary == null or active.recurrent_state != null or active.workspace_uses != null) return error.ForeignNativeWeightModel;
         if (try active.cleanup.boundary.?.isSealed()) return error.RetirementEpochSealed;
         if (!@import("../ops/native_compute.zig").isCanonicalVTable(cb.vtable)) return error.ForeignNativeWeightModel;
         cb.call_context = active;
@@ -4935,7 +4935,7 @@ pub fn getEmbeddingGemma2CudaPolicy(session: Session) ?@import("../ops/cuda/fami
     if (comptime !build_options.enable_cuda) return null;
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (self.backend_type != .cuda or self.arch_config != .embedding_gemma2) return null;
+    if (self.backend_type != .cuda or std.meta.activeTag(self.arch_config) != .embedding_gemma2) return null;
     return self.backend_data.cuda.compute.embedding_gemma2.policy;
 }
 
@@ -5092,7 +5092,7 @@ fn archExecutionCapabilities(raw: *anyopaque) @import("../backends/session.zig")
             self.backend_data.cuda.compute.embedding_gemma2.policy.arithmeticBits() == 0;
         return .{ .text_batch_rows = if (eligible) 4 else 1, .text_batch_tokens = if (eligible) 8192 else 0, .text_batch_padded_tokens = if (eligible) 8192 else 0 };
     }
-    if (self.arch_config != .gpt) return .{};
+    if (std.meta.activeTag(self.arch_config) != .gpt) return .{};
     if (comptime !built.has(.gpt)) return .{};
     const cfg = self.arch_config.gpt;
     const compute = self.backend_data.cuda.compute;
@@ -5538,7 +5538,7 @@ pub fn reclaimEmbeddingGemma2LanguageWeights(session: Session, control: Inferenc
 fn reclaimEmbeddingGemma2Weights(session: Session, control: InferenceExecutionControl, cache_class: @import("../models/embedding_gemma2_weight_cache.zig").MetalClass) !usize {
     if (session.vtable != &arch_vtable) return 0;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (self.arch_config != .embedding_gemma2) return 0;
+    if (std.meta.activeTag(self.arch_config) != .embedding_gemma2) return 0;
     try control.check();
     if (self.backend_type == .native) return native_mod.reclaimEmbeddingGemma2Weights(&self.backend_data.native, cache_class);
     if (comptime !build_options.enable_metal) return 0;
@@ -5991,13 +5991,13 @@ pub const IncrementalDecoderAdapter = struct {
     pub fn qualify(source: Session, destination: Session) ?Receiver {
         if (destination.vtable != &arch_vtable) return null;
         const dst: *ArchSession = @ptrCast(@alignCast(destination.ptr));
-        if (dst.arch_config != .whisper or dst.task == .classifier or dst.task == .extractor) return null;
+        if (std.meta.activeTag(dst.arch_config) != .whisper or dst.task == .classifier or dst.task == .extractor) return null;
         const width = dst.arch_config.whisper.d_model;
         const src: ?*ArchSession = if (source.vtable == &arch_vtable) @ptrCast(@alignCast(source.ptr)) else null;
         const imported = if (src == null) @import("../backends/imported_onnx_session.zig").residentStageContext(source) orelse return null else null;
         const kind = if (src) |arch| arch.backend_type else imported.?.backendType();
         if (src) |arch| {
-            if (arch.arch_config != .whisper or arch.arch_config.whisper.d_model != width or arch.task == .classifier or arch.task == .extractor) return null;
+            if (std.meta.activeTag(arch.arch_config) != .whisper or arch.arch_config.whisper.d_model != width or arch.task == .classifier or arch.task == .extractor) return null;
         } else {
             const outputs = source.outputInfo();
             if (outputs.len != 1 or outputs[0].dtype != .f32) return null;
@@ -6185,7 +6185,7 @@ fn prepareColdNativeFlorenceImpl(session: Session, allocator: std.mem.Allocator,
     const model = @This().nativeSynchronousTaskPermitModel(session) orelse return null;
     if (base.session.ptr != session.ptr or base.session.vtable != session.vtable) return error.ForeignFlorenceSource;
     const arch: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (arch.arch_config != .florence or !std.meta.eql(config, arch.arch_config.florence)) return null;
+    if (std.meta.activeTag(arch.arch_config) != .florence or !std.meta.eql(config, arch.arch_config.florence)) return null;
     const data = &arch.backend_data.native;
     const policy = session.run_admission orelse return null;
     var domain = model.retainAdmissionDomain(policy.controller) orelse return null;
@@ -6385,7 +6385,7 @@ const WhisperConstructionObservation = struct {
     fn sampleTemplates(self: *@This(), session: Session) void {
         if (!enabled(session) or session.vtable != &arch_vtable) return;
         const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
-        if (owner.arch_config != .whisper) return;
+        if (std.meta.activeTag(owner.arch_config) != .whisper) return;
         switch (owner.backend_type) {
             .native, .metal, .cuda => {},
             .pjrt, .wasm => return,
@@ -6491,7 +6491,7 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
     };
     if (session.vtable != &arch_vtable or session.ptr != source.receiver.destination_ptr or session.vtable != source.receiver.destination_vtable) return error.InvalidIncrementalReceiver;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (self.arch_config != .whisper) return error.InvalidIncrementalReceiver;
+    if (std.meta.activeTag(self.arch_config) != .whisper) return error.InvalidIncrementalReceiver;
     const config = self.arch_config.whisper;
     const expected_backend: ops.BackendKind = switch (self.backend_type) {
         .native => .native,
@@ -6919,7 +6919,7 @@ fn prepareGlinerBoundaryResidentImpl(session: Session, published: Session, contr
     if (comptime !build_options.enable_metal) return;
     if (session.vtable != &arch_vtable) return;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (self.backend_type != .metal or self.arch_config != .gliner_boundary) return;
+    if (self.backend_type != .metal or std.meta.activeTag(self.arch_config) != .gliner_boundary) return;
     const data = gpuBackendData(self);
     const owner = data.boundary_resident orelse return;
     try @import("../models/resident_preparation.zig").prepareBoundary(.{ .ptr = self, .session = session, .create = createPreparationBackend, .runtime_identity = preparationRuntimeIdentity }, published, self.allocator, owner, data.tensor_store, &self.arch_config.gliner_boundary, control);
@@ -6930,7 +6930,7 @@ pub fn isGlinerBoundaryResidentReady(session: Session) bool {
     if (comptime !build_options.enable_metal) return false;
     if (session.vtable != &arch_vtable) return false;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (self.backend_type != .metal or self.arch_config != .gliner_boundary) return false;
+    if (self.backend_type != .metal or std.meta.activeTag(self.arch_config) != .gliner_boundary) return false;
     const owner = gpuBackendData(self).boundary_resident orelse return false;
     return owner.isReady();
 }
@@ -6949,7 +6949,7 @@ pub fn glinerBoundaryResidentStats(session: Session) !GlinerBoundaryResidentStat
     if (comptime !build_options.enable_metal) return .{};
     if (session.vtable != &arch_vtable) return .{};
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (self.backend_type != .metal or self.arch_config != .gliner_boundary) return .{};
+    if (self.backend_type != .metal or std.meta.activeTag(self.arch_config) != .gliner_boundary) return .{};
     const owner = gpuBackendData(self).boundary_resident orelse return .{};
     const stats = owner.stats();
     return .{ .model_live_bytes = stats.resident_model_live_bytes, .generation = stats.generation, .weight_upload_bytes = stats.weight_upload_bytes, .weight_upload_calls = stats.weight_upload_calls, .ready = owner.isReady() };
@@ -7308,7 +7308,7 @@ test "declared ModernBERT GLiNER session runs the marker decision head" {
 pub fn getGlinerBoundaryPlanCache(session: Session) !?*plan_mod.Cache {
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (self.arch_config != .gliner_boundary or self.backend_type != .cuda) return null;
+    if (std.meta.activeTag(self.arch_config) != .gliner_boundary or self.backend_type != .cuda) return null;
     platform.sync.lockYielding(&self.plan_cache_lock);
     defer self.plan_cache_lock.unlock();
     if (self.plan_cache) |cache| return cache;
@@ -7337,7 +7337,7 @@ pub fn getEmbeddingGemma2PlanCache(session: Session) !?*plan_mod.Cache {
 pub fn getGlinerBoundaryIdentity(session: Session) !boundary_bundle.Identity {
     if (session.vtable != &arch_vtable) return error.NotArchSession;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (self.arch_config != .gliner_boundary) return error.NotGlinerBoundarySession;
+    if (std.meta.activeTag(self.arch_config) != .gliner_boundary) return error.NotGlinerBoundarySession;
     return self.boundary_identity orelse error.MissingGlinerBoundaryIdentity;
 }
 
@@ -7473,7 +7473,7 @@ pub const TestGlinerBoundaryMetalOwner = if (@import("builtin").is_test) struct 
     pub fn snapshot(session: Session, io: std.Io) !Snapshot {
         if (session.vtable != &arch_vtable) return error.NotArchSession;
         const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-        if (self.arch_config != .gliner_boundary) return error.NotGlinerBoundarySession;
+        if (std.meta.activeTag(self.arch_config) != .gliner_boundary) return error.NotGlinerBoundarySession;
         if (self.backend_type != .metal) return error.NotMetalSession;
         if (comptime !build_options.enable_metal) return error.MetalUnavailable;
         const data = gpuBackendData(self);
@@ -7657,7 +7657,7 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
     if (comptime !build_options.enable_metal) return;
     if (session.backend() != .metal) return;
     const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (owner.arch_config != .whisper or !whisper_arch.metalPackedPrefillEnabled()) return;
+    if (std.meta.activeTag(owner.arch_config) != .whisper or !whisper_arch.metalPackedPrefillEnabled()) return;
     const policy = session.run_admission orelse return;
     const model = session.model_lifetime orelse return;
     const pin = model.retainAdmissionDomain(policy.controller) orelse return;
@@ -7949,7 +7949,7 @@ pub fn configureSharedCacheAdmissionForSession(
     // occupancy or replacing immutable source entries; no SDK/I/O or supplier
     // runs under that queue's mutex. stop keeps the existing future dormant.
     const resume_reader_prefetch = if (comptime build_options.enable_metal) reader: {
-        if (self.backend_type != .metal or self.arch_config != .gpt) break :reader false;
+        if (self.backend_type != .metal or std.meta.activeTag(self.arch_config) != .gpt) break :reader false;
         const data = gpuBackendData(self);
         if (data.reader_page_source_bytes == 0 or !data.prefetch_initialized) break :reader false;
         data.prefetch.lock();
@@ -8204,7 +8204,7 @@ fn archHasLayaDecisions(ptr: *anyopaque) bool {
 fn archRunLayaDecisions(ptr: *anyopaque, inputs: []const Tensor, allocator: std.mem.Allocator, control: ?InferenceExecutionControl) !?[]Tensor {
     if (comptime !build_options.enable_metal) return null;
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
-    if (self.backend_type != .metal or self.arch_config != .modern_bert or self.arch_config.modern_bert.laya == null or isPackedLaya(self) or !@import("../ops/metal/families/laya.zig").enabledFor(self.arch_config.modern_bert.laya.?)) return null;
+    if (self.backend_type != .metal or std.meta.activeTag(self.arch_config) != .modern_bert or self.arch_config.modern_bert.laya == null or isPackedLaya(self) or !@import("../ops/metal/families/laya.zig").enabledFor(self.arch_config.modern_bert.laya.?)) return null;
     if (inputs.len != 4) return error.InvalidLayaInputs;
     const bi = try parseBertRunInputs(inputs[0..2]);
     const kinds = try validateI64Matrix(inputs[2], .{ bi.batch, 1 });
@@ -8602,7 +8602,7 @@ fn runGlideReadout(
     const result = try allocator.alloc(Tensor, 1);
     errdefer allocator.free(result);
     const logits = if (head.config.joint) blk: {
-        if (self.arch_config != .gpt) return error.UnsupportedGlideBackbone;
+        if (std.meta.activeTag(self.arch_config) != .gpt) return error.UnsupportedGlideBackbone;
         if (try runPlannedJoint(self, cb, allocator, head, input_ids, attention_mask, .{ batch, seq_len, rows }, readout_index)) |planned| break :blk planned;
         if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
         break :blk try glide_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index, head.readout);
@@ -8717,7 +8717,7 @@ fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.
 
     const batch, const seq_len, _ = shape;
     if (images.len > 0) {
-        if (self.arch_config != .gpt or cb.kind() != .cuda or !self.glide_head.?.config.midloop) return error.UnsupportedGlideImages;
+        if (std.meta.activeTag(self.arch_config) != .gpt or cb.kind() != .cuda or !self.glide_head.?.config.midloop) return error.UnsupportedGlideImages;
         if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
         return glide_decoder.imageFeatureRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, readout_index, images, last_ffn_input, self.glide_head.?.config.midloop);
     }
@@ -8903,7 +8903,7 @@ fn acceptsEagerHostTable(table: *const Session.VTable) bool {
 fn eagerHostRecurrentLayout(raw: *anyopaque) !?@import("recurrent_state_admission.zig").Layout {
     if (comptime !build_options.enable_cuda) return null;
     const self: *ArchSession = @ptrCast(@alignCast(raw));
-    if (self.backend_type != .cuda or self.arch_config != .gpt or self.task != .generic) return null;
+    if (self.backend_type != .cuda or std.meta.activeTag(self.arch_config) != .gpt or self.task != .generic) return null;
     if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
     const cfg = self.arch_config.gpt;
     if (!cfg.isQwen35() or !cfg.qwen35_has_linear_attention or !cfg.recurrent_device_only_state or cfg.qwen35_linear_key_head_dim != 128 or cfg.qwen35_linear_value_head_dim != 128 or cfg.qwen35_linear_conv_kernel_dim != 4) return null;
@@ -9108,7 +9108,7 @@ fn archValidateProgramInputs(ptr: *anyopaque, inputs: []const @import("capture.z
         }
         if (self.arch_config == .embedding_gemma2 and active == 0) return error.EmptyEmbeddingInput;
     }
-    if (parsed.dimensions) |width| if (self.arch_config != .embedding_gemma2 or !embedding_gemma2_arch.validDimension(width)) return error.InvalidEmbeddingDimensions;
+    if (parsed.dimensions) |width| if (std.meta.activeTag(self.arch_config) != .embedding_gemma2 or !embedding_gemma2_arch.validDimension(width)) return error.InvalidEmbeddingDimensions;
 }
 
 fn archProgramForward(ptr: *anyopaque, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, inputs: []const @import("capture.zig").Input) anyerror![]@import("capture.zig").Output {
@@ -9153,7 +9153,7 @@ fn archProgramForward(ptr: *anyopaque, cb: *const ops.ComputeBackend, allocator:
 
 fn archEmbeddingProgramForward(ptr: *anyopaque, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, inputs: []const @import("capture.zig").Input) anyerror![]@import("capture.zig").Output {
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
-    if (self.arch_config != .embedding_gemma2) return error.UnsupportedModelProgram;
+    if (std.meta.activeTag(self.arch_config) != .embedding_gemma2) return error.UnsupportedModelProgram;
     if (@import("../architectures/frontends/embedding_media.zig").hasMedia(inputs)) return @import("../architectures/frontends/embedding_media.zig").run(self.arch_config.embedding_gemma2, cb, allocator, inputs);
     const parsed = try programTextInputs(inputs);
     const bi = parsed.text;
@@ -10699,7 +10699,7 @@ fn archRunGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").S
         }
         for (glide_decoder.image_names) |name| {
             const image = inputs.named(name) orelse break;
-            if (self.backend_type != .cuda or self.arch_config != .gpt) return error.UnsupportedGlideImages;
+            if (self.backend_type != .cuda or std.meta.activeTag(self.arch_config) != .gpt) return error.UnsupportedGlideImages;
             if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
             const cfg = self.arch_config.gpt;
             const grid = try glide_decoder.imageGeometry(cfg, image.dtype, image.shape);
@@ -14948,7 +14948,7 @@ pub const StagedExecution = struct {
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         if (session.vtable != &arch_vtable or options.run_budget != null or options.borrow_shared_provider) return error.UnsupportedEmbeddingStage;
         const actual: *ArchSession = @ptrCast(@alignCast(session.ptr));
-        if (actual.backend_type != .cuda or actual.arch_config != .embedding_gemma2) return error.UnsupportedEmbeddingStage;
+        if (actual.backend_type != .cuda or std.meta.activeTag(actual.arch_config) != .embedding_gemma2) return error.UnsupportedEmbeddingStage;
         // Cache retirement must not run request-boundary policy replacement.
         return makeComputeBackend(actual, allocator, null);
     }
@@ -15445,7 +15445,7 @@ pub const StagedExecution = struct {
         const model = self.model_retention orelse return error.MissingModelLifetime;
         if (model.destroy_fn != archClose or model.quiesce_fn != archQuiesce) return error.UnsupportedEmbeddingStage;
         const actual: *ArchSession = @ptrCast(@alignCast(model.owner));
-        if (self.session.ptr != @as(*anyopaque, @ptrCast(actual)) or &actual.model_lifetime != model or actual.backend_type != .cuda or actual.arch_config != .embedding_gemma2) return error.UnsupportedEmbeddingStage;
+        if (self.session.ptr != @as(*anyopaque, @ptrCast(actual)) or &actual.model_lifetime != model or actual.backend_type != .cuda or std.meta.activeTag(actual.arch_config) != .embedding_gemma2) return error.UnsupportedEmbeddingStage;
         if (self.gate == null and !self.legacyRawCudaStage()) return error.UnsupportedEmbeddingStage;
         const compute = actual.backend_data.cuda.compute;
         try cuda_compute_mod.CudaCompute.validateEmbeddingStage(self.cb, compute);
@@ -17363,7 +17363,7 @@ pub const VisionPublicationStorage = struct {
         const admitted = primary orelse return null;
         if (!acceptsMetalWorkspaceSession(session)) return null;
         const arch: *ArchSession = @ptrCast(@alignCast(session.compute_backend_provider.?.ptr));
-        if (arch.io == null or arch.arch_config != .gpt or !arch.arch_config.gpt.hasQwen35VisionArchitectureContract()) return null;
+        if (arch.io == null or std.meta.activeTag(arch.arch_config) != .gpt or !arch.arch_config.gpt.hasQwen35VisionArchitectureContract()) return null;
         const policy = session.run_admission orelse return error.MissingRunAdmission;
         if (policy.backend_class != .gpu or admitted.controller != policy.controller or admitted.retain_backend_class != .gpu) return error.ForeignAdmissionDomain;
         const model = session.model_lifetime.?;
