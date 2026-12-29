@@ -24,6 +24,7 @@ from pathlib import Path
 
 from .archives import retained_archive_bindings
 from .authority import pin_file, read_bytes
+from .checkpoint_archive import checkpoint_manifest_bindings
 from .evidence import unique_fields
 from .generations import current_generations, recovery_generation
 from .index_controls import (
@@ -416,6 +417,10 @@ def local_copy_bindings(copy):
             )
             yield ("envelope_cipher", envelope), copy["envelope_cipher"]
         if fmt == "directory_key":
+            if "managed_checkpoint_verification" in copy:
+                yield from checkpoint_manifest_bindings(
+                    copy["managed_checkpoint_verification"]
+                )
             return
     if fmt in (
         "directory_primary_checkpoint",

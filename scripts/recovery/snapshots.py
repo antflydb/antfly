@@ -195,29 +195,34 @@ def snapshot_observation(mode, row, fields):
     )
 
 
+def retained_copy_identity(copy):
+    """Bind independently changing sidecars to one physical copy."""
+    # A replacement or interrupted restore can change its transfer package,
+    # selector or spool keys while preserving the live directory.key.
+    return (
+        copy["format"],
+        copy["expected_sha256"],
+        copy.get("envelope_sha256"),
+        copy.get("authority_sha256"),
+        copy.get("inherited_journal_marker_sha256"),
+        copy.get("quepaxa_history", {}).get("manifest_sha256"),
+        canonical_json_sha256(copy["quepaxa_generation"])
+        if "quepaxa_generation" in copy
+        else None,
+        copy.get("quepaxa_package_sha256"),
+        tuple(
+            sorted(
+                (scope, proof["sha256"])
+                for scope, proof in copy.get("restore_spools", {}).items()
+            )
+        ),
+    )
+
+
 def restored_contents(copies):
     """An immutable restore preserves each payload and its envelope together."""
     return Counter(
-        # Sidecars can change without changing CURRENT or directory.key.
-        # Compare them with their own parent, not as a separate multiset.
-        (
-            copy["format"],
-            copy["expected_sha256"],
-            copy.get("envelope_sha256"),
-            copy.get("authority_sha256"),
-            copy.get("inherited_journal_marker_sha256"),
-            copy.get("quepaxa_history", {}).get("manifest_sha256"),
-            canonical_json_sha256(copy["quepaxa_generation"])
-            if "quepaxa_generation" in copy
-            else None,
-            copy.get("quepaxa_package_sha256"),
-            tuple(
-                sorted(
-                    (scope, proof["sha256"])
-                    for scope, proof in copy.get("restore_spools", {}).items()
-                )
-            ),
-        )
+        retained_copy_identity(copy)
         for copy in copies
         if copy["status"] != "destruction_confirmed"
     )

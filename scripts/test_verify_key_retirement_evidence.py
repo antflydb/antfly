@@ -3273,6 +3273,127 @@ def directory_walk_plan(voter_plan, inventories):
     return inventories
 
 
+@pytest.mark.parametrize(
+    "change",
+    ["same", "replaced", "released", "other_mount", "moved", "retiring", "successor"],
+)
+def test_fleet_reconciles_interrupted_restore_copies(inventories, tmp_path, change):
+    from recovery.index_controls import secondary_commitment
+    from recovery.key_dependency import restore_decoder_owner
+    from recovery.retained_inventory import restore_spool_commitment
+    from test_key_dependency import envelope
+    from test_verify_retained_backup_keys import history_transfer
+
+    plan, reports, publish, now = inventories
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    mirror = deepcopy(local)
+    mirror.update(id="mirror", report="mirror.json", inventory="mirror.inventory")
+    reports["mirror"] = deepcopy(reports["local"])
+    plan["scopes"].append(mirror)
+    scope = "a" * 64
+    for entry in (local, mirror):
+        name = entry["id"]
+        report = reports[name]
+        row = report["copies"][0]
+        second = name == "mirror"
+        disk = tmp_path / ("second" if second and change == "other_mount" else "first")
+        # The same directory has overlapping walks with different reference names.
+        group = disk / "group-5"
+        root = group if second else disk
+        item = dict(ref=name, format="directory_key", sha256=row["expected_sha256"])
+        row["ref"] = name
+        if change == "successor":
+            item.update(
+                path=str(group / "node-1-quepaxa-epoch-7/wal/directory.key"),
+                owner=f"quepaxa-wal/{'ce' * 32}/2/5/7/1",
+            )
+            if not second:
+                pin = dict(
+                    id=None,
+                    selector_sha256=None,
+                    cut_index=None,
+                    cut_hash=None,
+                    group=5,
+                    snapshot_index=28,
+                    snapshot_hash="33" * 32,
+                    transfer_scope="ab" * 16,
+                )
+                item.update(quepaxa_generation=pin, quepaxa_package_sha256="af" * 32)
+                row.update(
+                    quepaxa_generation=pin,
+                    quepaxa_package_sha256="af" * 32,
+                    quepaxa_transfer=history_transfer(group=5),
+                )
+        else:
+            item.update(path=str(group / "table-db/directory.key"), owner="primary")
+            _handoff_directory(item, row)
+            row["index_format"] = "graph"
+            if not second or change != "released":
+                slot = scope + (
+                    ".vectors-staged"
+                    if second and change == "moved"
+                    else ".vectors-working"
+                )
+                key = "old" if second and change == "retiring" else "earlier"
+                digest = (
+                    "e"
+                    if second and change in ("retiring", "replaced", "other_mount")
+                    else "b"
+                )
+                row["restore_spools"] = {
+                    slot: dict(
+                        format="restore_spool_key",
+                        sha256=digest * 64,
+                        wrapping_key_id=key,
+                        envelope_cipher="aes256-gcm",
+                        key_dependency=envelope(
+                            scope="antfly/restore/spool/key/v1",
+                            role="restore_spool",
+                            key_reference=key,
+                            member=restore_decoder_owner(scope, "primary"),
+                            recovery="cold_reopen_and_read",
+                        ),
+                    )
+                }
+                if key == "old":
+                    row["status"] = "requires_key"
+                    report["status"] = evidence.DEPENDENCY
+        entry["scope"]["directory_envelope_roots"] = [str(root)]
+        coverage = report["directory_envelope_coverage"][0]
+        coverage.update(path=str(root), envelope_count=1)
+        copies = {name: row}
+        if change != "successor":
+            coverage["secondary_index_sha256"] = secondary_commitment(
+                root, tmp_path, [item], copies
+            )
+        if "restore_spools" in row:
+            coverage["restore_spools_sha256"] = restore_spool_commitment(
+                tmp_path, [item], copies
+            )
+        raw = json.dumps(dict(version=1, copies=[item])).encode()
+        (tmp_path / entry["inventory"]).write_bytes(raw)
+        entry["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+    plan["require_audit_pins"] = True
+    for entry in plan["scopes"]:
+        entry["report_sha256"] = hashlib.sha256(
+            json.dumps(reports[entry["id"]]).encode()
+        ).hexdigest()
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if change in ("same", "other_mount"):
+        assert result["status"] == evidence.CLEAR, result["scopes"]
+        return
+    assert result["status"] == evidence.UNVERIFIED, result["scopes"]
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", "mirror"}
+    assert "dependency_manifest" not in result
+    if change == "retiring":
+        target = next(row for row in result["fleet"]["keys"] if row["key"] == "old")
+        assert target["dependencies"] == [
+            dict(scope_id="mirror", ref="mirror", format="directory_key")
+        ]
+
+
 @pytest.mark.parametrize("count", [None, True, 0, 2, 4, 3])
 def test_inventory_only_replays_reported_directory_count(directory_walk_plan, count):
     _, reports, write, now = directory_walk_plan

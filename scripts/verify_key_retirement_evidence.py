@@ -243,6 +243,7 @@ from recovery.snapshots import (
     SnapshotPaths,
     check_mounts,
     check_shared_contents,
+    retained_copy_identity,
     snapshot_entries,
     snapshot_identities,
     snapshot_inventory,
@@ -1978,7 +1979,11 @@ def match_local_inventory(
                 required=require_voter_controls,
             )
             if inventory_dir is not None and path.name == "directory.key":
-                bindings.append((("directory_mount", path), item["sha256"]))
+                # Overlapping inventories must agree on the whole recovery
+                # point even when the operator is not remounting snapshots.
+                bindings.append(
+                    (("directory_mount", path), retained_copy_identity(row))
+                )
             if retained_only_refs is not None and retained_only(item, path):
                 retained_only_refs.add(item["ref"])
         if raft_packages is not None:
