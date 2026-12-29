@@ -98,6 +98,15 @@ pub const EnrichmentConfig = struct {
         return chunkRoutesDefaultText(alloc, self.full_text_index, self.chunker_json);
     }
 
+    /// Discover implicit consumers without activating malformed, unused
+    /// legacy chunkers. Explicit consumers still validate on projection.
+    pub fn declaresDefaultText(self: *const EnrichmentConfig, alloc: Allocator) !bool {
+        return self.routesDefaultText(alloc) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => false,
+        };
+    }
+
     pub fn clone(alloc: Allocator, cfg: EnrichmentConfig) !EnrichmentConfig {
         var out = cfg;
         inline for (.{ "name", "source_field", "source_template", "source_artifact_name", "group_source_json", "prior_context_json", "vector_space", "chunker_json", "content_type", "producer_json", "neighbor_context_json", "context_sources_json", "execution_json", "seed_json" }) |field| @field(out, field) = "";

@@ -23964,12 +23964,19 @@ pub const ProvisionedTableWriteSource = struct {
             } else try batcher.batchGroupLocal(alloc, group_id, table_name, req);
             return {};
         }
-        if (comptime control_only_storage_sources) {
-            const owner = self.groupLocalWriteSource() orelse
-                return error.StorageKernelOwnerUnavailable;
+        if (self.groupLocalWriteSource()) |owner| {
+            // A deadline changes the transport, not the group admission
+            // required by txnAcknowledgeGroupLocal. Keep that admission
+            // cancellable while a split or a restore owns the group.
+            const ack = try req.validateLocalParticipantAcknowledgement();
+            if (ack) {
+                try enforceReplicationWriteGateOptional(self.replication_write_gate);
+                try self.beginDecisionOperation(table_name, group_id, cancellation);
+            }
+            defer if (ack) self.endGroupOperation(table_name, group_id);
             return try owner.batchGroupLocalWithCancellation(alloc, group_id, table_name, req, cancellation);
         }
-        if (self.groupLocalWriteSource()) |owner| return try owner.batchGroupLocalWithCancellation(alloc, group_id, table_name, req, cancellation);
+        if (comptime control_only_storage_sources) return error.StorageKernelOwnerUnavailable;
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         return try self.applyReplicatedBatchGroupLocal(alloc, group_id, table_name, req);
     }

@@ -1467,11 +1467,12 @@ pub const Detail = enum(c_int) {
     stale_index_activation_target = 1335,
     runtime_status_publication_fenced = 1336,
     storage_kernel_owner_transition_required = 1337,
-    prefix_changed = 1338,
-    placement_identity_mismatch = 1339,
-    placement_not_voter = 1340,
-    membership_entry_unavailable = 1341,
-    placement_not_ready = 1342,
+    enrichment_in_use = 1338,
+    prefix_changed = 1339,
+    placement_identity_mismatch = 1340,
+    placement_not_voter = 1341,
+    membership_entry_unavailable = 1342,
+    placement_not_ready = 1343,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1556,6 +1557,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.IndexAliasPreconditionRequired => status(.conflict, .index_alias_precondition_required),
         error.IndexAliasPreconditionFailed => status(.conflict, .index_alias_precondition_failed),
         error.IndexReferencedByAlias => status(.conflict, .index_referenced_by_alias),
+        error.EnrichmentInUse => status(.conflict, .enrichment_in_use),
         error.IndexAliasGraphConflict => status(.conflict, .index_alias_graph_conflict),
         error.CatalogChanged => status(.conflict, .catalog_changed),
         error.SqlStatementReadUnavailable => status(.retryable, .sql_statement_read_unavailable),
@@ -3124,6 +3126,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .index_alias_precondition_required => "IndexAliasPreconditionRequired",
         .index_alias_precondition_failed => "IndexAliasPreconditionFailed",
         .index_referenced_by_alias => "IndexReferencedByAlias",
+        .enrichment_in_use => "EnrichmentInUse",
         .index_alias_graph_conflict => "IndexAliasGraphConflict",
         .hierarchy_cursor_stale => "HierarchyCursorStale",
         .read_transient_failure => "ReadTransientFailure",
@@ -5324,6 +5327,34 @@ test "history RPC request and receipt errors retain stable boundary identities" 
         };
         try std.testing.expectEqual(@backingInt(expected), transported.code);
     }
+}
+
+test "replica placement failures preserve distinct outcomes across runtime callbacks" {
+    const failures = [_]anyerror{
+        error.PrefixChanged,
+        error.PlacementIdentityMismatch,
+        error.PlacementNotVoter,
+        error.MembershipEntryUnavailable,
+        error.PlacementNotReady,
+    };
+    for (failures, 1339..) |failure, detail| {
+        const result = statusFromError(failure);
+        const expected: Code = if (failure == error.PlacementNotReady) .retryable else .conflict;
+        try std.testing.expectEqual(@backingInt(expected), result.code);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), result.detail);
+        try std.testing.expectEqual(failure, errorFromStatus(result));
+    }
+}
+
+test "a producer in use remains a definite conflict across runtime callbacks" {
+    const result = statusFromError(error.EnrichmentInUse);
+    try std.testing.expectEqual(@backingInt(Code.conflict), result.code);
+    try std.testing.expectEqual(@as(c_int, 1338), result.detail);
+    try std.testing.expectEqual(error.EnrichmentInUse, errorFromStatus(result));
+    try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{
+        .code = @backingInt(Code.retryable),
+        .detail = result.detail,
+    }));
 }
 
 test "index dependency conflicts preserve identity across owner callbacks" {

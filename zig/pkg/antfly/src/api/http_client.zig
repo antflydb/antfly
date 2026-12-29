@@ -2083,11 +2083,7 @@ pub const ApiHttpClient = struct {
             400 => return remotePreflightError(resp.body),
             408, 504 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
-            422 => {
-                if (std.mem.eql(u8, resp.body, "ValueSearchLimitExceeded")) return error.ValueSearchLimitExceeded;
-                if (std.mem.eql(u8, resp.body, "ValueSearchRequiresScan")) return error.ValueSearchRequiresScan;
-                return error.UnexpectedHttpStatus;
-            },
+            422 => return remoteGroupQueryRejection(resp.body),
             503 => return remoteStorageReadUnavailableError(resp.body),
             else => return error.UnexpectedHttpStatus,
         }
@@ -2994,6 +2990,7 @@ pub const ApiHttpClient = struct {
             408 => return error.Timeout,
             404 => return error.UnknownGroup,
             409 => return remoteGroupConflictError(resp.body),
+            422 => return remoteGroupQueryRejection(resp.body),
             503 => return remoteStorageReadUnavailableError(resp.body),
             else => return error.UnexpectedHttpStatus,
         }
@@ -6479,6 +6476,15 @@ fn isDocIdentityNamespaceMismatchConflictMessage(body: []const u8) bool {
         std.mem.eql(u8, body, "DocIdentityNamespaceMismatch");
 }
 
+// Both group query encodings reach the same owner operation. Preserve
+// only its explicit public capability errors across the private HTTP hop.
+fn remoteGroupQueryRejection(body: []const u8) anyerror {
+    inline for (.{ error.UnsupportedHierarchyGrouping, error.ValueSearchLimitExceeded, error.ValueSearchRequiresScan }) |reason| {
+        if (std.mem.eql(u8, body, @errorName(reason))) return reason;
+    }
+    return error.UnexpectedHttpStatus;
+}
+
 fn remoteGroupConflictError(body: []const u8) anyerror {
     if (@import("dag_errors.zig").decode(body)) |reason| return reason;
     inline for (.{ error.SqlRelationOwnerChanged, error.SqlTemporaryRelationNotOwned, error.SqlRelationRecoveryIncomplete, error.InvalidSqlRelationPersistence }) |native_error| {
@@ -9481,6 +9487,11 @@ test "api http client preserves group query capability errors" {
     executor.body = "unknown private failure";
     try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
     executor.status = 422;
+    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
+    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupVectorWorkerWithControl("http://owner", 7, "docs", "{}", null, null));
+    executor.body = "UnsupportedHierarchyGrouping";
+    try std.testing.expectError(error.UnsupportedHierarchyGrouping, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
+    try std.testing.expectError(error.UnsupportedHierarchyGrouping, client.fetchGroupVectorWorkerWithControl("http://owner", 7, "docs", "{}", null, null));
     executor.body = "ValueSearchLimitExceeded";
     try std.testing.expectError(error.ValueSearchLimitExceeded, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
     executor.body = "ValueSearchRequiresScan";
