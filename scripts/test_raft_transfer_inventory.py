@@ -862,7 +862,10 @@ def test_canonical_snapshot_tree_checks_directory_group_with_no_wal(tmp_path, tr
         collector.collect(tree)
 
 
-def test_destroyed_tree_still_excludes_other_retained_links(tmp_path, tree):
+@pytest.mark.parametrize("keep_directories", [False, True])
+def test_destroyed_tree_still_excludes_other_retained_links(
+    tmp_path, tree, keep_directories
+):
     from recovery import raft_transfer
 
     copies = collector.collect(tree)["copies"]
@@ -871,13 +874,31 @@ def test_destroyed_tree_still_excludes_other_retained_links(tmp_path, tree):
             del row[key]
         row["disposition"] = "destroyed"
         Path(row["path"]).unlink()
+    retained = tmp_path / "snapshots" / "retained"
+    if not keep_directories:
+        retained.rmdir()
+        retained.parent.rmdir()
     trees = raft_transfer.trees(copies, tmp_path)
     observations = raft_transfer.observe(trees)
-    assert raft_transfer.coverage(trees, observations, set()) == [
-        {"refs": ["active", "held"], "status": "verified"}
-    ]
+    coverage = raft_transfer.coverage(trees, observations, set())
+    assert coverage == [{"refs": ["active", "held"], "status": "verified"}]
+    mounted = fleet.SnapshotPaths()
+    list(
+        raft_transfer.match(copies, tmp_path, {raft_transfer.FIELD: coverage}, mounted)
+    )
+    # A scope whose last file was reclaimed may have no live payload path.
+    unrelated = tmp_path / "other"
+    unrelated.mkdir()
+    scan = fleet.MountedGenerations()
+    fleet.verify_mounted_files(
+        {unrelated: "cold"}, {"cold"}, {}, inventory=mounted, generations=scan
+    )
+    scan.check()
     # A valid destruction proof for two named files cannot clear an unlisted third.
-    (tmp_path / "snapshots" / "retained" / ("ba" * 32 + ".snap")).touch()
+    retained.mkdir(parents=True, exist_ok=True)
+    (retained / ("ba" * 32 + ".snap")).touch()
+    with pytest.raises(ValueError, match="mounted snapshot changed"):
+        scan.check()
     for current in (observations, raft_transfer.observe(trees)):
         assert (
             raft_transfer.coverage(trees, current, set())[0]["status"] == "unverified"
@@ -892,3 +913,47 @@ def test_standalone_cut_cannot_claim_a_sibling_inventory(
     report["raft_transfer_coverage"] = [{"refs": [checkpoint[0]], "status": "verified"}]
     _, _, reconcile = _plan(tmp_path, manifest, report, "other")
     assert reconcile()["status"] == fleet.UNVERIFIED
+
+
+@pytest.mark.parametrize("held_only", [False, True])
+@pytest.mark.parametrize("extra", ["new_cut", "retained", "staging"])
+def test_fleet_mount_discovers_canonical_transfer_siblings(
+    tmp_path, tree, monkeypatch, capsys, held_only, extra
+):
+    if held_only:
+        Path(tree.pop(0)[1]).unlink()
+    code, manifest, report = audit(
+        tmp_path, tree[0], monkeypatch, capsys, document=collector.collect(tree)
+    )
+    assert code == 0
+    scan = fleet.FleetEvidence({"other"})
+    fleet.match_local_inventory(
+        manifest.read_bytes(),
+        report,
+        inventory_dir=tmp_path,
+        snapshot_paths=scan.snapshot_paths,
+    )
+    entry = {
+        "audit": fleet.LOCAL,
+        "scope": {"repository_roots": [], "directory_envelope_roots": []},
+    }
+    reports = {"cold": (entry, report, scan)}
+
+    def replay():
+        generations = fleet.MountedGenerations()
+        result = {}
+        fleet.check_local_mounts(reports, {"cold"}, result, generations, True)
+        generations.check()
+        return result["mounted_files"]["verified_payloads"]
+
+    assert replay() == len(tree)
+    root = tmp_path / "snapshots"
+    unexpected = {
+        "new_cut": root / "state-29-4.snap",
+        "retained": root / "retained" / ("ef" * 32 + ".snap"),
+        "staging": root / "state-29-4.snap.tmp-271",
+    }[extra]
+    # A new inode cannot be detected by counting the listed files' hard links.
+    unexpected.write_bytes(Path(tree[0][1]).read_bytes())
+    with pytest.raises(ValueError, match="unlisted mounted Raft snapshot"):
+        replay()

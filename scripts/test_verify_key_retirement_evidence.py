@@ -12008,6 +12008,48 @@ def test_mounted_raft_snapshot_requires_audit_for_every_name(
         extra.unlink()
 
 
+@pytest.mark.parametrize("cut", ["absent", "no-links", "retained", "staging"])
+def test_mounted_raft_snapshot_keeps_listing_through_publication(
+    tmp_path, monkeypatch, cut
+):
+    root = tmp_path.resolve()
+    snapshots = root / "snapshots"
+    retained = snapshots / "retained"
+    pins = evidence.SnapshotPaths()
+    if cut != "absent":
+        snapshots.mkdir()
+        current = snapshots / "state-4-1.snap"
+        current.write_bytes(b"snapshot")
+        pins.payloads[current] = hashlib.sha256(current.read_bytes()).hexdigest()
+        if cut != "no-links":
+            retained.mkdir()
+    pins.register_raft_snapshots([snapshots], pins.payloads)
+    scan = evidence.MountedGenerations()
+    evidence.verify_mounted_files(
+        {root: "voter"}, {"voter"}, {}, inventory=pins, generations=scan
+    )
+    scan.check()
+
+    # A new directory entry need not advance this filesystem's timestamps.
+    original = snapshot_audit.file_generation
+    by_identity = {tuple(values[:2]): values for values in scan.observed.values()}
+
+    def coarse(info):
+        return by_identity.get((info.st_dev, info.st_ino), original(info))
+
+    monkeypatch.setattr(snapshot_audit, "file_generation", coarse)
+    monkeypatch.setattr("recovery.generations.file_generation", coarse)
+    retained.mkdir(parents=True, exist_ok=True)
+    extra = (
+        snapshots / "state-8-2.snap.tmp-31"
+        if cut == "staging"
+        else retained / ("ab" * 32 + ".snap")
+    )
+    extra.write_bytes(b"arrived after the walk")
+    with pytest.raises(ValueError, match="mounted snapshot changed"):
+        scan.check()
+
+
 def test_mounted_raft_snapshot_preserves_pinned_hard_links(tmp_path, monkeypatch):
     root = tmp_path.resolve()
     snapshots = root / "snapshots"

@@ -82,9 +82,8 @@ def _live(members):
     }
 
 
-def pin(root, members):
-    """Check names, including links and staging files, before opening any transfer."""
-    live = _live(members)
+def directory_pins(root, live):
+    """Anchor both directories and their exact names, including absent roots."""
     observed = []
     retained = root / "retained"
     for directory in (root, retained):
@@ -102,6 +101,13 @@ def pin(root, members):
             raise ValueError("expected a physical Raft transfer directory")
         observed.append((directory, file_generation(info)))
         observed.append((directory, DirectoryListing(frozenset(names))))
+    return observed
+
+
+def pin(root, members):
+    """Check names, including links and staging files, before opening any transfer."""
+    live = _live(members)
+    observed = directory_pins(root, live)
     for path in live:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode):

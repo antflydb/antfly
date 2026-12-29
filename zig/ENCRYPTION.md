@@ -12805,9 +12805,14 @@ under the same root. The collector and auditor check both directories
 before and after reading. An extra name, unfinished publication or missing
 link blocks verification. Fleet reconciliation requires the audit's
 `raft_transfer_coverage` to match the pinned references for each tree.
-Mounted recovery checks the names and file hashes again. Elsewhere a
-detached file covers only its own path. Account separately for copies
-outside those roots.
+When `verify_mounted_files` is enabled, the fleet verifier walks each
+transfer tree even if the inventory contains no voter WAL or enclosing
+directory envelope. It checks the payload digests, then compares the
+active and retained directory entries again before the retirement
+decision. This catches independent copies as well as extra hard links
+on filesystems with coarse timestamps. An absent directory must remain
+absent during verification. Elsewhere a detached file covers only its
+own path. Account separately for copies outside those roots.
 
 When Raft only needs checkpoint metadata it can read that metadata
 without loading the full image. Staging and installation still verify the

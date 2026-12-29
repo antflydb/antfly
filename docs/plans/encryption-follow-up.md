@@ -314,6 +314,21 @@ the local audit and for mounted recovery. Keeping only the listed
 retained link still blocked retirement. This check covers the listed
 cold trees. It cannot discover unlisted volumes.
 
+On the follow-up, the [transfer verifier](../../scripts/recovery/raft_transfer.py)
+registers the full snapshot root with the fleet even for a standalone
+transfer inventory. The final check compares both directory listings
+again, including paths that were absent at the start. All 2,351 transfer
+and retirement tests passed with CLI `6d42b0160db7` and library
+`aec99584e2ad`. The tests include publication during verification with
+unchanged directory timestamps.
+
+The three-voter clear-WAL case passed on encrypted APFS in 32 seconds
+with stripped Debug CLI `13bf960ac4cf`. The fleet derived its own
+mount paths from the inventory. After a successful replay, an unlisted
+independent copy invalidated both the existing observations and a new
+replay. Removing the active name still left the listed retained transfer
+dependent on its key.
+
 ### Released metadata voters and index publication
 
 On an encrypted APFS volume the same CLI passed all four Raft verifier

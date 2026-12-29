@@ -13196,32 +13196,47 @@ def _audit_retained_raft_transfer(binary, path, before, report, transfer, wrong)
                 if value is not None
             }
 
-        # Replay the independently approved inventory against the stopped tree.
+        # Use the fleet's ownership calculation. No live WAL or independent
+        # directory-envelope scope supplies a mount root for this inventory.
         with pytest.MonkeyPatch.context() as patch:
             patch.syspath_prepend(str(scripts))
-            from recovery.snapshots import SnapshotPaths, verify_mounted_files
-            from verify_key_retirement_evidence import match_local_inventory
+            import verify_key_retirement_evidence as fleet
 
-        pins = SnapshotPaths()
-        match_local_inventory(
-            inventory.read_bytes(),
-            cold,
-            inventory_dir=inventory.parent,
-            snapshot_paths=pins,
-            require_voter_controls=True,
-        )
+        def replay(receipt):
+            scan = fleet.FleetEvidence({active})
+            fleet.match_local_inventory(
+                inventory.read_bytes(),
+                receipt,
+                inventory_dir=inventory.parent,
+                snapshot_paths=scan.snapshot_paths,
+                require_voter_controls=True,
+            )
+            entry = {
+                "audit": fleet.LOCAL,
+                "scope": {"repository_roots": [], "directory_envelope_roots": []},
+            }
+            result = {}
+            mounts = fleet.MountedGenerations()
+            fleet.check_local_mounts(
+                {"cold": (entry, receipt, scan)}, {"cold"}, result, mounts, True
+            )
+            mounts.check()
+            assert result["mounted_files"]["verified_payloads"] == len(
+                receipt["copies"]
+            )
+            return mounts
 
-        def replay():
-            return verify_mounted_files({root: "cold"}, {"cold"}, {}, inventory=pins)
-
-        assert replay()["verified_payloads"] == 2
+        verified = replay(cold)
         extra = retained / f"{secrets.token_hex(32)}.snap"
-        extra.hardlink_to(current)
+        # An independent file leaves the original inode's link count intact.
+        shutil.copyfile(current, extra)
         stale = check(transfer, active, 2)
         assert stale["raft_transfer_coverage"][0]["status"] == "unverified"
         assert all(row["status"] == "requires_key" for row in stale["copies"])
+        with pytest.raises(ValueError, match="mounted snapshot changed"):
+            verified.check()
         with pytest.raises(ValueError, match="unlisted mounted Raft snapshot"):
-            replay()
+            replay(cold)
 
         # Releasing the active name leaves the retained dependency intact.
         extra.unlink()
@@ -13233,6 +13248,7 @@ def _audit_retained_raft_transfer(binary, path, before, report, transfer, wrong)
         ]
         (remaining,) = held_only["copies"]
         assert remaining["ref"] == "held" and remaining["status"] == "requires_key"
+        replay(held_only)
 
         link.rename(held)
         inventory.write_bytes(detached)
