@@ -14894,7 +14894,16 @@ pub const Node = struct {
             }
         };
         const shared = std.heap.smp_allocator;
-        const results = try self.executorMicrobatchBroker().submitBatchControlled(BoundaryRequestTicket, BoundaryReply, io, shared, .{ .model = loaded.model_dir, .generation = @intFromPtr(loaded), .task = .extract, .schema = key, .transform = "gliner-boundary-short", .resource_class = .gpu }, .{ .mode = .native, .preferred_items = max_items, .max_items = max_items, .max_tokens = caps.boundary_batch_padded_tokens, .max_bytes = requestMediaMaxBytes(self), .max_wait_us = self.config.executor_microbatch_max_wait_us orelse caps.boundary_batch_collection_wait_us }, &.{.{ .tokens = bucket, .geometry_key = bucket, .bytes = request_json.len }}, &.{.{}}, try directExecutorDeadline(io, control.deadline_ns), .{ .ptr = &control, .is_cancelled_fn = Probe.canceled }, &.{.{ .model = loaded, .request = request, .options = prepared_options, .working_bytes = working_bytes }}, self, executeBoundaryRequestMicrobatch);
+        // The collection window only pays when another admitted request can
+        // join it: a lone request starts its batch of one at once instead of
+        // waiting out the window (1 ms by default, most of an 80-word CUDA
+        // request's model phase).
+        const admitted = self.inference_admission.stats();
+        const collection_wait_us = if (admitted.in_flight_requests <= 1 and admitted.in_flight_units <= 1)
+            0
+        else
+            self.config.executor_microbatch_max_wait_us orelse caps.boundary_batch_collection_wait_us;
+        const results = try self.executorMicrobatchBroker().submitBatchControlled(BoundaryRequestTicket, BoundaryReply, io, shared, .{ .model = loaded.model_dir, .generation = @intFromPtr(loaded), .task = .extract, .schema = key, .transform = "gliner-boundary-short", .resource_class = .gpu }, .{ .mode = .native, .preferred_items = max_items, .max_items = max_items, .max_tokens = caps.boundary_batch_padded_tokens, .max_bytes = requestMediaMaxBytes(self), .max_wait_us = collection_wait_us }, &.{.{ .tokens = bucket, .geometry_key = bucket, .bytes = request_json.len }}, &.{.{}}, try directExecutorDeadline(io, control.deadline_ns), .{ .ptr = &control, .is_cancelled_fn = Probe.canceled }, &.{.{ .model = loaded, .request = request, .options = prepared_options, .working_bytes = working_bytes }}, self, executeBoundaryRequestMicrobatch);
         defer {
             for (results) |result| switch (result.result) {
                 .value => |value| gliner_microbatch.destroyBoundaryReply(shared, value),
