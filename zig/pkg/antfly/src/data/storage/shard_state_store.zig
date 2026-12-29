@@ -905,9 +905,25 @@ pub const GroupStateSnapshotStream = struct {
     first_entry_key: ?[]const u8,
     last_entry_key: ?[]const u8,
     native_primary: ?[]const u8 = null,
+    /// Present only while the receiver consumes a native body separately
+    /// from its range and projection controls. Never a synthetic byte slice.
+    streamed_native_size: ?u64 = null,
+    control_replay: ?ControlReplay = null,
 
-    /// Borrows the same buffer as byte_range. Callers still validate
-    /// controls and verify the checkpoint owner before publication.
+    /// Buffered projection readers return whole encoded records. A block is
+    /// borrowed only until the next refill, never beyond an iterator pass.
+    /// Positions are byte offsets in the original authenticated projection.
+    pub const ControlReplay = struct {
+        context: *anyopaque,
+        refill: *const fn (*anyopaque, usize) anyerror![]const u8,
+    };
+
+    pub fn hasNative(self: GroupStateSnapshotStream) bool {
+        return self.native_primary != null or self.streamed_native_size != null;
+    }
+
+    /// A split's original end may borrow a replay block. Consume it before
+    /// the next controls pass, or use documentRangeOwned across a replay.
     pub fn documentRange(self: @This(), group: u64) !AppliedDataRange {
         var cursor = self.controls();
         while (try cursor.next()) |control| {
@@ -917,17 +933,38 @@ pub const GroupStateSnapshotStream = struct {
         return self.byte_range;
     }
 
+    pub fn documentRangeOwned(self: @This(), alloc: std.mem.Allocator, group: u64) !AppliedDataRange {
+        const range = try self.documentRange(group);
+        const start = try alloc.dupe(u8, range.start);
+        errdefer alloc.free(start);
+        return .{ .start = start, .end = try alloc.dupe(u8, range.end) };
+    }
+
     pub const Iterator = struct {
         encoded: []const u8,
         pos: usize,
         finished: bool = false,
 
+        replay: ?ControlReplay = null,
+        offset: usize = 0,
+
+        fn needsRefill(self: Iterator) bool {
+            return self.replay != null and self.pos == self.encoded.len;
+        }
+
         pub fn next(self: *Iterator) !?AppliedDataKV {
             if (self.finished) return null;
+            if (self.needsRefill()) {
+                const source = self.replay.?;
+                self.offset = try std.math.add(usize, self.offset, self.pos);
+                self.encoded = try source.refill(source.context, self.offset);
+                self.pos = 0;
+            }
             if (self.pos >= self.encoded.len) return error.InvalidGroupStateSnapshot;
             const tag = self.encoded[self.pos];
             self.pos += 1;
             if (tag == 0) {
+                if (self.replay != null and self.pos != self.encoded.len) return error.InvalidGroupStateSnapshot;
                 self.finished = true;
                 return null;
             }
@@ -940,6 +977,26 @@ pub const GroupStateSnapshotStream = struct {
     };
 
     pub fn init(encoded: []const u8) !GroupStateSnapshotStream {
+        return parse(encoded, .complete);
+    }
+
+    /// The prefix ends immediately after the native length. The staging
+    /// owner must authenticate exactly that many bytes before installation.
+    pub fn initNativeProjection(prefix: []const u8) !GroupStateSnapshotStream {
+        return parse(prefix, .native_prefix);
+    }
+
+    /// The header stops after the empty entries list. Read controls from
+    /// authenticated blocks instead of keeping the receipt history resident.
+    pub fn initNativeReplay(header: []const u8, size: u64, replay: ControlReplay) !GroupStateSnapshotStream {
+        if (size == 0) return error.InvalidGroupStateSnapshot;
+        var result = try parse(header, .native_header);
+        result.streamed_native_size = size;
+        result.control_replay = replay;
+        return result;
+    }
+
+    fn parse(encoded: []const u8, comptime mode: enum { complete, native_prefix, native_header }) !GroupStateSnapshotStream {
         if (encoded.len < group_snapshot_magic.len + 1 or
             !std.mem.eql(u8, encoded[0..group_snapshot_magic.len], group_snapshot_magic) or
             (encoded[group_snapshot_magic.len] != group_snapshot_version and
@@ -964,16 +1021,27 @@ pub const GroupStateSnapshotStream = struct {
         }
         pos = entry_iterator.pos;
         const controls_pos = pos;
-        try skipSnapshotTerminatedEntries(encoded, &pos);
-        const native_primary: ?[]const u8 = if (encoded[group_snapshot_magic.len] == group_native_snapshot_version) blk: {
+        if (mode != .native_header) try skipSnapshotTerminatedEntries(encoded, &pos);
+        var native_primary: ?[]const u8 = null;
+        var streamed_native_size: ?u64 = null;
+        if (mode == .native_header) {
+            if (encoded[group_snapshot_magic.len] != group_native_snapshot_version or first_entry_key != null)
+                return error.InvalidGroupStateSnapshot;
+        } else if (encoded[group_snapshot_magic.len] == group_native_snapshot_version) {
             if (first_entry_key != null or encoded.len - pos < 8) return error.InvalidGroupStateSnapshot;
             const len = std.mem.readInt(u64, encoded[pos..][0..8], .little);
             pos += 8;
-            if (len == 0 or len != encoded.len - pos) return error.InvalidGroupStateSnapshot;
-            const value = encoded[pos..];
-            pos = encoded.len;
-            break :blk value;
-        } else null;
+            if (len == 0) return error.InvalidGroupStateSnapshot;
+            switch (mode) {
+                .complete => {
+                    if (len != encoded.len - pos) return error.InvalidGroupStateSnapshot;
+                    native_primary = encoded[pos..];
+                    pos = encoded.len;
+                },
+                .native_prefix => streamed_native_size = len,
+                .native_header => unreachable,
+            }
+        } else if (mode == .native_prefix) return error.InvalidGroupStateSnapshot;
         if (pos != encoded.len) return error.InvalidGroupStateSnapshot;
         return .{
             .encoded = encoded,
@@ -983,11 +1051,21 @@ pub const GroupStateSnapshotStream = struct {
             .first_entry_key = first_entry_key,
             .last_entry_key = last_entry_key,
             .native_primary = native_primary,
+            .streamed_native_size = streamed_native_size,
         };
     }
 
     pub fn entries(self: GroupStateSnapshotStream) Iterator {
         return .{ .encoded = self.encoded, .pos = self.entries_pos };
+    }
+
+    pub fn returnManifest(self: GroupStateSnapshotStream) !?return_receipts.Manifest {
+        var controls_it = self.controls();
+        while (try controls_it.next()) |control| {
+            if (std.mem.eql(u8, control.key, return_receipts.manifest_key))
+                return try return_receipts.Manifest.decode(control.value);
+        }
+        return null;
     }
 
     pub fn batchProtocolVersion(self: GroupStateSnapshotStream, group_id: u64) !u16 {
@@ -1017,7 +1095,7 @@ pub const GroupStateSnapshotStream = struct {
     }
 
     pub fn controls(self: GroupStateSnapshotStream) Iterator {
-        return .{ .encoded = self.encoded, .pos = self.controls_pos };
+        return .{ .encoded = self.encoded, .pos = self.controls_pos, .replay = self.control_replay };
     }
 };
 
@@ -1079,8 +1157,20 @@ pub fn decodeGroupStateSnapshotViewAlloc(alloc: std.mem.Allocator, encoded: []co
     };
 }
 
+/// Both fields own their bytes. A streamed receiver can inspect them after
+/// the control block is reused without replaying the projection for each
+/// lookup. Publication still validates the projection against the source.
+pub const ProjectionControls = struct {
+    protocol_version: u16,
+    return_manifest: ?return_receipts.Manifest,
+};
+
 pub fn validateGroupStateSnapshotStream(alloc: std.mem.Allocator, group_id: u64, snapshot: GroupStateSnapshotStream) !void {
-    try validateGroupStateSnapshotEntryBounds(
+    _ = try inspectGroupStateSnapshotStream(alloc, group_id, snapshot);
+}
+
+pub fn inspectGroupStateSnapshotStream(alloc: std.mem.Allocator, group_id: u64, snapshot: GroupStateSnapshotStream) !ProjectionControls {
+    const summary = try validateGroupStateSnapshotEntryBounds(
         alloc,
         group_id,
         snapshot.byte_range,
@@ -1088,8 +1178,9 @@ pub fn validateGroupStateSnapshotStream(alloc: std.mem.Allocator, group_id: u64,
         snapshot.last_entry_key,
         snapshot.controls(),
     );
-    const native_required = try snapshot.batchProtocolVersion(group_id) >= data_raft_protocol.batch_native_snapshot_protocol_version;
-    if (native_required != (snapshot.native_primary != null)) return error.InvalidGroupStateSnapshot;
+    const native_required = summary.protocol_version >= data_raft_protocol.batch_native_snapshot_protocol_version;
+    if (native_required != snapshot.hasNative()) return error.InvalidGroupStateSnapshot;
+    return summary;
 }
 
 pub fn installSnapshot(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64, encoded: []const u8) !void {
@@ -1106,7 +1197,7 @@ pub fn installSnapshotStreamIntoEmptyStore(
     snapshot: GroupStateSnapshotStream,
     external_metadata_writes: []const docstore.KVPair,
 ) !void {
-    if (snapshot.native_primary != null) return error.NativeSnapshotRequired;
+    if (snapshot.hasNative()) return error.NativeSnapshotRequired;
     try validateGroupStateSnapshotStream(alloc, group_id, snapshot);
 
     try installSnapshotProjectionIntoEmptyStore(store, alloc, group_id, snapshot, external_metadata_writes);
@@ -1202,9 +1293,10 @@ pub fn installNativeSnapshotStreamIntoEmptyStore(
     native_source: *docstore.DocStore,
     external_metadata_writes: []const docstore.KVPair,
 ) !void {
-    if (snapshot.native_primary == null) return error.InvalidGroupStateSnapshot;
+    if (!snapshot.hasNative()) return error.InvalidGroupStateSnapshot;
     try validateGroupStateSnapshotStream(alloc, group_id, snapshot);
     if (try snapshotStatementCut(alloc, group_id, snapshot, std.math.maxInt(u64))) |cut| {
+        defer cut.deinit();
         var native_txn = try native_source.beginReadTxn();
         defer native_txn.abort();
         const receipts = @import("antfly_local_sources").storage_db_apply_receipts;
@@ -1258,6 +1350,8 @@ fn installSnapshotProjectionIntoEmptyStore(
             };
             writes[len] = .{ .key = control.key, .value = control.value };
             len += 1;
+            // putBatch borrows these views. Commit before a refill reuses them.
+            if (controls.needsRefill()) break;
         }
         if (len > 0) try store.putBatch(writes[0..len], &.{});
     }
@@ -1322,7 +1416,7 @@ pub fn validateGroupStateSnapshot(alloc: std.mem.Allocator, group_id: u64, snaps
         }
         previous_entry_key = entry.key;
     }
-    try validateGroupStateSnapshotEntryBounds(
+    _ = try validateGroupStateSnapshotEntryBounds(
         alloc,
         group_id,
         .{ .start = snapshot.byte_range.start, .end = snapshot.byte_range.end },
@@ -1339,21 +1433,27 @@ fn validateGroupStateSnapshotEntryBounds(
     first_entry_key: ?[]const u8,
     last_entry_key: ?[]const u8,
     controls_iterator: anytype,
-) !void {
+) !ProjectionControls {
     if (byte_range.start.len > 0 and byte_range.end.len > 0 and
         std.mem.order(u8, byte_range.start, byte_range.end) != .lt)
     {
         return error.InvalidGroupStateSnapshot;
     }
 
-    var state_entry: ?AppliedDataKV = null;
+    // Do not retain slices into a previous replay block.
+    var state: ?AppliedSplitState = null;
+    defer if (state) |value| freeSplitState(alloc, value);
     var sequence: ?u64 = null;
-    var acknowledgement_entry: ?AppliedDataKV = null;
-    var terminal_entry: ?AppliedDataKV = null;
+    var acknowledgement_bytes: [32]u8 = undefined;
+    var acknowledgement_len: usize = 0;
+    var terminal: ?AppliedSplitTerminal = null;
+    defer if (terminal) |value| freeSplitTerminal(alloc, value);
     var delta_count: u64 = 0;
     var max_delta_sequence: u64 = 0;
     var statement_drain: ?[32]u8 = null;
+    const replay = if (@TypeOf(controls_iterator) == GroupStateSnapshotStream.Iterator) controls_iterator.replay != null else false;
     var route_edges: []const u8 = &.{};
+    defer if (replay) alloc.free(route_edges);
     var statement_bound = false;
     var statement_position = false;
     var statement_seal: ?statement_visibility.SourceSeal = null;
@@ -1367,7 +1467,7 @@ fn validateGroupStateSnapshotEntryBounds(
     var protocol_version: u16 = 0;
     var return_manifest: ?return_receipts.Manifest = null;
     var receipt_stream = return_receipts.Stream.init();
-    var prior_raft_receipt: ?[]const u8 = null;
+    var prior_raft_receipt: ?return_receipts.RaftKey = null;
     var controls = controls_iterator;
     while (try controls.next()) |control| {
         try validateGroupControlEntry(alloc, group_id, control);
@@ -1403,7 +1503,9 @@ fn validateGroupStateSnapshotEntryBounds(
                     return error.InvalidGroupStateSnapshot;
                 statement_drain = try decodeStatementDrain(control.value);
             },
-            .statement_lineage => route_edges = control.value,
+            // Entry validation bounded this lineage before the copy. A
+            // replay refill can overwrite it before the binding arrives.
+            .statement_lineage => route_edges = if (replay) try alloc.dupe(u8, control.value) else control.value,
             .statement_binding => {
                 var parsed = statement_route.decode(alloc, group_id, control.value) catch |err| switch (err) {
                     error.OutOfMemory => return err,
@@ -1421,10 +1523,13 @@ fn validateGroupStateSnapshotEntryBounds(
                 statement_seal = try decodeStatementSeal(control.value);
             },
             .raft_batch_protocol => protocol_version = std.mem.readInt(u16, control.value[0..2], .little),
-            .split_state => state_entry = control,
+            .split_state => state = decodeSplitStateAlloc(alloc, control.value) catch return error.InvalidGroupStateSnapshot,
             .delta_sequence => sequence = std.mem.readInt(u64, control.value[0..8], .little),
-            .acknowledgement => acknowledgement_entry = control,
-            .terminal => terminal_entry = control,
+            .acknowledgement => {
+                acknowledgement_len = control.value.len;
+                @memcpy(acknowledgement_bytes[0..acknowledgement_len], control.value);
+            },
+            .terminal => terminal = decodeSplitTerminalAlloc(alloc, control.value) catch return error.InvalidGroupStateSnapshot,
             .return_manifest => return_manifest = try return_receipts.Manifest.decode(control.value),
             .return_receipt => try receipt_stream.add(
                 (return_manifest orelse return error.InvalidGroupStateSnapshot).cut,
@@ -1435,10 +1540,10 @@ fn validateGroupStateSnapshotEntryBounds(
                 const manifest = return_manifest orelse return error.InvalidGroupStateSnapshot;
                 if (manifest.native_floor == null) return error.InvalidGroupStateSnapshot;
                 if (prior_raft_receipt) |key| {
-                    if (std.mem.order(u8, key, control.key) != .lt) return error.InvalidGroupStateSnapshot;
+                    if (std.mem.order(u8, &key, control.key) != .lt) return error.InvalidGroupStateSnapshot;
                 }
                 _ = try return_receipts.decodeRaftRecord(control.key, control.value, manifest.cut, std.math.maxInt(u64));
-                prior_raft_receipt = control.key;
+                prior_raft_receipt = control.key[0..@sizeOf(return_receipts.RaftKey)].*;
             },
             .merge_source => {},
             .merge_receiver => {},
@@ -1483,15 +1588,8 @@ fn validateGroupStateSnapshotEntryBounds(
         return error.InvalidGroupStateSnapshot;
     }
 
-    var state: ?AppliedSplitState = null;
-    defer if (state) |value| freeSplitState(alloc, value);
-    if (state_entry) |entry| state = decodeSplitStateAlloc(alloc, entry.value) catch return error.InvalidGroupStateSnapshot;
-    var terminal: ?AppliedSplitTerminal = null;
-    defer if (terminal) |value| freeSplitTerminal(alloc, value);
-    if (terminal_entry) |entry| terminal = decodeSplitTerminalAlloc(alloc, entry.value) catch return error.InvalidGroupStateSnapshot;
-
-    const acknowledgement = if (acknowledgement_entry) |entry|
-        decodeSplitAcknowledgement(entry.value) catch return error.InvalidGroupStateSnapshot
+    const acknowledgement = if (acknowledgement_len != 0)
+        decodeSplitAcknowledgement(acknowledgement_bytes[0..acknowledgement_len]) catch return error.InvalidGroupStateSnapshot
     else
         null;
 
@@ -1556,6 +1654,7 @@ fn validateGroupStateSnapshotEntryBounds(
             return error.InvalidGroupStateSnapshot;
         }
     }
+    return .{ .protocol_version = protocol_version, .return_manifest = return_manifest };
 }
 
 const return_receipts = @import("raft_return_receipts.zig");
@@ -1680,7 +1779,7 @@ pub fn snapshotStatementDrain(group: u64, snapshot: GroupStateSnapshotStream) !?
     const key = try std.fmt.bufPrint(&buf, drain_key_format, .{group});
     while (try controls.next()) |control| {
         if (!std.mem.eql(u8, key, control.key)) continue;
-        if (drain != null or snapshot.native_primary == null) return error.InvalidGroupStateSnapshot;
+        if (drain != null or !snapshot.hasNative()) return error.InvalidGroupStateSnapshot;
         drain = try decodeStatementDrain(control.value);
     }
     return drain;
@@ -2009,51 +2108,165 @@ pub const StatementCut = struct {
     lineage: [16]u8,
     effect: StatementPosition,
     seal: ?statement_visibility.SourceSeal = null,
+    replay_alloc: ?std.mem.Allocator = null,
+
+    pub fn deinit(self: StatementCut) void {
+        if (self.replay_alloc) |alloc| {
+            alloc.free(self.edges);
+            alloc.free(self.route);
+        }
+    }
 };
 
-/// Validate before taking the generation lock. The returned slice borrows
-/// the snapshot bytes and is only compared under the old group's lease.
+/// Validate before taking the generation lock. Complete snapshots borrow
+/// the input. A replay owns only the bounded route and lineage through
+/// the comparison with the prior generation. Call deinit on either form.
 pub fn snapshotStatementCut(a: std.mem.Allocator, group: u64, snapshot: GroupStateSnapshotStream, applied: u64) !?StatementCut {
     var controls = snapshot.controls();
     var edges: []const u8 = &.{};
     var binding: ?[]const u8 = null;
+    const replay = snapshot.control_replay != null;
+    errdefer if (replay) {
+        a.free(edges);
+        if (binding) |bytes| a.free(bytes);
+    };
     var drain: ?[32]u8 = null;
+    var install: StatementPosition = undefined;
+    var bounds: [32]u8 = undefined;
+    var lineage: [16]u8 = undefined;
     while (try controls.next()) |control| {
         switch (groupControlKind(group, control.key) orelse return error.InvalidGroupStateSnapshot) {
-            .statement_drain => drain = try decodeStatementDrain(control.value),
-            .statement_lineage => edges = control.value,
-            .statement_binding => binding = control.value,
-            .statement_effect => {
-                const bytes = binding orelse return error.InvalidGroupStateSnapshot;
-                var parsed = try statement_route.decode(a, group, bytes);
+            .statement_drain => {
+                if (drain != null) return error.InvalidGroupStateSnapshot;
+                drain = try decodeStatementDrain(control.value);
+            },
+            .statement_lineage => {
+                if (edges.len != 0 or binding != null) return error.InvalidGroupStateSnapshot;
+                try validateGroupControlEntry(a, group, control);
+                edges = if (replay) try a.dupe(u8, control.value) else control.value;
+            },
+            .statement_binding => {
+                if (binding != null) return error.InvalidGroupStateSnapshot;
+                // Decode and bound the record before retaining any bytes.
+                var parsed = try statement_route.decode(a, group, control.value);
                 defer parsed.deinit();
                 if (!std.meta.eql(parsed.value.logical_digest, drain orelse return error.InvalidGroupStateSnapshot))
                     return error.InvalidGroupStateSnapshot;
+                install = parsed.value.installed;
+                bounds = parsed.value.bounds;
+                lineage = (parsed.value.fence.statement_timeline orelse return error.InvalidTimelineOwner).lineage;
+                try RouteLineage.validate(edges, control.value, install);
+                binding = if (replay) try a.dupe(u8, control.value) else control.value;
+            },
+            .statement_effect => {
+                const bytes = binding orelse return error.InvalidGroupStateSnapshot;
                 const effect = try decodeStatementEffect(control.value);
-                const install = parsed.value.installed;
                 if (effect.index > applied or effect.index < install.index or effect.term < install.term or
                     (effect.index == install.index and effect.term != install.term))
                     return error.InvalidTimelinePosition;
-                if (snapshot.native_primary == null) return error.NativeSnapshotRequired;
+                if (!snapshot.hasNative()) return error.NativeSnapshotRequired;
                 const seal = try decodeStatementSeal(control.value);
                 if (seal) |frozen| {
-                    if (!std.meta.eql(frozen.bounds, parsed.value.bounds) or effect.index == install.index)
+                    if (!std.meta.eql(frozen.bounds, bounds) or effect.index == install.index)
                         return error.InvalidTimelineOwner;
                 }
-                const timeline = parsed.value.fence.statement_timeline orelse return error.InvalidTimelineOwner;
-                try RouteLineage.validate(edges, bytes, install);
-                return .{ .route = bytes, .lineage = timeline.lineage, .effect = effect, .seal = seal, .edges = edges };
+                return .{ .route = bytes, .lineage = lineage, .effect = effect, .seal = seal, .edges = edges, .replay_alloc = if (replay) a else null };
             },
             else => {},
         }
     }
-    if (binding != null) return error.InvalidTimelinePosition;
+    if (binding != null or edges.len != 0) return error.InvalidTimelinePosition;
     return null;
 }
 
-pub fn snapshotStatementRoute(a: std.mem.Allocator, group: u64, snapshot: GroupStateSnapshotStream, applied: u64) !?[]const u8 {
+// Borrowed helper for fixed snapshots. Replay callers keep a StatementCut.
+fn snapshotStatementRoute(a: std.mem.Allocator, group: u64, snapshot: GroupStateSnapshotStream, applied: u64) !?[]const u8 {
+    std.debug.assert(snapshot.control_replay == null);
     const cut = try snapshotStatementCut(a, group, snapshot, applied) orelse return null;
     return cut.route;
+}
+
+test "shard state native replay preserves split bounds and statement lineage across control refills" {
+    const Replay = struct {
+        bytes: []const u8,
+        block: []u8,
+
+        fn refill(raw: *anyopaque, offset: usize) ![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            // Deliberately invalidate every earlier borrow, including at EOF.
+            @memset(self.block, 0);
+            var record: GroupStateSnapshotStream.Iterator = .{ .encoded = self.bytes, .pos = offset };
+            _ = try record.next();
+            const bytes = self.bytes[offset..record.pos];
+            @memcpy(self.block[0..bytes.len], bytes);
+            return self.block[0..bytes.len];
+        }
+    };
+    const a = std.testing.allocator;
+    const realm: [32]u8 = @splat('a');
+    const timeline = try @import("antfly_local_sources").common_topology_records.TableRecord.StatementTimeline.derive(realm, 7, 3);
+    const route: statement_route.Record = .{
+        .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest("a", "z"),
+        .installed = .{ .term = 1, .index = 30 },
+        .logical_digest = @splat(7),
+        .table = "docs",
+        .fence = .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 8, .table_id = 7, .topology_epoch = 5, .statement_timeline = timeline, .route = .{ .group_id = 91, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } } },
+        .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } },
+    };
+    const binding = try route.encode(a, 91);
+    defer a.free(binding);
+    var edge: [RouteLineage.size]u8 = @splat(2);
+    edge[32..64].* = binding[0..32].*;
+    std.mem.writeInt(u64, edge[96..104], 1, .little);
+    std.mem.writeInt(u64, edge[104..112], 29, .little);
+    std.mem.writeInt(u64, edge[208..216], 1, .little);
+    std.mem.writeInt(u64, edge[216..224], 30, .little);
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const writer = &out.writer;
+    try writer.writeAll(group_snapshot_magic);
+    try writer.writeByte(group_native_snapshot_version);
+    try writeSnapshotBytes(writer, "a");
+    try writeSnapshotBytes(writer, "m");
+    try writer.writeByte(0);
+    const header_len = out.written().len;
+    var controls: SnapshotControlWriter = .{ .writer = writer };
+    const protocol_key = try groupRaftBatchProtocolKeyAlloc(a, 91);
+    defer a.free(protocol_key);
+    var protocol: [2]u8 = undefined;
+    std.mem.writeInt(u16, &protocol, data_raft_protocol.statement_version, .little);
+    try controls.append(.{ .key = protocol_key, .value = &protocol });
+    const split_key = try groupSplitStateKeyAlloc(a, 91);
+    defer a.free(split_key);
+    const split = try encodeSplitStateAlloc(a, .{ .phase = .splitting, .transition_id = 1, .attempt_epoch = 2, .split_key = "m", .new_shard_id = 92, .original_range_end = "z" });
+    defer a.free(split);
+    try controls.append(.{ .key = split_key, .value = split });
+    const sequence_key = try groupSplitDeltaSeqKeyAlloc(a, 91);
+    defer a.free(sequence_key);
+    try controls.append(.{ .key = sequence_key, .value = &@as([8]u8, @splat(0)) });
+    var key: [160]u8 = undefined;
+    try controls.append(.{ .key = try std.fmt.bufPrint(&key, drain_key_format, .{91}), .value = &route.logical_digest });
+    try controls.append(.{ .key = try std.fmt.bufPrint(&key, lineage_key_format, .{91}), .value = &edge });
+    try controls.append(.{ .key = try std.fmt.bufPrint(&key, route_key_format, .{91}), .value = binding });
+    try controls.append(.{ .key = try std.fmt.bufPrint(&key, effect_key_format, .{91}), .value = edge[208..224] });
+    try writer.writeByte(0);
+
+    const block = try a.alloc(u8, out.written().len);
+    defer a.free(block);
+    var replay: Replay = .{ .bytes = out.written(), .block = block };
+    const stream = try GroupStateSnapshotStream.initNativeReplay(out.written()[0..header_len], 1, .{ .context = &replay, .refill = Replay.refill });
+    const documents = try stream.documentRangeOwned(a, 91);
+    defer range_state.freeRange(a, documents);
+    try validateGroupStateSnapshotStream(a, 91, stream);
+    try std.testing.expectError(error.InvalidTimelinePosition, snapshotStatementCut(a, 91, stream, 29));
+    const cut = (try snapshotStatementCut(a, 91, stream, 30)).?;
+    defer cut.deinit();
+    try std.testing.expectEqualDeep(route.logical_digest, (try snapshotStatementDrain(91, stream)).?);
+    try std.testing.expectEqualSlices(u8, &edge, cut.edges);
+    try std.testing.expectEqualSlices(u8, binding, cut.route);
+    try std.testing.expectEqualStrings("m", stream.byte_range.end);
+    try std.testing.expectEqualStrings("z", documents.end);
 }
 
 pub fn requireRetainedStatementCut(a: std.mem.Allocator, store: *docstore.DocStore, group: u64, previous_applied: u64, drain: ?[32]u8, incoming: ?StatementCut) !void {
@@ -2525,10 +2738,7 @@ fn validateGroupControlEntry(alloc: std.mem.Allocator, group_id: u64, entry: App
             defer progress.deinit();
             if (progress.value.receiver_group_id != group_id) return error.InvalidGroupStateSnapshot;
         },
-        .delta => |sequence| {
-            var delta = shard_mod.decodeSplitDeltaAlloc(alloc, sequence, entry.value) catch return error.InvalidGroupStateSnapshot;
-            defer shard_mod.freeDelta(alloc, &delta);
-        },
+        .delta => shard_mod.validateSplitDelta(entry.value) catch return error.InvalidGroupStateSnapshot,
     }
 }
 
@@ -6952,6 +7162,23 @@ test "shard state snapshot recovers the installed statement route after owner re
         try std.testing.expectError(error.InvalidGroupStateSnapshot, inspect(&frozen, a));
     }
     try @import("apply_store.zig").checkStatementSuffix(&target, snapshot, &primary, &recovered.value, intent);
+}
+
+test "shard state snapshot validates large split delta controls without allocating" {
+    const a = std.testing.allocator;
+    const key = try groupSplitDeltaKeyAlloc(a, 91, 7);
+    defer a.free(key);
+    const value = try a.alloc(u8, 256 * 1024);
+    defer a.free(value);
+    @memset(value, 'x');
+    const encoded = try shard_mod.encodeSplitDeltaAlloc(a, 123, &.{.{ .key = "row", .value = value }}, &.{"removed"});
+    defer a.free(encoded);
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    try validateGroupControlEntry(empty.allocator(), 91, .{ .key = key, .value = encoded });
+    try std.testing.expectError(error.InvalidGroupStateSnapshot, validateGroupControlEntry(empty.allocator(), 91, .{
+        .key = key,
+        .value = encoded[0 .. encoded.len - 1],
+    }));
 }
 
 test "shard state snapshot round trips split control state" {

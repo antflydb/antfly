@@ -272,12 +272,27 @@ pub const Target = struct {
         if (!self.table.eligibleForFreshTimeline()) return error.InvalidRestoreMigrationState;
         return true;
     }
+
+    // Standalone targets (for example sequence preparation) historically
+    // used the default JSON encoding. Preserve it when no new field is set.
+    pub fn jsonStringify(self: Target, writer: anytype) @TypeOf(writer.*).Error!void {
+        try writer.beginObject();
+        inline for (@typeInfo(Target).@"struct".field_names) |name| {
+            if (!std.mem.eql(u8, name, "native_drop_settlement") or self.native_drop_settlement != null) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
+
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
         return (std.mem.eql(u8, name, "trigger_handoff") and self.trigger_handoff == null) or
             (std.mem.eql(u8, name, "attribute_renames") and self.attribute_renames.len == 0) or
             (std.mem.eql(u8, name, "sequence_handoffs") and self.sequence_handoffs.len == 0) or
             (std.mem.eql(u8, name, "empty_generation") and !self.empty_generation) or
             (std.mem.eql(u8, name, "native_reset") and self.native_reset == null) or
+            (std.mem.eql(u8, name, "native_drop_settlement") and self.native_drop_settlement == null) or
             (std.mem.eql(u8, name, "schema_only_snapshot") and self.schema_only_snapshot == null) or
             (std.mem.eql(u8, name, "native_loss_generations") and self.native_loss_generations.len == 0) or
             (std.mem.eql(u8, name, "frozen_population") and self.frozen_population == null) or
@@ -297,6 +312,9 @@ pub const Target = struct {
     target_schema_digest: ?Digest = null,
     empty_generation: bool = false,
     native_reset: ?@import("sql/relation_lifecycle/recovery.zig").Guard = null,
+    /// Signed loss of a whole-table retirement in progress. Only an empty
+    /// UNLOGGED successor can start a fresh fencing job under this authority.
+    native_drop_settlement: ?Digest = null,
     schema_only_snapshot: ?@FieldType(@import("antfly_local_sources").storage_db_native_empty_origin.Origin, "schema_only_snapshot") = null,
     native_loss_generations: []const NativeLossGeneration = &.{},
     population: ?@import("antfly_local_sources").storage_db_relational_population_contract.Capture = null,
@@ -1015,6 +1033,12 @@ pub const Plan = struct {
                 if (!std.meta.eql(expected_graph, target.graph_retirement_digest)) return error.InvalidRestoreStaging;
             } else if (target.graph_retirement_digest != null) return error.InvalidRestoreStaging;
         };
+        for (self.targets) |target| if (target.native_drop_settlement != null) {
+            @import("sql/relation_lifecycle/lost_native_settlement.zig").validateDrop(alloc, target) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidRestoreStaging,
+            };
+        };
         for (self.targets) |target| if (target.native_reset) |guard| {
             try guard.validate();
             const old = target.replace orelse return error.InvalidRestoreStaging;
@@ -1439,7 +1463,7 @@ pub const Plan = struct {
                 return error.InvalidRestoreStaging;
             }
             if ((target.source_table_id == 0 and target.population == null) or table.table_id == 0 or table.table_id == target.source_table_id or
-                table.name.len == 0 or (table.name.len > 255 and !(try @import("antfly_local_sources").system_catalog_domain.isRestoreTarget(table.name))) or table.relational_retirement_json.len != 0 or
+                table.name.len == 0 or (table.name.len > 255 and !(try @import("antfly_local_sources").system_catalog_domain.isRestoreTarget(table.name))) or (table.relational_retirement_json.len != 0 and target.native_drop_settlement == null) or
                 target.ranges.len == 0 or target.ranges.len != table.min_ranges) return error.InvalidRestoreStaging;
             for (table.name) |byte| if (std.ascii.isControl(byte)) return error.InvalidRestoreStaging;
             for (self.targets[0..index]) |previous| {

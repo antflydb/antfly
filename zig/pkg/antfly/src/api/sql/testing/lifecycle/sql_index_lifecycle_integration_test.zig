@@ -55,10 +55,30 @@ fn execute(ctx: *fixture.Context, namespace: []const u8, statement: []const u8, 
 }
 
 fn command(ctx: *fixture.Context, namespace: []const u8, statement: []const u8) !void {
-    var response = try @import("../owner_test_client.zig").executeIn(ctx, namespace, statement, .write_admission);
+    var response = @import("../owner_test_client.zig").executeIn(ctx, namespace, statement, .write_admission) catch |err| {
+        const phase: []const u8 = if (std.mem.startsWith(u8, statement, "CREATE UNIQUE INDEX"))
+            "create_unique"
+        else if (std.mem.startsWith(u8, statement, "CREATE SCHEMA"))
+            "create_schema"
+        else if (std.mem.startsWith(u8, statement, "CREATE TABLE"))
+            "create_table"
+        else if (std.mem.eql(u8, statement, second_null))
+            "second_null"
+        else if (std.mem.eql(u8, statement, restart_null))
+            "restart_null"
+        else if (std.mem.startsWith(u8, statement, "INSERT"))
+            "insert"
+        else
+            "other";
+        const profile_id: []const u8 = for (profiles) |profile| {
+            if (std.mem.eql(u8, namespace, profile.namespace)) break profile.id;
+        } else "other";
+        std.debug.print("SQL index campaign request failed profile={s} phase={s} error={s}\n", .{ profile_id, phase, @errorName(err) });
+        return err;
+    };
     defer response.deinit(ctx.alloc);
     if (response.status != 200 and response.status != 202) {
-        std.debug.print("SQL index campaign command status={d} statement={s} body={s}\n", .{ response.status, statement, response.body });
+        std.debug.print("SQL index campaign command status={d}\n", .{response.status});
         return error.SqlIndexCampaignCommandFailed;
     }
     if (std.mem.startsWith(u8, statement, "CREATE UNIQUE INDEX")) try awaitIndexPublication(ctx, namespace, statement, response);
@@ -68,12 +88,46 @@ pub fn awaitIndexPublication(ctx: *fixture.Context, namespace: []const u8, state
     return awaitIndexTerminal(ctx, namespace, statement, response, .published);
 }
 
+// Keep diagnostics bounded and never print an untrusted response or token.
+// The distinct GETs share HTTP status codes, not refresh permissions.
+const ObservationError = enum {
+    constraint_refresh,
+    index_refresh,
+    catalog_generation,
+    catalog_binding,
+    publication_changed,
+    metadata_incarnation,
+    row_policy_changed,
+    row_policy_active,
+    other,
+
+    fn classify(body: []const u8) ObservationError {
+        if (std.mem.eql(u8, body, "{\"error\":\"constraint schema or ownership changed; refresh and retry\"}")) return .constraint_refresh;
+        if (std.mem.eql(u8, body, "index schema or ownership changed; refresh and retry")) return .index_refresh;
+        if (std.mem.eql(u8, body, "{\"error\":\"CatalogGenerationChanged\"}")) return .catalog_generation;
+        if (std.mem.eql(u8, body, "CatalogGenerationChanged")) return .catalog_binding;
+        if (std.mem.eql(u8, body, "{\"error\":\"GenerationPublicationChanged\"}")) return .publication_changed;
+        if (std.mem.eql(u8, body, "{\"error\":\"MetadataIncarnationMismatch\"}")) return .metadata_incarnation;
+        if (std.mem.eql(u8, body, "{\"error\":\"row policy publication changed\"}")) return .row_policy_changed;
+        if (std.mem.eql(u8, body, "{\"error\":\"constraint diagnostics are unavailable while row policies are active\"}")) return .row_policy_active;
+        return .other;
+    }
+
+    fn canRefresh(comptime expected: ObservationError, status: u16, body: []const u8, refreshes: usize) bool {
+        return status == 409 and refreshes < 64 and classify(body) == expected;
+    }
+};
+
 fn awaitIndexTerminal(ctx: *fixture.Context, namespace: []const u8, statement: []const u8, response: http.HttpResponse, expected: enum { published, duplicate_key }) !void {
-    const Receipt = struct { table_id: []const u8, index_publication_token: ?[]const u8 = null };
+    const Receipt = struct { table_id: []const u8, schema_version: u32, index_publication_token: ?[]const u8 = null };
     var result = try std.json.parseFromSlice(struct { ddl_receipt: ?Receipt = null }, ctx.alloc, response.body, .{ .ignore_unknown_fields = true });
     defer result.deinit();
     const receipt = result.value.ddl_receipt orelse return error.MissingSqlIndexReceipt;
     const token = receipt.index_publication_token orelse return error.MissingSqlIndexPublicationToken;
+    const admission = try @import("../../../index_publication_recovery.zig").Token.decode(token);
+    try std.testing.expectEqual(admission.table_id, try std.fmt.parseInt(u64, receipt.table_id, 10));
+    const publication_id = std.fmt.bytesToHex(admission.id, .lower);
+    const plan_digest = std.fmt.bytesToHex(admission.plan_digest, .lower);
     var compiled = try sources.sql_compiler.compile(ctx.alloc, statement, .{});
     defer compiled.deinit();
     const name = compiled.statement.catalog_ddl.schema_change.?.create_index.name;
@@ -85,14 +139,19 @@ fn awaitIndexTerminal(ctx: *fixture.Context, namespace: []const u8, statement: [
     headers[ctx.headers.len] = .{ .name = "X-Antfly-Index-Publication-Token", .value = token };
     const deadline = platform.time.monotonicNs() +| 15 * std.time.ns_per_s;
     var last_phase: ?@import("antfly_indexes_openapi").types.IndexPublicationPhase = null;
+    var refreshed_owner = false;
     while (platform.time.monotonicNs() < deadline) {
         try ctx.checkDrivers();
-        var observed = try fixture.requestWithTimeout(ctx.alloc, ctx.transport, headers, ctx.base, suffix, .GET, null, 1_000);
+        var observed = try fixture.requestWithTimeout(ctx.alloc, ctx.transport, headers, ctx.base, suffix, .GET, null, @intCast(@max(1, @min(1_000, (deadline -| platform.time.monotonicNs()) / std.time.ns_per_ms))));
         defer observed.deinit(ctx.alloc);
         if (observed.status == 200) {
             var status = try std.json.parseFromSlice(@import("antfly_indexes_openapi").types.IndexPublicationStatus, ctx.alloc, observed.body, .{});
             defer status.deinit();
-            try std.testing.expectEqualStrings(token, status.value.publication_token);
+            try std.testing.expect(status.value.index_type == .relational);
+            try std.testing.expect(std.mem.eql(u8, token, status.value.publication_token));
+            try std.testing.expect(std.mem.eql(u8, &publication_id, status.value.publication_id));
+            try std.testing.expect(std.mem.eql(u8, &plan_digest, status.value.plan_digest));
+            try std.testing.expect(std.mem.eql(u8, &admission.metadata_incarnation, status.value.metadata_incarnation));
             try std.testing.expectEqualStrings(receipt.table_id, status.value.table_id);
             try std.testing.expectEqualStrings(name, status.value.index_name);
             last_phase = status.value.phase;
@@ -111,8 +170,16 @@ fn awaitIndexTerminal(ctx: *fixture.Context, namespace: []const u8, statement: [
                 .canceled => return error.SqlIndexCampaignBuildFailed,
                 .pending, .admission_unknown => {},
             }
+        } else if (observed.status == 409 and expected == .published and !refreshed_owner and ObservationError.classify(observed.body) == .catalog_generation) {
+            // Publication can advance the schema between the GET's owner lookup
+            // and guarded status read. Only refresh this observation once, for
+            // the receipt's exact successor. Never resubmit the DDL or retarget
+            // the token, and still require the authenticated terminal response.
+            const current = (try relationOwnerUntil(ctx, namespace, deadline)) orelse return error.SqlIndexCampaignMissingTable;
+            if (current.claim.table_id != admission.table_id or current.claim.schema_version != receipt.schema_version) return error.CatalogGenerationChanged;
+            refreshed_owner = true;
         } else if (observed.status != 503) {
-            std.debug.print("SQL index publication status={d} body={s}\n", .{ observed.status, observed.body });
+            std.debug.print("SQL index publication status={d} class={s} refreshed_owner={}\n", .{ observed.status, @tagName(ObservationError.classify(observed.body)), refreshed_owner });
             return error.SqlIndexCampaignStatusFailed;
         }
         try ctx.io.sleep(.fromMilliseconds(20), .awake);
@@ -122,10 +189,19 @@ fn awaitIndexTerminal(ctx: *fixture.Context, namespace: []const u8, statement: [
 }
 
 pub fn relationOwner(ctx: *fixture.Context, namespace: []const u8) !?u64 {
+    const current = (try relationOwnerUntil(ctx, namespace, platform.time.monotonicNs() +| 15 * std.time.ns_per_s)) orelse return null;
+    return current.claim.table_id;
+}
+
+const RelationVersion = struct {
+    claim: sources.system_catalog_relation_names.Owner,
+    incarnation: [16]u8,
+};
+
+fn relationOwnerUntil(ctx: *fixture.Context, namespace: []const u8, deadline: u64) !?RelationVersion {
     const domain = sources.system_catalog_domain;
     const source = server.StatusSource.fromMetadataHttpService(ctx.metadata.server.svc);
     const lookup: domain.ResolveMany = .{ .relations = &.{.{ .database = "default", .namespace = namespace, .name = "usage_records" }}, .include_query_definitions = true };
-    const deadline = platform.time.monotonicNs() +| 15 * std.time.ns_per_s;
     var attempts: usize = 0;
     var pending_error: ?anyerror = null;
     while (platform.time.monotonicNs() < deadline) {
@@ -143,7 +219,9 @@ pub fn relationOwner(ctx: *fixture.Context, namespace: []const u8) !?u64 {
         var snapshot = try std.json.parseFromSlice(domain.ResolvedMany, ctx.alloc, bytes, .{});
         defer snapshot.deinit();
         try snapshot.value.validateRelations(lookup);
-        return if (snapshot.value.relations[0]) |relation| relation.owner.table_id else null;
+        const relation = snapshot.value.relations[0] orelse return null;
+        if (relation.owner.kind != .table or !std.mem.eql(u8, relation.logical_table, "usage_records")) return error.SqlIndexCampaignMissingTable;
+        return .{ .claim = relation.owner, .incarnation = snapshot.value.relation_epoch.?.incarnation };
     }
     std.debug.print("SQL index catalog publication timeout namespace={s} attempts={d} pending={s}\n", .{ namespace, attempts, if (pending_error) |err| @errorName(err) else "none" });
     const svc = ctx.metadata.server.svc;
@@ -164,10 +242,65 @@ pub fn owner(ctx: *fixture.Context, namespace: []const u8) !u64 {
 
 const ConstraintState = enum { enforced, validating, invalid };
 
+const RetirementTarget = struct { table_id: u64, schema_version: u32 };
+
+fn checkConstraintOwner(pinned: RelationVersion, current: RelationVersion, retirement: ?RetirementTarget) !void {
+    if (!std.mem.eql(u8, &pinned.incarnation, &current.incarnation) or current.claim.table_id != pinned.claim.table_id) return error.CatalogGenerationChanged;
+    if (retirement) |target| if (target.table_id != current.claim.table_id) return error.CatalogGenerationChanged;
+    if (pinned.claim.eql(current.claim)) return;
+    // DROP alone may advance the claim while we poll, exactly to the
+    // successor named in the receipt. Activation must observe a stable claim.
+    if (retirement) |target| {
+        if (pinned.claim.schema_version < target.schema_version and current.claim.schema_version == target.schema_version) return;
+    }
+    return error.SchemaVersionChanged;
+}
+
+test "SQL catalog recovery pins mounted constraint status to its active owner" {
+    const refresh = "{\"error\":\"constraint schema or ownership changed; refresh and retry\"}";
+    try std.testing.expect(ObservationError.canRefresh(.constraint_refresh, 409, refresh, 0));
+    try std.testing.expect(!ObservationError.canRefresh(.constraint_refresh, 409, refresh, 64));
+    try std.testing.expect(!ObservationError.canRefresh(.constraint_refresh, 403, refresh, 0));
+    try std.testing.expect(!ObservationError.canRefresh(.index_refresh, 409, refresh, 0));
+    for ([_][]const u8{
+        "{\"error\":\"row policy publication changed\"}",
+        "{\"error\":\"constraint diagnostics are unavailable while row policies are active\"}",
+        "{\"error\":\"CatalogGenerationChanged\"}",
+        "CatalogGenerationChanged",
+        "index schema or ownership changed; refresh and retry",
+        refresh ++ "unexpected",
+    }) |body| try std.testing.expect(!ObservationError.canRefresh(.constraint_refresh, 409, body, 0));
+    const pinned: RelationVersion = .{ .claim = .{ .table_id = 7, .kind = .table, .schema_version = 3, .schema_digest = @splat(4) }, .incarnation = @splat(1) };
+    const target: RetirementTarget = .{ .table_id = 7, .schema_version = 4 };
+    try checkConstraintOwner(pinned, pinned, null);
+    var current = pinned;
+    current.claim.schema_digest[0] ^= 1;
+    try std.testing.expectError(error.SchemaVersionChanged, checkConstraintOwner(pinned, current, target));
+    current.claim.schema_version = 4;
+    try std.testing.expectError(error.SchemaVersionChanged, checkConstraintOwner(pinned, current, null));
+    try checkConstraintOwner(pinned, current, target);
+    current.claim.table_id = 8;
+    try std.testing.expectError(error.CatalogGenerationChanged, checkConstraintOwner(pinned, current, target));
+    current = pinned;
+    current.incarnation[0] ^= 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, checkConstraintOwner(pinned, current, null));
+}
+
 fn waitTerminalActivation(ctx: *fixture.Context, namespace: []const u8) !ConstraintState {
+    return waitConstraintStatus(ctx, namespace, null);
+}
+
+fn waitConstraintStatus(ctx: *fixture.Context, namespace: []const u8, retirement: ?RetirementTarget) !ConstraintState {
     const suffix = try std.fmt.allocPrint(ctx.alloc, "/db/v1/databases/default/namespaces/{s}/tables/usage_records/constraints/status", .{namespace});
     defer ctx.alloc.free(suffix);
     const deadline = platform.time.monotonicNs() +| 15 * std.time.ns_per_s;
+    var pinned = (try relationOwnerUntil(ctx, namespace, deadline)) orelse return error.SqlIndexCampaignMissingTable;
+    const version = if (retirement) |target| blk: {
+        if (target.table_id != pinned.claim.table_id) return error.CatalogGenerationChanged;
+        if (target.schema_version < pinned.claim.schema_version) return error.SchemaVersionChanged;
+        break :blk target.schema_version;
+    } else pinned.claim.schema_version;
+    var refreshes: usize = 0;
     while (platform.time.monotonicNs() < deadline) {
         try ctx.checkDrivers();
         var response = fixture.requestWithTimeout(ctx.alloc, ctx.transport, ctx.headers, ctx.base, suffix, .GET, null, @intCast(@max(1, @min(5_000, (deadline -| platform.time.monotonicNs()) / std.time.ns_per_ms)))) catch |err| {
@@ -176,18 +309,37 @@ fn waitTerminalActivation(ctx: *fixture.Context, namespace: []const u8) !Constra
         };
         defer response.deinit(ctx.alloc);
         if (response.status == 200) {
-            var status = try std.json.parseFromSlice(struct { state: ConstraintState }, ctx.alloc, response.body, .{ .ignore_unknown_fields = true });
+            var status = try std.json.parseFromSlice(struct {
+                state: ConstraintState,
+                schema_version: u32,
+                retirement: ?struct { failure: ?[]const u8 = null } = null,
+            }, ctx.alloc, response.body, .{ .ignore_unknown_fields = true });
             defer status.deinit();
-            switch (status.value.state) {
-                .enforced, .invalid => return status.value.state,
-                .validating => {},
+            if (status.value.schema_version > version) return error.SchemaVersionChanged;
+            if (status.value.retirement) |job| {
+                if (job.failure != null) return error.SqlIndexCampaignRetirementFailed;
+            } else if (status.value.schema_version == version and status.value.state != .validating) {
+                const current = (try relationOwnerUntil(ctx, namespace, deadline)) orelse return error.SqlIndexCampaignMissingTable;
+                try checkConstraintOwner(pinned, current, retirement);
+                if (current.claim.schema_version != version) return error.SchemaVersionChanged;
+                return status.value.state;
             }
+        } else if (ObservationError.canRefresh(.constraint_refresh, response.status, response.body, refreshes)) {
+            // The aggregate can race a range owner or integrity-catalog
+            // publication. Recheck the logical owner before a fresh GET with
+            // the same credentials and deadline. A policy conflict is fatal.
+            const current = (try relationOwnerUntil(ctx, namespace, deadline)) orelse return error.SqlIndexCampaignMissingTable;
+            try checkConstraintOwner(pinned, current, retirement);
+            pinned = current;
+            refreshes += 1;
         } else if (response.status != 503) {
-            std.debug.print("SQL index activation status={d} body={s}\n", .{ response.status, response.body });
+            std.debug.print("SQL index constraint status={d} class={s} refreshes={d} retirement={}\n", .{ response.status, @tagName(ObservationError.classify(response.body)), refreshes, retirement != null });
             return error.SqlIndexCampaignStatusFailed;
         }
-        try ctx.io.sleep(.fromMilliseconds(20), .awake);
+        try ctx.io.sleep(.fromMilliseconds(if (response.status == 409) 100 else 20), .awake);
     }
+    std.debug.print("SQL index constraint timeout refreshes={d} retirement={}\n", .{ refreshes, retirement != null });
+    if (retirement != null) return error.SqlIndexCampaignRetirementTimeout;
     return error.SqlIndexCampaignActivationTimeout;
 }
 
@@ -230,7 +382,7 @@ fn rejected(ctx: *fixture.Context, namespace: []const u8, statement: []const u8)
 }
 
 fn expectRejected(ctx: *fixture.Context, response: http.HttpResponse) !void {
-    if (response.status != 400) std.debug.print("SQL index campaign rejection status={d} body={s}\n", .{ response.status, response.body });
+    if (response.status != 400) std.debug.print("SQL index campaign rejection status={d}\n", .{response.status});
     try std.testing.expectEqual(@as(u16, 400), response.status);
     var diagnostic = try std.json.parseFromSlice(struct { code: []const u8, retryable: bool }, ctx.alloc, response.body, .{ .ignore_unknown_fields = true });
     defer diagnostic.deinit();
@@ -241,7 +393,7 @@ fn expectRejected(ctx: *fixture.Context, response: http.HttpResponse) !void {
 fn postimage(ctx: *fixture.Context, namespace: []const u8, extra_nulls: usize) !void {
     var response = try execute(ctx, namespace, "SELECT id, email, tenant_id, status FROM usage_records ORDER BY id", true);
     defer response.deinit(ctx.alloc);
-    if (response.status != 200) std.debug.print("SQL index campaign postimage status={d} body={s}\n", .{ response.status, response.body });
+    if (response.status != 200) std.debug.print("SQL index campaign postimage status={d}\n", .{response.status});
     try std.testing.expectEqual(@as(u16, 200), response.status);
     var parsed = try std.json.parseFromSlice(std.json.Value, ctx.alloc, response.body, .{});
     defer parsed.deinit();
@@ -491,37 +643,8 @@ const DropCampaign = struct {
     }
 
     fn awaitRetirement(ctx: *fixture.Context, version: u32, table_id: u64) !void {
-        const suffix = "/db/v1/databases/default/namespaces/" ++ namespace ++ "/tables/usage_records/constraints/status";
-        const deadline = platform.time.monotonicNs() +| 15 * std.time.ns_per_s;
-        while (platform.time.monotonicNs() < deadline) {
-            try ctx.checkDrivers();
-            var response = fixture.requestWithTimeout(ctx.alloc, ctx.transport, ctx.headers, ctx.base, suffix, .GET, null, @intCast(@max(1, @min(5_000, (deadline -| platform.time.monotonicNs()) / std.time.ns_per_ms)))) catch |err| {
-                if (err == error.Timeout) continue;
-                return err;
-            };
-            defer response.deinit(ctx.alloc);
-            if (response.status == 200) {
-                var parsed = try std.json.parseFromSlice(struct {
-                    schema_version: u32,
-                    state: ConstraintState,
-                    retirement: ?struct { failure: ?[]const u8 = null } = null,
-                }, ctx.alloc, response.body, .{ .ignore_unknown_fields = true });
-                defer parsed.deinit();
-                const status = parsed.value;
-                if (status.retirement) |retirement| {
-                    if (retirement.failure != null) return error.SqlIndexCampaignRetirementFailed;
-                } else if (status.schema_version == version and status.state == .enforced) {
-                    try std.testing.expectEqual(table_id, try owner(ctx, namespace));
-                    return;
-                }
-                if (status.schema_version > version) return error.SchemaVersionChanged;
-            } else if (response.status != 503 and response.status != 409) {
-                std.debug.print("SQL index retirement status={d} body={s}\n", .{ response.status, response.body });
-                return error.SqlIndexCampaignStatusFailed;
-            }
-            try ctx.io.sleep(.fromMilliseconds(20), .awake);
-        }
-        return error.SqlIndexCampaignRetirementTimeout;
+        const state = try waitConstraintStatus(ctx, namespace, .{ .table_id = table_id, .schema_version = version });
+        try std.testing.expectEqual(ConstraintState.enforced, state);
     }
 
     pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
@@ -680,9 +803,10 @@ fn waitNativeFullTextForTable(ctx: *fixture.Context, table: []const u8, name: []
     const path = try std.fmt.allocPrint(ctx.alloc, "/db/v1/tables/{s}/indexes/{s}", .{ table, name });
     defer ctx.alloc.free(path);
     const deadline = platform.time.monotonicNs() +| 15 * std.time.ns_per_s;
+    var refreshes: usize = 0;
     while (platform.time.monotonicNs() < deadline) {
         try ctx.checkDrivers();
-        var response = fixture.requestWithTimeout(ctx.alloc, ctx.transport, ctx.headers, ctx.base, path, .GET, null, 1000) catch |err| switch (err) {
+        var response = fixture.requestWithTimeout(ctx.alloc, ctx.transport, ctx.headers, ctx.base, path, .GET, null, @intCast(@max(1, @min(1_000, (deadline -| platform.time.monotonicNs()) / std.time.ns_per_ms)))) catch |err| switch (err) {
             error.Timeout => continue,
             else => return err,
         };
@@ -691,8 +815,12 @@ fn waitNativeFullTextForTable(ctx: *fixture.Context, table: []const u8, name: []
             var value = try std.json.parseFromSlice(struct { status: ?struct { milestones: ?struct { complete: struct { reached: bool } } = null } = null }, ctx.alloc, response.body, .{ .ignore_unknown_fields = true });
             defer value.deinit();
             if (value.value.status) |status| if (status.milestones) |milestones| if (milestones.complete.reached) return;
+        } else if (ObservationError.canRefresh(.index_refresh, response.status, response.body, refreshes)) {
+            refreshes += 1;
+        } else if (response.status != 503 and !(response.status == 404 and std.mem.eql(u8, response.body, "not found"))) {
+            std.debug.print("native index readiness status={d} class={s} refreshes={d}\n", .{ response.status, @tagName(ObservationError.classify(response.body)), refreshes });
+            return error.NativeIndexReadinessFailed;
         }
-        if (platform.time.monotonicNs() +| 250 * std.time.ns_per_ms >= deadline) std.debug.print("native index readiness status={d} body={s}\n", .{ response.status, response.body });
         try ctx.io.sleep(.fromMilliseconds(50), .awake);
     }
     std.debug.print("native index owner refresh started={} completed={} failed={} same_head={} same_fingerprint={} reconciled={} deferred={}\n", .{ ctx.data.provisioned_root_refresh_started.load(.acquire), ctx.data.provisioned_root_refresh_completed.load(.acquire), ctx.data.provisioned_root_refresh_failed.load(.acquire), ctx.data.provisioned_root_probe_same_head.load(.acquire), ctx.data.provisioned_root_probe_same_fingerprint.load(.acquire), ctx.data.provisioned_root_probe_reconciled_groups.load(.acquire), ctx.data.provisioned_root_probe_deferred_catch_up.load(.acquire) });
@@ -779,7 +907,6 @@ const GinCampaign = struct {
             var response = try fixture.request(ctx.alloc, ctx.transport, ctx.headers, ctx.base, path, .GET, null);
             defer response.deinit(ctx.alloc);
             try std.testing.expectEqual(@as(u16, 200), response.status);
-            errdefer std.debug.print("GIN index status name={s} body={s}\n", .{ name, response.body[0..@min(response.body.len, 2048)] });
             var value = try std.json.parseFromSlice(struct { config: struct { type: []const u8 }, status: struct { healthy: bool, parse_error_count: u64, target_revision: u64, published_revision: u64 } }, ctx.alloc, response.body, .{ .ignore_unknown_fields = true });
             defer value.deinit();
             try std.testing.expectEqualStrings("algebraic", value.value.config.type);

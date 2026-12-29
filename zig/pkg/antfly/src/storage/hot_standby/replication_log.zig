@@ -156,8 +156,10 @@ pub const ReplicationLog = struct {
 };
 
 pub fn journalVersion(alloc: Allocator, record: replication_record.RecordView) !u32 {
-    if (record.kind != .batch_mutation or record.payload_codec != .json) return 0;
     const replication_effects = @import("antfly_local_sources").storage_db_replication_effects;
+    if (record.kind == .derived_effect and record.payload_codec == .binary and replication_effects.primary_effect.isStatementEffect(record.payload))
+        return replication_effects.context_statement_audience_intent_version;
+    if (record.kind != .batch_mutation or record.payload_codec != .json) return 0;
     const version = replication_effects.batchMutationEnvelopeVersion(alloc, record.payload) catch |err| switch (err) {
         error.OutOfMemory => return err,
         // Full record validation remains the responsibility of the decoder.

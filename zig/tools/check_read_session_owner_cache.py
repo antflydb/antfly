@@ -435,7 +435,7 @@ def run(root, command, log, timeout, lease):
     )
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True)
     # Cold unstripped client, kernel and physical-owner compiles are serialized
@@ -451,18 +451,23 @@ def main():
     parser.add_argument(
         "--strip", action="store_true", help="Omit Debug information for cache checks"
     )
+    parser.add_argument(
+        "--no-local-inference",
+        dest="local_inference",
+        action="store_false",
+        help="Build all cache phases with -Dlocal-inference=false.",
+    )
     parser.add_argument("--expected-tests", type=int, default=6)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.timeout < 1:
         parser.error("timeout must be positive")
     if args.expected_tests < 1:
         parser.error("expected-tests must be positive")
-    edits = {phase: EDITS[phase] for phase in PROFILES[args.profile]}
-    report_path = args.report.resolve()
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    parent = ZIG / ".zig-cache/read-session-owner-overlays"
-    parent.mkdir(parents=True, exist_ok=True)
-    command = [
+    return args
+
+
+def build_command(args):
+    return [
         sys.executable,
         "tools/run_bounded_zig_build.py",
         "--zig",
@@ -475,6 +480,7 @@ def main():
         "runtime-unit-storage-engine",
         "-Doptimize=debug",
         f"-Dstrip={str(args.strip).lower()}",
+        *([] if args.local_inference else ["-Dlocal-inference=false"]),
         "-Dshared-image-operations=true",
         "-Dshared-lake-execution=true",
         "-Dmetal=false",
@@ -485,13 +491,17 @@ def main():
         "all",
         "-j1",
     ]
-    report = dict(
+
+
+def initial_report(args):
+    return dict(
         scope=__doc__,
         profile=args.profile,
         strip=args.strip,
+        local_inference=args.local_inference,
         expected_linked_tests=args.expected_tests,
         passed=False,
-        command=command,
+        command=build_command(args),
         phases=[],
         script_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         zig_version=subprocess.check_output([args.zig, "version"], text=True).strip(),
@@ -499,6 +509,16 @@ def main():
             ["git", "rev-parse", "HEAD"], cwd=REPO, text=True
         ).strip(),
     )
+
+
+def main():
+    args = parse_args()
+    edits = {phase: EDITS[phase] for phase in PROFILES[args.profile]}
+    report_path = args.report.resolve()
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    parent = ZIG / ".zig-cache/read-session-owner-overlays"
+    parent.mkdir(parents=True, exist_ok=True)
+    report = initial_report(args)
     # Retain the exact runner even if unrelated formatting/header edits follow.
     shutil.copyfile(Path(__file__), report_path.with_suffix(".runner.py"))
     with CacheLease((ZIG / ".zig-cache", ZIG / ".zig-cache/global")) as lease:
@@ -582,7 +602,7 @@ def main():
                     (root / relative).write_text(field_probe(phase, originals[phase]))
                 log = report_path.with_name(report_path.stem + "-" + phase + ".log")
                 row = dict(phase=phase, log=str(log), errors=[])
-                row.update(run(root, command, log, args.timeout, lease))
+                row.update(run(root, report["command"], log, args.timeout, lease))
                 output = log.read_text(errors="replace")
                 states, errors = compiler_states(output)
                 row.update(

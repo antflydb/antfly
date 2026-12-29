@@ -3516,6 +3516,8 @@ const LocalStandaloneMetadata = struct {
 
     fn systemCatalogAdmitted(ptr: *anyopaque, alloc: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call, receiving_context: antfly.public_api.operation.RequestContext) anyerror![]u8 {
         const call = try unbound.requireCommandFence(context.sql_command_fence);
+        // Internal callers may enter directly without a StatusSource wrapper.
+        if (call == .resolve_many) try call.authorizeDelegation(context);
         if (call == .native_memory_create or call == .native_memory_drop) {
             if (!context.setting_admin) return error.Forbidden;
             try call.validateNativeMemoryMutation(context.native_service);
@@ -4672,7 +4674,6 @@ const LocalStandaloneMetadata = struct {
                 return std.json.Stringify.valueAlloc(alloc, identity, .{});
             },
             .resolve_many => |request| {
-                if (request.cursor_bindings.len != 0 and !context.row_policy_install_authority) return error.Forbidden;
                 if (request.sql_principal != null) {
                     if (!context.setting_admin) return error.Forbidden;
                     const store = self.lifecycle_store orelse return error.UnsupportedSqlExecution;
@@ -4682,7 +4683,7 @@ const LocalStandaloneMetadata = struct {
                 }
                 if (request.name_allocation and !self.standaloneRelationPublicationSupported())
                     return self.resolveAllocationNamesLocked(alloc, context, request);
-                if (request.sql_sources.len != 0 or request.relations.len != 0 or request.expected_relation_epoch != null or request.include_source_epoch or request.cursor_bindings.len != 0) {
+                if (request.include_storage_policy_status or request.sql_sources.len != 0 or request.relations.len != 0 or request.expected_relation_epoch != null or request.include_source_epoch or request.cursor_bindings.len != 0) {
                     const store = self.lifecycle_store orelse return error.CatalogPublicationProofPending;
                     const resolved = try store.resolveSystemCatalogIdentitiesWithContext(alloc, group_ids.main_metadata_group_id, request, context);
                     defer resolved.deinit(alloc);
@@ -19596,6 +19597,49 @@ test "system catalog standalone relation replacement requires private admission 
     const unchanged = (try store.getTable(alloc, group_ids.main_metadata_group_id, table.table_id)).?;
     defer antfly.metadata.table_manager.freeTable(alloc, unchanged);
     try std.testing.expect(antfly.metadata.table_manager.tableDefinitionsEqual(table, unchanged));
+}
+
+test "system catalog standalone storage policy reads require private authority and retain the source cut" {
+    if (comptime control_only_storage_sources) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog.json", .{tmp.sub_path});
+    defer a.free(path);
+    var backend = try antfly.db.background_runtime.BackendRuntimeHandle.init(a, .{});
+    defer backend.deinit();
+    var metadata = try LocalStandaloneMetadata.init(a, 1, 1, "http://localhost", ".", path, backend.ptr(), null, .local);
+    defer metadata.deinit();
+    var cancellation: antfly.common.runtime_lifecycle.CancellationSource = .{};
+    try metadata.awaitInitialRelationPublication(std.testing.io, cancellation.token());
+    const store = metadata.lifecycle_store.?;
+    try store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .upsert_table = .{ .table_id = 7, .name = "rows", .schema_json = "{\"version\":1}" } });
+    const grant: antfly.public_api.operation.RequestContext = .{ .row_policy_install_authority = true };
+    var input: @import("../system_catalog/server_call.zig").Call = .{ .resolve_many = .{
+        .storage_names = &.{ "rows", "missing" },
+        .include_storage_bindings = true,
+        .include_source_epoch = true,
+        .include_storage_policy_status = true,
+        .storage_definition_ids = &.{7},
+    } };
+    // Exercise the direct callback as well as normal StatusSource dispatch.
+    try std.testing.expectError(error.Forbidden, LocalStandaloneMetadata.systemCatalog(&metadata, a, .{ .setting_admin = true }, input));
+    var malformed = input;
+    malformed.resolve_many.include_storage_policy_status = false;
+    try std.testing.expectError(error.InvalidCatalogMutation, LocalStandaloneMetadata.systemCatalog(&metadata, a, grant, malformed));
+    const source = metadata.statusSource();
+    const bytes = try source.systemCatalog(a, grant, input);
+    defer a.free(bytes);
+    var cut = try std.json.parseFromSlice(system_catalog.ResolvedMany, a, bytes, .{});
+    defer cut.deinit();
+    try std.testing.expect(cut.value.source_epoch != null);
+    try std.testing.expectEqual(@as(usize, 2), cut.value.storage_policy_status.len);
+    try std.testing.expectEqual(@as(u64, 7), cut.value.storage_tables[0].?.query_definition.?.table_id);
+    try std.testing.expectEqual(@as(u64, 7), cut.value.storage_policy_status[0].?.table_id);
+    try std.testing.expect(cut.value.storage_policy_status[0].?.inactive);
+    try std.testing.expect(cut.value.storage_policy_status[1] == null);
+    input.resolve_many.expected_revision = cut.value.revision + 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, source.systemCatalog(a, grant, input));
 }
 
 test "system catalog cancellation callbacks run outside the authority mutex" {

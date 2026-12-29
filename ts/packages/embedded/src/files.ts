@@ -45,7 +45,7 @@ function restoreOpenOptions(native: NativeLibrary, opts: RestoreOptions): object
     opts.fileKeyring !== undefined
   ) {
     throw new InvalidArgumentError(
-      "Open an empty encrypted database and restore using its importBackup or importEncryptedFile method"
+      "Open an empty encrypted database and use importBackupFile, importBackup or importEncryptedFile"
     );
   }
   const options: Record<string, unknown> = {};

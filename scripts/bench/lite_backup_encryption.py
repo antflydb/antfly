@@ -54,26 +54,40 @@ def measure(
     return cost
 
 
+def operation_costs(operation, costs, sizes, rate_name):
+    """Use each trial's actual byte count for rates and preserve the highest RSS."""
+    checked_bytes(sizes)
+    seconds = [cost.get("seconds") for cost in costs]
+    if any(
+        type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed <= 0
+        for elapsed in seconds
+    ):
+        raise ValueError(f"invalid {operation} timing")
+    peaks = checked_bytes([cost.get("peak_rss_bytes") for cost in costs])
+    return {
+        "seconds": statistics.median(seconds),
+        rate_name: statistics.median(
+            size / (1024**2 * elapsed)
+            for size, elapsed in zip(sizes, seconds, strict=True)
+        ),
+        "peak_rss_bytes": max(peaks),
+    }
+
+
 def archive_operation_costs(samples_by_variant, rows, value_bytes):
     """Median trial rates and worst observed RSS for each archive operation."""
     summaries = {}
     for variant, samples in samples_by_variant.items():
         summaries[variant] = {}
+        sizes = checked_bytes([sample.get("archive_bytes") for sample in samples])
         for operation in ("export", "restore", "inspect", "verify"):
             if not any(operation in sample for sample in samples):
                 continue
             costs = [sample[operation] for sample in samples]
-            seconds = [cost["seconds"] for cost in costs]
-            summary = {
-                "seconds": statistics.median(seconds),
-                "archive_mib_per_second": statistics.median(
-                    sample["archive_bytes"] / (1024**2 * elapsed)
-                    for sample, elapsed in zip(samples, seconds, strict=True)
-                ),
-                "peak_rss_bytes": max(cost["peak_rss_bytes"] for cost in costs),
-            }
+            summary = operation_costs(operation, costs, sizes, "archive_mib_per_second")
             if operation in ("export", "restore"):
                 # Count source rows once, before base64, framing and replication.
+                seconds = [cost["seconds"] for cost in costs]
                 summary["rows_per_second"] = statistics.median(
                     rows / elapsed for elapsed in seconds
                 )
@@ -83,17 +97,23 @@ def archive_operation_costs(samples_by_variant, rows, value_bytes):
             if any("server_rss_sampled_peak_bytes" in cost for cost in costs):
                 # Server samples are independent of the CLI's wait4 high-water mark.
                 summary["server_rss_sampled_peak_bytes"] = max(
-                    cost["server_rss_sampled_peak_bytes"] for cost in costs
+                    checked_bytes(
+                        [cost.get("server_rss_sampled_peak_bytes") for cost in costs]
+                    )
                 )
             summaries[variant][operation] = summary
     return summaries
 
 
-def generation_guard(paths, label):
+def recovery_imports():
     # Keep the recovery imports out of the fresh, measured SDK reader.
     scripts = str(Path(__file__).resolve().parents[1])
     if scripts not in sys.path:
         sys.path.insert(0, scripts)
+
+
+def generation_guard(paths, label):
+    recovery_imports()
     from recovery.evidence import file_generation
 
     generations = {path: file_generation(path.stat()) for path in paths}
@@ -167,11 +187,77 @@ def archive_sha256(path):
     return digest.hexdigest()
 
 
+def inspected_payload(
+    report, rows, mode, archive_size, archive_digest, *, shards, wrapping_key_id
+):
+    """Bind the clear portable payload and the exported file to one inspection."""
+    recovery_imports()
+    from recovery.key_dependency import EnvelopeDependency, valid_nonempty_pin
+
+    source = report["source"]
+    complete = report["completeness"]
+    inventory = report["inventory"]
+    if (
+        complete["scan_complete"] is not True
+        or complete["counts_complete"] is not True
+        or complete.get("failure_code") is not None
+        or source["format"] != "portable"
+        or inventory["shards"] != shards
+        or inventory["documents"] != rows
+        or not valid_nonempty_pin(source["sha256"])
+        or not valid_nonempty_pin(archive_digest)
+    ):
+        raise ValueError("incomplete portable archive inventory")
+    checked_bytes(
+        [
+            archive_size,
+            source["size_bytes"],
+            inventory["documents"],
+            inventory["shards"],
+        ]
+    )
+    payload = (source["size_bytes"], source["sha256"])
+    protection = source["archive_protection"]
+    if mode == "afb":
+        if protection is not None or payload != (archive_size, archive_digest):
+            raise ValueError("inspection differs from the exported AFB")
+    elif mode == "afe":
+        if (
+            not isinstance(protection, dict)
+            or protection.get("ciphertext_sha256") != archive_digest
+            or type(protection.get("ciphertext_size_bytes")) is not int
+            or protection["ciphertext_size_bytes"] != archive_size
+            or protection.get("cipher") != "aes256-gcm"
+            or protection.get("envelope_cipher") != "aes256-gcm"
+            or protection.get("wrapping_key_id") != wrapping_key_id
+        ):
+            raise ValueError("inspection differs from the exported AFE")
+        EnvelopeDependency.read(protection, "afe", required=True)
+    else:
+        raise ValueError("unknown archive format")
+    return payload
+
+
 def index_term(index):
     return f"backupcanary{index:08d}"
 
 
+def index_replay_complete(index):
+    """A full row count can survive a pending change to an existing document."""
+    applied = index.get("replay_applied_sequence")
+    target = index.get("replay_target_sequence")
+    return (
+        type(applied) is int
+        and type(target) is int
+        and 0 <= applied == target
+        and index.get("replay_catch_up_required") is False
+        and index.get("catch_up_active") is False
+    )
+
+
 def verified_text_count(status, rows):
+    # The CLI opens only the catalog. Its replay markers and document count
+    # are durable, but text_merge.active_segments requires a loaded index.
     matches = [
         index
         for index in status["stats"]["indexes"]
@@ -181,17 +267,40 @@ def verified_text_count(status, rows):
         raise ValueError(f"expected one full-text index named {DEFAULT_TEXT_INDEX}")
     index = matches[0]
     if (
-        index["doc_count"] != rows
+        type(index["doc_count"]) is not int
+        or index["doc_count"] != rows
+        or not index_replay_complete(index)
         or index["load_error"] is not None
         or index["index_repair_id"] is not None
         or index["repair_degraded"]
     ):
         raise ValueError(
             f"{DEFAULT_TEXT_INDEX} incomplete: {index['doc_count']}/{rows} documents, "
+            f"replay_complete={index_replay_complete(index)}, "
             f"load_error={index['load_error']}, repair_id={index['index_repair_id']}, "
             f"degraded={index['repair_degraded']}"
         )
     return index["doc_count"]
+
+
+def verified_segments(db, rows):
+    # Both directory and Lite SDK readers own a loaded index. SDK status
+    # omits null fields and exposes the active segment count directly.
+    indexes = db.status()["stats"]["indexes"]
+    (index,) = (item for item in indexes if item["name"] == DEFAULT_TEXT_INDEX)
+    if (
+        index["kind"] != "full_text"
+        or type(index["doc_count"]) is not int
+        or index["doc_count"] != rows
+        or not index_replay_complete(index)
+        or index["repair_degraded"]
+        or index.get("load_error") is not None
+        or index.get("index_repair_id") is not None
+        or type(index.get("text_active_segments")) is not int
+        or index["text_active_segments"] < 1
+    ):
+        raise ValueError(f"incomplete reopened text index: {index}")
+    return index["text_active_segments"]
 
 
 MAX_LATENCY_SAMPLES = 4096
@@ -281,7 +390,13 @@ def index_probes(rows, searches):
 
 
 def measure_index_reads(
-    database, rows, searches, keyring=None, *, request_for=text_request
+    database,
+    rows,
+    searches,
+    keyring=None,
+    *,
+    request_for=text_request,
+    check_text_segments=False,
 ):
     import antfly_embedded as af
 
@@ -296,7 +411,11 @@ def measure_index_reads(
         open_seconds = time.monotonic() - started
         first_batch_seconds, first = measure_search_pass(db, probes, request_for)
         repeat_batch_seconds, repeat = measure_search_pass(db, probes, request_for)
+        coverage = {}
+        if check_text_segments:
+            coverage["verified_index_segments"] = verified_segments(db, rows)
     return {
+        **coverage,
         "queries_per_batch": searches,
         "open_seconds": open_seconds,
         "first_batch_seconds": first_batch_seconds,
@@ -382,6 +501,10 @@ def verify_fixture_pages(fetch, rows, size, indexed):
 
 
 def benchmark(args, root, check_inputs, reader_library):
+    recovery_imports()
+    from recovery.evidence import unique_fields
+    from recovery.key_dependency import EnvelopeDependency
+
     def timed(*args, **kwargs):
         check_inputs()
         result = measure(*args, **kwargs)
@@ -399,6 +522,7 @@ def benchmark(args, root, check_inputs, reader_library):
         if args.cipher:
             entry["cipher"] = args.cipher
         with path.open("x") as stream:
+            os.fchmod(stream.fileno(), 0o600)
             json.dump({"active": name, "keys": [entry]}, stream)
 
     keyring(key, "archive")
@@ -432,7 +556,11 @@ def benchmark(args, root, check_inputs, reader_library):
             )
             report.seek(0)
             search = json.load(report)
+            checked_bytes([worker.get("peak_rss_bytes")])
             verified_search_metrics(search, args.index_searches, "indexed_read")
+            segments = search.get("verified_index_segments")
+            if type(segments) is not int or segments < 1:
+                raise ValueError("missing or invalid reader segment count")
             # Check coverage after the timed reader so status cannot warm its caches.
             status = json.loads(
                 subprocess.check_output([*cli, *file_credentials, "status", database])
@@ -595,18 +723,39 @@ def benchmark(args, root, check_inputs, reader_library):
             ):
                 raise ValueError(f"document {index} differs from the generated fixture")
 
-    def verify_destination_key(database, *, cli=lite):
-        for credentials in ([], source_credentials):
+    def verify_restored(database, file_credentials, *, cli=lite, paired=False):
+        # Keep the measured reader, status, value checks and denial probes
+        # bound to the same published generation.
+        check_file = generation_guard([database], "restored Lite file")
+        reads = verify_index_reads(database, file_credentials, cli=cli)
+        if paired:
+            verify_all_rows(database, file_credentials, cli=cli)
+        else:
+            verify(database, file_credentials)
+        verify_index_configuration(database, file_credentials, cli=cli)
+        if file_credentials:
+            verify_destination_key(database, cli, source_key)
+        check_file()
+        return reads
+
+    def verify_destination_key(database, cli, wrong_key):
+        from recovery.drills import verify_denial_diagnostic
+
+        # A crash, unrelated failure or output alongside a denial is not
+        # evidence of a destination protected by an independent file key.
+        for credentials, reason in (
+            ([], "LiteFileKeyRequired"),
+            (["--file-keyring", wrong_key], "Unavailable"),
+            (["--file-keyring", key], "Unavailable"),
+        ):
             probe = subprocess.run(
                 [*cli, *credentials, "lookup", database, "--key", "0", "--readonly"],
                 check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
             )
-            if probe.returncode == 0:
-                raise ValueError(
-                    "restored Lite file opened without its destination key"
-                )
+            if probe.returncode != 1:
+                raise ValueError("expected a verified Lite destination key rejection")
+            verify_denial_diagnostic(probe.stdout, probe.stderr, "lite", reason)
 
     verify(source, source_credentials)
     samples = []
@@ -667,13 +816,9 @@ def benchmark(args, root, check_inputs, reader_library):
                         ]
                     )
                     check_archive()
-                    indexed_read = verify_index_reads(
-                        restored, file_credentials, cli=cli
+                    indexed_read = verify_restored(
+                        restored, file_credentials, cli=cli, paired=True
                     )
-                    verify_all_rows(restored, file_credentials, cli=cli)
-                    verify_index_configuration(restored, file_credentials, cli=cli)
-                    if encrypted:
-                        verify_destination_key(restored, cli=cli)
                     if scratch.stat().st_size != 0:
                         raise ValueError("the reserved staging path was modified")
                     samples.append(
@@ -719,8 +864,29 @@ def benchmark(args, root, check_inputs, reader_library):
         }
 
     if args.rotation:
+        from recovery.drills import inspect_destination
+
+        def inspect_file(database, ring, expected_key):
+            proof = inspect_destination(
+                lambda *params: subprocess.run([lite[0], *params], capture_output=True),
+                database,
+                ring,
+            )
+            if (
+                proof["wrapping_key_id"] != expected_key
+                or proof["documents"] != args.rows
+                or proof["sha256"] != archive_sha256(database)
+            ):
+                raise ValueError("rotation inventory differs from the expected file")
+            return proof
+
         target_key = root / "next.json"
         keyring(target_key, "next")
+        check_fixture = generation_guard(
+            [source, source_key, target_key, key], "rotation source or keyring"
+        )
+        original = inspect_file(source, source_key, "source")
+        seen_ids = {original["file_id"]}
         modes = ("snapshot", "rewrap", "rekey")
         for trial in range(args.repeats):
             start = trial % len(modes)
@@ -730,6 +896,7 @@ def benchmark(args, root, check_inputs, reader_library):
                     rotation = (
                         ["--new-keyring", target_key] if mode != "snapshot" else []
                     )
+                    check_fixture()
                     cost = timed(
                         [
                             *lite,
@@ -741,6 +908,8 @@ def benchmark(args, root, check_inputs, reader_library):
                             *rotation,
                         ]
                     )
+                    check_fixture()
+                    check_copy = generation_guard([output], "rotated Lite file")
                     file_credentials = (
                         ["--file-keyring", target_key]
                         if rotation
@@ -749,17 +918,45 @@ def benchmark(args, root, check_inputs, reader_library):
                     indexed_read = verify_index_reads(output, file_credentials)
                     verify(output, file_credentials)
                     verify_index_configuration(output, file_credentials)
+                    verify_destination_key(
+                        output, lite, source_key if rotation else target_key
+                    )
+                    # Snapshot and rewrap preserve the file key. A rekey
+                    # must create a fresh identity on every independent run.
+                    proof = inspect_file(
+                        output, file_credentials[1], "next" if rotation else "source"
+                    )
+                    if mode == "rekey":
+                        if proof["file_id"] in seen_ids:
+                            raise ValueError("rekey reused a prior Lite identity")
+                        seen_ids.add(proof["file_id"])
+                    elif proof["file_id"] != original["file_id"]:
+                        raise ValueError(f"{mode} changed the Lite identity")
+                    check_copy()
+                    check_fixture()
                     samples.append(
                         {
                             "trial": trial + 1,
                             "mode": mode,
                             "output_bytes": output.stat().st_size,
+                            "file_id": proof["file_id"],
+                            "file_sha256": proof["sha256"],
+                            "wrapping_key_id": proof["wrapping_key_id"],
                             **cost,
                             **indexed_read,
                         }
                     )
+        summary = {}
+        for mode in modes:
+            group = [s for s in samples if s["mode"] == mode]
+            summary[mode] = operation_costs(
+                mode, group, [s["output_bytes"] for s in group], "output_mib_per_second"
+            )
         return {
-            "cipher": args.cipher,
+            "rotation_operation_costs": summary,
+            "cipher": original["cipher"],
+            "source_file_id": original["file_id"],
+            "source_sha256": original["sha256"],
             "rows": args.rows,
             "raw_value_bytes_per_row": args.value_bytes,
             "verified_values_per_output": args.rows if args.verify_all else len(probes),
@@ -770,6 +967,11 @@ def benchmark(args, root, check_inputs, reader_library):
         }
 
     modes = (("afb", None), ("afe", args.cipher))
+    expected_payload = None
+    fixture_files = [source, key]
+    if destination_credentials:
+        fixture_files.extend([source_key, destination_key])
+    check_fixture = generation_guard(fixture_files, "Lite source or keyring")
     for trial in range(args.repeats):
         # Rotate the first export through the modes to balance source cache effects.
         start = trial % len(modes)
@@ -783,6 +985,7 @@ def benchmark(args, root, check_inputs, reader_library):
                 if mode == "afe" and args.encrypted_files:
                     staging = destination / "unusable-scratch"
                     staging.touch()
+                check_fixture()
                 export = timed(
                     [
                         *lite,
@@ -814,7 +1017,9 @@ def benchmark(args, root, check_inputs, reader_library):
                     ]
                 )
                 check_archive()
+                digest = None
                 verification = None
+                verified = None
                 if args.compare_archive_formats and archive_cipher is not None:
                     with tempfile.TemporaryFile(dir=destination) as report:
                         verification = timed(
@@ -831,20 +1036,20 @@ def benchmark(args, root, check_inputs, reader_library):
                             stdout=report,
                         )
                         report.seek(0)
-                        verified = json.load(report)
+                        verified = json.load(report, object_pairs_hook=unique_fields)
+                    digest = archive_sha256(archive)
                     if (
-                        verified["cipher"] != archive_cipher
+                        verified["format"] != "afe"
+                        or verified["cipher"] != archive_cipher
+                        or verified["envelope_cipher"] != archive_cipher
+                        or verified["wrapping_key_id"] != "archive"
                         or verified["size_bytes"] != archive_bytes
-                        or verified["sha256"] != archive_sha256(archive)
+                        or verified["sha256"] != digest
                     ):
                         raise ValueError(
                             "verified archive differs from the exported fixture"
                         )
-                indexed_read = verify_index_reads(restored, destination_credentials)
-                verify(restored, destination_credentials)
-                verify_index_configuration(restored, destination_credentials)
-                if destination_credentials:
-                    verify_destination_key(restored)
+                indexed_read = verify_restored(restored, destination_credentials)
                 sample = {
                     "trial": trial + 1,
                     "format": mode,
@@ -875,12 +1080,37 @@ def benchmark(args, root, check_inputs, reader_library):
                             stdout=report,
                         )
                         report.seek(0)
-                        inventory = json.load(report)
-                    if (
-                        not inventory["completeness"]["scan_complete"]
-                        or inventory["inventory"]["documents"] != args.rows
-                    ):
-                        raise ValueError(f"Incomplete inventory for {archive}")
+                        inventory = json.load(report, object_pairs_hook=unique_fields)
+                    digest = digest or archive_sha256(archive)
+                    payload = inspected_payload(
+                        inventory,
+                        args.rows,
+                        mode,
+                        archive_file_bytes,
+                        digest,
+                        shards=1,
+                        wrapping_key_id="archive",
+                    )
+                    if expected_payload is not None and payload != expected_payload:
+                        raise ValueError("Lite exports contain different AFB payloads")
+                    if verified is not None:
+                        # Cross-check the independent frame walk against the
+                        # full portable inventory and the same AFB payload.
+                        checked_bytes([verified["payload_bytes"]])
+                        EnvelopeDependency.read(verified, "afe", required=True)
+                        protection = inventory["source"]["archive_protection"]
+                        if (
+                            verified["payload_bytes"] != payload[0]
+                            or verified["stream_id"] != protection["stream_id"]
+                        ):
+                            raise ValueError(
+                                "archive verification differs from inspection"
+                            )
+                        sample["stream_id"] = protection["stream_id"]
+                    expected_payload = payload
+                    sample["payload_bytes"], sample["payload_sha256"] = payload
+                if digest is not None:
+                    sample["archive_sha256"] = digest
                 if (
                     mode == "afe"
                     and args.encrypted_files
@@ -888,6 +1118,7 @@ def benchmark(args, root, check_inputs, reader_library):
                 ):
                     raise ValueError("the reserved staging path was modified")
                 check_archive()
+                check_fixture()
                 samples.append(sample)
     samples_by_variant = {}
     for sample in samples:
@@ -946,7 +1177,7 @@ def main():
     comparison.add_argument(
         "--compare-archive-formats",
         action="store_true",
-        help="Compare AFB and AES-256-GCM AFE with the same protected Lite source and destination",
+        help="Inspect and compare AFB and AES-256-GCM AFE with the same protected Lite source and destination",
     )
     parser.add_argument(
         "--rotation",
@@ -1016,6 +1247,7 @@ def main():
         args.cipher = "aes256-gcm"
         args.encrypted_files = True
         args.verify_all = True
+        args.inspect = True
     if args.rotation and args.inspect:
         parser.error("--inspect applies to portable archives")
     if args.restore_baseline or args.compare_file_encryption:
@@ -1090,7 +1322,13 @@ if __name__ == "__main__":
         database, rows, searches, *keyring = sys.argv[2:]
         print(
             json.dumps(
-                measure_index_reads(database, int(rows), int(searches), *keyring)
+                measure_index_reads(
+                    database,
+                    int(rows),
+                    int(searches),
+                    *keyring,
+                    check_text_segments=True,
+                )
             )
         )
     else:

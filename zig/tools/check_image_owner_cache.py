@@ -223,7 +223,7 @@ def main():
         "compiled-image-native-test",
         "-Dshared-image-operations=true",
         f"-Doptimize={args.optimize}",
-        f"-Dstrip={str(args.optimize != 'debug').lower()}",
+        "-Dstrip=true",
         "-Dcpu=baseline",
         "-Dmetal=false",
         "-Dcuda=false",

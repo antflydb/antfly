@@ -141,13 +141,15 @@ pub const ordered_repair_capability: u64 = 1 << 10;
 /// Snapshot and generation decoder floors do not imply support for
 /// producer seals. Probe the authenticated capability on every member.
 pub const guarded_vector_capability: u64 = 1 << 11;
-pub const linked_storage_capabilities = context_capability | model_rotation_capability | ordered_repair_capability | guarded_vector_capability;
+pub const statement_audience_capability: u64 = 1 << 12;
+pub const linked_storage_capabilities = context_capability | model_rotation_capability | ordered_repair_capability | guarded_vector_capability | statement_audience_capability;
 const context_protocol = protocol.batch_context_inherited_rows_protocol_version;
 
 pub fn artifactReaderCapabilities(reader: @import("batch_requirements.zig").ArtifactReader) u64 {
     return switch (reader) {
         .model_rotation => model_rotation_capability,
         .ordered_repair => model_rotation_capability | ordered_repair_capability,
+        .statement_audience => context_capability | statement_audience_capability,
     };
 }
 
@@ -962,6 +964,7 @@ pub const TableHost = struct {
         observe_statement: ?*const fn (*anyopaque, *const StatementRead) anyerror!StatementCut = null,
         ptr: *anyopaque,
         context_owner: *const std.atomic.Value(bool),
+        statement_readers: *const fn (*anyopaque, types.CancellationToken) anyerror!bool,
         remote_probe: *RemoteWorkProbe,
         owner_hint: *const fn (*anyopaque) ?u64,
         still_assigned: *const fn (*anyopaque, WorkToken) bool,
@@ -1144,6 +1147,13 @@ pub const TableHost = struct {
         const entry = (self.acquire(group) catch return false) orelse return false;
         defer self.release(entry);
         return entry.work.context_owner.load(.acquire);
+    }
+
+    pub fn statementAudienceReady(self: *TableHost, group: u64, cancellation: types.CancellationToken) !bool {
+        const entry = (try self.acquire(group)) orelse return false;
+        defer self.release(entry);
+        if (!entry.work.context_owner.load(.acquire)) return false;
+        return entry.work.statement_readers(entry.work.ptr, cancellation);
     }
 
     pub fn acquireContextWork(self: *TableHost, group: u64, cancellation: types.CancellationToken) !WorkToken {
@@ -1669,6 +1679,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return .{
                 .ptr = self,
                 .context_owner = &self.context_owner,
+                .statement_readers = mountedStatementReaders,
                 .remote_probe = &self.work_probe,
                 .owner_hint = mountedWorkOwnerHint,
                 .still_assigned = mountedStillAssigned,
@@ -1696,6 +1707,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .split_page = readSplitSourcePage,
                 .split_deltas = readSplitSourceDeltas,
             };
+        }
+
+        fn mountedStatementReaders(ptr: *anyopaque, cancellation: types.CancellationToken) !bool {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (comptime !linked_storage) return false;
+            if (!self.publicServing() or self.binding.native_first) return false;
+            // Do not treat a prior context_ready claim as evidence of this
+            // reader. Admission probes again against the work token.
+            const wait = self.workWait(cancellation);
+            try wait.run(.admission, Peer.requireStorageReaders, .{ self.peer, artifactReaderCapabilities(.statement_audience) });
+            return self.context_owner.load(.acquire);
         }
 
         fn mountedStillAssigned(ptr: *anyopaque, token: WorkToken) bool {
@@ -6026,7 +6048,11 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
                 return requiredWriteCapabilities(request, requirements.artifact_reader);
             }
         };
-        try t.expectEqual(4, @popCount(linked_storage_capabilities));
+        try t.expectEqual(5, @popCount(linked_storage_capabilities));
+        var statement: types.BatchRequest = .{ .context_dependency = .{ .carries_inherited_audience = true } };
+        try t.expectEqual(0, Capability.required(statement));
+        statement.context_dependency.?.carries_statement_audience = true;
+        try t.expectEqual(context_capability | statement_audience_capability, Capability.required(statement));
         var req: types.BatchRequest = .{ .online_source = .{ .admit = .{ .scope = .{
             .fence = .{ .transition_id = 91, .attempt = 1, .admission_epoch = 1, .owner_group_id = 1, .peer_group_id = 2, .role = .merge_source, .namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 700 }, .catalog_digest = @splat(8) },
             .receiver_namespace = .{ .table_id = 7, .shard_id = 2, .range_id = 701 },
@@ -6049,6 +6075,8 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
             admission.guarded_vectors = true;
             try req.online_source.?.validate();
             try t.expectEqual(readers | guarded_vector_capability, Capability.required(req));
+            const statements = context_capability | statement_audience_capability;
+            try t.expectEqual(readers | guarded_vector_capability | statements, requiredWriteCapabilities(req, .statement_audience));
 
             const receiver: types.BatchRequest = .{ .merge_checkpoint = .{
                 .kind = .begin_copy,
@@ -6073,6 +6101,16 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
                 .sequence = 1,
                 .phase = .rows,
                 .exhausted = false,
+                .digest = @splat(0),
+            } }));
+            const key = local.storage_db_enrichment_context_dependency_store.publication_audience_prefix ++ "summary\x00\x00covered:v1:srv:7";
+            try t.expectEqual(readers | statements, Capability.required(.{ .merge_page = .{
+                .source = receiver.merge_checkpoint.?.page_source.?,
+                .sequence = 2,
+                .phase = .artifacts,
+                .exhausted = false,
+                .next = key,
+                .context_audience_keys = &.{key},
                 .digest = @splat(0),
             } }));
         }
@@ -7283,7 +7321,18 @@ fn requiredWriteCapabilities(req: types.BatchRequest, reader: ?@import("batch_re
     if (req.online_source) |command| if (command == .admit and command.admit.guarded_vectors) {
         required |= guarded_vector_capability;
     };
-    if (reader) |floor| required |= artifactReaderCapabilities(floor);
+    if (reader) |floor| {
+        required |= artifactReaderCapabilities(floor);
+        // Raft's reader floor is cumulative. QuePaxa negotiates independent
+        // bits, including a transferred page's previously admitted catalog.
+        if (floor == .statement_audience) {
+            if (types.requiresOrderedRepairReader(req)) {
+                required |= artifactReaderCapabilities(.ordered_repair);
+            } else if (types.requiresModelRotationReader(req)) {
+                required |= artifactReaderCapabilities(.model_rotation);
+            }
+        }
+    }
     return required;
 }
 

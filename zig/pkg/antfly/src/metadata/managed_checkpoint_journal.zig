@@ -113,6 +113,19 @@ pub const Store = struct {
     }
 
     fn retryAt(self: *Store, source: anytype, a: A, context: Context, expected: ?plan.Preview) !plan.Result {
+        return self.recoverAt(source, a, context, expected, null);
+    }
+
+    const Supersession = struct { controller: *const plan.Controller, ballot: change.Ballot };
+
+    /// Unlike binding-only recovery, an election requires the current
+    /// authenticated roster and a higher-term ballot for the exact target.
+    pub fn supersede(self: *Store, source: anytype, a: A, context: Context, expected: plan.Preview, controller: *const plan.Controller, ballot: change.Ballot) !plan.Result {
+        if (!std.meta.eql(controller.binding(), self.binding)) return error.CheckpointActivationChanged;
+        return self.recoverAt(source, a, context, expected, .{ .controller = controller, .ballot = ballot });
+    }
+
+    fn recoverAt(self: *Store, source: anytype, a: A, context: Context, expected: ?plan.Preview, replacement: ?Supersession) !plan.Result {
         if (!context.setting_admin) return error.Forbidden;
         try context.ensureActive();
         const row, const encoded = blk: {
@@ -135,6 +148,7 @@ pub const Store = struct {
             // before serializing and comparing the canonical command again.
             break :blk try change.decode(arena.allocator(), encoded);
         };
+        if (replacement) |next| return next.controller.supersede(source, a, context, self.journal(), &row, &input, next.ballot);
         return self.binding.retry(source, a, context, self.journal(), &row, &input);
     }
 

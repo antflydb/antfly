@@ -46,6 +46,18 @@ pub const Binding = struct {
         try self.validate();
         if (!std.meta.eql(self.namespace, value)) return error.InvalidSqlTemporaryNamespace;
     }
+
+    /// A process may serve many connections. Join the exact backend and its
+    /// principal to the namespace, both on first admission and on archive
+    /// verification. Only first admission needs a live registration.
+    pub fn ownsCommand(self: Binding, fence: scopes.CommandFence) bool {
+        return fence.group == self.group and fence.backend.eql(self.backend) and
+            fence.database == self.namespace.database_id and fence.standalone == self.standalone and
+            std.mem.eql(u8, &fence.principal, &self.source_principal) and
+            fence.command.sequence >= self.creation_command.sequence and
+            std.mem.eql(u8, &fence.command.executor, &self.namespace.owner.execution_instance);
+    }
+
     /// Lease renewals preserve this authority. Reincarnated registrations and
     /// commands from a successor API process cannot be closed by old cleanup.
     pub fn shouldFence(self: Binding, source: scopes.Record) !bool {

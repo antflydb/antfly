@@ -75,6 +75,7 @@ def managed_raft_driver():
             "--",
             "build",
             "install-managed-raft-recovery-tests",
+            "-Dlocal-inference=false",
             "-Dstrip=true",
             "-j1",
         ],

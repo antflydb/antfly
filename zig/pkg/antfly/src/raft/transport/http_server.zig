@@ -434,7 +434,7 @@ pub const HttpServer = struct {
                     .{
                         self.batchDecoder(),
                         data_raft_protocol.statement_version,
-                        data_raft_protocol.artifact_effect_protocol,
+                        data_raft_protocol.artifact_reader_protocol,
                         if (self.snapshot_store) |store|
                             if (store.supportsChunkedTransfer()) snapshot_transfer.protocol_version else 0
                         else
@@ -934,7 +934,7 @@ test "http server exposes health and data raft protocol capabilities" {
         parsed.value.data_raft_batch_protocol_version,
     );
     try std.testing.expectEqual(data_raft_protocol.statement_version, parsed.value.statement_v1);
-    try std.testing.expectEqual(data_raft_protocol.artifact_effect_protocol, parsed.value.artifact_effect_protocol);
+    try std.testing.expectEqual(data_raft_protocol.artifact_reader_protocol, parsed.value.artifact_effect_protocol);
     try std.testing.expectEqual(@as(u32, 0), parsed.value.snapshot_transfer_protocol_version);
     try std.testing.expectEqual(@as(u32, 0), parsed.value.snapshot_transfer_route_version);
     try std.testing.expectEqual(@as(usize, 0), parsed.value.snapshot_max_chunk_bytes);

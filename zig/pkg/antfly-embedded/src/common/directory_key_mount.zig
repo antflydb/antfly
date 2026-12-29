@@ -50,13 +50,14 @@ pub const Mount = struct {
         self.index_format = options.index_format;
         self.owner = try alloc.dupe(u8, options.owner);
         errdefer alloc.free(self.owner);
-        const path = try alloc.dupe(u8, options.keyring_path);
+        self.executor = .init(alloc, .{});
+        errdefer self.executor.deinit();
+        const path = try Keyring.ownPath(alloc, self.executor.io(), options.keyring_path);
         errdefer alloc.free(path);
         const wrapping_key_id = if (options.wrapping_key_id) |id| key: {
             try @import("secret_contract.zig").validateName(id);
             break :key try alloc.dupe(u8, id);
         } else null;
-        self.executor = .init(alloc, .{});
         self.keyring = .{ .alloc = alloc, .io = self.executor.io(), .path = path, .wrapping_key_id = wrapping_key_id };
         return self;
     }

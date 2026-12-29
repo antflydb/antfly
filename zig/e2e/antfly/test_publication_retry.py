@@ -15,6 +15,7 @@
 
 """Deterministic coverage of the runtime publication retry contract."""
 
+import json
 from types import SimpleNamespace
 
 import conftest
@@ -33,6 +34,78 @@ def response(status=503, retry_after=None, body=None):
     if retry_after is not None:
         result.headers["Retry-After"] = retry_after
     return result
+
+
+@pytest.mark.parametrize(
+    ("change", "reads"),
+    [
+        ("published", 2),
+        ("other_conflict", 1),
+        ("wrong_generation", 1),
+        ("second_conflict", 2),
+        ("different_table", 2),
+        ("different_token", 2),
+        ("superseded", 2),
+    ],
+)
+def test_index_status_refresh_is_bound_to_original_publication(
+    monkeypatch, change, reads
+):
+    import test_backup_restore as backups
+
+    receipt = {
+        "index_publication_token": "ticket",
+        "table_id": "33",
+        "schema_version": 8,
+    }
+    observations = []
+    schema_reads = []
+
+    def get(url, *, timeout, headers=None):
+        assert timeout == 5
+        if url == "http://test/tables/orders":
+            schema_reads.append(url)
+            moved = change == "wrong_generation" or (
+                change == "superseded" and len(schema_reads) > 1
+            )
+            schema = {
+                "version": 9 if moved else 8,
+                "relational_indexes": [{"name": "idx", "keys": [{"column": "id"}]}],
+            }
+            return response(200, body=json.dumps({"schema": schema}))
+        assert url == (
+            "http://test/databases/default/namespaces/public/tables/orders"
+            "/indexes/idx/publication"
+        )
+        assert headers == {"X-Antfly-Index-Publication-Token": "ticket"}
+        observations.append(url)
+        if change == "other_conflict":
+            return response(409, body='{"error":"TopologyChanged"}')
+        if len(observations) == 1 or change == "second_conflict":
+            return response(409, body='{"error":"CatalogGenerationChanged"}')
+        status = {
+            "publication_token": "other" if change == "different_token" else "ticket",
+            "table_id": "44" if change == "different_table" else "33",
+            "index_name": "idx",
+            "index_type": "relational",
+            "state": "published",
+            "replication_pending": False,
+        }
+        return response(200, body=json.dumps(status))
+
+    def poll(read, *, timeout_s):
+        assert timeout_s == 90
+        return read() or read()
+
+    monkeypatch.setattr(backups, "wait_until", poll)
+    args = (SimpleNamespace(get=get), "http://test", "orders", "idx", ("id",), receipt)
+    if change == "published":
+        assert backups._wait_for_relational_index_publication(*args)
+    else:
+        error = pytest.fail.Exception if change == "different_token" else AssertionError
+        with pytest.raises(error):
+            backups._wait_for_relational_index_publication(*args)
+    assert len(observations) == reads
 
 
 @pytest.fixture

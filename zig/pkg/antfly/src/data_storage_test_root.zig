@@ -55,6 +55,55 @@ test "raft snapshot durability tests are reachable" {
     std.testing.refAllDecls(wal_replica_state);
 }
 
+test "FK retirement worker cold proof distinguishes missing directories from links and files" {
+    const TablePath = @import("storage/replica_protection.zig").TablePath;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const path = try std.fs.path.join(a, &.{ root, "table-db" });
+    defer a.free(path);
+
+    try std.testing.expect(!try TablePath.coldDirectoryPresent(io, path, false));
+    try std.testing.expect(!try TablePath.coldDirectoryPresent(io, path, true));
+    try std.testing.expect(!try TablePath.coldRestoreDirectoryPresent(io, path, true));
+    try tmp.dir.writeFile(io, .{ .sub_path = "table-db", .data = "not a directory" });
+    try std.testing.expectError(error.InitialChildPublicationChanged, TablePath.coldDirectoryPresent(io, path, false));
+    try std.testing.expectError(error.RestoreStagingScopeChanged, TablePath.coldRestoreDirectoryPresent(io, path, false));
+    try tmp.dir.deleteFile(io, "table-db");
+    try tmp.dir.symLink(io, "other", "table-db", .{ .is_directory = true });
+    try std.testing.expectError(error.InitialChildPublicationChanged, TablePath.coldDirectoryPresent(io, path, false));
+    try tmp.dir.createDir(io, "other", .default_dir);
+    try std.testing.expectError(error.InitialChildPublicationChanged, TablePath.coldDirectoryPresent(io, path, false));
+    try std.testing.expectError(error.RestoreStagingScopeChanged, TablePath.coldRestoreDirectoryPresent(io, path, false));
+    try tmp.dir.deleteFile(io, "table-db");
+    try tmp.dir.createDir(io, "table-db", .default_dir);
+    try std.testing.expect(try TablePath.coldDirectoryPresent(io, path, false));
+    try std.testing.expectError(error.LsmDirectoryKeyMissing, TablePath.coldDirectoryPresent(io, path, true));
+    try tmp.dir.symLink(io, "missing", "table-db/directory.key", .{});
+    try std.testing.expectError(error.InvalidReplicaEnrollment, TablePath.coldRestoreDirectoryPresent(io, path, true));
+    try tmp.dir.deleteFile(io, "table-db/directory.key");
+    try tmp.dir.writeFile(io, .{ .sub_path = "table-db/directory.key", .data = "placeholder" });
+    try std.testing.expectError(error.LsmDirectoryKeyRequired, TablePath.coldDirectoryPresent(io, path, false));
+    try std.testing.expectError(error.LsmDirectoryKeyRequired, TablePath.coldRestoreDirectoryPresent(io, path, false));
+    try std.testing.expect(try TablePath.coldRestoreDirectoryPresent(io, path, true));
+    try std.testing.expect(!try TablePath.isEnrolled(io, path));
+    for ([_][]const u8{ "missing", "table-db/directory.key" }) |target| {
+        try tmp.dir.symLink(io, target, "table-directory-key.enrolled", .{});
+        try std.testing.expectError(error.InvalidReplicaEnrollment, TablePath.isEnrolled(io, path));
+        try std.testing.expectError(error.InvalidReplicaEnrollment, TablePath.coldRestoreDirectoryPresent(io, path, true));
+        try tmp.dir.deleteFile(io, "table-directory-key.enrolled");
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "table-directory-key.enrolled", .data = "" });
+    try std.testing.expect(try TablePath.isEnrolled(io, path));
+    try tmp.dir.deleteTree(io, "table-db");
+    try std.testing.expectError(error.LsmDirectoryKeyRequired, TablePath.coldDirectoryPresent(io, path, false));
+    try std.testing.expectError(error.LsmDirectoryKeyMissing, TablePath.coldDirectoryPresent(io, path, true));
+    try std.testing.expectError(error.LsmDirectoryKeyMissing, TablePath.coldRestoreDirectoryPresent(io, path, true));
+}
+
 test "FK retirement worker cold proof refuses schema, user data and mismatched identity" {
     const local = @import("antfly_local_sources");
     const publication = local.storage_db_relational_initial_child_publication;

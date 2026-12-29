@@ -2328,6 +2328,34 @@ pub const CursorPolicies = struct {
     }
 };
 pub const CursorCatalogCut = struct { revision: u64, epoch: @import("relation_reconciliation.zig").Epoch };
+/// Service-only decision about unfiltered reads. Return the physical ID
+/// alongside each decision so reordered or incomplete replies fail closed.
+pub const StoragePolicyStatus = struct {
+    table_id: u64,
+    inactive: bool,
+
+    pub fn observe(table_id: u64, publication: ?@import("policies.zig").PublicationStamp) !StoragePolicyStatus {
+        if (table_id == 0) return error.RowPolicyCatalogChanged;
+        if (publication) |stamp| {
+            if (stamp.table_id != table_id) return error.RowPolicyCatalogChanged;
+            // Installation and serving transitions cannot authorize a whole
+            // corpus. Withhold only this source on a valid transition. A
+            // disable always has an active predecessor, even during handoff.
+            switch (stamp.phase) {
+                .pending_install, .serving_install, .serving_disable => {
+                    try stamp.validateShape();
+                    if (stamp.phase == .serving_disable and stamp.serving_generation == null)
+                        return error.RowPolicyCatalogChanged;
+                    return .{ .table_id = table_id, .inactive = false };
+                },
+                .active, .pending_disable, .disabled => {},
+            }
+            return .{ .table_id = table_id, .inactive = try stamp.servingAuthority() == null };
+        }
+        return .{ .table_id = table_id, .inactive = true };
+    }
+};
+
 pub const ResolveMany = struct {
     sql_principal: ?@import("privileges.zig").Principal = null,
     sql_sources: []const SqlSourceLookup = &.{},
@@ -2341,6 +2369,10 @@ pub const ResolveMany = struct {
     include_partition_families: bool = false,
     /// Opt-in indexed physical identities, aligned with storage_names.
     include_storage_bindings: bool = false,
+    /// A service may observe policy status in the same transaction as
+    /// reverse bindings. Only graph inputs also need their definitions.
+    include_storage_policy_status: bool = false,
+    storage_definition_ids: []const u64 = &.{},
     publication_database: ?[]const u8 = null,
     /// Request the tracked physical relation source cut alongside the logical
     /// revision. A missing epoch cannot validate a cached binding.
@@ -2352,7 +2384,36 @@ pub const ResolveMany = struct {
     name_allocation: bool = false,
     expected_relation_epoch: ?@import("relation_reconciliation.zig").Epoch = null,
 
+    pub fn validateStoragePolicyRequest(self: @This()) !void {
+        if (!self.include_storage_policy_status) {
+            if (self.storage_definition_ids.len != 0) return error.InvalidCatalogMutation;
+            return;
+        }
+        if (!self.include_storage_bindings or !self.include_source_epoch or
+            self.storage_names.len == 0 or self.storage_names.len > 256 or
+            self.storage_definition_ids.len > self.storage_names.len or
+            self.sql_principal != null or self.sql_sources.len != 0 or self.cursor_catalog_cut != null or
+            self.cursor_bindings.len != 0 or self.targets.len != 0 or self.include_query_definitions or
+            self.include_partition_families or self.publication_database != null or self.relations.len != 0 or
+            self.name_allocation or self.expected_relation_epoch != null) return error.InvalidCatalogMutation;
+        for (self.storage_definition_ids, 0..) |id, index| {
+            if (id == 0 or std.mem.indexOfScalar(u64, self.storage_definition_ids[0..index], id) != null)
+                return error.InvalidCatalogMutation;
+        }
+    }
+
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        if (self.include_storage_policy_status or self.storage_definition_ids.len != 0) {
+            self.validateStoragePolicyRequest() catch return error.WriteFailed;
+            return jw.write(.{
+                .storage_names = self.storage_names,
+                .include_storage_bindings = true,
+                .include_source_epoch = true,
+                .include_storage_policy_status = true,
+                .storage_definition_ids = self.storage_definition_ids,
+                .expected_revision = self.expected_revision,
+            });
+        }
         if (self.include_partition_families) return jw.write(.{
             .include_partition_families = true,
             .include_query_definitions = self.include_query_definitions,
@@ -2396,6 +2457,7 @@ pub const ResolvedMany = struct {
     publication_cut: ?PublicationCatalogCut = null,
     logical_names: []const ?[]const u8 = &.{},
     storage_tables: []const ?ResolvedTable = &.{},
+    storage_policy_status: []const ?StoragePolicyStatus = &.{},
     cursor_policies: ?CursorPolicies = null,
     /// Source observation for descriptor invalidation, independent of publication.
     source_epoch: ?@import("relation_reconciliation.zig").Epoch = null,
@@ -2410,6 +2472,14 @@ pub const ResolvedMany = struct {
         if (self.publication_cut != null) {
             return jw.write(.{ .revision = self.revision, .tables = self.tables, .publication_cut = self.publication_cut, .logical_names = self.logical_names, .source_epoch = self.source_epoch, .relation_epoch = self.relation_epoch, .relations = self.relations, .relation_names_only = self.relation_names_only, .cursor_policies = self.cursor_policies });
         }
+        if (self.storage_policy_status.len != 0) return jw.write(.{
+            .revision = self.revision,
+            .source_epoch = self.source_epoch,
+            .tables = self.tables,
+            .logical_names = self.logical_names,
+            .storage_tables = self.storage_tables,
+            .storage_policy_status = self.storage_policy_status,
+        });
         if (self.storage_tables.len != 0) return jw.write(.{ .sql_authority = self.sql_authority, .revision = self.revision, .tables = self.tables, .source_epoch = self.source_epoch, .logical_names = self.logical_names, .relation_epoch = self.relation_epoch, .relations = self.relations, .relation_names_only = self.relation_names_only, .sql_sources = self.sql_sources, .sql_sources_resolved = self.sql_sources_resolved, .storage_tables = self.storage_tables });
         if (self.sql_authority != null) return jw.write(.{ .sql_authority = self.sql_authority, .revision = self.revision, .tables = self.tables, .source_epoch = self.source_epoch, .logical_names = self.logical_names, .relation_epoch = self.relation_epoch, .relations = self.relations, .relation_names_only = self.relation_names_only, .sql_sources = self.sql_sources, .sql_sources_resolved = self.sql_sources_resolved });
         if (self.sql_sources_resolved) return jw.write(.{ .revision = self.revision, .tables = self.tables, .source_epoch = self.source_epoch, .logical_names = self.logical_names, .relation_epoch = self.relation_epoch, .relations = self.relations, .relation_names_only = self.relation_names_only, .sql_sources = self.sql_sources, .sql_sources_resolved = true });
@@ -2431,6 +2501,20 @@ pub const ResolvedMany = struct {
                 if (value.table_id == 0 or !std.mem.eql(u8, value.name, physical)) return error.InvalidSqlBackendResponse;
             };
         } else if (self.storage_tables.len != 0) return error.InvalidSqlBackendResponse;
+        try request.validateStoragePolicyRequest();
+        if (request.include_storage_policy_status) {
+            if (self.storage_policy_status.len != self.storage_tables.len or self.source_epoch == null or
+                self.logical_names.len != self.storage_tables.len or self.tables.len != 0) return error.InvalidSqlBackendResponse;
+            for (self.storage_tables, self.storage_policy_status) |entry, observed| {
+                if ((entry == null) != (observed == null)) return error.InvalidSqlBackendResponse;
+                const table = entry orelse continue;
+                if (observed.?.table_id != table.table_id) return error.InvalidSqlBackendResponse;
+                const requested = std.mem.indexOfScalar(u64, request.storage_definition_ids, table.table_id) != null;
+                if (requested != (table.query_definition != null)) return error.InvalidSqlBackendResponse;
+                if (table.query_definition) |definition| if (definition.table_id != table.table_id)
+                    return error.InvalidSqlBackendResponse;
+            }
+        } else if (self.storage_policy_status.len != 0) return error.InvalidSqlBackendResponse;
         if (request.sql_principal) |principal| {
             if (request.name_allocation or self.relation_names_only) return error.InvalidCatalogRecord;
             const authority = self.sql_authority orelse return error.InvalidSqlBackendResponse;
@@ -2499,6 +2583,7 @@ pub const ResolvedMany = struct {
         alloc.free(self.sql_sources);
         for (self.storage_tables) |table| if (table) |value| value.deinit(alloc);
         alloc.free(self.storage_tables);
+        alloc.free(self.storage_policy_status);
         for (self.tables) |table| if (table) |value| value.deinit(alloc);
         alloc.free(self.tables);
         if (self.publication_cut) |cut| alloc.free(cut.bindings);

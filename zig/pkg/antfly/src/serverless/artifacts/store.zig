@@ -289,11 +289,26 @@ pub const ArtifactStore = struct {
         return .{ .phase = self.io_phase };
     }
 
+    // The artifact owner and pgwire can be built in separate archives.
+    // Never return an owner-local Zig error number across that boundary.
+    pub const SpoolMountStatus = enum(u8) { unavailable = 0, mounted = 1, canceled = 2 };
+
+    pub fn requireSpoolMounted(self: *const ArtifactStore, io: std.Io, namespace: [32]u8) !void {
+        const check = self.vtable.check_spool_mount orelse return;
+        switch (check(self.ptr, io, namespace)) {
+            .mounted => {},
+            .unavailable => return error.PgSpoolStorageUnsupported,
+            .canceled => return error.Canceled,
+        }
+    }
+
     pub const VTable = struct {
         /// Optional hints must not turn an unused representation's missing
         /// bytes into mandatory derived-state recovery. Adapters opt in; all
         /// unrecognized authorization/provider wrappers remain intact.
         optional_read_view: ?*const fn (*anyopaque) ArtifactStore = null,
+        /// Revalidate a live mount before admitting a replication slot or build.
+        check_spool_mount: ?*const fn (*anyopaque, std.Io, [32]u8) SpoolMountStatus = null,
         object_store: ?*const fn (*anyopaque) *@import("object_store.zig").ObjectStore = null,
         retention_witness: ?*const fn (*anyopaque, UploadScope, CancellationToken) anyerror!?RetentionWitness = null,
         retained_closure: ?*const fn (*anyopaque, []const u8, CancellationToken) anyerror!bool = null,

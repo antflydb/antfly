@@ -33,9 +33,11 @@ from port_reservations import find_free_port
 from store_root_fixture import registered_local_incarnation
 from test_backup_restore import (
     PgwireBackupCluster,
+    _admit_metadata_transition,
     _assert_markers_absent,
     _assert_table_protection,
     _enroll_store_root_once,
+    _placement_rosters,
     _retained_row_markers,
     _session_directory,
     _verify_directory_key,
@@ -807,6 +809,255 @@ def test_quepaxa_protected_spool_cold_mount(tmp_path, rekey):
         server.stop()
 
 
+@contextmanager
+def _detached_spool(spool):
+    """Expose an empty mountpoint in this test's private directory."""
+    detached = spool.with_name("detached-spool")
+    spool.rename(detached)
+    spool.mkdir()
+    try:
+        yield
+        assert not list(spool.iterdir()), "the missing mount was provisioned locally"
+    finally:
+        # Preserve any unexpected writes separately from the original tree.
+        spool.rename(spool.with_name("unmounted-spool"))
+        detached.rename(spool)
+
+
+def _verify_stopped_spool(server, spool, namespace, keyring, samples, *, cold_loss):
+    def verify():
+        report = json.loads(
+            subprocess.check_output(
+                [
+                    server.cli_binary,
+                    "storage",
+                    "verify-pgwire-spool",
+                    spool,
+                    namespace,
+                    keyring,
+                ],
+                timeout=30,
+            )
+        )
+
+        assert report["format"] == "pgwire_spool"
+        assert report["namespace"] == namespace
+        assert report["wrapping_key_id"] == "first"
+        # Acknowledged rows may already have been collected. Verify every
+        # remaining object and independently scan payloads and staging files.
+        assert report["object_cipher_counts"] == {
+            "aes256-gcm": report["verified_object_count"]
+        }
+        _assert_markers_absent(spool, samples)
+        return report
+
+    before = verify()
+    if cold_loss:
+        with _detached_spool(spool):
+            offset = server.data_log_paths[1].stat().st_size
+            with pytest.raises(AssertionError):
+                server.restart_crashed_node(
+                    metadata=False, index=1, startup_timeout_s=8
+                )
+            assert server.data_procs[1].wait(timeout=5) != 0
+            failure = server.data_log_paths[1].read_bytes()[offset:]
+            assert b"error.FileNotFound" in failure, failure
+        assert verify() == before
+
+
+def _publication_table_id(server, gateway, token):
+    catalog = requests.get(
+        f"{server.data_api_urls[gateway]}/tables",
+        headers={"X-Antfly-Trusted-Principal": token},
+        timeout=10,
+    )
+    assert catalog.ok, catalog.text
+    tables = catalog.json()
+    names = {"smoke", "public.smoke", "default.public.smoke"}
+    ids = [int(table["table_id"]) for table in tables if table["name"] in names]
+    assert len(ids) == 1, [table["name"] for table in tables]
+    return ids[0]
+
+
+def _publication_voters(server, token):
+    table_id = _publication_table_id(server, 0, token)
+
+    def placement():
+        snapshots = server.metadata_snapshots(annotate_names=False)
+        if len(snapshots) != len(server.metadata_admin_urls) or not all(snapshots):
+            return None
+        cuts = []
+        for snapshot in snapshots:
+            groups = [
+                int(record["group_id"])
+                for record in snapshot["ranges"]
+                if int(record["table_id"]) == table_id
+            ]
+            if len(groups) != 1:
+                return None
+            (group,) = groups
+            voters = _placement_rosters(snapshot, groups)[group]
+            if len(voters) != 3:
+                return None
+            cuts.append((group, voters))
+        return cuts[0] if all(cut == cuts[0] for cut in cuts) else None
+
+    observed = wait_until(placement, timeout_s=45)
+    assert observed, server.debug_logs()
+    group, original = observed
+    (incoming,) = set(server.data_node_ids) - original
+    new_replica = server._data_volume(incoming) / f"data-{incoming}-replicas"
+    assert not (new_replica / f"group-{group}").exists()
+    return group, original, incoming
+
+
+def _replace_publication_voter(server, group, original, incoming):
+    # Keep the stream open on the lowest voter while replacing the highest.
+    retiring = max(original)
+    successors = original - {retiring} | {incoming}
+    roots = server._replacement_roots(original | successors)
+    url = f"{server.metadata_admin_urls[0]}/internal/v1/nodes/{retiring}/shutdown"
+    response = requests.put(
+        url,
+        headers=harness.internal_service_headers(),
+        json={"type": "remove", "reason": "e2e"},
+        timeout=10,
+    )
+    assert response.status_code == 202, response.text
+
+    def admitted():
+        snapshots = server.metadata_snapshots(annotate_names=False)
+        if len(snapshots) != len(server.metadata_admin_urls) or not all(
+            snapshot and _placement_rosters(snapshot, [group])[group] == successors
+            for snapshot in snapshots
+        ):
+            return False
+        if not all(
+            (
+                server._data_volume(node)
+                / f"data-{node}-replicas"
+                / f"quepaxa-data-admitted-{group}-epoch-2"
+            ).is_file()
+            for node in successors
+        ):
+            return False
+        status = requests.get(
+            url, headers=harness.internal_service_headers(), timeout=5
+        )
+        if status.status_code == 503:
+            return False
+        status.raise_for_status()
+        return status.json()["safe_to_terminate"]
+
+    assert wait_until(admitted, timeout_s=90), server.debug_logs()
+    server._assert_activation(group, original, successors, roots)
+    return successors
+
+
+_MERGE_KEYS = (("0", "donor"), ("8", "receiver"), ("z", "control"))
+
+
+def _merge_publication_ranges(server, token):
+    """Merge two independently created shards, leaving a third root untouched."""
+    table_id = _publication_table_id(server, 0, token)
+
+    def ranges(snapshot):
+        return sorted(
+            (row for row in snapshot["ranges"] if int(row["table_id"]) == table_id),
+            key=lambda row: row["start_key"],
+        )
+
+    def read(index, remaining):
+        response = server.metadata_snapshot_response(
+            index, request_timeout_s=min(5, remaining)
+        )
+        if response.status_code in (503, 504):
+            return None
+        response.raise_for_status()
+        return response.json()
+
+    initial = wait_until(lambda: read(0, 5), timeout_s=30)
+    assert initial, server.debug_logs()
+    physical = next(
+        row["name"] for row in initial["tables"] if int(row["table_id"]) == table_id
+    )
+    shards = ranges(initial)
+    for row, (prefix, _) in zip(shards, _MERGE_KEYS, strict=True):
+        group = int(row["group_id"])
+        # Initial ranges default to the group ID. A split child could
+        # still be bound to its sibling's physical namespace.
+        assert (int(row.get("doc_identity_shard_id") or 0) or group) == group
+        key = f"{prefix}:before"
+        assert row["start_key"] <= key and (not row["end_key"] or key < row["end_key"])
+    donor, receiver, control = (int(row["group_id"]) for row in shards)
+    assert len({donor, receiver, control}) == 3
+    route = 0
+
+    def submit(remaining):
+        nonlocal route
+        admin = server.metadata_admin_urls[route]
+        route = (route + 1) % len(server.metadata_admin_urls)
+        return requests.post(
+            f"{admin}/internal/v1/tables/{quote(physical, safe='')}/merge",
+            headers=harness.internal_service_headers(),
+            json={
+                "donor_group_id": donor,
+                "receiver_group_id": receiver,
+                "allow_doc_identity_reassignment": True,
+            },
+            timeout=min(20, remaining),
+        )
+
+    def transition(snapshot):
+        return next(
+            (
+                row
+                for row in snapshot.get("merge_transitions", [])
+                if int(row["donor_group_id"]) == donor
+                and int(row["receiver_group_id"]) == receiver
+            ),
+            None,
+        )
+
+    def installed(snapshot):
+        observed = ranges(snapshot)
+        if [int(row["group_id"]) for row in observed] != [receiver, control]:
+            return False
+        for row, start, end in (
+            (observed[0], shards[0]["start_key"], shards[1]["end_key"]),
+            (observed[1], shards[2]["start_key"], shards[2]["end_key"]),
+        ):
+            assert (row["start_key"], row["end_key"]) == (start, end)
+        return True
+
+    def accepted(remaining):
+        nonlocal route
+        snapshot = read(route, remaining)
+        route = (route + 1) % len(server.metadata_admin_urls)
+        return snapshot and (transition(snapshot) is not None or installed(snapshot))
+
+    def finished():
+        snapshots = server.metadata_snapshots(annotate_names=False)
+        if len(snapshots) != len(server.metadata_admin_urls):
+            return False
+        for snapshot in snapshots:
+            if not snapshot:
+                return False
+            record = transition(snapshot)
+            if record:
+                assert record["phase"] != "rolled_back", record.get("rollback_reason")
+                online = record.get("online")
+                if not online or online["phase"] != "complete":
+                    return False
+            if not installed(snapshot):
+                return False
+        return True
+
+    _admit_metadata_transition(submit, accepted)
+    assert wait_until(finished, timeout_s=180, interval_s=0.5), server.debug_logs()
+    return receiver, control
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
     "export_snapshot, multi_table, cross_node, topology, protected_spool",
@@ -824,6 +1075,10 @@ def test_quepaxa_protected_spool_cold_mount(tmp_path, rekey):
         (False, False, True, True, True),
         (False, False, True, False, "quepaxa"),
         (False, False, True, True, "quepaxa"),
+        (False, False, True, False, "quepaxa-mount-loss"),
+        (False, False, True, False, "quepaxa-live-mount-loss"),
+        (False, False, True, False, "quepaxa-replacement"),
+        (False, False, True, False, "quepaxa-merge"),
     ],
     ids=[
         "stream-only",
@@ -839,6 +1094,10 @@ def test_quepaxa_protected_spool_cold_mount(tmp_path, rekey):
         "protected-split-merge",
         "protected-quepaxa-cross-node",
         "protected-quepaxa-split",
+        "protected-quepaxa-mount-loss",
+        "protected-quepaxa-live-mount-loss",
+        "protected-quepaxa-replacement",
+        "protected-quepaxa-merge",
     ],
 )
 def test_pg_recvlogical_resume_after_restart(
@@ -867,7 +1126,11 @@ def test_pg_recvlogical_resume_after_restart(
 
     spool = tmp_path / "spool"
     provision = [binary, "storage", "provision-pgwire-spool", str(spool)]
-    quepaxa = protected_spool == "quepaxa"
+    replace_voter = protected_spool == "quepaxa-replacement"
+    cold_loss = protected_spool == "quepaxa-mount-loss"
+    live_loss = protected_spool == "quepaxa-live-mount-loss"
+    merge_ranges = protected_spool == "quepaxa-merge"
+    quepaxa = isinstance(protected_spool, str) and protected_spool.startswith("quepaxa")
     split_by_size = quepaxa and topology
     migrating = protected_spool in ("encrypt", "rekey")
     starts_encrypted = protected_spool and protected_spool != "encrypt"
@@ -1011,6 +1274,38 @@ def test_pg_recvlogical_resume_after_restart(
             for fields in (line.split("|") for line in result)
         ]
 
+    def lsn_value(lsn):
+        high, low = lsn.split("/")
+        return (int(high, 16) << 32) | int(low, 16)
+
+    def confirmed_delivery(reader, path, expected, prior):
+        def received_and_flushed():
+            assert reader.poll() is None
+            if expected.encode() not in path.read_bytes():
+                return None
+            (current,) = catalog_slot()
+            assert current[2] == "t"
+            return current if lsn_value(current[4]) > lsn_value(prior[4]) else None
+
+        current = wait_until(received_and_flushed, timeout_s=60)
+        assert current, server.debug_logs()
+        return current
+
+    def publish_merge_rows(reader, path, phase, start, prior):
+        # Distinguish all three original key intervals, including the
+        # surviving range that did not participate in the handoff.
+        delivered = []
+        for offset, (prefix, role) in enumerate(_MERGE_KEYS):
+            marker = f"quepaxa-pgwire-physical-merge-{phase}-{role}"
+            sql(
+                "INSERT INTO smoke (_id, id, content) VALUES "
+                f"('{prefix}:{phase}', {start + offset}, '{marker}')",
+                retry_uncommitted=True,
+            )
+            prior = confirmed_delivery(reader, path, marker, prior)
+            delivered.append(marker)
+        return prior, delivered
+
     def stream_command(output):
         return [
             client,
@@ -1074,7 +1369,11 @@ def test_pg_recvlogical_resume_after_restart(
             backend="quepaxa" if quepaxa else "raft",
             protect_quepaxa_replica=quepaxa,
             automatic_split_bytes=32 * 1024 if split_by_size else None,
+            data_voters=4 if replace_voter else 3,
+            default_shards_per_table=1 if replace_voter else 3,
+            repair_placements=replace_voter,
         )
+        first_owner, next_owner = 0, 1
         connection[3] = str(server.pgwire_ports[0])
         connection[5] = "__antfly_trusted_principal__"
         env["PGPASSWORD"] = _token(secret, issuer=issuer, subject="admin", admin=True)
@@ -1220,17 +1519,27 @@ def test_pg_recvlogical_resume_after_restart(
     try:
         if not cross_node:
             check_catalog_discovery()
+        tablespace = ""
+        if merge_ranges:
+            policy = {"min_ranges": 3, "desired_replica_count": 3}
+            requests.post(
+                f"{server.data_api_urls[0]}/tablespaces/stream_merge",
+                auth=("admin", harness.AUTH_BOOTSTRAP_PASSWORD),
+                json={"placement_policy_json": json.dumps(policy)},
+                timeout=30,
+            ).raise_for_status()
+            tablespace = " TABLESPACE stream_merge"
         # QuePaxa currently splits tables without coordinated constraints.
         # Keep the primary key in the independent node-loss drill.
-        id_constraint = "NOT NULL" if split_by_size else "PRIMARY KEY"
+        id_constraint = "NOT NULL" if split_by_size or merge_ranges else "PRIMARY KEY"
         sql(
             f"CREATE TABLE smoke (id BIGINT {id_constraint}, content TEXT, "
-            "computed BIGINT GENERATED ALWAYS AS (id + 314159265) STORED)",
+            f"computed BIGINT GENERATED ALWAYS AS (id + 314159265) STORED){tablespace}",
             wait_for_catalog=True,
         )
         if multi_table:
             sql("CREATE TABLE smoke_other (id BIGINT PRIMARY KEY, content TEXT)")
-        if export_snapshot or split_by_size:
+        if export_snapshot or split_by_size or merge_ranges:
             sql("ALTER TABLE smoke REPLICA IDENTITY FULL", wait_for_catalog=True)
         replica_identity = subprocess.check_output(
             [
@@ -1249,7 +1558,7 @@ def test_pg_recvlogical_resume_after_restart(
             timeout=40,
         )
         assert replica_identity.strip() == (
-            "f" if export_snapshot or split_by_size else "d"
+            "f" if export_snapshot or split_by_size or merge_ranges else "d"
         )
         names = subprocess.check_output(
             [
@@ -1347,6 +1656,11 @@ def test_pg_recvlogical_resume_after_restart(
         sql(f"CREATE PUBLICATION changes FOR TABLE {published}", publication_owner=True)
         assert catalog_publication() == ["f|t|t|t|f"]
         assert catalog_slot() == []
+        if replace_voter:
+            group, original, incoming = _publication_voters(server, env["PGPASSWORD"])
+            first_owner = server.data_node_ids.index(min(original))
+            next_owner = server.data_node_ids.index(incoming)
+            connection[3] = str(server.pgwire_ports[first_owner])
         if export_snapshot:
             sql("INSERT INTO smoke (id, content) VALUES (6, 'snapshot-before-cut')")
             if multi_table:
@@ -1551,21 +1865,87 @@ def test_pg_recvlogical_resume_after_restart(
                 (checkpointed,) = catalog_slot()
                 assert checkpointed[2] == "t"
                 assert checkpointed[4] != created[4]
+                if replace_voter:
+                    successors = _replace_publication_voter(
+                        server, group, original, incoming
+                    )
+                    assert reader.poll() is None
+                    moved = "published-after-quepaxa-voter-replacement"
+                    sql(
+                        f"INSERT INTO smoke (id, content) VALUES (8, '{moved}')",
+                        retry_uncommitted=True,
+                    )
+                    markers.append(moved.encode())
+                    checkpointed = confirmed_delivery(
+                        reader, first, moved, checkpointed
+                    )
+                if merge_ranges:
+                    checkpointed, before = publish_merge_rows(
+                        reader, first, "before", 8, checkpointed
+                    )
+                    merged = _merge_publication_ranges(server, env["PGPASSWORD"])
+                    checkpointed, after = publish_merge_rows(
+                        reader, first, "after", 11, checkpointed
+                    )
+                    markers.extend(value.encode() for value in before + after)
+                if replace_voter or merge_ranges:
+                    payload = first.read_bytes()
+                    assert all(payload.count(marker) == 1 for marker in markers)
                 if not topology:
-                    failed = server.data_procs[0]
+                    failed = server.data_procs[first_owner]
                     failed.kill()
                     failed.wait(timeout=25)
                     reader.wait(timeout=10)
                     if quepaxa:
                         # Inspect a stopped voter so compaction cannot race the scan.
-                        replica = server.data_volumes[0] / "data-4-replicas"
+                        node = server.data_node_ids[first_owner]
+                        replica = server._data_volume(node) / f"data-{node}-replicas"
                         assert (replica / "root_identity.checkpoint").is_file()
                         _assert_markers_absent(
                             replica, _retained_row_markers({"content": content})
                         )
 
         if cross_node:
-            connection[3] = str(server.pgwire_ports[1])
+            if cold_loss or merge_ranges or replace_voter:
+                values = [content]
+                voters = (0, 1, 2)
+                if merge_ranges:
+                    values.extend(before + after)
+                if replace_voter:
+                    # This cold data quorum requires the replacement. Only
+                    # one original voter rejoins, and the old reader stays off.
+                    majority = successors - {min(original)}
+                    assert len(majority) == 2 and incoming in majority
+                    voters = tuple(
+                        server.data_node_ids.index(n) for n in sorted(majority)
+                    )
+                    values.append(moved)
+                samples = _retained_row_markers(dict(enumerate(values)))
+
+                def inspect():
+                    _verify_stopped_spool(
+                        server, spool, namespace, keyring, samples, cold_loss=cold_loss
+                    )
+                    if merge_ranges:
+                        _assert_table_protection(server, merged, samples)
+                    if replace_voter:
+                        _assert_table_protection(
+                            server,
+                            [group],
+                            samples,
+                            selected_nodes=successors,
+                            quepaxa_epoch=2,
+                        )
+                        retiring = max(original)
+                        _assert_markers_absent(
+                            server._data_volume(retiring) / f"data-{retiring}-replicas",
+                            samples,
+                        )
+
+                server.restart_cold_majority(
+                    metadata=False, voters=voters, inspect_stopped=inspect
+                )
+            connection[3] = str(server.pgwire_ports[next_owner])
             rejected = subprocess.run(
                 [psql, *connection, "-XAt", "-c", "SELECT 1"],
                 env={**env, "PGPASSWORD": "invalid-failover-password"},
@@ -1698,13 +2078,37 @@ def test_pg_recvlogical_resume_after_restart(
                     return False
                 raise AssertionError(result.stderr)
 
+            query = "SELECT content FROM smoke"
+            expected = content
+            if replace_voter:
+                query += " ORDER BY id"
+                expected = f"{content}\n{moved}"
+            if merge_ranges:
+                query += " ORDER BY id"
+                expected = "\n".join([content, *before, *after])
             assert wait_until(
-                lambda: row_matches("SELECT content FROM smoke", content),
+                lambda: row_matches(query, expected),
                 timeout_s=30,
                 interval_s=0.5,
             )
         assert recovered[:3] == ["smoke_slot", "pgoutput", "f"]
         assert recovered[4] != created[4]
+        if live_loss:
+            unavailable = tmp_path / "missing-spool.bin"
+            with _detached_spool(spool):
+                rejected = subprocess.run(
+                    stream_command(unavailable),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                assert rejected.returncode != 0
+                assert "The replication spool is unavailable." in rejected.stderr, (
+                    rejected.stderr
+                )
+                assert not unavailable.exists() or not unavailable.read_bytes()
+            assert catalog_slot() == [recovered]
         resumed = tmp_path / "resumed.bin"
         with stream(resumed) as reader:
             time.sleep(4)
@@ -1742,22 +2146,30 @@ def test_pg_recvlogical_resume_after_restart(
                     time.sleep(0.2)
                 assert resumed.read_bytes().count(b"after-node-failover") == 1
                 assert all(marker not in resumed.read_bytes() for marker in markers)
-                if topology:
-                    catalog = requests.get(
-                        f"{server.data_api_urls[1]}/tables",
-                        headers={"X-Antfly-Trusted-Principal": env["PGPASSWORD"]},
-                        timeout=10,
+                if merge_ranges:
+                    advanced = confirmed_delivery(
+                        reader, resumed, "after-node-failover", recovered
                     )
-                    assert catalog.ok, catalog.text
-                    tables = catalog.json()
-                    names = {"smoke", "public.smoke", "default.public.smoke"}
-                    ids = [
-                        int(table["table_id"])
-                        for table in tables
-                        if table["name"] in names
-                    ]
-                    assert len(ids) == 1, [table["name"] for table in tables]
-                    smoke_table_id = ids[0]
+                    _, later = publish_merge_rows(
+                        reader, resumed, "resumed", 102, advanced
+                    )
+                    delivered = resumed.read_bytes()
+                    assert all(marker not in delivered for marker in markers)
+                    assert all(
+                        delivered.count(marker.encode()) == 1
+                        for marker in ["after-node-failover", *later]
+                    )
+                    assert wait_until(
+                        lambda: row_matches(
+                            query,
+                            "\n".join([expected, "after-node-failover", *later]),
+                        ),
+                        timeout_s=30,
+                    )
+                if topology:
+                    smoke_table_id = _publication_table_id(
+                        server, next_owner, env["PGPASSWORD"]
+                    )
 
                     def topology_snapshot():
                         if quepaxa:
@@ -1801,10 +2213,6 @@ def test_pg_recvlogical_resume_after_restart(
                             timeout=20,
                         )
                         assert response.ok, response.text
-
-                    def lsn_value(lsn):
-                        high, low = lsn.split("/")
-                        return (int(high, 16) << 32) | int(low, 16)
 
                     def expect_markers(pairs, previous):
                         def complete_batch():

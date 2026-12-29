@@ -218,6 +218,45 @@ pub fn indexAddition(before: Catalog, after: Catalog, name: []const u8) !Binding
     return added;
 }
 
+pub const Withdrawal = union(enum) {
+    dependent_foreign_keys,
+    temporary_unique: []const integrity.Generation,
+};
+
+/// Retiring the newest allocation can reorder historical bindings of the
+/// same name. Compare by allocation, visiting live predecessors in the
+/// canonical order used to admit the owner's retirement job.
+pub fn matchesWithdrawal(a: Allocator, before: Catalog, after: Catalog, withdrawal: Withdrawal) !bool {
+    if (!std.mem.eql(u8, &before.incarnation, &after.incarnation) or !std.mem.eql(u8, &before.checks_digest, &after.checks_digest) or
+        before.next_generation != after.next_generation or before.bindings.len != after.bindings.len) return false;
+    var allocations: std.AutoHashMapUnmanaged(u64, *const Binding) = .empty;
+    defer allocations.deinit(a);
+    try allocations.ensureTotalCapacity(a, @intCast(after.bindings.len));
+    for (after.bindings) |*binding| {
+        const result = allocations.getOrPutAssumeCapacity(binding.allocation);
+        if (result.found_existing) return false;
+        result.value_ptr.* = binding;
+    }
+    var removed: usize = 0;
+    for (before.bindings) |previous| {
+        const next = (allocations.fetchRemove(previous.allocation) orelse return false).value;
+        if (!std.mem.eql(u8, &previous.generation, &next.generation) or previous.definition.kind != next.definition.kind or
+            !std.mem.eql(u8, previous.definition.name, next.definition.name) or !std.mem.eql(u8, &previous.definition.fingerprint, &next.definition.fingerprint) or
+            !std.mem.eql(u8, previous.definition.payload, next.definition.payload) or (previous.retired and !next.retired)) return false;
+        if (previous.retired == next.retired) continue;
+        switch (withdrawal) {
+            .dependent_foreign_keys => if (previous.definition.kind != .foreign_key) return false,
+            .temporary_unique => |selected| if (previous.definition.kind != .unique or removed >= selected.len or
+                !std.mem.eql(u8, &previous.generation, &selected[removed])) return false,
+        }
+        removed += 1;
+    }
+    return switch (withdrawal) {
+        .dependent_foreign_keys => true,
+        .temporary_unique => |selected| removed != 0 and removed == selected.len,
+    };
+}
+
 fn accountDefinition(length: usize, definition: Definition) !usize {
     var next = std.math.add(usize, length, entry_header_len) catch return error.IntegrityCatalogTooLarge;
     next = std.math.add(usize, next, definition.name.len) catch return error.IntegrityCatalogTooLarge;

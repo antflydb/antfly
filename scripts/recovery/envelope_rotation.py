@@ -24,6 +24,7 @@ import stat
 import subprocess
 
 from .authority import read_bytes
+from .checkpoint_archive import checkpoint_archive_dependencies
 from .drills import verify_denial_diagnostic
 from .evidence import (
     file_generation,
@@ -480,7 +481,7 @@ VOTER_CONTROL_FAMILIES = ("metadata", "primary", "replica", "operator")
 
 def validate_checkpoint_journal(item, *, key_descriptors):
     """Use the approved inventory owner, never an identity supplied by the receipt."""
-    receipt = item["managed_checkpoint_journal"]
+    receipt = item.get("managed_checkpoint_journal")
     path = Path(item["path"])
     require(
         key_descriptors is not False
@@ -500,9 +501,13 @@ def validate_checkpoint_journal(item, *, key_descriptors):
         and valid_name(receipt.get("wrapping_key_id")),
         "invalid managed checkpoint journal pin",
     )
-    return EnvelopeDependency.directory_receipt(
+    approved = EnvelopeDependency.directory_receipt(
         receipt, owner=item["owner"], path=path.parent
     )
+    checkpoint_archive_dependencies(
+        item.get("managed_checkpoint_verification"), journal=receipt
+    )
+    return approved
 
 
 def _check_journal_file(path, generation, receipt):
@@ -521,12 +526,12 @@ def _check_journal_file(path, generation, receipt):
 
 
 def checkpoint_journal_inventory(
-    directory, owner, journal, *, ref, recovery_profile=None
+    directory, owner, journal, *, verification, ref, recovery_profile=None
 ):
     """Return ordinary inventory rows for one stopped operator journal.
 
-    Pass the approved --journal and --owner arguments and the command's
-    report["journal"]. Include the directory in --directory-envelope-root
+    Pass the approved --journal and --owner arguments, the journal receipt
+    and the successful verify report. Include the directory in --directory-envelope-root
     and require key descriptors. Keep the binding and cursor generation
     separately for authenticated workflow recovery.
     """
@@ -540,6 +545,7 @@ def checkpoint_journal_inventory(
         owner=owner,
         sha256=journal.get("sha256") if isinstance(journal, dict) else None,
         managed_checkpoint_journal=journal,
+        managed_checkpoint_verification=verification,
     )
     if recovery_profile is not None:
         item["recovery_profile"] = recovery_profile

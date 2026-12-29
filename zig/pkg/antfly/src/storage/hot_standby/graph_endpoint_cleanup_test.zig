@@ -27,6 +27,52 @@ const replication_effects_mod = ha_effects_mod;
 const ha_replication_record_mod = @import("antfly_local_sources").storage_db_replication_record;
 const replication_ingress = @import("antfly_local_sources").storage_db_replication_ingress;
 const publisher_adapter = @import("db_commit.zig");
+
+test "storage.hot_standby statement audience primary effects stop a newly attached old reader" {
+    const a = std.testing.allocator;
+    const api = @import("../../replication/hot_standby/replication_api.zig");
+    const store = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
+    const effect = ha_effects_mod.primary_effect;
+    const journal = @import("antfly_local_sources").storage_db_derived_change_journal;
+    var log_dir = try TestDirectory.init("ha-statement-log");
+    defer log_dir.cleanup();
+    var slots_dir = try TestDirectory.init("ha-statement-slots");
+    defer slots_dir.cleanup();
+    var stream = try ha_primary_mod.Primary.open(a, log_dir.path().ptr, slots_dir.path().ptr, .{
+        .cluster_id = 200,
+        .shard_id = 3,
+        .table_id = 9,
+        .timeline_id = 1,
+        .epoch = 1,
+    }, .{});
+    defer stream.close();
+    const replay = try journal.encodeRecord(a, .{ .sequence = 7, .changed_artifact_keys = &.{"summary"} });
+    defer a.free(replay);
+    const prefix = store.publication_audience_prefix ++ "summary\x00\x00";
+    const plain = try effect.encodeAlloc(a, &[_]effect.Write{.{ .key = prefix ++ "srv:9", .value = "" }}, &.{}, replay);
+    defer a.free(plain);
+    const covered = try effect.encodeAlloc(a, &[_]effect.Write{.{ .key = prefix ++ "covered:v1:srv:9", .value = "" }}, &.{}, replay);
+    defer a.free(covered);
+    const append = @import("effects.zig").appendEncodedDerivedChangeRecord;
+    const first = try append(&stream, plain, .{ .table_id = 9, .shard_id = 3 });
+    const next = try append(&stream, covered, .{ .table_id = 9, .shard_id = 3 });
+    try stream.createSlot("late", 0);
+    var request: api.StartReplicationRequest = .{ .slot_name = "late", .from_lsn = first, .artifact_journal_format = api.ordered_repair_reader };
+    var old = try api.startReplication(a, &stream, request);
+    defer old.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), old.records.len);
+    try std.testing.expectEqual(next, old.next_lsn);
+    try std.testing.expect(!old.end_of_wal);
+    request.from_lsn = next;
+    try std.testing.expectError(error.ArtifactJournalFormatUpgradeRequired, api.startReplication(a, &stream, request));
+    request.artifact_journal_format = api.context_statement_audience_reader;
+    var current = try api.startReplication(a, &stream, request);
+    defer current.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), current.records.len);
+    const record = try ha_replication_record_mod.decode(current.records[0].encoded);
+    try std.testing.expectEqualSlices(u8, covered, record.payload);
+}
+
 test "storage.hot_standby DAG control records require qualified journal readers" {
     const alloc = std.testing.allocator;
     const api = @import("../../replication/hot_standby/replication_api.zig");

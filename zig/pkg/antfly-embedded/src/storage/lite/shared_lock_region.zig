@@ -1338,6 +1338,34 @@ pub const Region = struct {
         return @ptrCast(@alignCast(self.mapping.ptr + @as(usize, @intCast(sealBlockOffset(self.header().max_readers)))));
     }
 
+    /// Validate an existing sidecar before opening or discarding a private
+    /// migration candidate. Ordinary opens can rebuild stale regions. Here
+    /// we must preserve foreign files and leave their recovery to the owner.
+    /// The caller owns the staging directory and excludes concurrent openers.
+    pub fn checkPrivateSidecar(io: Io, path: []const u8, database: []const u8) !void {
+        const identity = try file_identity.nativePathIdentity(database);
+        const named = try file_identity.nativePathIdentity(path);
+        // Closing an independent descriptor would release the process's
+        // fcntl liveness locks on an already mounted inode.
+        const entry = try acquireProcessFd(io, path);
+        defer releaseProcessFd(io, entry);
+        if (!entry.setup_mutex.tryLock()) return error.FileBusy;
+        defer entry.setup_mutex.unlock(io);
+        if (!fcntlTryLock(entry.fd, setup_lock_offset, std.c.F.WRLCK)) return error.FileBusy;
+        defer fcntlUnlock(entry.fd, setup_lock_offset);
+        if (!std.meta.eql(named, try processFdIdentity(entry.fd))) return error.SourceFileChanged;
+        const file: Io.File = .{ .handle = entry.fd, .flags = .{ .nonblocking = false } };
+        const stat = try file.stat(io);
+        if (stat.kind != .file or stat.nlink != 1) return error.SourceFileChanged;
+        // Interrupted creation can leave an empty, uninitialized sidecar.
+        if (stat.size == 0) return;
+        var raw: [header_bytes]u8 align(@alignOf(Header)) = undefined;
+        if (try file.readPositionalAll(io, &raw, 0) != raw.len or !isValidHeader(&raw)) return error.SourceFileChanged;
+        const hdr: *const Header = @ptrCast(&raw);
+        if (!dbBindingMatches(hdr, identity) or stat.size != sealRegionBytes(hdr.max_readers)) return error.SourceFileChanged;
+        try ensureNoLivePeer(io, entry, &raw, stat.size);
+    }
+
     /// Called under writer authority when the holder cannot map the region.
     /// The lease prevents another append, but a previous holder's sealer can
     /// still be running. Check its published prefix without consuming a slot.

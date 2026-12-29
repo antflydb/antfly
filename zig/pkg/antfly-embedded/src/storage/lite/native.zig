@@ -11928,17 +11928,23 @@ pub const NativeFile = struct {
     }
 
     // Null identifies a foreign marker whose bytes the caller must preserve.
-    fn activateWriterSession(lock: std.Io.File, io: std.Io, skip_sync: bool) !?PreviousWriter {
+    fn readWriterSession(lock: std.Io.File, io: std.Io) !?PreviousWriter {
         var bytes: [session_active.len + 1]u8 = undefined;
         const n = try lock.readPositionalAll(io, &bytes, 0);
-        const previous: PreviousWriter = if (n == 0)
-            .unknown
-        else if (std.mem.eql(u8, bytes[0..n], session_closed))
-            .clean
-        else if (std.mem.eql(u8, bytes[0..n], session_active))
-            .unclean
-        else
-            return null;
+        if (n == 0) return .unknown;
+        if (std.mem.eql(u8, bytes[0..n], session_closed)) return .clean;
+        if (std.mem.eql(u8, bytes[0..n], session_active)) return .unclean;
+        return null;
+    }
+
+    /// A private staging directory may discard an idle store writer lock.
+    /// A foreign marker is owned by a different protocol, even after close.
+    pub fn isStoreWriterLock(lock: std.Io.File, io: std.Io) !bool {
+        return try readWriterSession(lock, io) != null;
+    }
+
+    fn activateWriterSession(lock: std.Io.File, io: std.Io, skip_sync: bool) !?PreviousWriter {
+        const previous = try readWriterSession(lock, io) orelse return null;
         errdefer restoreWriterSession(lock, io, previous, skip_sync);
         try writeWriterSession(lock, io, .unclean, skip_sync);
         return previous;

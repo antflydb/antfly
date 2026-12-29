@@ -822,6 +822,9 @@ fn constantAssignment(expression: *const local.sql_ast.Scalar, depth: usize) boo
             const function = ScalarInputs.rowFunction(call.name) orelse return false;
             switch (function) {
                 .convert_to, .convert_from, .encode, .decode, .digest, .hmac, .encrypt, .encrypt_iv => {},
+                // Import a caller-supplied packet. The password, options
+                // and any armor must pass the same check as the payload.
+                .dearmor, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea => {},
                 else => return false,
             }
             if (!ScalarInputs.scalarCall(call, function)) return false;
@@ -2786,6 +2789,8 @@ test "managed point assignments accept deterministic pgcrypto without row access
         "UPDATE records SET payload = hmac(convert_to($1::text, 'UTF8'), $2::bytea, 'sha256') WHERE _id = $3",
         "UPDATE records SET payload = digest($1::bytea, 'sha256') WHERE _id = $2",
         "UPDATE records SET payload = encrypt_iv($1::bytea, $2::bytea, $3::bytea, 'aes-cbc') WHERE _id = $4",
+        "UPDATE records SET payload = pgp_sym_decrypt_bytea(dearmor($1::text), $2::text, $3::text) WHERE _id = $4",
+        "UPDATE records SET payload = convert_to(pgp_sym_decrypt($1::bytea, $2::text), 'UTF8') WHERE _id = $3",
     }) |sql| {
         var compiled = try local.sql_compiler.compile(a, sql, .{});
         defer compiled.deinit();
@@ -2797,6 +2802,11 @@ test "managed point assignments accept deterministic pgcrypto without row access
         "UPDATE records SET payload = digest(convert_from(secret, 'UTF8'), 'sha256') WHERE _id = $1",
         "UPDATE records SET payload = digest(gen_random_bytes(16), 'sha256') WHERE _id = $1",
         "UPDATE records SET payload = pgp_sym_encrypt($1, $2) WHERE _id = $3",
+        "UPDATE records SET payload = pgp_sym_decrypt_bytea(dearmor(secret), $1) WHERE _id = $2",
+        "UPDATE records SET payload = pgp_sym_decrypt_bytea($1, convert_from(secret, 'UTF8')) WHERE _id = $2",
+        "UPDATE records SET payload = pgp_sym_decrypt_bytea($1, $2, secret) WHERE _id = $3",
+        "UPDATE records SET payload = pgp_sym_decrypt_bytea(pgp_sym_encrypt_bytea($1, $2), $2) WHERE _id = $3",
+        "UPDATE records SET payload = pgp_sym_decrypt_bytea($1) WHERE _id = $2",
         "UPDATE records SET payload = digest($1) WHERE _id = $2",
         "UPDATE records SET payload = digest($1, 'sha256') WHERE _id <> $2",
     }) |sql| {
@@ -2809,6 +2819,19 @@ test "managed point assignments accept deterministic pgcrypto without row access
     const cell = insert.statement.insert.expressions[0][1].?;
     try std.testing.expect(constantAssignment(cell, 32));
     try std.testing.expect(!constantAssignment(cell, 1));
+}
+
+test "managed ticketed INSERT imports a supplied OpenPGP packet without replaying encryption" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "INSERT INTO records (_id, payload) VALUES ($1, pgp_sym_decrypt_bytea(dearmor($2::text), $3::text))",
+        "INSERT INTO records (_id, payload) VALUES ($1, pgp_sym_decrypt_bytea(pgp_sym_encrypt_bytea($2::bytea, $3), $3))",
+    }, [_]bool{ true, false }) |sql, allowed| {
+        var compiled = try local.sql_compiler.compile(a, sql, .{});
+        defer compiled.deinit();
+        const cell = compiled.statement.insert.expressions[0][1].?;
+        try std.testing.expectEqual(allowed, constantAssignment(cell, 32));
+    }
 }
 
 test "managed EXPLAIN inherits hidden inputs on direct and prepared buffered reads" {

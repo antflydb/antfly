@@ -406,13 +406,55 @@ pub fn migrationLocations(handle: *h.Handle, a: A, confirmed: catalog.Protection
     const final = try pathAlloc(a, handle.embedded_path orelse return error.InvalidArgument, .{ .id = confirmed.policy.table_id, .name = confirmed.policy.table, .protection = confirmed });
     const dir = try std.fmt.allocPrint(a, "{s}/.antfly-protected-{x}", .{ std.fs.path.dirname(final).?, &stage });
     const installed = if (std.Io.Dir.cwd().statFile(io, final, .{ .follow_symlinks = false })) |stat| blk: {
-        if (stat.kind != .file) return error.SourceFileChanged;
+        if (stat.kind != .file or stat.nlink != 1) return error.SourceFileChanged;
         break :blk true;
     } else |err| switch (err) {
         error.FileNotFound => false,
         else => return err,
     };
     return .{ .final = final, .stage_dir = dir, .installed = installed };
+}
+
+/// Only the three sidecars of this private table can be discarded. Keep
+/// unknown files in place so directory removal blocks catalog publication.
+pub fn migrationLocks(a: A, io: std.Io, dir: std.Io.Dir, stage_dir: []const u8, candidate: []const u8, comptime action: enum { check, remove }) !void {
+    const Region = @import("../storage/lite/shared_lock_region.zig").Region;
+    for ([_][]const u8{ "table.aflite.lock", "table.aflite.aflite-lock", ".aflite-lease-publication.lock" }) |name| {
+        const before = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (before.kind != .file or before.nlink != 1) return error.SourceFileChanged;
+        var locked: ?std.Io.File = null;
+        defer if (locked) |file| file.close(io);
+        if (std.mem.eql(u8, name, "table.aflite.aflite-lock")) {
+            const path = try std.fs.path.join(a, &.{ stage_dir, name });
+            defer a.free(path);
+            try Region.checkPrivateSidecar(io, path, candidate);
+        } else {
+            const file = try dir.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false, .lock = .exclusive, .lock_nonblocking = true });
+            locked = file;
+            if (!native.sameRetiredFile(before, try file.stat(io))) return error.SourceFileChanged;
+            if (std.mem.eql(u8, name, "table.aflite.lock")) {
+                if (!try native.NativeFile.isStoreWriterLock(file, io)) return error.SourceFileChanged;
+            } else if (before.size != 0) return error.SourceFileChanged;
+        }
+        if (!native.sameRetiredFile(before, try dir.statFile(io, name, .{ .follow_symlinks = false }))) return error.SourceFileChanged;
+        if (action == .remove) try dir.deleteFile(io, name);
+    }
+}
+
+/// Even a query-only open warms the Lite shared region and can rebuild it.
+/// Validate the stage before opening it for inventory, verification or resume.
+pub fn stagedMigrationPath(a: A, io: std.Io, stage_dir: []const u8) ![]const u8 {
+    const dir = try std.Io.Dir.cwd().openDir(io, stage_dir, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    const stat = try dir.statFile(io, "table.aflite", .{ .follow_symlinks = false });
+    if (stat.kind != .file or stat.nlink != 1) return error.SourceFileChanged;
+    const path = try std.fs.path.join(a, &.{ stage_dir, "table.aflite" });
+    errdefer a.free(path);
+    try migrationLocks(a, io, dir, stage_dir, path, .check);
+    return path;
 }
 
 pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !VerifiedMigration {
@@ -426,8 +468,7 @@ pub fn verifyMigration(handle: *h.Handle, a: A, entry: catalog.Reservation) !Ver
     const final = locations.final;
     const dir = locations.stage_dir;
     const installed = locations.installed;
-    if (!installed and (try std.Io.Dir.cwd().statFile(io, dir, .{ .follow_symlinks = false })).kind != .directory) return error.SourceFileChanged;
-    const path = if (installed) final else try std.fs.path.join(a, &.{ dir, "table.aflite" });
+    const path = if (installed) final else try stagedMigrationPath(a, io, dir);
     if (job.file_sha256) |expected| {
         const digest = try values.Table.migrationDigest(io, path);
         if (!std.mem.eql(u8, &expected, &digest)) return error.SourceFileChanged;

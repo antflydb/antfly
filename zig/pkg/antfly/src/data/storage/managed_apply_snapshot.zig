@@ -645,6 +645,13 @@ pub const Authority = struct {
         return .{ .scope = witness_scope, .key = try std.fmt.bufPrint(buf, "{s}/{x}", .{ owner, &id }), .revision = 1 };
     }
 
+    fn openWitness(self: Authority, a: Allocator, group: u64, index: u64, materialization: [16]u8, encoded: []const u8) !record.SecretBytes {
+        if (encoded.len > witness_limit) return error.SnapshotPayloadTooLarge;
+        var buffer: [144]u8 = undefined;
+        const expected = try self.witnessIdentity(&buffer, group, index, materialization);
+        return record.open(a, self.provider, expected, encoded);
+    }
+
     pub fn sealWitness(self: Authority, a: Allocator, io: std.Io, group: u64, index: u64, id: [16]u8, bytes: []const u8) ![]u8 {
         if (bytes.len == 0) return &.{};
         if (bytes.len > witness_limit) return error.SnapshotPayloadTooLarge;
@@ -787,14 +794,279 @@ pub const Authority = struct {
     }
 };
 
+/// Capture only range and control records from authenticated frames. An
+/// announced field size never causes an allocation before its bytes arrive.
+/// Clear superseded buffers as well as the final one, including on failure.
+const control_block_bytes = 64 * 1024;
+const ProjectionBuffer = struct {
+    alloc: Allocator,
+    bytes: []u8 = &.{},
+    used: usize = 0,
+    header_len: ?usize = null,
+    replay: bool = false,
+
+    fn append(self: *ProjectionBuffer, part: []const u8) !void {
+        if (self.replay) return;
+        const end = try std.math.add(usize, self.used, part.len);
+        if (self.header_len) |header| if (end - header > control_block_bytes) {
+            // Preserve just the range and empty entries. The first pass
+            // still parses the complete control list and the native length.
+            std.crypto.secureZero(u8, self.bytes[header..self.used]);
+            self.used = header;
+            self.replay = true;
+            return;
+        };
+        if (end > payload_limit) return error.SnapshotPayloadTooLarge;
+        if (end > self.bytes.len) {
+            const capacity = @min(payload_limit, @max(end, self.bytes.len *| 2, 1024));
+            // An in-place extension leaves no copy of the plaintext and
+            // avoids retaining every intermediate size in a bounded arena.
+            if (self.bytes.len != 0 and self.alloc.resize(self.bytes, capacity)) {
+                self.bytes.len = capacity;
+            } else {
+                const replacement = try self.alloc.alloc(u8, capacity);
+                @memcpy(replacement[0..self.used], self.bytes[0..self.used]);
+                self.clear();
+                self.bytes = replacement;
+            }
+        }
+        @memcpy(self.bytes[self.used..end], part);
+        self.used = end;
+    }
+
+    fn clear(self: *ProjectionBuffer) void {
+        std.crypto.secureZero(u8, self.bytes[0..self.used]);
+        self.alloc.free(self.bytes);
+    }
+};
+
+pub const NativeAdmission = union(enum) {
+    live,
+    retained: RetainedEvidence,
+    quepaxa: struct { witness: []const u8, term: u64 },
+};
+
+/// The transport owns the immutable ciphertext. Cache small projections and
+/// replay large control histories in whole-record blocks. A single additional
+/// frame serves both control replay and managed run footer lookahead.
+/// The Opener and FrameInput borrow fields of this object, so it stays pinned.
+pub const NativeInput = struct {
+    alloc: Allocator,
+    wire: std.Io.Reader,
+    opener: codec.Opener,
+    source: FrameInput,
+    projection: ProjectionBuffer,
+    payload_start: codec.Opener.BufferedPosition,
+    replay: ?codec.Opener.Replay,
+    controls: ?FrameInput,
+    block: ProjectionBuffer,
+    controls_end: usize,
+    state: shard_state.GroupStateSnapshotStream,
+    projection_summary: shard_state.ProjectionControls,
+    prefix: [native_snapshot.max_identity_prefix]u8,
+    prefix_len: usize,
+    size: u64,
+    expected: native_snapshot.Identity,
+    expected_digest: ?[32]u8,
+    managed: bool,
+    consumed: u64,
+    phase: enum { reading, verified, failed },
+
+    pub fn begin(a: Allocator, authority: Authority, group: u64, index: u64, wire: []const u8, admission: NativeAdmission) !*NativeInput {
+        if (wire.len > payload_limit) return error.SnapshotPayloadTooLarge;
+        if (admission == .retained) try admission.retained.requirePayload(index, wire);
+        const self = try a.create(NativeInput);
+        errdefer a.destroy(self);
+        self.alloc = a;
+        self.wire = .fixed(wire);
+        var name_buf: [96]u8 = undefined;
+        self.opener = try codec.Opener.initScoped(a, authority.provider, &self.wire, payloadIdentity(try authority.name(&name_buf, group, index)), wire.len);
+        errdefer self.opener.deinit(a);
+        if (self.opener.manifest.bytes.len != 16) return error.InvalidGroupStateSnapshot;
+        self.payload_start = try self.opener.bufferedPosition();
+        self.projection = .{ .alloc = a };
+        self.replay = null;
+        self.controls = null;
+        self.phase = .reading;
+        self.block = .{ .alloc = a };
+        errdefer self.releaseProjection();
+        self.source = .{ .frames = &self.opener, .capture = &self.projection };
+        const format = @import("../../replication/native_snapshot_delegate.zig");
+        if (!try self.source.matches(format.snapshot_magic.len, format.snapshot_magic)) return error.InvalidGroupStateSnapshot;
+        if (try self.source.int(u8) != format.native_version) return error.UnsupportedSnapshotFormat;
+        try self.source.skipBytes();
+        try self.source.skipBytes();
+        if (try self.source.int(u8) != 0) return error.InvalidGroupStateSnapshot;
+        self.projection.header_len = self.projection.used;
+        try self.source.skipEntries();
+        self.controls_end = @intCast(self.source.position);
+        self.size = try self.source.int(u64);
+        self.source.capture = null;
+        const total = try std.math.add(u64, self.source.position, self.size);
+        if (total > wire.len) return error.InvalidGroupStateSnapshot;
+        const prefix = self.projection.bytes[0..self.projection.used];
+        self.state = if (self.projection.replay)
+            try shard_state.GroupStateSnapshotStream.initNativeReplay(prefix, self.size, .{ .context = self, .refill = refillControls })
+        else
+            try shard_state.GroupStateSnapshotStream.initNativeProjection(prefix);
+        if (self.state.streamed_native_size != self.size) return error.InvalidGroupStateSnapshot;
+        self.projection_summary = try shard_state.inspectGroupStateSnapshotStream(a, group, self.state);
+        const version = self.projection_summary.protocol_version;
+        if (version < protocol.native_managed_snapshot_protocol_version) return error.UnsupportedSnapshotFormat;
+
+        errdefer std.crypto.secureZero(u8, &self.prefix);
+        const header = self.prefix[0..native_snapshot.header_size];
+        try self.source.read(header);
+        self.prefix_len = try native_snapshot.identityPrefixSize(header, self.size);
+        try self.source.read(self.prefix[header.len..self.prefix_len]);
+        self.expected = try native_snapshot.identityPrefix(self.prefix[0..self.prefix_len], self.size);
+        if (self.expected.group_id != group or self.expected.through_index != index) return error.InvalidSnapshot;
+        self.managed = std.mem.startsWith(u8, header, native_snapshot.managed_magic);
+        if (!self.managed and admission != .quepaxa) return error.UnsupportedSnapshotFormat;
+        if (self.managed and admission == .quepaxa and !protocol.supportsPortableSnapshotFloor(version))
+            return error.UnsupportedSnapshotFormat;
+
+        self.expected_digest = null;
+        if (admission != .live) {
+            const encoded, const term = switch (admission) {
+                .retained => |item| .{ item.retained.application_manifest, item.expected_term },
+                .quepaxa => |item| .{ item.witness, item.term },
+                .live => unreachable,
+            };
+            var clear = try authority.openWitness(a, group, index, self.opener.manifest.bytes[0..16].*, encoded);
+            defer clear.deinit(a);
+            const parsed = try std.json.parseFromSlice(native_snapshot.MaterializationWitness, a, clear.bytes, .{ .max_value_len = witness_limit });
+            defer parsed.deinit();
+            const witness = parsed.value;
+            try witness.requireFor(group, index, term, total);
+            if (witness.native_size != self.size or !std.meta.eql(witness.stream.identity, self.expected)) return error.InvalidSnapshot;
+            self.expected_digest = witness.stream.footer_digest;
+        }
+        self.consumed = 0;
+        return self;
+    }
+
+    fn releaseProjection(self: *NativeInput) void {
+        self.block.clear();
+        if (self.replay) |*cursor| cursor.deinit(self.alloc);
+        self.projection.clear();
+    }
+
+    fn restartReplay(self: *NativeInput, position: codec.Opener.BufferedPosition) !FrameInput {
+        self.controls = null;
+        if (self.replay) |*cursor| {
+            try cursor.restart(position);
+        } else self.replay = try position.replay(self.alloc);
+        return .{ .frames = &self.opener, .replay = &self.replay.? };
+    }
+
+    fn refillControls(ctx: *anyopaque, offset: usize) ![]const u8 {
+        const self: *NativeInput = @ptrCast(@alignCast(ctx));
+        if (self.phase == .failed or offset < self.projection.used or offset >= self.controls_end)
+            return error.InvalidGroupStateSnapshot;
+        errdefer self.phase = .failed;
+        if (self.controls == null or self.controls.?.position != offset) {
+            var reader = try self.restartReplay(self.payload_start);
+            try reader.discardExact(offset, .none);
+            self.controls = reader;
+        }
+        const reader = &self.controls.?;
+        std.crypto.secureZero(u8, self.block.bytes[0..self.block.used]);
+        self.block.used = 0;
+        reader.capture = &self.block;
+        defer reader.capture = null;
+        // Stop at record boundaries. A single large delta can exceed the
+        // target, but memory is independent of the number of receipts.
+        while (self.block.used < control_block_bytes) {
+            switch (try reader.int(u8)) {
+                0 => {
+                    if (reader.position != self.controls_end) return error.InvalidGroupStateSnapshot;
+                    break;
+                },
+                1 => {
+                    try reader.skipBytes();
+                    try reader.skipBytes();
+                    if (reader.position >= self.controls_end) return error.InvalidGroupStateSnapshot;
+                },
+                else => return error.InvalidGroupStateSnapshot,
+            }
+        }
+        return self.block.bytes[0..self.block.used];
+    }
+
+    /// Only the authenticated run footer is previewed. The caller also
+    /// consumes and compares the footer in the forward transcript.
+    pub fn peek(self: *NativeInput, offset: u64, dest: []u8, cancellation: local.storage_db_types.CancellationToken) !void {
+        if (self.phase != .reading) return error.InvalidSnapshot;
+        errdefer self.phase = .failed;
+        try cancellation.check();
+        const remaining = self.size - self.consumed;
+        if (offset > remaining or dest.len > remaining - offset or self.consumed < self.prefix_len)
+            return error.InvalidSnapshot;
+        const pending = self.source.pending;
+        if (offset <= pending.len and dest.len <= pending.len - offset) {
+            @memcpy(dest, pending[@intCast(offset)..][0..dest.len]);
+            return;
+        }
+        var reader = try self.restartReplay(try self.opener.bufferedPosition());
+        reader.pending = pending;
+        try reader.discardExact(offset, cancellation);
+        try reader.read(dest);
+    }
+
+    pub fn read(self: *NativeInput, dest: []u8) !void {
+        if (self.phase != .reading) return error.InvalidSnapshot;
+        errdefer self.phase = .failed;
+        if (dest.len > self.size - self.consumed) return error.InvalidSnapshot;
+        var copied: usize = 0;
+        if (self.consumed < self.prefix_len) {
+            const pos: usize = @intCast(self.consumed);
+            copied = @min(self.prefix_len - pos, dest.len);
+            @memcpy(dest[0..copied], self.prefix[pos..][0..copied]);
+        }
+        try self.source.read(dest[copied..]);
+        self.consumed += dest.len;
+    }
+
+    /// Called only after the native receiver has verified the inner footer.
+    /// A late failure must leave both candidate generations unpublished.
+    pub fn finish(self: *NativeInput, digest: [32]u8) !void {
+        if (self.phase != .reading) return error.InvalidSnapshot;
+        self.phase = .failed;
+        if (self.consumed != self.size) return error.InvalidSnapshot;
+        if (self.expected_digest) |expected| if (!std.mem.eql(u8, &digest, &expected)) return error.InvalidSnapshot;
+        try self.source.finish();
+        self.phase = .verified;
+    }
+
+    pub fn verifiedProjection(self: *const NativeInput) !shard_state.GroupStateSnapshotStream {
+        if (self.phase != .verified) return error.InvalidSnapshot;
+        return self.state;
+    }
+
+    pub fn deinit(self: *NativeInput) void {
+        const a = self.alloc;
+        std.crypto.secureZero(u8, &self.prefix);
+        self.releaseProjection();
+        self.opener.deinit(a);
+        a.destroy(self);
+    }
+};
+
 const FrameInput = struct {
     frames: *codec.Opener,
+    replay: ?*codec.Opener.Replay = null,
+    capture: ?*ProjectionBuffer = null,
     pending: []const u8 = &.{},
     position: u64 = 0,
 
     fn take(self: *FrameInput, n: usize) ![]const u8 {
-        if (self.pending.len == 0) self.pending = (try self.frames.nextFrame()) orelse return error.InvalidGroupStateSnapshot;
+        if (self.pending.len == 0) {
+            const frame = if (self.replay) |replay| try replay.nextFrame() else try self.frames.nextFrame();
+            self.pending = frame orelse return error.InvalidGroupStateSnapshot;
+        }
         const part = self.pending[0..@min(n, self.pending.len)];
+        if (self.capture) |out| try out.append(part);
         self.pending = self.pending[part.len..];
         self.position += part.len;
         return part;
@@ -828,6 +1100,14 @@ const FrameInput = struct {
             pos += bytes.len;
         }
         return result;
+    }
+
+    fn discardExact(self: *FrameInput, length: u64, cancellation: local.storage_db_types.CancellationToken) !void {
+        var left = length;
+        while (left != 0) {
+            try cancellation.check();
+            left -= (try self.take(@intCast(left))).len;
+        }
     }
 
     fn skipBytes(self: *FrameInput) !void {
@@ -989,9 +1269,8 @@ pub const BoundedWriter = struct {
     }
 };
 
-/// The current install ABI accepts a complete byte slice. Decrypt into one
-/// private allocation bounded by the received ciphertext and release it as
-/// soon as the staged install ends. No plaintext file is created.
+/// Logical snapshots and callers that need random access use a private
+/// slice. The native install path consumes authenticated frames directly.
 pub const Opened = struct {
     allocation: []u8,
     bytes: []u8,
@@ -1003,10 +1282,7 @@ pub const Opened = struct {
     /// A legacy native witness describes offsets in the decrypted logical
     /// snapshot. Require this exact verified materialization to recover it.
     pub fn openWitness(self: Opened, a: Allocator, encoded: []const u8) !record.SecretBytes {
-        if (encoded.len > witness_limit) return error.SnapshotPayloadTooLarge;
-        var buffer: [144]u8 = undefined;
-        const expected = try self.authority.witnessIdentity(&buffer, self.group_id, self.applied_index, self.materialization);
-        return record.open(a, self.authority.provider, expected, encoded);
+        return self.authority.openWitness(a, self.group_id, self.applied_index, self.materialization, encoded);
     }
 
     pub fn requireNativeIdentity(self: Opened, state: shard_state.GroupStateSnapshotStream) !void {
@@ -1015,38 +1291,6 @@ pub const Opened = struct {
             !std.mem.startsWith(u8, native, native_snapshot.managed_magic)) return error.UnsupportedSnapshotFormat;
         const actual = try native_snapshot.identity(native);
         if (actual.group_id != self.group_id or actual.through_index != self.applied_index) return error.InvalidSnapshot;
-    }
-
-    /// Check a retained writer receipt against the exact authenticated bytes and
-    /// the committed replica term before using its source materialization.
-    pub fn verifiedNativeWitness(self: Opened, a: Allocator, encoded: []const u8, committed_term: u64) !std.json.Parsed(native_snapshot.MaterializationWitness) {
-        return self.verifyNativeWitness(a, encoded, committed_term, .managed);
-    }
-
-    /// Both native variants require an encrypted witness tied to this cut.
-    pub fn verifyQuePaxaNativeWitness(self: Opened, a: Allocator, encoded: []const u8, committed_term: u64) !bool {
-        const state = try shard_state.GroupStateSnapshotStream.init(self.bytes);
-        const managed = std.mem.startsWith(u8, state.native_primary orelse return error.InvalidSnapshot, native_snapshot.managed_magic);
-        const verified = try self.verifyNativeWitness(a, encoded, committed_term, if (managed) .managed else .plaintext);
-        defer verified.deinit();
-        return managed;
-    }
-
-    fn verifyNativeWitness(self: Opened, a: Allocator, encoded: []const u8, committed_term: u64, format: enum { managed, plaintext }) !std.json.Parsed(native_snapshot.MaterializationWitness) {
-        var clear = try self.openWitness(a, encoded);
-        defer clear.deinit(a);
-        var parsed = try std.json.parseFromSlice(native_snapshot.MaterializationWitness, a, clear.bytes, .{ .max_value_len = witness_limit, .allocate = .alloc_always });
-        errdefer parsed.deinit();
-        const witness = parsed.value;
-        try witness.requireFor(self.group_id, self.applied_index, committed_term, self.bytes.len);
-        const state = try shard_state.GroupStateSnapshotStream.init(self.bytes);
-        const native = state.native_primary orelse return error.InvalidSnapshot;
-        if (std.mem.startsWith(u8, native, native_snapshot.managed_magic) != (format == .managed) or native.len != witness.native_size or
-            !std.meta.eql(try native_snapshot.identity(native), witness.stream.identity)) return error.InvalidSnapshot;
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(native[0 .. native.len - digest.len], &digest, .{});
-        if (!std.mem.eql(u8, &digest, &witness.stream.footer_digest) or !std.mem.eql(u8, &digest, native[native.len - digest.len ..])) return error.InvalidSnapshot;
-        return parsed;
     }
 
     pub fn deinit(self: *Opened, a: Allocator) void {

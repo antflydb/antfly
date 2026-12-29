@@ -355,6 +355,37 @@ def test_managed_generation_demands_independent_receipt(tmp_path, mounted, role)
 
 
 @pytest.mark.parametrize("mounted", [False, True])
+@pytest.mark.parametrize("copy", ["retained/primary.aflite", "retained.aflite"])
+def test_managed_primary_retained_copy_requires_own_receipt(tmp_path, mounted, copy):
+    retained = Retained(tmp_path)
+    retained.generation("ordinary", 5)
+    folder = retained.root / "managed-tables/group-73"
+    folder.mkdir(parents=True)
+    primary = folder / "primary.aflite"
+    data = b"managed primary"
+    digest = hashlib.sha256(data).hexdigest()
+    primary.write_bytes(data)
+    retained.register(primary, MANAGED_PRIMARY_FORMAT, digest, {})
+    retained.verify(mounted)
+
+    # The serving receipt cannot cover a second path even if the bytes
+    # still match. The next rotation can change either file independently.
+    predecessor = folder / copy
+    predecessor.parent.mkdir(exist_ok=True)
+    predecessor.write_bytes(data)
+    with pytest.raises(ValueError, match="unverified_managed_primary"):
+        retained.verify(mounted)
+    item = retained.register(predecessor, MANAGED_PRIMARY_FORMAT, digest, {})
+    receipt = retained.rows[item["ref"]]
+    for status in ("destruction_confirmed", "unverified", "pending", None):
+        receipt["status"] = status
+        with pytest.raises(ValueError, match="unverified_managed_primary"):
+            retained.verify(mounted)
+    receipt["status"] = "requires_key"
+    retained.verify(mounted)
+
+
+@pytest.mark.parametrize("mounted", [False, True])
 @pytest.mark.parametrize(
     "fault,reason",
     [

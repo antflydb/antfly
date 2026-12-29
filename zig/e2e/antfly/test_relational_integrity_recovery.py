@@ -1525,6 +1525,117 @@ def test_initial_partial_fk_builds_parent_support_before_publishing(
         )
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param(
+            {
+                "backend": "raft",
+                "auth_enabled": True,
+                "protect_primary": True,
+                "protect_raft_transfer": True,
+                "protect_raft_wal": True,
+                "owner_volume": True,
+            },
+            id="raft",
+        ),
+        backups._quepaxa_backend(
+            auth_enabled=True,
+            protect_quepaxa_replica=True,
+            owner_volume=True,
+        ),
+    ],
+    indirect=True,
+)
+def test_encrypted_unique_index_reads_cold_owners_from_metadata(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table, index = "cold_owners", "cold_owners_serial_idx"
+    schema = _schema()
+    row = schema["document_schemas"]["row"]["schema"]
+    row["properties"]["serial_number"] = {"type": "integer"}
+    row["required"].append("serial_number")
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        base = cluster.data_api_urls[0]
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 3, "schema": schema}
+        )
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table), timeout_s=90
+        )
+        assert topology, cluster.debug_logs()
+        assert backups._wait_for_constraints_enforced(session, base, table)
+        backups._seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {
+                prefix: {"id": n, "serial_number": n + 100}
+                for n, prefix in enumerate(("0:row", "8:row", "z:row"), 1)
+            },
+        )
+
+        def verify_owners():
+            ring = cluster.process_env[
+                f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"
+            ]
+            for node in cluster.data_node_ids:
+                root = cluster.root / f"data-{node}-replicas"
+                identity = (root / "root_identity.checkpoint").read_bytes()
+                for group in topology[1]:
+                    primary, _ = backups._table_directory_stores(
+                        root, group, identity, cluster.backend
+                    )
+                    backups._verify_directory_key(
+                        cluster.cli_binary, *primary, ring, expected_id="test"
+                    )
+
+        # Restore every voter before admitting an index decoder. Only the
+        # encrypted data replicas can answer the prepare cut's owner reads.
+        cluster.restart_cold_majority(metadata=True, voters=(0, 1, 2))
+        cluster.restart_cold_majority(
+            metadata=False, voters=(0, 1, 2), inspect_stopped=verify_owners
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table) == topology, timeout_s=90
+        ), cluster.debug_logs()
+        origin = (
+            cluster.metadata_leader_public_url()
+            if cluster.backend == "raft"
+            else cluster.metadata_public_urls[0]
+        )
+        ddl = execute_distributed_sql(
+            cluster,
+            session,
+            origin,
+            f"CREATE UNIQUE INDEX {index} ON {table} (serial_number)",
+            timeout_s=60,
+        )
+        assert backups._wait_for_relational_index_publication(
+            session,
+            base,
+            table,
+            index,
+            ("serial_number",),
+            ddl["ddl_receipt"],
+            cluster=cluster,
+        )
+        # A distinct primary key must collide with an existing row only
+        # through the newly backfilled index.
+        backups._assert_constraint_rejected(
+            cluster,
+            session,
+            table,
+            {"z:duplicate": {"id": 4, "serial_number": 101}},
+            "UniqueConstraintViolation",
+        )
+        for node in range(1, 4):
+            root = cluster.root / f"metadata-{node}-replicas"
+            assert root.is_dir() and not list(root.glob("group-*/table-db"))
+
+
 @backups._replication_backends(auth_enabled=True)
 @pytest.mark.parametrize("creation", ["identity", "definition_copy"])
 def test_initial_fk_publishes_sql_identity_counter(

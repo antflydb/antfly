@@ -22,6 +22,7 @@ const Context = local.api_operation.RequestContext;
 const plan = @import("../metadata/managed_checkpoint_plan.zig");
 const journal = @import("../metadata/managed_checkpoint_journal.zig");
 const change = @import("../metadata/managed_checkpoint_change.zig");
+const ArchiveDependencies = @import("../metadata/managed_checkpoint_client.zig").ArchiveDependencies;
 const successor = @import("../metadata/managed_checkpoint_successor.zig");
 const cohort = @import("../metadata/managed_replica_cohort.zig");
 const Source = @import("managed_checkpoint_http.zig").Source;
@@ -34,7 +35,7 @@ const usage =
     \\Owner sends one local action with ANTFLY_API_KEY. Verify state before retrying.
     \\
     \\Local actions are enroll, preview, pause, resume and refresh.
-    \\Remote actions are start, confirm_slot, collect, publish, verify and retry.
+    \\Remote actions are start, confirm_slot, collect, publish, verify, retry and supersede.
     \\Remote actions require --url and ANTFLY_API_KEY. HTTPS requires hybrid TLS.
     \\ANTFLY_TLS_CA_FILE may name an absolute CA bundle.
     \\
@@ -46,7 +47,12 @@ const usage =
     \\changes. Confirm each installed file and approval with confirm_slot.
     \\Preview, retry and verify also accept {"binding": ..., "generation": N}.
     \\Use retry for a pending command. Verify only observes a committed archive.
+    \\After an election, supersede a pinned collect or publish with the new
+    \\leader's current and ballot at the exact journal generation. Confirm all
+    \\installed slots again, collect the new ballot and obtain fresh approvals.
     \\A successful publication or verification does not authorize key retirement.
+    \\Keep verify's archive_dependencies for every retained source and converted
+    \\manifest. Offline preview supplies the operator journal envelope only.
     \\Keep the journal directory and its reported key dependency in recovery inventory.
     \\Quiesce the operator, run preview and pass --checkpoint-journal <directory>
     \\<stable-owner> <preview.json> to scripts/collect_raft_snapshot_inventory.py.
@@ -65,11 +71,12 @@ const Action = enum {
     @"resume",
     refresh,
     retry,
+    supersede,
 
     fn remote(self: Action) bool {
         return switch (self) {
             .enroll, .preview, .pause, .@"resume", .refresh => false,
-            .start, .confirm_slot, .collect, .publish, .verify, .retry => true,
+            .start, .confirm_slot, .collect, .publish, .verify, .retry, .supersede => true,
         };
     }
 
@@ -127,7 +134,7 @@ const Input = struct {
             (self.binding != null and !action.acceptsBinding()) or
             (self.generation == null) != (action == .enroll) or self.generation == 0 or
             (self.source_manifest != null) != (action == .start) or
-            (self.ballot != null) != (action == .collect)) return error.InvalidArguments;
+            (self.ballot != null) != (action == .collect or action == .supersede)) return error.InvalidArguments;
         if (self.source_manifest) |bytes| {
             if (bytes.len == 0 or bytes.len > change.max_manifest) return error.InvalidCheckpointActivation;
         }
@@ -144,10 +151,12 @@ const Report = struct {
     generation: ?u64 = null,
     next: ?plan.Preview = null,
     confirmed: ?change.Progress = null,
+    archive_dependencies: ?ArchiveDependencies = null,
     failure: ?[]const u8 = null,
 
     fn deinit(self: *Report, a: A) void {
         if (self.journal) |*directory| directory.deinit(a);
+        if (self.archive_dependencies) |entries| entries.deinit(a);
         self.* = .{};
     }
 
@@ -271,6 +280,13 @@ fn drive(a: A, context: Context, source: anytype, options: Options, input: *cons
         return err;
     };
     report.record(result.next);
+    if (options.action == .verify) {
+        const confirmed = result.confirmed orelse return error.IncompleteCheckpointActivation;
+        const entries = try ArchiveDependencies.collect(source, a, context, &confirmed);
+        errdefer entries.deinit(a);
+        if (!std.meta.eql(result.next, try binding.preview(store.journal()))) return error.CheckpointActivationChanged;
+        report.archive_dependencies = entries;
+    }
     report.confirmed = result.confirmed;
 }
 
@@ -287,6 +303,12 @@ fn advance(a: A, context: Context, source: anytype, action: Action, input: *cons
             .install, .approve, .verify => return error.InvalidCheckpointActivation,
         }
     }
+    if (action == .supersede) {
+        if (before.pending_command == null or (before.phase != .collect and before.phase != .publish))
+            return error.IncompleteCheckpointActivation;
+        if (input.generation.? != before.generation) return error.CheckpointActivationChanged;
+        return store.supersede(source, a, context, before, controller orelse return error.InvalidArguments, input.ballot.?);
+    }
     if (before.pending_command != null) return error.MetadataMutationOutcomeUnknown;
     if (action == .verify) {
         if (before.phase != .verify) return error.IncompleteCheckpointActivation;
@@ -302,7 +324,7 @@ fn advance(a: A, context: Context, source: anytype, action: Action, input: *cons
         .confirm_slot => .confirm_slot,
         .collect => .{ .collect = input.ballot.? },
         .publish => .publish,
-        .enroll, .preview, .retry, .verify => unreachable,
+        .enroll, .preview, .retry, .verify, .supersede => unreachable,
     };
     if (!action.remote()) return active.advanceAt(source, a, context, store.journal(), before, step);
     var turn = try store.begin(source, a, context, active);
@@ -347,11 +369,14 @@ test "managed checkpoint activation operator accepts only typed administrative a
     try t.expectError(error.InvalidArguments, Options.parse("verify", &missing));
     var valid: Args = .{ .values = &remote };
     try t.expectEqual(.confirm_slot, (try Options.parse("confirm_slot", &valid)).action);
+    var election: Args = .{ .values = &remote };
+    try t.expectEqual(.supersede, (try Options.parse("supersede", &election)).action);
     var cold: Input = .{ .binding = .{ .ref = .{ .data_group = 37, .operation = @splat(3) }, .voters = 3 }, .generation = 1 };
     try cold.validate(.preview);
     try cold.validate(.retry);
     try cold.validate(.verify);
     try t.expectError(error.InvalidArguments, cold.validate(.publish));
+    try t.expectError(error.InvalidArguments, cold.validate(.supersede));
     cold.source_manifest = "unexpected";
     try t.expectError(error.InvalidArguments, cold.validate(.retry));
     cold.source_manifest = null;
@@ -377,7 +402,27 @@ pub const testing = if (@import("builtin").is_test) struct {
 
     // The CI storage contract has the ordinary directory verifiers. The
     // packaged binary additionally performs a second, independent preview.
-    fn auditJournal(path: []const u8, owner: []const u8, keyring: []const u8, report: *const Report) !void {
+    fn auditJournal(path: []const u8, owner: []const u8, keyring: []const u8, report: *const Report, verified: *const Report) !void {
+        try t.expect(report.archive_dependencies == null);
+        try t.expectEqual(report.next, verified.next);
+        try t.expectEqual(@as(usize, 1), verified.archive_dependencies.?.pages.len);
+        const online = try std.json.Stringify.valueAlloc(t.allocator, verified.*, .{});
+        defer t.allocator.free(online);
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, online, .{});
+        defer parsed.deinit();
+        const row = parsed.value.object.get("archive_dependencies").?.array.items[0].object;
+        try t.expect(row.get("previous_checksum").? == .null);
+        for ([_][]const u8{ "source", "converted" }, [_][]const u8{ "k", "k-next" }, [_][]const u8{ "/group-37/index-1/term-8/donor-1", "/group-37/index-6/term-9/donor-2" }) |part, id, suffix| {
+            const key = row.get(part).?.object.get("key_dependency").?.object;
+            try t.expectEqualStrings("raft_manifest", key.get("role").?.string);
+            try t.expectEqualStrings("antfly/data-raft/cohort-checkpoint/v1", key.get("scope").?.string);
+            try t.expect(std.mem.endsWith(u8, key.get("member").?.string, suffix));
+            try t.expectEqual(@as(i64, 1), key.get("revision").?.integer);
+            try t.expectEqualStrings(id, key.get("key_reference").?.string);
+            try t.expect(key.get("key_version").? == .null);
+            try t.expectEqualStrings("aes256-gcm", key.get("cipher").?.string);
+            try t.expectEqualStrings("cold_reopen_and_read", key.get("recovery").?.string);
+        }
         const env = @import("antfly_platform").env;
         const packaged = env.getenvSlice("ANTFLY_RETAINED_TEST_CLI");
         const cli = packaged orelse env.getenvSlice("ANTFLY_STORAGE_CONTRACT_BIN") orelse return;
@@ -390,7 +435,7 @@ pub const testing = if (@import("builtin").is_test) struct {
         const receipt = try std.json.Stringify.valueAlloc(t.allocator, report.*, .{});
         defer t.allocator.free(receipt);
         const result = try std.process.run(t.allocator, t.io, .{
-            .argv = &.{ python, "-E", "-B", driver, cli, path, owner, keyring, receipt, if (packaged != null) "packaged" else "contract" },
+            .argv = &.{ python, "-E", "-B", driver, cli, path, owner, keyring, receipt, if (packaged != null) "packaged" else "contract", online },
             .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } },
         });
         defer t.allocator.free(result.stdout);
@@ -399,6 +444,99 @@ pub const testing = if (@import("builtin").is_test) struct {
             std.debug.print("checkpoint journal retirement failed: {s}\n", .{result.stderr});
         try t.expect(result.term == .exited and result.term.exited == 0);
         try t.expectEqualStrings("verified stopped checkpoint journal", std.mem.trimEnd(u8, result.stdout, "\r\n"));
+    }
+
+    const Election = enum { collect, publish, published };
+
+    fn exerciseElection(a: A, base: anytype, commit: @import("../metadata/managed_successor_archive.zig").Commit, keys: local.common_directory_key.Managed, path: []const u8, election: Election) !void {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const context: Context = .{ .setting_admin = true };
+        var owner: plan.testing.Owner(@TypeOf(base)) = .{
+            .a = arena.allocator(),
+            .base = base,
+            .current = commit.current,
+            .revision = commit.published.revision,
+        };
+        const controller = try plan.Controller.init(a, commit.current);
+        const prior: change.Ballot = .{ .decision = commit.decision, .converted_manifest = commit.converted_manifest };
+        const pinned = blk: {
+            const store = try journal.Store.open(a, context, path, keys, &controller, .create);
+            defer store.close();
+            const log = store.journal();
+            _ = try controller.advance(&owner, a, context, log, .{ .start = commit.source_manifest });
+            for (commit.installations) |*candidate|
+                _ = try controller.advance(&owner, a, context, log, .{ .install = candidate });
+            if (election != .collect) {
+                _ = try controller.advance(&owner, a, context, log, .{ .collect = prior });
+                for (commit.approvals) |*proof|
+                    _ = try controller.advance(&owner, a, context, log, .{ .approve = proof });
+            }
+            const step: plan.Step = if (election == .collect) .{ .collect = prior } else .publish;
+            owner.before_apply = error.CheckpointActivationChanged;
+            try t.expectError(error.CheckpointActivationChanged, controller.advance(&owner, a, context, log, step));
+            try t.expect((try controller.preview(log)).pending_command == null);
+            owner.before_apply = if (election == .published) null else error.CheckpointLeaderUnavailable;
+            if (election == .published) owner.lose = 2;
+            try t.expectError(error.MetadataMutationOutcomeUnknown, controller.advance(&owner, a, context, log, step));
+            owner.before_apply = null;
+            break :blk try controller.preview(log);
+        };
+        const digest = pinned.pending_command.?;
+        var out: Report = .{};
+        defer out.deinit(a);
+        var input: Input = .{ .current = commit.current, .generation = pinned.generation, .ballot = prior };
+        const calls = owner.calls;
+        try t.expectError(error.CheckpointActivationChanged, invoke(a, &owner, keys, path, .supersede, input, &out));
+        const elected = try successor.plan(a, commit.current, commit.current.voters[1].node, commit.decision.cut.leader_term + 1);
+        input.ballot.?.decision = elected;
+        input.generation = pinned.generation - 1;
+        try t.expectError(error.CheckpointActivationChanged, invoke(a, &owner, keys, path, .supersede, input, &out));
+        try t.expectEqual(calls, owner.calls);
+        try t.expectEqual(digest, out.next.?.pending_command.?);
+        input.generation = out.generation;
+        if (election == .published) {
+            // The old publication won the metadata race. Only its exact
+            // archive may answer. The new ballot cannot consume the pin.
+            try t.expectError(error.CheckpointActivationChanged, invoke(a, &owner, keys, path, .supersede, input, &out));
+            try t.expectEqual(digest, out.next.?.pending_command.?);
+            try invoke(a, &owner, keys, path, .retry, .{ .generation = out.generation, .binding = controller.binding() }, &out);
+            try t.expectEqual(commit.published, out.confirmed.?.published.?);
+            try t.expectEqual(1, owner.publications);
+            return;
+        }
+        // The new ballot won, but its acknowledgments and subsequent
+        // observations were lost or stale. Keep the original outbox.
+        owner.lose = 2;
+        try t.expectError(error.MetadataMutationOutcomeUnknown, invoke(a, &owner, keys, path, .supersede, input, &out));
+        try t.expectEqual(digest, out.next.?.pending_command.?);
+        try t.expectError(error.MetadataMutationOutcomeUnknown, invoke(a, &owner, keys, path, .retry, .{ .generation = out.generation, .binding = controller.binding() }, &out));
+        try t.expectEqual(digest, out.next.?.pending_command.?);
+        input.generation = out.generation;
+        owner.collection_reply = .wrong_digest;
+        try t.expectError(error.CheckpointActivationChanged, invoke(a, &owner, keys, path, .supersede, input, &out));
+        try t.expectEqual(digest, out.next.?.pending_command.?);
+        input.generation = out.generation;
+        owner.collection_reply = .stale_revision;
+        try t.expectError(error.MetadataMutationOutcomeUnknown, invoke(a, &owner, keys, path, .supersede, input, &out));
+        try t.expectEqual(digest, out.next.?.pending_command.?);
+        owner.collection_reply = .valid;
+        input.generation = out.generation;
+        try invoke(a, &owner, keys, path, .supersede, input, &out);
+        try t.expect(out.next.?.phase == .install and out.next.?.slot.? == 1);
+        try t.expect(out.next.?.pending_command == null and out.confirmed.?.published == null);
+        try t.expectEqual(elected, out.confirmed.?.decision.?);
+        const resumed = try journal.Store.reopen(a, context, path, keys, controller.binding(), out.generation.?);
+        defer resumed.close();
+        const resumed_log = resumed.journal();
+        for (commit.installations) |*candidate| {
+            const slot = try controller.advance(&owner, a, context, resumed_log, .confirm_slot);
+            try t.expectEqual(candidate.recipient(), slot.confirmed.?.receipt.?.recipient);
+        }
+        _ = try controller.advance(&owner, a, context, resumed_log, .{ .collect = input.ballot.? });
+        try t.expectError(error.SignatureVerificationFailed, controller.advance(&owner, a, context, resumed_log, .{ .approve = &commit.approvals[0] }));
+        try t.expect((try controller.preview(resumed_log)).phase == .approve);
+        try t.expectEqual(0, owner.publications);
     }
 
     pub fn exercise(a: A, base: anytype, commit: @import("../metadata/managed_successor_archive.zig").Commit) !void {
@@ -422,6 +560,10 @@ pub const testing = if (@import("builtin").is_test) struct {
             .provider = before.provider(),
             .required_wal_cipher = .aes256_gcm,
         };
+        for (std.enums.values(Election)) |election| {
+            const directory = try std.fs.path.join(scratch, &.{ root, @tagName(election) });
+            try exerciseElection(a, base, commit, keys, directory, election);
+        }
         const context: Context = .{ .setting_admin = true };
         var owner: plan.testing.Owner(@TypeOf(base)) = .{
             .a = scratch,
@@ -494,19 +636,21 @@ pub const testing = if (@import("builtin").is_test) struct {
         try invoke(a, &owner, keys, path, .publish, input, &out);
         const checksum = out.confirmed.?.checksum.?;
         cold.generation = out.generation;
-        try invoke(a, &owner, keys, path, .verify, cold, &out);
+        var verified: Report = .{};
+        defer verified.deinit(a);
+        try invoke(a, &owner, keys, path, .verify, cold, &verified);
         try t.expectEqual(1, owner.publications);
-        try t.expectEqual(commit.published, out.confirmed.?.published.?);
-        try t.expectEqual(checksum, out.confirmed.?.checksum.?);
+        try t.expectEqual(commit.published, verified.confirmed.?.published.?);
+        try t.expectEqual(checksum, verified.confirmed.?.checksum.?);
 
         // Both audits run with all journal handles closed. The same
         // independently retained cursor must recover with just the new key.
-        const published = out.next.?;
+        const published = verified.next.?;
         cold.generation = published.generation;
         try invoke(a, &owner, keys, path, .preview, cold, &out);
         try t.expectEqual(published, out.next.?);
         try t.expectEqualStrings("journal-before", out.journal.?.dependency.key_id);
-        try auditJournal(path, keys.owner, before_path, &out);
+        try auditJournal(path, keys.owner, before_path, &out, &verified);
         const store_id = out.journal.?.store_id;
         try tmp.dir.writeFile(t.io, .{ .sub_path = "after.json", .data =
             \\{"active":"journal-after","keys":[{"id":"journal-after","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
@@ -521,6 +665,7 @@ pub const testing = if (@import("builtin").is_test) struct {
         try t.expectEqual(published, out.next.?);
         try t.expectEqual(store_id, out.journal.?.store_id);
         try t.expectEqualStrings("journal-after", out.journal.?.dependency.key_id);
-        try auditJournal(path, keys.owner, after_path, &out);
+        try invoke(a, &owner, replacement, path, .verify, cold, &verified);
+        try auditJournal(path, keys.owner, after_path, &out, &verified);
     }
 } else struct {};

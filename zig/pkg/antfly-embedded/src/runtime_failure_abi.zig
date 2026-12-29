@@ -16,8 +16,8 @@
 //! Canonical failure contract shared by every internal compiled runtime ABI.
 //! Keep this module free of storage, inference, and control-runtime imports.
 
-// Snapshot rejection identities require matching provider and consumer decoders.
-pub const abi_version: u32 = 98;
+// Includes managed checkpoint and distributed statement rejections.
+pub const abi_version: u32 = 99;
 
 /// Stable semantic identities used for control flow across compiled runtime
 /// boundaries. Values are append-only. Distinct expected domain failures must
@@ -1164,17 +1164,20 @@ pub const Status = enum(u32) {
     invalid_dependency_state = 1209,
     unknown_context_source_table = 1210,
     unsupported_context_predicate = 1211,
-    missing_timeline_baseline = 1212,
-    incompatible_timeline = 1213,
-    invalid_timeline_owner = 1214,
-    invalid_timeline_position = 1215,
-    invalid_timeline_record = 1216,
-    invalid_timeline_baseline = 1217,
-    capacity_unavailable = 1218,
-    timeline_version_conflict = 1219,
-    timeline_artifact_epoch_changed = 1220,
-    timeline_artifact_scope_changed = 1221,
-    timeline_artifact_invalid_command = 1222,
+    invalid_protected_field_policy = 1212,
+    invalid_replica_state = 1213,
+    invalid_encrypted_backup = 1214,
+    missing_timeline_baseline = 1215,
+    incompatible_timeline = 1216,
+    invalid_timeline_owner = 1217,
+    invalid_timeline_position = 1218,
+    invalid_timeline_record = 1219,
+    invalid_timeline_baseline = 1220,
+    capacity_unavailable = 1221,
+    timeline_version_conflict = 1222,
+    timeline_artifact_epoch_changed = 1223,
+    timeline_artifact_scope_changed = 1224,
+    timeline_artifact_invalid_command = 1225,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.
@@ -1296,6 +1299,6 @@ test "reader and timeline failure identifiers remain disjoint" {
     try @import("std").testing.expectEqual(@as(u32, 1158), @backingInt(Status.read_request_timeout));
     try @import("std").testing.expectEqual(@as(u32, 1161), @backingInt(Status.inference_capacity_unavailable));
     const testing = @import("std").testing;
-    try testing.expectEqual(@as(u32, 1212), @backingInt(Status.missing_timeline_baseline));
-    try testing.expectEqual(@as(u32, 1217), @backingInt(Status.invalid_timeline_baseline));
+    try testing.expectEqual(@as(u32, 1215), @backingInt(Status.missing_timeline_baseline));
+    try testing.expectEqual(@as(u32, 1220), @backingInt(Status.invalid_timeline_baseline));
 }

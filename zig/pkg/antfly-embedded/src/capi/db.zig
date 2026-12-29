@@ -3536,6 +3536,7 @@ pub const LiteResolvedOpenOptions = struct {
     // The provider is borrowed for initial admission only. Runtime generations
     // authenticate their own descriptors using the owner's mounted file key.
     file_key_provider: ?lite_backend.native.FileKeyProvider = null,
+    file_keyring_path: ?[]const u8 = null,
     directory_keys: ?@import("directory_keys.zig").Options = null,
     mounted_file_key: ?*const lite_backend.native.FileKey = null,
     redo_recovery_base: ?lite_backend.native.RedoRecoveryCursor = null,
@@ -4151,6 +4152,216 @@ pub fn antfly_db_open_with_keyring(path: ?[*:0]const u8, owner: ?[*:0]const u8, 
     return openGenericHandle(db_path, resolved, false, out);
 }
 
+test "capi directory keyring and Lite connections protect mounted inputs during AFB replacement" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(parent);
+    const dbfile = try std.fmt.allocPrintSentinel(a, "{s}/live.aflite", .{parent}, 0);
+    defer a.free(dbfile);
+    const alias = try std.fmt.allocPrintSentinel(a, "{s}/alias.afb", .{parent}, 0);
+    defer a.free(alias);
+    const directory = try std.fmt.allocPrintSentinel(a, "{s}/dir", .{parent}, 0);
+    defer a.free(directory);
+    const ring = try std.fmt.allocPrintSentinel(a, "{s}/keys.afb", .{parent}, 0);
+    defer a.free(ring);
+    const other = try std.fmt.allocPrintSentinel(a, "{s}/peer.afb", .{parent}, 0);
+    defer a.free(other);
+    const data =
+        \\{"active":"test","keys":[{"id":"test","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    ;
+    for ([_][]const u8{ ring, other }) |path| try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+    var handle: ?*anyopaque = null;
+    {
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_lite_create_with_keyring(dbfile, ring, null, &handle));
+        defer antfly_db_close(handle);
+        try tmp.dir.symLink(io, "live.aflite", "alias.afb", .{});
+        try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_backup_file(handle, alias, .fromSlice("")));
+        try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_backup_file(handle, ring, .fromSlice("")));
+        var second: ?*anyopaque = null;
+        const caller_path = try a.dupeSentinel(u8, other, 0);
+        defer a.free(caller_path);
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_lite_open_with_keyring(dbfile, caller_path, null, &second));
+        defer antfly_db_close(second);
+        @memset(caller_path, 'x');
+        try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_backup_file(second, other, .fromSlice("")));
+        try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_backup_file(second, ring, .fromSlice("")));
+        try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_backup_file(handle, other, .fromSlice("")));
+    }
+    {
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(directory, "directory", ring, null, &handle));
+        defer antfly_db_close(handle);
+        try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_backup_file(handle, ring, .fromSlice("")));
+    }
+    for ([_][:0]const u8{ ring, other }) |path| {
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_lite_open_with_keyring(dbfile, path, null, &handle));
+        defer antfly_db_close(handle);
+    }
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, (try tmp.dir.statFile(io, "alias.afb", .{ .follow_symlinks = false })).kind);
+}
+
+test "capi directory keyring streams a pinned AFB into an empty mounted owner" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(parent);
+    const source = try std.fmt.allocPrintSentinel(a, "{s}/source", .{parent}, 0);
+    defer a.free(source);
+    const dest = try std.fmt.allocPrintSentinel(a, "{s}/dest", .{parent}, 0);
+    defer a.free(dest);
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/source.afb", .{parent}, 0);
+    defer a.free(path);
+    const ring = try std.fmt.allocPrintSentinel(a, "{s}/keys", .{parent}, 0);
+    defer a.free(ring);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys", .data =
+        \\{"active":"stream","keys":[{"id":"stream","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    {
+        var src: ?*anyopaque = null;
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(source, "source", ring, null, &src));
+        defer antfly_db_close(src);
+        const writes = [_]capi.WriteIntent{.{ .key = .fromSlice("key"), .value = .fromSlice("{\"note\":\"seed\"}") }};
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_batch(src, &writes, 1, null, 0, 1, 0));
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_backup_file(src, path, .fromSlice("")));
+    }
+    const bytes = try tmp.dir.readFileAlloc(io, "source.afb", a, .limited(1 << 20));
+    defer a.free(bytes);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    const pin = std.fmt.bytesToHex(digest, .upper);
+    var target: ?*anyopaque = null;
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(dest, "target", ring, null, &target));
+    defer antfly_db_close(target);
+    try tmp.dir.createDirPath(io, "dest/backups");
+    try tmp.dir.rename("source.afb", tmp.dir, "dest/backups/input.afb", io);
+    const nested = try std.fmt.allocPrintSentinel(a, "{s}/source/../dest/backups/input.afb", .{parent}, 0);
+    defer a.free(nested);
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_import_backup_file(target, nested, .fromSlice(&pin)));
+    if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        try tmp.dir.symLink(io, "dest/backups", "alias", .{ .is_directory = true });
+        const alias = try std.fmt.allocPrintSentinel(a, "{s}/alias/input.afb", .{parent}, 0);
+        defer a.free(alias);
+        try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_import_backup_file(target, alias, .fromSlice("")));
+    }
+    const preserved = try tmp.dir.readFileAlloc(io, "dest/backups/input.afb", a, .limited(1 << 20));
+    defer a.free(preserved);
+    try std.testing.expectEqualSlices(u8, bytes, preserved);
+    try tmp.dir.rename("dest/backups/input.afb", tmp.dir, "source.afb", io);
+    if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        // The file survives, but its supplied path passes through a link
+        // that retiring the previous directory would remove.
+        try tmp.dir.symLink(io, "..", "dest/external", .{ .is_directory = true });
+        const via_dest = try std.fmt.allocPrintSentinel(a, "{s}/dest/external/source.afb", .{parent}, 0);
+        defer a.free(via_dest);
+        try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_import_backup_file(target, via_dest, .fromSlice(&pin)));
+        // Both alias and its final target live outside dest. The link in
+        // between them would disappear with the previous generation.
+        try tmp.dir.symLink(io, "dest/external", "outside", .{ .is_directory = true });
+        const hidden = try std.fmt.allocPrintSentinel(a, "{s}/outside/source.afb", .{parent}, 0);
+        defer a.free(hidden);
+        try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_import_backup_file(target, hidden, .fromSlice(&pin)));
+        try tmp.dir.deleteFile(io, "outside");
+        try tmp.dir.deleteFile(io, "dest/external");
+    }
+    var wrong = pin;
+    wrong[0] = if (pin[0] == '0') '1' else '0';
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_import_backup_file(target, path, .{ .ptr = null, .len = 64 }));
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_import_backup_file(target, path, .fromSlice(&wrong)));
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_import_backup_file(target, path, .fromSlice(&pin)));
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_import_backup_file(target, path, .fromSlice("")));
+    antfly_db_close(target);
+    target = null;
+    const readonly = capi.OpenOptions{ .storage_kind = capi.storage_kind_directory, .open_mode = capi.open_mode_readonly };
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(dest, "target", ring, &readonly, &target));
+    var value: capi.Buffer = .{};
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_lookup_json(target, .fromSlice("key"), &value));
+    defer antfly_buffer_free(&value);
+    try std.testing.expect(std.mem.indexOf(u8, value.ptr.?[0..value.len], "seed") != null);
+}
+
+test "capi directory keyring preserves a nested AFE, archive keyring and mounted keyring on import" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(parent);
+    const dest = try std.fmt.allocPrintSentinel(a, "{s}/dest", .{parent}, 0);
+    defer a.free(dest);
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/dest.afe", .{parent}, 0);
+    defer a.free(path);
+    const nested = try std.fmt.allocPrintSentinel(a, "{s}/dest/input.afe", .{parent}, 0);
+    defer a.free(nested);
+    const ring = try std.fmt.allocPrintSentinel(a, "{s}/keys", .{parent}, 0);
+    defer a.free(ring);
+    const nested_ring = try std.fmt.allocPrintSentinel(a, "{s}/dest/keys", .{parent}, 0);
+    defer a.free(nested_ring);
+    const keys =
+        \\{"active":"stream","keys":[{"id":"stream","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys", .data = keys });
+    var target: ?*anyopaque = null;
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(dest, "target", ring, null, &target));
+    defer antfly_db_close(target);
+    var backup: capi.Buffer = .{};
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_backup(target, &backup));
+    defer antfly_buffer_free(&backup);
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_backup_encrypted_file(target, nested, ring, .fromSlice("")));
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_import_encrypted_file(target, nested, ring, null));
+    try tmp.dir.rename("dest/input.afe", tmp.dir, "dest.afe", io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "dest/keys", .data = keys });
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_import_encrypted_file(target, path, nested_ring, null));
+    antfly_db_close(target);
+    target = null;
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(dest, "target", nested_ring, null, &target));
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_import_backup(target, .{ .ptr = backup.ptr, .len = backup.len }));
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_import_encrypted_file(target, path, ring, null));
+    antfly_db_close(target);
+    target = null;
+    const preserved = try tmp.dir.readFileAlloc(io, "dest/keys", a, .limited(1024));
+    defer a.free(preserved);
+    try std.testing.expectEqualStrings(keys, preserved);
+    try tmp.dir.deleteFile(io, "dest/keys");
+    const projection = try std.fmt.allocPrintSentinel(a, "{s}/projected/keys", .{parent}, 0);
+    defer a.free(projection);
+    const use_links = builtin.os.tag == .linux or builtin.os.tag == .macos;
+    if (use_links) {
+        const hidden = try std.fmt.allocPrintSentinel(a, "{s}/alias", .{parent}, 0);
+        defer a.free(hidden);
+        try tmp.dir.symLink(io, "../keys", "dest/keys", .{});
+        try tmp.dir.symLink(io, nested_ring, "alias", .{});
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(dest, "target", ring, null, &target));
+        try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_import_encrypted_file(target, path, hidden, null));
+        antfly_db_close(target);
+        target = null;
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(dest, "target", hidden, null, &target));
+        try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_import_backup(target, .{ .ptr = backup.ptr, .len = backup.len }));
+        antfly_db_close(target);
+        target = null;
+        try tmp.dir.access(io, "alias", .{});
+        try tmp.dir.deleteFile(io, "alias");
+        try tmp.dir.deleteFile(io, "dest/keys");
+
+        // Kubernetes Secret projections use a file link through a directory
+        // link. Both hops are external and survive the directory exchange.
+        try tmp.dir.createDirPath(io, "projected/..version");
+        try tmp.dir.writeFile(io, .{ .sub_path = "projected/..version/keys", .data = keys });
+        try tmp.dir.symLink(io, "..version", "projected/..data", .{ .is_directory = true });
+        try tmp.dir.symLink(io, "..data/keys", "projected/keys", .{});
+    }
+    const external = if (use_links) projection else ring;
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(dest, "target", external, null, &target));
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_import_encrypted_file(target, path, external, null));
+    antfly_db_close(target);
+    target = null;
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(dest, "target", external, null, &target));
+}
+
 test "capi directory keyring admits the root and named tables and keeps imported primaries encrypted" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -4309,6 +4520,7 @@ fn liteWithKeyring(path: ?[*:0]const u8, file_keyring: ?[*:0]const u8, options: 
     defer key_io.deinit();
     var ring = @import("../common/secret_keyring.zig").Keyring{ .alloc = std.heap.c_allocator, .io = key_io.io(), .path = ring_path };
     resolved.file_key_provider = ring.provider();
+    resolved.file_keyring_path = ring_path;
     return openGenericHandle(db_path, resolved, create, out);
 }
 
@@ -4578,7 +4790,7 @@ fn exportArchiveFile(handle_ptr: ?*anyopaque, output: []const u8, protection: Ar
     defer request.deinit();
     const backup = @import("database_backup.zig");
     switch (protection) {
-        .plain => backup.exportPlainFile(handle, output, request.value.tables) catch |err| return switch (err) {
+        .plain => backup.exportPlainFile(handle, output, request.value.tables, guard.connection) catch |err| return switch (err) {
             error.IsDir, error.NotDir => capi.recordError(.invalid_argument, "invalid .afb destination"),
             error.BackupExpansionLimitExceeded => capi.recordError(.invalid_argument, "archive exceeds the size limit"),
             else => capi.mapErrorContext(err, "antfly_db_backup_file"),
@@ -4589,6 +4801,21 @@ fn exportArchiveFile(handle_ptr: ?*anyopaque, output: []const u8, protection: Ar
 }
 
 // Authenticate the entire archive before applying any mutations to the mounted database.
+pub fn antfly_db_import_backup_file(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, source_sha256: capi.Slice) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_import_backup_file), .{ .name = "antfly_db_import_backup_file" }), .{ handle_ptr, path, source_sha256 });
+    capi.clearLastError();
+    const expected = if (source_sha256.len == 0) null else parseArchivePin(source_sha256) catch return capi.mapError(error.InvalidArgument);
+    const input = cStringSpan(path) orelse return capi.mapError(error.InvalidArgument);
+    if (!std.mem.endsWith(u8, input, ".afb")) return capi.mapError(error.InvalidArgument);
+    return importArchiveFile(handle_ptr, input, .plain, expected);
+}
+
+fn parseArchivePin(source_sha256: capi.Slice) ![32]u8 {
+    if (source_sha256.len != 64 or source_sha256.ptr == null) return error.InvalidArgument;
+    return @import("../common/backup_files.zig").parseSourceSha256(source_sha256.ptr.?[0..64]);
+}
+
 pub fn antfly_db_import_encrypted_file(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, keyring: ?[*:0]const u8, staging_dir: ?[*:0]const u8) callconv(.c) capi.ErrorCode {
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_import_encrypted_file), .{ .name = "antfly_db_import_encrypted_file" }), .{ handle_ptr, path, keyring, staging_dir });
@@ -4599,8 +4826,7 @@ pub fn antfly_db_import_encrypted_file_pinned(handle_ptr: ?*anyopaque, path: ?[*
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_import_encrypted_file_pinned), .{ .name = "antfly_db_import_encrypted_file_pinned" }), .{ handle_ptr, path, keyring, staging_dir, source_sha256 });
     capi.clearLastError();
-    if (source_sha256.len != 64 or source_sha256.ptr == null) return capi.mapError(error.InvalidArgument);
-    const digest = @import("../common/backup_files.zig").parseSourceSha256(source_sha256.ptr.?[0..64]) catch return capi.mapError(error.InvalidArgument);
+    const digest = parseArchivePin(source_sha256) catch return capi.mapError(error.InvalidArgument);
     return importEncryptedFile(handle_ptr, path, keyring, digest);
 }
 
@@ -4608,7 +4834,11 @@ fn importEncryptedFile(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, keyring: ?
     capi.clearLastError();
     const input = cStringSpan(path) orelse return capi.mapError(error.InvalidArgument);
     const key_path = cStringSpan(keyring) orelse return capi.mapError(error.InvalidArgument);
-    if (handle_ptr == null or !std.mem.endsWith(u8, input, ".afe") or key_path.len == 0) return capi.mapError(error.InvalidArgument);
+    if (!std.mem.endsWith(u8, input, ".afe") or key_path.len == 0) return capi.mapError(error.InvalidArgument);
+    return importArchiveFile(handle_ptr, input, .{ .encrypted = key_path }, expected);
+}
+
+fn importArchiveFile(handle_ptr: ?*anyopaque, input: []const u8, protection: ArchiveProtection, expected: ?[32]u8) capi.ErrorCode {
     const guard = enterHandle(handle_ptr, .catalog) orelse return capi.mapError(error.InvalidArgument);
     defer guard.leave();
     if (guard.entry_error) |code| return capi.ensureError(code, @src().fn_name);
@@ -4618,10 +4848,22 @@ fn importEncryptedFile(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, keyring: ?
     var thread_io = std.Io.Threaded.init(a, .{});
     defer thread_io.deinit();
     const io = thread_io.io();
-    var archive: @import("database_backup.zig").EncryptedInput = undefined;
-    archive.init(a, io, input, key_path, expected) catch |err| return encryptedArchiveError(err, @src().fn_name);
-    defer archive.deinit(a, io);
-    return importDatabaseImage(guard.handle, &archive.archive);
+    const backup = @import("database_backup.zig");
+    switch (protection) {
+        .plain => {
+            var archive: backup.PlainInput = undefined;
+            archive.init(a, io, input) catch |err| return capi.mapError(err);
+            defer archive.deinit(io);
+            if (expected) |digest| archive.archive.pin = .{ .plain = digest };
+            return importDatabaseImage(guard.handle, &archive.archive, &.{input});
+        },
+        .encrypted => |key_path| {
+            var archive: backup.EncryptedInput = undefined;
+            archive.init(a, io, input, key_path, expected) catch |err| return encryptedArchiveError(err, @src().fn_name);
+            defer archive.deinit(a, io);
+            return importDatabaseImage(guard.handle, &archive.archive, &.{ input, key_path });
+        },
+    }
 }
 
 pub fn antfly_db_import_backup(handle_ptr: ?*anyopaque, backup: capi.Slice) callconv(.c) capi.ErrorCode {
@@ -4634,10 +4876,59 @@ pub fn antfly_db_import_backup(handle_ptr: ?*anyopaque, backup: capi.Slice) call
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    return importDatabaseImage(guard.handle, backup);
+    return importDatabaseImage(guard.handle, backup, &.{});
 }
 
-fn importDatabaseImage(handle: *Handle, source: anytype) capi.ErrorCode {
+// Replacement retires the previous file or entire directory. A keyring or
+// archive can resolve outside it while an intermediate link lives inside.
+// Expand one link at a time, checking every directory on the way. Resolving
+// the entire name first would hide hops embedded in a link's target.
+fn requireExternalImportFile(a: Allocator, io: std.Io, root: []const u8, file: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    if (!std.fs.path.isAbsolute(file)) try requireExternalImportPrefix(a, io, root, ".");
+    var expanded: ?[]u8 = null;
+    defer if (expanded) |owned| a.free(owned);
+    // Bound repeated expansion even if a projection changes into a cycle.
+    for (0..64) |_| {
+        const path: []const u8 = expanded orelse file;
+        var components = std.fs.path.componentIterator(path);
+        while (components.next()) |component| {
+            const stat = try cwd.statFile(io, component.path, .{ .follow_symlinks = false });
+            if (stat.kind != .sym_link) {
+                try requireExternalImportPrefix(a, io, root, component.path);
+                continue;
+            }
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const n = try cwd.readLink(io, component.path, &buf);
+            if (n == 0 or n == buf.len) return error.InvalidArgument;
+            const target = buf[0..n];
+            const parent = if (std.fs.path.isAbsolute(target)) "" else std.fs.path.dirname(component.path) orelse ".";
+            // Preserve ".." until its preceding components have been checked.
+            const next = try std.fs.path.join(a, &.{ parent, target, path[component.path.len..] });
+            if (expanded) |owned| a.free(owned);
+            expanded = next;
+            break;
+        } else return;
+    }
+    return error.SymLinkLoop;
+}
+
+fn requireExternalImportPrefix(a: Allocator, io: std.Io, root: []const u8, path: []const u8) !void {
+    const resolved = try std.Io.Dir.cwd().realPathFileAlloc(io, path, a);
+    defer a.free(resolved);
+    if (@import("../api/backups.zig").pathIsWithin(root, resolved)) return error.InvalidArgument;
+}
+
+fn requireExternalRestoreSource(a: Allocator, io: std.Io, destination: []const u8, file: []const u8) !void {
+    const root = std.Io.Dir.cwd().realPathFileAlloc(io, destination, a) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer a.free(root);
+    try requireExternalImportFile(a, io, root, file);
+}
+
+fn importDatabaseImage(handle: *Handle, source: anytype, source_files: []const []const u8) capi.ErrorCode {
     const in_memory = @TypeOf(source) == capi.Slice;
     @import("tables.zig").requireDatabase(handle) catch |err| return capi.mapError(err);
     if (!liteOpenModeCanWrite(handle.open_mode)) return capi.mapError(error.ReadOnly);
@@ -4654,6 +4945,7 @@ fn importDatabaseImage(handle: *Handle, source: anytype) capi.ErrorCode {
     var parsed = if (in_memory) @import("database_backup.zig").parse(handle.alloc, source.bytes()) catch |err| return capi.mapError(err) else {};
     defer if (in_memory) parsed.deinit();
     const archive = if (in_memory) &parsed else source;
+    const encrypted = !in_memory and archive.source != null;
     if (!in_memory)
         archive.authorizeProtected(if (handle.owned_lite_backend == null) handle.protected_authority else null) catch |err| return capi.mapError(err);
     @import("sql_ddl.zig").invalidate(handle);
@@ -4661,7 +4953,7 @@ fn importDatabaseImage(handle: *Handle, source: anytype) capi.ErrorCode {
     if (handle.owned_lite_backend != null) {
         @import("database_backup.zig").importLite(handle, archive) catch |err| {
             if (err == error.DurabilityOutcomeUnknown) handle.sql_decision_uncertain = true;
-            return if (in_memory) capi.mapError(err) else encryptedArchiveError(err, @src().fn_name);
+            return if (encrypted) encryptedArchiveError(err, @src().fn_name) else capi.mapError(err);
         };
         handle.embedded_tables_discovered = false;
         @import("context_dependencies.zig").restoreRoot(handle) catch |err| return importActivationFailure(handle, err);
@@ -4672,6 +4964,17 @@ fn importDatabaseImage(handle: *Handle, source: anytype) capi.ErrorCode {
         const path = handle.embedded_path orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": operation requires a file-backed Lite database");
         var io_impl = std.Io.Threaded.init(handle.alloc, .{});
         defer io_impl.deinit();
+        if (source_files.len != 0 or handle.directory_keys != null) {
+            const io = io_impl.io();
+            const root = std.Io.Dir.cwd().realPathFileAlloc(io, path, handle.alloc) catch |err| return capi.mapError(err);
+            defer handle.alloc.free(root);
+            for (source_files) |file| {
+                requireExternalImportFile(handle.alloc, io, root, file) catch |err| return capi.mapErrorContext(err, "keep the archive and its keyring outside the destination database");
+            }
+            if (handle.directory_keys) |keys| {
+                requireExternalImportFile(handle.alloc, io, root, keys.keyring.path) catch |err| return capi.mapErrorContext(err, "keep the mounted keyring outside the destination database");
+            }
+        }
         // No child, session, or cursor borrows the runtime. Close its read lease
         // before publishing the complete directory generation, then reopen
         // whichever generation the durable publication selected.
@@ -4684,7 +4987,7 @@ fn importDatabaseImage(handle: *Handle, source: anytype) capi.ErrorCode {
         opts.prefer_existing_identity_namespace = true;
         handle.db = db_mod.DB.open(handle.alloc, path, opts) catch |err| {
             handle.sql_decision_uncertain = true;
-            restored catch |restore_err| return if (in_memory) capi.mapError(restore_err) else encryptedArchiveError(restore_err, @src().fn_name);
+            restored catch |restore_err| return if (encrypted) encryptedArchiveError(restore_err, @src().fn_name) else capi.mapError(restore_err);
             return importActivationFailure(handle, err);
         };
         handle.db_live = true;
@@ -4700,7 +5003,7 @@ fn importDatabaseImage(handle: *Handle, source: anytype) capi.ErrorCode {
                     handle.sql_decision_uncertain = true;
                 };
             }
-            return if (in_memory) capi.mapError(err) else encryptedArchiveError(err, @src().fn_name);
+            return if (encrypted) encryptedArchiveError(err, @src().fn_name) else capi.mapError(err);
         };
         activateDirectoryHandle(handle) catch |err| return importActivationFailure(handle, err);
     }
@@ -5068,6 +5371,7 @@ fn restoreDatabaseArchiveToDirectory(
         defer db.close();
         try @import("database_backup.zig").populate(alloc, &db, null, staged.path(), archive, directory_keys);
     }
+    if (@TypeOf(archive) == *@import("database_backup.zig").StreamArchive) try archive.checkUnchanged();
     const outcome = if (mode == .create) try staged.publishNew() else try staged.publish();
     switch (outcome) {
         .durable => {},
@@ -5095,6 +5399,65 @@ test "capi mounted directory import rechecks writer commits under its publicatio
         try writer.batch(.{ .writes = &.{.{ .key = "concurrent", .value = "{}" }}, .sync_level = .write });
     }
     try std.testing.expectError(error.LiteImportTargetNotEmpty, restoreDatabaseArchiveToDirectory(a, std.testing.io, dir.path(), invalid_archive, .import_into_empty, null));
+}
+
+test "capi directory restore coordinates with open handles and publishes atomically without retiring its source" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(parent);
+    const dest = try std.fmt.allocPrintSentinel(a, "{s}/dest", .{parent}, 0);
+    defer a.free(dest);
+    const nested = try std.fmt.allocPrintSentinel(a, "{s}/dest/input.afb", .{parent}, 0);
+    defer a.free(nested);
+    const source = try std.fmt.allocPrintSentinel(a, "{s}/dest.afb", .{parent}, 0);
+    defer a.free(source);
+    {
+        var db: ?*anyopaque = null;
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_options(dest, null, &db));
+        defer antfly_db_close(db);
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_backup_file(db, nested, .fromSlice("")));
+        const writes = [_]capi.WriteIntent{.{ .key = .fromSlice("key"), .value = .fromSlice("{\"note\":\"newer\"}") }};
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_batch(db, &writes, 1, null, 0, 1, 0));
+    }
+    const bytes = try tmp.dir.readFileAlloc(io, "dest/input.afb", a, .limited(1 << 20));
+    defer a.free(bytes);
+    var report: capi.Buffer = .{};
+    defer antfly_buffer_free(&report);
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_restore_backup_file_json(dest, null, nested, true, &report));
+    try std.testing.expect(report.ptr == null);
+    const preserved = try tmp.dir.readFileAlloc(io, "dest/input.afb", a, .limited(1 << 20));
+    defer a.free(preserved);
+    try std.testing.expectEqualSlices(u8, bytes, preserved);
+    try tmp.dir.rename("dest/input.afb", tmp.dir, "dest.afb", io);
+    {
+        var db: ?*anyopaque = null;
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_options(dest, null, &db));
+        defer antfly_db_close(db);
+        try std.testing.expectEqual(capi.ErrorCode.busy, antfly_restore_backup_file_json(dest, null, source, true, &report));
+        var value: capi.Buffer = .{};
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_lookup_json(db, .fromSlice("key"), &value));
+        defer antfly_buffer_free(&value);
+        try std.testing.expect(std.mem.indexOf(u8, value.ptr.?[0..value.len], "newer") != null);
+    }
+    if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        // The archive bytes occupy the file that Lite would atomically replace.
+        const lite = try std.fmt.allocPrintSentinel(a, "{s}/dest.aflite", .{parent}, 0);
+        defer a.free(lite);
+        try tmp.dir.rename("dest.afb", tmp.dir, "dest.aflite", io);
+        try tmp.dir.symLink(io, "dest.aflite", "dest.afb", .{});
+        const options = capi.OpenOptions{ .storage_kind = capi.storage_kind_lite };
+        try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_restore_backup_file_json(lite, &options, source, true, &report));
+        try std.testing.expect(report.ptr == null);
+        const retained = try tmp.dir.readFileAlloc(io, "dest.afb", a, .limited(1 << 20));
+        defer a.free(retained);
+        try std.testing.expectEqualSlices(u8, bytes, retained);
+    }
+    // An unrelated sibling with the same prefix is a valid replacement source.
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_restore_backup_file_json(dest, null, source, true, &report));
+    try std.testing.expect(report.len > 0);
 }
 
 pub const EncryptedDirectoryRestore = struct {
@@ -5185,6 +5548,7 @@ pub fn restorePortableBackupPathToDirectory(
     var backup: @import("database_backup.zig").PlainInput = undefined;
     try backup.init(alloc, io, backup_path);
     defer backup.deinit(io);
+    if (replace) try requireExternalRestoreSource(alloc, io, dest_path, backup_path);
     try restoreDatabaseArchiveToDirectory(alloc, io, dest_path, &backup.archive, if (replace) .replace else .create, null);
 }
 
@@ -5199,6 +5563,7 @@ pub fn restorePortableBackupPathToLiteFile(
     var backup: @import("database_backup.zig").PlainInput = undefined;
     try backup.init(alloc, io, backup_path);
     defer backup.deinit(io);
+    if (replace) try requireExternalRestoreSource(alloc, io, dest_path, backup_path);
     try restorePortableSourceToLiteFile(alloc, io, null, dest_path, replace, &backup.archive, null, null);
 }
 
@@ -5277,6 +5642,7 @@ pub fn restorePortableSourceToLiteFile(
         try prepared.preparePrivatePublication(dest_path);
     }
 
+    if (@TypeOf(context) == *@import("database_backup.zig").StreamArchive) try context.checkUnchanged();
     try capiRenameFilePath(io, staged.path, dest_path);
     lite_restore_staging.confirmPublishedFileDurability(io, dest_path) catch |err| {
         std.log.err(
@@ -12886,6 +13252,7 @@ comptime {
         "antfly_db_backup",
         "antfly_db_backup_json",
         "antfly_db_backup_file",
+        "antfly_db_import_backup_file",
         "antfly_db_backup_encrypted_file",
         "antfly_db_import_encrypted_file",
         "antfly_db_import_encrypted_file_pinned",

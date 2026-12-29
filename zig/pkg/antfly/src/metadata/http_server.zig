@@ -5806,11 +5806,16 @@ test "system catalog read identity avoids diagnostic inventories and fences repl
                 if (self.schema_effect) context.markSQLSubmission();
                 if (self.schema_error) |err| return err;
             }
-            if (call == .policy_publication_status) {
+            if (call == .policy_publication_status or call == .resolve_many) {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 self.status_reads += 1;
                 try std.testing.expect(context.row_policy_install_authority);
                 try std.testing.expect(!context.setting_admin);
+                if (call == .resolve_many) {
+                    try std.testing.expect(call.resolve_many.include_storage_policy_status);
+                    try std.testing.expectEqualSlices(u64, &.{7}, call.resolve_many.storage_definition_ids);
+                    try std.testing.expectEqualStrings("rows", call.resolve_many.storage_names[0]);
+                }
             }
             if (call.isRelationalIndexOwnerCall()) {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -5923,6 +5928,44 @@ test "system catalog read identity avoids diagnostic inventories and fences repl
     defer authenticated.deinit();
     try std.testing.expectEqual(@as(u16, 200), authenticated.status.code);
     try std.testing.expectEqual(@as(usize, 1), fixture.status_reads);
+    // Batched storage policy decisions need the same authenticated service,
+    // including requests that name only selected physical definitions.
+    const lookup_body = try std.json.Stringify.valueAlloc(alloc, @import("../system_catalog/server_call.zig").Call{ .resolve_many = .{
+        .storage_names = &.{"rows"},
+        .include_storage_bindings = true,
+        .include_source_epoch = true,
+        .include_storage_policy_status = true,
+        .storage_definition_ids = &.{7},
+    } }, .{});
+    defer alloc.free(lookup_body);
+    const untagged_body =
+        \\{"resolve_many":{"storage_names":["rows"],"include_storage_bindings":true,"include_source_epoch":true,"storage_definition_ids":[7]}}
+    ;
+    for ([_]struct { payload: []const u8, verified: bool, code: u16 }{
+        .{ .payload = lookup_body, .verified = false, .code = 403 },
+        .{ .payload = untagged_body, .verified = false, .code = 403 },
+        .{ .payload = untagged_body, .verified = true, .code = 400 },
+        .{ .payload = lookup_body, .verified = true, .code = 200 },
+    }) |case| {
+        const before = fixture.reads;
+        var request = try httpx.Request.init(alloc, .POST, "/internal/v1/system-catalog");
+        defer request.deinit();
+        try request.setBody(case.payload);
+        try request.headers.append(routes.Routes.raft_mutation_remaining_ms_header, "5000");
+        try request.headers.append(routes.Routes.raft_mutation_forwards_remaining_header, "0");
+        try request.headers.append(routes.Routes.raft_mutation_campaign_allowed_header, "false");
+        if (case.verified) try request.headers.append(@import("../api/internal_service_auth.zig").header_name, "host-verified-service-token");
+        var ctx = httpx.Context.init(alloc, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try server.metadataSystemCatalog(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(case.code, response.status.code);
+        if (case.code != 200) {
+            try std.testing.expectEqual(before, fixture.reads);
+            try std.testing.expectEqual(@as(usize, 1), fixture.status_reads);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), fixture.status_reads);
     // A caller cannot smuggle the native setting-admin capability through
     // the service-authenticated catalog JSON route.
     const admin_body = try std.json.Stringify.valueAlloc(alloc, @import("../system_catalog/server_call.zig").Call{ .setting_mutate = .{ .drop = "app.tenant" } }, .{});
