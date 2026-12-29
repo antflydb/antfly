@@ -1615,8 +1615,8 @@ the conv history in registers and the state read from one slot and written
 to the other. It serves every head map and gate (Qwen 3.5's grouped/SiLU
 keeps its qualified kernels unless `ANTFLY_METAL_GATED_DELTA_TILE=1` or
 `ANTFLY_CUDA_GATED_DELTA_TILE=1`), and matches native for tiled and
-grouped heads with a sigmoid gate. `antfly-inference-dev qwen4 generate
---model <dir> <prompt> --backend native|metal` decodes greedily and prints
+grouped heads with a sigmoid gate. `antfly-inference-dev qwen4-ops
+<model dir> <prompt> --backend native|metal` decodes greedily and prints
 the ids and text for comparison with the CUDA session's `chat`.
 
 Prefill runs several rows a step (`--prefill-chunk`, 512 by default): the
@@ -2247,8 +2247,8 @@ What remains is launch count, about 480 a token.
 
 `architectures/inkling2_ops.zig` runs Inkling 2's decode step on
 `ComputeBackend` ops, following the resident CUDA decoder
-(`inkling2_decoder_cuda.zig`) visit for visit, and `antfly-inference-dev
-inkling2 generate --model <dir> <prompt> --backend metal|cuda` prints its greedy ids for a token-by-token
+(`inkling2_decoder_cuda.zig`) visit for visit, and `inkling2-ops <model dir>
+<prompt> --backend metal|cuda` prints its greedy ids for a token-by-token
 comparison with the session. On a GB10 it gives the session's
 (`chat`) text over 32 tokens at 25.0 tok/s against the session's 28.0, one
 token per step without graph replay; on an M4 Max it gives the Metal
@@ -2353,7 +2353,7 @@ backends:
   `block_decoder_bf16` (`ops/cuda/block_decoder_ops.zig`). The CUDA image
   itself is still the hand-written prototype `.cu`; moving it to a lib/tile
   CUDA rendering needs a PTX regeneration on the GB10.
-- `inkling2 generate --model <dir> <prompt> --dspark [--rounds N] [--prefill-rows R]
+- `inkling2-ops <model> <prompt> --dspark [--rounds N] [--prefill-rows R]
   [--speculative-k K] [--verify-rowwise] [--plan]` runs greedy and
   speculative arms in one process and fails unless their ids match;
   `--check-rows N` compares every row of several-row steps (with varying
@@ -2526,6 +2526,122 @@ We launch about 1650 kernels a token. The biggest remaining lever is fusing gate
 Relaunch: CUDA step_ops now include `pagedRelativeAttention` and `logScaledHeadNorm`. In a one-row step, the attention appends and attends at the step bank's position and plans from the end of the page table. The head norm runs `pair_at_position` at grid height 1, the same arithmetic as `run`. The page tables keep one capacity-long tensor per group, rewritten in place, and their page fields are step values. The first build recorded and exec-updated 117 frames but relaunched none: 8 logs broke with "arena place missed". The fixes cherry-picked from the Whisper CUDA and A4B branches, and the page-field change, are committed but not yet built.
 
 Metal: Inkling needs a 19 GB footprint and the laptop has 36 GB. Under other sessions' compiles the planned DSpark run printed nothing in 1.5 h, so it can't yet be told apart from thrash. Metal runs now wait for free plus inactive memory of at least 25 GB held for 2 minutes.
+
+### Inkling 2 CUDA residual ops in one pass, 2026-12-28
+
+Inkling 2's CUDA decode spent several milliseconds a token in small residual
+ops: the depth mix (`residualDepthMix`) and the gated rank-64 controller
+(`gatedResidual`). Their kernels ran one 128-thread block per row and made
+two passes over up to eight BF16 sources with scalar loads and serial
+four-warp barriers (`antfly_block_sum4`). A controller took five launches:
+the pair mix, the down projection, two gate projections, and the blend with
+its norm.
+
+**Fix.** These kernels now use a row-of-eight schedule
+(`zig/lib/tile/src/residual.zig`, `cuda_row8_source`):
+
+- Thread `t` owns the values `[8t, 8t + 8)`. It reads them as one 16-byte
+  load per BF16 source and keeps every source in registers.
+- A block has `width / 8` threads, which is 288 at hidden 2,304.
+- A row sum adds the eight terms in order, does a shuffle-down warp sum, then
+  adds the warp partials in warp order.
+
+What runs where:
+
+- **Depth mix:** one launch, F32 out or RMS-normalized BF16 out.
+- **Controller:** three launches.
+  - The first does the bank mix, the BF16-rounded RMS pair and the rank
+    projection, four rank outputs a block.
+  - The second does the gain and forget projections (`rank / 8` lanes a
+    column, weights held across rows) and the blend.
+  - The third does the norm.
+- **Three controllers of one row** (`controllerThree`, for
+  `gatedResidualThree`): the same three launches cover all three.
+
+A row's bits do not depend on how many rows a launch carries. The resident
+decoder's pair and blend, and the adjoints that recompute them (mix, blend
+and pair VJPs), use the same order. The training schedule's cuBLAS kernels
+are unchanged. The 128-thread kernels remain for rows the row-of-eight schedule does not admit (widths that are not whole 16-byte groups or above 8,192 values, or unaligned buffers).
+
+**Paged relative attention, two to eight rows.** A call with several rows
+chose its key splits from its last row. Rows on either side of a 128-key
+split boundary therefore summed differently from their one-row calls, and
+DSpark verification diverged from position 128. With `key_tile` zero,
+`chunk_range` now splits each row's keys as that row's one-row call does.
+Two to eight rows run in one launch on `parallel_chunks`, bit-identical to
+one-row calls. This replaces the row-at-a-time Zig loop of 28b84e3320.
+
+**Host embedding table.** The 883 MiB BF16 token embedding stays on the
+host, as llama.cpp keeps `token_embd`. A step uploads its tokens' rows
+before the forward (`Model.tokenRows`, `Step.tokenEmbeddings`, adopted by
+role under a plan). The drafter uploads its anchor row the same way.
+
+**Checks** (GB10, Debug):
+
+- 11 of 11 `test-cuda-paged-relative-attention` tests pass. They cover:
+  - per-row splits across a boundary;
+  - row invariance at 1 to 8 rows;
+  - the controller against F64;
+  - the row-of-eight adjoints against the 128-thread adjoints (relative L2
+    under 1e-5);
+  - three controllers against three one-row calls.
+- `inkling2-ops --check-ops 8`: every op exact.
+- `--check-rows 8` and `--check-rows 4` at 224 tokens on the story and code
+  prompts: 0 mismatched rows of 252, with the row-of-eight kernels and with
+  the old ones. These ran on plan-2106-ink2dspark with these commits.
+
+**Per token**, measured with nsys (`--cuda-graph-trace=node`, code prompt,
+92 steps, planned, ReleaseFast). vLLM's figures are from the same GB10's
+nsys of 64 tokens:
+
+| Op | Before: calls, µs each | After: calls, µs each | Before ms/token | After ms/token | vLLM ms/token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| depth mix (BF16 norm + F32) | 56 × 22.3, 56 × 11.5 | 112 × 5.8 | 1.89 | 0.65 | 0.43 (`_attn_res_row`, 121 × 3.6) |
+| controllers (96 a token) | 416 kernels in all | 36 × (7.4 + 3.8 + 1.5) + 20 × (12.5 + 8.5 + 1.5) | 1.92 | 0.90 | 0.22 + its GEMMs (`_pair_rms_norm` 48 × 1.4, `_blend_rms_norm` 48 × 3.2) |
+| kernels a token, all ops | 1,485 | 1,349 | | | 940 |
+| GPU kernel time a token | | | 32.8 | 30.6 | 27.1 |
+
+Greedy decode (story prompt, 128 tokens, three alternated rounds, shared
+GPU) gave a median of 30.4 tok/s with the row-of-eight kernels against
+28.3 tok/s with the old ones.
+
+After the table above, two tunings went in (CUDA-graph microbenchmark at
+rows 1, 48 rotating weight sets). The block sums finish with a warp shuffle
+over the warp partials instead of a serial sum: the depth mix went from 5.8
+to 4.8 µs. The first controller kernel now projects two rank outputs a
+block instead of four: 6.3 to 5.3 µs. Gates and blend stay at 2.8 µs and
+the norm at 1.3 µs. Measured per token, that saves about 0.11 ms on the
+depth mix and 0.09 ms on the controllers (inferred from the microbenchmark;
+nsys of the tuned build is still to be run).
+
+Where vLLM's kernel count is lower (nsys, per token), and what to fuse
+next:
+
+- It runs an attention prologue (48 kernels) where we run per-head query
+  norms, key/value stencils with head norms, and the page append (about 224
+  kernels).
+- It uses one `_fused_route_kernel` plus `_situ_quantize` (about 95
+  kernels) where we run route selection, two activation quantizations, the
+  SwiGLU and the routed reduce (about 230 kernels). This belongs to the MoE
+  block owner.
+- For the controllers, it runs 48 `_pair_rms_norm` and 48 `_blend_rms_norm`
+  plus their GEMMs, against our 168 kernels for 96 controllers.
+
+**Host embedding check.** The host embedding commit compiles for Metal and
+CUDA. On a plan-2106 ffb1fc09ad tree, though, the Debug binary panicked
+with "incorrect alignment" in the experts check of `--check-ops`, an op that
+does not touch the embedding. The ReleaseFast multi-row and `generate` runs
+crashed too. The MoE owner is tracing the experts panic. These checks are
+being rerun on 35ac76e8d1. Before the rebase, every op checked exact on
+plan-2106-ink2dspark with the kernel commits.
+
+**Still not done.** These ops are not yet at vLLM's per-token time: 1.55
+against at least 0.65 ms plus vLLM's controller GEMMs. Next steps:
+
+- spread the depth mix over several blocks;
+- give the first controller kernel more blocks (rank 64 at four outputs a
+  block is 16 blocks a row);
+- fold the norm into the gate kernel.
 
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
@@ -17920,10 +18036,6 @@ its cosine deficit.
   prefill is still on the resident sessions, not the ops/plan forward,
   which is where further image work belongs.
 
-- **Whisper on every backend** (see Whisper on every backend: the plan is
-  the only decoder): the dense decoder schedule and its fallback are
-  deleted; Metal is level with what it replaced (every median within
-  ±0.5%), Native within 1%, CUDA ahead of eager.
 - **Whisper on CUDA** (see Whisper on CUDA: planned decode steps
   relaunch one recording): the planned decoder relaunches one CUDA graph
   per step. It is at or ahead of the eager one and of the fastest
