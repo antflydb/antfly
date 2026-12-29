@@ -794,14 +794,17 @@ pub const Target = enum { metal, cuda, wgsl };
 /// Emit the same expression graph into each target's existing source vocabulary.
 /// The caller owns headers and schedule selection. No runtime interpreter is used.
 pub fn render(allocator: std.mem.Allocator, raw_recipe: Recipe, target: Target, name: []const u8) ![]u8 {
-    const recipe = raw_recipe.compact();
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    const w = &out.writer;
-    if (target == .wgsl) {
-        try renderWgsl(w, &recipe, name);
-        return out.toOwnedSlice();
-    }
+    try renderTo(&out.writer, raw_recipe, target, name);
+    return out.toOwnedSlice();
+}
+
+/// `render` into any writer with `print` and `writeAll` (a `std.Io.Writer`,
+/// or a compile-time text accumulator).
+pub fn renderTo(w: anytype, raw_recipe: Recipe, target: Target, name: []const u8) !void {
+    const recipe = raw_recipe.compact();
+    if (target == .wgsl) return renderWgsl(w, &recipe, name);
     try w.print("{s} {s} {s}({s}const {s} *block, int lane) {{\n", .{ if (target == .metal) "inline" else "__device__ __forceinline__", if (recipe.isFloat(recipe.result)) "float" else "int", name, if (target == .metal) "device " else "", if (target == .metal) "uchar" else "unsigned char" });
     for (recipe.nodes[0..recipe.count], 0..) |node, index| {
         try w.print("    {s} v{d} = ", .{ if (recipe.isFloat(@intCast(index))) "float" else "int", index });
@@ -829,14 +832,13 @@ pub fn render(allocator: std.mem.Allocator, raw_recipe: Recipe, target: Target, 
         try w.writeAll(";\n");
     }
     try w.print("    return v{d};\n}}", .{recipe.result});
-    return out.toOwnedSlice();
 }
 
 /// WGSL has no byte pointers or implicit conversions: the block is a byte
 /// offset `base` into the schedule's `array<u32>` weight binding, read through
 /// the schedule's `antfly_qk_byte`, `antfly_qk_half` and `antfly_qk_word`, and
 /// every operand is converted to its node's C type explicitly.
-fn renderWgsl(w: *std.Io.Writer, recipe: *const Recipe, name: []const u8) !void {
+fn renderWgsl(w: anytype, recipe: *const Recipe, name: []const u8) !void {
     const ty = struct {
         fn of(r: *const Recipe, id: Id) []const u8 {
             return if (r.isFloat(id)) "f32" else "i32";

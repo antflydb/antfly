@@ -149,6 +149,10 @@ pub const regions = r.regions(&.{
     r.metalFamily("quant_metal.dense_f16_multi_row", @import("native/metal_quant_metal_dense_f16_multi_row.zig")),
     r.metalFamily("quant_metal.dense_bf16_multi_row", @import("native/metal_quant_metal_dense_bf16_multi_row.zig")),
     r.metalFamily("quant_metal.q4_0_mm_sg", @import("native/metal_quant_metal_q4_0_mm_sg.zig")),
+    // The launch shape of every production Metal small-batch route (formerly the quant-kernel-codegen launch-shape table).
+    r.nativeFamily(r.metal_kernels_m, "", "quant_metal.small_batch_launch", struct {
+        pub const source_0 = @import("antfly_tile").quant_metal_small_batch.launch_table;
+    }),
     r.metalFamily("quant_metal.q8_0_mm_sg", @import("native/metal_quant_metal_q8_0_mm_sg.zig")),
     r.metalFamily("projection.quant_matmul", @import("native/metal_projection_quant_matmul.zig")),
     r.metalFamily("attention.prefill_sg8", @import("native/metal_attention_prefill_sg8.zig")),

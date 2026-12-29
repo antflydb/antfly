@@ -544,24 +544,8 @@ pub const QuantKernelPlanId = struct {
 };
 
 /// How a small-batch quant kernel reduces the per-thread partial sums into the
-/// final per-column result.
-pub const ReductionKind = enum(u8) {
-    /// Single simdgroup (32 threads); reduce with `simd_sum` only.
-    simd_sum,
-    /// Multiple simdgroups; reduce a `partial[threads]` array with a
-    /// threadgroup-barrier tree.
-    threadgroup_tree,
-    /// Multiple simdgroups; `simd_sum` per simdgroup into `partial[32]`, then a
-    /// final `simd_sum` (needs `lane_id`/`simdgroup_id`).
-    hybrid_simd,
-    /// Independent simdgroups each produce a register tile. There is no
-    /// cross-simdgroup reduction; `cols_per_threadgroup` is the sum of the
-    /// columns produced by all simdgroups in the threadgroup.
-    simdgroup_tiled,
-    /// Five or eight simdgroups cooperatively stage a 40x32x64 or 64x32x64
-    /// half tile and accumulate it with Metal simdgroup matrix operations.
-    simdgroup_matrix,
-};
+/// final per-column result (lib/tile quant_metal_small_batch).
+pub const ReductionKind = @import("antfly_tile").quant_metal_small_batch.Reduction;
 
 /// The launch/loop schedule of one generated Metal small-batch quant kernel.
 /// This is the single source of truth for the dispatch grid (threads/cols),
@@ -697,36 +681,26 @@ pub const MetalRouteSchedule = struct {
 /// `metalGeneratedColsPerThreadgroup` historically reported cols=1 for
 /// q8_0/bias_gelu while the kernel and dispatch use cols=2 — this table carries
 /// the correct cols=2, fixing that latent under-count.
-pub const metal_production_schedules = [_]MetalRouteSchedule{
-    // 32-value blocks, single simdgroup.
-    .{ .format = .q4_0, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q4_1, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 2, .reduction = .simd_sum } },
-    .{ .format = .q5_0, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q5_1, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 2, .reduction = .simd_sum } },
-    .{ .format = .q8_0, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 2, .reduction = .simd_sum } },
-    .{ .format = .q8_0, .row_bucket = .rows_2_8, .epilogue = .bias, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q8_0, .row_bucket = .rows_2_8, .epilogue = .bias_gelu, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 2, .reduction = .simd_sum } },
-    .{ .format = .q8_0, .row_bucket = .rows_2_8, .epilogue = .relu, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q8_1, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    // 256-value blocks reduced on a single simdgroup (strided lanes).
-    .{ .format = .q8_k, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 64, .cols_per_threadgroup = 1, .reduction = .hybrid_simd } },
-    .{ .format = .q2_k, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 1, .reduction = .hybrid_simd } },
-    .{ .format = .q2_k, .row_bucket = .rows_2_8, .epilogue = .bias, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q2_k, .row_bucket = .rows_2_8, .epilogue = .bias_gelu, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q3_k, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q3_k, .row_bucket = .rows_2_8, .epilogue = .bias, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q3_k, .row_bucket = .rows_2_8, .epilogue = .bias_gelu, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    // Q4_K shares weights across two rows and activations across sixteen columns.
-    .{ .format = .q4_k, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 16, .rows_per_threadgroup = 2, .reduction = .simdgroup_tiled } },
-    .{ .format = .q4_k, .row_bucket = .rows_2_8, .epilogue = .bias, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 16, .rows_per_threadgroup = 2, .reduction = .simdgroup_tiled } },
-    .{ .format = .q4_k, .row_bucket = .rows_2_8, .epilogue = .bias_gelu, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 16, .rows_per_threadgroup = 2, .reduction = .simdgroup_tiled } },
-    .{ .format = .q5_k, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .hybrid_simd } },
-    .{ .format = .q5_k, .row_bucket = .rows_2_8, .epilogue = .bias, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 1, .reduction = .hybrid_simd } },
-    .{ .format = .q5_k, .row_bucket = .rows_2_8, .epilogue = .bias_gelu, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 1, .reduction = .hybrid_simd } },
-    // Q6_K uses the same two-row by sixteen-column register tile as Q4_K.
-    .{ .format = .q6_k, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 16, .rows_per_threadgroup = 2, .reduction = .simdgroup_tiled } },
-    .{ .format = .q6_k, .row_bucket = .rows_2_8, .epilogue = .bias, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 16, .rows_per_threadgroup = 2, .reduction = .simdgroup_tiled } },
-    .{ .format = .q6_k, .row_bucket = .rows_2_8, .epilogue = .bias_gelu, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 16, .rows_per_threadgroup = 2, .reduction = .simdgroup_tiled } },
+pub const metal_production_schedules = blk: {
+    const routes = @import("antfly_tile").quant_metal_small_batch.production_routes;
+    var result: [routes.len]MetalRouteSchedule = undefined;
+    for (routes, 0..) |route, index| result[index] = .{
+        .format = route.format,
+        .row_bucket = .rows_2_8,
+        .epilogue = switch (route.epilogue) {
+            .none => .none,
+            .bias => .bias,
+            .bias_gelu => .bias_gelu,
+            .relu => .relu,
+        },
+        .schedule = .{
+            .threads_per_threadgroup = route.schedule.threads_per_threadgroup,
+            .cols_per_threadgroup = route.schedule.cols_per_threadgroup,
+            .reduction = route.schedule.reduction,
+            .rows_per_threadgroup = route.schedule.rows_per_threadgroup,
+        },
+    };
+    break :blk result;
 };
 
 /// Look up a route's schedule in `metal_production_schedules`. Returns null for
@@ -5454,65 +5428,6 @@ fn encodeMetalRuntimeSource(allocator: std.mem.Allocator, body: []const u8) ![]u
     const result = try allocator.alloc(u8, encoding.metalEncodedSize(body, "           ", policy));
     encoding.encodeMetal(result, body, "           ", policy);
     return result;
-}
-
-/// Renders the C launch-shape table + lookup for metal_kernels.m from
-/// `metal_production_schedules`. Single source of truth for the dispatch grid:
-/// the generated `antfly_metal_generated_quant_launch_shape_for` replaces the
-/// hand-written switch. Indented 8 spaces to match the surrounding @autoreleasepool
-/// scope style is unnecessary — this is file scope, no indentation.
-pub fn renderMetalLaunchShapeRegion(allocator: std.mem.Allocator) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator,
-        \\typedef struct antfly_metal_generated_quant_launch_entry {
-        \\    uint32_t format;
-        \\    antfly_metal_generated_quant_epilogue epilogue;
-        \\    NSUInteger threads_per_threadgroup;
-        \\    NSUInteger cols_per_threadgroup;
-        \\    NSUInteger rows_per_threadgroup;
-        \\} antfly_metal_generated_quant_launch_entry;
-        \\
-        \\static const antfly_metal_generated_quant_launch_entry antfly_metal_generated_quant_launch_table[] = {
-        \\
-    );
-    for (metal_production_schedules) |entry| {
-        const format_c = metalRuntimeQuantFormatConstant(entry.format) orelse return error.MissingMetalFormatConstant;
-        const epilogue_c = metalRuntimeGeneratedEpilogueConstant(entry.epilogue) orelse return error.MissingMetalEpilogueConstant;
-        try appendFmt(allocator, &out, "    {{ {s}, {s}, {d}u, {d}u, {d}u }},\n", .{
-            format_c,
-            epilogue_c,
-            entry.schedule.threads_per_threadgroup,
-            entry.schedule.cols_per_threadgroup,
-            entry.schedule.rows_per_threadgroup,
-        });
-    }
-    try out.appendSlice(allocator,
-        \\};
-        \\
-        \\static bool antfly_metal_generated_quant_launch_shape_for(
-        \\    uint32_t format,
-        \\    antfly_metal_generated_quant_epilogue epilogue,
-        \\    size_t rows,
-        \\    antfly_metal_generated_quant_launch_shape *shape
-        \\) {
-        \\    const bool extended_rows = format == ANTFLY_METAL_QUANT_FORMAT_Q4_K || format == ANTFLY_METAL_QUANT_FORMAT_Q6_K;
-        \\    if (shape == NULL || rows < 2u || rows > (extended_rows ? 64u : 8u)) return false;
-        \\    const size_t entry_count = sizeof(antfly_metal_generated_quant_launch_table) / sizeof(antfly_metal_generated_quant_launch_table[0]);
-        \\    for (size_t i = 0; i < entry_count; ++i) {
-        \\        const antfly_metal_generated_quant_launch_entry *entry = &antfly_metal_generated_quant_launch_table[i];
-        \\        if (entry->format == format && entry->epilogue == epilogue) {
-        \\            shape->threads_per_threadgroup = entry->threads_per_threadgroup;
-        \\            shape->cols_per_threadgroup = entry->cols_per_threadgroup;
-        \\            shape->rows_per_threadgroup = entry->rows_per_threadgroup;
-        \\            return true;
-        \\        }
-        \\    }
-        \\    return false;
-        \\}
-        \\
-    );
-    return out.toOwnedSlice(allocator);
 }
 
 const MetalSmallBatchHeader = struct {

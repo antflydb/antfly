@@ -44,6 +44,7 @@ pub const cuda_word_source = shared_recipe.cuda_word_source;
 pub const cuda_float_source = shared_recipe.cuda_float_source;
 pub const Target = shared_recipe.Target;
 pub const render = shared_recipe.render;
+pub const renderTo = shared_recipe.renderTo;
 pub const formats = shared_recipe.formats;
 pub const scaleMinHeader = shared_recipe.scaleMinHeader;
 pub const scaleMinHeaderInteger = shared_recipe.scaleMinHeaderInteger;

@@ -33366,7 +33366,7 @@ typedef enum antfly_metal_generated_quant_epilogue {
     ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_RELU = 3,
 } antfly_metal_generated_quant_epilogue;
 
-// quant-kernel-codegen:begin generated launch-shape table (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_metal.small_batch_launch family (do not edit; run: zig build tile-kernel-codegen -- --write)
 typedef struct antfly_metal_generated_quant_launch_entry {
     uint32_t format;
     antfly_metal_generated_quant_epilogue epilogue;
@@ -33423,7 +33423,7 @@ static bool antfly_metal_generated_quant_launch_shape_for(
     }
     return false;
 }
-// quant-kernel-codegen:end generated launch-shape table
+// tile-codegen:end quant_metal.small_batch_launch family
 
 static uint8_t antfly_metal_quant_matmul_descriptor_planned_dispatch(const antfly_metal_quant_matmul_descriptor *descriptor);
 

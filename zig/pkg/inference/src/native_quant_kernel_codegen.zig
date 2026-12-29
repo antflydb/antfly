@@ -200,7 +200,6 @@ const cpu_source_owners = nativeSourceOwners(cpu_source_owner_types);
 const metal_source_owners = nativeSourceOwners(.{ gpu_operator_renderer.owners[0], metal_attention_phases.Owner } ++ gpu_training_renderer.metal_owners) ++ [_]NativeSourceOwner{
     .{ .begin = metal_runtime_region_begin_marker, .render = quant_kernel_compiler.renderMetalRuntimeQuantRegion, .split = splitMetalRuntimeRegion, .validate = checkMetalRuntimeExternalHelpers },
     nativeSourceOwner("           // quant-kernel-codegen:begin compatibility Metal attention (do not edit; run: zig build quant-kernel-codegen -- --write)", "           // quant-kernel-codegen:end compatibility Metal attention", quant_kernel_compiler.renderMetalRuntimeCompatibilityAttentionRegion),
-    .{ .begin = metal_launch_region_begin_marker, .render = quant_kernel_compiler.renderMetalLaunchShapeRegion, .split = splitMetalLaunchRegion },
 };
 const cuda_boundary_source_owners = nativeSourceOwners(.{gpu_operator_renderer.owners[1]});
 const cuda_training_source_owners = nativeSourceOwners(gpu_training_renderer.cuda_owners);
@@ -366,19 +365,6 @@ fn splitCudaRuntimeDevMatmulRegion(contents: []const u8) !SourceRegion {
 fn cudaRuntimeDevMatmulRegionIsCurrent(contents: []const u8, expected: []const u8) !bool {
     const split = try splitCudaRuntimeDevMatmulRegion(contents);
     return std.mem.eql(u8, split.region, expected);
-}
-
-// The generated launch-shape table + lookup in metal_kernels.m lives between
-// these markers (file scope, no indentation). Rendered from the compiler's
-// metal_production_schedules table.
-const metal_launch_region_begin_marker = "// quant-kernel-codegen:begin generated launch-shape table (do not edit; run: zig build quant-kernel-codegen -- --write)";
-const metal_launch_region_end_marker = "// quant-kernel-codegen:end generated launch-shape table";
-
-fn splitMetalLaunchRegion(contents: []const u8) !SourceRegion {
-    return splitSourceRegion(contents, metal_launch_region_begin_marker, metal_launch_region_end_marker) catch |err| switch (err) {
-        error.SourceRegionMarkerDuplicate => error.MetalLaunchRegionMarkerDuplicate,
-        else => error.MetalLaunchRegionMarkerMissing,
-    };
 }
 
 fn parseMode(args: []const []const u8) !Mode {
@@ -822,29 +808,6 @@ test "quant kernel codegen CUDA dev matmul runtime region matches the checked-in
     try quant_kernel_compiler.validateCudaRuntimeDevMatmulExternalHelpers(split.prefix);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, expected, "extern \"C\" __global__ void antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1("));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, expected, "antfly_q4_0_"));
-}
-
-test "quant kernel codegen splits the Metal launch-shape region on marker lines" {
-    const contents = "prefix\n" ++
-        metal_launch_region_begin_marker ++ "\n" ++
-        "static const int x = 1;\n" ++
-        metal_launch_region_end_marker ++ "\n" ++
-        "suffix\n";
-    const split = try splitMetalLaunchRegion(contents);
-    try std.testing.expectEqualStrings("static const int x = 1;\n", split.region);
-    try std.testing.expect(std.mem.startsWith(u8, split.suffix, metal_launch_region_end_marker));
-    try std.testing.expectError(error.MetalLaunchRegionMarkerMissing, splitMetalLaunchRegion("no markers"));
-    try std.testing.expectError(error.MetalLaunchRegionMarkerDuplicate, splitMetalLaunchRegion(contents ++ metal_launch_region_begin_marker ++ "\n"));
-    try std.testing.expectError(error.MetalLaunchRegionMarkerDuplicate, splitMetalLaunchRegion(metal_launch_region_end_marker ++ "\n" ++ contents));
-}
-
-test "quant kernel codegen Metal launch-shape region matches the checked-in runtime source" {
-    const expected = try quant_kernel_compiler.renderMetalLaunchShapeRegion(std.testing.allocator);
-    defer std.testing.allocator.free(expected);
-    const contents = try readMetalRuntimeSource(std.testing.allocator, std.testing.io);
-    defer std.testing.allocator.free(contents);
-    const split = try splitMetalLaunchRegion(contents);
-    try std.testing.expectEqualStrings(expected, split.region);
 }
 
 test "quant kernel codegen defaults to check mode" {
