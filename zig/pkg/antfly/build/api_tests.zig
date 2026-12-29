@@ -1482,6 +1482,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "hierarchy navigation validates revisions without building a tree for every coordinate",
             "hierarchy navigation hydration validates the planned unit fingerprint",
             "hosted hierarchy navigation routes projection-safe hydration and advances cursors",
+            "routed read waves stop fallback on a late refusal or cancellation",
             "routed internal reads require an explicit peer fence acknowledgement",
             "generation handoff receipt local forwarding certifies the strict read index before admission",
             "routing sessions reserve authoritative snapshots for cross-table plans",

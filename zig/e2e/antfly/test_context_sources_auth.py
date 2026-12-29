@@ -3196,6 +3196,65 @@ def _check_compacted_vector_roles(api, embedder, reranker, ranking, request):
         generator.stop()
 
 
+def _check_embedding_retry_revocation(
+    api, embedder, reranker, path, query, reader, filter_path, markers
+):
+    # Only this query uses the probe text. The fixture's background enrichment
+    # calls remain successful, including during the transient reply.
+    probe = "protected vector retry revision probe"
+    payload = {**query, "semantic_search": probe}
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    changed = Future()
+    calls = []
+    before = reranker.requests_received
+    phase = "withdrawn"
+
+    def reply(inputs):
+        if probe not in inputs:
+            return None
+        calls.append(phase)
+        if calls.count(phase) != 1:
+            return None
+        if phase == "withdrawn":
+            try:
+                api.put(filter_path, {"term": {"org": "unavailable"}})
+                removed = api.request_raw("DELETE", filter_path)
+                assert removed.status_code in (200, 204), removed.status_code
+            except Exception as exc:
+                changed.set_exception(exc)
+            else:
+                changed.set_result(None)
+        return 503
+
+    def submit():
+        return requests.post(
+            api.url + path, auth=(reader, reader), json=payload, timeout=30
+        )
+
+    previous = embedder.before_reply
+    embedder.before_reply = reply
+    try:
+        blocked = submit()
+        assert changed.done(), blocked.status_code
+        changed.result()
+        _assert_query_withheld(blocked, markers)
+        assert calls == ["withdrawn"]
+        assert reranker.requests_received == before
+
+        # The same input on fresh admission must actually retry the 503.
+        # Neither a cached result nor a non-retrying provider proves this.
+        phase = "fresh"
+        allowed = submit()
+        assert calls == ["withdrawn", "fresh", "fresh"]
+        assert allowed.status_code == 200, allowed.status_code
+        fresh = allowed.json()["responses"][0]
+        assert fresh["profile"]["reranker"]["documents_reranked"] > 0
+        assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated"
+        assert reranker.requests_received > before
+    finally:
+        embedder.before_reply = previous
+
+
 def _check_embedding_role_revocation(
     api, embedder, reranker, path, query, markers, request
 ):
@@ -3890,6 +3949,16 @@ def test_artifact_vector_search_requires_source_access(
         downstream_reranker=inference_reranker_server,
     )
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+    _check_embedding_retry_revocation(
+        api,
+        progressive_openai_embedder,
+        inference_reranker_server,
+        query_path,
+        embedding_query,
+        "vector_reader",
+        filter_path,
+        markers,
+    )
     _record_revocation(request, "embedding-regrant", blocked)
 
     fresh, blocked = _check_model_revision(

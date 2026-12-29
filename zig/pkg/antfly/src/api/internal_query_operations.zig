@@ -157,6 +157,8 @@ pub const Context = struct {
 };
 
 pub const QueryPlanningContext = struct {
+    /// Borrowed only by the synchronous semantic planner and its embedder.
+    derived_release: ?db_mod.types.SearchRequest.DerivedRelease = null,
     distinguish_missing_index: bool = false,
     retry_not_before_ns: ?*u64 = null,
     /// Borrowed from the coordinator's immutable query catalog cut. Carrying
@@ -198,7 +200,29 @@ pub const QueryEmbeddingCache = struct {
     budget: *cache_budget.CacheBudget,
 };
 
+// A provider can translate an attempt failure into a transport error. Keep
+// the original denial local to this request, even on a shared cache miss.
+const QueryAdmission = struct {
+    release: ?db_mod.types.SearchRequest.DerivedRelease,
+    failure: ?anyerror = null,
+
+    fn revalidate(self: *@This()) !void {
+        const release = self.release orelse return;
+        if (self.failure) |err| return err;
+        release.revalidate() catch |err| {
+            self.failure = err;
+            return err;
+        };
+    }
+
+    fn check(raw: *anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        try self.revalidate();
+    }
+};
+
 pub const QueryEmbeddingOptions = struct {
+    admission: ?*QueryAdmission = null,
     retry_not_before_ns: ?*u64 = null,
     storage: ?QueryEmbeddingCache = null,
     domain: managed_embedder.QueryCacheSecurityDomain = .internal,
@@ -209,6 +233,7 @@ pub const QueryEmbeddingOptions = struct {
 };
 
 const QueryComputeContext = struct {
+    admission: ?*QueryAdmission,
     prepared: *const managed_embedder.ManagedEmbedder.PreparedQueryEmbedding,
     text: []const u8,
     embedding_template: ?[]const u8,
@@ -218,7 +243,14 @@ const QueryComputeContext = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         _ = db_mod.enrichment_types.interactive_embed_inflight.fetchAdd(1, .monotonic);
         defer _ = db_mod.enrichment_types.interactive_embed_inflight.fetchSub(1, .monotonic);
-        return self.prepared.embedWithRetryHint(alloc, self.text, self.embedding_template, self.retry_not_before_ns);
+        const outcome = self.prepared.embedWithRetryHint(alloc, self.text, self.embedding_template, self.retry_not_before_ns);
+        // Check before the cache can publish a vector or share a failure
+        // with waiters that have independent credentials and revisions.
+        if (self.admission) |admission| admission.revalidate() catch {
+            if (outcome) |vector| alloc.free(vector) else |_| {}
+            return error.QueryEmbeddingProducerDenied;
+        };
+        return outcome;
     }
 };
 
@@ -244,7 +276,7 @@ pub fn computeManagedQueryVector(
             return err;
         };
         defer prepared.deinit(alloc);
-        var compute = QueryComputeContext{ .prepared = &prepared, .text = text, .embedding_template = embedding_template, .retry_not_before_ns = options.retry_not_before_ns };
+        var compute = QueryComputeContext{ .admission = options.admission, .prepared = &prepared, .text = text, .embedding_template = embedding_template, .retry_not_before_ns = options.retry_not_before_ns };
         const result = computePreparedQueryVector(&compute, alloc, options, deadline);
         return result catch |err| {
             // Never publish a different revision under the rejected cache key.
@@ -293,6 +325,26 @@ pub fn planSemanticQueryKind(
     embedding_template: ?[]const u8,
     limit: u32,
 ) !query_contract.SemanticQuery {
+    var admission = QueryAdmission{ .release = planning.derived_release };
+    const result = planAdmittedQuery(allow_sparse, planning, alloc, table_name, index_name, semantic_search, embedding_template, limit, &admission) catch |err| return admission.failure orelse err;
+    errdefer result.deinit(alloc);
+    // Cache hits and coalesced waiters need their own check. Neither ran
+    // the provider callback on this admission.
+    try admission.revalidate();
+    return result;
+}
+
+fn planAdmittedQuery(
+    allow_sparse: bool,
+    planning: QueryPlanningContext,
+    alloc: std.mem.Allocator,
+    table_name: []const u8,
+    index_name: []const u8,
+    semantic_search: []const u8,
+    embedding_template: ?[]const u8,
+    limit: u32,
+    admission: *QueryAdmission,
+) !query_contract.SemanticQuery {
     if (semantic_search.len > max_query_embedding_input_bytes) return error.QueryEmbeddingInputTooLarge;
     if (embedding_template) |value| {
         if (value.len > max_query_embedding_template_bytes) return error.QueryEmbeddingInputTooLarge;
@@ -304,7 +356,9 @@ pub fn planSemanticQueryKind(
     var snapshot: ?metadata_api.AdminSnapshot = if (planning.indexes_json == null) try planning.adminSnapshot() else null;
     defer if (snapshot) |*value| planning.freeAdminSnapshot(value);
     const indexes_json = planning.indexes_json orelse (tables_api.findTableByName(&snapshot.?, table_name) orelse return error.TableNotFound).indexes_json;
+    try admission.revalidate();
     var runtime = try managed_embedder.ManagedEmbedder.initFromIndexesJsonWithOptions(alloc, indexes_json, .{
+        .admission_guard = if (admission.release != null) .{ .ptr = admission, .check = QueryAdmission.check } else null,
         .antfly_provider = planning.antfly_provider,
         .io = planning.io,
         .deadline_ns = embedding_deadline_ns,
@@ -332,6 +386,7 @@ pub fn planSemanticQueryKind(
     return .{
         .dense = .{
             .vector = computeManagedQueryVector(&runtime, alloc, index_name, semantic_search, embedding_template, .{
+                .admission = if (admission.release != null) admission else null,
                 .storage = if (planning.query_embedding_cache) |cache|
                     if (planning.query_embedding_budget) |budget| .{ .cache = cache, .budget = budget } else null
                 else
@@ -406,6 +461,18 @@ test "semantic query planning reuses equivalent embeddings across tables and iso
     };
     const FakeProvider = struct {
         calls: usize = 0,
+        revoked: bool = false,
+        withdraw_on_dispatch: bool = false,
+
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.revoked) return error.Forbidden;
+        }
+
+        fn revokeOnHit(ptr: *anyopaque, _: query_embedding_cache.Key) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.revoked = true;
+        }
 
         fn provider(self: *@This()) managed_embedder.AntflyProvider {
             return .{
@@ -418,6 +485,7 @@ test "semantic query planning reuses equivalent embeddings across tables and iso
         fn embedDense(ptr: *anyopaque, inner_alloc: std.mem.Allocator, _: []const u8, texts: []const []const u8) ![][]f32 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
+            if (self.withdraw_on_dispatch) self.revoked = true;
             const vectors = try inner_alloc.alloc([]f32, texts.len);
             errdefer inner_alloc.free(vectors);
             var initialized: usize = 0;
@@ -429,7 +497,9 @@ test "semantic query planning reuses equivalent embeddings across tables and iso
             return vectors;
         }
 
-        fn embedSparse(_: *anyopaque, inner_alloc: std.mem.Allocator, _: []const u8, _: []const []const u8) ![]db_embedder.SparseEmbedding {
+        fn embedSparse(ptr: *anyopaque, inner_alloc: std.mem.Allocator, _: []const u8, _: []const []const u8) ![]db_embedder.SparseEmbedding {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.withdraw_on_dispatch) self.revoked = true;
             const batch = try inner_alloc.alloc(db_embedder.SparseEmbedding, 1);
             errdefer inner_alloc.free(batch);
             const indices = try inner_alloc.dupe(u32, &.{17});
@@ -508,6 +578,32 @@ test "semantic query planning reuses equivalent embeddings across tables and iso
         planSemanticQuery(expired, alloc, "docs_a", "semantic_idx", "same query", null, 5),
     );
     try std.testing.expectEqual(@as(usize, 4), provider.calls);
+
+    var guarded = base;
+    guarded.derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&provider, FakeProvider.check);
+    // A hit borrows no provider, but can still pause after pinning the vector.
+    cache.setLifecycleHook(.{ .ptr = &provider, .after_pin = FakeProvider.revokeOnHit });
+    try std.testing.expectError(error.Forbidden, planSemanticQuery(guarded, alloc, "docs_a", "semantic_idx", "same query", null, 5));
+    cache.setLifecycleHook(null);
+    try std.testing.expect(provider.revoked);
+    try std.testing.expectEqual(@as(usize, 4), provider.calls);
+
+    // A denied producer must not publish its answer into a shared cache.
+    provider.revoked = false;
+    provider.withdraw_on_dispatch = true;
+    try std.testing.expectError(error.Forbidden, planSemanticQuery(guarded, alloc, "docs_a", "semantic_idx", "new question", null, 5));
+    try std.testing.expect(provider.revoked);
+    try std.testing.expectEqual(@as(usize, 5), provider.calls);
+    provider.revoked = false;
+    provider.withdraw_on_dispatch = false;
+    const retry = try planSemanticQuery(guarded, alloc, "docs_a", "semantic_idx", "new question", null, 5);
+    defer alloc.free(retry.vector);
+    try std.testing.expectEqual(@as(usize, 6), provider.calls);
+
+    sparse.derived_release = guarded.derived_release;
+    provider.withdraw_on_dispatch = true;
+    try std.testing.expectError(error.Forbidden, planSemanticQueryKind(true, sparse, alloc, "docs_a", "lex", "withdrawn", null, 5));
+    try std.testing.expect(provider.revoked);
 }
 
 const SemanticStatusResolver = struct {

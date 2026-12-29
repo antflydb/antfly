@@ -2541,9 +2541,14 @@ pub const SemanticStatusResolver = struct {
     ) !query_contract.SemanticQuery {
         const self: *SemanticStatusResolver = @ptrCast(@alignCast(ptr));
         try ensureRequestActive(self.query_cancellation);
-        // Semantic planning may call a remote model. Admit the selected
-        // producer before that side effect, then check the full parsed
-        // request again after embedding in case the grants changed.
+        // Semantic planning can probe a model, wait on a shared cache entry
+        // or retry before a complete SearchRequest exists. Keep the same
+        // root and selected producer admission until this embedding returns.
+        const qa = @import("query_authorization.zig");
+        const identity: ?AuthenticatedIdentity = if (self.source_access) |access| access.identity else null;
+        var foreign = qa.ForeignReads.init(alloc, null);
+        defer foreign.deinit();
+        var release = qa.Release(ApiHttpServer.DerivedRead){ .grant = null };
         if (self.source_access) |access| {
             const server = self.server orelse return error.UnsupportedQueryRequest;
             const resolver = self.catalog_resolver orelse return error.UnsupportedQueryRequest;
@@ -2554,9 +2559,21 @@ pub const SemanticStatusResolver = struct {
                 .execution_deadline_ns = self.query_embedding_deadline_ns,
                 .cancellation = self.query_cancellation,
             };
-            _ = try server.requireContextIndexQueryRead(resolver, access.reads, table_name, &selector, access.identity);
+            const source = try server.requireContextIndexQueryRead(resolver, access.reads, table_name, &selector, access.identity);
+            const root = ApiHttpServer.LiveRootRead.init(&identity, table_name, .{
+                .deadline_ns = selector.execution_deadline_ns,
+                .cancellation = selector.cancellation orelse .none,
+            });
+            if (root != null or source != null) release.grant = .{
+                .alloc = alloc,
+                .root = root,
+                .source = source,
+                .foreign = &foreign,
+                .catalog = null,
+            };
         }
         const planned = internal_query_operations.planSemanticQueryKind(allow_sparse, .{
+            .derived_release = release.checkpoint(),
             .distinguish_missing_index = self.server != null,
             .indexes_json = self.pinned_indexes_json,
             .ptr = self.source.ptr,

@@ -7944,6 +7944,27 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("read.revalidate();returnerr;", flow[execute:])
         self.assertIn("read.revalidate();returnsummary;", flow[execute:])
 
+    def test_read_waves_check_owner_denials_before_retry_or_projection(self):
+        source = (ROOT / "antfly/src/api/table_reads.zig").read_text()
+        start = source.index("const ReadWave = struct {")
+        end = source.index("\n};", start)
+        # An independent group could stop at the first connection error,
+        # missing a refusal already returned by another owner.
+        outside = "".join(t.value for t in tokens(source[:start] + source[end:]))
+        self.assertNotIn("std.Io.Group", outside)
+        self.assertNotIn(".async(", outside)
+        finish = function_flow(source[start:end], "finish")
+        joined = finish.index("self.group.await(")
+        checked = finish.index("checkQueryDeadline(", joined)
+        self.assertLess(checked, finish.index("checkReadWave(", joined))
+        options = function_flow(source, "hierarchyNavigationLookupOptions")
+        self.assertIn(".privacy_policy_version=req.privacy_policy_version", options)
+        hydrate = function_flow(source, "hydrateDistributedGroupedUnitHits")
+        self.assertIn(
+            "source_options.credential_filter_json=req.authorization_filter_query_json;",
+            hydrate,
+        )
+
     def test_semantic_source_grants_precede_embedding_and_cover_final_plan(self):
         source = (ROOT / "antfly/src/api/http_server.zig").read_text()
         start = source.index("fn resolveQueryKind(")
@@ -7953,6 +7974,19 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("if(self.source_access)|access|", resolve[:admit])
         self.assertLess(
             admit, resolve.index("internal_query_operations.planSemanticQueryKind(")
+        )
+        self.assertIn(".derived_release=release.checkpoint()", resolve[admit:])
+        planner = (ROOT / "antfly/src/api/internal_query_operations.zig").read_text()
+        plan = function_flow(planner, "planAdmittedQuery")
+        self.assertLess(
+            plan.index("tryadmission.revalidate();"),
+            plan.index("ManagedEmbedder.initFromIndexesJsonWithOptions("),
+        )
+        self.assertIn(".check=QueryAdmission.check", plan)
+        returned = function_flow(planner, "planSemanticQueryKind")
+        self.assertLess(
+            returned.index("tryadmission.revalidate();"),
+            returned.index("returnresult;"),
         )
         start = source.index("fn executePlainPublicTableQueryWithDelivery(")
         end = source.index("const CatalogGraphReadContext = struct", start)

@@ -2432,9 +2432,14 @@ class OpenAiEmbeddingServer:
                         },
                     }
                 ).encode("utf-8")
-                if callback := outer.before_reply:
-                    callback(inputs)
-                self.send_response(200)
+                # An explicit one-shot transient reply exercises the query
+                # embedder's retry path after a synchronous policy change.
+                callback = outer.before_reply
+                if callback and callback(inputs) == 503:
+                    body = b'{"error":{"message":"embedding unavailable"}}'
+                    self.send_response(503)
+                else:
+                    self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
