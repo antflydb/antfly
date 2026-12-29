@@ -360,6 +360,7 @@ test {
     _ = @import("gated_delta_recurrence.zig");
     _ = @import("grouped_q4_0_projection.zig");
     _ = @import("q4_0_ordered_pair.zig");
+    _ = @import("q4_0_gated_pair_q8_1.zig");
     _ = @import("dense_bf16_projection.zig");
     _ = @import("dense_q4_0_i8_projection.zig");
     _ = @import("sequence_training.zig");

@@ -14004,7 +14004,7 @@ extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w
     const unsigned char* weight_up,
     unsigned int activation
 ) {
-// quant-kernel-codegen:begin cuda e4b ffn single (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.gated_pair_q8_1.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 const unsigned int group_cols = 4u;
 const unsigned int groups_per_wave = 4u;
 const unsigned int waves = 2u;
@@ -14085,7 +14085,7 @@ if (warp == 0u) {
 float x = activated[lane];
 antfly_q8_1_store_block(dst_q8 + global_q8_out_block * 36u, lane, x);
 }
-// quant-kernel-codegen:end cuda e4b ffn single
+// tile-codegen:end quant_cuda.gated_pair_q8_1.0 family
 }
 
 extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows2(
@@ -14096,7 +14096,7 @@ extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w
     unsigned int rows,
     unsigned int activation
 ) {
-// quant-kernel-codegen:begin cuda e4b ffn pair (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.gated_pair_q8_1.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 const unsigned int group_cols = 4u;
 const unsigned int groups_per_wave = 4u;
 const unsigned int waves = 2u;
@@ -14214,7 +14214,7 @@ unsigned int row = row0 + warp;
 float x = activated[warp][lane];
 antfly_q8_1_store_block(dst_q8 + (row * out_row_blocks + q8_out_block) * 36u, lane, x);
 }
-// quant-kernel-codegen:end cuda e4b ffn pair
+// tile-codegen:end quant_cuda.gated_pair_q8_1.1 family
 }
 
 extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows4(
@@ -14225,7 +14225,7 @@ extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w
     unsigned int rows,
     unsigned int activation
 ) {
-// quant-kernel-codegen:begin cuda e4b ffn columns_first (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.gated_pair_q8_1.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 const unsigned int group_cols = 4u;
 const unsigned int groups_per_wave = 4u;
 const unsigned int waves = 2u;
@@ -14342,7 +14342,7 @@ unsigned int row = row_base + warp;
 float x = activated[warp][lane];
 antfly_store_q8_1_zero_sum_warp(dst_q8, row, out_row_blocks, q8_out_block, lane, x);
 }
-// quant-kernel-codegen:end cuda e4b ffn columns_first
+// tile-codegen:end quant_cuda.gated_pair_q8_1.2 family
 }
 
 extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows8_c2(
@@ -14353,7 +14353,7 @@ extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w
     unsigned int rows,
     unsigned int activation
 ) {
-// quant-kernel-codegen:begin cuda e4b ffn rows_first (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.gated_pair_q8_1.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 const unsigned int group_cols = 2u;
 const unsigned int groups_per_wave = 4u;
 const unsigned int waves = 4u;
@@ -14454,7 +14454,7 @@ unsigned int row = row_base + warp;
 float x = activated[warp][lane];
 antfly_store_q8_1_zero_sum_warp(dst_q8, row, out_row_blocks, q8_out_block, lane, x);
 }
-// quant-kernel-codegen:end cuda e4b ffn rows_first
+// tile-codegen:end quant_cuda.gated_pair_q8_1.3 family
 }
 
 extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows16_c1(
@@ -14465,7 +14465,7 @@ extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w
     unsigned int rows,
     unsigned int activation
 ) {
-// quant-kernel-codegen:begin cuda e4b ffn packed_weights_first (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.gated_pair_q8_1.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 const unsigned int groups_per_wave = 4u;
 const unsigned int warps_per_group = 4u;
 const unsigned int waves = 8u;
@@ -14570,7 +14570,7 @@ unsigned int row = row_base + warp;
 float x = activated[warp][lane];
 antfly_q8_1_store_block(dst_q8 + (row * out_row_blocks + q8_out_block) * 36u, lane, x);
 }
-// quant-kernel-codegen:end cuda e4b ffn packed_weights_first
+// tile-codegen:end quant_cuda.gated_pair_q8_1.4 family
 }
 
 // tile-codegen:begin projection.direct.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)

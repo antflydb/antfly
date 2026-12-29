@@ -70,6 +70,7 @@ The agent-facing rules are in `zig/pkg/inference/src/ops/AGENTS.md`.
 | BF16 projection with top-1 reduction | `src/ops/cuda/projection_top1_bf16.zig` | Fixed K1024/N248320 schedule, suppression policy, two-stage reduction and 32768/16-byte shared memory |
 | Embedded CUDA program ownership | `src/ops/cuda/embedded_module.zig` | Transactional entry lookup, lazy per-image ownership and direct caller-owned launches |
 | Q4_0/Q8_1 singleton projections | `src/tile/families/native/cuda/projection_direct.cu`, `src/ops/cuda/kernels.zig` | Exact K/N geometry, single-row admission, column ownership, 4/5/8-warp schedules, F32 publication and immutable ordinary/prepared launch identity |
+| Q4_0 gated pair with q8_1 input and output | `zig/lib/tile/src/q4_0_gated_pair_q8_1.zig` (tile family `quant_cuda.gated_pair_q8_1`, the bodies of the five `antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn*` ABI shells; formerly quant-kernel-codegen) | Fixed 2,560 → 10,240 geometry, five row/column geometries and their acquisition order and register spelling, packed-pair dot, warp sums, shared partial layout and q8_1 block store |
 | CPU packed QKV rotation | `src/ops/native_compute.zig` | F32 packed token rows, shared height/width phase tables, two rotated 12-head planes and a direct value copy |
 | Dense projection admission | `dense_projection_policy.zig` | Workload, rows, output width, quant layout and packed-expert exclusion |
 
@@ -320,7 +321,8 @@ Tile renderer and native specialization sources remain authored production code.
 
 Direct Metal/CUDA exports belong to a generated region. Freshness checking
 rejects new direct or ABI-macro exports outside generator ownership. Fourteen
-legacy ABI shells contain quant-owned numerical regions and retain that owner.
+legacy ABI shells contain generated numerical regions: nine are quant-owned
+and the five Q4_0 gated pair shells are tile-owned.
 Do not add a second generator around them.
 
 New native families can keep readable `.cu` or `.metal` source under

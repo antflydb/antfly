@@ -15,7 +15,6 @@
 
 const std = @import("std");
 const quant_kernel_compiler = @import("graph/quant_kernel_compiler.zig");
-const cuda_ffn_renderer = @import("graph/quant_kernel_cuda_ffn_renderer.zig");
 const cuda_renderer = @import("graph/quant_kernel_cuda_renderer.zig");
 const cpu_q8_renderer = @import("graph/quant_kernel_cpu_q8_renderer.zig");
 const cpu_k_projection_renderer = @import("graph/quant_kernel_cpu_k_projection_renderer.zig");
@@ -214,7 +213,7 @@ fn validateCudaAttentionHelpers(_: std.mem.Allocator, split: SourceRegion) !void
 fn validateCudaDevMatmulHelpers(_: std.mem.Allocator, split: SourceRegion) !void {
     try quant_kernel_compiler.validateCudaRuntimeDevMatmulExternalHelpers(split.prefix);
 }
-const cuda_runtime_source_owners = nativeSourceOwners(cuda_ffn_renderer.owners) ++ [_]NativeSourceOwner{
+const cuda_runtime_source_owners = [_]NativeSourceOwner{
     nativeSourceOwner(cuda_shared_helpers_begin, cuda_shared_helpers_end, cuda_renderer.renderRuntimeSharedHelpers),
     nativeSourceOwner("// quant-kernel-codegen:begin Q4 Q8 packed-pair dot (do not edit; run: zig build quant-kernel-codegen -- --write)", "// quant-kernel-codegen:end Q4 Q8 packed-pair dot", cuda_renderer.renderQ4Q8PackedPairHelper),
     nativeSourceOwner(cuda_production_matmul_begin, cuda_production_matmul_end, quant_kernel_compiler.renderCudaRuntimeProductionMatmulRegion),
