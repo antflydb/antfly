@@ -48,13 +48,13 @@ const agents_subcommands = [_][]const u8{ "retrieval", "query-builder" };
 const connections_subcommands = [_][]const u8{ "login", "list", "models", "logout" };
 const auth_subcommands = [_][]const u8{ "me", "users", "permissions", "roles", "row-filters", "subjects", "api-keys" };
 const inference_subcommands = [_][]const u8{
-    "run",          "embed",            "classify",             "generate",
-    "chat",         "compile-artifact", "export",               "quantize",
-    "run-artifact", "transcribe",       "read",                 "extract",
-    "compare",      "finetune",         "smoke",                "list",
-    "pull",         "convert",          "cuda-info",            "rerank",
-    "decisions",    "a4b-pack",         "quant-kernel-codegen", "metal-info",
-    "bench-cuda",   "version",
+    "run",          "embed",            "classify",   "generate",
+    "chat",         "compile-artifact", "export",     "quantize",
+    "run-artifact", "transcribe",       "read",       "extract",
+    "compare",      "finetune",         "smoke",      "list",
+    "pull",         "convert",          "cuda-info",  "rerank",
+    "decisions",    "a4b-pack",         "metal-info", "bench-cuda",
+    "version",
 };
 const lite_subcommands = [_][]const u8{
     "init",           "status",  "info",   "batch",      "lookup",
@@ -342,6 +342,7 @@ test "zsh completion contains nested inference and completion commands" {
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "storage) subcommands=(migrate verify-lake-cache-key rewrap-lake-cache-key verify-artifacts") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "sources) subcommands=(configure settings)") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "inference) subcommands=(run embed classify") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "quant-kernel-codegen") == null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "completion) subcommands=(bash zsh fish)") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "else subcommands=(create drop list get wait maintenance)") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "standby) subcommands=(status slot seed fence promote rejoin follow switchover stream commit artifact)") != null);

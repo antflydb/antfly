@@ -378,7 +378,7 @@ pub const Trainer = struct {
         hash.update("antfly.boundary-native-trainer.v1\x00");
         hash.update("pinned_all_trainable_zero_loss_fallback_v1\x00");
         if (options.execution != .native) hash.update("resident_f32_optimizer_v1\x00");
-        if (options.execution == .resident_cuda) {
+        if (@import("build_options").enable_cuda and options.execution == .resident_cuda) {
             hash.update("cuda_f32_training_v41_blas_identity\x00");
             // Identical SGEMM operands can follow different reduction orders
             // across cuBLAS releases. Never resume under an unrecorded runtime.
