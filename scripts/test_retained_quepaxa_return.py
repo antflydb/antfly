@@ -530,7 +530,7 @@ def test_return_guard_fences_only_the_returned_group(changed, adding, relocated)
         ("no-approval", "donor scopes"),
         ("wrong-approval", "donor approvals"),
         ("wrong-live-cluster", "recovered Raft destination"),
-        ("prior-epoch", "inadmissible native return cutover roster"),
+        ("prior-epoch", "authenticated successor history and signed readiness"),
         ("reused-donor", "inadmissible native return cutover roster"),
         ("omitted-target", "recovered Raft destination"),
         ("no-cold-reopen", "incomplete or stale voter recovery"),
@@ -572,6 +572,10 @@ def test_incomplete_retained_return_blocks_fleet(recovery_case, fault, reason):
         if fault == "prior-epoch":
             plan["source_epoch"] = 2
             digest = plan_digest(plan)
+            # Matching active checkpoints alone cannot prove a signed
+            # successor activation or the inherited predecessor prefix.
+            for (row,) in scan.raft_packages.by_wal.values():
+                row["native_return"]["plan_sha256"] = digest
         else:
             plan["target_voters"] = [2, 5]
             # Exercise the independent fleet guard with the matching v4 pin.

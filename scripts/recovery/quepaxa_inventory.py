@@ -89,7 +89,10 @@ def collect_replicas(
     prefixes = CheckpointPrefixes()
 
     def prepare(node, root, options, generations, cache, retained):
-        targets = list(derive_targets(node, scope, root, *options))
+        # Only registered, stopped donors can simultaneously retain a sealed
+        # archive and its old WAL. Decide from the same pinned disk walk.
+        extra = {"generations": generations} if retained_returns else {}
+        targets = list(derive_targets(node, scope, root, *options, **extra))
         manifests = {
             (root / target.path).parent / "archive.v1.json"
             for _, target, _ in targets

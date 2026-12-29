@@ -1282,6 +1282,11 @@ def _wait_for_terminal_restore_job(
         last = job["phase"]
         if last in {"succeeded", "failed", "cancelled"}:
             return job
+        # Retries keep a typed reason in the running job. Never include
+        # arbitrary server text, which can contain paths or user data.
+        reason = job.get("error")
+        if isinstance(reason, str) and re.fullmatch(r"[A-Z][A-Za-z0-9]{1,79}", reason):
+            last = f"{last} ({reason})"
         delay = 0.1
     raise AssertionError(f"restore job {job_id} did not finish, last status {last}")
 
@@ -10173,7 +10178,7 @@ _raft_roster_applied = partial(stable_voter_reports, backend="raft")
 
 
 def _rotate_transfer_ring(work, transfer):
-    """Publish a dual-read ring for live donors and a successor-only ring for recipients."""
+    """Publish a dual-read ring and a successor-only ring for fresh cuts."""
     ring = json.loads(transfer.read_text())
     replacement = {"id": "next-transfer", "key": secrets.token_hex(32)}
     assert all(key["id"] != replacement["id"] for key in ring["keys"])
@@ -12660,8 +12665,9 @@ def _exercise_raft_replacement(
                     )
                     payloads = snapshots_for(recipient) - previous_payloads
                     assert payloads, cluster.debug_logs()
+                    received = {}
                     for payload in payloads:
-                        _raft_snapshot_command(
+                        receipt = _raft_snapshot_command(
                             binary,
                             payload,
                             owner,
@@ -12669,6 +12675,7 @@ def _exercise_raft_replacement(
                             transfer=successor,
                             scope=scope,
                         )
+                        received[receipt["sha256"]] = receipt
                         _raft_snapshot_command(
                             binary,
                             payload,
@@ -12728,7 +12735,7 @@ def _exercise_raft_replacement(
                             historical.update(
                                 p for p in cuts if (node, p.name) in missed_cut
                             )
-                    _audit_snapshot_keys(
+                    audited = _audit_snapshot_keys(
                         binary,
                         voters,
                         rings["WAL"],
@@ -12739,6 +12746,24 @@ def _exercise_raft_replacement(
                         old_paths=wal_dependencies,
                         historical_paths=historical,
                     )
+                    # Reconcile the installed cut after a cold reopen. A fresh
+                    # local checkpoint with the new key cannot substitute for it.
+                    installed = [
+                        row
+                        for row in audited["copies"]
+                        if row["format"] == "raft_snapshot"
+                        and row["expected_sha256"] in received
+                    ]
+                    assert installed
+                    for row in installed:
+                        receipt = received[row["expected_sha256"]]
+                        for field in (
+                            "owner",
+                            "digest",
+                            "transfer_materialization",
+                            "transfer_dependencies",
+                        ):
+                            assert row[field] == receipt[field]
                     # No active process retains the historical ring in memory.
                     cluster.process_env[transfer_setting] = str(successor)
                     for node in after:
@@ -12942,6 +12967,284 @@ def _exercise_raft_replacement(
     record_volume_evidence(request)
 
 
+def _assert_directory_transfer(
+    report, transfer, scope, group, index, manifest_len, *, frozen=False
+):
+    # The encrypted manifest authenticates this particular materialization.
+    # An intact payload alone cannot establish a protected directory transfer.
+    assert 0 < manifest_len <= 64 * 1024
+    assert report["transfer_scope"] == scope
+    materialization = report["transfer_materialization"]
+    assert re.fullmatch(r"[0-9a-f]{32}", materialization)
+    cut = f"{scope}/group-{group}/index-{index}"
+    key_id = json.loads(transfer.read_text())["active"]
+    dependencies = report["transfer_dependencies"]
+    suites = report["transfer_ciphers"]
+    assert (
+        dependencies.keys()
+        == suites.keys()
+        == {"payload", "witness", "primary", "frozen"}
+    )
+    for role, evidence in dependencies.items():
+        present = role != "frozen" or frozen
+        assert report[f"{role}_key_id"] == (key_id if present else None)
+        assert (evidence is not None) == present
+        assert (suites[role] is not None) == present
+        if present:
+            assert evidence["role"] == f"raft_transfer_{role}"
+            assert evidence["key_reference"] == key_id
+            assert evidence["cipher"] == "aes256-gcm"
+    assert dependencies["payload"]["member"] == cut
+    assert (
+        dependencies["witness"]["scope"] == "antfly/data-raft/apply-snapshot-witness/v1"
+    )
+    assert dependencies["witness"]["member"] == f"{cut}/{materialization}"
+    assert suites["witness"] == "aes256-gcm"
+    assert suites["payload"]["cipher"] == "aes256-gcm"
+    assert suites["payload"]["envelope_cipher"] == "aes256-gcm"
+    for role in ("primary", "frozen") if frozen else ("primary",):
+        assert dependencies[role]["member"] == f"raft/native/{cut}/{role}"
+        store = suites[role]
+        assert store["envelope_cipher"] == store["manifest_cipher"] == "aes256-gcm"
+        assert store["runs"] == store["aes256_gcm_runs"]
+    if frozen:
+        assert suites["frozen"]["runs"] > 0
+
+
+def _verify_raft_inner_snapshot(binary, path, group, transfer, scope, wrong):
+    # An unwrapped AFRSPAY v2 shell carries a separately protected AFSE
+    # materialization witness followed by the encrypted directory image.
+    header = struct.Struct("<8sIIQQQ32sQ32s")
+    with path.open("rb") as source:
+        magic, version, size, index, term, length, digest, manifest_len, pin = (
+            header.unpack(source.read(header.size))
+        )
+        assert (magic, version, size) == (b"AFRSPAY\0", 2, header.size)
+        assert path.name == f"state-{index}-{term}.snap"
+        assert 0 < manifest_len <= 64 * 1024
+        assert path.stat().st_size == size + manifest_len + length
+        witness = source.read(manifest_len)
+        assert witness.startswith(b"AFSE\x02\x00\x02\x00")
+        assert hashlib.sha256(witness).digest() == pin
+        assert source.read(10) == b"ANTFLYE\n\x02\x00"
+
+    def invoke(operation, expected_group, ring, expected_scope):
+        command = [
+            binary,
+            "storage",
+            operation,
+            "--inner-only",
+            path,
+            str(expected_group),
+            str(index),
+            str(term),
+        ]
+        if ring is not None:
+            command.extend(["--transfer-keyring", ring])
+        if expected_scope is not None:
+            command.extend(["--transfer-scope", expected_scope])
+        return subprocess.run(command, capture_output=True, timeout=15)
+
+    before = file_sha256(path)
+    verify = "verify-raft-snapshot"
+    result = invoke(verify, group, transfer, scope)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["format"] == "raft_snapshot_transfer"
+    assert report["outer_protected"] is False
+    assert not report.keys() & {
+        "owner",
+        "cipher",
+        "ciphertext_digest",
+        "envelope_cipher",
+        "wrapping_key_id",
+        "key_id",
+        "key_dependency",
+        "changed",
+        "native_return",
+    }
+    assert (report["group"], report["index"], report["term"]) == (group, index, term)
+    assert report["size_bytes"] == path.stat().st_size
+    assert report["sha256"] == before.hex()
+    assert report["digest"] == digest.hex()
+    _assert_directory_transfer(report, transfer, scope, group, index, manifest_len)
+    _audit_retained_raft_transfer(binary, path, before, report, transfer, wrong)
+    for args in (
+        (verify, group, wrong, scope),
+        (verify, group, transfer, secrets.token_hex(16)),
+        (verify, group + 1, transfer, scope),
+        (verify, group, None, scope),
+        (verify, group, transfer, None),
+        ("rewrap-raft-snapshot", group, transfer, scope),
+    ):
+        denied = invoke(*args)
+        assert denied.returncode > 0 and not denied.stdout
+    assert file_sha256(path) == before
+
+
+def _audit_retained_raft_transfer(binary, path, before, report, transfer, wrong):
+    # The retained copy has neither a WAL owner nor the live root lock.
+    # A valid nested transfer still blocks retirement of the transfer key.
+    scripts = REPO_ROOT.parent / "scripts"
+    with tempfile.TemporaryDirectory(dir=transfer.parent) as tmp:
+        held = Path(tmp) / path.name
+        shutil.copyfile(path, held)
+        inventory = Path(tmp) / "inventory.json"
+
+        def collect(entries):
+            command = [
+                sys.executable,
+                "-B",
+                scripts / "collect_raft_transfer_inventory.py",
+            ]
+            for ref, source in entries.items():
+                command.extend(
+                    [
+                        "--checkpoint",
+                        ref,
+                        source,
+                        str(report["group"]),
+                        str(report["index"]),
+                        str(report["term"]),
+                        report["transfer_scope"],
+                        report["digest"],
+                        before.hex(),
+                    ]
+                )
+            result = subprocess.run(command, capture_output=True, timeout=30)
+            assert result.returncode == 0, result.stderr
+            copies = json.loads(result.stdout)["copies"]
+            assert [copy["ref"] for copy in copies] == list(entries)
+            for copy in copies:
+                assert copy["format"] == "raft_snapshot_transfer"
+                assert copy["sha256"] == before.hex()
+                assert copy["digest"] == report["digest"]
+            inventory.write_bytes(result.stdout)
+            return result.stdout
+
+        detached = collect({"held-checkpoint": held})
+
+        def check(ring, key_id, expected):
+            checked = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    scripts / "verify_retained_backup_keys.py",
+                    inventory,
+                    "--antfly",
+                    binary,
+                    "--snapshot-transfer-keyring",
+                    ring,
+                    "--retiring-key",
+                    key_id,
+                    "--require-key-descriptors",
+                ],
+                capture_output=True,
+                timeout=30,
+            )
+            assert checked.returncode == expected, checked.stderr
+            return json.loads(checked.stdout)
+
+        def audit(ring, key_id, expected):
+            outcome = check(ring, key_id, expected)
+            assert "raft_transfer_coverage" not in outcome
+            (row,) = outcome["copies"]
+            assert row["ref"] == "held-checkpoint"
+            return row
+
+        active = report["witness_key_id"]
+        blocked = audit(transfer, active, 1)
+        assert blocked["status"] == "requires_key"
+        assert blocked["format"] == "raft_snapshot_transfer"
+        assert blocked["expected_sha256"] == before.hex()
+        assert blocked["transfer_ciphers"] == report["transfer_ciphers"]
+        assert blocked["transfer_dependencies"] == report["transfer_dependencies"]
+        assert "wrapping_key_id" not in blocked
+        clear = audit(transfer, "unrelated-transfer", 0)
+        assert clear["status"] == "verified_other_key"
+        assert audit(wrong, active, 2)["status"] == "unverified"
+        # Only the private copy is moved. Each canonical name has to remain
+        # in the cold inventory even when both paths point to one inode.
+        root = held.parent.resolve() / "snapshots"
+        retained = root / "retained"
+        retained.mkdir(parents=True)
+        current = held.rename(root / path.name)
+        link = retained / f"{secrets.token_hex(32)}.snap"
+        link.hardlink_to(current)
+        entries = {"active": current, "held": link}
+        collect(entries)
+        cold = check(transfer, active, 1)
+        assert cold["raft_transfer_coverage"] == [
+            {"refs": sorted(entries), "status": "verified"}
+        ]
+        assert all(row["status"] == "requires_key" for row in cold["copies"])
+        manifest = _check_voter_fleet(
+            inventory, [], cold, [active], 1, transfer_scope=report["transfer_scope"]
+        )
+        (scope,) = manifest["scopes"]
+        resources = scope["resources"]
+        assert {entry["resource"]["ref"] for entry in resources} == set(entries)
+        for entry in resources:
+            assert entry["sha256"] == before.hex()
+            assert {
+                component["role"]
+                for component in entry["components"]
+                if component["matched_retiring_keys"] == [active]
+            } == {
+                role
+                for role, value in report["transfer_dependencies"].items()
+                if value is not None
+            }
+
+        # Replay the independently approved inventory against the stopped tree.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.syspath_prepend(str(scripts))
+            from recovery.snapshots import SnapshotPaths, verify_mounted_files
+            from verify_key_retirement_evidence import match_local_inventory
+
+        pins = SnapshotPaths()
+        match_local_inventory(
+            inventory.read_bytes(),
+            cold,
+            inventory_dir=inventory.parent,
+            snapshot_paths=pins,
+            require_voter_controls=True,
+        )
+
+        def replay():
+            return verify_mounted_files({root: "cold"}, {"cold"}, {}, inventory=pins)
+
+        assert replay()["verified_payloads"] == 2
+        extra = retained / f"{secrets.token_hex(32)}.snap"
+        extra.hardlink_to(current)
+        stale = check(transfer, active, 2)
+        assert stale["raft_transfer_coverage"][0]["status"] == "unverified"
+        assert all(row["status"] == "requires_key" for row in stale["copies"])
+        with pytest.raises(ValueError, match="unlisted mounted Raft snapshot"):
+            replay()
+
+        # Releasing the active name leaves the retained dependency intact.
+        extra.unlink()
+        current.unlink()
+        collect({"held": link})
+        held_only = check(transfer, active, 1)
+        assert held_only["raft_transfer_coverage"] == [
+            {"refs": ["held"], "status": "verified"}
+        ]
+        (remaining,) = held_only["copies"]
+        assert remaining["ref"] == "held" and remaining["status"] == "requires_key"
+
+        link.rename(held)
+        inventory.write_bytes(detached)
+        assert file_sha256(held) == before
+        with held.open("r+b") as stream:
+            stream.seek(-1, os.SEEK_END)
+            altered = stream.read(1)[0] ^ 1
+            stream.seek(-1, os.SEEK_END)
+            stream.write(bytes([altered]))
+        assert audit(transfer, "unrelated-transfer", 2)["status"] == "unverified"
+
+
 def _raft_snapshot_command(
     binary,
     path,
@@ -12986,33 +13289,15 @@ def _raft_snapshot_command(
     assert report["index"] == index and report["term"] == term
     assert report["owner"] == owner
     if transfer is not None:
-        key_id = json.loads(transfer.read_text())["active"]
-        assert report["transfer_scope"] == scope
-        assert report["payload_key_id"] == key_id
-        manifest_len = int.from_bytes(header[40:48], "little")
-        assert report["witness_key_id"] == (key_id if manifest_len else None)
-        assert report["primary_key_id"] == key_id
-        assert report["frozen_key_id"] == (key_id if frozen else None)
-        dependencies = report["transfer_dependencies"]
-        assert (dependencies["frozen"] is not None) == frozen
-        assert (dependencies["witness"] is not None) == bool(manifest_len)
-        for role, evidence in dependencies.items():
-            if evidence is not None:
-                assert evidence["role"] == f"raft_transfer_{role}"
-                assert evidence["key_reference"] == report[f"{role}_key_id"]
-        suites = report["transfer_ciphers"]
-        assert (suites["frozen"] is not None) == frozen
-        if frozen:
-            history = suites["frozen"]
-            assert history["runs"] == history["aes256_gcm_runs"] > 0
-            assert dependencies["frozen"]["member"] == (
-                f"raft/native/{scope}/group-{owner.rsplit('/', 2)[-2]}/index-{index}/frozen"
-            )
-        assert (suites["witness"] is not None) == bool(manifest_len)
-        assert suites["payload"]["cipher"] == "aes256-gcm"
-        assert suites["payload"]["envelope_cipher"] == "aes256-gcm"
-        primary = suites["primary"]
-        assert primary["runs"] == primary["aes256_gcm_runs"]
+        _assert_directory_transfer(
+            report,
+            transfer,
+            scope,
+            owner.rsplit("/", 2)[-2],
+            index,
+            int.from_bytes(header[40:48], "little"),
+            frozen=frozen,
+        )
     else:
         assert "transfer_ciphers" not in report
         assert "transfer_dependencies" not in report
@@ -13195,8 +13480,8 @@ def _audit_snapshot_keys(
             assert row["cipher_scope_complete"] is True
             suites = row["transfer_ciphers"]
             required_suites.update((row["cipher"], *suites["payload"].values()))
-            if suites["witness"]:
-                required_suites.add(suites["witness"])
+            assert suites["witness"] == "aes256-gcm"
+            required_suites.add(suites["witness"])
             for role in ("primary", "frozen"):
                 store = suites[role]
                 if store:
@@ -13234,6 +13519,7 @@ def _audit_snapshot_keys(
             transfer_scope=scope,
             snapshot_rotation=snapshot_rotation,
         )
+    return cipher_report
 
 
 def _check_voter_fleet(
@@ -13605,7 +13891,46 @@ def _rotate_raft_snapshots(
     return reference, None
 
 
-def _advance_frozen_checkpoint(db, amount):
+def _uncertain_transaction_id(exc):
+    try:
+        detail = json.loads(exc.diag.message_detail or "{}")
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(detail, dict) or detail.get("retryable") is not False:
+        return None
+    tx = detail.get("transaction_id")
+    if isinstance(tx, str) and re.fullmatch("[0-9a-f]{32}", tx):
+        return tx
+    return None
+
+
+def _advance_frozen_checkpoint(cluster, db, amount):
+    """A lost reply requires both a durable decision and the exact row."""
+    psycopg = pytest.importorskip("psycopg")
+    try:
+        _write_frozen_amount(db, amount)
+        return
+    except psycopg.errors.StatementCompletionUnknown as exc:
+        tx = _uncertain_transaction_id(exc)
+        if (
+            tx is None
+            or db.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+        ):
+            raise
+
+    _observe_committed_transaction(
+        cluster, cluster.pgwire_ports.index(db.info.port), tx
+    )
+    # Subsequent setup writes would overwrite the evidence for this step.
+    assert wait_until(
+        lambda: _frozen_read(
+            db, "SELECT amount FROM frozen_transfer WHERE id = 1", [(amount,)]
+        ),
+        timeout_s=30,
+    )
+
+
+def _write_frozen_amount(db, amount):
     """Retry one refused compaction setup write, only outside a transaction."""
     psycopg = pytest.importorskip("psycopg")
     idle = psycopg.pq.TransactionStatus.IDLE
@@ -13665,16 +13990,89 @@ def test_frozen_checkpoint_setup_requires_explicit_nonapplication(monkeypatch, c
     db = SimpleNamespace(autocommit=True, info=info, execute=Mock(side_effect=update))
     monkeypatch.setattr(time, "sleep", lambda _: None)
     if case == "refused":
-        _advance_frozen_checkpoint(db, 54)
+        _advance_frozen_checkpoint(None, db, 54)
     else:
         with pytest.raises(
             psycopg.errors.StatementCompletionUnknown
             if case == "uncertain"
             else Refused
         ):
-            _advance_frozen_checkpoint(db, 54)
+            _advance_frozen_checkpoint(None, db, 54)
     assert db.execute.call_count == (2 if case in ("refused", "repeated") else 1)
     assert all(call == db.execute.call_args for call in db.execute.call_args_list)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "committed",
+        "second_attempt",
+        "aborted",
+        "wrong_row",
+        "active",
+        "retryable",
+        "malformed",
+    ],
+)
+def test_frozen_checkpoint_unknown_requires_original_receipt_and_row(
+    monkeypatch, outcome
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock, call
+
+    psycopg = pytest.importorskip("psycopg")
+    state = psycopg.pq.TransactionStatus
+    tx = "b" * 32
+    info = SimpleNamespace(port=1002, transaction_status=state.IDLE)
+    cluster = SimpleNamespace(pgwire_ports=[1001, 1002])
+    message = {"transaction_id": tx, "retryable": outcome == "retryable"}
+
+    class Unknown(psycopg.errors.StatementCompletionUnknown):
+        diag = SimpleNamespace(
+            message_detail="[]" if outcome == "malformed" else json.dumps(message)
+        )
+
+    class Refused(psycopg.errors.SystemError):
+        diag = SimpleNamespace(
+            message_primary="The statement failed before it committed; it was not applied. It is safe to retry; if the failure repeats, contact the operator.",
+            message_detail='{"retryable":true}',
+        )
+
+    update = "UPDATE frozen_transfer SET amount = 54 WHERE id = 1"
+    query = "SELECT amount FROM frozen_transfer WHERE id = 1"
+
+    def execute(sql):
+        if sql == query:
+            observe.assert_called_once_with(cluster, 1, tx)
+            return SimpleNamespace(
+                fetchall=lambda: [(53 if outcome == "wrong_row" else 54,)]
+            )
+        assert sql == update
+        if outcome == "second_attempt" and db.execute.call_count == 1:
+            raise Refused()
+        if outcome == "active":
+            info.transaction_status = state.INTRANS
+        raise Unknown()
+
+    db = SimpleNamespace(info=info, autocommit=True, execute=Mock(side_effect=execute))
+    observe = Mock(side_effect=AssertionError if outcome == "aborted" else None)
+    monkeypatch.setitem(globals(), "_observe_committed_transaction", observe)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    expected = [call(update)] * (2 if outcome == "second_attempt" else 1)
+    if outcome in ("committed", "second_attempt"):
+        _advance_frozen_checkpoint(cluster, db, 54)
+    elif outcome in ("aborted", "wrong_row"):
+        with pytest.raises(AssertionError):
+            _advance_frozen_checkpoint(cluster, db, 54)
+    else:
+        with pytest.raises(Unknown):
+            _advance_frozen_checkpoint(cluster, db, 54)
+        observe.assert_not_called()
+    if outcome in ("committed", "second_attempt", "wrong_row"):
+        expected.append(call(query))
+    if outcome == "aborted":
+        observe.assert_called_once_with(cluster, 1, tx)
+    assert db.execute.call_args_list == expected
 
 
 _FROZEN_ADMISSION = (
@@ -13782,13 +14180,8 @@ def _finish_transaction_once(cluster, db, statement):
             assert db.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
         return
     except psycopg.errors.StatementCompletionUnknown as exc:
-        detail = json.loads(exc.diag.message_detail or "{}")
-        tx = detail.get("transaction_id")
-        if (
-            not isinstance(tx, str)
-            or not re.fullmatch("[0-9a-f]{32}", tx)
-            or detail.get("retryable") is not False
-        ):
+        tx = _uncertain_transaction_id(exc)
+        if tx is None:
             raise
 
     _observe_transaction_decision(
@@ -16603,7 +16996,7 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                 # retired SQL generation. Drive the full compaction window
                 # and require a new checkpoint for this specific table.
                 for amount in range(54, 94):
-                    _advance_frozen_checkpoint(db, amount)
+                    _advance_frozen_checkpoint(cluster, db, amount)
                 assert wait_until(
                     lambda: (
                         counter(leader_index, publications) >= before + 2
@@ -16752,6 +17145,17 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
 def test_raft_encrypted_checkpoint_catches_up_offline_voter(
     monkeypatch, data_voters, request
 ):
+    _exercise_raft_checkpoint_catchup(monkeypatch, data_voters, protect_wal=True)
+    record_volume_evidence(request)
+
+
+@e2e_resource("antfly_process")
+def test_raft_encrypted_directory_checkpoint_with_clear_wal(monkeypatch, request):
+    _exercise_raft_checkpoint_catchup(monkeypatch, 3, protect_wal=False)
+    record_volume_evidence(request)
+
+
+def _exercise_raft_checkpoint_catchup(monkeypatch, data_voters, *, protect_wal):
     from encrypted_volumes import encrypted_image
     from test_encrypted_volume_recovery import keyring
 
@@ -16775,10 +17179,12 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
             root_parent=work,
             protect_primary=True,
             protect_raft_transfer=True,
-            protect_raft_wal=True,
+            protect_raft_wal=protect_wal,
             data_health=True,
             data_voters=data_voters,
-            snapshot_enrollment_nodes=(4, 5) if data_voters == 3 else None,
+            snapshot_enrollment_nodes=(4, 5)
+            if protect_wal and data_voters == 3
+            else None,
         )
 
         counter = partial(_raft_counter, cluster, session)
@@ -16809,7 +17215,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
             followup = {"ready": {"body": "admitted"}}
             _batch_cluster_docs_when_writable(cluster, session, table, inserts=followup)
             docs.update(followup)
-            if data_voters == 3:
+            if protect_wal and data_voters == 3:
                 # The log crosses the compaction threshold twice while one
                 # voter is registered but has no verifier enrollment. Writes must continue.
                 def append_probe():
@@ -16894,7 +17300,8 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                     Path(cluster.process_env["ANTFLY_RAFT_PRIMARY_KEYRING"]),
                 )
                 _assert_markers_absent(
-                    replica, _retained_row_markers(dict(enumerate(targets[1:])))
+                    replica if protect_wal else primary,
+                    _retained_row_markers(dict(enumerate(targets[1:]))),
                 )
 
             def force_checkpoint(prefix):
@@ -16946,26 +17353,6 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                 ), cluster.debug_logs()
                 check_receivers()
 
-            force_checkpoint("doc")
-            old = Path(cluster.process_env[setting])
-            new = work / "next-wal.json"
-            next_id = "replacement-checkpoint-key"
-            new.touch(mode=0o600)
-            new.write_text(
-                json.dumps(
-                    {
-                        "active": next_id,
-                        "keys": [
-                            {
-                                "id": next_id,
-                                "key": secrets.token_hex(32),
-                                "cipher": "aes256-gcm",
-                            }
-                        ],
-                    }
-                )
-            )
-
             def voter_paths(i):
                 node = cluster.data_node_ids[i]
                 replica = cluster.root / f"data-{node}-replicas"
@@ -16975,10 +17362,34 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                 )
                 return replica, wal, owner, wal.parent.parent / "snapshots"
 
-            # The live replica owns the root lock until it exits.
-            _, _, live_owner, live_snapshots = voter_paths(laggards[0])
-            live = next(live_snapshots.glob("state-*.snap"))
-            _raft_snapshot_command(binary, live, live_owner, old, new, reject=True)
+            if not protect_wal:
+                previous = {
+                    i: set(voter_paths(i)[-1].glob("state-*.snap")) for i in laggards
+                }
+            force_checkpoint("doc")
+            if protect_wal:
+                old = Path(cluster.process_env[setting])
+                new = work / "next-wal.json"
+                next_id = "replacement-checkpoint-key"
+                new.touch(mode=0o600)
+                new.write_text(
+                    json.dumps(
+                        {
+                            "active": next_id,
+                            "keys": [
+                                {
+                                    "id": next_id,
+                                    "key": secrets.token_hex(32),
+                                    "cipher": "aes256-gcm",
+                                }
+                            ],
+                        }
+                    )
+                )
+                # The live replica owns the root lock until it exits.
+                _, _, live_owner, live_snapshots = voter_paths(laggards[0])
+                live = next(live_snapshots.glob("state-*.snap"))
+                _raft_snapshot_command(binary, live, live_owner, old, new, reject=True)
             # Reopen the newly installed generation after an unclean stop.
             # A second transfer would mask a failure to persist the cut.
             for i in laggards:
@@ -16992,6 +17403,27 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
             markers += [base64.b64encode(marker) for marker in markers]
             scope = cluster.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"]
             wrong = keyring(work / "wrong-transfer.json", "initial-transfer")
+            if not protect_wal:
+                assert setting not in cluster.process_env
+                for i in laggards:
+                    replica, wal, _, snapshots = voter_paths(i)
+                    assert wal.is_dir() and not (wal / "directory.key").exists()
+                    audit_graph(replica)
+                    # The clear journal can contain user records. Its snapshot
+                    # must still protect both the nested payload and witness.
+                    _assert_markers_absent(snapshots, markers)
+                    installed = set(snapshots.glob("state-*.snap")) - previous[i]
+                    assert installed, cluster.debug_logs()
+                    for snapshot in installed:
+                        _verify_raft_inner_snapshot(
+                            binary, snapshot, group, transfer, scope, wrong
+                        )
+                cluster.restart_crashed_nodes(metadata=False, indices=laggards)
+                check_receivers()
+                assert all(
+                    counter(i, "directory_checkpoint_installs") == 0 for i in laggards
+                )
+                return
             references = {}
             for i in laggards:
                 replica, wal, owner, snapshots = voter_paths(i)
@@ -17090,12 +17522,15 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                 counter(i, "directory_checkpoint_installs") == 0 for i in laggards
             )
 
-            # Keep historical keys on donors for older cuts. Returning voters
-            # receive only the replacement, so an old transfer cannot pass.
+            # A returning voter must authenticate its committed local cut
+            # before it can install the donor's next checkpoint. Preserve
+            # both transfer keys through that restart. Independently check
+            # the replacement on disk before dropping the previous key.
+            original_transfer = work / "original-transfer.json"
+            original_transfer.hardlink_to(transfer)
             recipient = _rotate_transfer_ring(work, transfer)
             with monkeypatch.context() as keys:
                 keys.setitem(cluster.process_env, setting, str(new))
-                keys.setitem(cluster.process_env, transfer_setting, str(recipient))
                 force_checkpoint("rotated")
                 for i in laggards:
                     proc = cluster.data_procs[i]
@@ -17109,6 +17544,15 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                     )
                     _raft_snapshot_command(
                         binary, current, owner, new, transfer=recipient, scope=scope
+                    )
+                    _raft_snapshot_command(
+                        binary,
+                        current,
+                        owner,
+                        new,
+                        transfer=original_transfer,
+                        scope=scope,
+                        reject=True,
                     )
                     _raft_snapshot_command(
                         binary,
@@ -17144,6 +17588,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                         old_paths=set(),
                         historical_paths=set(),
                     )
+                keys.setitem(cluster.process_env, transfer_setting, str(recipient))
                 cluster.restart_crashed_nodes(metadata=False, indices=laggards)
                 check_receivers()
                 assert all(
@@ -17151,7 +17596,6 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                 )
         finally:
             cluster.stop()
-    record_volume_evidence(request)
 
 
 @e2e_resource("antfly_process")
@@ -23240,35 +23684,46 @@ def test_quepaxa_first_backup_requires_decoder_activation(
 
 
 @e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
-    reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
-)
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize("roll_order", _RAFT_ROLL_ORDERS)
 @pytest.mark.parametrize("shard_count", [1, 3], ids=["single", "multi"])
+@pytest.mark.parametrize(
+    "ingress",
+    ["restarted"]
+    if os.getenv("ANTFLY_QUALIFY_MIXED_FORWARDING") == "1"
+    else ["leader", "restarted"],
+)
 def test_released_plaintext_raft_rolling_upgrade(
-    monkeypatch, storage_mode, roll_order, shard_count
+    monkeypatch,
+    request,
+    pinned_plaintext_writer,
+    storage_mode,
+    roll_order,
+    shard_count,
+    ingress,
 ):
     """Require the original plaintext roster to recover before migrating bytes."""
     from encrypted_volumes import encrypted_image
 
-    released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
     current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    assert not os.path.samefile(released, current)
+    evidence = {}
     with encrypted_image("raft-rolling") as work:
         monkeypatch.setenv("TMPDIR", str(work))
         with _rolled_plaintext_raft(
             work,
-            released,
+            pinned_plaintext_writer,
             current,
             "rolling_fixture",
             storage_mode,
             roll_order,
             shard_count,
-            through_restarted_voter=os.getenv("ANTFLY_QUALIFY_MIXED_FORWARDING") == "1",
+            through_restarted_voter=ingress == "restarted",
+            roll_evidence=evidence,
         ) as (cluster, _, _):
+            assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
             cluster.assert_processes_alive()
+    record_volume_evidence(request)
+    request.node.user_properties.append(("released_roll", json.dumps(evidence)))
 
 
 def _cold_restart_raft_roster(cluster):
@@ -23286,6 +23741,56 @@ def _cold_restart_raft_roster(cluster):
     )
 
 
+def _check_verifier_activation(statuses, incarnation, current, activated, *, enrolled):
+    # table_topology_protocol_version is each voter's decoder ceiling.
+    # store-root-readiness reports the distinct committed membership floor.
+    assert len(statuses) == 3
+    ceilings = []
+    for index, row in enumerate(statuses):
+        assert row["metadata_incarnation"] == incarnation
+        assert row["metadata_raft_local_node_id"] == index + 1
+        assert (
+            row["metadata_raft_local_voter"] and row["metadata_raft_voter_count"] == 3
+        )
+        ceiling = row["table_topology_protocol_version"]
+        # The released writer predates PQ root enrollment (335). The current
+        # reader must include every policy through native reporter proofs (384).
+        if index in current:
+            assert ceiling >= 384
+        else:
+            assert 19 <= ceiling < 335
+        ceilings.append(ceiling)
+    minimum = 384 if enrolled else 19
+    assert minimum <= activated <= min(ceilings), (minimum, activated, ceilings)
+
+
+def test_verifier_activation_requires_all_voter_decoders():
+    def status(node, version):
+        return {
+            **_metadata_status(node, term=7, leader_id=1),
+            "metadata_incarnation": "1" * 32,
+            "metadata_raft_voter_count": 3,
+            "table_topology_protocol_version": version,
+        }
+
+    rows = [status(1, 395), status(2, 395), status(3, 100)]
+
+    def check(version, *, enrolled=False):
+        current = {0, 1, 2} if enrolled else {0, 1}
+        _check_verifier_activation(rows, "1" * 32, current, version, enrolled=enrolled)
+
+    check(100)
+    with pytest.raises(AssertionError):
+        check(335)
+    rows[2] = status(3, 395)
+    check(384, enrolled=True)
+    with pytest.raises(AssertionError):
+        check(379, enrolled=True)
+    rows[2] = rows[1]
+    with pytest.raises(AssertionError):
+        check(384, enrolled=True)
+
+
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize("order", ["metadata-first", "data-first"])
@@ -23294,10 +23799,12 @@ def test_released_plaintext_raft_verifier_upgrade(
 ):
     """Keep real release root identities through a hybrid upgrade and cold restart."""
     from encrypted_volumes import encrypted_image, record_volume_evidence
+    from publication_rollout import verify_publication_gate
 
     released = pinned_plaintext_writer
     current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     prior = {}
+    refused = {}
     auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
 
     def status(url, identity):
@@ -23319,6 +23826,84 @@ def test_released_plaintext_raft_verifier_upgrade(
             assert _check_response(status(url, identity)) == identity
             prior[node] = proof
 
+    def check_activation(cluster, current_voters, *, enrolled=False):
+        def converged():
+            statuses = cluster.metadata_statuses()
+            leader = metadata_quorum_leader_id(statuses, cluster_size=3)
+            if leader is None or not all(statuses):
+                return None
+            term = statuses[leader - 1]["metadata_raft_term"]
+            if any(
+                row["metadata_raft_leader_id"] != leader
+                or row["metadata_raft_term"] != term
+                for row in statuses
+            ):
+                return None
+            return leader - 1, statuses
+
+        observed = wait_until(converged, timeout_s=30)
+        assert observed, cluster.debug_logs()
+        index, statuses = observed
+        response = requests.post(
+            cluster.metadata_admin_urls[index]
+            + "/internal/v1/catalog/store-root-readiness",
+            headers=internal_service_headers(),
+            timeout=10,
+        )
+        _check_verifier_activation(
+            statuses,
+            cluster.catalog_incarnation,
+            current_voters,
+            _check_response(response)["activated_version"],
+            enrolled=enrolled,
+        )
+        return index
+
+    def check_unconfirmed(url, identity):
+        # An old identity remains readable even after promotion. Ask for the
+        # exact new pin as well. Only the 426 can authorize another attempt.
+        observed = status(url, identity)
+        assert observed.status_code == 503, observed.text
+        assert observed.text.strip() == "MetadataMutationOutcomeUnknown"
+
+    def observe_step(cluster, metadata, data):
+        # Exercise the current admission code with a live released follower.
+        # Returning a schema error from a released leader would prove nothing.
+        challenge = len(data) == 3 and len(metadata) == 2
+        if challenge:
+            (last,) = set(range(3)) - metadata
+            if cluster.metadata_stable_leader_id(timeout_s=30) == last + 1:
+                voter = cluster.metadata_procs[last]
+                voter.send_signal(signal.SIGSTOP)
+                try:
+                    successor = cluster.metadata_stable_leader_id(timeout_s=30)
+                    assert successor and successor - 1 in metadata, cluster.debug_logs()
+                finally:
+                    voter.send_signal(signal.SIGCONT)
+        leader = check_activation(cluster, metadata)
+        url = cluster.metadata_public_urls[leader]
+        if challenge:
+            assert leader in metadata
+            node = cluster.data_node_ids[0]
+            proof = _store_root_proof(
+                current, cluster._data_volume(node), node, cluster.catalog_incarnation
+            )
+            assert proof["identity"]["pq_key_id"] and proof["mldsa87"]["signature"]
+            denied = requests.post(
+                f"{url}/store-roots/enroll", json=proof, auth=auth, timeout=10
+            )
+            assert denied.status_code == 426, denied.text
+            assert denied.text.strip() == "TableTopologyProtocolUpgradeRequired"
+            refused[node] = proof
+            verify_publication_gate(
+                cluster.metadata_admin_urls[leader], proof["identity"], activated=False
+            )
+            check_unconfirmed(url, proof["identity"])
+            check_activation(cluster, metadata)
+        for original in prior.values():
+            old = original["identity"]
+            assert _check_response(status(url, old)) == old
+
     with encrypted_image("raft-verifier-upgrade") as work:
         monkeypatch.setenv("TMPDIR", str(work))
         with _rolled_plaintext_raft(
@@ -23331,15 +23916,19 @@ def test_released_plaintext_raft_verifier_upgrade(
             1,
             through_restarted_voter=True,
             observe_release=observe_release,
+            observe_step=observe_step,
         ) as (cluster, retained, rejected):
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
             assert set(prior) == set(cluster.data_node_ids)
             url = cluster.metadata_leader_public_url(timeout_s=30)
+            assert bool(refused) == (order == "data-first")
             upgraded = {}
             for node, original in prior.items():
                 old = original["identity"]
                 assert _check_response(status(url, old)) == old
-                proof = _store_root_proof(
+                # Retry the exact refused proof only after an explicit decoder
+                # rejection, a full voter roll and a cold catalog restart.
+                proof = refused.get(node) or _store_root_proof(
                     current,
                     cluster._data_volume(node),
                     node,
@@ -23348,15 +23937,29 @@ def test_released_plaintext_raft_verifier_upgrade(
                 identity = proof["identity"]
                 assert identity["pq_key_id"]
                 assert {k: v for k, v in identity.items() if k != "pq_key_id"} == old
+                check_unconfirmed(url, identity)
                 _enroll_store_root_once(requests, url, proof)
                 upgraded[node] = identity
             assert len({row["pq_key_id"] for row in upgraded.values()}) == len(prior)
+
+            leader = check_activation(cluster, set(range(3)), enrolled=True)
+            verify_publication_gate(
+                cluster.metadata_admin_urls[leader],
+                upgraded[cluster.data_node_ids[0]],
+                activated=True,
+            )
 
             # Lose every in-memory pin. The released proof cannot be
             # resubmitted as a new enrollment after the upgrade.
             topology = cluster.fully_replicated_topology("root_upgrade", shard_count=1)
             assert topology
             _cold_restart_raft_roster(cluster)
+            leader = check_activation(cluster, set(range(3)), enrolled=True)
+            verify_publication_gate(
+                cluster.metadata_admin_urls[leader],
+                upgraded[cluster.data_node_ids[0]],
+                activated=True,
+            )
             url = cluster.metadata_leader_public_url(timeout_s=30)
             _assert_group_local_rows(
                 cluster,
@@ -23366,6 +23969,8 @@ def test_released_plaintext_raft_verifier_upgrade(
             )
             for node, identity in upgraded.items():
                 assert _check_response(status(url, identity)) == identity
+                historical = prior[node]["identity"]
+                assert _check_response(status(url, historical)) == historical
                 replay = requests.post(
                     f"{url}/store-roots/enroll", json=prior[node], auth=auth, timeout=10
                 )
@@ -23395,6 +24000,8 @@ def _rolled_plaintext_raft(
     *,
     through_restarted_voter,
     observe_release=None,
+    observe_step=None,
+    roll_evidence=None,
 ):
     """Keep the verified plaintext source alive for an optional encrypted transfer."""
     with requests.Session() as session:
@@ -23448,18 +24055,36 @@ def _rolled_plaintext_raft(
                 for gid in original[1]
             }
             assert set(cluster.root.rglob("table-db")) == primaries
-            assert not any((path / "directory.key").exists() for path in primaries)
+
+            def check_primaries():
+                assert all(
+                    path.is_dir() and not (path / "directory.key").exists()
+                    for path in primaries
+                )
+
+            check_primaries()
             if observe_release is not None:
                 observe_release(cluster)
             cluster.metadata_command_prefix = (current, "metadata")
             cluster.data_command_prefix = (current, "data")
             retained = before.copy()
             rejected_rows = {}
+
+            def check_rows(voters=None):
+                _assert_group_local_rows(
+                    cluster,
+                    original,
+                    {**retained, **dict.fromkeys(rejected_rows)},
+                    voters=voters,
+                )
+
             roles = [(True, cluster.metadata_procs), (False, cluster.data_procs)]
             if roll_order == "data-first":
                 roles.reverse()
             upgraded_data = set()
             upgraded_metadata = set()
+            steps = []
+            incumbents = {}
             for metadata, processes in roles:
                 order = list(range(len(processes)))
                 if metadata:
@@ -23469,6 +24094,7 @@ def _rolled_plaintext_raft(
                 else:
                     leader = cluster.wait_for_group_leader(group)["leader_store_id"]
                     incumbent = cluster.data_node_ids.index(int(leader))
+                incumbents["metadata" if metadata else "data"] = int(leader)
                 if not metadata and roll_order == "leader-first":
                     # Exercise a mixed cohort after election even if the old
                     # leader happens to have the highest numbered node.
@@ -23493,9 +24119,7 @@ def _rolled_plaintext_raft(
                     # A healthy leader can conceal a follower that lost a
                     # previous mixed-version write. Check before writing again.
                     if not metadata:
-                        _assert_group_local_rows(
-                            cluster, original, retained, voters=[index]
-                        )
+                        check_rows(voters=[index])
                     role = "metadata" if metadata else "data"
                     step = f"{role}-{index}"
                     changes = rows(step, "progress")
@@ -23525,6 +24149,7 @@ def _rolled_plaintext_raft(
                     # An all-released metadata roster cannot authorize the
                     # first atomic batch even after every data voter rolls.
                     mixed_data = 0 < len(upgraded_data) < len(cluster.data_procs)
+                    denied = {}
                     if (
                         shard_count > 1
                         and not metadata
@@ -23549,7 +24174,7 @@ def _rolled_plaintext_raft(
                                 f"{base}/documents/{key}", timeout=10
                             )
                             assert response.status_code == 404, response.status_code
-                        _assert_group_local_rows(cluster, original, retained)
+                        check_rows()
                     # A metadata election can move admission between old
                     # and new leaders. Keep the denied request intact and
                     # use independent per-shard writes until both sets roll.
@@ -23576,20 +24201,38 @@ def _rolled_plaintext_raft(
                             api_url=cluster.data_api_urls[target],
                         )
                     retained.update(changes)
-                    _assert_group_local_rows(cluster, original, retained)
+                    # A later roll must not mask a partial commit. Check every
+                    # voter again after the per-shard writes have applied.
+                    check_rows()
+                    check_primaries()
+                    steps.append(
+                        dict(
+                            voter=index + 1
+                            if metadata
+                            else cluster.data_node_ids[index],
+                            leader=int(active),
+                            ingress=cluster.data_node_ids[target],
+                            rejected=len(denied),
+                            batches=len(batches),
+                        )
+                    )
+                    if observe_step is not None:
+                        observe_step(
+                            cluster,
+                            frozenset(upgraded_metadata),
+                            frozenset(upgraded_data),
+                        )
             after = rows("after")
             _seed_cluster_docs_when_writable(cluster, session, table, after)
             retained.update(after)
-            _assert_group_local_rows(cluster, original, retained)
+            check_rows()
             # Upsert the original key on a pre-registry schema.
             changed = rows("before")
             _seed_cluster_docs_when_writable(cluster, session, table, changed)
             retained.update(changed)
 
             def verify_roll():
-                _assert_group_local_rows(
-                    cluster, original, {**retained, **dict.fromkeys(rejected_rows)}
-                )
+                check_rows()
                 if storage_mode == "relational":
                     version = _check_response(
                         session.get(
@@ -23614,10 +24257,19 @@ def _rolled_plaintext_raft(
                 cluster, original, changed, consistency="read_index"
             )
             verify_roll()
-            assert all(
-                path.is_dir() and not (path / "directory.key").exists()
-                for path in primaries
-            )
+            check_primaries()
+            if roll_evidence is not None:
+                roll_evidence.update(
+                    roll_order=roll_order,
+                    ingress="restarted" if through_restarted_voter else "leader",
+                    storage_mode=storage_mode,
+                    shards=len(original[1]),
+                    plaintext_primaries=len(primaries),
+                    cold_rows_per_voter=len(retained),
+                    rejected_rows_per_voter=len(rejected_rows),
+                    incumbents=incumbents,
+                    steps=steps,
+                )
             yield cluster, retained, rejected_rows
         except pytest.fail.Exception as exc:
             exc.add_note(cluster.debug_logs())

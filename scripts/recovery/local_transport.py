@@ -267,6 +267,7 @@ STANDBY_FOCUS = "encrypted-standby-recovery"
 STANDBY_METADATA_CASE = "test_standby_metadata_seed_activation_and_retirement"
 STANDBY_UPGRADE_FOCUS = "released-standby-upgrade"
 RAFT_UPGRADE_FOCUS = "released-raft-verifiers"
+ROLL_UPGRADE_FOCUS = "released-raft-rolling"
 AUTH_UPGRADE_FOCUS = "released-auth-upgrade"
 DIRECTORY_UPGRADE_FOCUS = "released-directory-upgrade"
 INDEX_UPGRADE_FOCUS = "released-indexed-upgrade"
@@ -274,6 +275,7 @@ TRANSFER_UPGRADE_FOCUS = "released-encrypted-transfer"
 RELEASE_VOLUME_FOCUSES = (
     STANDBY_UPGRADE_FOCUS,
     RAFT_UPGRADE_FOCUS,
+    ROLL_UPGRADE_FOCUS,
     INDEX_UPGRADE_FOCUS,
     TRANSFER_UPGRADE_FOCUS,
 )
@@ -587,6 +589,25 @@ def released_transfer_profile(
     }
 
 
+RELEASE_ROLL_ORDERS = ("metadata-first", "data-first", "node-order", "leader-first")
+RELEASE_ROLLS = {
+    f"{ingress}-{size}-{order}-{kind}": dict(
+        roll_order=order,
+        ingress=ingress,
+        storage_mode=kind,
+        shards=shards,
+        plaintext_primaries=3 * shards,
+        cold_rows_per_voter=10 * shards,
+        rejected_rows_per_voter=(9 if order == "data-first" else 6)
+        if shards > 1
+        else 0,
+    )
+    for ingress in ("leader", "restarted")
+    for size, shards in (("single", 1), ("multi", 3))
+    for order in RELEASE_ROLL_ORDERS
+    for kind in ("document", "relational")
+}
+RELEASE_ROLL_TEST = "test_released_plaintext_raft_rolling_upgrade"
 RELEASE_TRANSFERS = {
     "test_released_plaintext_raft_to_encrypted_quepaxa": {
         f"{archive}-{kind}": released_transfer_profile("quepaxa", kind, archive)
@@ -605,7 +626,7 @@ RELEASE_TRANSFERS = {
         f"{order}-{backend}-{kind}": released_transfer_profile(
             backend, kind, order=order
         )
-        for order in ("metadata-first", "data-first", "node-order", "leader-first")
+        for order in RELEASE_ROLL_ORDERS
         for backend in ("raft", "quepaxa")
         for kind in ("document", "relational")
     },
@@ -632,6 +653,9 @@ FOCUSED = {
                 for kind in ("document", "relational")
             )
         },
+    },
+    ROLL_UPGRADE_FOCUS: {
+        "test_backup_restore": {RELEASE_ROLL_TEST: tuple(RELEASE_ROLLS)}
     },
     INDEX_UPGRADE_FOCUS: {
         "test_backup_restore": {
@@ -768,6 +792,12 @@ FOCUSED = {
         },
     },
     REPLICA_FOCUS: {
+        "test_index_source_proof": {
+            "test_encrypted_index_source_reproof_after_restart": (
+                "raft-index_source",
+                "quepaxa-index_source",
+            ),
+        },
         "test_relational_integrity_recovery": {
             "test_encrypted_unique_index_reads_cold_owners_from_metadata": (
                 "raft",
@@ -822,6 +852,7 @@ FOCUSED = {
             "test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter": (None,),
             "test_raft_encrypted_frozen_checkpoint_installs_on_replacement": (None,),
             "test_raft_encrypted_checkpoint_catches_up_offline_voter": ("3", "5"),
+            "test_raft_encrypted_directory_checkpoint_with_clear_wal": (None,),
             "test_encrypted_lost_volume_recovery": (
                 "raft-document",
                 "raft-relational",
@@ -1060,6 +1091,10 @@ ROTATION_CASES = {
 }
 RANKED_CASES = expected_cases(FOCUSED[RANKED_FOCUS])
 REMOTE_DOCUMENT_CASES = expected_cases(FOCUSED[REMOTE_DOCUMENT_FOCUS])
+RELEASE_ROLL_CASES = {
+    f"test_backup_restore.py::{RELEASE_ROLL_TEST}[{variant}]": profile
+    for variant, profile in RELEASE_ROLLS.items()
+}
 RELEASE_TRANSFER_CASES = {
     f"test_backup_restore.py::{name}[{variant}]": profile
     for name, variants in RELEASE_TRANSFERS.items()
@@ -1721,18 +1756,78 @@ def managed_sql_grants(case, unmatched):
     return {"checks": checks, "elapsed_seconds": elapsed}
 
 
-def released_transfer(case, name, unmatched):
-    error = f"invalid released transfer evidence: {name}"
-    props = case.findall("./properties/property[@name='released_transfer']")
+def release_observation(case, field, unmatched, error):
+    props = case.findall(f"./properties/property[@name='{field}']")
     if len(props) != 1:
         raise ValueError(error)
     try:
         row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
     except (ValueError, RecursionError) as exc:
         raise ValueError(error) from exc
+    if not isinstance(row, dict):
+        raise ValueError(error)
+    unmatched.remove(props[0])
+    return row
+
+
+def released_roll(case, name, unmatched):
+    """Check all restarts, the actual write route and mixed-version admission."""
+    error = f"invalid released roll evidence: {name}"
+    row = release_observation(case, "released_roll", unmatched, error)
+    expected = RELEASE_ROLL_CASES[name]
+    leaders = row.get("incumbents")
+    steps = row.get("steps")
+    if (
+        row != dict(expected, incumbents=leaders, steps=steps)
+        or any(type(row[key]) is not type(value) for key, value in expected.items())
+        or not isinstance(leaders, dict)
+        or leaders.keys() != {"metadata", "data"}
+        or any(type(n) is not int for n in leaders.values())
+        or leaders["metadata"] not in (1, 2, 3)
+        or leaders["data"] not in (4, 5, 6)
+        or not isinstance(steps, list)
+        or len(steps) != 6
+    ):
+        raise ValueError(error)
+    order = expected["roll_order"]
+    metadata = sorted((1, 2, 3), key=lambda voter: voter == leaders["metadata"])
+    data = [4, 5, 6]
+    if order != "node-order":
+        data.sort(
+            key=lambda voter: voter == leaders["data"], reverse=order == "leader-first"
+        )
+    roster = data + metadata if order == "data-first" else metadata + data
+    upgraded = set()
+    multi = expected["shards"] > 1
+    for voter, step in zip(roster, steps, strict=True):
+        if (
+            not isinstance(step, dict)
+            or any(type(value) is not int for value in step.values())
+            or step.get("leader") not in data
+        ):
+            raise ValueError(error)
+        upgraded.add(voter)
+        # A data-first roll must keep splitting *independent* writes
+        # until metadata has also upgraded. The atomic probe stays intact.
+        partial = multi and not upgraded.isdisjoint(data) and len(upgraded) < 6
+        restart_route = voter in data and expected["ingress"] == "restarted"
+        if step != dict(
+            voter=voter,
+            leader=step["leader"],
+            ingress=voter if restart_route else step["leader"],
+            rejected=3 if partial and voter in data else 0,
+            batches=3 if partial else 1,
+        ):
+            raise ValueError(error)
+    return row
+
+
+def released_transfer(case, name, unmatched):
+    error = f"invalid released transfer evidence: {name}"
+    row = release_observation(case, "released_transfer", unmatched, error)
     expected = RELEASE_TRANSFER_CASES[name]
     # Includes any additional catalog or index envelopes on the exact cold cut.
-    envelopes = row.get("unchanged_envelopes") if isinstance(row, dict) else None
+    envelopes = row.get("unchanged_envelopes")
     if (
         type(envelopes) is not int
         or envelopes < expected["verified_data_stores"]
@@ -1740,7 +1835,6 @@ def released_transfer(case, name, unmatched):
         or any(type(row[key]) is not type(value) for key, value in expected.items())
     ):
         raise ValueError(error)
-    unmatched.remove(props[0])
     return row
 
 
@@ -2145,6 +2239,7 @@ def managed_rotation_progress(receipts):
 # entire report so duplicate or misplaced evidence cannot hide alongside
 # a complete set of passing cases, including in a selected rerun.
 CASE_EVIDENCE = {
+    "released_roll": "released roll",
     "released_transfer": "released transfer",
     "relay_": "relay",
     "native_manifest_": "native manifest",
@@ -2306,6 +2401,10 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 )
         elif markers:
             raise ValueError(f"misplaced encrypted volume evidence: {name}")
+        if name in RELEASE_ROLL_CASES:
+            timings.setdefault("released_rolls", {})[name] = released_roll(
+                case, name, pending["released_roll"]
+            )
         if name in RELEASE_TRANSFER_CASES:
             timings.setdefault("released_transfers", {})[name] = released_transfer(
                 case, name, pending["released_transfer"]

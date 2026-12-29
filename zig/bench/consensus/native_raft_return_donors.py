@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from recovery import retained_return
+from recovery import retained_return, return_lineage
 from recovery.authority import read_pinned
 from recovery.evidence import unique_fields
 from recovery.generations import current_generations
@@ -20,15 +20,19 @@ from recovery.replica_envelopes import EnvelopeRegister
 SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 
 
-def _run(profile, script, arguments):
-    # No cluster credentials are needed by the stopped disk auditor.
+def _run(profile, script, arguments, *, peer_key=None):
+    env = {
+        "TMPDIR": str(profile.root),
+        "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING": str(profile.transfer),
+        "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE": profile.scope,
+    }
+    if peer_key is not None:
+        # The offline lineage verifier authenticates both epochs' WALs.
+        assert script == "verify_retained_backup_keys.py"
+        env["ANTFLY_QUEPAXA_PEER_KEY"] = peer_key
     return subprocess.run(
         [sys.executable, "-B", SCRIPTS / script, *arguments],
-        env={
-            "TMPDIR": str(profile.root),
-            "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING": str(profile.transfer),
-            "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE": profile.scope,
-        },
+        env=env,
         capture_output=True,
         check=False,
         timeout=180,
@@ -53,7 +57,12 @@ def _check_audit(result, manifest, digest, approved, roots, receipts, keys, *, b
     assert all(
         row["status"] == "verified"
         and type(row["envelope_count"]) is int
-        and row["envelope_count"] == 6
+        and row["envelope_count"]
+        == sum(
+            item["format"] == "directory_key"
+            and Path(item["path"]).is_relative_to(row["path"])
+            for item in manifest["copies"]
+        )
         for row in coverage
     )
     copies = {row["ref"]: row for row in report["copies"]}
@@ -81,7 +90,14 @@ def _check_audit(result, manifest, digest, approved, roots, receipts, keys, *, b
 
 
 def verify_donors(
-    profile, approved, incarnation, *, previous=None, blocked_report=None
+    profile,
+    approved,
+    incarnation,
+    *,
+    previous=None,
+    blocked_report=None,
+    ceremony=None,
+    peer_key=None,
 ):
     """Keep donors in the key inventory without claiming a live recovery."""
     plan = normalize_plan(approved["plan"])
@@ -90,6 +106,10 @@ def verify_donors(
     shard = Shard(
         plan["source_group"], plan["source_application"], plan["source_epoch"]
     )
+    if shard.epoch == 1:
+        assert ceremony is None and peer_key is None
+    else:
+        assert shard.epoch == 2 and ceremony is not None and peer_key
     work = profile.root / "retained-donors"
     if previous is None:
         work.mkdir(mode=0o700)
@@ -114,7 +134,22 @@ def verify_donors(
     roots, disks, rings, entries = [], [], {}, {}
     # Build the register from the preceding independent verify-directory-key
     # receipts and the operator's roster, before running the collector.
-    for node in plan["source_voters"]:
+    if shard.epoch == 1:
+        nodes = plan["source_voters"]
+        mounted = (
+            (
+                node,
+                data_directories(
+                    node, incarnation.encode().hex(), profile.root_id(node), [shard]
+                ),
+                [],
+            )
+            for node in nodes
+        )
+    else:
+        nodes = profile.source_nodes
+        mounted = ceremony.disks(profile, plan, pin)
+    for node, directories, flags in mounted:
         disk = profile.root / f"voter-{node}"
         roots.append(disk)
         root_id = profile.root_id(node)
@@ -124,20 +159,21 @@ def verify_donors(
             assert path.stem not in rings
             labels.append(path.stem)
             rings[path.stem] = {"keyring": str(path)}
-        disks.append(["--retained", str(node), disk, root_id, *labels])
-        for target in data_directories(
-            node, incarnation.encode().hex(), root_id, [shard]
-        ):
+        disks.append(["--retained", str(node), disk, root_id, *labels, *flags])
+        for target in directories:
             path = disk / target.path
             _, sha = profile.stores[path]
             entries[str(path / "directory.key")] = dict(
                 use="retained", owner=target.owner, sha256=sha
             )
-    assert len(entries) == 6 * len(roots)
+    assert len(roots) == len(nodes)
+    assert len(entries) == 6 * len(nodes) + (
+        len(plan["source_voters"]) - 1 if ceremony else 0
+    )
     # Only the independently checked destinations have joined the store
     # ledger since the approved donor cut.
     targets = []
-    if previous is not None:
+    if previous is not None or ceremony:
         targets = [profile.root / f"voter-{node}" for node in plan["target_voters"]]
     assert {Path(name).parent for name in entries} == {
         path
@@ -159,15 +195,15 @@ def verify_donors(
         str(shard.group),
         digest,
         "--retired-members",
-        *map(str, plan["source_voters"]),
+        *map(str, nodes),
         "--replica-envelopes",
         register,
         register_sha,
-        "--shard",
-        str(shard.group),
-        str(shard.application),
-        str(shard.epoch),
     ]
+    if not ceremony:
+        options.extend(
+            ["--shard", str(shard.group), str(shard.application), str(shard.epoch)]
+        )
 
     def collect(mounted):
         args = options + [value for disk in mounted for value in disk]
@@ -203,7 +239,11 @@ def verify_donors(
             args.extend(["--retiring-key", key])
         for disk in roots:
             args.extend(["--directory-envelope-root", disk])
-        result = _run(profile, "verify_retained_backup_keys.py", args)
+        if ceremony:
+            args.extend(ceremony.arguments(digest))
+        result = _run(
+            profile, "verify_retained_backup_keys.py", args, peer_key=peer_key
+        )
         status = _check_audit(
             result,
             manifest,
@@ -214,6 +254,27 @@ def verify_donors(
             keys,
             blocked=blocked,
         )
+        if ceremony:
+            report = json.loads(result.stdout, object_pairs_hook=unique_fields)
+            probes = [
+                row[return_lineage.PROBE]
+                for row in report["copies"]
+                if return_lineage.PROBE in row
+            ]
+            assert len(probes) == 2 * len(plan["source_voters"])
+            assert {(p["epoch"], p["node"]) for p in probes} == {
+                (epoch, node)
+                for epoch, voters in (
+                    (1, probes[0]["predecessor_voters"]),
+                    (2, plan["source_voters"]),
+                )
+                for node in voters
+            }
+            assert all(
+                p["source_seals_sha256"]
+                == profile.retained_bundle["source_seals_sha256"]
+                for p in probes
+            )
         if blocked:
             blocked_raw = result.stdout
         return status
@@ -229,6 +290,8 @@ def verify_donors(
         "donor_keys": audit(sorted(rings), blocked=True),
         "unrelated_key": audit([separate], blocked=False),
     }
+    if ceremony:
+        result[return_lineage.FIELD] = {digest: ceremony.pins}
     assert current_generations(observed)
     if previous is not None:
         assert result == previous

@@ -123,6 +123,7 @@ pub const PersistentReplicaState = struct {
                 .first_index = storageFirstIndex,
                 .last_index = storageLastIndex,
                 .snapshot = storageSnapshot,
+                .snapshot_metadata = storageSnapshotMetadata,
             },
         };
     }
@@ -308,6 +309,14 @@ pub const PersistentReplicaState = struct {
     fn storageLastIndex(ptr: *anyopaque) !u64 {
         const self: *PersistentReplicaState = @ptrCast(@alignCast(ptr));
         return try self.store.storage().lastIndex();
+    }
+
+    fn storageSnapshotMetadata(ptr: *anyopaque, alloc: std.mem.Allocator) !raft_engine.core.types.SnapshotMetadata {
+        const self: *PersistentReplicaState = @ptrCast(@alignCast(ptr));
+        const snapshot = self.store.snapshot_state;
+        if (snapshot.data.len != 0) return error.InvalidReplicaState;
+        if (snapshot.metadata.index != 0) _ = try self.publishedSnapshotReceipt(snapshotIdentity(snapshot.metadata));
+        return snapshot.metadata.clone(alloc);
     }
 
     fn storageSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator) !raft_engine.core.types.Snapshot {
@@ -976,6 +985,15 @@ test "persistent replica state persists snapshots across reopen" {
         var reopened = try PersistentReplicaState.init(std.testing.allocator, layout);
         defer reopened.deinit();
         try std.testing.expectEqual(@as(usize, 0), reopened.store.snapshot_state.data.len);
+        // Budget only the two voters at the checkpoint, even though current
+        // membership has since changed.
+        var room: [2]u64 = undefined;
+        var small = std.heap.FixedBufferAllocator.init(std.mem.asBytes(&room));
+        var metadata = try reopened.storage().snapshotMetadata(small.allocator());
+        defer metadata.deinit(small.allocator());
+        try std.testing.expectEqualSlices(u64, &.{ 4, 5 }, metadata.conf_state.voters);
+        try std.testing.expectEqual(9, metadata.index);
+        try std.testing.expectEqual(6, metadata.term);
         const snapshot = try reopened.storage().snapshot(std.testing.allocator);
         defer {
             var owned = snapshot;
@@ -1102,6 +1120,7 @@ test "persistent replica snapshot retention requires checkpoint publication and 
             try std.testing.expectError(error.OutOfMemory, state.persist());
         }
         try std.testing.expectError(error.SnapshotNotPublished, state.retainPublishedSnapshot(next, @splat(8)));
+        try std.testing.expectError(error.SnapshotNotPublished, state.storage().snapshotMetadata(alloc));
         var retained = try state.retainPublishedSnapshot(old, reference);
         defer retained.deinit(alloc);
         try std.testing.expectEqual(@as(u64, 3), retained.payload_len);

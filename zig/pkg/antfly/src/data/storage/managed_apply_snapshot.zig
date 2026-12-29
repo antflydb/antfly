@@ -358,6 +358,16 @@ pub const RetainedCheckpoint = struct {
             .raft => if (options.journal == null) return error.InvalidConfiguration,
             .quepaxa => if (options.replacement != null or (options.journal == null and options.transfer == null)) return error.InvalidConfiguration,
         }
+        return pinKeys(a, io, backend, options);
+    }
+
+    /// Only a protected Raft directory may have a sealed portable image in
+    /// a clear local envelope. This path cannot rewrap or audit a projection.
+    pub fn beginRaftTransfer(a: Allocator, io: std.Io, transfer: Transfer) !RetainedCheckpoint {
+        return pinKeys(a, io, .raft, .{ .transfer = transfer });
+    }
+
+    fn pinKeys(a: Allocator, io: std.Io, backend: Backend, options: Options) !RetainedCheckpoint {
         const destination = options.replacement orelse options.journal;
         var result: RetainedCheckpoint = .{
             .alloc = a,
@@ -385,7 +395,8 @@ pub const RetainedCheckpoint = struct {
     }
 
     pub fn verifyTransfer(self: *RetainedCheckpoint, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !void {
-        return self.verifyRetained(.inventory, group, index, term, reader, witness, max_bytes);
+        const check: ReturnCheck = if (self.backend == .raft and self.published == null) .directory else .inventory;
+        return self.verifyRetained(check, group, index, term, reader, witness, max_bytes);
     }
 
     /// The QuePaxa image for a protected return must also be eligible for
@@ -484,8 +495,14 @@ pub fn requireReturnProtocol(backend: Backend, version: u16) !void {
     if (version != required) return error.UnsupportedSnapshotFormat;
 }
 
+fn requireDirectoryProtocol(version: u16) !void {
+    if (version < protocol.raft_portable_native_snapshot_protocol_version or
+        version > protocol.maximum_decodable_batch_protocol_version) return error.UnsupportedSnapshotFormat;
+}
+
 const ReturnCheck = union(enum) {
     inventory,
+    directory,
     source,
     target: Authority.ReturnBinding,
 };
@@ -725,10 +742,18 @@ pub const Authority = struct {
         if (keys.primary == null or keys.witness == null) return error.InvalidSnapshot;
     }
 
+    /// An ordinary directory has no return authorization. Check the exact
+    /// Raft cut, witness and nested keys before publishing either WAL record.
+    pub fn verifyDirectoryTransfer(self: Authority, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !void {
+        const keys = try self.verifyBackendTransferKeys(.raft, a, io, group, index, term, reader, witness, max_bytes, .directory);
+        defer keys.deinit(a);
+    }
+
     /// Native directory identities bind the consensus backend even though
     /// the payload and witness share the same framing and key provider.
     fn verifyBackendTransferKeys(self: Authority, backend: Backend, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64, check: ReturnCheck) !TransferKeys {
         if (index == 0 or term == 0 or witness.len > witness_limit) return error.InvalidSnapshot;
+        if (check == .directory and (backend != .raft or witness.len == 0)) return error.InvalidSnapshot;
         var name_buf: [96]u8 = undefined;
         const expected = payloadIdentity(try self.name(&name_buf, group, index));
         var payload_id: []u8 = undefined;
@@ -760,7 +785,7 @@ pub const Authority = struct {
         // Discover an authenticated return even during an ordinary key
         // inventory. No operator or filename assertion can supply this fact.
         const inspected = if ((backend == .raft or check == .source) and version == format.native_version)
-            try input.inspectReturn(a, group, check, index)
+            try input.inspectReturn(a, group, check, index, witness.len != 0)
         else blk: {
             if (check != .inventory) return error.UnsupportedSnapshotFormat;
             try input.skipEntries();
@@ -814,6 +839,8 @@ pub const Authority = struct {
             }
         }
         try input.finish();
+        if (check == .directory and (keys.primary == null or keys.witness == null or keys.native_return != null))
+            return error.InvalidSnapshot;
         return keys;
     }
 
@@ -918,6 +945,11 @@ const ProjectionBuffer = struct {
 
 pub const NativeAdmission = union(enum) {
     live,
+    /// The WAL checked the committed term before forwarding this frame.
+    directory: []const u8,
+    /// Local staging authenticates the separately retained witness before
+    /// installing the initial handoff body. No later cut uses this path.
+    staged_return,
     retained: RetainedEvidence,
     quepaxa: struct { witness: []const u8, term: u64 },
 };
@@ -1003,23 +1035,47 @@ pub const NativeInput = struct {
             return error.UnsupportedSnapshotFormat;
 
         self.expected_digest = null;
-        if (admission != .live) {
-            const encoded, const term = switch (admission) {
-                .retained => |item| .{ item.retained.application_manifest, item.expected_term },
-                .quepaxa => |item| .{ item.witness, item.term },
-                .live => unreachable,
+        if (admission == .staged_return) {
+            try requireStagedReturn(self.projection_summary, self.expected);
+        } else if (admission != .live) {
+            const encoded = switch (admission) {
+                .retained => |item| item.retained.application_manifest,
+                .quepaxa => |item| item.witness,
+                .directory => |witness| blk: {
+                    try requireDirectoryProtocol(version);
+                    break :blk witness;
+                },
+                .staged_return, .live => unreachable,
             };
             var clear = try authority.openWitness(a, group, index, self.opener.manifest.bytes[0..16].*, encoded);
             defer clear.deinit(a);
             const parsed = try std.json.parseFromSlice(native_snapshot.MaterializationWitness, a, clear.bytes, .{ .max_value_len = witness_limit });
             defer parsed.deinit();
             const witness = parsed.value;
-            try witness.requireFor(group, index, term, total);
+            switch (admission) {
+                .retained => |item| try witness.requireFor(group, index, item.expected_term, total),
+                .quepaxa => |item| try witness.requireFor(group, index, item.term, total),
+                // The application ABI carries no independent term. Join the
+                // sealed receipt to the complete authenticated native identity
+                // here and compare its footer in finish().
+                .directory => try witness.validate(total),
+                .staged_return, .live => unreachable,
+            }
             if (witness.native_size != self.size or !std.meta.eql(witness.stream.identity, self.expected)) return error.InvalidSnapshot;
             self.expected_digest = witness.stream.footer_digest;
         }
         self.consumed = 0;
         return self;
+    }
+
+    fn requireStagedReturn(controls: shard_state.ProjectionControls, identity: native_snapshot.Identity) !void {
+        try requireReturnProtocol(.raft, controls.protocol_version);
+        const origin = controls.return_manifest orelse return error.InvalidSnapshot;
+        const floor = origin.native_floor orelse return error.InvalidSnapshot;
+        if (origin.cut < 2 or origin.cut != identity.through_index or
+            !std.mem.eql(u8, &floor.namespace, &identity.namespace) or
+            floor.index != identity.native_index or floor.term != identity.native_term)
+            return error.InvalidSnapshot;
     }
 
     fn releaseProjection(self: *NativeInput) void {
@@ -1205,7 +1261,7 @@ const FrameInput = struct {
     // appends a separate ordered journal whose successes advance the minimum
     // primary index. Compare retained receipts at install time against the
     // live projection, where both histories are available.
-    fn inspectReturn(self: *FrameInput, a: Allocator, group: u64, check: ReturnCheck, through: u64) !?ReturnInspection {
+    fn inspectReturn(self: *FrameInput, a: Allocator, group: u64, check: ReturnCheck, through: u64, has_witness: bool) !?ReturnInspection {
         const receipts = @import("raft_return_receipts.zig");
         const protocol_key = try shard_state.groupRaftBatchProtocolKeyAlloc(a, group);
         defer a.free(protocol_key);
@@ -1244,14 +1300,15 @@ const FrameInput = struct {
             if (len > name.len) _ = try self.matches(len - name.len, "");
             const size = try self.int(u32);
             const marker = std.mem.eql(u8, name, protocol_key);
-            // The handoff group has exactly one protocol marker, always first.
+            // Both live directory and handoff images put their single protocol marker first.
             if (check != .inventory and !marker and (version == null or std.mem.startsWith(u8, name, protocol_prefix)))
                 return error.UnsupportedSnapshotFormat;
             if (marker) {
                 if (version != null or size != 2) return error.UnsupportedSnapshotFormat;
                 version = try self.int(u16);
-            } else if (check == .source) {
-                // A source cannot wrap an older imported or local history.
+            } else if (check == .source or check == .directory) {
+                // Neither an ordinary directory nor a return source may
+                // import an existing voter history without its approval.
                 if (std.mem.startsWith(u8, name, receipts.manifest_key) or
                     std.mem.startsWith(u8, name, receipts.receipt_prefix) or
                     std.mem.startsWith(u8, name, receipts.raft_receipt_prefix))
@@ -1292,6 +1349,13 @@ const FrameInput = struct {
         const manifest = origin orelse {
             if (check == .target) return error.MissingHandoffOrigin;
             if (check == .source) try requireReturnProtocol(.quepaxa, version orelse 0);
+            if (check == .directory) try requireDirectoryProtocol(version orelse 0);
+            // Old generic managed projections did not need a native receipt.
+            // An activated portable Raft checkpoint always does, including
+            // when a retained copy is opened only for key inventory.
+            if (check == .inventory and !has_witness and
+                (version orelse 0) >= protocol.raft_portable_native_snapshot_protocol_version)
+                return error.InvalidSnapshot;
             return null;
         };
         try imported.validate(manifest);
@@ -1481,6 +1545,25 @@ pub const Opened = struct {
     }
 };
 
+test "data raft apply store accepts an unframed directory body only at its verified native return floor" {
+    const t = std.testing;
+    const identity: native_snapshot.Identity = .{ .group_id = 17, .namespace = @splat(4), .through_index = 4, .native_index = 2, .native_term = 1 };
+    var controls: shard_state.ProjectionControls = .{ .protocol_version = protocol.raft_portable_native_snapshot_protocol_version, .return_manifest = null };
+    try t.expectError(error.InvalidSnapshot, NativeInput.requireStagedReturn(controls, identity));
+    controls.return_manifest = .{ .cut = 4, .plan = @splat(7), .count = 0, .digest = @splat(2) };
+    try t.expectError(error.InvalidSnapshot, NativeInput.requireStagedReturn(controls, identity));
+    controls.return_manifest.?.native_floor = .{ .namespace = identity.namespace, .index = identity.native_index, .term = identity.native_term };
+    try NativeInput.requireStagedReturn(controls, identity);
+    var later = identity;
+    later.through_index += 1;
+    try t.expectError(error.InvalidSnapshot, NativeInput.requireStagedReturn(controls, later));
+    controls.return_manifest.?.native_floor.?.term += 1;
+    try t.expectError(error.InvalidSnapshot, NativeInput.requireStagedReturn(controls, identity));
+    controls.return_manifest.?.native_floor.?.term = identity.native_term;
+    controls.protocol_version = protocol.quepaxa_portable_native_snapshot_protocol_version;
+    try t.expectError(error.UnsupportedSnapshotFormat, NativeInput.requireStagedReturn(controls, identity));
+}
+
 test "data raft apply store verifies transfer keys against the returned checkpoint receipt set" {
     const t = std.testing;
     const a = t.allocator;
@@ -1498,6 +1581,10 @@ test "data raft apply store verifies transfer keys against the returned checkpoi
         }
 
         fn inspectAs(authority: Authority, controls: []const shard_state.AppliedDataKV, check: ReturnCheck) !?ReturnInspection {
+            return inspectWithWitness(authority, controls, check, true);
+        }
+
+        fn inspectWithWitness(authority: Authority, controls: []const shard_state.AppliedDataKV, check: ReturnCheck, has_witness: bool) !?ReturnInspection {
             const snapshot = try shard_state.encodeGroupStateSnapshot(a, .{ .start = "a", .end = "z" }, &.{}, controls);
             defer a.free(snapshot);
             const view = try shard_state.GroupStateSnapshotStream.init(snapshot);
@@ -1513,7 +1600,7 @@ test "data raft apply store verifies transfer keys against the returned checkpoi
             var frames = try codec.Opener.initScoped(a, authority.provider, &reader, payloadIdentity(owner), payload_limit);
             defer frames.deinit(a);
             var input: FrameInput = .{ .frames = &frames };
-            const result = try input.inspectReturn(a, group, check, through);
+            const result = try input.inspectReturn(a, group, check, through, has_witness);
             try input.finish();
             return result;
         }
@@ -1564,10 +1651,16 @@ test "data raft apply store verifies transfer keys against the returned checkpoi
     // A key inventory may cover an ordinary managed checkpoint with no
     // return controls. A source bundle must prove exactly QuePaxa's marker.
     try t.expect((try Fixture.inspect(authority, &.{}, null)) == null);
+    try t.expect((try Fixture.inspectWithWitness(authority, &.{}, .inventory, false)) == null);
+    try t.expectError(error.InvalidSnapshot, Fixture.inspectWithWitness(authority, &.{meta}, .inventory, false));
+    try t.expect((try Fixture.inspectAs(authority, &.{meta}, .directory)) == null);
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{}, .directory));
+    try t.expectError(error.ConflictingHandoff, Fixture.inspectAs(authority, &.{ meta, origin, source }, .directory));
     try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{}, .source));
     try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{meta}, .source));
     std.mem.writeInt(u16, &version, protocol.quepaxa_portable_native_snapshot_protocol_version, .little);
     try t.expect((try Fixture.inspectAs(authority, &.{meta}, .source)) == null);
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{meta}, .directory));
     try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{ meta, meta }, .source));
     const other_key = try shard_state.groupRaftBatchProtocolKeyAlloc(a, group + 1);
     defer a.free(other_key);
@@ -1709,6 +1802,11 @@ test "data raft apply store verifies transfer keys and pins Raft and QuePaxa jou
     defer a.free(successor);
     const rotation: RetainedCheckpoint.Options = .{ .journal = current, .replacement = successor };
     try t.expectError(error.InvalidConfiguration, RetainedCheckpoint.begin(a, io, .raft, .{}));
+    const portable: RetainedCheckpoint.Transfer = .{ .keyring = current, .scope = @splat(1) };
+    try t.expectError(error.InvalidConfiguration, RetainedCheckpoint.begin(a, io, .raft, .{ .transfer = portable }));
+    var inner = try RetainedCheckpoint.beginRaftTransfer(a, io, portable);
+    defer inner.deinit();
+    try t.expectError(error.InvalidSnapshot, inner.requireStable(false));
     try t.expectError(error.InvalidConfiguration, RetainedCheckpoint.begin(a, io, .quepaxa, .{}));
     try t.expectError(error.InvalidConfiguration, RetainedCheckpoint.begin(a, io, .quepaxa, rotation));
     var history = try RetainedCheckpoint.begin(a, io, .quepaxa, .{ .journal = current });

@@ -437,6 +437,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data raft apply store accepts restart replay split below the durable watermark",
         "data raft apply store accepts restart replay split below the durable watermark during identity upgrade",
         "data raft apply store accepts restart replay split below the durable watermark after identity pruning",
+        "data raft apply store retains protected replay until Raft accepts its compact index",
+        "data raft apply store reclaims replay history in bounded atomic pages",
         "data raft apply store accepts equivalent restart replay with different batch boundaries under allocation failure",
         "data raft apply store separates normal and admin entries",
         "data raft apply store persists and enforces group range",

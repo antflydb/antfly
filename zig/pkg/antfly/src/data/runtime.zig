@@ -43945,23 +43945,39 @@ pub const DataServer = struct {
                 if (draft.destination.group != group) return error.WrongReplicaPlacement;
                 break :blk draft.destination.voters;
             },
-            .seal, .attest => blk: {
-                const plan = switch (command) {
-                    .seal => |approval| approval.plan,
-                    .attest => |request| request.approval.plan,
-                    else => unreachable,
-                };
-                const identity = @import("../replication/quepaxa_table_identity.zig");
-                if (plan.source_group != group or plan.target_group != group or
-                    !std.mem.eql(u8, &plan.source_incarnation, &incarnation) or
-                    !std.mem.eql(u64, plan.source_voters, placement.peer_node_ids) or
-                    plan.source_application != try identity.routed(snapshot.status.metadata_group_id, incarnation, table.table_id, table_name))
-                    return error.WrongReplicaPlacement;
-                break :blk plan.target_voters;
-            },
+            .seal => |approval| approval.plan.target_voters,
+            .attest => |request| request.approval.plan.target_voters,
         };
-        for (targets) |target| {
-            if (std.mem.indexOfScalar(u64, placement.peer_node_ids, target) != null) return error.WrongReplicaPlacement;
+        const approved: ?@import("../replication/handoff.zig").ReturnPlan = switch (command) {
+            .seal => |approval| approval.plan,
+            .attest => |request| request.approval.plan,
+            else => null,
+        };
+        const membership = try @import("native_raft_return.zig").sourceMembership(a, remote, context, &snapshot, table, group, placement.peer_node_ids, targets, approved);
+        if (command == .seal or command == .draft) {
+            // Read compatibility at the same catalog identity before the
+            // irreversible seal. A legacy 'no plan' response is insufficient.
+            const catalog: antfly.metadata_api.CatalogIdentity = .{
+                .metadata_group_id = snapshot.status.metadata_group_id,
+                .metadata_incarnation = incarnation,
+            };
+            const required = if (approved) |plan|
+                if (plan.protected_native) try @import("../metadata/native_return_cutover.zig").reservationDigest(plan, table.table_id, catalog.metadata_group_id) else null
+            else
+                null;
+            const probe = try remote.readSystemCatalogAtIdentity(a, context, .{ .quepaxa_successor_plan = .{
+                .group = group,
+                .predecessor_epoch = membership.epoch,
+                .check_native_return_decoder = true,
+                .required_native_return = required,
+            } }, catalog);
+            defer a.free(probe);
+            const Preflight = @import("../metadata/quepaxa_successor_plan.zig").NativeReturnPreflight;
+            if (required) |intent| {
+                try Preflight.requireReservation(a, probe, group, membership.epoch, catalog.metadata_group_id, catalog.metadata_incarnation, intent);
+            } else {
+                try Preflight.require(a, probe, group, membership.epoch, catalog.metadata_group_id, catalog.metadata_incarnation);
+            }
         }
         const mounted = switch (host.route(group)) {
             .mounted => |current| current,
@@ -43969,7 +43985,7 @@ pub const DataServer = struct {
         };
         if (mounted.metadata_group != snapshot.status.metadata_group_id or
             !std.mem.eql(u8, &mounted.metadata_incarnation, &incarnation)) return error.WrongReplicaPlacement;
-        return mounted.controlReturnSource(a, group, table_name, command, context);
+        return mounted.controlReturnSource(a, group, table_name, membership, command, context);
     }
 
     /// Stage a local destination before starting request listeners or progress.
@@ -44021,7 +44037,7 @@ pub const DataServer = struct {
         const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
         var pending: ?struct { store: *const antfly.metadata.StoreRecord, physical: signing.State } = if (!local_placement) blk: {
             const staging = @import("native_raft_return.zig");
-            const store = try staging.prepublicationStore(&snapshot, table, plan, registration.node_id, registration.store_id);
+            const store = try staging.prepublicationStore(self.alloc, remote, &snapshot, table, plan, registration.node_id, registration.store_id);
             if (store.replica_root_incarnation == 0 or std.mem.allEqual(u8, &store.replica_root_public_key, 0))
                 return error.WrongReplicaRoot;
             const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
@@ -49660,6 +49676,7 @@ pub const DataServer = struct {
             }
         }
         const data_apply_protection: ?@import("../raft/managed_host.zig").DataApplyProtection = if (replica_plan.data) |plan| .{
+            .raft_directory = replica_plan.raftTransfer(),
             .node_wal = if (plan.raft_wal) |path| blk_wal: {
                 const io = backend_runtime.?.apiIo() orelse return error.BackendRuntimeUnavailable;
                 const root = try @import("antfly_local_sources").storage_db_root_identity.loadOrCreate(alloc, io, cfg.replica_root_dir);
@@ -51121,7 +51138,7 @@ const RemoteMetadataSource = struct {
     const remoteValidateCatalogTablePublication = Catalog.remoteValidateCatalogTablePublication;
     const remoteValidateCatalogGroupRetirement = Catalog.remoteValidateCatalogGroupRetirement;
     const readSystemCatalog = Catalog.readSystemCatalog;
-    const readSystemCatalogAtIdentity = Catalog.readSystemCatalogAtIdentity;
+    pub const readSystemCatalogAtIdentity = Catalog.readSystemCatalogAtIdentity;
     const readWriteValidation = Catalog.readWriteValidation;
     const isSystemCatalogMutation = Catalog.isSystemCatalogMutation;
     const systemCatalogInvalidatesCatalog = Catalog.systemCatalogInvalidatesCatalog;

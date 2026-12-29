@@ -64,6 +64,7 @@ const backups_api = @import("backups.zig");
 const restore_jobs = @import("restore_jobs.zig");
 const restore_staging = @import("../metadata/restore_staging.zig");
 var restore_staging_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
+var restore_wait_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
 const batch_api = @import("antfly_local_sources").api_internal_batch;
 const cluster_api_http = @import("cluster_api_http.zig");
 const public_table_http = @import("public_table_http.zig");
@@ -27475,7 +27476,11 @@ pub const ApiHttpServer = struct {
                     });
                 }
             }
-            var request: owners.Request = .{ .scope = scope, .action = switch (phase) {
+            // Hidden native images have no serving route. Address the owner
+            // captured in this plan for begin, validation and cancellation,
+            // as for installation and publication. The receiver still joins
+            // the scope and descriptor to its current boot before any write.
+            var request: owners.Request = .{ .scope = scope, .native_execution = target.table.sql_persistence, .action = switch (phase) {
                 .importing => if (target.population != null) .status else if (target.empty_generation) .begin else .import_page,
                 .validating => .validate,
                 .published => .publish,
@@ -28321,6 +28326,18 @@ pub const ApiHttpServer = struct {
             .name_conflict => error.RestoreNameConflict,
             .dependent_view => error.RestoreDependentView,
         };
+    }
+
+    /// Same-attempt waits do not update last_error. Record the original
+    /// cause before retry classification, including waits before a staging
+    /// plan exists. Only bounded tags and cursors leave this process.
+    fn noteStagingDelay(state: restore_jobs.JobState, step: enum { admission, recovery }, err: anyerror) void {
+        if (err == error.RestoreStagingYield or err == error.Cancelled or
+            platform_time.realtimeNs() / std.time.ns_per_ms -| state.created_at_ms < 10 * std.time.ms_per_s or
+            !restore_wait_diagnostic_gate.admit(platform_time.monotonicNs())) return;
+        std.log.warn("restore staging delayed stage={s} attempt={d} pinned={} owner_phase={d} cursor={d} err={s}", .{
+            @tagName(step), state.attempt_id, state.staging_attempt_id != 0, state.staging_owner_phase, state.staging_owner_cursor, @errorName(err),
+        });
     }
 
     fn stagedRestoreWorkerRetry(err: anyerror) ?cluster_api_http.ClusterApi.ExecuteRestoreError {
@@ -33488,6 +33505,7 @@ pub const ApiHttpServer = struct {
                     self.alloc.free(failed);
                     return;
                 }
+                noteStagingDelay(state, .recovery, err);
                 const staged_err = stagedRestoreWorkerRetry(err) orelse return error.RestoreJobFenced;
                 if (!self.restoreExecutionPermitted()) return error.RestoreJobFenced;
                 const retry = try self.restore_job_store.retryRunning(self.alloc, state, @errorName(staged_err), restoreRetryDelayNs(staged_err, state.job_id, state.attempt_id));
@@ -33592,6 +33610,7 @@ pub const ApiHttpServer = struct {
                     try @import("../metadata/restore_staging.zig").needsTriggerHandoff(self.alloc, independent.schema_json))
                 {
                     const response = self.admitStagedSnapshotRestore(.{ .backup_id = state.backup_id, .location = state.location, .connection = state.connection, .single_table_destination = table_name, .restore_mode = state.restore_mode, .routine_mappings = state.routine_mappings }, &location, null, &independent, &.{independent.table_name}, restore, state.destination_authorization_principal) catch |failure| {
+                        noteStagingDelay(state, .admission, failure);
                         if (restoreJobErrorIsFenced(failure)) return error.RestoreJobFenced;
                         if (restoreJobErrorIsRetryable(failure)) {
                             const encoded = try self.restore_job_store.retryRunning(self.alloc, state, @errorName(failure), restoreRetryDelayNs(failure, state.job_id, state.attempt_id));

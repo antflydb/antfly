@@ -47,6 +47,7 @@ pub const ControlledWal = struct {
 pub const NodeWalProtection = wal_replica_state.NodeWalProtection;
 
 pub const WalReplicaProviderConfig = struct {
+    directory: ?@import("../../replication/native_snapshot_delegate.zig").DirectoryVerifier = null,
     node_wal: ?NodeWalProtection = null,
     controlled: ?ControlledWal = null,
     root_dir: []const u8,
@@ -88,6 +89,8 @@ pub const WalReplicaProvider = struct {
     ) !WalReplicaProvider {
         if (cfg.node_wal != null and (cfg.controlled != null or cfg.state.wal.directory_keyring != null or
             cfg.raft_returns.len != 0)) return error.InvalidConfiguration;
+        if (cfg.directory != null and (cfg.state.managed_row_log or cfg.controlled != null))
+            return error.InvalidConfiguration;
         var effective = cfg;
         var owned: ?std.heap.ArenaAllocator = null;
         errdefer if (owned) |*arena| arena.deinit();
@@ -109,6 +112,10 @@ pub const WalReplicaProvider = struct {
             effective.native_raft_returns = &.{};
         }
         try returned.validateBindings(effective.raft_returns);
+        if (effective.directory) |directory| for (effective.raft_returns) |binding| {
+            if (!binding.plan.protected_native or directory.bind(binding.plan.target_group) == null)
+                return error.UnsupportedRaftReturnHost;
+        };
         return .{
             .alloc = alloc,
             .cfg = effective,
@@ -513,7 +520,8 @@ pub const WalReplicaProvider = struct {
                 if (peer.isArtifactId(pin.snapshot_id)) .{ .group = record.group_id, .generation = try peer.artifactGeneration(pin.snapshot_id), .from = pin.from_node_id, .term = pin.term } else null
             else
                 null;
-            break :blk try wal_replica_state.WalReplicaState.initWithBootstrap(self.alloc, layout, config, bootstrap);
+            const admission = if (self.cfg.directory) |directory| directory.bind(record.group_id) else null;
+            break :blk try wal_replica_state.WalReplicaState.initForGroup(self.alloc, layout, config, bootstrap, admission);
         };
         errdefer state.deinit();
 

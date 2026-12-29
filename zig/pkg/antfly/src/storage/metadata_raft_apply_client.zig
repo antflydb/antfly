@@ -1378,6 +1378,9 @@ pub const RaftApplyStore = struct {
     pub fn nativeReturnCutoverDigest(self: *RaftApplyStore, metadata_group: u64, group: u64) !?[32]u8 {
         return self.catalogProjection(?[32]u8, self.alloc, metadata_group, .{ .native_return_cutover_digest = group });
     }
+    pub fn nativeReturnReservationDigest(self: *RaftApplyStore, metadata_group: u64, group: u64, epoch: u64) !?[32]u8 {
+        return self.catalogProjection(?[32]u8, self.alloc, metadata_group, .{ .native_return_reservation_digest = .{ .group = group, .epoch = epoch } });
+    }
     pub fn quepaxaReplacementCandidateJson(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64, query: @import("../metadata/quepaxa_successor_plan.zig").RepairQuery) ![]u8 {
         const request: contract.CatalogProjectionRequest = if (query.pools.len == 0)
             .{ .quepaxa_replacement_candidate = group }

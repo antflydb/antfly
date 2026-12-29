@@ -24,12 +24,14 @@ pub const DataStateMachine = struct {
     snapshot_builder: ?mod.SnapshotBuilder = null,
     delegate: ?raft_engine.runtime.storage_iface.StateMachine = null,
     returns: []const @import("../return_admission.zig").Binding = &.{},
+    protected_directory: bool = false,
 
     pub fn stateMachine(self: *DataStateMachine) raft_engine.runtime.storage_iface.StateMachine {
         return .{
             .ptr = self,
             .vtable = &.{
                 .prepare_snapshot = prepareSnapshot,
+                .snapshot_compacted = snapshotCompacted,
                 .build_snapshot = buildSnapshot,
                 .apply_ready = applyReady,
                 .is_apply_retryable = isApplyRetryable,
@@ -48,6 +50,12 @@ pub const DataStateMachine = struct {
         return try builder.prepareSnapshot(group_id, applied_index);
     }
 
+    fn snapshotCompacted(ptr: *anyopaque, group_id: u64, compact_index: u64, snapshot_index: u64) !void {
+        const self: *DataStateMachine = @ptrCast(@alignCast(ptr));
+        const builder = self.snapshot_builder orelse return;
+        try builder.snapshotCompacted(group_id, compact_index, snapshot_index);
+    }
+
     fn buildSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: raft_engine.core.types.GroupId) !?[]u8 {
         const self: *DataStateMachine = @ptrCast(@alignCast(ptr));
         const builder = self.snapshot_builder orelse return null;
@@ -57,11 +65,14 @@ pub const DataStateMachine = struct {
     fn applicationSnapshot(self: *const DataStateMachine, group: u64, value: raft_engine.core.types.Snapshot) !raft_engine.core.types.Snapshot {
         const wire = @import("../../replication/return_image.zig").Transfer;
         const registered = @import("../return_admission.zig").Binding.find(self.returns, group);
-        if (registered) |binding| if (binding.plan.protected_native) {
-            const image = try wire.decode(value.data);
-            if (value.metadata.index < binding.plan.cut) return error.ConflictingHandoff;
-            return .{ .metadata = value.metadata, .data = @constCast(image.bytes) };
-        };
+        if (registered) |binding| {
+            if (self.protected_directory and !binding.plan.protected_native) return error.UnsupportedRaftReturnHost;
+            if (binding.plan.protected_native and value.metadata.index <= binding.plan.cut) return error.ConflictingHandoff;
+        }
+        if (self.protected_directory or (registered != null and registered.?.plan.protected_native)) {
+            _ = try wire.decode(value.data);
+            return value;
+        }
         if (wire.framed(value.data)) return error.UnsupportedRaftReturnHost;
         return value;
     }
@@ -74,8 +85,8 @@ pub const DataStateMachine = struct {
         read_states: []const raft_engine.core.ReadState,
     ) !void {
         const self: *DataStateMachine = @ptrCast(@alignCast(ptr));
-        // Only an enrolled returned group may consume the frame checked
-        // by WAL persistence. Both apply delegates borrow the same body.
+        // Keep the authenticated witness with its body through both apply
+        // delegates. Only an enrolled directory may consume a wire frame.
         const snapshot = if (received) |value| try self.applicationSnapshot(group_id, value) else null;
         if (self.delegate == null and (snapshot != null or committed_entries.len != 0)) {
             if (self.snapshot_builder) |builder| if (builder.requiresApplyDelegate()) return error.StorageKernelOwnerUnavailable;

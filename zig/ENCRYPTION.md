@@ -12743,6 +12743,75 @@ rereading a run. A cold restore must still test the contents of its pages.
 Fleet reconciliation compares transfer roles and counts across rewraps.
 Only identical outer files must agree on their WAL envelope cipher.
 
+For an ordinary Raft directory checkpoint created without a WAL keyring,
+verify its encrypted transfer explicitly. Take the group, index, term and
+expected digest from an independently trusted checkpoint record.
+
+```sh
+antfly storage verify-raft-snapshot --inner-only "$snapshot" "$group" "$index" "$term" \
+  --transfer-keyring "$transfer_ring" --transfer-scope "$scope"
+```
+
+This read-only mode accepts a checksummed `AFRSPAY` v2 file carrying an
+encrypted `AFDS` v4 directory image with the activated Raft transfer
+protocol, a sealed witness and a protected primary. It rejects logical
+projections, native QuePaxa returns and WAL-encrypted v3 files. Use the
+WAL owner and keyring form above for v3. Rewrap requires that form too.
+
+The `raft_snapshot_transfer` report records `outer_protected` as `false`
+and lists the authenticated transfer dependencies, including frozen history
+when present. It makes no WAL owner or wrapping-key claim. Compare `sha256`
+with the pinned file hash and `digest` with the checkpoint's logical receipt.
+The sealed image authenticates the group and index. Its native term can
+precede the enclosing Raft term. The v2 header checks the supplied term
+by equality, so use the trusted checkpoint record to establish the actual
+committed position. This audit alone cannot establish fleet coverage or
+authorize retiring a WAL key.
+
+To include independently retained v2 copies in a retirement plan, repeat
+`--checkpoint` for every stopped path, including hard links. Supply a
+unique reference, the approved cut and scope, the logical digest and the
+SHA-256 of the complete file.
+
+```sh
+python3 scripts/collect_raft_transfer_inventory.py \
+  --checkpoint "$ref" "$snapshot" "$group" "$index" "$term" "$scope" \
+    "$logical_digest" "$file_sha256" > transfers.json
+python3 scripts/verify_retained_backup_keys.py transfers.json --antfly "$antfly" \
+  --snapshot-transfer-keyring "$transfer_ring" --require-key-descriptors \
+  --retiring-key "$key_id" > transfer-audit.json
+```
+
+The collector checks public framing and file hashes. The auditor runs
+`--inner-only` for every `raft_snapshot_transfer` and verifies the payload,
+witness, primary and optional frozen store. For a named transfer keyring,
+use `--recovery-profile` during collection and `--keyring-profiles` during
+audit. Pin the inventory and audit with `require_audit_pins: true` in a
+version 3 or newer plan. Set `raft_snapshot_transfer_scopes` on the local
+scope to the independently approved scopes. A voter WAL still requires
+its own snapshot inventory.
+
+For `snapshots/state-<index>-<term>.snap` and
+`snapshots/retained/<reference>.snap`, list every active and retained name
+under the same root. The collector and auditor check both directories
+before and after reading. An extra name, unfinished publication or missing
+link blocks verification. Fleet reconciliation requires the audit's
+`raft_transfer_coverage` to match the pinned references for each tree.
+Mounted recovery checks the names and file hashes again. Elsewhere a
+detached file covers only its own path. Account separately for copies
+outside those roots.
+
+When Raft only needs checkpoint metadata it can read that metadata
+without loading the full image. Staging and installation still verify the
+payload and its witness. For a table that prunes replay history,
+[Raft](lib/raft/src/runtime/multi_raft.zig) first publishes the checkpoint
+and compacts the accepted log prefix. Only then can the
+[apply store](pkg/antfly/src/data/storage/apply_store.zig) delete replay
+records. Cleanup advances its durable cursor in the same batch as the
+deletions, at most 128 index positions at a time. Further applies or
+compactions can drain the backlog. A crash can leave extra history.
+A failed publication cannot advance the cursor.
+
 [Transported primary inspection](pkg/antfly/src/raft/storage/native_snapshot_receiver.zig)
 uses an in-memory change journal for the initial read-only validation.
 The recipient creates its own protected journal during repair and
@@ -12811,6 +12880,16 @@ the link cleared that dependency. The voters restarted with the replacement
 WAL key alone and served local reads without installing a second checkpoint.
 These cases exercise retries and partial rotation across files. They do
 not simulate power loss during the atomic replacement.
+
+**Current rotation order.** A restart authenticates the application
+witness in the local checkpoint before the voter can catch up. Keep
+the previous transfer key readable on any returning voter that still
+has that checkpoint. Activate the replacement for writing, install
+a fresh cut, and independently verify the new cut with the replacement
+alone. Reconcile retained paths before removing the old key. Reopen
+with the replacement alone and verify local reads without another
+installation. A WAL envelope rewrap does not change the transfer key
+inside a checkpoint.
 
 Both drills also passed a second checkpoint cycle with a new transfer
 key on the same binary. The donors kept the previous transfer key and
@@ -13717,6 +13796,16 @@ with a separate administrative grant for the current source configuration.
 The request checks decoder support on every voter and commits a protocol
 barrier. A draft alone cannot upgrade the protocol.
 
+A protected source may use its original voter set or the first successor
+after a signed, full-history QuePaxa repair. Use the actual ordered voter
+set from the active catalog. Enroll distinct Raft destinations outside
+both sets. Once the catalog supports decoder 395, [reserve the return](bench/consensus/README.md#cold-handoff-between-engines)
+with a signed `native_raft_return_cutover` command before sealing. The
+reservation persists across restarts. It excludes another migration and
+a competing repair. It does not expire or publish the destination.
+If a write advances the prefix before sealing, obtain a fresh approval
+for the same migration and membership. Never combine files from two cuts.
+
 The QuePaxa owner captures the protected image at the index immediately
 before the seal. Its plan commits to the capture, source image, voter
 sets and replay receipts. Keep the independent approval file outside
@@ -13767,6 +13856,12 @@ Account for three distinct sets of copies during retirement.
    Use `--retained-only`, `--approved-return FILE GROUP SHA256` per group,
    `--retired-members`, the retained paths and an independently pinned
    `--replica-envelopes FILE SHA256` register. Include every donor.
+   After a replacement, retain the original and successor rosters, the
+   signed activation and cutover records, the approved source seals and
+   every selected or archived journal. The [lineage verifier](../scripts/recovery/return_lineage.py)
+   checks each retained generation against the signed transition and its
+   physical root with `storage verify-native-return-lineage`. A pending
+   journal cleanup, a missing predecessor or a changed file blocks retirement.
    A donor-only audit with no positive dependency still exits 2 with
    `voter_recovery_required`. It cannot clear an old key.
 3. Require audit pins and record each donor scope's approved digest list
@@ -13937,6 +14032,20 @@ original classical-only enrollment as a new request must fail without
 changing its upgraded pin. This checks one shard in document and indexed
 relational modes with both metadata-first and data-first rolls.
 
+During a rolling upgrade the admission check must use the first cohort
+that implemented each command. Released metadata voters can advertise
+version 100 and still lack the SQL reconciliation decoders for wire
+versions 31, 32 and 79. The [topology protocol](pkg/antfly/src/metadata/topology_protocol.zig)
+requires version 250 for these new proposals. Replay uses the committed
+wire version. Initial foreign-key checks and schema features also require
+the corresponding catalog and reader capabilities.
+
+The [capture check](e2e/antfly/publication_rollout.py) asks for the
+publication signer and cleanup cursor during the roll. It requires
+HTTP 426 with `not-proposed-v1` until the relevant decoder is active.
+After activation and again after restart, it reads the committed
+ML-DSA-87 pin and compares it with the original physical root claim.
+
 The offline standby drill and all four Raft upgrades passed on encrypted
 APFS on macOS arm64 with released v0.3.10
 `158465942293243ffb8e78b093313173a743cef13df03c75cc919c3be7ae3276`
@@ -13946,13 +14055,21 @@ for intermediate encrypted builds or qualify every signed proof family.
 
 #### Local encrypted replica recovery
 
-Run the 53-case recovery check from the repository root with the E2E
+Run the 78-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus encrypted-replica-recovery --binary zig/zig-out/bin/antfly
 ```
+
+The [index source test](e2e/antfly/test_index_source_proof.py) delays
+claim delivery until all six Raft or QuePaxa processes have restarted.
+It checks the same source rows against the enrolled keys before and after
+each reporter changes. The checkpoint cases also cover a clear Raft WAL
+with a protected directory image, transfer witness and graph index.
+This configuration leaves ordinary WAL entries readable. Enable WAL
+encryption for full protection of the replica.
 
 The [lost-volume test](e2e/antfly/test_backup_restore.py)
 restores document and relational tables on fresh voters of the same
@@ -16448,14 +16565,31 @@ read-index lookup of the original row on the restarted voter. After
 the roll it kills all six processes together, restarts the cluster from
 the same roots and repeats the row and relational index checks.
 
-The rolling test exercises metadata-first, data-first, data node order
-and data leader first. Set `ANTFLY_QUALIFY_MIXED_FORWARDING=1` in the
-standalone rolling test to send each data-step batch through the restarted
-voter. The digest-pinned verifier upgrade and rolling encrypted transfer
-always exercise that route. The fixture checks both seed rows on every
-released replica before inspecting plaintext roots or restarting a voter.
-A read-index check establishes read availability only. Stop the roll on
-a failed write. Reconcile an uncertain outcome before proceeding.
+The `released-raft-rolling` focus checks a digest-pinned release writer
+on a disposable encrypted volume. Its 32 cases cover one and three
+shards, document and indexed relational tables, four restart orders
+and two write routes. The runner records the initial leaders for each
+role, the order of all six restarts, the reported data leader and the
+ingress voter at every step. The source primaries must remain plaintext
+until explicit migration. A cold restart checks the rows and indexes.
+
+For a single mixed-version check, run this command from the repository root.
+Omit `--case` to run the full matrix or use `--list-cases` to see the IDs.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus released-raft-rolling --binary zig/zig-out/bin/antfly \
+  --released "$RELEASED_ANTFLY" --released-sha256 "$RELEASED_SHA256" \
+  --case 'test_backup_restore.py::test_released_plaintext_raft_rolling_upgrade[restarted-multi-data-first-relational]'
+```
+
+A direct pytest run with `ANTFLY_QUALIFY_MIXED_FORWARDING=1` selects
+only the restarted-voter route. The verifier upgrade and rolling
+encrypted transfer always use that route. The fixture checks both seed
+rows on every released replica before the first restart. It checks that
+each rejected multi-shard batch stays absent on every replica before
+advancing the roll. A read-index check establishes read availability only.
+Stop on a failed write and reconcile an uncertain outcome before proceeding.
 
 During an upgrade, a lookup can lack the incoming foreign key stamp.
 The trigger coordinator can skip row preparation only after a complete
@@ -16675,19 +16809,26 @@ a new write and served retained and new rows after cold restart.
 
 For a Raft destination, restore into a fresh cluster on protected
 volumes. Provision the primary keyring before opening the destination.
-For protected apply stores and live checkpoint transfer, also configure
-the data keyring, snapshot keyring and common snapshot scope before
+For the fully protected transfer drill, configure the data, WAL,
+metadata and snapshot keyrings and a common snapshot scope before
 startup. Existing plaintext stores are never retagged as encrypted.
 Preserve the quiesced source for rollback until all voters have passed
 local reads and the destination indexes have recovered.
 
-The released Raft transfer drill checks both key configurations. It
-verifies distinct primary and change journal identities on every voter,
-plus the root and per-group apply identities when configured. The
-three-shard portable case checks 18 or 30 identities. The one-shard
-native case checks 6 or 12. It tests a new full-text index on document
-tables and the restored ordered index on relational tables, then kills
-all six processes, remounts the encrypted volume and checks local reads.
+The [released Raft transfer drill](e2e/antfly/test_backup_restore.py)
+verifies the session directory on each data voter and a primary and
+change journal per shard on that voter. The full profile also verifies
+the root apply store and each shard's apply store and WAL. These counts
+cover distinct data-store identities across three voters.
+
+| Backup | Shards | Primary keyring only | Full transfer |
+|---|---:|---:|---:|
+| Native | 1 | 9 | 18 |
+| Encrypted portable | 3 | 21 | 42 |
+
+The drill tests a new full-text index on document tables and the
+restored ordered index on relational tables, then kills all six
+processes, remounts the encrypted volume and checks local reads.
 
 Stripped Debug CLI `f091afbe0b6f` passed the six rolling upgrades and
 all eight transfer combinations from v0.3.9. An earlier primary-only
@@ -19200,7 +19341,18 @@ rows without the rolled-back row after cold restart. The preparation
 path waits for the reporting voter’s acknowledged Raft status to cover
 the receipt before returning a capacity or outbox vote. The catalog
 independently validates the current owner when accepting the vote.
-A mixed-version voter rollout still needs qualification.
+
+The v0.3.10 release stops at metadata decoder 100. It cannot produce a
+logical publication capture or a pending purge. The [released verifier
+upgrade test](e2e/antfly/test_backup_restore.py) uses a current leader
+with one released follower to check the admission boundary. Both the
+capture signing lookup and the collection queue read must return HTTP
+426 before admission. After all voters upgrade and enroll, the same
+requests must return the enrolled fingerprint and an empty queue, also
+after a cold restart. The [journal test](e2e/antfly/test_pgwire_replication.py)
+checks active rollback and cleanup on current voters at decoder 379 or
+later. In-flight rollback across mixed publication-capable versions
+remains unqualified.
 
 Store-root enrollment and the six relational index proof formats use
 the same [root signer](pkg/antfly-embedded/src/storage/db/root_signing_identity.zig).

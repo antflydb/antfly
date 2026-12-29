@@ -42,6 +42,36 @@ pub const Command = union(enum) {
     attest: struct { approval: Approval, receipts: []const handoff.ReplayReceipt },
 };
 
+/// The catalog chooses the source configuration. The caller borrows its
+/// roster until the mounted operation completes. No HTTP parameter can
+/// supply the inherited parent cut.
+pub const Membership = struct {
+    group: u64,
+    epoch: u64,
+    application: u64,
+    incarnation: [32]u8,
+    voters: []const u64,
+    parent: ?struct { index: u64, hash: [32]u8 } = null,
+
+    fn check(self: Membership, peer: anytype, checkpoint: anytype) !void {
+        try peer.mutex.lock(peer.io);
+        defer peer.mutex.unlock(peer.io);
+        const cfg = &peer.log.config;
+        if (cfg.group != self.group or cfg.epoch != self.epoch or cfg.application != self.application or
+            !cfg.ordered_membership or cfg.snapshot_base != null or
+            !std.meta.eql(cfg.incarnation, @as(?[32]u8, self.incarnation)) or
+            !std.mem.eql(u64, &cfg.members, self.voters)) return error.WrongReplicaPlacement;
+        if (self.parent) |approved| {
+            const parent = cfg.parent orelse return error.WrongReplicaPlacement;
+            if (self.epoch != 2 or !try checkpoint.raftReturnProtected() or
+                parent.index != approved.index or approved.index == 0 or approved.index > peer.log.committed or
+                !std.meta.eql(parent.hash, approved.hash) or
+                !std.meta.eql(try peer.log.prefixHash(approved.index), approved.hash))
+                return error.WrongReplicaPlacement;
+        } else if (self.epoch != 1 or cfg.parent != null) return error.WrongReplicaPlacement;
+    }
+};
+
 pub const Approval = struct {
     plan: handoff.ReturnPlan,
     approved: [32]u8,
@@ -73,6 +103,8 @@ pub const Result = union(enum) {
             error.HandoffEntryLimitExceeded, error.HandoffSnapshotTooLarge => .{ 413, @errorName(err) },
             error.InvalidRaftReturnControl, error.InvalidHandoffPlan => .{ 400, @errorName(err) },
             error.ApplicationDecoderUnavailable => .{ 426, @errorName(err) },
+            error.SuccessorPlanNotApplied, error.ConflictingSuccessorPlan, error.SnapshotRequired => .{ 409, @errorName(err) },
+            error.TableTopologyProtocolUpgradeRequired => .{ 426, @errorName(err) },
             error.QuorumUnavailable,
             error.TableNotMounted,
             error.MetadataSnapshotUnavailable,
@@ -100,10 +132,11 @@ pub const Port = struct {
     execute: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, Command, operation.RequestContext) Result,
 };
 
-pub fn execute(a: std.mem.Allocator, mount: anytype, command: Command, context: operation.RequestContext) ![]u8 {
+pub fn execute(a: std.mem.Allocator, mount: anytype, membership: Membership, command: Command, context: operation.RequestContext) ![]u8 {
     const peer = mount.peer;
     const checkpoint = mount.sink;
     try context.ensureActive();
+    try membership.check(peer, checkpoint);
     switch (command) {
         .prepare_protected_compaction => |request| {
             const cfg = &peer.log.config;

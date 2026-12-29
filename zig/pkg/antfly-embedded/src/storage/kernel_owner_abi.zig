@@ -103,7 +103,11 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // expecting just a namespace must fail before reporting an absent table.
 // Version 159 binds protected return verification to the independently
 // approved receipt digest at staging, checkpoint recovery and live open.
-pub const abi_version: u32 = 159;
+// Version 160 adds the current native return reservation selector. The
+// catalog must distinguish pending ownership from published placement.
+// Version 161 separates non-mutating snapshot preparation from reclaiming
+// the committed Raft prefix after publication.
+pub const abi_version: u32 = 161;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1157,13 +1161,23 @@ pub const DataApplyProjectionKind = enum(u32) {
     /// Recheck a staged image against cut, term and
     /// after_key=plan || approved receipt digest.
     verify_staged_native_return = 18,
+    /// after_sequence=accepted compact index, through_sequence=snapshot index.
+    compact_snapshot_history = 19,
 };
 
-/// Borrowed synchronously while checking a returned voter's later checkpoint.
+/// The former reserved word selects the verified directory policy. Ordinary
+/// snapshots leave the cut, plan and expected receipts zero.
+pub const DataApplyCheckpointKind = enum(u32) {
+    native_return = 0,
+    directory = 1,
+    _,
+};
+
+/// Borrowed synchronously while checking a protected Raft checkpoint.
 /// The reader reports EOF with zero and failure with a count above capacity.
 pub const DataApplyReturnCheckpoint = extern struct {
     version: u32 = abi_version,
-    reserved: u32 = 0,
+    kind: DataApplyCheckpointKind = .native_return,
     group_id: u64,
     cut: u64,
     plan: [32]u8,

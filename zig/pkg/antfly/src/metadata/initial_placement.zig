@@ -76,14 +76,18 @@ pub const AdmissionRequest = struct {
     restore: bool = false,
     split: ?SplitReservation = null,
     retained_merge: ?u64 = null,
+    /// Return only catalog identity for a native handoff. Never grants a mount.
+    native_return_source: bool = false,
 
     pub fn jsonStringify(self: AdmissionRequest, writer: anytype) !void {
-        return writePlacementJson(self, writer, &.{ "restore", "split", "retained_merge" });
+        return writePlacementJson(self, writer, &.{ "restore", "split", "retained_merge", "native_return_source" });
     }
 
     pub fn validate(self: AdmissionRequest) !void {
         try group_ids.requireDataGroupId(self.group_id);
         if (self.node_id == 0 or self.store_id == 0) return error.InvalidInitialPlacement;
+        if (self.native_return_source and (self.restore or self.split != null or self.retained_merge != null))
+            return error.InvalidInitialPlacement;
         if (self.retained_merge) |id| if (id == 0 or self.split != null) return error.InvalidInitialPlacement;
         if (self.split) |proof| {
             if (self.restore) return error.InvalidInitialPlacement;
@@ -91,6 +95,33 @@ pub const AdmissionRequest = struct {
         }
     }
 };
+
+test "native Raft return identity keeps mount admission and unsupported selectors separate" {
+    const a = std.testing.allocator;
+    const Initial = struct { group_id: u64, node_id: u64, store_id: u64 };
+    var request: AdmissionRequest = .{ .group_id = 701, .node_id = 1, .store_id = 101 };
+    const old = try std.json.Stringify.valueAlloc(a, request, .{});
+    defer a.free(old);
+    const legacy = try std.json.parseFromSlice(Initial, a, old, .{});
+    defer legacy.deinit();
+    try std.testing.expectEqual(request.group_id, legacy.value.group_id);
+    request.native_return_source = true;
+    try request.validate();
+    const encoded = try std.json.Stringify.valueAlloc(a, request, .{});
+    defer a.free(encoded);
+    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(Initial, a, encoded, .{}));
+    const decoded = try std.json.parseFromSlice(AdmissionRequest, a, encoded, .{});
+    defer decoded.deinit();
+    try std.testing.expectEqualDeep(request, decoded.value);
+    request.restore = true;
+    try std.testing.expectError(error.InvalidInitialPlacement, request.validate());
+    request.restore = false;
+    request.retained_merge = 7;
+    try std.testing.expectError(error.InvalidInitialPlacement, request.validate());
+    request.retained_merge = null;
+    request.split = .{ .source_group_id = 702, .transition_id = 1, .attempt_epoch = 1 };
+    try std.testing.expectError(error.InvalidInitialPlacement, request.validate());
+}
 
 pub const PrivateInitial = struct {
     table_name: []const u8,
@@ -113,6 +144,15 @@ pub const RestoreOwner = struct {
     table_name: []const u8,
     scope: @import("antfly_local_sources").storage_db_restore_staging_contract.Scope,
     published: bool,
+};
+
+/// Keep required field names disjoint from Admission. An older responder
+/// that ignores the selector cannot authorize a source, and a source record
+/// cannot admit a stopped or draining store as a live voter.
+pub const NativeReturnSource = struct {
+    original: Genesis,
+    placement: PlacementIntent,
+    successor: ?@import("quepaxa_successor_plan.zig").Serving,
 };
 
 pub const Admission = struct {

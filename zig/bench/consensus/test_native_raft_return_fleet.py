@@ -42,9 +42,6 @@ def descriptor(key, scope, role, member):
 def snapshot(profile, owner, key, index, term, digest):
     row = dict(owner=owner, index=int(index), term=int(term))
     domain, member = snapshot_identity(row)
-    materialization = "cd" * 16
-    cut = f"{profile.scope}/group-7/index-{index}"
-    transfer = profile.transfer.stem
     return dict(
         **row,
         format="raft_snapshot",
@@ -54,6 +51,16 @@ def snapshot(profile, owner, key, index, term, digest):
         cipher=CIPHER,
         native_return=profile.imported,
         key_dependency=descriptor(key, domain, "raft_snapshot", member),
+        # Two voters compact independently at index 19. Their fixture
+        # payloads differ, so they also need distinct capture identities.
+        **transfer_fields(profile, index, "raft", materialization=digest[:32]),
+    )
+
+
+def transfer_fields(profile, index, backend, *, materialization="cd" * 16):
+    cut = f"{profile.scope}/group-7/index-{index}"
+    transfer = profile.transfer.stem
+    return dict(
         payload_key_id=transfer,
         primary_key_id=transfer,
         witness_key_id=transfer,
@@ -88,7 +95,7 @@ def snapshot(profile, owner, key, index, term, digest):
                 transfer,
                 "antfly/directory-primary-key/v1",
                 "raft_transfer_primary",
-                f"raft/native/{cut}/primary",
+                f"{backend}/native/{cut}/primary",
             ),
             frozen=None,
         ),
@@ -355,6 +362,25 @@ class ReturnedFleetTests(unittest.TestCase):
         self.assertEqual(pins["replaced_stores"], 3)
         self.assertNotEqual(pins["original_sha256"], pins["installed_sha256"])
         self.assertEqual(result["key_retirement"], "retirement_dependency")
+
+    def test_one_capture_cannot_attest_different_payloads_at_the_same_cut(self):
+        original = self.native
+        claimed = set()
+
+        def conflate(command, *args):
+            row = original(command, *args)
+            if command[2] == "verify-raft-snapshot" and row["index"] == 19:
+                claimed.add(row["digest"])
+                row.update(transfer_fields(self.profile, 19, "raft"))
+            return row
+
+        with (
+            patch.object(self, "native", conflate),
+            self.assertRaisesRegex(AssertionError, "verify_retained_backup_keys"),
+        ):
+            self.recover()
+        self.assertEqual(len(claimed), 2)
+        self.assertFalse((self.profile.root / "all-targets/fleet-plan.json").exists())
 
     def test_rejoin_cannot_substitute_one_projection(self):
         with self.assertRaises(AssertionError):

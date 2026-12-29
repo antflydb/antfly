@@ -107,6 +107,8 @@ from recovery.key_dependency import (
     RAFT_DIRECTORY_FORMATS,
     RAFT_RETENTION_ARTIFACTS,
     RAFT_TRANSFER_FIELDS,
+    RAFT_TRANSFER_FORMAT,
+    RAFT_TRANSFER_REPORT_FIELDS,
     RUN_CIPHERS,
     EnvelopeDependency,
     checkpoint_run_ids,
@@ -128,7 +130,7 @@ from recovery.key_dependency import (
 from recovery.key_dependency import (
     RAFT_COHORT_ROLES as RAFT_COHORT_ROLES,
 )
-from recovery import managed_generations, retained_return
+from recovery import managed_generations, raft_transfer, retained_return, return_lineage
 from recovery.native import native_report
 from recovery.native_return import (
     RETURN_FIELDS,
@@ -159,6 +161,7 @@ from recovery.retained_bindings import (
     directory_artifact_identity,
     RAFT_ARTIFACT_FIELDS,
     match_native_return_bundle,
+    match_raft_transfer,
     match_raft_snapshot,
     retention_conflict,
     mark_unverified,
@@ -632,11 +635,10 @@ def verify_native_return_bundle(
             pin,
         ) or not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
-        if not isinstance(report, dict) or set(report) != {
-            "format",
-            *RETURN_FIELDS,
-            "transfer",
-        }:
+        fields = {"format", *RETURN_FIELDS, "transfer"}
+        if copy["source_epoch"] == 2:
+            fields.add("source_seals_sha256")
+        if not isinstance(report, dict) or report.keys() != fields:
             raise ValueError("invalid native return report")
         evidence = {**report, "files": files, "expected_sha256": copy["sha256"]}
         match_native_return_bundle(copy, evidence)
@@ -1126,7 +1128,7 @@ def recovery_keys(copy, args):
         keyring = args.keyring_profiles.get(profile_name, {}).get("keyring")
         if keyring is not None:
             profile_generation = args.keyring_profiles_generation
-    elif fmt == NATIVE_RETURN_BUNDLE_FORMAT:
+    elif fmt in (NATIVE_RETURN_BUNDLE_FORMAT, RAFT_TRANSFER_FORMAT):
         keyring = snapshot_transfer_keyring(args, None)
     elif fmt == "auth_seed":
         keyring = getattr(args, "auth_seed_keyring", None)
@@ -1340,6 +1342,24 @@ def verify(copy, args, verified_sources, blob_reports=None):
         )
         if args.max_input_bytes is not None:
             command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+    elif fmt == RAFT_TRANSFER_FORMAT:
+        command.extend(
+            (
+                "storage",
+                "verify-raft-snapshot",
+                "--inner-only",
+                source_path,
+                str(copy["group"]),
+                str(copy["index"]),
+                str(copy["term"]),
+                "--transfer-keyring",
+                keyring,
+                "--transfer-scope",
+                copy["transfer_scope"],
+            )
+        )
+        if args.max_input_bytes is not None:
+            command.extend(("--max-input-bytes", str(args.max_input_bytes)))
     elif fmt == "raft_snapshot":
         if "transfer_scope" in copy:
             transfer_profile = copy.get("transfer_recovery_profile")
@@ -1523,8 +1543,29 @@ def verify(copy, args, verified_sources, blob_reports=None):
                     )
                 except VerificationError:
                     return {"status": "unverified", "reason": "source_changed"}
+        lineage = return_lineage.replay(
+            copy,
+            args,
+            source_path.absolute(),
+            keyring,
+            observed,
+            deadline,
+            native_report,
+        )
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
+        if fmt == RAFT_TRANSFER_FORMAT:
+            if (
+                not isinstance(report, dict)
+                or report.keys() != RAFT_TRANSFER_REPORT_FIELDS
+                or report["size_bytes"] != initial.st_size
+            ):
+                return {"status": "unverified", "reason": "invalid_snapshot_receipt"}
+            evidence = dict(report)
+            evidence["expected_sha256"] = evidence.pop("sha256")
+            match_raft_transfer(copy, evidence)
+            verified_sources[copy["ref"]] = observed
+            return retirement_result(args, copy, evidence)
         if fmt == "raft_snapshot":
             if report["sha256"] != copy["sha256"]:
                 return {"status": "unverified", "reason": "digest_mismatch"}
@@ -1675,6 +1716,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
     if suites is None:
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
     managed_report = {"quepaxa_history": history} if history is not None else compaction
+    if lineage is not None:
+        managed_report[return_lineage.PROBE] = lineage
     if history is not None and "snapshot_index" in history:
         managed_report["quepaxa_transfer"] = transfer
         managed_report["quepaxa_package_sha256"] = package_digest
@@ -2131,6 +2174,20 @@ def main(argv=None):
         "inventory", type=Path, help="JSON inventory of immutable retained copies"
     )
     parser.add_argument(
+        "--retained-return-lineage",
+        action="append",
+        nargs=5,
+        default=[],
+        metavar=(
+            "APPROVED",
+            "ACTIVATION",
+            "ACTIVATION_SHA256",
+            "CUTOVER",
+            "CUTOVER_SHA256",
+        ),
+        help="verify each protected return after a single full-history QuePaxa repair",
+    )
+    parser.add_argument(
         "--destruction-records",
         type=Path,
         help="independently trusted JSON records for confirmed copy destruction",
@@ -2269,6 +2326,10 @@ def main(argv=None):
             audit=True,
             retained_returns=retained_returns,
         )
+        transfer_trees = raft_transfer.trees(copies, args.inventory.parent)
+        args.successor_ceremonies = return_lineage.prepare(
+            args.retained_return_lineage, retained_returns
+        )
         require_catalog_auth(copies, args.inventory.parent, mount_pins)
         require_data_auth(copies, args.inventory.parent, mount_pins)
     except (OSError, ValueError) as exc:
@@ -2300,6 +2361,10 @@ def main(argv=None):
         except (OSError, ValueError, RuntimeError):
             directory_snapshots[root] = None
     try:
+        if args.successor_ceremonies:
+            for snapshot in directory_snapshots.values():
+                if snapshot is not None:
+                    return_lineage.require_settled_wals(snapshot[2])
         require_secondary_roots(copies, args.inventory.parent, directory_snapshots)
         if args.require_key_descriptors:
             require_voter_roots(copies, args.inventory.parent, directory_snapshots)
@@ -2359,6 +2424,7 @@ def main(argv=None):
                 args.spool_pins[table] = keys, pins
         except (ValueError, OSError, RuntimeError):
             directory_snapshots[root] = None
+    transfer_pins = raft_transfer.observe(transfer_trees)
     verified_sources = {}
     blob_reports = {}
     results = [
@@ -2431,8 +2497,18 @@ def main(argv=None):
         reconcile_coverage()
     reconcile_index_control_members(copies, results, args.inventory.parent)
 
+    if transfer_trees:
+        report[raft_transfer.FIELD] = raft_transfer.coverage(
+            transfer_trees,
+            transfer_pins,
+            {r["ref"] for r in results if r["status"] == "unverified"},
+        )
     statuses = {r["status"] for r in results}
-    for field in ("repository_coverage", "directory_envelope_coverage"):
+    for field in (
+        "repository_coverage",
+        "directory_envelope_coverage",
+        raft_transfer.FIELD,
+    ):
         statuses.update(root["status"] for root in report.get(field, ()))
     if records_path is not None:
         report["destruction_records_sha256"] = records_digest

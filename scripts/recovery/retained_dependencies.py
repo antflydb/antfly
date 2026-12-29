@@ -38,6 +38,8 @@ from .key_dependency import (
     PHYSICAL_FORMAT,
     RAFT_COHORT_COMPONENTS,
     RAFT_DIRECTORY_FORMATS,
+    RAFT_TRANSFER_FORMAT,
+    RAFT_TRANSFER_REPORT_FIELDS,
     RUN_CIPHERS,
     EnvelopeDependency,
     KeyDependency,
@@ -55,6 +57,7 @@ from .key_dependency import (
     physical_descriptors,
     quepaxa_transfer,
     raft_transfer_ciphers,
+    raft_transfer_dependencies,
     raft_transfer_roles,
     raft_wrapper_suites,
     repository_descriptors,
@@ -64,6 +67,7 @@ from .key_dependency import (
     source_artifact_cipher,
     transfer_descriptors,
     valid_cipher_count,
+    valid_nonempty_pin,
 )
 from .native import check_backup_id
 from .native_return import RETURN_FIELDS, validate_members as validate_return_members
@@ -261,21 +265,38 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
             )
         )
 
-    if fmt == NATIVE_RETURN_BUNDLE_FORMAT:
-        if copy.keys() - {
-            "format",
-            *RETURN_FIELDS,
-            "transfer",
-            "files",
+    if fmt in (NATIVE_RETURN_BUNDLE_FORMAT, RAFT_TRANSFER_FORMAT):
+        metadata = {
             "expected_sha256",
             "ref",
             "status",
             "recovery_profile",
             "matched_archive_ciphers",
-        }:
-            raise ValueError("unexpected native return evidence")
-        validate_return_members(copy["files"], copy["expected_sha256"])
-        descriptors, transfer_suites = native_return_dependencies(copy)
+        }
+        if fmt == RAFT_TRANSFER_FORMAT:
+            fields = RAFT_TRANSFER_REPORT_FIELDS - {"sha256"}
+            if (
+                copy.keys() - fields - metadata
+                or not fields <= copy.keys()
+                or not valid_nonempty_pin(copy.get("expected_sha256"))
+            ):
+                raise ValueError("unexpected standalone Raft transfer evidence")
+            descriptors, transfer_suites = raft_transfer_dependencies(copy)
+        else:
+            if (
+                copy.keys()
+                - metadata
+                - {
+                    "format",
+                    *RETURN_FIELDS,
+                    "source_seals_sha256",
+                    "transfer",
+                    "files",
+                }
+            ):
+                raise ValueError("unexpected native return evidence")
+            validate_return_members(copy["files"], copy["expected_sha256"])
+            descriptors, transfer_suites = native_return_dependencies(copy)
         for name, descriptor in descriptors.items():
             add(
                 name,

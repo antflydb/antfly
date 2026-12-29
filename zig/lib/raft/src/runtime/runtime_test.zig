@@ -346,6 +346,10 @@ const ApplyRecorder = struct {
     snapshot_materializations: std.atomic.Value(usize) = .init(0),
     snapshot_failures_remaining: std.atomic.Value(usize) = .init(0),
     snapshot_prepare_failures_remaining: usize = 0,
+    published_compactions: usize = 0,
+    last_compacted_group: core.types.GroupId = 0,
+    last_compact_index: core.types.Index = 0,
+    last_snapshot_index: core.types.Index = 0,
     materialized_groups: [8]std.atomic.Value(core.types.GroupId) = @as([8]std.atomic.Value(core.types.GroupId), @splat(.init(0))),
     block_snapshot_materialization: bool = false,
     snapshot_materialization_started: std.Io.Event = .unset,
@@ -406,10 +410,19 @@ const ApplyRecorder = struct {
             .ptr = self,
             .vtable = &.{
                 .prepare_snapshot = prepareSnapshot,
+                .snapshot_compacted = snapshotCompacted,
                 .build_snapshot = buildSnapshot,
                 .apply_ready = applyReady,
             },
         };
+    }
+
+    fn snapshotCompacted(ptr: *anyopaque, group_id: core.types.GroupId, compact_index: core.types.Index, snapshot_index: core.types.Index) !void {
+        const self: *ApplyRecorder = @ptrCast(@alignCast(ptr));
+        self.published_compactions += 1;
+        self.last_compacted_group = group_id;
+        self.last_compact_index = compact_index;
+        self.last_snapshot_index = snapshot_index;
     }
 
     fn prepareSnapshot(ptr: *anyopaque, group_id: core.types.GroupId, applied_index: core.types.Index) !?runtime.storage_iface.SnapshotSource {
@@ -1463,6 +1476,10 @@ test "multi raft retries a failed snapshot build without requiring another write
     try std.testing.expectEqual(@as(usize, 1), metrics.snapshot_compaction_failures);
     try std.testing.expect(metrics.snapshot_compaction_retries >= 1);
     try std.testing.expectEqual(@as(usize, 1), metrics.snapshot_compaction_completions);
+    try std.testing.expectEqual(1, apply_recorder.published_compactions);
+    try std.testing.expectEqual(65, apply_recorder.last_compacted_group);
+    try std.testing.expectEqual(1, apply_recorder.last_compact_index);
+    try std.testing.expectEqual(2, apply_recorder.last_snapshot_index);
 }
 
 test "multi raft does not replay apply when snapshot preparation is deferred" {
@@ -3739,6 +3756,7 @@ test "multi raft asynchronous snapshot publication retries startup, fences compa
     try std.testing.expect(host.snapshot_publish != null);
     try std.testing.expectEqual(@as(u64, 1), try store.storage().firstIndex());
     try std.testing.expectEqual(@as(u64, 1), host.group(24).?.raw_node.raft.log.firstIndex());
+    try std.testing.expectEqual(0, apply.published_compactions);
     const reads = apply.applied_read_states;
     try host.readIndex(24, "read-during-snapshot-publication");
     _ = try host.processReady(24);
@@ -3748,6 +3766,10 @@ test "multi raft asynchronous snapshot publication retries startup, fences compa
     _ = try drainGroup(&host, 24);
     try std.testing.expectEqual(@as(u64, 2), try store.storage().firstIndex());
     try std.testing.expectEqual(@as(u64, 2), host.group(24).?.raw_node.raft.log.firstIndex());
+    try std.testing.expectEqual(1, apply.published_compactions);
+    try std.testing.expectEqual(24, apply.last_compacted_group);
+    try std.testing.expectEqual(1, apply.last_compact_index);
+    try std.testing.expectEqual(2, apply.last_snapshot_index);
     try std.testing.expectEqual(@as(usize, 1), host.metricsSnapshot().snapshot_compaction_completions);
     try std.testing.expectEqual(@as(usize, 0), host.pending_persistence.count());
     try std.testing.expect(host.snapshot_publish == null);

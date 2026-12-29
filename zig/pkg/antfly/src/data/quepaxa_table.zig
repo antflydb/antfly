@@ -436,7 +436,7 @@ pub const TableHost = struct {
         split_median_key: *const fn (*anyopaque, std.mem.Allocator, u64) anyerror!?[]u8,
         attest_split_cutover: *const fn (*anyopaque, std.mem.Allocator, split_cutover.Request, transition_state.SplitTransitionRecord, TableStorageSettings, placement.Genesis.Member, signing.State, *const signing.PqIdentity, operation.RequestContext) anyerror!split_cutover.Observation,
         restore_control: *const fn (*anyopaque, std.mem.Allocator, []const u8, ?RestoreMutation, OwnerDescriptor, operation.RequestContext) anyerror!u64,
-        return_source_control: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, return_source.Command, operation.RequestContext) anyerror![]u8 = null,
+        return_source_control: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, return_source.Membership, return_source.Command, operation.RequestContext) anyerror![]u8 = null,
         active: usize = 0,
         retiring: bool = false,
         drained: std.Io.Condition = .init,
@@ -852,11 +852,11 @@ pub const TableHost = struct {
         return entry.claim_graph_request(entry.writes.ptr, a, fence, table, req, cancellation, id);
     }
 
-    pub fn controlReturnSource(self: *TableHost, a: std.mem.Allocator, group: u64, table: []const u8, command: return_source.Command, context: operation.RequestContext) ![]u8 {
+    pub fn controlReturnSource(self: *TableHost, a: std.mem.Allocator, group: u64, table: []const u8, membership: return_source.Membership, command: return_source.Command, context: operation.RequestContext) ![]u8 {
         const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
         defer self.release(entry);
         const control = entry.return_source_control orelse return error.UnsupportedOperation;
-        return control(entry.work.ptr, a, table, command, context);
+        return control(entry.work.ptr, a, table, membership, command, context);
     }
 
     /// Only the private policy owner may supply the immutable catalog
@@ -2434,14 +2434,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return error.ProposalBudgetExhausted;
         }
 
-        pub fn controlReturnSource(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, command: return_source.Command, context: operation.RequestContext) anyerror![]u8 {
+        pub fn controlReturnSource(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, membership: return_source.Membership, command: return_source.Command, context: operation.RequestContext) anyerror![]u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (comptime !@hasDecl(Sink, "prepareRaftReturnSnapshot")) return error.UnsupportedOperation;
-            if (!std.mem.eql(u8, self.binding.table, table) or self.binding.fk_reservation != null or self.binding.native_first or self.binding.split_binding != null)
+            if (!std.mem.eql(u8, self.binding.table, table) or self.binding.fk_reservation != null or self.binding.native_first or self.binding.split_binding != null or self.binding.restore_binding != null)
                 return error.WrongReplicaPlacement;
             if (!self.return_source_mutex.tryLock()) return error.RaftReturnSourceBusy;
             defer self.return_source_mutex.unlock(self.peer.io);
-            return return_source.execute(a, self, command, context);
+            return return_source.execute(a, self, membership, command, context);
         }
 
         fn identifiedFingerprint(a: std.mem.Allocator, table: []const u8, req: types.BatchRequest, id: u128) !request_identity.Digest {

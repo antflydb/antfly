@@ -269,6 +269,9 @@ def parse_owner_control(body, path):
 class OwnerLinkFault:
     def __init__(self, window):
         self.window = window
+        self.index_routes = ()
+        self.index_validation = None
+        self.index_budget = None
         self.lock = threading.Lock()
         self.healed = False
         self.data_procs_after_heal = ()
@@ -579,7 +582,57 @@ class OwnerLinkFault:
             ):
                 self.committed_decisions.add(txn_id)
 
+    def hold_index_claims(self, groups, physical):
+        assert self.window == "index_source"
+        with self.lock:
+            self.index_routes = tuple(
+                f"/internal/v1/groups/{g}/tables/{quote(physical, safe='')}/relational-index-claims"
+                for g in groups
+            )
+
+    def advance_to_validation(self, table_id, physical, group, publication):
+        # Atomically resume claim delivery while withholding the worker's
+        # validation only for one owner of this exact pending publication.
+        path = f"/internal/v1/groups/{group}/tables/{quote(physical, safe='')}/relational-index-control"
+        with self.lock:
+            assert self.index_routes and not self.healed
+            self.index_routes = ()
+            self.hits.clear()
+            self.index_validation = (path, table_id, group, publication)
+
+    def index_control(self, path, body):
+        # Never decode claims, source batches or unrelated requests. The
+        # validation envelope has a hard 4 KiB control-protocol bound.
+        with self.lock:
+            expected = self.index_validation
+            if self.healed or expected is None or path != expected[0]:
+                return {"_fault_path": path}
+        if len(body) > 4096:
+            return {}
+        try:
+            request = json.loads(body)
+            if request["operation"] != "validate":
+                return {}
+            plan = request["id"]
+            if not isinstance(plan, (str, list)):
+                return {}
+            raw = plan.encode() if isinstance(plan, str) else bytes(plan)
+            scope = (path, request["table_id"], request["group_id"], raw)
+            if scope != expected:
+                return {}
+            return {"_index_validation": scope, "_budget": request["build_budget"]}
+        except (TypeError, KeyError, ValueError):
+            return {}
+
+    def validation_budget(self):
+        with self.lock:
+            return self.index_budget
+
     def matches(self, body):
+        if self.window == "index_source":
+            if self.index_validation is not None:
+                return body.get("_index_validation") == self.index_validation
+            return body.get("_fault_path") in self.index_routes
         if self.window == "truncate_parent_activation":
             return body.get("_fault_path", "").endswith(
                 "/restore-parent-activation"
@@ -690,6 +743,8 @@ class OwnerLinkFault:
                 return False
             if self.healed or not self.matches(body):
                 return False
+            if self.window == "index_source" and self.index_validation is not None:
+                self.index_budget = body["_budget"]
             self.hits.add(index)
             return True
 
@@ -1866,7 +1921,11 @@ def owner_link_fault(request, monkeypatch):
                 if is_owner and self.command == "POST" and "/internal/" in self.path:
                     # Test-only metadata: the original wire bytes below
                     # are forwarded unchanged to the actual owner.
-                    control = parse_owner_control(body, self.path)
+                    control = (
+                        fault.index_control(self.path, body)
+                        if fault.window == "index_source"
+                        else parse_owner_control(body, self.path)
+                    )
                     if isinstance(fault, CdcUploadFault) and fault.upload(control):
                         control["_replay_target"] = (
                             index,
@@ -1938,7 +1997,7 @@ def owner_link_fault(request, monkeypatch):
                     with send(body) as response:
                         if isinstance(fault, DagActivationFenceProbe) and response.ok:
                             fault.probe(control, body, send, before=False)
-                        if is_owner:
+                        if is_owner and fault.window != "index_source":
                             fault.observe_response(index, control, response)
                         if (
                             is_owner
@@ -2060,6 +2119,9 @@ def owner_link_fault(request, monkeypatch):
             return result
 
         monkeypatch.setattr(backups.ThreeByThreeBackupCluster, "_data_command", command)
+        if fault.window == "index_source":
+            yield fault
+            return
         try:
             yield fault
         finally:

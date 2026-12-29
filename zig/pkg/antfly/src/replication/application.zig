@@ -68,6 +68,7 @@ pub const SnapshotBuilder = struct {
             snapshot: []const u8,
         ) anyerror!void = null,
         apply_batch: *const fn (ptr: *anyopaque, batch: ApplyBatch) anyerror!void,
+        snapshot_compacted: ?*const fn (*anyopaque, u64, u64, u64) anyerror!void = null,
         /// A projection with native-owned effects cannot publish applied state
         /// without its second store. This is an immutable mount requirement,
         /// not a permission or a bit supplied by the replicated command.
@@ -89,6 +90,11 @@ pub const SnapshotBuilder = struct {
     ) !?checkpoint_storage.Pin {
         const prepare = self.vtable.prepare_snapshot orelse return null;
         return try prepare(self.ptr, group_id, applied_index);
+    }
+
+    pub fn snapshotCompacted(self: SnapshotBuilder, group_id: u64, compact_index: u64, snapshot_index: u64) !void {
+        const notify = self.vtable.snapshot_compacted orelse return;
+        try notify(self.ptr, group_id, compact_index, snapshot_index);
     }
 
     pub fn applyBatch(self: SnapshotBuilder, batch: ApplyBatch) !void {

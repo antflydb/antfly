@@ -718,9 +718,14 @@ pub fn commentColumnWithContextReceipt(service: anytype, context: api_operation.
     return .{ .metadata_group_id = service.metadata_group_id, .metadata_incarnation = incarnation, .term = position.term, .index = position.index };
 }
 
+fn relationGuardDecoderVersion(guard: relation_catalog.RelationMutationGuard) u16 {
+    const required = if (guard.object_renames.len != 0) metadata_topology_protocol.sql_object_annotations_version else metadata_topology_protocol.relation_mutation_version;
+    return if (guard.constraint_name_admission != null) @max(required, metadata_topology_protocol.constraint_occupancy_decoder_version) else required;
+}
+
 pub fn replaceBoundTableDefinition(service: anytype, context: api_operation.RequestContext, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord, guard: relation_catalog.RelationMutationGuard) !metadata_api.CatalogMutationStamp {
     try requireRelationMutationOwnerWithContext(service, expected, guard, context);
-    try ensureDurableDecoderActivation(service, context, if (guard.object_renames.len != 0) metadata_topology_protocol.sql_object_annotations_version else if (guard.constraint_name_admission != null) metadata_topology_protocol.constraint_occupancy_version else metadata_topology_protocol.relation_mutation_version);
+    try ensureDurableDecoderActivation(service, context, relationGuardDecoderVersion(guard));
     return replaceTableDefinitionGuardedWithContextReceipt(service, expected, replacement, guard, context);
 }
 
@@ -792,7 +797,7 @@ pub fn replaceTableDefinitionGuardedWithContextReceipt(
         if (relation_guard) |guard| {
             // Reuse indexed occupancy and the existing guarded writer rather
             // than fencing ordinary indexes through UNIQUE publication.
-            try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.constraint_occupancy_version);
+            try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.constraint_occupancy_decoder_version);
             try ensureCatalogMutationRead(service, context);
             try store.validateRelationReplacement(service.metadata_group_id, guard, expected, replacement);
         }
@@ -3922,6 +3927,17 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         },
         else => {},
     }
+    // Naming can coexist with a lower-version FK, restore or catalog
+    // envelope. Its decoder requirement must survive those early returns.
+    if (required < metadata_topology_protocol.constraint_occupancy_decoder_version) {
+        const named = switch (command) {
+            .compare_and_replace_table => |cas| if (cas.relation_guard) |guard| guard.constraint_name_admission != null else false,
+            .apply_system_catalog, .apply_fk_initial_create, .apply_fk_generation_publication, .apply_restore_staging => |bytes| carriesConstraintNameAdmission(bytes),
+            .create_restore_job_with_staging => |request| carriesConstraintNameAdmission(request.plan_json),
+            else => false,
+        };
+        if (named) required = metadata_topology_protocol.constraint_occupancy_decoder_version;
+    }
     return required;
 }
 
@@ -4363,9 +4379,9 @@ test "system catalog schema reader publication fences clock readers across catal
     };
     for (commands) |command| try std.testing.expectEqual(required, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, command)));
     table.schema_reader_requirements = .{ .semantic_version = 33, .encoding_version = 33 };
-    try std.testing.expectEqual(protocol.schema_reader_publication_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .upsert_table = table })));
+    try std.testing.expectEqual(protocol.schema_reader_admission_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .upsert_table = table })));
     var record: metadata_table_manager.StoreRecord = .{ .store_id = 1, .node_id = 2, .reporter_incarnation = 7, .schema_reader = .{ .semantic_ceiling = 33, .encoding_ceiling = 33 } };
-    try std.testing.expectEqual(protocol.schema_reader_capability_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .register_store = record })));
+    try std.testing.expectEqual(protocol.schema_reader_admission_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .register_store = record })));
     record.schema_reader.semantic_ceiling = 34;
     try std.testing.expectEqual(required, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .register_store = record })));
 }
@@ -4394,6 +4410,14 @@ test "relational topology admission rejects lifecycle proposals before encoding 
     // Main's new resolver records must not be admitted by earlier SQL-only
     // profiles that reused main's resolver numbers for unrelated catalog work.
     try std.testing.expect(protocol.resolver_namespaces_version > protocol.sql_column_transform_version);
+    // The last mainline protocol before the SQL catalog merge was 138.
+    // v100 in particular overlaps the unrelated bound-session decoder.
+    for ([_]u16{
+        protocol.schema_reader_admission_version,
+        protocol.constraint_occupancy_decoder_version,
+        protocol.initial_fk_checks_catalog_version,
+        protocol.sql_view_domains_version,
+    }) |floor| try std.testing.expect(floor > 138);
     // Published main v62 understands resolver records, not private SQL commands.
     for ([_]u16{
         protocol.constraint_occupancy_version,
@@ -4410,7 +4434,7 @@ test "relational topology admission rejects lifecycle proposals before encoding 
     };
     try std.testing.expectEqual(protocol.resolver_namespaces_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .upsert_table = table })));
     table.schema_reader_requirements = .{ .semantic_version = 1, .encoding_version = 1 };
-    const combined = @max(protocol.resolver_namespaces_version, protocol.schema_reader_publication_version);
+    const combined = @max(protocol.resolver_namespaces_version, protocol.schema_reader_admission_version);
     try std.testing.expectEqual(combined, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .upsert_table = table })));
     // An extension batch must preserve its strongest table's requirements.
     try std.testing.expectEqual(combined, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_extension_lifecycle_v2 = .{ .upsert_tables = &.{table} } })));
@@ -4638,40 +4662,30 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         .create_restore_job_with_staging => |request| @import("schema_reader_wire.zig").requiresPublication(request.plan_json),
         else => false,
     };
-    if (has_reader_requirements) return metadata_topology_protocol.schema_reader_publication_version;
+    if (has_reader_requirements) return metadata_topology_protocol.schema_reader_admission_version;
     switch (command) {
         .register_store, .upsert_store, .upsert_store_heartbeat => |record| if (record.schema_reader.known())
-            return metadata_topology_protocol.schema_reader_capability_version,
+            return metadata_topology_protocol.schema_reader_admission_version,
         .apply_store_report_update => |bytes| if (bytes.len < 2 or std.mem.readInt(u16, bytes[0..2], .little) != 1)
-            return metadata_topology_protocol.schema_reader_capability_version,
+            return metadata_topology_protocol.schema_reader_admission_version,
         .apply_store_report_baseline => |bytes| {
-            if (bytes.len < 2) return metadata_topology_protocol.schema_reader_capability_version;
+            if (bytes.len < 2) return metadata_topology_protocol.schema_reader_admission_version;
             const version = std.mem.readInt(u16, bytes[0..2], .little);
-            if (version != 1 and version != 2) return metadata_topology_protocol.schema_reader_capability_version;
+            if (version != 1 and version != 2) return metadata_topology_protocol.schema_reader_admission_version;
         },
         else => {},
     }
     if (command == .apply_fk_generation_publication and @import("constraint_name_wire.zig").requiresCatalogChecks(command.apply_fk_generation_publication, fk_generation_publication.max_bytes))
-        return metadata_topology_protocol.checks_catalog_identity_version;
+        return metadata_topology_protocol.initial_fk_checks_catalog_version;
     if (command == .apply_fk_initial_create and @import("constraint_name_wire.zig").requiresCatalogChecks(command.apply_fk_initial_create, fk_generation_publication.max_bytes))
         return metadata_topology_protocol.initial_fk_checks_catalog_version;
-    if (command == .apply_system_catalog and carriesConstraintNameAdmission(command.apply_system_catalog))
-        return metadata_topology_protocol.constraint_occupancy_version;
-    if (command == .apply_fk_initial_create and carriesConstraintNameAdmission(command.apply_fk_initial_create))
-        return metadata_topology_protocol.constraint_occupancy_version;
-    if (command == .apply_fk_generation_publication and carriesConstraintNameAdmission(command.apply_fk_generation_publication))
-        return metadata_topology_protocol.constraint_occupancy_version;
-    if (command == .create_restore_job_with_staging and carriesConstraintNameAdmission(command.create_restore_job_with_staging.plan_json))
-        return metadata_topology_protocol.constraint_occupancy_version;
-    if (command == .apply_restore_staging and carriesConstraintNameAdmission(command.apply_restore_staging))
-        return metadata_topology_protocol.constraint_occupancy_version;
     if (command == .compare_and_replace_table) if (command.compare_and_replace_table.relation_guard) |guard|
-        return if (guard.object_renames.len != 0) metadata_topology_protocol.sql_object_annotations_version else if (guard.constraint_name_admission != null) metadata_topology_protocol.constraint_occupancy_version else metadata_topology_protocol.relation_mutation_version;
+        return relationGuardDecoderVersion(guard);
     if (command == .compare_and_replace_table and command.compare_and_replace_table.relation_guard != null)
         return if (command.compare_and_replace_table.relation_guard.?.qualified_table) metadata_topology_protocol.bound_ddl_version else metadata_topology_protocol.relation_mutation_version;
     if (command == .apply_relation_reconciliation) {
         const intent = @import("relation_reconciliation_command.zig").Command.decode(command.apply_relation_reconciliation) catch return metadata_topology_protocol.current_version;
-        return intent.requiredDecoderVersion();
+        return @import("relation_reconciliation_command.zig").proposalDecoderVersion(intent.requiredDecoderVersion());
     }
     const object_engine = switch (command) {
         .upsert_table => |table| table.storage.engine == .object,
@@ -4769,7 +4783,7 @@ test "system catalog schema reader publication rejects invalid facts before read
         calls: usize = 0,
         pub fn cachedCoordinatedDecoderReadiness(self: *@This(), required: u16) !TableTopologyProtocolReadiness {
             self.calls += 1;
-            try std.testing.expectEqual(metadata_topology_protocol.schema_reader_publication_version, required);
+            try std.testing.expectEqual(metadata_topology_protocol.schema_reader_admission_version, required);
             return error.NotLeader;
         }
     };
@@ -4832,7 +4846,7 @@ test "system catalog schema reader publication requires the definition decoder a
         const required = switch (command) {
             .begin_relational_index_publication => metadata_topology_protocol.index_publication_head_version,
             .apply_fk_generation_publication => metadata_topology_protocol.fk_generation_column_addition_version,
-            else => metadata_topology_protocol.schema_reader_publication_version,
+            else => metadata_topology_protocol.schema_reader_admission_version,
         };
         try std.testing.expectEqual(required, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, command)));
     }
@@ -5112,7 +5126,7 @@ fn schemaReaderDecoderFloor(service: anytype) !u16 {
         if (service.projectedStore()) |store| {
             if (comptime @hasDecl(@TypeOf(store.*), "getSchemaReaderFloor")) {
                 if ((try store.getSchemaReaderFloor(service.metadata_group_id)).active())
-                    required = metadata_topology_protocol.schema_reader_floor_version;
+                    required = metadata_topology_protocol.schema_reader_admission_version;
             }
             // Pending private definitions can need the publication decoder
             // before any native layout is installed. Reuse the monotonic
@@ -5240,9 +5254,11 @@ test "system catalog schema reader publication durable activation guards ordinar
     service.source.activation.?.version = publication_version - 1;
     try std.testing.expectEqual(@as(u16, 0), try schemaReaderDecoderFloor(&service));
     service.source.floor = .{ .semantic_version = 30, .encoding_version = 31 };
-    try std.testing.expectEqual(metadata_topology_protocol.schema_reader_floor_version, try schemaReaderDecoderFloor(&service));
+    try std.testing.expectEqual(metadata_topology_protocol.schema_reader_admission_version, try schemaReaderDecoderFloor(&service));
     service.source.activation.?.version = publication_version;
-    try std.testing.expectEqual(publication_version, try schemaReaderDecoderFloor(&service));
+    // ACT v84 is usable when replaying historical metadata. An active reader
+    // floor still requires the actual SQL cohort to admit a new proposal.
+    try std.testing.expectEqual(metadata_topology_protocol.schema_reader_admission_version, try schemaReaderDecoderFloor(&service));
 }
 
 fn relationSourceDecoderFloor(service: anytype) !u16 {
@@ -6335,7 +6351,8 @@ fn runRelationReconciliationRound(service: anytype) !void {
         const ActivationPreparation = union(enum) { appended: relation_worker.Receipt, ready: metadata_topology_protocol.Activation };
         fn prepareActivation(self: *@This(), required: u16, leader_cut: relation_worker.Leader) !ActivationPreparation {
             const request: api_operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() +| relation_worker.round_interval_ns };
-            const readiness = try self.service.observeTableTopologyProtocolReadyWithContext(request, required);
+            const decoder = @import("relation_reconciliation_command.zig").proposalDecoderVersion(required);
+            const readiness = try self.service.observeTableTopologyProtocolReadyWithContext(request, decoder);
             if (readiness.term != leader_cut.term) return error.NotLeader;
             const activation: metadata_topology_protocol.Activation = .{
                 .version = readiness.required_version,
@@ -6360,23 +6377,25 @@ fn runRelationReconciliationRound(service: anytype) !void {
             // no apply wait or unbounded migration runs on this control lane.
             const action = relation_worker.publicationAction(work);
             if (action != .prepare) try self.store.cancelRelationPublicationProof(self.service.metadata_group_id);
-            if (action == .migrate) {
+            // An in-progress occupancy scan can reopen with an older
+            // activation. Prepare its decoder before the cached-only advance.
+            if (action == .migrate or action == .idle) {
                 var activation = switch (try self.prepareActivation(metadata_topology_protocol.constraint_occupancy_version, leader_cut)) {
                     .appended => |receipt| return .{ .activated = receipt },
                     .ready => |value| value,
                 };
+                if (action == .idle) return .idle;
                 // The durable barrier may be newer; this wire intent attests
                 // its own exact floor and protected membership, not a future
                 // adoption format this decoder does not know.
                 activation.version = metadata_topology_protocol.constraint_occupancy_version;
                 return if (try relation_worker.coverageMigration(work, self.service.metadata_group_id, activation)) |command| .{ .migrate = command } else .idle;
             }
-            if (action == .idle) return .idle;
             if (action == .published) {
-                // Preserve the existing SQL catalog during rolling upgrades;
-                // optional dependency adoption waits for its own all-member
-                // decoder floor after the original live root is available.
-                const active = switch (try self.prepareActivation(metadata_topology_protocol.foreign_key_directory_version, leader_cut)) {
+                // An existing root can still require occupancy garbage
+                // collection as well as incoming-FK directory backfill.
+                const floor = @max(metadata_topology_protocol.constraint_occupancy_decoder_version, metadata_topology_protocol.foreign_key_directory_version);
+                const active = switch (try self.prepareActivation(floor, leader_cut)) {
                     .appended => |receipt| return .{ .activated = receipt },
                     .ready => |value| value,
                 };
@@ -6418,7 +6437,8 @@ fn runRelationReconciliationRound(service: anytype) !void {
             // Background intents consume only local cached/durable capability
             // evidence. A membership change yields to a later preparation
             // round rather than entering a network/activation/apply wait here.
-            const readiness = try self.service.cachedCoordinatedDecoderReadiness(command.requiredDecoderVersion());
+            const decoder = @import("relation_reconciliation_command.zig").proposalDecoderVersion(command.requiredDecoderVersion());
+            const readiness = try self.service.cachedCoordinatedDecoderReadiness(decoder);
             if (readiness.term != term) return error.NotLeader;
             try validateRelationCapabilityProof(command, readiness);
             try self.service.validateTableTopologyProtocolReadinessWithContext(request, readiness);
@@ -16255,9 +16275,13 @@ test "relational topology admission rejects lifecycle proposals before encoding 
     naming_command.compare_and_replace_table.relation_guard.?.owner.kind = .table;
     naming_command.compare_and_replace_table.relation_guard.?.target.name = plain.name;
     naming_command.compare_and_replace_table.relation_guard.?.constraint_name_admission = .{ .namespace_id = 2, .names = &.{.{ .name = "items_id_check", .kind = .check }} };
-    const naming_version = metadata_topology_protocol.constraint_occupancy_version;
+    const naming_version = metadata_topology_protocol.constraint_occupancy_decoder_version;
     try naming_command.compare_and_replace_table.relation_guard.?.validate();
     try std.testing.expectEqual(naming_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, naming_command)));
+    var indexed_naming = naming_command;
+    indexed_naming.compare_and_replace_table.expected.sql_native_indexes_json = "owned";
+    indexed_naming.compare_and_replace_table.replacement.sql_native_indexes_json = "owned";
+    try std.testing.expectEqual(@max(naming_version, metadata_topology_protocol.sql_gin_index_version), try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, indexed_naming));
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, ensureCoordinatedDecoderWithContext(&relation_service, naming_command, .{}));
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, relation_service.propose(&.{naming_command}));
     try std.testing.expectEqual(@as(usize, 1), relation_service.appended);
@@ -16267,7 +16291,7 @@ test "relational topology admission rejects lifecycle proposals before encoding 
     const naming_rewrite: metadata_storage.TransitionCommand = .{ .create_restore_job_with_staging = .{ .key = "1", .value = "{}", .plan_json = "{\"constraint_name_guard\":{}}" } };
     const naming_restore: metadata_storage.TransitionCommand = .{ .apply_restore_staging = "{\"plan\":{\"constraint_name_guard\":{}}}" };
     for ([_]metadata_storage.TransitionCommand{ naming_catalog, naming_fk, naming_generation, naming_rewrite, naming_restore }) |named| {
-        const required = if (named == .apply_fk_generation_publication) metadata_topology_protocol.fk_generation_column_addition_version else naming_version;
+        const required = if (named == .apply_fk_generation_publication) @max(metadata_topology_protocol.fk_generation_column_addition_version, naming_version) else naming_version;
         try std.testing.expectEqual(required, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, named)));
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, relation_service.propose(&.{named}));
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, relation_service.propose(&.{ legacy, named }));
@@ -16330,7 +16354,7 @@ test "relational topology admission rejects lifecycle proposals before encoding 
     // Incarnation decoding is global state: even a non-relation command
     // cannot append through older metadata after the floor activates.
     const ordinary: metadata_storage.TransitionCommand = .{ .remove_node = .{ .node_id = 99 } };
-    const floor_version = metadata_topology_protocol.schema_reader_floor_version;
+    const floor_version = metadata_topology_protocol.schema_reader_admission_version;
     var floor_service: Fake = .{ .member_versions = &.{ floor_version, floor_version - 1, floor_version } };
     const before_floor = try prepareCoordinatedDecoderAdmission(&floor_service, &.{ordinary});
     floor_service.source.reader_floor = .{ .semantic_version = 30, .encoding_version = 31 };
@@ -16416,6 +16440,37 @@ test "relational topology admission rejects lifecycle proposals before encoding 
     } }).encodeAlloc(std.testing.allocator);
     defer std.testing.allocator.free(relation_bytes);
     const relation_command: metadata_storage.TransitionCommand = .{ .apply_relation_reconciliation = relation_bytes };
+    // v0.3.12 reports decoder 100 but has neither the AFRI01 v79 adoption
+    // proof nor the occupancy state magic. Exercise a new leader on an empty
+    // catalog and on an existing published relations-only generation.
+    for ([_]bool{ false, true }) |published| {
+        const released = metadata_topology_protocol.bound_session_version;
+        const capable = metadata_topology_protocol.constraint_occupancy_decoder_version;
+        try std.testing.expect(capable > released and capable <= metadata_topology_protocol.current_version);
+        var occupancy_peers: Fake = .{ .member_versions = &.{ capable, capable, released }, .source = .{ .tracked = published, .published = published } };
+        const prior_proof = try occupancy_peers.ensureTableTopologyProtocolReadyWithContext(.{}, released);
+        const occupied_work = try occupancy_peers.source.relationReconciliationWork(occupancy_peers.metadata_group_id);
+        try std.testing.expect(relation_worker.publicationAction(occupied_work) == .migrate);
+        const occupancy_migration = (try relation_worker.coverageMigration(occupied_work, occupancy_peers.metadata_group_id, .{
+            .version = metadata_topology_protocol.constraint_occupancy_version,
+            .incarnation = prior_proof.metadata_incarnation.?,
+            .member_count = prior_proof.protected_member_count,
+            .membership_fingerprint = prior_proof.protected_membership_fingerprint,
+        })).?;
+        try std.testing.expect(if (published) occupancy_migration == .start else occupancy_migration == .adopt);
+        const intent_bytes = try occupancy_migration.encodeAlloc(std.testing.allocator);
+        defer std.testing.allocator.free(intent_bytes);
+        const occupancy_command: metadata_storage.TransitionCommand = .{ .apply_relation_reconciliation = intent_bytes };
+        try std.testing.expectEqual(capable, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, occupancy_command));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, ensureCoordinatedDecoderWithContext(&occupancy_peers, occupancy_command, .{}));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, occupancy_peers.propose(&.{occupancy_command}));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, occupancy_peers.propose(&.{ legacy, occupancy_command }));
+        try std.testing.expectEqual(@as(usize, 0), occupancy_peers.appended);
+        occupancy_peers.member_versions = &.{ capable, capable, capable };
+        try ensureCoordinatedDecoderWithContext(&occupancy_peers, occupancy_command, .{});
+        try occupancy_peers.propose(&.{occupancy_command});
+        try std.testing.expectEqual(@as(usize, 1), occupancy_peers.appended);
+    }
     var source_peers: Fake = .{ .member_versions = &.{ 31, 31, 30 } };
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, ensureCoordinatedDecoderWithContext(&source_peers, relation_command, .{}));
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source_peers.propose(&.{ legacy, relation_command }));
@@ -21923,6 +21978,9 @@ test "relation reconciliation worker activates and publishes verified roots in r
     var factory: Factory = .{ .store = &raft_store };
     var svc = try MetadataService.init(a, .{ .host = .{ .local_node_id = 1, .metadata_group_id = group, .replica_root_dir = root, .replica_catalog_path = catalog } }, .{ .host = .{ .host = .{ .descriptor_factory = factory.iface() } } }, .{ .observe_local_replica_root = false });
     defer svc.deinit();
+    // Seed the released catalog before any current worker can raise its
+    // decoder floor. settle() starts the worker on the historical state.
+    svc.relation_reconciliation_worker.next_round_at_ns = std.math.maxInt(u64);
     _ = try svc.ensureMetadataReplica(.{ .group_id = group, .replica_id = 1, .local_node_id = 1, .bootstrap_mode = .empty });
     try svc.campaignMetadataGroup();
     try runServiceRounds(&svc, 8);
@@ -21945,6 +22003,7 @@ test "relation reconciliation worker activates and publishes verified roots in r
     }
     // Historical conflicting definitions are reconciled before serving
     // activation; published writers subsequently reject new collisions.
+    try std.testing.expectEqual(metadata_topology_protocol.relation_reconciliation_version, proof.version);
     try T.command(&svc, .{ .adopt = proof });
     const failed = try T.settle(&svc, true);
     try std.testing.expectEqual(r.FailureReason.name_conflict, failed.current.?.failure);
@@ -21956,8 +22015,18 @@ test "relation reconciliation worker activates and publishes verified roots in r
         try std.testing.expect(svc.relation_reconciliation_worker.pending == null);
         try std.testing.expectEqualSlices(u8, &stopped, &(try (try store.relationReconciliationWork(group)).current.?.encode()));
     }
-    const fixed = try svc.proposeTransitionCommandWithReceipt(.{ .upsert_table = .{ .table_id = 2, .name = "two", .schema_json = "{}" } });
+    // Current activation enforces stable column identities. Retain the
+    // existing column and advance the schema to resolve the duplicate name.
+    const corrected =
+        \\{"version":2,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"email":{"type":"keyword"}},"additionalProperties":false}}}}
+    ;
+    const fixed = try svc.proposeTransitionCommandWithReceipt(.{ .upsert_table = .{ .table_id = 2, .name = "two", .schema_json = corrected } });
     try svc.waitForTransitionApplied(fixed);
+    {
+        const row = (try store.getTable(a, group, 2)) orelse return error.TableNotFound;
+        defer metadata_table_manager.freeTable(a, row);
+        try std.testing.expectEqualStrings(corrected, row.schema_json);
+    }
     const rebuilt = try T.settle(&svc, false);
     try std.testing.expectEqual(@as(u64, 2), rebuilt.current.?.expected.rows);
     try std.testing.expectEqual(r.FailureReason.none, rebuilt.current.?.failure);
@@ -21965,11 +22034,10 @@ test "relation reconciliation worker activates and publishes verified roots in r
     try std.testing.expect(!std.meta.eql(failed.current.?.job_id, rebuilt.current.?.job_id));
     const publication_activation = (try store.topologyActivation(group)).?;
     try std.testing.expectEqual(r.Coverage.constraint_names, rebuilt.current.?.coverage);
-    try std.testing.expectEqual(metadata_topology_protocol.constraint_occupancy_version, publication_activation.version);
+    try std.testing.expectEqual(metadata_topology_protocol.constraint_occupancy_decoder_version, publication_activation.version);
     try std.testing.expectEqualSlices(u8, &proof.membership_fingerprint, &publication_activation.membership_fingerprint);
-    // The first live SQL root is available at its own floor. Incoming-FK
-    // adoption then activates its stronger cohort and progresses through real
-    // Raft control rounds, without relabeling the occupancy generation.
+    // The occupancy decoder cohort already covers incoming-FK backfill.
+    // Finishing it must not lower the durable activation or relabel the root.
     var dependency_ready = false;
     for (0..32) |_| {
         svc.relation_reconciliation_worker.next_round_at_ns = 0;
@@ -21982,7 +22050,7 @@ test "relation reconciliation worker activates and publishes verified roots in r
         }
     }
     try std.testing.expect(dependency_ready);
-    try std.testing.expectEqual(metadata_topology_protocol.foreign_key_directory_version, (try store.topologyActivation(group)).?.version);
+    try std.testing.expect((try store.topologyActivation(group)).?.version >= publication_activation.version);
     // A cluster that already serves the previous decoder floor upgrades
     // without another user DDL and keeps its published relation root.
     for (0..8) |_| {
@@ -21996,7 +22064,7 @@ test "relation reconciliation worker activates and publishes verified roots in r
     try std.testing.expectEqualDeep(rebuilt.root, (try store.relationReconciliationWork(group)).root);
     // A live producer mutation invalidates the old candidate cut, then the
     // worker builds, verifies, swaps and collects its replacement.
-    const changed = try svc.proposeTransitionCommandWithReceipt(.{ .upsert_table = .{ .table_id = 2, .name = "two-renamed", .schema_json = "{}" } });
+    const changed = try svc.proposeTransitionCommandWithReceipt(.{ .upsert_table = .{ .table_id = 2, .name = "two-renamed", .schema_json = corrected } });
     try svc.waitForTransitionApplied(changed);
     const replacement = try T.settle(&svc, false);
     try std.testing.expect(!replacement.root.?.eql(rebuilt.root.?));
@@ -22053,7 +22121,7 @@ test "relation reconciliation worker activates and publishes verified roots in r
     const schema_committed = (try store.getTable(a, group, before.table_id)).?;
     defer metadata_table_manager.freeTable(a, schema_committed);
     try std.testing.expectEqualStrings(after.description, schema_committed.description);
-    const next_source = try svc.proposeTransitionCommandWithReceipt(.{ .upsert_table = .{ .table_id = 2, .name = "two-after-activation", .schema_json = "{}" } });
+    const next_source = try svc.proposeTransitionCommandWithReceipt(.{ .upsert_table = .{ .table_id = 2, .name = "two-after-activation", .schema_json = corrected } });
     try svc.waitForTransitionApplied(next_source);
     _ = try T.settle(&svc, false);
     const dropped = try store.resolveSystemCatalogIdentities(a, group, .{ .relations = &.{.{ .name = "shared_key" }} });

@@ -472,6 +472,8 @@ jobs:
             scripts/test_quepaxa_journals.py \
             scripts/test_compacted_dependencies.py \
             scripts/collect_raft_snapshot_inventory.py \
+            scripts/collect_raft_transfer_inventory.py \
+            scripts/test_raft_transfer_inventory.py \
             scripts/collect_vector_inventory.py \
             scripts/test_collect_vector_inventory.py \
             scripts/test_repair_checkpoint_inventory.py \
@@ -481,6 +483,8 @@ jobs:
             scripts/collect_native_return_inventory.py \
             scripts/test_native_return_inventory.py \
             scripts/test_retained_quepaxa_return.py \
+            scripts/test_retained_return_predecessors.py \
+            scripts/test_retained_return_lineage.py \
             scripts/test_raft_return_receipt.py \
             scripts/test_verify_retained_backup_keys.py \
             scripts/test_standby_inventory.py \
@@ -930,14 +934,25 @@ jobs:
             -Dtest-filter='retrieval agent revocation' \
             -Dtest-filter='research agent revocation' \
             -Dtest-filter='research job store survives reopen'
-          zig build antfly-data-storage-test "${flags[@]}" \
+          zig build antfly-data-storage-test "${flags[@]}" -Dlocal-inference=false \
             -Dtest-filter='QuePaxa packages protected native snapshots' \
+            -Dtest-filter='data raft apply store managed snapshot seals spool' \
+            -Dtest-filter='data raft apply store accepts an unframed directory body' \
             -Dtest-filter='data raft apply store verifies transfer keys'
           zig build antfly-raft-storage-test "${flags[@]}" -Dlocal-inference=false \
             -Dtest-filter='raft snapshot rewrap authenticates source and retry' \
             -Dtest-filter='native Raft snapshot retargets both managed checkpoints' \
             -Dtest-filter='wal replica state protected native return' \
-            -Dtest-filter='managed consensus snapshot return checks the publication again'
+            -Dtest-filter='managed consensus snapshot return checks the publication again' \
+            -Dtest-filter='wal replica state reserves the witness' \
+            -Dtest-filter='wal replica state starts Raft from bounded snapshot metadata' \
+            -Dtest-filter='wal replica state authenticates directory artifacts' \
+            -Dtest-filter='raft snapshot clear journal carries a sealed directory witness'
+          zig build quepaxa-hidden-fk-placement-test "${flags[@]}" -Dlocal-inference=false
+          # Released metadata voters can advertise a higher version number
+          # than the wire revision of an SQL command they do not understand.
+          zig build system-catalog-reconciliation-command-test antfly-relation-coordinator-test \
+            antfly-store-reader-admission-test "${flags[@]}" -Dlocal-inference=false
           # Exercise real voter probes, the restore decoder floor and the
           # HTTP distinction between rejected and uncertain index changes.
           zig build quepaxa-http-test antfly-index-alias-http-test "${flags[@]}"
@@ -952,6 +967,16 @@ jobs:
           uv run --locked --project zig/e2e/antfly python -m pytest -q \
             zig/e2e/antfly/test_catalog_mutations.py \
             zig/e2e/antfly/test_released_root_proofs.py \
+            zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_setup_requires_explicit_nonapplication \
+            zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_unknown_requires_original_receipt_and_row \
+            zig/e2e/antfly/test_backup_restore.py::test_frozen_commit_observes_only_original_decision \
+            zig/e2e/antfly/test_publication_rollout.py \
+            zig/e2e/antfly/test_index_source_proof.py::test_index_claim_fault_only_holds_delivery \
+            zig/e2e/antfly/test_index_source_proof.py::test_held_validation_uses_the_exact_publication_and_budget \
+            zig/e2e/antfly/test_index_source_proof.py::test_index_source_requires_fresh_signatures_after_pending \
+            zig/e2e/antfly/test_index_source_proof.py::test_owner_validation_does_not_repeat_an_uncertain_page \
+            zig/e2e/antfly/test_index_source_proof.py::test_owner_validation_resume_pins_frozen_target_and_seal \
+            zig/e2e/antfly/test_index_source_proof.py::test_index_source_requires_enrolled_countersignature \
             zig/e2e/antfly/test_checkpoint_verifier_archive.py \
             zig/e2e/antfly/test_standby.py::test_standby_auth_seed_offline_retirement
 
@@ -2449,6 +2474,17 @@ jobs:
           python-version: ${{ steps.toolchain.outputs.python_build }}
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Check out executing dependency policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-dependency-policy
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci/install_ubuntu_packages.sh
+          sparse-checkout-cone-mode: false
+      - name: Install Nix archive tools
+        run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh xz-utils
       - name: Install Nix
         uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
@@ -2554,6 +2590,7 @@ jobs:
           zig/bench/consensus/test_native_raft_return_live.py
           zig/bench/consensus/test_native_raft_return_donors.py
           zig/bench/consensus/test_native_raft_return_fleet.py
+          zig/bench/consensus/test_native_raft_return_repair.py
           scripts/test_kind_volumes.py
           scripts/test_revoke_cluster_access.py
           scripts/test_raft_placement.py
@@ -2575,9 +2612,12 @@ jobs:
           scripts/test_quepaxa_journals.py
           scripts/test_compacted_dependencies.py
           scripts/test_collect_raft_snapshot_inventory.py
+          scripts/test_raft_transfer_inventory.py
           scripts/test_frozen_inventory.py
           scripts/test_native_return_inventory.py
           scripts/test_retained_quepaxa_return.py
+          scripts/test_retained_return_predecessors.py
+          scripts/test_retained_return_lineage.py
           scripts/test_raft_return_receipt.py
           scripts/test_verify_retained_backup_keys.py
           scripts/test_standby_inventory.py

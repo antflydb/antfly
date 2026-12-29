@@ -74,6 +74,42 @@ pub const Image = enum {
     }
 };
 
+/// Enrollment belongs to the application, independently of the local
+/// WAL key. A single host policy binds ordinary data groups to their
+/// projection owner, while catalog groups and managed cohorts use their
+/// own protocols. Returned groups require their stronger plan binding.
+pub const DirectoryVerifier = struct {
+    ptr: *anyopaque,
+    metadata: ?u64,
+    verify: *const fn (*anyopaque, u64, u64, u64, u64, []const u8, *std.Io.Reader) anyerror!void,
+
+    pub fn init(store: anytype, metadata: ?u64) DirectoryVerifier {
+        const Adapter = struct {
+            fn run(ptr: *anyopaque, group: u64, index: u64, term: u64, size: u64, manifest: []const u8, input: *std.Io.Reader) !void {
+                const owner: @TypeOf(store) = @ptrCast(@alignCast(ptr));
+                try owner.verifyDirectoryCheckpoint(group, index, term, size, manifest, input);
+            }
+        };
+        return .{ .ptr = store, .metadata = metadata, .verify = Adapter.run };
+    }
+
+    pub fn bind(self: DirectoryVerifier, group: u64) ?Bound {
+        if (self.metadata == group) return null;
+        return .{ .owner = self, .group = group };
+    }
+
+    pub const Bound = struct {
+        owner: DirectoryVerifier,
+        group: u64,
+
+        pub fn verifyDirectoryCheckpoint(self: Bound, id: anytype, len: u64, manifest: []const u8, input: *std.Io.Reader) !void {
+            if (self.group == 0 or id.index == 0 or id.term == 0 or len == 0 or
+                Image.nativeForManifest(manifest) != .protected_native) return error.InvalidSnapshot;
+            try self.owner.verify(self.owner.ptr, self.group, id.index, id.term, len, manifest, input);
+        }
+    };
+};
+
 pub const Delegate = struct {
     ptr: *anyopaque,
     capture: *const fn (*anyopaque, u64, u64) anyerror!*anyopaque,

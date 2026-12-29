@@ -560,18 +560,45 @@ shows how to collect the bundle and verify its transfer keys.
 
 For a retained donor scope, record the original catalog incarnation,
 the approved source roster and the register of surviving directory
-envelopes. Supply the collector with `--retained-only`, one
-`--approved-return FILE GROUP SHA256` per group and
-`--retired-members` with the complete original voter list. Pass each
-physical donor separately with `--retained NODE DIRECTORY ROOT_ID WAL_PROFILE DATA_PROFILE PRIMARY_PROFILE`.
-Include the original shard or disk-to-shard assignments. Each donor's
-key dependency still blocks retirement. A standalone donor audit can
-also return `voter_recovery_required` even if the candidate key is absent.
+envelopes. Run [the data collector](../../scripts/collect_quepaxa_data_inventory.py)
+with `--retained-only`, one `--approved-return FILE GROUP SHA256` per
+group and `--replica-envelopes FILE SHA256`. List all donors under
+`--retired-members`. Pass each physical donor separately with
+`--retained NODE DIRECTORY ROOT_ID WAL_PROFILE DATA_PROFILE PRIMARY_PROFILE`.
+For an unchanged roster use the original shard assignments.
+
+If a full-history repair replaced one voter before return, include the
+departing voter and its replacement. Supply `--disk-shard ROOT GROUP APPLICATION EPOCH`
+for each placement. List both epochs on a survivor that still holds both
+journals. Include each sealed history with `--history ROOT APPLICATION PROFILE PIN_FILE`.
+Keep the original activation and cutover files and their independently
+approved SHA-256 digests. A replacement cannot vouch for the predecessor's
+retained disk.
+
+For each such group, add the following arguments to
+[`verify_retained_backup_keys.py`](../../scripts/verify_retained_backup_keys.py).
+
+```sh
+--retained-return-lineage "$APPROVED_RETURN_SHA256" \
+  "$ACTIVATION_FILE" "$ACTIVATION_SHA256" "$CUTOVER_FILE" "$CUTOVER_SHA256"
+```
+
+Provide `ANTFLY_QUEPAXA_PEER_KEY` through the verification process's
+protected environment. Keep it out of the report and command line.
+The audit calls `antfly storage verify-native-return-lineage` to verify
+the retained journals against the approved records and physical roots.
+Resolve pending journal reclamation and incomplete archive publication
+before retrying. Each donor's key dependency still blocks retirement.
+A donor audit can also return `voter_recovery_required` when the candidate
+key is absent.
 
 The fleet plan needs `require_audit_pins` and the pinned register and
 audit report for the donor scope. Map the donor scope ID to the approved
 plan digests in `voter_recovery.retained_quepaxa_returns` and list its
 directory references in `voter_recovery.retained_directories`.
+For repaired groups also set `voter_recovery.retained_quepaxa_successors`.
+Key this map by approved return digest. Each entry contains
+`activation_sha256` and `cutover_sha256` from the approved files.
 Verify the live Raft members under the original catalog incarnation.
 Use an authenticated snapshot transfer check for each active WAL.
 The `native_return` field in the snapshot report binds the cut,
@@ -1830,6 +1857,39 @@ missing store or witness has a null entry. The audit authenticates the
 transfer and each run footer in one pass. It does not replay the inner
 tables or independently decrypt every sorted-run page. Regenerate old
 receipts before running a cipher audit.
+
+A stopped, separately retained checkpoint can have a checksummed
+`AFRSPAY` v2 outer file and a protected directory transfer. Use the
+[transfer collector](../../scripts/collect_raft_transfer_inventory.py) for
+these copies. Get the group, index, term, transfer scope, logical digest
+and file SHA-256 from trusted records for the retention event. The file
+hash covers the entire stored object. The logical digest identifies its
+payload. Repeat `--checkpoint` for each copy.
+
+```sh
+python3 scripts/collect_raft_transfer_inventory.py \
+  --checkpoint "$REF" "$SNAPSHOT" "$GROUP" "$INDEX" "$TERM" \
+  "$TRANSFER_SCOPE" "$LOGICAL_DIGEST" "$FILE_SHA256" > retained-transfers.json
+python3 scripts/verify_retained_backup_keys.py retained-transfers.json \
+  --antfly "$ANTFLY" --snapshot-transfer-keyring "$TRANSFER_RING" \
+  --require-key-descriptors --retiring-key "$RETIRING_KEY" > transfer-audit.json
+```
+
+The collector checks the framing and file identity. The audit runs
+`storage verify-raft-snapshot --inner-only` and checks keys for the
+payload, witness, primary and any frozen history. A `raft_snapshot_transfer`
+report has no outer WAL key. In the fleet plan, independently pin the
+inventory and report digests and list the expected
+`raft_snapshot_transfer_scopes`. Keep these copies separate from the live
+voter inventories.
+
+A path directly in `snapshots/` or `snapshots/retained/` requires a
+complete inventory of both directories. List each active and retained
+file, including every hard link, with a separate reference. The auditor
+records `raft_transfer_coverage` for each such tree. Repeat collection and
+audit after any change or if an older report lacks this evidence. Files
+retained elsewhere are checked individually. Reconcile other locations
+against an independent list before retiring keys.
 
 When any live Raft WAL has snapshots, pin the deployment's
 `raft_snapshot_transfer_scopes` in its local scope before planning rolling

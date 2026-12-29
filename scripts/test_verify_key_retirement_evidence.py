@@ -7591,6 +7591,7 @@ def test_missing_snapshot_audit_preserves_known_dependencies(snapshot_plan):
         ("transfer_missing_primary", evidence.UNVERIFIED),
         ("transfer_mismatch", evidence.UNVERIFIED),
         ("transfer_omission", evidence.UNVERIFIED),
+        ("transfer_unwitnessed", evidence.UNVERIFIED),
         ("transfer_scope", evidence.UNVERIFIED),
         ("rewrapped", evidence.CLEAR),
         ("changed_cut", evidence.UNVERIFIED),
@@ -7672,7 +7673,9 @@ def test_raft_snapshot_evidence_cross_checks_retained_voter_copies(
                     payload_key_id="previous"
                     if change == "transfer_payload"
                     else "current",
-                    witness_key_id="previous" if change == "transfer_witness" else None,
+                    witness_key_id="previous"
+                    if change == "transfer_witness"
+                    else "current",
                     primary_key_id="previous"
                     if change in ("transfer_primary", "transfer_shared")
                     else "live",
@@ -7691,6 +7694,9 @@ def test_raft_snapshot_evidence_cross_checks_retained_voter_copies(
                     row["witness_key_id"] = "other"
                 if link and change == "transfer_omission":
                     del row["witness_key_id"]
+                if change == "transfer_unwitnessed":
+                    # Even matching active and retained copies need a witness.
+                    row["witness_key_id"] = None
                 if change == "transfer_scope":
                     row["transfer_scope"] = "af" * 16
         if change == "wrong_owner":
@@ -7723,6 +7729,7 @@ def test_raft_snapshot_evidence_cross_checks_retained_voter_copies(
         ({}, evidence.CLEAR),
         ({"payload_key_id": "previous"}, evidence.UNVERIFIED),
         ({"witness_key_id": None}, evidence.UNVERIFIED),
+        ({"witness_key_id": "other"}, evidence.UNVERIFIED),
         ({"primary_key_id": "base", "frozen_key_id": "live"}, evidence.UNVERIFIED),
         ({"transfer_scope": "fe" * 16}, evidence.UNVERIFIED),
         ({"group": 18}, evidence.UNVERIFIED),
@@ -7790,9 +7797,13 @@ def test_raft_transfer_keys_across_independent_wal_encryption(
         assert "dependency_manifest" not in result
     assert result["status"] == expected
     fleet = result["fleet"]
-    assert fleet["unverified_scopes"] == (
-        ["sender", "receiver"] if expected == evidence.UNVERIFIED else []
-    )
+    if change == {"witness_key_id": None}:
+        # Invalid even in isolation, before comparing it with the sender.
+        assert fleet["unverified_scopes"] == ["receiver"]
+    else:
+        assert fleet["unverified_scopes"] == (
+            ["sender", "receiver"] if expected == evidence.UNVERIFIED else []
+        )
     if expected != evidence.UNVERIFIED:
         scopes = manifest_scopes(result)
         for ordinal, name in enumerate(("sender", "receiver"), 1):

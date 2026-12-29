@@ -90,7 +90,9 @@ from recovery import (
     managed,
     object_transport,
     raft_rotation,
+    raft_transfer,
     retained_return,
+    return_lineage,
     s3_transport,
     tenant_backups,
     tenant_restore,
@@ -148,6 +150,7 @@ from recovery.key_dependency import (
     NATIVE_RETURN_BUNDLE_FORMAT,
     ORDINARY_STATE_FORMAT,
     RAFT_DIRECTORY_FORMATS,
+    RAFT_TRANSFER_FORMAT,
     EnvelopeDependency,
     RetainedDependencies,
     descriptor_fields,
@@ -289,6 +292,7 @@ from recovery.retained_bindings import (
     history_bindings,
     local_copy_bindings,
     match_native_return_bundle,
+    match_raft_transfer,
     match_raft_snapshot,
     reconcile_index_control_members,
 )
@@ -795,6 +799,8 @@ def read_plan(raw, base):
             if retained_return.FIELD in recovery:
                 fields.add(retained_return.FIELD)
                 retained_return.validate_pins(recovery, plan["scopes"])
+                if return_lineage.FIELD in recovery:
+                    fields.add(return_lineage.FIELD)
             if "verify_restart_files" in recovery:
                 if (
                     recovery["verify_restart_files"] is not True
@@ -1599,6 +1605,12 @@ def match_report(entry, report, start, end, now, fleet):
         report.get("retiring_archive_ciphers", [])
     ):
         raise ValueError("retirement targets differ from plan")
+    if raft_transfer.FIELD in report and (
+        mode != LOCAL or not {"inventory", "report_sha256"} <= entry.keys()
+    ):
+        raise ValueError(
+            "Raft transfer coverage requires pinned local inventory and audit"
+        )
     if mode == LOCAL:
         if "azure_retention" in entry:
             fleet.azure_mirrors = {}
@@ -1615,6 +1627,18 @@ def match_report(entry, report, start, end, now, fleet):
         ):
             raise ValueError(
                 "native return coverage requires pinned inventory and audit"
+            )
+        if not {
+            "inventory",
+            "report_sha256",
+            "raft_snapshot_transfer_scopes",
+        } <= entry.keys() and any(
+            row.get("format") == RAFT_TRANSFER_FORMAT
+            and row["status"] != "destruction_confirmed"
+            for row in report["copies"]
+        ):
+            raise ValueError(
+                "standalone Raft transfers require pinned inventory, audit and scopes"
             )
         if "inventory" not in entry and any(
             row.get("operator_wal_refs") or row.get("managed_generation_refs")
@@ -1688,6 +1712,9 @@ def match_local_artifact(item, row):
     match_history_pin(item, row)
     if fmt == NATIVE_RETURN_BUNDLE_FORMAT:
         match_native_return_bundle(item, row)
+        return
+    if fmt == RAFT_TRANSFER_FORMAT:
+        match_raft_transfer(item, row)
         return
     if fmt == "raft_snapshot":
         match_raft_snapshot(item, row)
@@ -1861,6 +1888,7 @@ def match_local_inventory(
     donor_plans = {}
     expected = local_inventory(
         raw,
+        base=inventory_dir or Path(),
         key_descriptors=require_voter_controls,
         retained_returns=donor_plans,
     )
@@ -1872,7 +1900,9 @@ def match_local_inventory(
     directory_claims = set()
     if copies.keys() != {item["ref"] for item in expected}:
         raise ValueError("local retention references differ from inventory")
-    bindings = []
+    bindings = list(
+        raft_transfer.match(expected, inventory_dir or Path(), report, snapshot_paths)
+    )
     for digest, plan in donor_plans.items():
         bindings.append(source_binding(plan))
         bindings.append(
@@ -2123,7 +2153,7 @@ def match_inventory(
             observed = {
                 row.get("transfer_scope")
                 for row in report["copies"]
-                if row["format"] == "raft_snapshot"
+                if row["format"] in ("raft_snapshot", RAFT_TRANSFER_FORMAT)
                 and row["status"] != "destruction_confirmed"
             }
             if observed != set(entry["raft_snapshot_transfer_scopes"]):

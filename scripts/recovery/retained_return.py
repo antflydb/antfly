@@ -15,6 +15,7 @@
 
 """Reconcile stopped QuePaxa donors with separately recovered Raft voters."""
 
+from . import return_lineage
 from .evidence import string_set
 from .key_dependency import (
     raft_return_binding,
@@ -32,7 +33,7 @@ FIELD = "retained_quepaxa_returns"
 PENDING = "voter_recovery_required"
 
 
-def approvals(options, incarnation, retired):
+def approvals(options, incarnation, retired, *, disk_shards=()):
     plans = {}
     for path, group, digest in options:
         if digest in plans:
@@ -41,9 +42,32 @@ def approvals(options, incarnation, retired):
         if plan["source_incarnation"] != incarnation:
             raise ValueError("approved donor incarnation differs from inventory")
         plans[digest] = plan
-    if plans and set(retired) != {
-        node for plan in plans.values() for node in plan["source_voters"]
-    }:
+    if not plans:
+        return plans
+    sources = {node for plan in plans.values() for node in plan["source_voters"]}
+    if set(retired) == sources:
+        return plans
+
+    # A single replacement before return can leave the departing voter's
+    # epoch-one WAL or sealed archive on a separately registered disk.
+    # Its envelope remains a dependency. It cannot satisfy a source vote.
+    groups = {plan["source_group"]: plan for plan in plans.values()}
+    targets = {node for plan in plans.values() for node in plan["target_voters"]}
+    departing = {}
+    for node, shard in disk_shards:
+        if node in sources:
+            continue
+        plan = groups.get(shard.group)
+        if (
+            not plan
+            or plan["source_epoch"] != 2
+            or shard.epoch != 1
+            or shard.application != plan["source_application"]
+            or node in targets
+            or departing.setdefault(shard.group, node) != node
+        ):
+            raise ValueError("invalid retired QuePaxa predecessor placement")
+    if set(retired) != sources | set(departing.values()):
         raise ValueError("retired members differ from approved donor roster")
     return plans
 
@@ -112,9 +136,11 @@ def validate_pins(recovery, entries):
                 "missing or conflicting retained donor register or audit pins"
             )
         seen.update(approved)
+    if return_lineage.FIELD in recovery:
+        return_lineage.validate_pins(recovery[return_lineage.FIELD], seen)
 
 
-def _require_target(member, report, digest, plan):
+def _require_target(member, report, digest, plan, lineage=None):
     group, cut = plan["target_group"], plan["cut"]
     entry, _, scan = report
     if entry.get("key_dependency_version") != 1 or not entry.get(
@@ -127,6 +153,8 @@ def _require_target(member, report, digest, plan):
         if wal is None or int(wal[2]) != group:
             continue
         root = wal[1]
+        if lineage is not None and root != lineage.roots.get(planned_node(member)):
+            raise ValueError("returned Raft voter differs from enrolled root")
         required = [
             *root_directories(root),
             group_projection(root, group),
@@ -207,6 +235,7 @@ def require_recovery(recovery, reports, planned, observed, owners):
         for scope, (_, report, scan) in reports.items()
         if FIELD in report
     }
+    ceremonies = return_lineage.require_pins(recovery, donors)
     if not donors and FIELD not in recovery:
         return
     pins = recovery.get(FIELD)
@@ -222,13 +251,18 @@ def require_recovery(recovery, reports, planned, observed, owners):
             != scan.directory_paths.keys()
         ):
             raise ValueError("retained donor approvals or directory roster differ")
+        lineages = (
+            return_lineage.require_donors(reports[scope], plans, ceremonies)
+            if any(digest in ceremonies for digest in plans)
+            else {}
+        )
         for digest, plan in plans.items():
             # metadata/native_return_cutover.Command keeps the source catalog
             # incarnation. The fresh handoff identity is pinned in the plan.
             cluster, group = plan["source_incarnation"], plan["target_group"]
-            if plan["source_epoch"] != 1 or set(plan["source_voters"]).intersection(
-                plan["target_voters"]
-            ):
+            if (plan["source_epoch"] != 1 and digest not in lineages) or set(
+                plan["source_voters"]
+            ).intersection(plan["target_voters"]):
                 raise ValueError("inadmissible native return cutover roster")
             if (cluster, group) in targets:
                 raise ValueError("duplicate returned Raft destination")
@@ -248,8 +282,15 @@ def require_recovery(recovery, reports, planned, observed, owners):
             for identity in members:
                 member = planned[identity]
                 target = reports[member["scope_id"]]
-                evidence.update(_require_target(member, target, digest, plan))
+                evidence.update(
+                    _require_target(member, target, digest, plan, lineages.get(digest))
+                )
             if len({scope for scope, _, _ in evidence}) != 1:
                 raise ValueError("returned Raft transfer scopes disagree")
             if len(evidence) != 1:
                 raise ValueError("returned Raft imported receipt sets disagree")
+            if digest in lineages:
+                transfer, _, _ = next(iter(evidence))
+                return_lineage.require_bundle(
+                    reports, digest, plan, transfer, lineages[digest]
+                )

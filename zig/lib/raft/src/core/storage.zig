@@ -37,6 +37,7 @@ pub const Storage = struct {
         first_index: *const fn (ptr: *anyopaque) anyerror!types.Index,
         last_index: *const fn (ptr: *anyopaque) anyerror!types.Index,
         snapshot: *const fn (ptr: *anyopaque, alloc: std.mem.Allocator) anyerror!types.Snapshot,
+        snapshot_metadata: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator) anyerror!types.SnapshotMetadata = null,
     };
 
     pub fn initialState(self: Storage, alloc: std.mem.Allocator) !InitialState {
@@ -57,6 +58,17 @@ pub const Storage = struct {
 
     pub fn lastIndex(self: Storage) !types.Index {
         return try self.vtable.last_index(self.ptr);
+    }
+
+    /// Return owned metadata for the same durable cut as snapshot(). Providers
+    /// that validate their payload on open can avoid reading it again at boot.
+    pub fn snapshotMetadata(self: Storage, alloc: std.mem.Allocator) !types.SnapshotMetadata {
+        if (self.vtable.snapshot_metadata) |read| return read(self.ptr, alloc);
+        var full = try self.snapshot(alloc);
+        defer full.deinit(alloc);
+        const metadata = full.metadata;
+        full.metadata = .{};
+        return metadata;
     }
 
     pub fn snapshot(self: Storage, alloc: std.mem.Allocator) !types.Snapshot {
@@ -106,6 +118,7 @@ pub const MemoryStorage = struct {
                 .first_index = firstIndexImpl,
                 .last_index = lastIndexImpl,
                 .snapshot = snapshotImpl,
+                .snapshot_metadata = snapshotMetadataImpl,
             },
         };
     }
@@ -354,6 +367,11 @@ pub const MemoryStorage = struct {
         return self.snapshot_state.metadata.index;
     }
 
+    fn snapshotMetadataImpl(ptr: *anyopaque, alloc: std.mem.Allocator) !types.SnapshotMetadata {
+        const self: *MemoryStorage = @ptrCast(@alignCast(ptr));
+        return self.snapshot_state.metadata.clone(alloc);
+    }
+
     fn snapshotImpl(ptr: *anyopaque, alloc: std.mem.Allocator) !types.Snapshot {
         const self: *MemoryStorage = @ptrCast(@alignCast(ptr));
         return try self.snapshot_state.clone(alloc);
@@ -365,6 +383,29 @@ fn confStateEstimatedBytes(conf_state: types.ConfState) usize {
         conf_state.voters_outgoing.len +
         conf_state.learners.len +
         conf_state.learners_next.len);
+}
+
+test "storage snapshot metadata owns its configuration with and without provider support" {
+    const a = std.testing.allocator;
+    var storage = MemoryStorage.init(a);
+    defer storage.deinit();
+    try storage.applySnapshot(.{
+        .metadata = .{ .index = 5, .term = 3, .conf_state = .{ .voters = @constCast(&[_]u64{ 1, 2 }) } },
+        .data = @constCast("snapshot payload"),
+    });
+
+    const current = storage.storage();
+    var legacy = current.vtable.*;
+    legacy.snapshot_metadata = null;
+    for ([_]Storage{ current, .{ .ptr = current.ptr, .vtable = &legacy } }) |reader| {
+        var metadata = try reader.snapshotMetadata(a);
+        defer metadata.deinit(a);
+        try std.testing.expectEqual(5, metadata.index);
+        try std.testing.expectEqual(3, metadata.term);
+        try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, metadata.conf_state.voters);
+        metadata.conf_state.voters[0] = 4;
+        try std.testing.expectEqual(1, storage.snapshot_state.metadata.conf_state.voters[0]);
+    }
 }
 
 test "memory storage appends and serves entries" {

@@ -783,6 +783,10 @@ class ZigValidationScopeTests(unittest.TestCase):
             )
         )
         signed = blocks["signed-native-primary"]
+        self.assertLess(
+            signed.index("install_ubuntu_packages.sh xz-utils"),
+            signed.index("uses: cachix/install-nix-action@"),
+        )
         self.assertIn("--focus signed-native-primary", signed)
         self.assertIn('--openssl-library "$openssl_lib/lib/libcrypto.so.3"', signed)
         self.assertIn('ANTFLY_PQ_OPENSSL="$openssl_bin/bin/openssl"', signed)
@@ -1092,9 +1096,12 @@ class ZigValidationScopeTests(unittest.TestCase):
                     "scripts/test_checkpoint_journal_retention.py",
                     "scripts/test_native_return_inventory.py",
                     "scripts/test_retained_quepaxa_return.py",
+                    "scripts/test_retained_return_predecessors.py",
+                    "scripts/test_retained_return_lineage.py",
                     "zig/bench/consensus/test_native_raft_return_live.py",
                     "zig/bench/consensus/test_native_raft_return_donors.py",
                     "zig/bench/consensus/test_native_raft_return_fleet.py",
+                    "zig/bench/consensus/test_native_raft_return_repair.py",
                     "scripts/test_raft_return_receipt.py",
                     "scripts/test_verify_key_retirement_evidence.py",
                     "scripts/test_verify_aws_storage_encryption.py",

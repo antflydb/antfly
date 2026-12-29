@@ -101,6 +101,9 @@ from recovery.key_dependency import (
     validate_wal_owner,
     NATIVE_PRIMARY_AFE_FORMAT,
     NATIVE_RETURN_BUNDLE_FORMAT,
+    RAFT_TRANSFER_CUT,
+    RAFT_TRANSFER_FORMAT,
+    validate_raft_transfer_cut,
     physical_wrapper_locations,
     RAFT_RETENTION_ARTIFACTS,
     PHYSICAL_FORMAT,
@@ -618,7 +621,8 @@ def inventory(
         ):
             raise ValueError(f"invalid index WAL control reference at index {i}")
         if "transfer_scope" in copy and (
-            fmt not in ("raft_snapshot", NATIVE_RETURN_BUNDLE_FORMAT)
+            fmt
+            not in ("raft_snapshot", NATIVE_RETURN_BUNDLE_FORMAT, RAFT_TRANSFER_FORMAT)
             or "disposition" in copy
             or not valid_transfer_scope(copy["transfer_scope"])
         ):
@@ -659,6 +663,17 @@ def inventory(
             continue
         if fmt == NATIVE_RETURN_BUNDLE_FORMAT:
             validate_return_inventory(copy)
+        if fmt == RAFT_TRANSFER_FORMAT:
+            if copy.keys() - {
+                "ref",
+                "format",
+                "path",
+                "sha256",
+                "recovery_profile",
+                *RAFT_TRANSFER_CUT,
+            } or not valid_nonempty_pin(copy["sha256"]):
+                raise ValueError("unexpected standalone Raft transfer inventory")
+            validate_raft_transfer_cut(copy)
         if fmt == NATIVE_PRIMARY_AFE_FORMAT:
             native_primary_owner_groups(copy.get("native_primary_owners"))
         elif "native_primary_owners" in copy:
@@ -878,11 +893,24 @@ def inventory(
             raise ValueError(
                 f"native recovery profile supplies the policy at index {i}"
             )
+    # A physical transfer can have separately named retained links. The
+    # same pathname cannot also stand for a different voter or retained copy.
+    if any(row["format"] == RAFT_TRANSFER_FORMAT for row in copies):
+        paths = {}
+        for row in copies:
+            path = os.path.abspath(base / row["path"])
+            previous = paths.setdefault(path, row)
+            if previous is not row and RAFT_TRANSFER_FORMAT in (
+                previous["format"],
+                row["format"],
+            ):
+                raise ValueError("duplicate Raft transfer path")
     # Do not let retained links silently fall back to outer-only evidence.
     transfer_modes = {
         "transfer_scope" in copy
         for copy in copies
-        if copy["format"] == "raft_snapshot" and "disposition" not in copy
+        if copy["format"] in ("raft_snapshot", RAFT_TRANSFER_FORMAT)
+        and "disposition" not in copy
     }
     if len(transfer_modes) > 1:
         raise ValueError("incomplete Raft snapshot transfer coverage")
@@ -1519,6 +1547,15 @@ def directory_envelope_members(
     return envelopes, required, generations, snapshot_files
 
 
+def valid_raft_snapshot_name(path, item):
+    """Published cuts use their position. Retained links use nonzero references."""
+    if path.parent.name == "retained":
+        return bool(
+            re.fullmatch("[0-9a-f]{64}[.]snap", path.name) and int(path.stem, 16)
+        )
+    return path.name == f"state-{item['index']}-{item['term']}.snap"
+
+
 class RaftSnapshotIndex:
     """Join declared snapshot locations to WAL coverage across local audits."""
 
@@ -1528,7 +1565,9 @@ class RaftSnapshotIndex:
         self.active_refs = set()
 
     def register(self, base, item):
-        if item["format"] != "raft_snapshot":
+        # Inner-only transfers cannot substitute for an encrypted WAL's
+        # checkpoint, even if a separate audit names the same voter path.
+        if item["format"] not in ("raft_snapshot", RAFT_TRANSFER_FORMAT):
             return
         path = Path(os.path.abspath(base / item["path"]))
         directory = (
@@ -1536,7 +1575,7 @@ class RaftSnapshotIndex:
         )
         if directory.name == "snapshots":
             self.locations.setdefault(directory, set()).add(item["ref"])
-            if directory == path.parent:
+            if directory == path.parent and item["format"] == "raft_snapshot":
                 self.active_refs.add(item["ref"])
 
     def validate(self, scope, paths, base, locations):
@@ -1616,12 +1655,10 @@ def raft_snapshot_members(
             continue
         if voters[directory].startswith("antfly/metadata-raft/"):
             raise ValueError("unexpected external Raft catalog snapshot")
-        valid_name = (
-            re.fullmatch("[0-9a-f]{64}[.]snap", path.name) and int(path.stem, 16)
-            if retained
-            else path.name == f"state-{item['index']}-{item['term']}.snap"
-        )
-        if not valid_name or voters[directory] != item["owner"]:
+        if (
+            not valid_raft_snapshot_name(path, item)
+            or voters[directory] != item["owner"]
+        ):
             raise ValueError("Raft snapshot differs from voter directory")
         if by_wal is not None:
             # Each retained name can be rewrapped independently. Nested

@@ -68217,7 +68217,8 @@ pub const ApplyStore = struct {
         const placement = snapshot.placement;
         const failures = query.failures;
         var key: [256]u8 = undefined;
-        if (try stagingGet(txn, try nativeReturnCutoverKey(&key, metadata_group, group)) != null) return null;
+        if (try stagingGet(txn, try nativeReturnCutoverKey(&key, metadata_group, group)) != null or
+            try stagingGet(txn, try nativeReturnReservationKey(&key, metadata_group, group)) != null) return null;
         const genesis = (try loadQuePaxaPlacementGenesisTxn(a, txn, metadata_group, group)) orelse return null;
         const active = try self.latestQuePaxaSuccessorCutTxn(txn, metadata_group, group);
         const epoch = if (active) |cut| cut.predecessor_epoch + 1 else 1;
@@ -68529,16 +68530,12 @@ pub const ApplyStore = struct {
         // Range transitions fence the whole table. Let a successor reserved
         // for any current range finish activating before acquiring that fence.
         var key: [192]u8 = undefined;
-        {
-            const prefix = try quepaxaSuccessorPlanPrefixForGroup(&key, metadata_group);
-            var cursor = try txn.openCursor();
-            defer cursor.close();
-            const entry = (try cursor.seekAtOrAfter(prefix)) orelse return false;
-            if (!std.mem.startsWith(u8, entry.key, prefix)) return false;
-        }
+        if (!try txn.hasPrefix(try nativeReturnReservationPrefixForGroup(&key, metadata_group)) and
+            !try txn.hasPrefix(try quepaxaSuccessorPlanPrefixForGroup(&key, metadata_group))) return false;
         const ranges = try self.indexedTableRangeIdsTxn(self.alloc, txn, metadata_group, table_id);
         defer self.alloc.free(ranges);
         for (ranges) |group| {
+            if (try stagingGet(txn, try nativeReturnReservationKey(&key, metadata_group, group)) != null) return true;
             const active = try self.latestQuePaxaSuccessorCutTxn(txn, metadata_group, group);
             const epoch = if (active) |cut| cut.predecessor_epoch + 1 else 1;
             if (try stagingGet(txn, try quepaxaSuccessorPlanKey(&key, metadata_group, group, epoch)) != null) return true;
@@ -68554,7 +68551,8 @@ pub const ApplyStore = struct {
         const current = try self.latestQuePaxaSuccessorCutTxn(&txn, metadata_group, group);
         const epoch = if (current) |cut| cut.predecessor_epoch + 1 else 1;
         var key: [192]u8 = undefined;
-        return try stagingGet(&txn, try quepaxaSuccessorPlanKey(&key, metadata_group, group, epoch)) != null;
+        return try stagingGet(&txn, try nativeReturnReservationKey(&key, metadata_group, group)) != null or
+            try stagingGet(&txn, try quepaxaSuccessorPlanKey(&key, metadata_group, group, epoch)) != null;
     }
 
     pub fn getQuePaxaSuccessorPlan(self: *ApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64, epoch: u64) !?std.json.Parsed(successor_plan.Plan) {
@@ -68618,7 +68616,8 @@ pub const ApplyStore = struct {
 
     fn successorPlacementVersionsTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, metadata_group: u64, plan: successor_plan.Plan, phase: enum { reserve, reserved }) !?[255]u64 {
         var key: [256]u8 = undefined;
-        if (try stagingGet(txn, try nativeReturnCutoverKey(&key, metadata_group, plan.group)) != null) return null;
+        if (try stagingGet(txn, try nativeReturnCutoverKey(&key, metadata_group, plan.group)) != null or
+            try stagingGet(txn, try nativeReturnReservationKey(&key, metadata_group, plan.group)) != null) return null;
         var genesis = (try loadQuePaxaPlacementGenesisTxn(self.alloc, txn, metadata_group, plan.group)) orelse return null;
         defer genesis.deinit();
         if (!std.meta.eql(plan.fk_reservation, genesis.value.fk_reservation) or
@@ -68780,16 +68779,119 @@ pub const ApplyStore = struct {
             else => return,
         };
         defer parsed.deinit();
-        const command = parsed.value;
+        _ = try self.nativeReturnLedgerTxn(txn, metadata_group, parsed.value, bytes, false);
+    }
+
+    /// Readiness before an irreversible seal uses the same current ownership,
+    /// eligibility and placement checks as admission, without writing a row.
+    pub fn nativeReturnReservationDigest(self: *ApplyStore, metadata_group: u64, group: u64, epoch: u64) !?[32]u8 {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var key: [192]u8 = undefined;
+        const bytes = (try stagingGet(&txn, try nativeReturnReservationKey(&key, metadata_group, group))) orelse return null;
+        const pending = try native_return_cutover.Command.decode(self.alloc, bytes);
+        defer pending.deinit();
+        const command = pending.value;
+        if (command.action != .reserve or command.plan.source_group != group or command.plan.source_epoch != epoch or
+            !try self.nativeReturnLedgerTxn(&txn, metadata_group, command, bytes, true)) return null;
+        return try native_return_cutover.reservationDigest(command.plan, command.scope.table_id, metadata_group);
+    }
+
+    /// Resolve the current physical directory and its immutable verifier.
+    /// Targets are stopped during staging, so a heartbeat is not required.
+    fn nativeReturnDestinationTxn(
+        self: *ApplyStore,
+        txn: *docstore.DocStore.Txn,
+        command: native_return_cutover.Command,
+        role: []const u8,
+        store: metadata.StoreRecord,
+        receipt: ?*const native_return_cutover.readiness.Receipt,
+    ) !?native_return_cutover.readiness.Destination {
+        if (store.drain_requested or store.raft_url.len == 0 or store.api_url.len == 0 or
+            !metadata_table_manager.placementRoleCompatible(role, store.role)) return null;
+        const scope = command.scope;
+        const registered = (self.storeRootEnrollmentTxn(txn, scope.metadata_group, .{
+            .metadata_incarnation = scope.metadata_incarnation,
+            .node_id = store.node_id,
+            .store_id = store.store_id,
+            .root_incarnation = store.replica_root_incarnation,
+            .public_key = store.replica_root_public_key,
+        }) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged, error.InvalidStoreRootEnrollment => return null,
+            else => return err,
+        }) orelse return null;
+        if (command.plan.protected_native) {
+            const authority = try self.storeRootAuthorityTxn(txn, scope.metadata_group, store.store_id, store.replica_root_incarnation);
+            if (authority.successor != null) return null;
+        }
+        // Check the complete key row while its transactional buffer is live.
+        const verifier = (self.storeRootPqKeyTxn(txn, scope.metadata_group, registered) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged => if (command.plan.protected_native) return null else return err,
+            else => return err,
+        }) orelse return null;
+        if (receipt) |signed| {
+            if (!signed.proof.matchesEnrollment(verifier)) return null;
+        }
+        return .{
+            .pq_key_id = registered.pq_key_id,
+            .node_id = store.node_id,
+            .store_id = store.store_id,
+            .root_incarnation = store.replica_root_incarnation,
+            .public_key = store.replica_root_public_key,
+        };
+    }
+
+    /// A reservation names nodes, not stores. Resolve exactly one eligible
+    /// root per target in this transaction, without assuming node == store
+    /// or letting cursor order choose among multiple registered disks.
+    fn nativeReturnTargetsReadyTxn(
+        self: *ApplyStore,
+        txn: *docstore.DocStore.Txn,
+        command: native_return_cutover.Command,
+        role: []const u8,
+        enrolled: []native_return_cutover.readiness.Destination,
+    ) !bool {
+        const group = command.scope.metadata_group;
+        var prefix_buf: [128]u8 = undefined;
+        const prefix = try storePrefixForGroup(&prefix_buf, group);
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var seen: [255]bool = @splat(false);
+        var entry = try cursor.seekAtOrAfter(prefix);
+        while (entry) |row| : (entry = try cursor.next()) {
+            if (!std.mem.startsWith(u8, row.key, prefix)) break;
+            const store = try decodeStoredHeader(self.alloc, row.value);
+            defer metadata_table_manager.freeStore(self.alloc, store);
+            const index = std.mem.indexOfScalar(u64, command.plan.target_voters, store.node_id) orelse continue;
+            var key: [160]u8 = undefined;
+            if (!std.mem.eql(u8, row.key, try storeKeyForGroup(&key, group, store.store_id))) return false;
+            const candidate = (try self.nativeReturnDestinationTxn(txn, command, role, store, null)) orelse continue;
+            if (seen[index]) return false;
+            seen[index] = true;
+            enrolled[index] = candidate;
+        }
+        if (!std.mem.allEqual(bool, seen[0..enrolled.len], true)) return false;
+        native_return_cutover.readiness.verifyDestinations(command.plan, enrolled) catch return false;
+        return true;
+    }
+
+    fn nativeReturnLedgerTxn(
+        self: *ApplyStore,
+        txn: *docstore.DocStore.Txn,
+        metadata_group: u64,
+        command: native_return_cutover.Command,
+        bytes: []const u8,
+        comptime observe: bool,
+    ) !bool {
         const plan = command.plan;
         const group = plan.target_group;
         const scope = command.scope;
         if (scope.metadata_group != metadata_group or
-            !try metadataIncarnationMatchesTxn(txn, metadata_group, scope.metadata_incarnation)) return;
+            !try metadataIncarnationMatchesTxn(txn, metadata_group, scope.metadata_incarnation)) return false;
         // Both proposers require the new decoder on every voter. The hosted
         // catalog keeps its independent table-feature ceiling.
         _ = self.requireTopologyActivationTxn(txn, metadata_group, topology_protocol.lake_index_catalog_version) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => return,
+            error.TableTopologyProtocolUpgradeRequired => return false,
             else => return err,
         };
 
@@ -68800,71 +68902,91 @@ pub const ApplyStore = struct {
         // if the destination placements are later retired.
         if (try stagingGet(txn, cutover_key) != null or
             try stagingGet(txn, try quepaxaSuccessorPlanKey(&key, metadata_group, group, plan.source_epoch)) != null or
-            try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key, metadata_group, group)) != null) return;
-        var genesis = (try loadQuePaxaPlacementGenesisTxn(self.alloc, txn, metadata_group, group)) orelse return;
+            try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key, metadata_group, group)) != null) return false;
+        var pending_buf: [192]u8 = undefined;
+        const pending_key = try nativeReturnReservationKey(&pending_buf, metadata_group, group);
+        if (!observe) {
+            const pending = try stagingGet(txn, pending_key);
+            if (command.action == .publish and plan.protected_native) {
+                if (!try command.completesReservation(self.alloc, pending orelse return false)) return false;
+            } else if (pending != null) return false;
+        }
+        var genesis = (try loadQuePaxaPlacementGenesisTxn(self.alloc, txn, metadata_group, group)) orelse return false;
         defer genesis.deinit();
-        if (genesis.value.table_id != scope.table_id or genesis.value.fk_reservation != null or
-            genesis.value.members.len != plan.source_voters.len) return;
-        const range_bytes = (try stagingGet(txn, try rangeKeyForGroup(&key, metadata_group, group))) orelse return;
+        const active = try self.loadQuePaxaServingSuccessorTxn(self.alloc, txn, metadata_group, genesis.value);
+        defer if (active) |loaded| loaded.deinit();
+        const serving = if (active) |loaded| loaded.serving() else null;
+        const source = command.sourceAssignment(genesis.value, serving) catch return false;
+        if (serving) |current| {
+            // The active cut alone is not an authorization. Preserve and
+            // verify its signed readiness and historical physical identities.
+            if (try stagingGet(txn, try quepaxaSuccessorHeadKey(&key, metadata_group, group)) != null or
+                try stagingGet(txn, try quepaxaSuccessorReadyKey(&key, metadata_group, group, plan.source_epoch)) != null or
+                try stagingGet(txn, try quepaxaSuccessorActiveKey(&key, metadata_group, group, plan.source_epoch)) != null) return false;
+            const raw = (try stagingGet(txn, try quepaxaSuccessorReadyKey(&key, metadata_group, group, current.ready.predecessor_epoch))) orelse return false;
+            const evidence = try successor_plan.Readiness.decode(self.alloc, raw);
+            defer evidence.deinit();
+            if (!std.meta.eql(evidence.value.ready, current.ready)) return false;
+            evidence.value.verify(current.plan) catch return false;
+            if (!try self.verifySuccessorEnrollmentTxn(txn, current.plan, evidence.value)) return false;
+        }
+        const range_bytes = (try stagingGet(txn, try rangeKeyForGroup(&key, metadata_group, group))) orelse return false;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
         const range = try decodeRangeRecord(a, range_bytes);
-        if (range.table_id != scope.table_id) return;
-        const table_bytes = (try stagingGet(txn, try tableKeyForGroup(&key, metadata_group, scope.table_id))) orelse return;
+        const table_bytes = (try stagingGet(txn, try tableKeyForGroup(&key, metadata_group, scope.table_id))) orelse return false;
         const table = try decodeTableRecord(a, table_bytes);
-        if (!initial_placement.eligible(table, range) or table.desired_replica_count != plan.target_voters.len or
-            (try self.loadTableTransitionFenceTxn(txn, metadata_group, table.table_id)).active()) return;
-        const identity = @import("../../replication/quepaxa_table_identity.zig");
-        if ((identity.routed(metadata_group, scope.metadata_incarnation, table.table_id, table.name) catch return) != plan.source_application) return;
+        if (!nativeReturnLiveTable(command, genesis.value, table, range) or
+            (try self.loadTableTransitionFenceTxn(txn, metadata_group, table.table_id)).active()) return false;
+        if (plan.protected_native and try restoreStagingLocksTableTxn(txn, metadata_group, table.table_id)) return false;
 
         const prefix = try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ metadata_group, group });
-        if (try txn.countPrefix(prefix) != genesis.value.members.len) return;
-        for (genesis.value.members, plan.source_voters) |member, node_id| {
-            if (member.node_id != node_id) return;
-            const placement_key = try placementKeyForGroup(&key, metadata_group, group, node_id);
-            const intent = (try self.loadPlacementIntentTxn(txn, placement_key)) orelse return;
+        if (try txn.countPrefix(prefix) != source.members.len) return false;
+        var versions: [255]u64 = undefined;
+        for (source.members, versions[0..source.members.len]) |member, *version| {
+            const placement_key = try placementKeyForGroup(&key, metadata_group, group, member.node_id);
+            const intent = (try self.loadPlacementIntentTxn(txn, placement_key)) orelse return false;
             defer raft_reconciler.freeIntentOwned(self.alloc, intent);
-            if (!genesis.value.matchesPlacement(intent) or
-                try self.loadPlacementVersionFenceTxn(txn, metadata_group, group, node_id) != intent.record.metadata_version) return;
+            const matches = if (serving != null) source.matchesSuccessorPlacement(intent) else source.matchesPlacement(intent);
+            if (!matches or intent.record.metadata_version == std.math.maxInt(u64) or
+                try self.loadPlacementVersionFenceTxn(txn, metadata_group, group, member.node_id) != intent.record.metadata_version) return false;
+            version.* = intent.record.metadata_version;
         }
 
-        const enrolled = try a.alloc(native_return_cutover.readiness.Destination, plan.target_voters.len);
-        for (plan.target_voters, enrolled) |node_id, *destination| {
-            const receipt = command.destination(node_id) orelse return;
-            const node = (try self.loadNodeRecordTxn(txn, metadata_group, node_id)) orelse return;
+        for (plan.target_voters) |node_id| {
+            const node = (try self.loadNodeRecordTxn(txn, metadata_group, node_id)) orelse return false;
             defer metadata_table_manager.freeNode(self.alloc, node);
-            const store = (try self.loadStoreHeaderTxn(txn, metadata_group, receipt.store_id)) orelse return;
-            defer metadata_table_manager.freeStore(self.alloc, store);
-            if (!metadata_table_manager.nodeLifecycleActive(node.lifecycle) or store.node_id != node_id or
-                store.drain_requested or store.raft_url.len == 0 or store.api_url.len == 0 or
-                !metadata_table_manager.placementRoleCompatible(table.placement_role, store.role)) return;
-            if (try self.loadPlacementVersionFenceTxn(txn, metadata_group, group, node_id) == std.math.maxInt(u64)) return;
-            const registered = (self.storeRootEnrollmentTxn(txn, metadata_group, .{
-                .metadata_incarnation = scope.metadata_incarnation,
-                .node_id = node_id,
-                .store_id = store.store_id,
-                .root_incarnation = store.replica_root_incarnation,
-                .public_key = store.replica_root_public_key,
-            }) catch |err| switch (err) {
-                error.StoreRootEnrollmentChanged, error.InvalidStoreRootEnrollment => return,
-                else => return err,
-            }) orelse return;
-            // Verify the enrolled key row while its transactional buffer is live.
-            const verifier = (try self.storeRootPqKeyTxn(txn, metadata_group, registered)) orelse return;
-            if (!receipt.proof.matchesEnrollment(verifier)) return;
-            destination.* = .{
-                .pq_key_id = registered.pq_key_id,
-                .node_id = node_id,
-                .store_id = store.store_id,
-                .root_incarnation = store.replica_root_incarnation,
-                .public_key = store.replica_root_public_key,
-            };
+            const fence = try self.loadPlacementVersionFenceTxn(txn, metadata_group, group, node_id);
+            if (!metadata_table_manager.nodeLifecycleActive(node.lifecycle) or
+                fence == std.math.maxInt(u64) or (serving != null and fence != 0)) return false;
         }
-        native_return_cutover.readiness.verifyAll(plan, scope, enrolled, command.ready) catch return;
+        const enrolled = try a.alloc(native_return_cutover.readiness.Destination, plan.target_voters.len);
+        if (command.action == .reserve) {
+            if (!plan.protected_native or !try self.nativeReturnTargetsReadyTxn(txn, command, table.placement_role, enrolled)) return false;
+            command.requireFreshDestinations(genesis.value, source, enrolled) catch return false;
+            if (!observe) {
+                if (try self.tableHasPendingQuePaxaSuccessorTxn(txn, metadata_group, table.table_id)) return false;
+                try txn.put(pending_key, bytes);
+            }
+            return true;
+        }
+        if (observe) return false;
 
-        for (plan.source_voters) |node_id|
-            try self.applyPlacementRemoveIfVersionTxn(txn, metadata_group, group, node_id, 1, null);
+        // The final publication always selects a specific store by signed
+        // receipt and authenticates it against current catalog enrollment.
+        for (plan.target_voters, enrolled) |node_id, *destination| {
+            const receipt = command.destination(node_id) orelse return false;
+            const store = (try self.loadStoreHeaderTxn(txn, metadata_group, receipt.store_id)) orelse return false;
+            defer metadata_table_manager.freeStore(self.alloc, store);
+            if (store.node_id != node_id) return false;
+            destination.* = (try self.nativeReturnDestinationTxn(txn, command, table.placement_role, store, receipt)) orelse return false;
+        }
+        command.requireFreshDestinations(genesis.value, source, enrolled) catch return false;
+        native_return_cutover.readiness.verifyAll(plan, scope, enrolled, command.ready) catch return false;
+
+        for (plan.source_voters, versions[0..plan.source_voters.len]) |node_id, version|
+            try self.applyPlacementRemoveIfVersionTxn(txn, metadata_group, group, node_id, version, null);
         if (try txn.hasPrefix(prefix)) return error.InvalidNativeReturnCutover;
         for (enrolled, 1..) |destination, replica_id| {
             const intent: raft_reconciler.PlacementIntent = .{
@@ -68881,7 +69003,9 @@ pub const ApplyStore = struct {
             };
             try self.persistProjectedPlacementTxn(txn, metadata_group, intent);
         }
+        if (plan.protected_native) try txn.delete(pending_key);
         try txn.put(cutover_key, bytes);
+        return true;
     }
 
     pub fn nativeReturnCutoverDigest(self: *ApplyStore, metadata_group: u64, group: u64) !?[32]u8 {
@@ -68891,6 +69015,7 @@ pub const ApplyStore = struct {
         const bytes = (try stagingGet(&txn, try nativeReturnCutoverKey(&key, metadata_group, group))) orelse return null;
         var parsed = try native_return_cutover.Command.decode(self.alloc, bytes);
         defer parsed.deinit();
+        if (parsed.value.action != .publish) return error.InvalidNativeReturnCutover;
         return parsed.value.scope.plan_digest;
     }
 
@@ -68993,8 +69118,25 @@ pub const ApplyStore = struct {
         const member = serving.members[@intCast(intent.record.replica_id - 1)];
         const store = (try self.loadStoreHeaderTxn(&txn, metadata_group, request.store_id)) orelse return a.dupe(u8, "null");
         defer metadata_table_manager.freeStore(self.alloc, store);
-        if (!store.live or store.drain_requested or !member.matchesStore(store))
-            return a.dupe(u8, "null");
+        if (!member.matchesStore(store)) return a.dupe(u8, "null");
+        if (request.native_return_source) {
+            // This projection joins the immutable genesis, activated successor
+            // and current placement in the same transaction. It cannot mount
+            // a replica. All of the donors can be stopped after the seal.
+            if (genesis.value.fk_reservation != null or genesis.value.restore_reservation != null or
+                genesis.value.split_reservation != null or
+                try stagingGet(&txn, try rangeKeyForGroup(&key, metadata_group, request.group_id)) == null)
+                return a.dupe(u8, "null");
+            const identity = try std.json.Stringify.valueAlloc(a, initial_placement.NativeReturnSource{
+                .original = genesis.value,
+                .placement = intent,
+                .successor = successor,
+            }, .{});
+            errdefer a.free(identity);
+            if (identity.len > initial_placement.Admission.max_wire_bytes) return error.CatalogCommandTooLarge;
+            return identity;
+        }
+        if (!store.live or store.drain_requested) return a.dupe(u8, "null");
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const tmp = arena.allocator();
@@ -73274,12 +73416,139 @@ test "metadata raft apply store QuePaxa repair reaches the last pool on a bounde
 }
 
 test "native Raft return cutover atomically replaces placement and survives a snapshot" {
+    try exerciseNativeReturnCutover(false, false);
+}
+
+test "native Raft return cutover atomically replaces placement after a protected reservation restart" {
+    try exerciseNativeReturnCutover(true, false);
+}
+
+test "native Raft return cutover atomically replaces placement after one protected QuePaxa repair" {
+    try exerciseNativeReturnCutover(true, true);
+}
+
+/// A destination can stage from a sealed bundle after every donor has
+/// stopped. Reopening the first donor still requires normal live admission.
+fn expectReturnIdentityAfterRestart(owner: *ApplyStore, metadata_group: u64, group: u64, repaired: bool) !void {
+    const t = std.testing;
+    const a = t.allocator;
+    const request: initial_placement.AdmissionRequest = .{ .group_id = group, .node_id = 1, .store_id = 101 };
+    var query = request;
+    query.native_return_source = true;
+    const original = (try owner.readStore(a, metadata_group, request.store_id, false)).?;
+    defer metadata_table_manager.freeStore(a, original);
+    const live = try owner.quepaxaReplicaAdmissionJson(a, metadata_group, request);
+    defer a.free(live);
+    const admitted = try std.json.parseFromSlice(initial_placement.Admission, a, live, .{});
+    defer admitted.deinit();
+    // Even a tolerant reader cannot reinterpret an older mount response.
+    try t.expectError(error.MissingField, std.json.parseFromSlice(initial_placement.NativeReturnSource, a, live, .{ .ignore_unknown_fields = true }));
+
+    for ([_]bool{ true, false }) |draining| {
+        var changed = original;
+        changed.live = draining;
+        changed.drain_requested = draining;
+        {
+            var txn = try owner.store.beginWriteTxn();
+            errdefer txn.abort();
+            _ = try owner.writeStoreComponentsTxn(&txn, metadata_group, changed.store_id, changed, false, null, null);
+            try txn.commit();
+        }
+        const blocked = try owner.quepaxaReplicaAdmissionJson(a, metadata_group, request);
+        defer a.free(blocked);
+        try t.expectEqualStrings("null", blocked);
+        const bytes = try owner.quepaxaReplicaAdmissionJson(a, metadata_group, query);
+        defer a.free(bytes);
+        try t.expectError(error.MissingField, std.json.parseFromSlice(initial_placement.Admission, a, bytes, .{ .ignore_unknown_fields = true }));
+        const source = try std.json.parseFromSlice(initial_placement.NativeReturnSource, a, bytes, .{});
+        defer source.deinit();
+        try t.expectEqualDeep(admitted.value.intent, source.value.placement);
+        try t.expectEqualDeep(admitted.value.successor, source.value.successor);
+        try t.expectEqual(repaired, source.value.successor != null);
+        try t.expectEqual(3, source.value.original.members[2].node_id);
+        if (source.value.successor) |active| {
+            try t.expect(active.plan.matchesGenesis(source.value.original));
+            try t.expectEqual(7, active.plan.successor[2].node_id);
+        }
+    }
+    query.store_id += 1;
+    const mismatched = try owner.quepaxaReplicaAdmissionJson(a, metadata_group, query);
+    defer a.free(mismatched);
+    try t.expectEqualStrings("null", mismatched);
+}
+
+/// A node may have more than one registered store. A stopped, fully
+/// enrolled target is eligible, but a reservation cannot choose between two.
+fn expectReturnTargetPreflight(owner: *ApplyStore, command: native_return_cutover.Command, encoded: []const u8) !void {
+    const a = std.testing.allocator;
+    const group = command.scope.metadata_group;
+    const sample = (try owner.readStore(a, group, command.ready[0].store_id, false)).?;
+    defer metadata_table_manager.freeStore(a, sample);
+    const Invalid = enum { missing, drain, role, raft_url, api_url, changed_root, missing_pin, superseded, ambiguous };
+    for (std.enums.values(Invalid)) |reason| {
+        var txn = try owner.store.beginWriteTxn();
+        defer txn.abort();
+        var key: [256]u8 = undefined;
+        var target = sample;
+        switch (reason) {
+            .missing => try txn.delete(try storeKeyForGroup(&key, group, target.store_id)),
+            .missing_pin => try txn.delete(try store_root_enrollment.pqKey(&key, group, target.store_id, target.replica_root_incarnation)),
+            .superseded => {
+                const authority: store_root_enrollment.Authority = .{
+                    .origin = target.replica_root_incarnation,
+                    .successor = .{
+                        .metadata_incarnation = command.scope.metadata_incarnation,
+                        .node_id = target.node_id,
+                        .store_id = target.store_id,
+                        .root_incarnation = target.replica_root_incarnation + 1000,
+                        .public_key = target.replica_root_public_key,
+                    },
+                };
+                const bytes = try std.json.Stringify.valueAlloc(a, authority, .{});
+                defer a.free(bytes);
+                try txn.put(try store_root_enrollment.authorityKey(&key, group, target.store_id, target.replica_root_incarnation), bytes);
+            },
+            .ambiguous => {
+                const evidence = @import("../consensus_proof_fixture.zig");
+                const seed: [32]u8 = @splat(91);
+                const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+                const extra: evidence.State = .{ .root_incarnation = 291, .seed = seed, .public_key = pair.public_key.toBytes() };
+                target.store_id += 1000;
+                target.replica_root_incarnation = extra.root_incarnation;
+                target.replica_root_public_key = extra.public_key;
+                _ = try owner.writeStoreComponentsTxn(&txn, group, target.store_id, target, false, null, null);
+                for ([_]bool{ false, true }) |hybrid| {
+                    const bytes = try evidence.enrollment(a, command.scope.metadata_incarnation, target.node_id, target.store_id, extra, hybrid);
+                    defer a.free(bytes);
+                    try owner.applyStoreRootEnrollmentTxn(&txn, group, bytes);
+                }
+                try std.testing.expect(try owner.nativeReturnDestinationTxn(&txn, command, "data", target, null) != null);
+            },
+            else => {
+                switch (reason) {
+                    .drain => target.drain_requested = true,
+                    .role => target.role = "cold",
+                    .raft_url => target.raft_url = "",
+                    .api_url => target.api_url = "",
+                    .changed_root => target.replica_root_incarnation += 1000,
+                    else => unreachable,
+                }
+                _ = try owner.writeStoreComponentsTxn(&txn, group, target.store_id, target, false, null, null);
+            },
+        }
+        try owner.applyNativeReturnCutoverTxn(&txn, group, encoded);
+        try std.testing.expect(try ApplyStore.stagingGet(&txn, try nativeReturnReservationKey(&key, group, command.plan.target_group)) == null);
+    }
+}
+
+fn exerciseNativeReturnCutover(comptime protected: bool, comptime after_repair: bool) !void {
     const a = std.testing.allocator;
     const metadata_group = group_ids.main_metadata_group_id;
     const group: u64 = 701;
     const table_id: u64 = 8;
     const incarnation = "11111111111111111111111111111111".*;
-    const source_voters = [_]u64{ 1, 2, 3 };
+    const original_voters = [_]u64{ 1, 2, 3 };
+    const source_voters = if (after_repair) [_]u64{ 1, 2, 7 } else original_voters;
     const target_voters = [_]u64{ 4, 5, 6 };
     const readiness = native_return_cutover.readiness;
     const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
@@ -73300,7 +73569,8 @@ test "native Raft return cutover atomically replaces placement and survives a sn
         .desired_replica_count = 3,
     } });
     try store.applyStandaloneCommand(metadata_group, .{ .upsert_range = .{ .group_id = group, .table_id = table_id, .start_key = "" } });
-    var roots: [6]signing.State = undefined;
+    const root_count = if (after_repair) 7 else 6;
+    var roots: [root_count]signing.State = undefined;
     for (&roots, 1..) |*root_identity, slot| {
         const node: u64 = @intCast(slot);
         const seed: [32]u8 = @splat(@as(u8, @intCast(slot)));
@@ -73311,6 +73581,7 @@ test "native Raft return cutover atomically replaces placement and survives a sn
             .node_id = node,
             .store_id = node + 100,
             .reporter_incarnation = node,
+            .live = true,
             .replica_root_incarnation = root_identity.root_incarnation,
             .replica_root_public_key = root_identity.public_key,
             .raft_url = "http://data.local:10000",
@@ -73318,11 +73589,11 @@ test "native Raft return cutover atomically replaces placement and survives a sn
         } });
     }
     var initial: [3]raft_reconciler.PlacementIntent = undefined;
-    for (source_voters, &initial, 1..) |node, *intent, replica_id| {
+    for (original_voters, &initial, 1..) |node, *intent, replica_id| {
         intent.* = .{
             .record = .{ .group_id = group, .replica_id = @intCast(replica_id), .local_node_id = node, .bootstrap_mode = .quepaxa_genesis },
             .store_id = node + 100,
-            .peer_node_ids = &source_voters,
+            .peer_node_ids = &original_voters,
         };
     }
     const initial_bytes = try std.json.Stringify.valueAlloc(a, initial_placement.Command{
@@ -73333,11 +73604,87 @@ test "native Raft return cutover atomically replaces placement and survives a sn
     defer a.free(initial_bytes);
     try store.applyStandaloneCommand(metadata_group, .{ .apply_initial_placements = initial_bytes });
 
-    const plan: handoff.ReturnPlan = .{
+    const activation_bytes = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{
+        .version = topology_protocol.native_return_cutover_version,
+        .incarnation = incarnation,
+        .member_count = 3,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    defer a.free(activation_bytes);
+    const evidence = @import("../consensus_proof_fixture.zig");
+    const application = try identity.routed(metadata_group, incarnation, table_id, "docs");
+    if (after_repair) {
+        try store.applyStandaloneCommand(metadata_group, .{ .activate_topology_protocol = activation_bytes });
+        const genesis = (try store.quepaxaPlacementGenesis(a, metadata_group, group)) orelse return error.InvalidInitialPlacement;
+        defer genesis.deinit();
+        var members: [3]initial_placement.Genesis.Member = undefined;
+        for (source_voters, &members) |node, *member| {
+            const physical = roots[node - 1];
+            member.* = .{ .node_id = node, .store_id = node + 100, .root_incarnation = physical.root_incarnation, .root_public_key = physical.public_key };
+            for ([_]bool{ false, true }) |hybrid| {
+                const bytes = try evidence.enrollment(a, incarnation, node, member.store_id, physical, hybrid);
+                defer a.free(bytes);
+                try store.applyStandaloneCommand(metadata_group, .{ .apply_store_root_enrollment = bytes });
+            }
+        }
+        const repair: successor_plan.Plan = .{
+            .metadata_group = metadata_group,
+            .metadata_incarnation = incarnation,
+            .table_id = table_id,
+            .group = group,
+            .application = application,
+            .predecessor_epoch = 1,
+            .predecessor = genesis.value.members,
+            .successor = &members,
+        };
+        const reserved = try std.json.Stringify.valueAlloc(a, repair, .{});
+        defer a.free(reserved);
+        try store.applyStandaloneCommand(metadata_group, .{ .reserve_quepaxa_successor = reserved });
+        const parent = try successor_plan.ReadyCut.init(repair, .{ .index = 11, .hash = @splat(8) });
+        const source: native_return_cutover.Source = .{
+            .metadata_group = metadata_group,
+            .metadata_incarnation = incarnation,
+            .table_id = table_id,
+            .group = group,
+            .epoch = 2,
+            .application = application,
+            .voters = &source_voters,
+            .protected_native = true,
+        };
+        const serving: successor_plan.Serving = .{ .plan = repair, .ready = parent };
+        try std.testing.expect(repair.matchesSuccessor(try source.assignment(genesis.value, serving, &target_voters, null)));
+        _ = try source.assignment(genesis.value, serving, &target_voters, parent.cut);
+        try std.testing.expectError(error.InvalidNativeReturnCutover, source.assignment(genesis.value, null, &target_voters, null));
+        try std.testing.expectError(error.InvalidNativeReturnCutover, source.assignment(genesis.value, serving, &.{ 3, 4, 5 }, null));
+        try std.testing.expectError(error.InvalidNativeReturnCutover, source.assignment(genesis.value, serving, &.{ 4, 5, 7 }, null));
+        try std.testing.expectError(error.InvalidNativeReturnCutover, source.assignment(genesis.value, serving, &target_voters, .{ .index = 10, .hash = parent.cut.hash }));
+        try std.testing.expectError(error.InvalidNativeReturnCutover, source.assignment(genesis.value, serving, &target_voters, .{ .index = 11, .hash = @splat(9) }));
+        var unsupported = source;
+        unsupported.protected_native = false;
+        try std.testing.expectError(error.InvalidNativeReturnCutover, unsupported.assignment(genesis.value, serving, &target_voters, null));
+
+        var approvals: [3]successor_plan.ReadyReceipt = undefined;
+        for (members, &approvals) |member, *approval| {
+            const physical = roots[member.node_id - 1];
+            approval.* = try successor_plan.ReadyReceipt.sign(parent, member, physical, &try evidence.signer(physical));
+        }
+        const proof = try std.json.Stringify.valueAlloc(a, successor_plan.Readiness{ .ready = parent, .receipts = &approvals }, .{});
+        defer a.free(proof);
+        try store.applyStandaloneCommand(metadata_group, .{ .record_quepaxa_successor_readiness = proof });
+        const activated = try std.json.Stringify.valueAlloc(a, parent, .{});
+        defer a.free(activated);
+        try store.applyStandaloneCommand(metadata_group, .{ .activate_quepaxa_successor = activated });
+        try std.testing.expectEqualDeep(parent, (try store.quepaxaSuccessorActiveCut(metadata_group, group, 1)).?);
+    }
+
+    var plan: handoff.ReturnPlan = .{
         .migration = 1,
         .source_group = group,
-        .source_epoch = 1,
-        .source_application = try identity.routed(metadata_group, incarnation, table_id, "docs"),
+        .source_epoch = if (after_repair) 2 else 1,
+        .image_source = if (protected) source_voters[0] else null,
+        .identified_rows = protected,
+        .protected_native = protected,
+        .source_application = application,
         .source_incarnation = incarnation,
         .cut = 17,
         .prefix_hash = @splat(3),
@@ -73348,6 +73695,7 @@ test "native Raft return cutover atomically replaces placement and survives a sn
         .snapshot_sha256 = @splat(4),
         .receipts_sha256 = @splat(5),
     };
+    if (protected) plan.capture_pin = try plan.captureAuthenticator(@splat(8));
     const digest = try plan.digest();
     const scope: readiness.Scope = .{
         .metadata_group = metadata_group,
@@ -73356,9 +73704,8 @@ test "native Raft return cutover atomically replaces placement and survives a sn
         .target_group = group,
         .plan_digest = digest,
     };
-    const evidence = @import("../consensus_proof_fixture.zig");
     var ready: [3]readiness.Receipt = undefined;
-    for (target_voters, roots[3..], &ready) |node, physical, *receipt| {
+    for (target_voters, roots[3..6], &ready) |node, physical, *receipt| {
         receipt.* = try readiness.Receipt.sign(scope, .{
             .node_id = node,
             .store_id = node + 100,
@@ -73366,13 +73713,6 @@ test "native Raft return cutover atomically replaces placement and survives a sn
             .public_key = physical.public_key,
         }, physical, &try evidence.signer(physical));
     }
-    const activation_bytes = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{
-        .version = topology_protocol.native_return_cutover_version,
-        .incarnation = incarnation,
-        .member_count = 3,
-        .membership_fingerprint = @splat(7),
-    }, .{});
-    defer a.free(activation_bytes);
     const T = struct {
         fn apply(owner: *ApplyStore, index: u64, command: native_return_cutover.Command) !void {
             const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
@@ -73391,7 +73731,8 @@ test "native Raft return cutover atomically replaces placement and survives a sn
                 try std.testing.expectEqual(node, intent.record.local_node_id);
                 try std.testing.expectEqual(mode, intent.record.bootstrap_mode);
                 try std.testing.expectEqual(expected_digest, intent.record.native_return_plan);
-                try std.testing.expectEqual(@as(u64, 1), intent.record.metadata_version);
+                const version: u64 = if (after_repair and mode == .quepaxa_genesis) (if (node == 7) 2 else 3) else 1;
+                try std.testing.expectEqual(version, intent.record.metadata_version);
             }
             try std.testing.expectEqual(expected_digest, try owner.nativeReturnCutoverDigest(metadata_group, group));
         }
@@ -73399,42 +73740,268 @@ test "native Raft return cutover atomically replaces placement and survives a sn
     const command: native_return_cutover.Command = .{ .plan = plan, .scope = scope, .ready = &ready };
     try T.apply(&store, 1, command);
     try T.expectPlacement(&store, &source_voters, .quepaxa_genesis, null);
-    try store.applyStandaloneCommand(metadata_group, .{ .activate_topology_protocol = activation_bytes });
+    if (!after_repair) try store.applyStandaloneCommand(metadata_group, .{ .activate_topology_protocol = activation_bytes });
     try T.apply(&store, 2, command);
     try T.expectPlacement(&store, &source_voters, .quepaxa_genesis, null);
-    for (target_voters, roots[3..]) |node, physical| {
+    const reserve: native_return_cutover.Command = .{ .action = .reserve, .plan = plan, .scope = scope };
+    for (target_voters, roots[3..6]) |node, physical| {
         for ([_]bool{ false, true }) |hybrid| {
+            if (protected and hybrid and node == target_voters[2]) {
+                // The final target is still classical-only. Refusal must not
+                // leave behind a ticket that blocks a repair or later retry.
+                const attempt = try std.json.Stringify.valueAlloc(a, reserve, .{});
+                defer a.free(attempt);
+                try store.applyStandaloneCommand(metadata_group, .{ .apply_native_return_cutover = attempt });
+                try std.testing.expect(!try store.hasPendingQuePaxaSuccessor(metadata_group, group));
+            }
             const bytes = try evidence.enrollment(a, incarnation, node, node + 100, physical, hybrid);
             defer a.free(bytes);
             try store.applyStandaloneCommand(metadata_group, .{ .apply_store_root_enrollment = bytes });
         }
     }
+    const offset: u64 = if (protected) 3 else 0;
+    if (protected) {
+        // Valid signed target receipts alone cannot replace the reservation.
+        try T.apply(&store, 3, command);
+        try T.expectPlacement(&store, &source_voters, .quepaxa_genesis, null);
+        const before = try store.snapshotBuilder().buildSnapshot(a, metadata_group);
+        defer a.free(before);
+        const id = try native_return_cutover.reservationDigest(plan, table_id, metadata_group);
+        var earlier = reserve;
+        earlier.plan.cut -= 1;
+        earlier.plan.prefix_hash = @splat(6);
+        earlier.plan.capture_pin = try earlier.plan.captureAuthenticator(@splat(8));
+        earlier.scope.plan_digest = try earlier.plan.digest();
+        try std.testing.expectEqualDeep(id, try native_return_cutover.reservationDigest(earlier.plan, table_id, metadata_group));
+
+        const encoded = try std.json.Stringify.valueAlloc(a, reserve, .{});
+        defer a.free(encoded);
+        try expectReturnTargetPreflight(&store, command, encoded);
+        var predecessor: [3]initial_placement.Genesis.Member = undefined;
+        for (source_voters, &predecessor) |node, *member| {
+            const physical = roots[node - 1];
+            member.* = .{ .node_id = node, .store_id = node + 100, .root_incarnation = physical.root_incarnation, .root_public_key = physical.public_key };
+        }
+        var replacement = predecessor;
+        replacement[2] = .{ .node_id = 4, .store_id = 104, .root_incarnation = roots[3].root_incarnation, .root_public_key = roots[3].public_key };
+        const competing = try std.json.Stringify.valueAlloc(a, successor_plan.Plan{
+            .metadata_group = metadata_group,
+            .metadata_incarnation = incarnation,
+            .table_id = table_id,
+            .group = group,
+            .application = application,
+            .predecessor_epoch = plan.source_epoch,
+            .predecessor = &predecessor,
+            .successor = &replacement,
+        }, .{});
+        defer a.free(competing);
+        const Ineligible = enum { repair, transition, restoring, retired };
+        for (std.enums.values(Ineligible)) |reason| {
+            var txn = try store.store.beginWriteTxn();
+            defer txn.abort();
+            var key: [256]u8 = undefined;
+            switch (reason) {
+                .repair => {
+                    try store.reserveQuePaxaSuccessorTxn(&txn, metadata_group, competing);
+                    try std.testing.expect(try ApplyStore.stagingGet(&txn, try quepaxaSuccessorPlanKey(&key, metadata_group, group, plan.source_epoch)) != null);
+                },
+                .transition => try store.updateTableTransitionFenceTxn(&txn, metadata_group, table_id, false, true),
+                .restoring => try txn.put(try restore_staging.identityKey(&key, metadata_group, .old_table, table_id), "replacing"),
+                .retired => try txn.delete(try tableKeyForGroup(&key, metadata_group, table_id)),
+            }
+            try store.applyNativeReturnCutoverTxn(&txn, metadata_group, encoded);
+            try std.testing.expect(try ApplyStore.stagingGet(&txn, try nativeReturnReservationKey(&key, metadata_group, group)) == null);
+        }
+
+        try T.apply(&store, 4, earlier);
+        try T.apply(&store, 5, reserve);
+        try std.testing.expectEqualDeep(id, (try store.nativeReturnReservationDigest(metadata_group, group, plan.source_epoch)).?);
+        try std.testing.expect(try store.nativeReturnReservationDigest(metadata_group, group, plan.source_epoch + 1) == null);
+        try std.testing.expect(try store.hasPendingQuePaxaSuccessor(metadata_group, group));
+        try std.testing.expect(try store.tableHasPendingQuePaxaSuccessor(metadata_group, table_id));
+        try store.applyStandaloneCommand(metadata_group, .{ .reserve_quepaxa_successor = competing });
+        try std.testing.expect(try store.getQuePaxaSuccessorPlan(a, metadata_group, group, plan.source_epoch) == null);
+        try T.expectPlacement(&store, &source_voters, .quepaxa_genesis, null);
+
+        // A fresh capture of the same topology is safe. A different return
+        // cannot supersede even a reservation left by an interrupted owner.
+        var other = reserve;
+        other.plan.migration += 1;
+        other.plan.capture_pin = try other.plan.captureAuthenticator(@splat(8));
+        other.scope.plan_digest = try other.plan.digest();
+        const unrelated = try std.json.Stringify.valueAlloc(a, other, .{});
+        defer a.free(unrelated);
+        const publish = try std.json.Stringify.valueAlloc(a, command, .{});
+        defer a.free(publish);
+        {
+            var txn = try store.store.beginWriteTxn();
+            defer txn.abort();
+            var key: [192]u8 = undefined;
+            try txn.put(try nativeReturnReservationKey(&key, metadata_group, group), unrelated);
+            try store.applyNativeReturnCutoverTxn(&txn, metadata_group, encoded);
+            try store.applyNativeReturnCutoverTxn(&txn, metadata_group, publish);
+            try std.testing.expect(try ApplyStore.stagingGet(&txn, try nativeReturnCutoverKey(&key, metadata_group, group)) == null);
+        }
+
+        const pending_snapshot = try store.snapshotBuilder().buildSnapshot(a, metadata_group);
+        defer a.free(pending_snapshot);
+        const pending_rows = try decodeMetadataSnapshotRows(false, a, pending_snapshot);
+        defer a.free(pending_rows);
+        var key: [192]u8 = undefined;
+        const receipt_key = try nativeReturnReservationKey(&key, metadata_group, group);
+        for (pending_rows) |*row| {
+            if (!std.mem.eql(u8, row.key, receipt_key)) continue;
+            const saved = row.value;
+            row.value = publish;
+            try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, metadata_group, pending_rows));
+            row.value = saved;
+            break;
+        } else return error.MissingReturnReservation;
+
+        const resumed_root = try std.fmt.allocPrint(a, "{s}-pending", .{root});
+        defer a.free(resumed_root);
+        var resumed = try ApplyStore.init(a, .{ .root_dir = resumed_root });
+        defer resumed.deinit();
+        try ApplyStore.installSnapshotFromRaft(&resumed, a, metadata_group, 5, pending_snapshot);
+        try std.testing.expectError(error.InvalidMetadataSnapshot, ApplyStore.installSnapshotFromRaft(&resumed, a, metadata_group, 6, before));
+        try std.testing.expectEqualDeep(id, (try resumed.nativeReturnReservationDigest(metadata_group, group, plan.source_epoch)).?);
+        try T.apply(&resumed, 6, reserve);
+        try T.expectPlacement(&resumed, &source_voters, .quepaxa_genesis, null);
+        // A drain after reservation blocks both the seal and publication,
+        // retaining the ticket across retries. Clearing it on a stopped disk
+        // must suffice: a staged Raft voter cannot report live yet.
+        const target = (try resumed.readStore(a, metadata_group, ready[0].store_id, false)).?;
+        defer metadata_table_manager.freeStore(a, target);
+        for ([_]bool{ true, false }) |draining| {
+            var changed = target;
+            changed.live = false;
+            changed.drain_requested = draining;
+            {
+                var txn = try resumed.store.beginWriteTxn();
+                errdefer txn.abort();
+                _ = try resumed.writeStoreComponentsTxn(&txn, metadata_group, changed.store_id, changed, false, null, null);
+                try txn.commit();
+            }
+            if (draining) {
+                try std.testing.expect(try resumed.nativeReturnReservationDigest(metadata_group, group, plan.source_epoch) == null);
+                try resumed.applyStandaloneCommand(metadata_group, .{ .apply_native_return_cutover = publish });
+                try std.testing.expect(try resumed.hasPendingQuePaxaSuccessor(metadata_group, group));
+                try T.expectPlacement(&resumed, &source_voters, .quepaxa_genesis, null);
+            }
+        }
+        try expectReturnIdentityAfterRestart(&resumed, metadata_group, group, after_repair);
+        try std.testing.expectEqualDeep(id, (try resumed.nativeReturnReservationDigest(metadata_group, group, plan.source_epoch)).?);
+        try T.apply(&resumed, 7, command);
+        try T.expectPlacement(&resumed, &target_voters, .native_raft_return, digest);
+        try std.testing.expect(!try resumed.hasPendingQuePaxaSuccessor(metadata_group, group));
+        try std.testing.expect(try resumed.nativeReturnReservationDigest(metadata_group, group, plan.source_epoch) == null);
+        try std.testing.expectError(error.InvalidMetadataSnapshot, ApplyStore.installSnapshotFromRaft(&resumed, a, metadata_group, 8, pending_snapshot));
+        const published = try resumed.snapshotBuilder().buildSnapshot(a, metadata_group);
+        defer a.free(published);
+        const published_rows = try decodeMetadataSnapshotRows(false, a, published);
+        defer a.free(published_rows);
+        const retained = try decodeMetadataSnapshotRows(true, a, pending_snapshot);
+        defer freeMetadataSnapshotRows(a, retained);
+        try checkSnapshotEnrollmentRows(a, metadata_group, retained, published_rows);
+    } else {
+        try std.testing.expectError(error.InvalidNativeReturnCutover, reserve.validate());
+        const historical = try std.json.Stringify.valueAlloc(a, command, .{});
+        defer a.free(historical);
+        try std.testing.expect(std.mem.indexOf(u8, historical, "\"action\"") == null);
+    }
     ready[0].proof.signature[0] ^= 1;
-    try T.apply(&store, 3, command);
+    try T.apply(&store, 3 + offset, command);
     try T.expectPlacement(&store, &source_voters, .quepaxa_genesis, null);
     ready[0].proof.signature[0] ^= 1;
     const first = ready[0];
     ready[0].proof.mldsa87[0] = '!';
-    try T.apply(&store, 4, command);
+    try T.apply(&store, 4 + offset, command);
     try T.expectPlacement(&store, &source_voters, .quepaxa_genesis, null);
     ready[0] = first;
-    try T.apply(&store, 5, command);
+    if (after_repair) {
+        // The same valid destination signatures cannot replace a missing
+        // activation, a conflicting reservation, or a changed source fence.
+        const encoded = try std.json.Stringify.valueAlloc(a, command, .{});
+        defer a.free(encoded);
+        const Conflict = enum { inactive, unsigned, reserved, stale_source, reused_target };
+        for (std.enums.values(Conflict)) |conflict| {
+            var txn = try store.store.beginWriteTxn();
+            defer txn.abort();
+            var key: [192]u8 = undefined;
+            switch (conflict) {
+                .inactive => try txn.delete(try quepaxaSuccessorActiveKey(&key, metadata_group, group, 1)),
+                .unsigned => try txn.delete(try quepaxaSuccessorReadyKey(&key, metadata_group, group, 1)),
+                .reserved => try txn.put(try quepaxaSuccessorPlanKey(&key, metadata_group, group, 2), "pending"),
+                .stale_source => try store.writePlacementVersionFenceTxn(&txn, metadata_group, group, source_voters[0], 9),
+                .reused_target => try store.writePlacementVersionFenceTxn(&txn, metadata_group, group, target_voters[0], 1),
+            }
+            try store.applyNativeReturnCutoverTxn(&txn, metadata_group, encoded);
+            try std.testing.expect(try ApplyStore.stagingGet(&txn, try nativeReturnCutoverKey(&key, metadata_group, group)) == null);
+        }
+        try T.expectPlacement(&store, &source_voters, .quepaxa_genesis, null);
+    }
+    try T.apply(&store, 5 + offset, command);
     try T.expectPlacement(&store, &target_voters, .native_raft_return, digest);
-    try T.apply(&store, 6, command);
+    try T.apply(&store, 6 + offset, command);
     try T.expectPlacement(&store, &target_voters, .native_raft_return, digest);
     const previous_source = try store.quepaxaReplicaAdmissionJson(a, metadata_group, .{ .group_id = group, .node_id = 1, .store_id = 101 });
     defer a.free(previous_source);
     try std.testing.expectEqualStrings("null", previous_source);
+    const closed_identity = try store.quepaxaReplicaAdmissionJson(a, metadata_group, .{
+        .group_id = group,
+        .node_id = 1,
+        .store_id = 101,
+        .native_return_source = true,
+    });
+    defer a.free(closed_identity);
+    try std.testing.expectEqualStrings("null", closed_identity);
 
     const snapshot = try store.snapshotBuilder().buildSnapshot(a, metadata_group);
     defer a.free(snapshot);
+    if (after_repair) {
+        const rows = try decodeMetadataSnapshotRows(false, a, snapshot);
+        defer a.free(rows);
+        var key: [192]u8 = undefined;
+        const activation = try quepaxaSuccessorActiveKey(&key, metadata_group, group, 1);
+        var missing: std.ArrayList(docstore.KVPair) = .empty;
+        defer missing.deinit(a);
+        for (rows) |row| {
+            if (!std.mem.eql(u8, row.key, activation)) try missing.append(a, row);
+        }
+        try std.testing.expectEqual(rows.len - 1, missing.items.len);
+        try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, metadata_group, missing.items));
+
+        const retained = try quepaxaSuccessorReadyKey(&key, metadata_group, group, 1);
+        for (rows) |*row| {
+            if (!std.mem.eql(u8, row.key, retained)) continue;
+            const proof = try successor_plan.Readiness.decode(a, row.value);
+            defer proof.deinit();
+            const receipts = try a.dupe(successor_plan.ReadyReceipt, proof.value.receipts);
+            defer a.free(receipts);
+            receipts[0].proof.mldsa87[0] = '!';
+            const forged = try std.json.Stringify.valueAlloc(a, successor_plan.Readiness{ .ready = proof.value.ready, .receipts = receipts }, .{});
+            defer a.free(forged);
+            row.value = forged;
+            try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, metadata_group, rows));
+            break;
+        } else return error.MissingSuccessorReadiness;
+    }
     const target_root = try std.fmt.allocPrint(a, "{s}-snapshot", .{root});
     defer a.free(target_root);
     var restored = try ApplyStore.init(a, .{ .root_dir = target_root });
     defer restored.deinit();
-    try ApplyStore.installSnapshotFromRaft(&restored, a, metadata_group, 6, snapshot);
+    try ApplyStore.installSnapshotFromRaft(&restored, a, metadata_group, 6 + offset, snapshot);
     try T.expectPlacement(&restored, &target_voters, .native_raft_return, digest);
-    try T.apply(&restored, 7, command);
+    if (after_repair) {
+        const active = (try restored.quepaxaSuccessorActiveCut(metadata_group, group, 1)).?;
+        try std.testing.expectEqualDeep(active, (try restored.quepaxaSuccessorReadyCut(metadata_group, group, 1)).?);
+        const repaired = (try restored.getQuePaxaSuccessorPlan(a, metadata_group, group, 1)).?;
+        defer repaired.deinit();
+        try std.testing.expectEqual(original_voters[2], repaired.value.predecessor[2].node_id);
+        try std.testing.expectEqual(source_voters[2], repaired.value.successor[2].node_id);
+        try std.testing.expect(!try restored.hasPendingQuePaxaSuccessor(metadata_group, group));
+    }
+    try T.apply(&restored, 7 + offset, command);
     try T.expectPlacement(&restored, &target_voters, .native_raft_return, digest);
 }
 
@@ -77031,9 +77598,19 @@ fn checkSnapshotEnrollmentRows(alloc: std.mem.Allocator, group: u64, existing: [
     const sql_prefix = try sql_binding_auth.proofPrefix(&sql_buf, group);
     var settlement_buf: [128]u8 = undefined;
     const settlement_prefix = try native_settlement.prefix(&settlement_buf, group);
+    var return_buf: [192]u8 = undefined;
+    const return_prefix = try nativeReturnCutoverPrefixForGroup(&return_buf, group);
+    var pending_buf: [192]u8 = undefined;
+    const pending_prefix = try nativeReturnReservationPrefixForGroup(&pending_buf, group);
+    var has_pending_return = false;
     var selinux_buf: [96]u8 = undefined;
     const selinux_key = try system_catalog_storage.selinuxAuthorityKey(&selinux_buf, group);
     for (existing) |row| {
+        if (std.mem.startsWith(u8, row.key, return_prefix)) {
+            try pins.put(alloc, row.key, row.value);
+            has_pending_return = has_pending_return or std.mem.startsWith(u8, row.key, pending_prefix);
+            continue;
+        }
         if (fk_initial_retirement.isHistoryKey(row.key)) {
             const previous = fk_initial_retirement.Replica.decode(row.value) catch return error.InvalidMetadataSnapshot;
             if (previous.canceled) try pins.put(alloc, row.key, row.value);
@@ -77074,6 +77651,20 @@ fn checkSnapshotEnrollmentRows(alloc: std.mem.Allocator, group: u64, existing: [
         if (std.mem.eql(u8, row.key, activation_key)) {
             after_activation = row.value;
             continue;
+        }
+        // An incoming final receipt has already passed enrollment, signature
+        // and placement verification. Only the matching migration can consume
+        // a pending reservation. Same-key rows must remain byte-identical.
+        if (has_pending_return and std.mem.startsWith(u8, row.key, return_prefix) and
+            !std.mem.startsWith(u8, row.key, pending_prefix))
+        {
+            const shard = std.fmt.parseInt(u64, row.key[return_prefix.len..], 10) catch return error.InvalidMetadataSnapshot;
+            var key: [192]u8 = undefined;
+            if (pins.fetchRemove(try nativeReturnReservationKey(&key, group, shard))) |prior| {
+                const final = try native_return_cutover.Command.decode(alloc, row.value);
+                defer final.deinit();
+                if (!try final.value.completesReservation(alloc, prior.value)) return error.InvalidMetadataSnapshot;
+            }
         }
         if (pins.fetchRemove(row.key)) |prior| {
             if (std.mem.eql(u8, prior.value, row.value)) continue;
@@ -77402,6 +77993,86 @@ fn requireSnapshotConsensusProof(a: std.mem.Allocator, group: u64, values: *cons
     if (!enrolled.matchesClaim(consensusClaim(incarnation, member)) or !std.meta.eql(enrolled.pq_key_id.?, id)) return error.InvalidMetadataSnapshot;
 }
 
+/// Restore the same first activation consumed at publication. The successor
+/// scan below checks its signed quorum and each historical enrollment, even
+/// though the live placements now belong to Raft.
+fn snapshotReturnActivation(
+    a: std.mem.Allocator,
+    metadata_group: u64,
+    values: *const std.StringHashMapUnmanaged([]const u8),
+    command: native_return_cutover.Command,
+) !?ApplyStore.QuePaxaServingSuccessor {
+    if (command.plan.source_epoch == 1) return null;
+    const group = command.plan.source_group;
+    var key: [192]u8 = undefined;
+    if (values.contains(try quepaxaSuccessorHeadKey(&key, metadata_group, group)) or
+        !values.contains(try quepaxaSuccessorReadyKey(&key, metadata_group, group, 1)))
+        return error.InvalidMetadataSnapshot;
+    const raw = values.get(try quepaxaSuccessorActiveKey(&key, metadata_group, group, 1)) orelse return error.InvalidMetadataSnapshot;
+    const active = try decodeSuccessorSnapshotCut(a, raw);
+    const stored = values.get(try quepaxaSuccessorPlanKey(&key, metadata_group, group, 1)) orelse return error.InvalidMetadataSnapshot;
+    const parsed = successor_plan.Plan.decode(a, stored) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidMetadataSnapshot,
+    };
+    return .{ .ready = active, .parsed_plan = parsed };
+}
+
+fn nativeReturnLiveTable(
+    command: native_return_cutover.Command,
+    original: initial_placement.Genesis,
+    table: metadata.TableRecord,
+    range: metadata.RangeRecord,
+) bool {
+    const scope = command.scope;
+    const plan = command.plan;
+    if (range.table_id != scope.table_id or !initial_placement.eligible(table, range) or
+        table.desired_replica_count != plan.target_voters.len) return false;
+    if (plan.protected_native and (table.table_id != scope.table_id or range.group_id != plan.source_group or
+        table.relational_retirement_json.len != 0 or table.storage_migration != null or
+        table.restore_backup_id.len != 0 or original.restore_reservation != null)) return false;
+    const identity = @import("../../replication/quepaxa_table_identity.zig");
+    return (identity.routed(scope.metadata_group, scope.metadata_incarnation, table.table_id, table.name) catch return false) == plan.source_application;
+}
+
+/// A pending return still owns the live QuePaxa placement. A finished
+/// return instead retains a receipt and can outlive the table.
+fn validateNativeReturnReservationSnapshot(
+    a: std.mem.Allocator,
+    values: *const std.StringHashMapUnmanaged([]const u8),
+    command: native_return_cutover.Command,
+    original: initial_placement.Genesis,
+    source: initial_placement.Genesis,
+) !void {
+    const catalog = command.scope.metadata_group;
+    const group = command.plan.source_group;
+    const table_id = command.scope.table_id;
+    const reader = successor_archive.indexed(values);
+    var key: [256]u8 = undefined;
+    if (!try ApplyStore.metadataIncarnationMatchesTxn(reader, catalog, command.scope.metadata_incarnation) or
+        values.contains(try nativeReturnCutoverKey(&key, catalog, group)) or
+        values.contains(try quepaxaSuccessorPlanKey(&key, catalog, group, command.plan.source_epoch)) or
+        values.contains(try fk_generation_publication.initialGroupKey(&key, catalog, group)) or
+        try restoreStagingReplacesTableTxn(reader, catalog, table_id)) return error.InvalidMetadataSnapshot;
+    if (values.get(try tableTransitionFenceKeyForGroup(&key, catalog, table_id))) |raw| {
+        if ((try decodeTableTransitionFence(raw)).active()) return error.InvalidMetadataSnapshot;
+    }
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const table = try decodeTableRecord(arena.allocator(), try reader.get(try tableKeyForGroup(&key, catalog, table_id)));
+    const range = try decodeRangeRecord(arena.allocator(), try reader.get(try rangeKeyForGroup(&key, catalog, group)));
+    if (!nativeReturnLiveTable(command, original, table, range)) return error.InvalidMetadataSnapshot;
+    for (source.members) |member| {
+        const raw = try reader.get(try placementKeyForGroup(&key, catalog, group, member.node_id));
+        const intent = try decodePlacementIntent(a, raw);
+        defer raft_reconciler.freeIntentOwned(a, intent);
+        const fence = try reader.get(try placementVersionKeyForGroup(&key, catalog, group, member.node_id));
+        if (fence.len != @sizeOf(u64) or std.mem.readInt(u64, fence[0..8], .little) != intent.record.metadata_version or
+            intent.record.local_node_id != member.node_id or intent.record.metadata_version == std.math.maxInt(u64))
+            return error.InvalidMetadataSnapshot;
+    }
+}
+
 fn validateQuePaxaPlacementSnapshot(
     a: std.mem.Allocator,
     metadata_group: u64,
@@ -77507,12 +78178,22 @@ fn validateQuePaxaPlacementSnapshot(
         const group = command.scope.target_group;
         const genesis = registry.get(group) orelse return error.InvalidMetadataSnapshot;
         var key_buf: [192]u8 = undefined;
-        if (!std.mem.eql(u8, row.key, try nativeReturnCutoverKey(&key_buf, metadata_group, group)) or
-            command.scope.metadata_group != metadata_group or genesis.value.fk_reservation != null or
-            genesis.value.table_id != command.scope.table_id or genesis.value.members.len != command.plan.source_voters.len)
+        const expected = switch (command.action) {
+            .reserve => try nativeReturnReservationKey(&key_buf, metadata_group, group),
+            .publish => try nativeReturnCutoverKey(&key_buf, metadata_group, group),
+        };
+        if (!std.mem.eql(u8, row.key, expected) or command.scope.metadata_group != metadata_group) return error.InvalidMetadataSnapshot;
+        const active = try snapshotReturnActivation(a, metadata_group, row_values, command);
+        defer if (active) |loaded| loaded.deinit();
+        const source = command.sourceAssignment(genesis.value, if (active) |loaded| loaded.serving() else null) catch
             return error.InvalidMetadataSnapshot;
-        for (genesis.value.members, command.plan.source_voters) |member, node_id| {
-            if (member.node_id != node_id) return error.InvalidMetadataSnapshot;
+        if (command.action == .reserve) {
+            validateNativeReturnReservationSnapshot(a, row_values, command, genesis.value, source) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidMetadataSnapshot,
+            };
+            cutover.deinit();
+            continue;
         }
         // Historical enrollments remain authoritative after placement moves.
         const enrolled = try a.alloc(native_return_cutover.readiness.Destination, command.plan.target_voters.len);
@@ -77523,6 +78204,7 @@ fn validateQuePaxaPlacementSnapshot(
             if (identity.node_id != node_id or !std.mem.eql(u8, &identity.metadata_incarnation, &command.scope.metadata_incarnation)) return error.InvalidMetadataSnapshot;
             destination.* = .{ .node_id = node_id, .store_id = identity.store_id, .root_incarnation = identity.root_incarnation, .public_key = identity.public_key, .pq_key_id = identity.pq_key_id };
         }
+        command.requireFreshDestinations(genesis.value, source, enrolled) catch return error.InvalidMetadataSnapshot;
         native_return_cutover.readiness.verifyAll(command.plan, command.scope, enrolled, command.ready) catch return error.InvalidMetadataSnapshot;
         try cutovers.putNoClobber(a, group, cutover);
     }
@@ -77606,9 +78288,15 @@ fn validateQuePaxaPlacementSnapshot(
         const plan = parsed.value;
         const genesis = registry.get(plan.group) orelse return error.InvalidMetadataSnapshot;
         var key: [192]u8 = undefined;
-        if (plan.metadata_group != metadata_group or cutovers.contains(plan.group) or
+        if (plan.metadata_group != metadata_group or
             !std.mem.eql(u8, row.key, try quepaxaSuccessorPlanKey(&key, metadata_group, plan.group, plan.predecessor_epoch)))
             return error.InvalidMetadataSnapshot;
+        if (cutovers.get(plan.group)) |cutover| {
+            // The only admissible plan is the completed repair verified by
+            // snapshotReturnActivation. Even an unready next plan conflicts.
+            if (cutover.value.plan.source_epoch != 2 or plan.predecessor_epoch != 1)
+                return error.InvalidMetadataSnapshot;
+        }
         if (!std.meta.eql(plan.fk_reservation, genesis.value.fk_reservation) or
             !std.meta.eql(plan.assignment(plan.successor).restore_reservation, genesis.value.restore_reservation)) return error.InvalidMetadataSnapshot;
         if (plan.restore_origin != null and plan.predecessor_epoch == 1) {
@@ -77690,6 +78378,12 @@ fn validateQuePaxaPlacementSnapshot(
             const command = cutover.value;
             const slot = std.mem.indexOfScalar(u64, command.plan.target_voters, record.local_node_id) orelse return error.InvalidMetadataSnapshot;
             const destination = command.destination(record.local_node_id) orelse return error.InvalidMetadataSnapshot;
+            if (command.plan.source_epoch == 2) {
+                const fence = row_values.get(try placementVersionKeyForGroup(&key_buf, metadata_group, group, record.local_node_id)) orelse
+                    return error.InvalidMetadataSnapshot;
+                if (fence.len != @sizeOf(u64) or std.mem.readInt(u64, fence[0..8], .little) != record.metadata_version)
+                    return error.InvalidMetadataSnapshot;
+            }
             if (record.bootstrap_mode != .native_raft_return or record.replica_id != slot + 1 or
                 record.metadata_version == 0 or placement.store_id != destination.store_id or
                 placement.learner_node_ids.len != 0 or placement.serving_state != .serving or
@@ -83052,6 +83746,16 @@ fn nativeReturnCutoverPrefixForGroup(buf: []u8, metadata_group: u64) ![]const u8
 
 fn nativeReturnCutoverKey(buf: []u8, metadata_group: u64, group: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_return_cutover:{d}:{d}", .{ metadata_group, group });
+}
+
+// Share the cutover snapshot projection and invalidation mask. The disjoint
+// key keeps staged QuePaxa voters live until the terminal receipt commits.
+fn nativeReturnReservationPrefixForGroup(buf: []u8, metadata_group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_return_cutover:{d}:pending:", .{metadata_group});
+}
+
+fn nativeReturnReservationKey(buf: []u8, metadata_group: u64, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_return_cutover:{d}:pending:{d}", .{ metadata_group, group });
 }
 
 fn quepaxaSuccessorPlanPrefixForGroup(buf: []u8, metadata_group: u64) ![]const u8 {

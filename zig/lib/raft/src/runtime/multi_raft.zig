@@ -1664,10 +1664,7 @@ pub const MultiRaft = struct {
                     };
                     if (pending.kind == .snapshot) {
                         const completed = &self.snapshot_publish.?.success;
-                        try grp.compactAppliedLogTo(completed.compact_index);
-                        self.metrics.snapshot_compaction_completions += 1;
-                        self.metrics.snapshot_compaction_bytes += @intCast(completed.payload.len());
-                        self.metrics.snapshot_compaction_build_ns += completed.build_ns;
+                        try self.finishSnapshotCompaction(grp, completed);
                     }
                     const entry = self.pending_persistence.fetchRemove(group_id).?;
                     var completed = entry.value;
@@ -2645,12 +2642,22 @@ pub const MultiRaft = struct {
                     try self.deferSnapshotPublication(result, err);
                     return;
                 };
-                try grp.compactAppliedLogTo(completed.compact_index);
-                self.metrics.snapshot_compaction_completions += 1;
-                self.metrics.snapshot_compaction_bytes += @intCast(completed.payload.len());
-                self.metrics.snapshot_compaction_build_ns += completed.build_ns;
+                try self.finishSnapshotCompaction(grp, completed);
                 self.clearSnapshotPublish(result);
             },
+        }
+    }
+
+    fn finishSnapshotCompaction(self: *MultiRaft, grp: *group_mod.Group, completed: *const @FieldType(SnapshotBuildResult, "success")) !void {
+        try grp.compactAppliedLogTo(completed.compact_index);
+        self.metrics.snapshot_compaction_completions += 1;
+        self.metrics.snapshot_compaction_bytes += @intCast(completed.payload.len());
+        self.metrics.snapshot_compaction_build_ns += completed.build_ns;
+        // The checkpoint is already committed. Failed cleanup must never
+        // retry publication or turn an accepted log cut into an apply error.
+        if (self.hooks.state_machine) |machine| {
+            machine.snapshotCompacted(completed.group_id, completed.compact_index, completed.metadata.index) catch |err|
+                std.log.warn("raft snapshot history cleanup deferred group_id={d} compact_index={d} error={s}", .{ completed.group_id, completed.compact_index, @errorName(err) });
         }
     }
 

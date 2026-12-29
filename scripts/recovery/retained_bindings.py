@@ -42,10 +42,13 @@ from .key_dependency import (
     RAFT_DIRECTORY_FORMATS,
     RAFT_DIRECTORY_ROLES,
     RAFT_SNAPSHOT_OWNER,
+    RAFT_TRANSFER_CUT,
     RAFT_TRANSFER_FIELDS,
+    RAFT_TRANSFER_FORMAT,
     native_return_dependencies,
     quepaxa_package_digest,
     raft_return_binding,
+    raft_transfer_dependencies,
     raft_transfer_roles,
     raft_wrapper_cipher_fields,
     restore_spool_slot,
@@ -206,6 +209,15 @@ def match_native_return_bundle(item, receipt):
         or receipt.get("format") != NATIVE_RETURN_BUNDLE_FORMAT
     ):
         raise ValueError("native return differs from approved inventory")
+
+
+def match_raft_transfer(item, receipt):
+    """Match both independent digests and the approved cut, without a WAL owner."""
+    raft_transfer_dependencies(receipt)
+    if receipt["expected_sha256"] != item["sha256"] or any(
+        item[field] != receipt[field] for field in RAFT_TRANSFER_CUT
+    ):
+        raise ValueError("standalone Raft transfer differs from inventory")
 
 
 def match_raft_snapshot(item, receipt):
@@ -505,6 +517,9 @@ def local_copy_bindings(copy):
         fields = tuple(copy[field] for field in RETURN_FIELDS)
         files, transfer = copy["files"], copy["transfer"]
         yield copy["expected_sha256"], (fmt, fields, files, transfer)
+        if "source_seals_sha256" in copy:
+            controls = files["return.json"]["sha256"]
+            yield (fmt, "controls", controls), copy["source_seals_sha256"]
         # The transfer precedes the terminal seal by one log entry.
         yield receipt_binding(
             copy["plan_sha256"],
@@ -525,7 +540,7 @@ def local_copy_bindings(copy):
             ),
         )
         return
-    if fmt == "raft_snapshot":
+    if fmt in ("raft_snapshot", RAFT_TRANSFER_FORMAT):
         # An offline voter can retain a different cut. A fleet cannot
         # clear a transfer key if any such inventory checked only WALs.
         yield ("raft_snapshot_transfer_coverage",), "transfer_scope" in copy
@@ -535,7 +550,11 @@ def local_copy_bindings(copy):
             # The logical digest covers the cut, witness and transfer
             # bytes before voter-specific WAL encryption. The transfer
             # authenticates its group and scope, independent of the node.
-            group = RAFT_SNAPSHOT_OWNER.fullmatch(copy["owner"])[2]
+            group = (
+                str(copy["group"])
+                if fmt == RAFT_TRANSFER_FORMAT
+                else RAFT_SNAPSHOT_OWNER.fullmatch(copy["owner"])[2]
+            )
             yield (
                 ("raft_snapshot_transfer", copy["digest"]),
                 (group, copy["index"], copy["term"], transfer, binding),
@@ -562,6 +581,18 @@ def local_copy_bindings(copy):
             # authenticated transfer bytes. Compare exact roles and counts,
             # even if the same suites are present under different keys.
             if "transfer_dependencies" in copy:
+                # A new checkpoint at the same cut may have fresh encrypted
+                # bytes. Mirrors of a single materialization must agree.
+                yield (
+                    (
+                        "raft_transfer_materialization",
+                        copy["transfer_scope"],
+                        group,
+                        copy["index"],
+                        copy["transfer_materialization"],
+                    ),
+                    (copy["term"], copy["digest"]),
+                )
                 yield (
                     ("raft_transfer_dependencies", copy["digest"]),
                     (
@@ -574,6 +605,20 @@ def local_copy_bindings(copy):
                     ("raft_transfer_ciphers", copy["digest"]),
                     copy["transfer_ciphers"],
                 )
+        if fmt == RAFT_TRANSFER_FORMAT:
+            yield (
+                copy["expected_sha256"],
+                (
+                    fmt,
+                    group,
+                    copy["index"],
+                    copy["term"],
+                    copy["digest"],
+                    copy["size_bytes"],
+                    transfer,
+                ),
+            )
+            return
         identity = (
             fmt,
             copy["owner"],

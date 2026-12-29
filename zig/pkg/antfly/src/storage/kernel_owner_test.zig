@@ -4395,6 +4395,27 @@ test "opaque data raft committed entry point reads retain exact term bytes and b
     try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_data_apply_store_projection(store.handle, &.{ .kind = .committed_normal_entry, .group_id = 81, .after_sequence = 8, .through_sequence = 3, .max_bytes = 1024, .max_entries = 1 }, &response));
     try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_data_apply_store_projection(store.handle, &.{ .kind = .committed_normal_entry, .group_id = 81, .after_sequence = 8, .through_sequence = 3, .max_bytes = 1024, .expected = .{ .last_entry_index = 8 } }, &response));
     try std.testing.expect(response.ptr == null and response.len == 0);
+
+    // A prepared pin and unrelated checkpoint modes cannot authorize cleanup.
+    const builder = store.snapshotBuilderWithHistory(.prune);
+    const pin = (try builder.prepareSnapshot(81, 10)).?;
+    pin.cancel();
+    pin.deinit();
+    try store.snapshotBuilderWithHistory(.retain).snapshotCompacted(81, 10, 10);
+    try store.snapshotBuilderWithHistory(.quepaxa).snapshotCompacted(81, 10, 10);
+    try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_data_apply_store_projection(store.handle, &.{ .version = abi.abi_version - 1, .kind = .compact_snapshot_history, .group_id = 81, .after_sequence = 8, .through_sequence = 10 }, &response));
+    try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_data_apply_store_projection(store.handle, &.{ .kind = .compact_snapshot_history, .group_id = 81, .after_sequence = 10, .through_sequence = 8 }, &response));
+    try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_data_apply_store_projection(store.handle, &.{ .kind = .compact_snapshot_history, .group_id = 81, .after_sequence = 8, .through_sequence = 10, .max_entries = 1 }, &response));
+    try std.testing.expect(response.ptr == null and response.len == 0);
+    var retained = try store.committedNormalEntry(81, 3, 8, payload.len);
+    defer retained.deinit();
+    try std.testing.expectEqualSlices(u8, payload, retained.bytes());
+
+    try builder.snapshotCompacted(81, 8, 10);
+    try std.testing.expectError(error.NotFound, store.committedNormalEntry(81, 3, 8, payload.len));
+    var suffix = try store.committedNormalEntry(81, 4, 9, 1);
+    defer suffix.deinit();
+    try std.testing.expectEqual(0, suffix.bytes().len);
     try std.testing.expectEqual(before, (try store.latestBatch(81)).?);
 }
 
@@ -4433,6 +4454,7 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         .identity_range_id = 8181,
     };
     const marker = "protected-raft-snapshot-row";
+    const wire = @import("../replication/return_image.zig").Transfer;
     var released = false;
     const bytes = cut: {
         var donor_context: client.Context = .{};
@@ -4471,9 +4493,17 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         try std.testing.expect(!released);
         var artifact = try pinned.materializeFile(a);
         defer artifact.deinit(a);
-        break :cut try std.Io.Dir.cwd().readFileAlloc(io, artifact.path, a, .limited(artifact.size + 1));
+        const frame = try a.alloc(u8, try wire.size(artifact.size, artifact.application_manifest.len));
+        errdefer a.free(frame);
+        const body = try wire.payload(frame, artifact.application_manifest.len);
+        const file = try std.Io.Dir.cwd().openFile(io, artifact.path, .{});
+        defer file.close(io);
+        try std.testing.expectEqual(body.len, try file.readPositionalAll(io, body, 0));
+        try wire.finish(frame, artifact.application_manifest);
+        break :cut frame;
     };
     defer a.free(bytes);
+    const image = try wire.decode(bytes);
     try std.testing.expect(released);
     try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
     try tmp.dir.deleteFile(io, "donor.json");
@@ -4483,8 +4513,15 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         try target_context.ensure();
         defer target_context.deinit();
         try client.Context.configureRaftTableDirectoryKeys(target_context.handle, destination, recipient_key);
-        var target = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = destination, .context = target_context.handle }, recipient_key, transfer);
+        var target = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = destination, .context = target_context.handle, .native_source_delegate = true }, recipient_key, transfer);
         defer target.deinit();
+        // The pre-publication application gate has the independent Raft
+        // term. The install below consumes the same immutable pair again.
+        var input = std.Io.Reader.fixed(image.bytes);
+        try std.testing.expectError(error.InvalidSnapshot, target.verifyDirectoryCheckpoint(8181, 7, 1, image.len(), image.manifest, &input));
+        input = .fixed(image.bytes);
+        try target.verifyDirectoryCheckpoint(8181, 7, 2, image.len(), image.manifest, &input);
+        try std.testing.expectEqual(0, input.bufferedLen());
         var request: abi.SnapshotPrepareRequest = .{
             .path = .fromSlice(target_path),
             .table_name = table.table_name,
@@ -4509,12 +4546,25 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         try std.testing.expect(rejected == null);
         try std.testing.expect((try target.latestBatch(8181)) == null);
         request.replicated_leann = 0;
-        bytes[bytes.len / 2] ^= 1;
+        request.encoded_snapshot = .fromSlice(image.bytes);
+        try std.testing.expectEqual(abi.Status.invalid_snapshot, abi.antfly_storage_snapshot_prepare(&request, &rejected));
+        try std.testing.expect(rejected == null);
+        request.encoded_snapshot = .fromSlice(bytes);
+        const payload_start = bytes.len - image.bytes.len;
+        bytes[payload_start - 1] ^= 1;
+        input = .fixed(image.bytes);
+        try std.testing.expectError(error.CorruptInput, target.verifyDirectoryCheckpoint(8181, 7, 2, image.len(), image.manifest, &input));
+        try std.testing.expect(abi.antfly_storage_snapshot_prepare(&request, &rejected) != .ok);
+        try std.testing.expect(rejected == null);
+        try std.testing.expect((try target.latestBatch(8181)) == null);
+        bytes[payload_start - 1] ^= 1;
+        const body_offset = payload_start + image.bytes.len / 2;
+        bytes[body_offset] ^= 1;
         try std.testing.expectEqual(abi.Status.invalid_encrypted_backup, abi.antfly_storage_snapshot_prepare(&request, &rejected));
         try std.testing.expect(rejected == null);
         try std.testing.expect((try target.latestBatch(8181)) == null);
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target_path, .{}));
-        bytes[bytes.len / 2] ^= 1;
+        bytes[body_offset] ^= 1;
         var snapshot = try client.Snapshot.prepare(request);
         defer snapshot.deinit();
         try snapshot.promote();

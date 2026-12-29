@@ -80,6 +80,12 @@ pub const Directory = struct {
         return writeArtifact(alloc, self.io, self.path, id.index, id.term, source, self.keyring);
     }
 
+    /// Authenticate the exact staged stream before it can claim a durable name.
+    /// A failed verification owns only the private file, even on a retry.
+    pub fn publishVerified(self: Directory, alloc: std.mem.Allocator, id: SnapshotIdentity, source: anytype, application: anytype) !PayloadReceipt {
+        return (try stageArtifactImpl(alloc, self.io, self.path, id.index, id.term, source, self.keyring, true, application)).receipt;
+    }
+
     pub fn publishBytes(self: Directory, alloc: std.mem.Allocator, id: SnapshotIdentity, bytes: []const u8) !PayloadReceipt {
         return self.publish(alloc, id, SliceSource{ .bytes = bytes });
     }
@@ -88,54 +94,104 @@ pub const Directory = struct {
         return readPayload(alloc, self.io, self.path, id.index, id.term, self.keyring);
     }
 
-    /// Return the exact verified image in the single buffer Raft shares
-    /// with its sender. The largest additional allocation is one witness.
-    pub fn readReturnTransfer(self: Directory, alloc: std.mem.Allocator, expected: PayloadReceipt) ![]u8 {
+    /// The protected application witness crosses Raft with the body,
+    /// independently of whether this voter also encrypts its journal.
+    /// Read directly into the buffer Raft will share with the sender.
+    pub fn readDirectoryTransfer(self: Directory, alloc: std.mem.Allocator, expected: PayloadReceipt) ![]u8 {
         const wire = @import("../../replication/return_image.zig").Transfer;
-        const keys = self.keyring orelse return error.LsmDirectoryKeyRequired;
         const id = expected.identity;
         const path = try pathAlloc(alloc, self.path, id.index, id.term);
         defer alloc.free(path);
         const published = try Published.openFile(self.io, .cwd(), path, null, error.InvalidSnapshot);
         defer published.file.close(self.io);
-        var opened = try protected.Open.init(alloc, published.file, self.io, id.index, id.term, keys);
+        var opened = try OpenEnvelope.init(alloc, published.file, self.io, id, self.keyring);
         defer opened.deinit();
-        if (!std.meta.eql(expected, opened.h.receipt)) return error.SnapshotPayloadIdentityConflict;
-        const bytes = try alloc.alloc(u8, try wire.size(expected.payload_len, expected.manifest_len));
+        if (!std.meta.eql(expected, opened.receipt())) return error.SnapshotPayloadIdentityConflict;
+        const wire_size = try wire.size(expected.payload_len, expected.manifest_len);
+        // Clear envelopes do not authenticate the payload length. Check the
+        // bounded witness before allocating the potentially large body.
+        const witness = switch (opened) {
+            .clear => |envelope| try readOpenManifest(alloc, published.file, self.io, envelope),
+            .managed => null,
+        };
+        defer if (witness) |manifest| alloc.free(manifest);
+        const bytes = try alloc.alloc(u8, wire_size);
         errdefer {
             std.crypto.secureZero(u8, bytes);
             alloc.free(bytes);
         }
         const target = try wire.payload(bytes, @intCast(expected.manifest_len));
-        const manifest = try opened.body(alloc, target, UnboundedContext{});
-        defer alloc.free(manifest);
-        defer std.crypto.secureZero(u8, manifest);
-        try wire.finish(bytes, manifest);
+        switch (opened) {
+            .managed => |*encrypted| {
+                const manifest = try encrypted.body(alloc, target, UnboundedContext{});
+                defer alloc.free(manifest);
+                defer std.crypto.secureZero(u8, manifest);
+                try wire.finish(bytes, manifest);
+            },
+            .clear => |envelope| {
+                try readClearBody(published.file, self.io, envelope, witness.?, target);
+                try wire.finish(bytes, witness.?);
+            },
+        }
         try published.requireCurrent(self.io, .cwd());
         return bytes;
     }
 
-    /// Keep the file and outer envelope pinned while the application checks
-    /// the inner transfer. A partial read cannot qualify the checkpoint.
     pub fn verifyReturnCheckpoint(self: Directory, alloc: std.mem.Allocator, receipt: PayloadReceipt, group: u64, cut: u64, plan: [32]u8, application: anytype, expected_receipts: [32]u8) !void {
-        const keys = self.keyring orelse return error.LsmDirectoryKeyRequired;
-        const id = receipt.identity;
+        if (self.keyring == null) return error.LsmDirectoryKeyRequired;
+        const Check = struct {
+            app: @TypeOf(application),
+            group_id: u64,
+            boundary: u64,
+            approved: [32]u8,
+            rows: [32]u8,
+            pub fn verifyDirectoryCheckpoint(check: @This(), id: SnapshotIdentity, len: u64, manifest: []const u8, reader: *std.Io.Reader) !void {
+                try check.app.verifyReturnCheckpoint(check.group_id, check.boundary, check.approved, id.index, id.term, len, manifest, reader, check.rows);
+            }
+        };
+        _ = try self.verifyPublishedTransfer(alloc, receipt.identity, receipt, Check{ .app = application, .group_id = group, .boundary = cut, .approved = plan, .rows = expected_receipts });
+    }
+
+    /// Keep the same file open through transfer verification and journal
+    /// validation. A partial application read cannot qualify a checkpoint.
+    pub fn verifyPublishedTransfer(self: Directory, alloc: std.mem.Allocator, id: SnapshotIdentity, expected: ?PayloadReceipt, application: anytype) !PayloadReceipt {
         const path = try pathAlloc(alloc, self.path, id.index, id.term);
         defer alloc.free(path);
+        return self.verifyTransferFile(alloc, path, id, expected, application);
+    }
+
+    fn verifyTransferFile(self: Directory, alloc: std.mem.Allocator, path: []const u8, id: SnapshotIdentity, expected: ?PayloadReceipt, application: anytype) !PayloadReceipt {
         const published = try Published.openFile(self.io, .cwd(), path, null, error.InvalidSnapshot);
         defer published.file.close(self.io);
-        var opened = try protected.Open.init(alloc, published.file, self.io, id.index, id.term, keys);
-        // BodyReader makes its own copy of the inline file key.
+        var opened = try OpenEnvelope.init(alloc, published.file, self.io, id, self.keyring);
         defer opened.deinit();
-        if (!std.meta.eql(receipt, opened.h.receipt)) return error.SnapshotPayloadIdentityConflict;
-        const manifest = try opened.manifest(alloc);
-        defer alloc.free(manifest);
-        defer std.crypto.secureZero(u8, manifest);
-        const stream = try protected.BodyReader.fromOpened(alloc, opened, manifest, .{});
-        defer stream.deinit();
-        try application.verifyReturnCheckpoint(group, cut, plan, id.index, id.term, receipt.payload_len, manifest, &stream.interface, expected_receipts);
-        try stream.finish();
+        const receipt = opened.receipt();
+        if (expected) |r| if (!std.meta.eql(r, receipt)) return error.SnapshotPayloadIdentityConflict;
+        if (receipt.payload_len == 0 or receipt.manifest_len == 0) return error.InvalidSnapshot;
+        switch (opened) {
+            .managed => |*encrypted| {
+                const manifest = try encrypted.manifest(alloc);
+                defer alloc.free(manifest);
+                defer std.crypto.secureZero(u8, manifest);
+                // BodyReader owns a separate copy of the file key.
+                const stream = try protected.BodyReader.fromOpened(alloc, encrypted.*, manifest, .{});
+                defer stream.deinit();
+                try application.verifyDirectoryCheckpoint(id, receipt.payload_len, manifest, &stream.interface);
+                try stream.finish();
+            },
+            .clear => |envelope| {
+                const Check = struct {
+                    app: @TypeOf(application),
+                    receipt: PayloadReceipt,
+                    pub fn inspect(check: @This(), reader: *std.Io.Reader, witness: []const u8) !void {
+                        try check.app.verifyDirectoryCheckpoint(check.receipt.identity, check.receipt.payload_len, witness, reader);
+                    }
+                };
+                try inspectClearEnvelope(alloc, self.io, published.file, envelope, Check{ .app = application, .receipt = receipt }, null);
+            },
+        }
         try published.requireCurrent(self.io, .cwd());
+        return receipt;
     }
 
     pub const ProtectedImage = struct {
@@ -644,6 +700,20 @@ pub fn stageArtifact(
     source: anytype,
     keyring: ?Keyring,
 ) !StagedArtifact {
+    return stageArtifactImpl(alloc, io, snapshot_dir, index, term, source, keyring, false, {});
+}
+
+fn stageArtifactImpl(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    snapshot_dir: []const u8,
+    index: u64,
+    term: u64,
+    source: anytype,
+    keyring: ?Keyring,
+    comptime verify: bool,
+    application: anytype,
+) !StagedArtifact {
     try fs_paths.createDirPathPortable(io, snapshot_dir);
     const final_path = try pathAlloc(alloc, snapshot_dir, index, term);
     defer alloc.free(final_path);
@@ -674,6 +744,10 @@ pub fn stageArtifact(
         try file.sync(io);
         break :blk receipt;
     };
+    if (verify) {
+        const directory: Directory = .{ .io = io, .path = snapshot_dir, .keyring = keyring };
+        _ = try directory.verifyTransferFile(alloc, tmp_path, published.identity, published, application);
+    }
     var installed = true;
     std.Io.Dir.renamePreserve(.cwd(), tmp_path, .cwd(), final_path, io) catch |err| switch (err) {
         error.PathAlreadyExists => {
@@ -787,13 +861,61 @@ pub fn readPayload(alloc: std.mem.Allocator, io: std.Io, snapshot_dir: []const u
     if (envelope.payload_len > std.math.maxInt(usize)) return error.SnapshotPayloadTooLarge;
     const manifest = try readOpenManifest(alloc, file, io, envelope);
     defer alloc.free(manifest);
-
     const payload = try alloc.alloc(u8, @intCast(envelope.payload_len));
     errdefer alloc.free(payload);
-    if (try file.readPositionalAll(io, payload, envelope.payloadOffset()) != payload.len)
+    try readClearBody(file, io, envelope, manifest, payload);
+    return payload;
+}
+
+fn readClearBody(file: std.Io.File, io: std.Io, envelope: Envelope, manifest: []const u8, payload: []u8) !void {
+    if (payload.len != envelope.payload_len or try file.readPositionalAll(io, payload, envelope.payloadOffset()) != payload.len)
         return error.SnapshotPayloadSizeMismatch;
     try verifyDigest(envelope, manifest, payload);
-    return payload;
+}
+
+/// Explicit recovery mode for an encrypted directory transfer in a
+/// clear journal. The caller pins the source file across this operation.
+/// Never fall back here after a WAL key or authentication failure.
+pub fn inspectClearTransfer(a: std.mem.Allocator, io: std.Io, file: std.Io.File, index: u64, term: u64, inspector: anytype) !struct { receipt: PayloadReceipt, sha256: [32]u8 } {
+    const envelope = try readEnvelope(file, io, index, term);
+    var full = Sha256.init(.{});
+    try inspectClearEnvelope(a, io, file, envelope, inspector, &full);
+    return .{ .receipt = envelope.receipt(), .sha256 = full.finalResult() };
+}
+
+fn inspectClearEnvelope(a: std.mem.Allocator, io: std.Io, file: std.Io.File, envelope: Envelope, inspector: anytype, full: ?*Sha256) !void {
+    if (envelope.manifest_len == 0 or envelope.payload_len == 0) return error.InvalidSnapshot;
+    const witness = try readOpenManifest(a, file, io, envelope);
+    defer a.free(witness);
+    defer std.crypto.secureZero(u8, witness);
+    if (full) |digest| {
+        // readEnvelope checks every field and permits just the canonical
+        // v2 header for a nonempty manifest.
+        digest.update(&encodeEnvelope(envelope));
+        digest.update(witness);
+    }
+    const Audit = struct {
+        logical: Sha256,
+        object: ?*Sha256,
+        pub fn update(hash: *@This(), bytes: []const u8) void {
+            hash.logical.update(bytes);
+            if (hash.object) |digest| digest.update(bytes);
+        }
+    };
+    var file_buffer: [16384]u8 = undefined;
+    var input = file.reader(io, &file_buffer);
+    try input.seekTo(envelope.payloadOffset());
+    var limited = input.interface.limited(.limited64(envelope.payload_len), &.{});
+    var hash_buffer: [8192]u8 = undefined;
+    var hashed = limited.interface.hashed(Audit{
+        .logical = logicalHasher(envelope.index, envelope.term, envelope.payload_len, witness),
+        .object = full,
+    }, &hash_buffer);
+    try inspector.inspect(&hashed.reader, witness);
+    if (limited.remaining != .nothing or limited.interface.bufferedLen() != 0 or hashed.reader.bufferedLen() != 0)
+        return error.SnapshotPayloadSizeMismatch;
+    if (!std.crypto.timing_safe.eql([32]u8, hashed.hasher.logical.finalResult(), envelope.digest))
+        return error.SnapshotPayloadChecksumMismatch;
 }
 
 pub fn validate(
@@ -1626,6 +1748,74 @@ test "raft snapshot admission and cleanup claim only canonical staging and publi
     }
 }
 
+test "raft snapshot clear journal carries a sealed directory witness through transfer and a complete streamed inspection" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const dir: Directory = .{ .io = io, .path = path, .keyring = null };
+    const id: SnapshotIdentity = .{ .index = 37, .term = 5 };
+    const wire = @import("../../replication/return_image.zig");
+    // The application callback owns authentication of the inner format.
+    // Exercise a non-aligned body larger than both streaming buffers.
+    const body = try a.alloc(u8, 131_123);
+    defer a.free(body);
+    @memset(body, 7);
+    const image: wire.Image = .{ .bytes = body, .manifest = "application-witness" };
+    const receipt = try dir.publish(a, id, image);
+    const transfer = try dir.readDirectoryTransfer(a, receipt);
+    defer a.free(transfer);
+    const unwrapped = try wire.Transfer.decode(transfer);
+    try t.expectEqualSlices(u8, body, unwrapped.bytes);
+    try t.expectEqualStrings(image.manifest, unwrapped.manifest);
+    const Check = struct {
+        partial: bool = false,
+        pub fn inspect(self: @This(), input: *std.Io.Reader, manifest: []const u8) !void {
+            try t.expectEqualStrings("application-witness", manifest);
+            var buf: [2048]u8 = undefined;
+            var left: usize = if (self.partial) 131_122 else 131_123;
+            while (left != 0) {
+                const n = @min(left, buf.len);
+                try input.readSliceAll(buf[0..n]);
+                left -= n;
+            }
+        }
+        pub fn verifyDirectoryCheckpoint(self: @This(), pos: SnapshotIdentity, len: u64, manifest: []const u8, input: *std.Io.Reader) !void {
+            try t.expectEqual(id, pos);
+            try t.expectEqual(131_123, len);
+            try self.inspect(input, manifest);
+        }
+    };
+    // Neither an existing identical receipt nor a complete outer envelope
+    // permits a verifier to stop before the last application byte.
+    try t.expectError(error.SnapshotPayloadSizeMismatch, dir.publishVerified(a, id, image, Check{ .partial = true }));
+    try t.expectEqual(receipt, try dir.verifyPublishedTransfer(a, id, null, Check{}));
+    const name = try pathAlloc(a, path, id.index, id.term);
+    defer a.free(name);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, name, a, .limited(1 << 20));
+    defer a.free(raw);
+    {
+        const file = try std.Io.Dir.cwd().openFile(io, name, .{});
+        defer file.close(io);
+        try t.expectError(error.SnapshotPayloadSizeMismatch, inspectClearTransfer(a, io, file, id.index, id.term, Check{ .partial = true }));
+        const verified = try inspectClearTransfer(a, io, file, id.index, id.term, Check{});
+        try t.expectEqual(receipt, verified.receipt);
+        var digest: [32]u8 = undefined;
+        Sha256.hash(raw, &digest, .{});
+        try t.expectEqual(digest, verified.sha256);
+    }
+    raw[raw.len - 1] ^= 1;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = name, .data = raw });
+    try t.expectError(error.SnapshotPayloadChecksumMismatch, dir.verifyPublishedTransfer(a, id, receipt, Check{}));
+    try t.expectError(error.SnapshotPayloadChecksumMismatch, dir.readDirectoryTransfer(a, receipt));
+    const plain = try dir.publishBytes(a, .{ .index = 38, .term = 5 }, "body without witness");
+    try t.expectError(error.InvalidSnapshot, dir.verifyPublishedTransfer(a, plain.identity, null, Check{}));
+    try t.expectError(error.InvalidSnapshot, dir.readDirectoryTransfer(a, plain));
+}
+
 test "managed consensus snapshot return checks the publication again after the last authenticated read" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1641,7 +1831,8 @@ test "managed consensus snapshot return checks the publication again after the l
         .path = std.fs.path.dirname(path).?,
         .keyring = .{ .owner = "consensus/group-9/replica-1", .keyring_path = path },
     };
-    const receipt = try dir.publishBytes(a, .{ .index = 21, .term = 4 }, "payload");
+    const image: @import("../../replication/return_image.zig").Image = .{ .bytes = "payload", .manifest = "witness" };
+    const receipt = try dir.publish(a, .{ .index = 21, .term = 4 }, image);
     const file = try pathAlloc(a, dir.path, 21, 4);
     defer a.free(file);
     // Rename identical ciphertext over the path while the old descriptor is

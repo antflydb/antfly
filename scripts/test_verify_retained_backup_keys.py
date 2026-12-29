@@ -5093,6 +5093,8 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
         ("invalid_frozen", 2),
         ("orphan_witness", 2),
         ("orphan_frozen", 2),
+        ("unwitnessed", 2),
+        ("unwitnessed_frozen", 2),
         ("named", 0),
         ("unknown_profile", 2),
         ("missing_keyring", 2),
@@ -5173,14 +5175,18 @@ def test_raft_snapshot_transfer_keys(tmp_path, monkeypatch, capsys, change, expe
             receipt.update(
                 primary_key_id="old" if change in ("primary", "shared") else "live",
                 frozen_key_id="old" if change in ("frozen", "shared") else None,
-                witness_key_id="old" if change in ("witness", "shared") else None,
+                witness_key_id="old" if change in ("witness", "shared") else "new",
             )
+        if change in ("unwitnessed", "unwitnessed_frozen"):
+            receipt["primary_key_id"] = "live"
+            if change == "unwitnessed_frozen":
+                receipt["frozen_key_id"] = "archive"
         if change in ("orphan_witness", "orphan_frozen"):
             receipt[change.removeprefix("orphan_") + "_key_id"] = "other"
         if change in ("missing_witness", "missing_primary", "missing_frozen"):
             del receipt[change.removeprefix("missing_") + "_key_id"]
         if change in ("invalid_witness", "invalid_primary", "invalid_frozen"):
-            receipt["primary_key_id"] = "live"
+            receipt.update(primary_key_id="live", witness_key_id="new")
             receipt[change.removeprefix("invalid_") + "_key_id"] = False
         if change == "invalid_payload":
             receipt["payload_key_id"] = " "
@@ -5447,6 +5453,7 @@ def test_raft_snapshot_cipher_retirement(
         "extra_role",
         "missing_none",
         "orphan_witness",
+        "omitted_witness",
         "missing_primary",
         "unknown_witness",
         "extra_field",
@@ -5472,7 +5479,7 @@ def test_raft_snapshot_rejects_inconsistent_transfer_ciphers(change):
         payload=dict(cipher="aes256-gcm", envelope_cipher="aes256-gcm"),
         primary=checkpoint,
         frozen=None,
-        witness=None,
+        witness="aes256-gcm",
     )
     row = dict(
         format="raft_snapshot",
@@ -5487,18 +5494,20 @@ def test_raft_snapshot_rejects_inconsistent_transfer_ciphers(change):
             payload_key_id="p",
             primary_key_id="primary",
             frozen_key_id=None,
-            witness_key_id=None,
+            witness_key_id="witness",
         )
     if change == "extra_role":
         transfer["secondary"] = None
     elif change == "missing_none":
         del transfer["frozen"]
     elif change == "orphan_witness":
-        transfer["witness"] = "aes256-gcm"
+        row["witness_key_id"] = None
+    elif change == "omitted_witness":
+        row["witness_key_id"] = None
+        transfer["witness"] = None
     elif change == "missing_primary":
         transfer["primary"] = None
     elif change == "unknown_witness":
-        row["witness_key_id"] = "witness"
         transfer["witness"] = "chacha20-poly1305"
     elif change == "extra_field":
         checkpoint["extra"] = 0

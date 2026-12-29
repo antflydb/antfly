@@ -8,6 +8,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from recovery import return_lineage
 from recovery.authority import digest_pinned, pin_file, read_verified_document
 from recovery.evidence import key_reference_index, unique_fields
 from recovery.key_dependency import raft_return_binding, require_descriptors
@@ -193,7 +194,13 @@ def _require_blocked(outcome, policy, digest, retained):
     assert manifest["version"] == 1 and manifest["plan_sha256"] == digest
     assert manifest["key_index"] == key_reference_index(manifest["scopes"])
     scopes = {entry["id"]: entry for entry in manifest["scopes"]}
-    assert len(manifest["scopes"]) == 2 and scopes.keys() == {"targets", "donors"}
+    expected_scopes = {"targets", "donors"}
+    if return_lineage.FIELD in recovery:
+        expected_scopes.add("return")
+    assert (
+        len(manifest["scopes"]) == len(expected_scopes)
+        and scopes.keys() == expected_scopes
+    )
     for expected in policy["scopes"]:
         scope = scopes[expected["id"]]
         for field in ("audit", "inventory_sha256", "report_sha256"):
@@ -241,19 +248,52 @@ def installed_generation(profile, plan, node):
     )
 
 
-def _cold_recovery(profile, plan, digest, donors, donor_report, installed):
-    """Collect both scopes while stopped. Every cold receipt must follow this audit."""
-    work = profile.root / "all-targets"
-    work.mkdir(mode=0o700)
-    source = profile.root / "retained-donors"
-    retiring = sorted(
-        path.stem
-        for node in plan["source_voters"]
-        for path in profile.rings[node].values()
+def _transfer_inventory(profile, work, digest, retiring):
+    """Reaudit the same registered transfer against these exact donor keys."""
+    inventory = profile.root / "bundle-audit" / "inventory.json"
+    expected = profile.retained_bundle
+    assert digest_pinned(pin_file(inventory)) == expected["inventory_sha256"]
+    args = [
+        inventory,
+        "--antfly",
+        profile.cli,
+        "--snapshot-transfer-keyring",
+        profile.transfer,
+        "--require-key-descriptors",
+    ]
+    for key in retiring:
+        args.extend(["--retiring-key", key])
+    raw = _run(profile, "verify_retained_backup_keys.py", args, 0)
+    audit = json.loads(raw, object_pairs_hook=unique_fields)
+    assert audit["audit"] == AUDIT and audit["status"] == "verified_clear"
+    assert audit["inventory_sha256"] == expected["inventory_sha256"]
+    assert audit["retiring_keys"] == retiring
+    (bundle,) = audit["copies"]
+    assert bundle["format"] == "native_return_bundle"
+    assert bundle["expected_sha256"] == expected["sha256"]
+    assert bundle["plan_sha256"] == digest and bundle["transfer_scope"] == profile.scope
+    assert bundle["source_seals_sha256"] == expected["source_seals_sha256"]
+    path = work / "return-audit.json"
+    scope = dict(
+        id="return",
+        audit=AUDIT,
+        scope=dict(repository_roots=[], directory_envelope_roots=[]),
+        key_dependency_version=1,
+        inventory=str(inventory),
+        inventory_sha256=expected["inventory_sha256"],
+        report=str(path),
+        report_sha256=_save(path, raw),
+        retiring_keys=retiring,
+        retiring_archive_ciphers=[],
     )
+    return scope, audit["started_at"]
+
+
+def _donor_inventory(profile, nodes, donors, donor_report, retiring):
+    source = profile.root / "retained-donors"
     donor_scope = _scope(
         "donors",
-        [profile.root / f"voter-{node}" for node in plan["source_voters"]],
+        [profile.root / f"voter-{node}" for node in nodes],
         source,
         donor_report,
         donors,
@@ -270,6 +310,34 @@ def _cold_recovery(profile, plan, digest, donors, donor_report, installed):
     }
     assert len(retained) == donors["registered_envelopes"]
     assert set(retained.values()) == set(retiring)
+    return donor_scope, audit, retained
+
+
+def _cold_recovery(profile, plan, digest, donors, donor_report, installed):
+    """Collect both scopes while stopped. Every cold receipt must follow this audit."""
+    work = profile.root / "all-targets"
+    work.mkdir(mode=0o700)
+    repair = plan["source_epoch"] == 2
+    if repair:
+        assert donors and donor_report and return_lineage.FIELD in donors
+        assert donors[return_lineage.FIELD].keys() == {digest}
+        nodes = profile.source_nodes
+        assert set(plan["source_voters"]) < set(nodes)
+    else:
+        assert plan["source_epoch"] == 1
+        nodes = plan["source_voters"]
+    retiring = sorted(
+        path.stem for node in nodes for path in profile.rings[node].values()
+    )
+    donor_scope, audit, retained = _donor_inventory(
+        profile, nodes, donors, donor_report, retiring
+    )
+    scopes = [donor_scope]
+    started = audit["started_at"]
+    if repair:
+        bundle, bundle_time = _transfer_inventory(profile, work, digest, retiring)
+        scopes.append(bundle)
+        started = min(started, bundle_time)
     target, records, copies, report = _target_inventory(
         profile, work, plan, retiring, installed
     )
@@ -316,9 +384,9 @@ def _cold_recovery(profile, plan, digest, donors, donor_report, installed):
         policy = dict(
             version=4,
             require_audit_pins=True,
-            scopes=[donor_scope, target],
+            scopes=[*scopes, target],
             fleet_retiring_keys=retiring,
-            not_before=min(audit["started_at"], report["started_at"]),
+            not_before=min(started, report["started_at"]),
             valid_until=(now + timedelta(minutes=5)).strftime(UTC_FORMAT),
             voter_recovery={
                 "roster": roster,
@@ -328,6 +396,10 @@ def _cold_recovery(profile, plan, digest, donors, donor_report, installed):
                 "sha256": _write(recovery, dict(version=1, voters=receipts)),
             },
         )
+        if repair:
+            policy["voter_recovery"][return_lineage.FIELD] = donors[
+                return_lineage.FIELD
+            ]
         path = work / "fleet-plan.json"
         pin = _write(path, policy)
         raw = _run(

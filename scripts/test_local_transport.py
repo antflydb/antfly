@@ -245,6 +245,30 @@ def mixed_index_evidence(name):
     return result
 
 
+def roll_evidence(name):
+    expected = local.RELEASE_ROLL_CASES[name]
+    order = expected["roll_order"]
+    metadata = [1, 3, 2]
+    data = {"node-order": [4, 5, 6], "leader-first": [5, 4, 6]}.get(order, [4, 6, 5])
+    voters = data + metadata if order == "data-first" else metadata + data
+    changes = range(5) if order == "data-first" else (3, 4)
+    steps = []
+    for index, voter in enumerate(voters):
+        partial = expected["shards"] == 3 and index in changes
+        steps.append(
+            dict(
+                voter=voter,
+                leader=6,
+                ingress=voter
+                if voter in data and expected["ingress"] == "restarted"
+                else 6,
+                rejected=3 if partial and voter in data else 0,
+                batches=3 if partial else 1,
+            )
+        )
+    return dict(expected, incumbents={"metadata": 2, "data": 5}, steps=steps)
+
+
 def restore_evidence(name):
     nodes = [4, 5, 6, 7, 8] if "five_voter" in name else [4, 5, 6]
     spread = "shard_roster" in name
@@ -408,6 +432,13 @@ def results(path, names, *, volume=False):
                 "property",
                 name=marker,
                 value=local.volume_profile(),
+            )
+        if name in local.RELEASE_ROLL_CASES:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="released_roll",
+                value=json.dumps(roll_evidence(name)),
             )
         if name in local.RELEASE_TRANSFER_CASES:
             observed = local.RELEASE_TRANSFER_CASES[name]
@@ -835,9 +866,16 @@ def test_replica_inventory_matches_pytest_collection():
         f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
     ]
     cases = collected_ids(*selectors)
-    assert len(cases) == 75
+    assert len(cases) == 78
     assert cases == sorted(local.expected_cases(matrix))
+    assert (
+        "test_backup_restore.py::test_raft_encrypted_directory_checkpoint_with_clear_wal"
+    ) in cases
     for backend in ("raft", "quepaxa"):
+        assert (
+            "test_index_source_proof.py::"
+            f"test_encrypted_index_source_reproof_after_restart[{backend}-index_source]"
+        ) in cases
         assert (
             "test_relational_integrity_recovery.py::"
             f"test_encrypted_unique_index_reads_cold_owners_from_metadata[{backend}]"
@@ -1257,6 +1295,17 @@ def test_released_proof_inventory_matches_pytest_collection(module):
     cases = collected_cases(f"{module}.py")
     matrix = {module: local.VERIFIER_ARCHIVE[module]}
     assert cases == sorted(local.expected_cases(matrix))
+
+
+def test_released_roll_inventory_matches_pytest_collection(monkeypatch):
+    monkeypatch.delenv("ANTFLY_QUALIFY_MIXED_FORWARDING", raising=False)
+    matrix = local.FOCUSED[local.ROLL_UPGRADE_FOCUS]
+    selector = f"test_backup_restore.py::{local.RELEASE_ROLL_TEST}"
+    cases = collected_ids(selector)
+    assert len(cases) == 32
+    assert cases == sorted(local.expected_cases(matrix))
+    monkeypatch.setenv("ANTFLY_QUALIFY_MIXED_FORWARDING", "1")
+    assert collected_ids(selector) == [name for name in cases if "[restarted-" in name]
 
 
 def test_released_transfer_inventory_matches_pytest_collection():
@@ -1885,7 +1934,7 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-derived-grants", 28, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
-        ("encrypted-replica-recovery", 75, {"antfly"}),
+        ("encrypted-replica-recovery", 78, {"antfly"}),
         ("encrypted-secondary-index-recovery", 32, {"antfly"}),
         ("encrypted-quepaxa-restore", 4, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
@@ -2739,6 +2788,7 @@ def test_cold_account_recovery_requires_each_voter_and_provider(tmp_path, change
         (local.RAFT_DERIVED_FOCUS, "raft_derived_storage", "misplaced"),
         (local.REPLICA_FOCUS, "encrypted_checkpoint_volume", "misplaced"),
         (local.NATIVE_FOCUS, "encrypted_archive_destination_remount", "misplaced"),
+        (local.ROLL_UPGRADE_FOCUS, "released_roll", "misplaced"),
         (local.TRANSFER_UPGRADE_FOCUS, "released_transfer", "misplaced"),
         (local.STANDBY_FOCUS, "encrypted_standby_metadata_key_remount", "misplaced"),
         (
@@ -3539,6 +3589,7 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
     binary, old, _, pin = tools
     monkeypatch.setenv("ANTFLY_RELEASED_RAFT_BIN", "ambient")
     monkeypatch.setenv("ANTFLY_RELEASED_RAFT_SHA256", "ambient")
+    monkeypatch.setenv("ANTFLY_QUALIFY_MIXED_FORWARDING", "1")
 
     def run(directory, matrix, env):
         assert change in ("none", "replaced")
@@ -3546,6 +3597,7 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         assert env["ANTFLY_BIN"] == str(binary)
         assert env["ANTFLY_RELEASED_RAFT_BIN"] == str(old)
         assert env["ANTFLY_RELEASED_RAFT_SHA256"] == pin
+        assert "ANTFLY_QUALIFY_MIXED_FORWARDING" not in env
         if focus in (local.INDEX_UPGRADE_FOCUS, local.TRANSFER_UPGRADE_FOCUS):
             assert env["ANTFLY_E2E_QUEPAXA"] == "1"
         if focus in (local.AUTH_UPGRADE_FOCUS, local.DIRECTORY_UPGRADE_FOCUS):
@@ -3576,6 +3628,10 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
             4 if focus == local.DIRECTORY_UPGRADE_FOCUS else 1
         )
         return
+    if focus == local.ROLL_UPGRADE_FOCUS:
+        assert report["volume_recovery"]["verified_cases"] == 32
+        assert "verified_remounts" not in report["volume_recovery"]
+        return
     if focus == local.TRANSFER_UPGRADE_FOCUS:
         assert report["volume_recovery"]["verified_cases"] == 28
         assert report["volume_recovery"]["verified_remounts"] == 28
@@ -3586,6 +3642,80 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
     assert report["volume_recovery"].get("verified_remounts", 0) == int(
         focus == local.STANDBY_UPGRADE_FOCUS
     )
+
+
+def test_released_roll_reconciles_each_voter_and_route(tmp_path):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.ROLL_UPGRADE_FOCUS]
+    cases = local.expected_cases(matrix)
+    results(path, cases, volume=True)
+    _, report = local.verify_results(path, matrix)
+    assert report["released_rolls"] == {name: roll_evidence(name) for name in cases}
+    for row in report["released_rolls"].values():
+        assert row["cold_rows_per_voter"] == row["shards"] * 10
+        assert row["plaintext_primaries"] == row["shards"] * 3
+        assert row["rejected_rows_per_voter"] == sum(
+            step["rejected"] for step in row["steps"]
+        )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "duplicate",
+        "duplicate-key",
+        "missing-step",
+        "wrong-order",
+        "wrong-leader",
+        "late-admission",
+        "wrong-ingress",
+        "missing-rejection",
+        "wrong-count",
+        "unexpected-enrollment",
+        "boolean",
+    ],
+)
+def test_released_roll_subset_requires_complete_evidence(tmp_path, fault):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.ROLL_UPGRADE_FOCUS]
+    name = f"test_backup_restore.py::{local.RELEASE_ROLL_TEST}[restarted-multi-data-first-document]"
+    suite = results(path, [name], volume=True)
+    _, report = local.verify_results(path, matrix, selection=[name])
+    assert set(report["released_rolls"]) == {name}
+    prop = suite[0].find("./properties/property[@name='released_roll']")
+    props = suite[0].find("./properties/property[@name='released_roll']/..")
+    if fault == "missing":
+        props.remove(prop)
+    elif fault == "duplicate":
+        props.append(prop)
+    elif fault == "duplicate-key":
+        prop.set("value", '{"shards":3,' + prop.get("value")[1:])
+    else:
+        row = json.loads(prop.get("value"))
+        steps = row["steps"]
+        if fault == "missing-step":
+            steps.pop()
+        elif fault == "wrong-order":
+            steps.reverse()
+        elif fault == "wrong-leader":
+            row["incumbents"]["data"] = 4
+        elif fault == "late-admission":
+            steps[3]["batches"] = 1
+        elif fault == "wrong-ingress":
+            steps[0]["ingress"] = steps[0]["leader"]
+        elif fault == "missing-rejection":
+            steps[2]["rejected"] = 0
+        elif fault == "wrong-count":
+            row["cold_rows_per_voter"] = 29
+        elif fault == "unexpected-enrollment":
+            row["plaintext_primaries"] = 8
+        elif fault == "boolean":
+            steps[-1]["batches"] = True
+        prop.set("value", json.dumps(row))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="released roll evidence"):
+        local.verify_results(path, matrix, selection=[name])
 
 
 def test_released_transfer_reconciles_cold_roster_and_rows(tmp_path):

@@ -213,6 +213,18 @@ pub const RaftApplyStore = struct {
         return if (handle) |value| .{ .handle = value } else null;
     }
 
+    pub fn snapshotCompacted(ptr: *anyopaque, group_id: u64, compact_index: u64, snapshot_index: u64) !void {
+        const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
+        var response = try self.projection(.{
+            .kind = .compact_snapshot_history,
+            .group_id = group_id,
+            .after_sequence = compact_index,
+            .through_sequence = snapshot_index,
+        });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.len != 0) return error.StorageKernelFailure;
+    }
+
     pub fn latestBatch(self: *RaftApplyStore, group_id: u64) !?AppliedDataBatch {
         var result: abi.DataApplyLatestResult = .{};
         try statusToError(abi.antfly_data_apply_store_latest(self.handle, &.{
@@ -238,6 +250,14 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn verifyNativeReturnCheckpoint(self: *RaftApplyStore, group: u64, cut: u64, digest: [32]u8, index: u64, term: u64, size: u64, manifest: []const u8, input: *std.Io.Reader, expected_receipts: [32]u8) !void {
+        return self.verifyCheckpoint(.native_return, group, cut, digest, index, term, size, manifest, input, expected_receipts);
+    }
+
+    pub fn verifyDirectoryCheckpoint(self: *RaftApplyStore, group: u64, index: u64, term: u64, size: u64, manifest: []const u8, input: *std.Io.Reader) !void {
+        return self.verifyCheckpoint(.directory, group, 0, @splat(0), index, term, size, manifest, input, @splat(0));
+    }
+
+    fn verifyCheckpoint(self: *RaftApplyStore, kind: abi.DataApplyCheckpointKind, group: u64, cut: u64, digest: [32]u8, index: u64, term: u64, size: u64, manifest: []const u8, input: *std.Io.Reader, expected_receipts: [32]u8) !void {
         if (!self.snapshot_transfer_configured) return error.UnsupportedRaftReturnHost;
         const Adapter = struct {
             fn read(raw: ?*anyopaque, destination: [*]u8, capacity: usize) callconv(.c) usize {
@@ -246,6 +266,7 @@ pub const RaftApplyStore = struct {
             }
         };
         try statusToError(abi.antfly_data_apply_verify_return_checkpoint(self.handle, &.{
+            .kind = kind,
             .group_id = group,
             .cut = cut,
             .plan = digest,
@@ -739,6 +760,7 @@ fn DataApplySnapshotBuilder(comptime history: RaftApplyStore.SnapshotSourceHisto
                 .vtable = &.{
                     .build_snapshot = buildSnapshot,
                     .prepare_snapshot = prepareSnapshot,
+                    .snapshot_compacted = if (history == .prune) RaftApplyStore.snapshotCompacted else null,
                     .install_snapshot = installSnapshot,
                     .apply_batch = applyBatch,
                     .requires_apply_delegate = requiresApplyDelegate,
@@ -783,7 +805,9 @@ fn DataApplySnapshotBuilder(comptime history: RaftApplyStore.SnapshotSourceHisto
             snapshot: []const u8,
         ) !void {
             const store: *RaftApplyStore = @ptrCast(@alignCast(ptr));
-            if (native_snapshot_delegate.isNative(snapshot)) {
+            if (native_snapshot_delegate.isNative(snapshot) or
+                (history == .prune and @import("../replication/return_image.zig").Transfer.framed(snapshot)))
+            {
                 const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
                 const install = if (history == .retain) delegate.install_quepaxa orelse delegate.install else delegate.install;
                 return install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);

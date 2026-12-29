@@ -984,7 +984,7 @@ pub const MetadataHttpClient = struct {
     /// Absence is a safe rolling-upgrade verdict; transient/ambiguous failures
     /// are not permission to discard a capability already enrolled.
     pub fn schemaReaderReadiness(self: *MetadataHttpClient, base_uri: []const u8) !bool {
-        const version = self.storeDecoderReadiness(base_uri, routes.Routes.internal_schema_reader_readiness, topology_protocol.schema_reader_capability_version) catch |err| return switch (err) {
+        const version = self.storeDecoderReadiness(base_uri, routes.Routes.internal_schema_reader_readiness, topology_protocol.schema_reader_admission_version) catch |err| return switch (err) {
             error.InvalidStoreRootReadinessResponse => error.InvalidSchemaReaderReadinessResponse,
             error.StoreRootReadinessUnavailable => error.SchemaReaderReadinessUnavailable,
             else => err,
@@ -1543,6 +1543,11 @@ pub const MetadataHttpClient = struct {
         // Never infer a committed cursor or acknowledge the disputed write.
         if (input == .store_report_basis and response.status == 400 and std.mem.eql(u8, response.body, "invalid catalog request"))
             return error.StoreReportBaseMismatch;
+        if (input == .quepaxa_successor_plan and input.quepaxa_successor_plan.check_native_return_decoder) {
+            if (response.status == 400 and std.mem.eql(u8, response.body, "invalid catalog request")) return error.TableTopologyProtocolUpgradeRequired;
+            if (response.status == 409 and std.mem.eql(u8, response.body, "ConflictingSuccessorPlan")) return error.ConflictingSuccessorPlan;
+            if (response.status == 409 and std.mem.eql(u8, response.body, "SuccessorPlanNotApplied")) return error.SuccessorPlanNotApplied;
+        }
         if (response.status != 200) return switch (response.status) {
             // Older peers reject an unknown private Call tag before dispatch.
             // Only this exact response permits the authoritative legacy read;
@@ -3722,13 +3727,13 @@ fn consumerTests() type {
                 }
             };
             const cases = [_]struct { status: u16, body: []const u8, result: ?bool = null, err: ?anyerror = null }{
-                .{ .status = 200, .body = std.fmt.comptimePrint("{{\"activated_version\":{d}}}", .{topology_protocol.schema_reader_capability_version}), .result = true },
-                .{ .status = 200, .body = std.fmt.comptimePrint("{{\"activated_version\":{d}}}", .{topology_protocol.schema_reader_capability_version + 1}), .result = true },
+                .{ .status = 200, .body = std.fmt.comptimePrint("{{\"activated_version\":{d}}}", .{topology_protocol.schema_reader_admission_version}), .result = true },
+                .{ .status = 200, .body = std.fmt.comptimePrint("{{\"activated_version\":{d}}}", .{topology_protocol.schema_reader_admission_version + 1}), .result = true },
                 .{ .status = 404, .body = "", .result = false },
                 .{ .status = 405, .body = "", .result = false },
                 .{ .status = 426, .body = "", .result = false },
                 .{ .status = 503, .body = "", .err = error.SchemaReaderReadinessUnavailable },
-                .{ .status = 200, .body = std.fmt.comptimePrint("{{\"activated_version\":{d}}}", .{topology_protocol.schema_reader_capability_version - 1}), .err = error.InvalidSchemaReaderReadinessResponse },
+                .{ .status = 200, .body = std.fmt.comptimePrint("{{\"activated_version\":{d}}}", .{topology_protocol.schema_reader_admission_version - 1}), .err = error.InvalidSchemaReaderReadinessResponse },
                 .{ .status = 200, .body = "not json", .err = error.InvalidSchemaReaderReadinessResponse },
                 .{ .status = 200, .body = z17RepeatString("x", 1025), .err = error.InvalidSchemaReaderReadinessResponse },
             };
@@ -4828,9 +4833,23 @@ fn consumerTests() type {
             );
             try std.testing.expectEqual(@as(usize, 1), upgrade_gate.attempts);
 
-            var topology_too_large = RejectingExecutor{
+            // Even identical duplicate outcomes are ambiguous. A typed 413
+            // requires exactly one authoritative non-admission outcome.
+            var duplicate_outcome = RejectingExecutor{
                 .header_name = routes.Routes.raft_mutation_outcome_header,
                 .header_value = routes.Routes.raft_mutation_outcome_not_proposed,
+                .outcome_value = routes.Routes.raft_mutation_outcome_not_proposed,
+                .status = 413,
+            };
+            var duplicate_client = MetadataHttpClient.init(std.testing.allocator, duplicate_outcome.executor());
+            try std.testing.expectError(
+                error.MetadataMutationOutcomeUnknown,
+                duplicate_client.dropTableForwarded("http://127.0.0.1:9000", "docs"),
+            );
+            try std.testing.expectEqual(@as(usize, 1), duplicate_outcome.attempts);
+            var topology_too_large = RejectingExecutor{
+                .header_name = http_common.metadata_mutation_not_admitted_header,
+                .header_value = http_common.metadata_mutation_not_admitted_value,
                 .outcome_value = routes.Routes.raft_mutation_outcome_not_proposed,
                 .status = 413,
             };

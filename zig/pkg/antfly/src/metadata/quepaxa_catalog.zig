@@ -44,6 +44,34 @@ pub const restore_topology_version = topology_protocol.source_restore_guard_vers
 pub const graph_topology_version = topology_protocol.graph_external_commit_version;
 pub const graph_receipt_topology_version = topology_protocol.graph_request_receipt_version;
 
+/// Called behind the admin read barrier. Probe every metadata voter, then
+/// check the competing repair at this exact predecessor epoch. Drafts can
+/// be refreshed while the same migration owns the reservation. Seals also
+/// need an explicit match against the durable protected return intent.
+pub fn nativeReturnPreflight(a: std.mem.Allocator, peer: anytype, store: anytype, group: u64, epoch: u64, reservation: ?[32]u8) !successor.NativeReturnPreflight {
+    const required = topology_protocol.native_return_cutover_version;
+    try peer.requireDecoderVersion(required);
+    const cfg = peer.log.config;
+    if (try store.getQuePaxaSuccessorPlan(a, cfg.group, group, epoch)) |reserved| {
+        defer reserved.deinit();
+        return error.ConflictingSuccessorPlan;
+    }
+    const observed = if (reservation) |expected| blk: {
+        const actual = (try store.nativeReturnReservationDigest(cfg.group, group, epoch)) orelse return error.SuccessorPlanNotApplied;
+        if (!std.meta.eql(actual, expected)) return error.ConflictingSuccessorPlan;
+        break :blk actual;
+    } else null;
+    return .{
+        .group = group,
+        .predecessor_epoch = epoch,
+        .metadata_group = cfg.group,
+        .metadata_incarnation = cfg.incarnation orelse return error.MetadataSnapshotUnavailable,
+        .native_return_decoder = required,
+        .unreserved = true,
+        .native_return_reservation = observed,
+    };
+}
+
 pub fn isRelationalIndexDelivery(command: storage.TransitionCommand) bool {
     return switch (command) {
         .accept_relational_index_delivery, .complete_relational_index_source => true,
@@ -212,6 +240,73 @@ pub fn splitVectorRegistration(command: storage.TransitionCommand) bool {
         .register_store, .upsert_store, .upsert_store_heartbeat => |record| record.artifact_sources_protocol_version == @import("table_manager.zig").split_vector_protocol_version,
         else => false,
     };
+}
+
+test "QuePaxa proof decoder advertisement gates native return preflight on every voter and the exact reservation" {
+    const a = std.testing.allocator;
+    const metadata_group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+    const Fixture = struct {
+        const Reservation = struct {
+            fn deinit(_: @This()) void {}
+        };
+        log: struct { config: struct { group: u64, incarnation: ?[32]u8 } },
+        decoders: [3]u16,
+        reserved: bool = false,
+        admitted: ?[32]u8 = null,
+
+        fn requireDecoderVersion(self: *@This(), required: u16) !void {
+            for (self.decoders) |version| if (version < required) return error.ApplicationDecoderUnavailable;
+        }
+
+        fn getQuePaxaSuccessorPlan(self: *@This(), _: std.mem.Allocator, catalog: u64, group: u64, epoch: u64) !?Reservation {
+            try std.testing.expect(catalog == metadata_group and group == 13 and epoch == 2);
+            return if (self.reserved) .{} else null;
+        }
+
+        fn nativeReturnReservationDigest(self: *@This(), catalog: u64, group: u64, epoch: u64) !?[32]u8 {
+            try std.testing.expect(catalog == metadata_group and group == 13 and epoch == 2);
+            return self.admitted;
+        }
+    };
+    const floor = topology_protocol.native_return_cutover_version;
+    try std.testing.expectEqual(@as(u16, 395), floor);
+    try std.testing.expectEqual(floor, try @import("service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_native_return_cutover = "" }));
+    var f: Fixture = .{
+        .log = .{ .config = .{ .group = metadata_group, .incarnation = @splat(7) } },
+        .decoders = .{ floor, floor, floor - 1 },
+    };
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, nativeReturnPreflight(a, &f, &f, 13, 2, null));
+    f.decoders[2] = floor;
+    f.reserved = true;
+    try std.testing.expectError(error.ConflictingSuccessorPlan, nativeReturnPreflight(a, &f, &f, 13, 2, null));
+    f.reserved = false;
+    const evidence = try nativeReturnPreflight(a, &f, &f, 13, 2, null);
+    const bytes = try std.json.Stringify.valueAlloc(a, evidence, .{});
+    defer a.free(bytes);
+    const check = successor.NativeReturnPreflight.require;
+    try check(a, bytes, 13, 2, metadata_group, @splat(7));
+    try std.testing.expectError(error.WrongReplicaPlacement, check(a, bytes, 14, 2, metadata_group, @splat(7)));
+    try std.testing.expectError(error.WrongReplicaPlacement, check(a, bytes, 13, 1, metadata_group, @splat(7)));
+    try std.testing.expectError(error.WrongReplicaPlacement, check(a, bytes, 13, 2, metadata_group + 1, @splat(7)));
+    try std.testing.expectError(error.WrongReplicaPlacement, check(a, bytes, 13, 2, metadata_group, @splat(8)));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, check(a, "null", 13, 2, metadata_group, @splat(7)));
+    var old = evidence;
+    old.native_return_decoder = floor - 1;
+    const stale = try std.json.Stringify.valueAlloc(a, old, .{});
+    defer a.free(stale);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, check(a, stale, 13, 2, metadata_group, @splat(7)));
+    const required: [32]u8 = @splat(8);
+    const check_seal = successor.NativeReturnPreflight.requireReservation;
+    try std.testing.expectError(error.SuccessorPlanNotApplied, check_seal(a, bytes, 13, 2, metadata_group, @splat(7), required));
+    try std.testing.expectError(error.SuccessorPlanNotApplied, nativeReturnPreflight(a, &f, &f, 13, 2, required));
+    f.admitted = @splat(9);
+    try std.testing.expectError(error.ConflictingSuccessorPlan, nativeReturnPreflight(a, &f, &f, 13, 2, required));
+    f.admitted = required;
+    const sealed = try nativeReturnPreflight(a, &f, &f, 13, 2, required);
+    const scoped = try std.json.Stringify.valueAlloc(a, sealed, .{});
+    defer a.free(scoped);
+    try check_seal(a, scoped, 13, 2, metadata_group, @splat(7), required);
+    try std.testing.expectError(error.ConflictingSuccessorPlan, check_seal(a, scoped, 13, 2, metadata_group, @splat(7), @splat(1)));
 }
 
 test "QuePaxa scoped index admission keeps lost native work above the signed boot floor" {

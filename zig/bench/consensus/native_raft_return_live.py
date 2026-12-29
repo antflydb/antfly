@@ -2,7 +2,7 @@
 """Qualify a native QuePaxa return using only prebuilt local processes.
 
 From zig/, run python3 bench/consensus/native_raft_return_live.py
-zig-out/bin/antfly zig-out/bin/antfly <quepaxa-mounted-table> [--protected].
+zig-out/bin/antfly zig-out/bin/antfly <quepaxa-mounted-table> [--protected [--replace-source]].
 The first process hosts metadata and the second hosts data.
 The protected profile uses disposable local keyrings, never a hosted KMS.
 """
@@ -69,18 +69,19 @@ def private_ring(root, name):
 class ProtectedReturn:
     """Exercise independent local authorities and one portable transfer scope."""
 
-    def __init__(self, root, cli, roots):
+    def __init__(self, root, cli, roots, *, source_nodes=SOURCE):
         self.root = root
         self.cli = cli
         self.identities = {row["node"]: row["incarnation"] for row in roots}
-        assert set(self.identities) == set(SOURCE + TARGET)
+        self.source_nodes = source_nodes
+        assert set(self.identities) == set(source_nodes + TARGET)
         assert len(set(self.identities.values())) == len(self.identities)
         self.rings = {
             node: {
                 role: private_ring(root, f"voter-{node}-{role.lower()}")
                 for role in ("PRIMARY", "DATA", "WAL")
             }
-            for node in SOURCE + TARGET
+            for node in source_nodes + TARGET
         }
         self.transfer = private_ring(root, "return-transfer")
         self.scope = secrets.token_hex(16)
@@ -92,7 +93,7 @@ class ProtectedReturn:
         self.denials = {}
 
     def environment(self, env, node):
-        backend = "QUEPAXA" if node in SOURCE else "RAFT"
+        backend = "QUEPAXA" if node in self.source_nodes else "RAFT"
         prefix = f"ANTFLY_{backend}_"
         local = {
             name: value
@@ -160,7 +161,9 @@ class ProtectedReturn:
             *table_directories("raft", root, group),
         ]
 
-    def verify_stopped(self, nodes, plan, incarnation, *, ledger=None):
+    def verify_stopped(
+        self, nodes, plan, incarnation, *, ledger=None, predecessor_cut=None
+    ):
         """Verify mounted owners and exclude another voter's keys on every role."""
         group = plan["source_group"]
         assert group == plan["target_group"]
@@ -170,12 +173,23 @@ class ProtectedReturn:
             replica = self.root / f"voter-{node}"
             root = self.root_id(node)
             assert (replica / f"group-{group}/table-directory-key.enrolled").is_file()
-            if node in SOURCE:
+            if node in plan["source_voters"]:
                 shard = Shard(group, plan["source_application"], plan["source_epoch"])
                 targets = data_directories(
                     node, incarnation.encode().hex(), root, [shard]
                 )
-                peers = SOURCE
+                if predecessor_cut is not None:
+                    from native_raft_return_repair import predecessor_directories
+
+                    targets = predecessor_directories(
+                        replica,
+                        node,
+                        shard,
+                        incarnation.encode().hex(),
+                        targets,
+                        predecessor_cut,
+                    )
+                peers = tuple(plan["source_voters"])
             else:
                 targets = self.target_directories(node, group)
                 peers = TARGET
@@ -184,7 +198,10 @@ class ProtectedReturn:
             reports = verify_directories(
                 self.cli, stores, self.rings[node], self.rings[other]
             )
-            assert len(reports) == 6
+            assert len(reports) == len(targets)
+            assert len(reports) == 6 or (
+                predecessor_cut is not None and len(reports) == 7
+            )
             reopened.update(reports)
             for path, report in reports.items():
                 current = (report["store_id"], report["sha256"])
@@ -226,6 +243,8 @@ class ProtectedReturn:
         assert report["format"] == "native_return_bundle"
         assert report["group"] == group and report["index"] == index
         assert report["source_epoch"] == plan["source_epoch"]
+        if plan["source_epoch"] == 2:
+            self.retained_bundle["source_seals_sha256"] = report["source_seals_sha256"]
         assert report["plan_sha256"] == approved["authorized"]
         assert report["image_sha256"] == image
         assert report["receipts_sha256"] == bytes(plan["receipts_sha256"]).hex()
@@ -452,7 +471,20 @@ def cutover(cluster, node, command):
     return json.loads(body)["applied"]
 
 
-def return_test(metadata, data, fixture, root, *, protected=False):
+def return_test(
+    metadata,
+    data,
+    fixture,
+    root,
+    *,
+    protected=False,
+    replace_source=False,
+    evidence_dir=None,
+):
+    if replace_source and (not protected or evidence_dir is None):
+        raise ValueError(
+            "source replacement requires a protected run and evidence directory"
+        )
     with (
         MetadataCluster(str(metadata), root) as cluster,
         contextlib.ExitStack() as stack,
@@ -470,9 +502,20 @@ def return_test(metadata, data, fixture, root, *, protected=False):
         )
         roots = json.loads((root / "roots.json").read_text())
         cli = metadata.with_name("antfly")
-        protection = ProtectedReturn(root, cli, roots) if protected else None
+        extra = ()
+        if replace_source:
+            import native_raft_return_repair as repair
+
+            roots.append(repair.extra_root(root, fixture_command, env))
+            extra = (repair.REPLACEMENT,)
+        source_nodes = SOURCE + extra
+        protection = (
+            ProtectedReturn(root, cli, roots, source_nodes=source_nodes)
+            if protected
+            else None
+        )
         ports = {}
-        for node in SOURCE + TARGET:
+        for node in source_nodes + TARGET:
             sockets = [stack.enter_context(socket.socket()) for _ in range(3)]
             for sock in sockets:
                 sock.bind(("127.0.0.1", 0))
@@ -549,19 +592,24 @@ def return_test(metadata, data, fixture, root, *, protected=False):
         await_value(
             lambda: placement(cluster, 1, SOURCE, "quepaxa_genesis"), "source placement"
         )
-        register(TARGET)
+        register(TARGET + extra)
         source = await_value(
             lambda: placement(cluster, 1, SOURCE, "quepaxa_genesis"),
             "source and enrolled destinations",
         )
-        assert {store["node_id"] for store in source["stores"]} == set(SOURCE + TARGET)
+        assert {store["node_id"] for store in source["stores"]} == set(
+            source_nodes + TARGET
+        )
         roster = source_roster(source, SOURCE)
         incarnation = source["status"]["metadata_incarnation"]
         enrolled = enroll_store_roots(
             cluster,
             cli,
             incarnation,
-            {node: root / f"voter-{node}" for node in TARGET},
+            {
+                node: root / f"voter-{node}"
+                for node in (source_nodes + TARGET if replace_source else TARGET)
+            },
             (1, 2, 3),
         )
         shard = source["ranges"][0]["group_id"]
@@ -621,7 +669,7 @@ def return_test(metadata, data, fixture, root, *, protected=False):
                 sock.close()
             with (root / f"data-{node}.log").open("ab") as log:
                 args = data_args(node, returned)
-                if not protected or node in SOURCE:
+                if not protected or node in source_nodes:
                     args.append("--quepaxa-data")
                 data_processes[node] = subprocess.Popen(
                     args,
@@ -657,7 +705,7 @@ def return_test(metadata, data, fixture, root, *, protected=False):
 
             return await_value(read, f"count {count} on data node {node}")
 
-        for node in SOURCE:
+        for node in source_nodes:
             start_data(node, returned=False)
 
         def publish_schema():
@@ -809,20 +857,96 @@ def return_test(metadata, data, fixture, root, *, protected=False):
             status, body = control(SOURCE[0], prepare)
             assert (status, body) == (409, b"WrongHandoffApplication")
         first = draft()
+        evidence = {}
+        if replace_source:
+            predecessor = first
+            roster, parent_cut, activation_pin = repair.activate_repair(
+                cluster,
+                predecessor,
+                enrolled,
+                view=lambda voters: placement(cluster, 1, voters, "quepaxa_genesis"),
+                control=control,
+                draft_request=draft_request,
+                wait=await_value,
+                evidence_dir=evidence_dir,
+            )
+            evidence["activation_sha256"] = activation_pin
+            assert (
+                source_roster(placement(cluster, 1, roster, "quepaxa_genesis"), roster)
+                == roster
+            )
+            assert control(repair.RETIRED, draft_request) == (
+                409,
+                b"WrongReplicaPlacement",
+            )
+            for node in roster:
+                await_count(node, 2)
+            prepare["prepare_protected_compaction"].update(epoch=2, voters=roster)
+            activated = await_value(activate, "successor checkpoint decoder")
+            assert activated["applied_index"] >= parent_cut["index"]
+            assert await_value(activate, "idempotent successor activation") == activated
+            first = draft()
+            repair.require_history(predecessor, first, parent_cut)
+
+        def authorize(capture):
+            return {
+                "plan": capture["plan"],
+                "approved": list(bytes.fromhex(capture["plan_digest"])),
+            }
+
+        def reservation(capture):
+            return {
+                "action": "reserve",
+                "plan": capture["plan"],
+                "scope": {
+                    "metadata_group": source["status"]["metadata_group_id"],
+                    "metadata_incarnation": incarnation,
+                    "table_id": source["ranges"][0]["table_id"],
+                    "target_group": shard,
+                    "plan_digest": list(bytes.fromhex(capture["plan_digest"])),
+                },
+                "ready": [],
+            }
+
+        if protection:
+            # No read or draft should prevent repairing a still-live group.
+            # Only this explicit catalog write selects return over repair.
+            assert control(SOURCE[0], {"seal": authorize(first)}) == (
+                409,
+                b"SuccessorPlanNotApplied",
+            )
+            intent = reservation(first)
+            assert cutover(cluster, 1, intent)
+            assert cutover(cluster, 2, intent)
+            competing = json.loads(json.dumps(draft_request))
+            competing["draft"]["destination"]["migration"] += 1
+            status, body = control(SOURCE[0], competing)
+            assert status == 200, (status, body)
+            other = json.loads(body)
+            assert not cutover(cluster, 1, reservation(other))
+            assert control(SOURCE[0], {"seal": authorize(other)}) == (
+                409,
+                b"ConflictingSuccessorPlan",
+            )
+            assert placement(cluster, 1, roster, "quepaxa_genesis")
         write_source(
             {"inserts": {"advanced-cut": {"count": 1}}, "sync_level": "write"},
             {**historical_headers, "Idempotency-Key": f"{shard}:advanced-cut"},
         )
         await_count(SOURCE[0], 1, advanced_path)
-        obsolete = {
-            "plan": first["plan"],
-            "approved": list(bytes.fromhex(first["plan_digest"])),
-        }
+        obsolete = authorize(first)
         status, body = control(SOURCE[0], {"seal": obsolete})
         assert status == 409 and body == b"PrefixChanged", (status, body)
         image = draft()
+        if replace_source:
+            repair.require_history(predecessor, image, parent_cut)
         plan = image["plan"]
-        approval = {"plan": plan, "approved": list(bytes.fromhex(image["plan_digest"]))}
+        approval = authorize(image)
+        if protection:
+            # Recover with a new approved capture at the new cut, without
+            # releasing the catalog fence or changing the voter sets.
+            assert plan["cut"] > first["plan"]["cut"]
+            assert cutover(cluster, 3, reservation(image))
         approved = {"plan": plan, "authorized": image["plan_digest"]}
         (root / "approved.json").write_text(json.dumps([approved]))
         bundle_dir = root / "source-bundle"
@@ -872,17 +996,42 @@ def return_test(metadata, data, fixture, root, *, protected=False):
             except AssertionError as exc:
                 raise AssertionError(("source attestation", node, last)) from exc
 
-        stop_data(SOURCE[0])
-        start_data(SOURCE[0], returned=False)
-        bundle["seals"] = [attest(node) for node in SOURCE[:2]]
+        if replace_source:
+            repair.restart_interrupted_reclamation(
+                protection,
+                predecessor["plan"],
+                parent_cut,
+                SOURCE[0],
+                stop=stop_data,
+                start=lambda node: start_data(node, returned=False),
+                wait=await_value,
+            )
+        else:
+            stop_data(SOURCE[0])
+            start_data(SOURCE[0], returned=False)
+        attesters = roster if replace_source else SOURCE[:2]
+        bundle["seals"] = [attest(node) for node in attesters]
+        assert tuple(row["node"] for row in bundle["seals"]) == attesters
         bundle_path.write_text(json.dumps(bundle))
-        for node in SOURCE:
+        if replace_source:
+            repair.wait_for_archives(protection, predecessor["plan"], await_value)
+        for node in source_nodes:
             stop_data(node)
         if protection:
             from native_raft_return_donors import verify_donors
 
-            protection.verify_stopped(SOURCE, plan, incarnation)
-            retained_donors = verify_donors(protection, approved, incarnation)
+            def verify_repair_disks():
+                protection.verify_stopped(
+                    SOURCE, predecessor["plan"], incarnation, predecessor_cut=parent_cut
+                )
+                protection.verify_stopped(roster, plan, incarnation)
+
+            audit_options = {}
+            if replace_source:
+                verify_repair_disks()
+            else:
+                protection.verify_stopped(SOURCE, plan, incarnation)
+                retained_donors = verify_donors(protection, approved, incarnation)
             protection.verify_bundle(bundle_dir, approved)
         print(
             "Production QuePaxa sources exported and sealed an approved native image.",
@@ -964,7 +1113,7 @@ def return_test(metadata, data, fixture, root, *, protected=False):
                     group / f"node-{node}/raft-log/state-wal/directory.key"
                 ).exists()
                 assert not any(group.rglob("state-*.snap"))
-                assert placement(cluster, 1, SOURCE, "quepaxa_genesis")
+                assert placement(cluster, 1, roster, "quepaxa_genesis")
 
         ready = []
         for node in TARGET:
@@ -995,7 +1144,7 @@ def return_test(metadata, data, fixture, root, *, protected=False):
                 assert retried["scope"] == receipt["scope"]
                 receipt = retried
             ready.append(receipt)
-        assert placement(cluster, 1, SOURCE, "quepaxa_genesis")
+        assert placement(cluster, 1, roster, "quepaxa_genesis")
         command = {"plan": approved["plan"], "scope": ready[0]["scope"], "ready": ready}
         status, body = request(
             cluster,
@@ -1022,10 +1171,28 @@ def return_test(metadata, data, fixture, root, *, protected=False):
                 1,
                 {**command, "ready": [{**ready[0], "proof": forged}, *ready[1:]]},
             )
-            assert placement(cluster, 1, SOURCE, "quepaxa_genesis")
+            assert placement(cluster, 1, roster, "quepaxa_genesis")
         assert cutover(cluster, 1, command)
         assert cutover(cluster, 2, command)
+        if protection:
+            assert not cutover(cluster, 1, reservation(image))
         await_published(cluster, 3, approved["plan"]["source_voters"])
+        if replace_source:
+            evidence["cutover_sha256"] = repair.persist(
+                evidence_dir,
+                "cutover",
+                activation_sha256=activation_pin,
+                approved_digest=approved["authorized"],
+                command=command,
+                source_seals=bundle["seals"],
+            )
+            audit_options = {
+                "ceremony": repair.RepairEvidence(evidence_dir.resolve(), **evidence),
+                "peer_key": cluster.credentials["ANTFLY_QUEPAXA_PEER_KEY"],
+            }
+            retained_donors = verify_donors(
+                protection, approved, incarnation, **audit_options
+            )
         print("Live metadata atomically published the staged Raft targets.", flush=True)
 
         for node in TARGET:
@@ -1247,6 +1414,8 @@ def return_test(metadata, data, fixture, root, *, protected=False):
             # transfer and cold majority restart. This cannot clear retirement.
             from native_raft_return_fleet import qualify_all_targets
 
+            if replace_source:
+                verify_repair_disks()
             donor_report = root / "retained-donors.audit.json"
             donor_evidence = verify_donors(
                 protection,
@@ -1254,6 +1423,7 @@ def return_test(metadata, data, fixture, root, *, protected=False):
                 incarnation,
                 previous=retained_donors,
                 blocked_report=donor_report,
+                **audit_options,
             )
             (physical,) = [
                 quote(row["name"], safe="")
@@ -1291,7 +1461,12 @@ def return_test(metadata, data, fixture, root, *, protected=False):
             print(
                 json.dumps(
                     {
-                        "profile": "protected-native-raft-return-v1",
+                        "profile": (
+                            "protected-repaired-native-raft-return-v1"
+                            if replace_source
+                            else "protected-native-raft-return-v1"
+                        ),
+                        **evidence,
                         "plan_digest": approved["authorized"],
                         "cut": plan["cut"],
                         "verified_directory_count": len(protection.stores),
@@ -1329,7 +1504,20 @@ if __name__ == "__main__":
         action="store_true",
         help="exercise independent voter keys and authenticate the managed return",
     )
+    parser.add_argument(
+        "--replace-source",
+        action="store_true",
+        help="replace one QuePaxa voter before the protected native return",
+    )
+    parser.add_argument(
+        "--evidence-dir",
+        type=Path,
+        default=Path("zig-out/return-repair-evidence"),
+        help="retain signed activation and cutover evidence for --replace-source",
+    )
     args = parser.parse_args()
+    if args.replace_source and not args.protected:
+        parser.error("--replace-source requires --protected")
     if args.protected and not __debug__:
         parser.error("protected qualification requires Python assertions")
     temp = Path(".zig-cache/tmp").resolve()
@@ -1345,6 +1533,8 @@ if __name__ == "__main__":
                 args.fixture.resolve(),
                 root,
                 protected=args.protected,
+                replace_source=args.replace_source,
+                evidence_dir=args.evidence_dir,
             )
         except Exception as exc:
             if args.protected:

@@ -3944,12 +3944,14 @@ Choose the migration path **before sealing the source**.
   scope, plus local primary, apply and WAL keyrings.
 - The clear native test uses policies permitting a clear snapshot and WAL.
 
-From `zig/`, run either profile with the same packaged CLI for metadata,
+From `zig/`, run each profile with the same packaged CLI for metadata,
 data and offline verification. The protected profile uses the locked
 Python environment in `e2e/antfly` for the inventory tools.
 
 ```sh
 python3 tools/run_bounded_zig_build.py -- build quepaxa-protected-native-return-live-test \
+  -Doptimize=Debug -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build quepaxa-repaired-native-return-live-test \
   -Doptimize=Debug -Dlocal-inference=false -Dstrip=true -j1
 python3 tools/run_bounded_zig_build.py -- build quepaxa-native-return-live-test \
   -Doptimize=Debug -Dlocal-inference=false -Dstrip=true -j1
@@ -3972,6 +3974,12 @@ digest with the approval. The final recovery checks the rows directly on
 every voter, including after a second cold boot. Donor keys must still
 block retirement while the original copies exist.
 
+The repaired profile first replaces one QuePaxa voter. It requires the
+signed activation and cutover records for that replacement, then uses the
+ordered successor roster for the return. Keep the original voter disks,
+including the removed voter. The return does not authorize reuse of a
+retired disk as a destination.
+
 Operators submit source commands to
 `POST /internal/v1/groups/{group_id}/tables/{table_name}/native-return-source`
 with an internal service credential and a body-bound administrative grant.
@@ -3987,14 +3995,25 @@ with an internal service credential and a body-bound administrative grant.
   receipts, and base64 snapshot and manifest. This endpoint bounds each
   draft to 4,096 entries and 32 MiB of snapshot and manifest bytes. Save
   the draft image, manifest, and replay receipts durably before sealing.
+- Before sealing a protected image, submit the signed
+  `native_raft_return_cutover` catalog command with `"action":"reserve"`,
+  the draft's `plan`, its `scope` and `"ready":[]`. Include the metadata
+  group and incarnation, table ID, target group and the 32 digest bytes
+  in the scope. The catalog checks the current source and requires an
+  eligible, separately enrolled physical root for every destination.
+  Wait for the reservation to apply. It prevents a competing successor
+  from being chosen while source writes can still advance the cut.
+  A draft alone leaves voter repair available.
 - `seal` takes the plan and its approved digest as 32 bytes. Submit it to the
   image voter. For a protected return the producer verifies its original
   authenticated capture pin against the stored prefix and current applied
   state. It must use the same ciphertext across retries and restarts.
   A clear source reproduces the approved image. The voter records its
   verification and checks the prefix before proposing the terminal decision.
-  A stale plan returns
-  a conflict and a retry of the same durable seal returns the original cut.
+  On `PrefixChanged`, capture and approve the new draft and repeat the
+  reservation with the same migration identity and ordered voters. Keep
+  the new image, manifest, receipts and digest together. Repeating a
+  successful seal returns the original cut.
   The terminal entry fences the old group and its background replay preserves
   the application at the pre-seal index for reproducible attestation.
 - `attest` takes the approval and the draft's replay receipts. Collect a

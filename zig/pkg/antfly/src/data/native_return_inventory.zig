@@ -24,6 +24,8 @@ const image = @import("../replication/return_image.zig");
 const BundleSource = returned.BundleSource;
 const Allocator = std.mem.Allocator;
 
+pub const lineage = @import("native_return_lineage.zig");
+
 pub const Input = struct {
     directory: []const u8,
     keyring: []const u8,
@@ -34,18 +36,24 @@ pub const Input = struct {
     image_sha256: [32]u8,
 };
 
-fn sealedPlan(metadata: returned.Bundle.Metadata, group: u64) ![32]u8 {
-    if (metadata.target_group != group or metadata.seals.len == 0 or metadata.seals.len > 255)
-        return error.InvalidHandoffPlan;
-    const plan = metadata.seals[0].plan;
-    if (std.mem.allEqual(u8, &plan, 0)) return error.InvalidHandoffPlan;
-    for (metadata.seals, 0..) |seal, i| {
-        if (seal.node == 0 or !std.mem.eql(u8, &plan, &seal.plan) or std.mem.allEqual(u8, &seal.authenticator, 0))
-            return error.ConflictingHandoff;
-        for (metadata.seals[0..i]) |prior| if (prior.node == seal.node) return error.ConflictingHandoff;
+const Report = struct {
+    format: []const u8 = "native_return_bundle",
+    group: u64,
+    index: u64,
+    source_epoch: u64,
+    transfer_scope: [32]u8,
+    image_sha256: [64]u8,
+    plan_sha256: [64]u8,
+    receipts_sha256: [64]u8,
+    source_seals_sha256: ?[64]u8,
+    transfer: @import("storage/managed_apply_snapshot.zig").TransferReport,
+
+    pub fn jsonStringify(self: Report, writer: anytype) !void {
+        // Omit only this evidence extension. The nested transfer report must
+        // keep its explicit nulls for ordinary groups without a frozen image.
+        try @import("../metadata/initial_placement.zig").writePlacementJson(self, writer, &.{"source_seals_sha256"});
     }
-    return plan;
-}
+};
 
 pub fn verify(a: Allocator, io: std.Io, input: Input) ![]u8 {
     if (input.directory.len == 0 or input.keyring.len == 0 or input.group == 0 or input.index == 0 or
@@ -61,7 +69,9 @@ pub fn verify(a: Allocator, io: std.Io, input: Input) ![]u8 {
     defer a.free(json);
     const parsed = try std.json.parseFromSlice(returned.Bundle.Metadata, a, json, .{});
     defer parsed.deinit();
-    const plan = try sealedPlan(parsed.value, input.group);
+    if (parsed.value.target_group != input.group) return error.InvalidHandoffPlan;
+    const seals = try lineage.sealDigest(parsed.value.seals);
+    const plan = parsed.value.seals[0].plan;
     const rows = try handoff.protectedReceiptHash(parsed.value.receipts, input.index + 1);
     const witness = try BundleSource.read(a, io, members.manifest orelse return error.IncompleteHandoff);
     defer a.free(witness);
@@ -78,8 +88,7 @@ pub fn verify(a: Allocator, io: std.Io, input: Input) ![]u8 {
 
     try source.requireCurrent(io, members);
     const dependencies = try checkpoint.report(false) orelse return error.InvalidSnapshot;
-    return std.json.Stringify.valueAlloc(a, .{
-        .format = "native_return_bundle",
+    return std.json.Stringify.valueAlloc(a, Report{
         .group = input.group,
         .index = input.index,
         .source_epoch = input.source_epoch,
@@ -87,6 +96,7 @@ pub fn verify(a: Allocator, io: std.Io, input: Input) ![]u8 {
         .image_sha256 = std.fmt.bytesToHex(input.image_sha256, .lower),
         .plan_sha256 = std.fmt.bytesToHex(plan, .lower),
         .receipts_sha256 = std.fmt.bytesToHex(rows, .lower),
+        .source_seals_sha256 = if (input.source_epoch == 2) std.fmt.bytesToHex(seals, .lower) else null,
         .transfer = dependencies,
     }, .{});
 }

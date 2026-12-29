@@ -539,9 +539,17 @@ fn AdapterFor(comptime Group: type) type {
                     },
                     .quepaxa_successor_plan => |query| {
                         if (!request.setting_admin) return error.Forbidden;
+                        if (query.required_native_return != null and !query.check_native_return_decoder) return error.InvalidSuccessorPlan;
                         if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(query.group) or query.predecessor_epoch == 0)
                             return error.InvalidSuccessorPlan;
                         try read(self, request);
+                        if (query.check_native_return_decoder) {
+                            const result = Catalog.nativeReturnPreflight(a, self.peer, self.store, query.group, query.predecessor_epoch, query.required_native_return) catch |err| switch (err) {
+                                error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                                else => return err,
+                            };
+                            return std.json.Stringify.valueAlloc(a, result, .{});
+                        }
                         var found = (try self.store.getQuePaxaSuccessorPlan(a, self.peer.log.config.group, query.group, query.predecessor_epoch)) orelse
                             return a.dupe(u8, "null");
                         defer found.deinit();

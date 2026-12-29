@@ -42,6 +42,7 @@ RAFT_SNAPSHOT_OWNER = re.compile(
 ARCHIVE_CIPHERS = ("aes256-gcm",)
 NATIVE_PRIMARY_AFE_FORMAT = "native_primary_afe"
 NATIVE_RETURN_BUNDLE_FORMAT = "native_return_bundle"
+RAFT_TRANSFER_FORMAT = "raft_snapshot_transfer"
 TENANT_SNAPSHOT = "tenant_snapshot"
 BACKUP_FORMATS = frozenset(
     {"afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT, "native_repository"}
@@ -1016,6 +1017,17 @@ _RAFT_SNAPSHOT_FIELDS = frozenset(
         "transfer_ciphers",
     )
 )
+# The transfer inside a checksummed Raft container authenticates no WAL owner.
+RAFT_TRANSFER_CUT = frozenset({"group", "index", "term", "digest", "transfer_scope"})
+RAFT_TRANSFER_REPORT_FIELDS = (_RAFT_SNAPSHOT_FIELDS - {"native_return"}) | {
+    *RAFT_TRANSFER_CUT,
+    "format",
+    "outer_protected",
+    "size_bytes",
+    "sha256",
+}
+
+
 _DIRECTORY_RECOVERY_FIELDS = frozenset(
     (
         "managed_checkpoint_verification",
@@ -1034,7 +1046,24 @@ def check_nested_dependencies(fmt, row):
         raise ValueError("unexpected directory recovery evidence")
     if fmt != NATIVE_RETURN_BUNDLE_FORMAT and "transfer" in row:
         raise ValueError("unexpected native return transfer evidence")
+    if fmt != RAFT_TRANSFER_FORMAT and "outer_protected" in row:
+        raise ValueError("unexpected Raft transfer container claim")
     snapshot_fields = _RAFT_SNAPSHOT_FIELDS
+    if fmt == RAFT_TRANSFER_FORMAT:
+        if (
+            row.get("outer_protected") is not False
+            or {
+                "owner",
+                "key_dependency",
+                "wrapping_key_id",
+                "envelope_cipher",
+                "cipher",
+                "ciphertext_digest",
+            }
+            & row.keys()
+        ):
+            raise ValueError("unexpected Raft transfer envelope")
+        snapshot_fields = {"native_return"}
     if fmt == NATIVE_RETURN_BUNDLE_FORMAT:
         if {
             "key_dependency",
@@ -1085,6 +1114,8 @@ def raft_transfer_roles(receipt):
         raise ValueError("incomplete returned Raft transfer evidence")
     if not any(field in receipt for field in RAFT_TRANSFER_FIELDS):
         return ()
+    if not all(field in receipt for field in RAFT_TRANSFER_FIELDS):
+        raise ValueError("incomplete Raft snapshot transfer evidence")
     if not valid_transfer_scope(receipt.get("transfer_scope")):
         raise ValueError("invalid Raft snapshot transfer scope")
     # Explicit nulls distinguish absent native stores from incomplete evidence.
@@ -1093,6 +1124,10 @@ def raft_transfer_roles(receipt):
     witness = receipt["witness_key_id"]
     if primary is None and (frozen is not None or witness is not None):
         raise ValueError("Raft snapshot native evidence lacks a primary")
+    # Projection-only transfers have no native stores. A protected directory
+    # always binds its primary to an authenticated materialization witness.
+    if primary is not None and witness is None:
+        raise ValueError("Raft directory transfer evidence lacks a witness")
     roles = [("payload", receipt["payload_key_id"])]
     roles.extend(
         (name, key)
@@ -1279,6 +1314,35 @@ def quepaxa_transfer(copy):
     )
 
 
+def validate_raft_transfer_cut(row):
+    if (
+        not RAFT_TRANSFER_CUT <= row.keys()
+        or not valid_transfer_scope(row["transfer_scope"])
+        or not valid_nonempty_pin(row["digest"])
+    ):
+        raise ValueError("invalid Raft transfer cut")
+    for field in ("group", "index", "term"):
+        cut_number(row, field)
+
+
+def raft_transfer_dependencies(row):
+    """Verify every directory transfer role independently of WAL encryption."""
+    validate_raft_transfer_cut(row)
+    if (
+        row.get("format") != RAFT_TRANSFER_FORMAT
+        or row.get("outer_protected") is not False
+        or row.get("witness_key_id") is None
+        or row.get("primary_key_id") is None
+        or "size_bytes" not in row
+    ):
+        raise ValueError("invalid standalone Raft transfer")
+    cut_number(row, "size_bytes")
+    roles = raft_transfer_roles(row)
+    return _transfer_descriptors(
+        row, roles, row["group"], "raft"
+    ), raft_transfer_ciphers(row, roles, True)
+
+
 def validate_return_pin(row):
     """A protected return carries the state immediately before its seal."""
     cut_number(row, "group")
@@ -1297,6 +1361,10 @@ def validate_return_pin(row):
 def native_return_dependencies(row):
     """A standalone return has transfer keys and no outer WAL envelope."""
     validate_return_pin(row)
+    if "source_seals_sha256" in row and (
+        row["source_epoch"] != 2 or not valid_nonempty_pin(row["source_seals_sha256"])
+    ):
+        raise ValueError("invalid native return source seal binding")
     return _quepaxa_transfer_components(
         row.get("transfer"), row["group"], row["index"], row["transfer_scope"]
     )
@@ -1388,6 +1456,7 @@ RETAINED_FORMATS = SINGLE_ENVELOPES.union(
         MANAGED_PRIMARY_FORMAT,
         NATIVE_PRIMARY_AFE_FORMAT,
         NATIVE_RETURN_BUNDLE_FORMAT,
+        RAFT_TRANSFER_FORMAT,
         "native_repository",
     },
 )
@@ -1627,6 +1696,8 @@ def require_descriptors(copy):
         native_archive_descriptors(copy, required=True)
     elif fmt == NATIVE_RETURN_BUNDLE_FORMAT:
         native_return_dependencies(copy)
+    elif fmt == RAFT_TRANSFER_FORMAT:
+        raft_transfer_dependencies(copy)
     elif fmt in SINGLE_ENVELOPES:
         EnvelopeDependency.read(copy, fmt, required=True)
         if fmt == "managed_afe":

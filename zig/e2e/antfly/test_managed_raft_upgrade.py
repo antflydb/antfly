@@ -386,7 +386,14 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
 
 
 def record_traffic(
-    cleanup, port, capture_json_path, deny=None, *, keep_alive=False, before_reply=None
+    cleanup,
+    port,
+    capture_json_path,
+    deny=None,
+    *,
+    keep_alive=False,
+    before_reply=None,
+    record=True,
 ):
     traffic = []
 
@@ -423,8 +430,11 @@ def record_traffic(
                 )
                 response = self.backend.getresponse()
                 payload = response.read()
-                captured = json.loads(body) if self.path == capture_json_path else None
-                traffic.append((self.command, self.path, response.status, captured))
+                if record:
+                    captured = (
+                        json.loads(body) if self.path == capture_json_path else None
+                    )
+                    traffic.append((self.command, self.path, response.status, captured))
                 if before_reply is not None:
                     before_reply(self.path, response.status, payload)
                 self.send_response(response.status)

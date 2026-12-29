@@ -30,6 +30,7 @@ import pytest
 import requests
 from helpers import wait_until
 from port_reservations import find_free_port
+from publication_rollout import publication_catalog_read as _publication_catalog_read
 from test_backup_restore import (
     PgwireBackupCluster,
     _admit_metadata_transition,
@@ -491,25 +492,6 @@ def test_encrypted_raft_journal_publication_recovery(monkeypatch):
             assert wait_until(recovered, timeout_s=45), server.debug_logs()
 
 
-def _publication_catalog_read(url, request):
-    body = json.dumps(request).encode()
-    response = requests.post(
-        url + "/internal/v1/system-catalog",
-        data=body,
-        headers={
-            **harness.internal_service_headers(),
-            **harness.setting_authority_header(body, "admin"),
-            "Content-Type": "application/json",
-            "X-Antfly-Raft-Mutation-Remaining-Ms": "3000",
-            "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
-            "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
-        },
-        timeout=5,
-    )
-    assert response.ok, response.text
-    return response.json()
-
-
 def _check_collection_signer_recovery(server, sql, url, roots, insert, restart=None):
     ready = requests.post(
         url + "/internal/v1/catalog/store-root-readiness",
@@ -517,7 +499,9 @@ def _check_collection_signer_recovery(server, sql, url, roots, insert, restart=N
         timeout=5,
     )
     ready.raise_for_status()
-    assert ready.json()["activated_version"] >= 351
+    # Collection requires decoder 378. The terminal receipt that precedes
+    # the purge requires 379. Check both before preparing the transaction.
+    assert ready.json()["activated_version"] >= 379
 
     def read(request):
         return _publication_catalog_read(url, request)
@@ -549,7 +533,7 @@ def _check_collection_signer_recovery(server, sql, url, roots, insert, restart=N
         for root in roots:
             withheld.enter_context(_withhold_publication_signer(root))
         result = sql("ROLLBACK PREPARED 'collection_signer_recovery'")
-        # The abort decision is durable, but decoder 351 requires the
+        # The abort decision is durable, but decoder 379 requires the
         # terminal proof before metadata can hand off to collection. Never
         # replay ROLLBACK on the indeterminate pgwire result.
         assert result.returncode != 0 and "ERROR:  40003:" in result.stderr, result

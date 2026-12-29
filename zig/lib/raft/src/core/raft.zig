@@ -204,7 +204,7 @@ pub const Raft = struct {
         var initial_state = try storage.initialState(alloc);
         defer initial_state.deinit(alloc);
         const hard_state = initial_state.hard_state;
-        var initial_snapshot = try storage.snapshot(alloc);
+        var initial_snapshot = try storage.snapshotMetadata(alloc);
         defer initial_snapshot.deinit(alloc);
         var conf_state = if (initial_state.conf_state.voters.len > 0 or
             initial_state.conf_state.voters_outgoing.len > 0 or
@@ -212,12 +212,12 @@ pub const Raft = struct {
             initial_state.conf_state.learners_next.len > 0 or
             initial_state.conf_state.auto_leave)
             try initial_state.conf_state.clone(alloc)
-        else if (initial_snapshot.metadata.conf_state.voters.len > 0 or
-            initial_snapshot.metadata.conf_state.voters_outgoing.len > 0 or
-            initial_snapshot.metadata.conf_state.learners.len > 0 or
-            initial_snapshot.metadata.conf_state.learners_next.len > 0 or
-            initial_snapshot.metadata.conf_state.auto_leave)
-            try initial_snapshot.metadata.conf_state.clone(alloc)
+        else if (initial_snapshot.conf_state.voters.len > 0 or
+            initial_snapshot.conf_state.voters_outgoing.len > 0 or
+            initial_snapshot.conf_state.learners.len > 0 or
+            initial_snapshot.conf_state.learners_next.len > 0 or
+            initial_snapshot.conf_state.auto_leave)
+            try initial_snapshot.conf_state.clone(alloc)
         else
             try (types.ConfState{ .voters = peers }).clone(alloc);
         errdefer conf_state.deinit(alloc);
@@ -225,9 +225,9 @@ pub const Raft = struct {
         // Replaying a previous learner admission over a later joint swap
         // would treat the admission as a second overlapping configuration.
         const replay_base = if (normalized_cfg.conf_state_covers_applied and initial_state.conf_state.voters.len != 0)
-            @max(initial_snapshot.metadata.index, normalized_cfg.applied)
+            @max(initial_snapshot.index, normalized_cfg.applied)
         else
-            initial_snapshot.metadata.index;
+            initial_snapshot.index;
         if (hard_state.commit_index > replay_base) {
             const committed_entries = try storage.entries(
                 alloc,

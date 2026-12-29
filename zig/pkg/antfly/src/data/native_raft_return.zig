@@ -22,47 +22,115 @@ const receipts = @import("storage/raft_return_receipts.zig");
 const wire = @import("antfly_local_sources").storage_db_native_raft_snapshot_contract;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-/// Check the current QuePaxa placement before staging a disjoint Raft roster.
-/// The caller has already verified the sealed image and read metadata at quorum.
-pub fn prepublicationStore(
-    snapshot: *const @import("../metadata/api.zig").AdminSnapshot,
-    table: *const @import("../metadata/table_manager.zig").TableRecord,
-    plan: handoff.ReturnPlan,
-    node_id: u64,
-    store_id: u64,
-) !*const @import("../metadata/table_manager.zig").StoreRecord {
-    const admin = @import("../metadata/admin.zig");
-    const manager = @import("../metadata/table_manager.zig");
+const return_source = @import("../replication/return_source_control.zig");
+const successor = @import("../metadata/quepaxa_successor_plan.zig");
+const placement = @import("../metadata/initial_placement.zig");
+const admin = @import("../metadata/admin.zig");
+const manager = @import("../metadata/table_manager.zig");
+const AdminSnapshot = @import("../metadata/api.zig").AdminSnapshot;
+
+/// Resolve the original assignment and the active commit from a catalog
+/// read at this incarnation. The activation, the routing snapshot and
+/// the caller's approved roster must describe the same physical voters.
+pub fn sourceMembership(
+    a: std.mem.Allocator,
+    remote: anytype,
+    context: @import("antfly_local_sources").api_operation.RequestContext,
+    snapshot: *const AdminSnapshot,
+    table: *const manager.TableRecord,
+    group: u64,
+    voters: []const u64,
+    targets: []const u64,
+    approval: ?handoff.ReturnPlan,
+) !return_source.Membership {
     const incarnation = snapshot.status.metadata_incarnation orelse return error.WrongReplicaPlacement;
-    // The catalog currently provisions the original epoch with a fixed roster.
-    if (plan.source_group != plan.target_group or plan.source_epoch != 1 or
-        !std.mem.eql(u8, &incarnation, &plan.source_incarnation))
+    const application = try @import("../replication/quepaxa_table_identity.zig").routed(snapshot.status.metadata_group_id, incarnation, table.table_id, table.name);
+    if (voters.len == 0 or voters.len > 255) return error.WrongReplicaPlacement;
+    const first = for (snapshot.placement_intents) |intent| {
+        if (intent.record.group_id == group and intent.record.local_node_id == voters[0]) break intent;
+    } else return error.WrongReplicaPlacement;
+    const catalog = @import("../metadata/api.zig").CatalogIdentity{
+        .metadata_group_id = snapshot.status.metadata_group_id,
+        .metadata_incarnation = incarnation,
+    };
+    // The first placement selects a catalog row, not a live donor. The
+    // sealed sources can all be offline by the time a destination restarts.
+    const bytes = try remote.readSystemCatalogAtIdentity(a, context, .{ .quepaxa_replica_admission = .{
+        .group_id = group,
+        .node_id = voters[0],
+        .store_id = first.store_id,
+        .native_return_source = true,
+    } }, catalog);
+    defer a.free(bytes);
+    if (bytes.len > placement.Admission.max_wire_bytes) return error.WrongReplicaPlacement;
+    var parsed = std.json.parseFromSlice(?placement.NativeReturnSource, a, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.WrongReplicaPlacement,
+    };
+    defer parsed.deinit();
+    const assignment = parsed.value orelse return error.WrongReplicaPlacement;
+    if (!std.meta.eql(assignment.placement.record, first.record) or assignment.placement.store_id != first.store_id or
+        assignment.original.restore_reservation != null or assignment.original.split_reservation != null)
         return error.WrongReplicaPlacement;
-    for (plan.target_voters) |target| {
-        if (std.mem.indexOfScalar(u64, plan.source_voters, target) != null)
+    const epoch: u64 = if (assignment.successor != null) 2 else 1;
+    const boundary: ?successor.ReadyCut.Cut = if (approval) |plan| blk: {
+        if (plan.source_epoch != epoch or plan.source_application != application or
+            plan.source_group != group or plan.target_group != group or plan.cut == 0 or
+            !std.mem.eql(u8, &plan.source_incarnation, &incarnation) or
+            !std.mem.eql(u64, plan.source_voters, voters) or !std.mem.eql(u64, plan.target_voters, targets))
             return error.WrongReplicaPlacement;
-    }
+        break :blk .{ .index = plan.cut - 1, .hash = plan.prefix_hash };
+    } else null;
+    const source: @import("../metadata/native_return_cutover.zig").Source = .{
+        .metadata_group = catalog.metadata_group_id,
+        .metadata_incarnation = incarnation,
+        .table_id = table.table_id,
+        .group = group,
+        .epoch = epoch,
+        .application = application,
+        .voters = voters,
+        // The mounted checkpoint owner must independently require protection
+        // for a replacement, including when a draft has no plan yet.
+        .protected_native = if (approval) |plan| plan.protected_native else epoch > 1,
+    };
+    const serving = source.assignment(assignment.original, assignment.successor, targets, boundary) catch return error.WrongReplicaPlacement;
+    if (assignment.successor != null) {
+        if (!serving.matchesSuccessorPlacement(assignment.placement)) return error.WrongReplicaPlacement;
+    } else if (!serving.matchesPlacement(assignment.placement)) return error.WrongReplicaPlacement;
     var seen: [255]bool = @splat(false);
     var count: usize = 0;
-    if (plan.source_voters.len > seen.len) return error.WrongReplicaPlacement;
     for (snapshot.placement_intents) |intent| {
-        const record = intent.record;
-        if (record.group_id != plan.source_group) continue;
-        const slot = std.mem.indexOfScalar(u64, plan.source_voters, record.local_node_id) orelse
-            return error.WrongReplicaPlacement;
-        if (seen[slot] or record.replica_id != slot + 1 or record.metadata_version != 1 or
-            record.bootstrap_mode != .quepaxa_genesis or record.initial_fk_root_generation != 0 or
-            record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null or
-            record.native_return_plan != null or intent.store_id == 0 or intent.learner_node_ids.len != 0 or
-            intent.serving_state != .serving or intent.relocation_generation != 0 or
-            !std.mem.eql(u64, intent.peer_node_ids, plan.source_voters))
-            return error.WrongReplicaPlacement;
+        if (intent.record.group_id != group) continue;
+        const slot = std.mem.indexOfScalar(u64, voters, intent.record.local_node_id) orelse return error.WrongReplicaPlacement;
+        const store = admin.findStore(snapshot, intent.store_id) orelse return error.WrongReplicaPlacement;
+        const matches = if (assignment.successor != null) serving.matchesSuccessorPlacement(intent) else serving.matchesPlacement(intent);
+        if (seen[slot] or intent.record.native_return_plan != null or !matches or
+            !serving.members[slot].matchesStore(store.*)) return error.WrongReplicaPlacement;
         seen[slot] = true;
         count += 1;
     }
-    if (count != plan.source_voters.len or count == 0)
-        return error.WrongReplicaPlacement;
+    if (count != voters.len) return error.WrongReplicaPlacement;
+    return .{
+        .group = group,
+        .epoch = epoch,
+        .application = application,
+        .incarnation = incarnation,
+        .voters = voters,
+        .parent = if (assignment.successor) |active| .{ .index = active.ready.cut.index, .hash = active.ready.cut.hash } else null,
+    };
+}
 
+/// Caller has already verified the sealed image and read metadata at quorum.
+pub fn prepublicationStore(
+    a: std.mem.Allocator,
+    remote: anytype,
+    snapshot: *const AdminSnapshot,
+    table: *const manager.TableRecord,
+    plan: handoff.ReturnPlan,
+    node_id: u64,
+    store_id: u64,
+) !*const manager.StoreRecord {
+    _ = try sourceMembership(a, remote, .{}, snapshot, table, plan.source_group, plan.source_voters, plan.target_voters, plan);
     const store = admin.findStore(snapshot, store_id) orelse return error.WrongReplicaPlacement;
     if (store.node_id != node_id or store.drain_requested or
         !manager.placementRoleCompatible(table.placement_role, store.role))

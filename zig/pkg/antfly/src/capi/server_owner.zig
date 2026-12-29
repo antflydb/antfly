@@ -3470,6 +3470,10 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.nativeReturnCutoverDigest(group_id, group) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .native_return_reservation_digest => |input| {
+                    const value = handle.store.nativeReturnReservationDigest(group_id, input.group, input.epoch) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .quepaxa_replacement_candidate => |group| {
                     const bytes = handle.store.quepaxaReplacementCandidateJson(a, group_id, group, .{}) catch |err|
                         break :blk storageOwnerStatusFromError(err);
@@ -5392,7 +5396,7 @@ pub fn dataApplyStorePrepareSnapshot(
     request: *const kernel_owner_abi.DataApplyPrepareSnapshotRequest,
     out_prepared: *?*anyopaque,
 ) callconv(.c) kernel_owner_abi.Status {
-    return dataApplyStorePrepareSnapshotImpl(store_ptr, request, out_prepared, false);
+    return dataApplyStorePrepareSnapshotImpl(store_ptr, request, out_prepared);
 }
 
 pub fn dataApplyStorePinSnapshot(
@@ -5400,7 +5404,7 @@ pub fn dataApplyStorePinSnapshot(
     request: *const kernel_owner_abi.DataApplyPrepareSnapshotRequest,
     out_prepared: *?*anyopaque,
 ) callconv(.c) kernel_owner_abi.Status {
-    return dataApplyStorePrepareSnapshotImpl(store_ptr, request, out_prepared, true);
+    return dataApplyStorePrepareSnapshotImpl(store_ptr, request, out_prepared);
 }
 
 fn awaitingQuePaxaSnapshotBarrier(backend: ?TableDirectoryKeys.Backend, portable: bool, native: bool, version: u16) bool {
@@ -5422,7 +5426,6 @@ fn dataApplyStorePrepareSnapshotImpl(
     store_ptr: ?*anyopaque,
     request: *const kernel_owner_abi.DataApplyPrepareSnapshotRequest,
     out_prepared: *?*anyopaque,
-    preserve_identities: bool,
 ) kernel_owner_abi.Status {
     out_prepared.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
@@ -5431,7 +5434,7 @@ fn dataApplyStorePrepareSnapshotImpl(
     const portable = kernel_owner_abi.DataApplyPrepareSnapshotRequest.quepaxa_portable_native;
     if (request.flags & ~(retain | portable) != 0 or
         (request.flags & portable != 0 and request.flags & retain == 0)) return .invalid_argument;
-    const prepared = handle.store.prepareSnapshotHandleWithHistory(request.group_id, request.applied_index, if (preserve_identities or request.flags & retain != 0) .retain else .prune) catch |err|
+    const prepared = handle.store.prepareSnapshotHandle(request.group_id, request.applied_index) catch |err|
         return storageOwnerStatusFromError(err);
     const value = prepared orelse return .ok;
     const backend: ?TableDirectoryKeys.Backend = if (handle.context) |context| if (context.table_directory_keys) |keys| keys.backend else null else null;
@@ -5612,6 +5615,19 @@ pub fn dataApplyStoreProjection(
             defer receipt.deinit(alloc);
             const value: data_raft_projection_wire.ReturnReceipt = .{ .index = receipt.index, .outcome = receipt.outcome()[0..4].* };
             break :blk alloc.dupe(u8, &value.encode()) catch return .out_of_memory;
+        },
+        .compact_snapshot_history => {
+            if (request.group_id == 0 or request.after_sequence == 0 or request.after_sequence > request.through_sequence or
+                request.max_entries != 0 or request.max_bytes != 0 or !std.meta.eql(request.expected, kernel_owner_abi.DataApplyLatestResult{}) or
+                !std.mem.allEqual(u8, &request.root_incarnation_le, 0) or request.range_start.len != 0 or
+                request.range_end.len != 0 or request.after_key.len != 0 or request.range_start.ptr != null or
+                request.range_end.ptr != null or request.after_key.ptr != null) return .invalid_argument;
+            if (handle.context) |context| if (context.table_directory_keys) |keys| {
+                if (keys.backend == .quepaxa) return .invalid_argument;
+            };
+            handle.store.compactSnapshotHistory(request.group_id, request.after_sequence, request.through_sequence) catch |err|
+                return storageOwnerStatusFromError(err);
+            return .ok;
         },
         .quepaxa_work_assignment => blk: {
             const assignment = handle.store.workAssignment(request.group_id) catch |err| return storageOwnerStatusFromError(err);
@@ -5823,10 +5839,17 @@ pub fn dataApplyVerifyReturnCheckpoint(store: ?*anyopaque, request: *const kerne
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const handle = asDataApplyStore(store) orelse return .invalid_argument;
     const payload = @import("../raft/storage/snapshot_payload_store.zig");
-    if (request.reserved != 0 or request.group_id == 0 or request.cut < 2 or request.index <= request.cut or request.term == 0 or
+    if (request.group_id == 0 or request.index == 0 or request.term == 0 or
         request.payload_len == 0 or request.payload_len > payload.max_payload_bytes or request.read == null or request.context == null or
-        request.manifest.ptr == null or request.manifest.len == 0 or request.manifest.len > payload.max_application_manifest_bytes or
-        std.mem.allEqual(u8, &request.plan, 0)) return .invalid_argument;
+        request.manifest.ptr == null or request.manifest.len == 0 or request.manifest.len > payload.max_application_manifest_bytes)
+        return .invalid_argument;
+    switch (request.kind) {
+        .native_return => if (request.cut < 2 or request.index <= request.cut or std.mem.allEqual(u8, &request.plan, 0))
+            return .invalid_argument,
+        .directory => if (request.cut != 0 or !std.mem.allEqual(u8, &request.plan, 0) or !std.mem.allEqual(u8, &request.expected_receipts, 0))
+            return .invalid_argument,
+        else => return .invalid_argument,
+    }
     const keys = protectedReturnKeys(handle) catch |err| return storageOwnerStatusFromError(err);
     const authority = handle.store.snapshot_authority.?;
     var buffer: [16 * 1024]u8 = undefined;
@@ -5835,8 +5858,13 @@ pub fn dataApplyVerifyReturnCheckpoint(store: ?*anyopaque, request: *const kerne
         .remaining = request.payload_len,
         .interface = .{ .vtable = &.{ .stream = ReturnCheckpointReader.stream }, .buffer = &buffer, .seek = 0, .end = 0 },
     };
-    authority.verifyReturnTransfer(handle.alloc, keys.mount.keyring.io, request.group_id, request.cut, request.plan, request.index, request.term, &input.interface, request.manifest.slice(), request.payload_len, request.expected_receipts) catch |err|
-        return storageOwnerStatusFromError(err);
+    const io = keys.mount.keyring.io;
+    const verification = switch (request.kind) {
+        .native_return => authority.verifyReturnTransfer(handle.alloc, io, request.group_id, request.cut, request.plan, request.index, request.term, &input.interface, request.manifest.slice(), request.payload_len, request.expected_receipts),
+        .directory => authority.verifyDirectoryTransfer(handle.alloc, io, request.group_id, request.index, request.term, &input.interface, request.manifest.slice(), request.payload_len),
+        else => unreachable,
+    };
+    verification catch |err| return storageOwnerStatusFromError(err);
     if (input.remaining != 0 or input.interface.seek != input.interface.end) return storageOwnerStatusFromError(error.InvalidSnapshot);
     return .ok;
 }
@@ -10422,7 +10450,10 @@ fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPr
     if (request.raft_context != null or evidence != null or managed != null) {
         if (origin != null) return error.InvalidArgument;
         const handle = projection orelse return error.InvalidSnapshot;
-        if (request.raft_context != null or evidence != null or handle.store.snapshot_authority != null) {
+        if (request.raft_context != null) {
+            if (evidence != null or managed != null) return error.InvalidArgument;
+            stream = try handle.store.openDirectoryTransfer(alloc, request.group_id, request.expected_applied_index, encoded);
+        } else if (evidence != null or handle.store.snapshot_authority != null) {
             stream = try handle.store.openNativeTransfer(alloc, request.group_id, request.expected_applied_index, encoded, if (evidence) |retained| .{ .retained = retained } else .live);
         }
     }
@@ -10443,7 +10474,7 @@ fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPr
         break :blk full;
     };
     if (request.raft_context) |raw| {
-        if (origin != null or evidence != null or managed != null or !borrowedBytesValid(request.range_start) or !borrowedBytesValid(request.range_end)) return error.InvalidArgument;
+        if (!borrowedBytesValid(request.range_start) or !borrowedBytesValid(request.range_end)) return error.InvalidArgument;
         const context = asStorageOwnerContext(raw) orelse return error.InvalidArgument;
         if ((projection orelse return error.InvalidSnapshot).context != context) return error.InvalidArgument;
         const keys = context.table_directory_keys orelse return error.LsmDirectoryKeyRequired;

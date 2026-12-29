@@ -2240,6 +2240,71 @@ def catalog_call(cluster, voter, query, *, retryable=False, expected_status=200)
     return json.loads(body) if status == 200 else body
 
 
+def successor_root(store):
+    return {name: store[name] for name in ("node_id", "store_id")} | {
+        "root_incarnation": store["replica_root_incarnation"],
+        "root_public_key": store["replica_root_public_key"],
+    }
+
+
+def successor_control(
+    cluster,
+    stores,
+    group,
+    table,
+    voter,
+    action,
+    *,
+    epoch=1,
+    approval,
+    grant=True,
+    expected_status=200,
+    wait_for_decoder=False,
+):
+    command = {
+        "group": group,
+        "table": table,
+        "predecessor_epoch": epoch,
+        "plan_digest": approval["digest"],
+        "action": action,
+    }
+    endpoint = stores[voter]["api_url"] + (
+        f"/internal/v1/groups/{group}/tables/{quote(table, safe='')}/quepaxa-successor"
+    )
+    deadline = time.monotonic() + 40
+    while True:
+        headers = {
+            "Content-Type": "application/json",
+            "X-Antfly-Trusted-Principal": service_token(cluster.credentials),
+            "X-Antfly-Timeout-Ms": "5000",
+        }
+        if grant:
+            headers["X-Antfly-Setting-Grant"] = setting_grant(
+                cluster.credentials, command, "admin"
+            )
+        status, body = json_request(endpoint, "POST", command, headers=headers)
+        retryable = status in (503, 504) or (
+            wait_for_decoder
+            and status == 426
+            and body == b"ApplicationDecoderUnavailable"
+        )
+        if not retryable or time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+    assert status == expected_status, (voter, status, body)
+    return json.loads(body) if status == 200 else body
+
+
+def activate_successor(cluster, node, ready, receipts):
+    evidence = {"ready": ready, "receipts": receipts}
+    assert (
+        catalog_call(cluster, node, {"record_quepaxa_successor_readiness": evidence})
+        == ready
+    )
+    assert catalog_call(cluster, node, {"activate_quepaxa_successor": ready}) == ready
+    return evidence
+
+
 def enroll_store_roots(
     cluster, cli, metadata_incarnation, roots, readers, *, replaces=None
 ):
@@ -9197,11 +9262,7 @@ def assert_initial_placement(
                 streamed_receipts.append((headers, json.loads(body)))
 
         def physical_root(voter):
-            store = stores[voter]
-            return {name: store[name] for name in ("node_id", "store_id")} | {
-                "root_incarnation": store["replica_root_incarnation"],
-                "root_public_key": store["replica_root_public_key"],
-            }
+            return successor_root(stores[voter])
 
         plan = {
             "metadata_group": snapshot["status"]["metadata_group_id"],
@@ -9289,61 +9350,20 @@ def assert_initial_placement(
                 "Reserved the exact replacement roster and physical roots", flush=True
             )
 
-        def control(
-            voter,
-            action,
-            *,
-            epoch=1,
-            approval=approved,
-            grant=True,
-            expected_status=200,
-            wait_for_decoder=False,
-        ):
-            command = {
-                "group": group,
-                "table": "placed",
-                "predecessor_epoch": epoch,
-                "plan_digest": approval["digest"],
-                "action": action,
-            }
-            endpoint = stores[voter]["api_url"] + (
-                f"/internal/v1/groups/{group}/tables/placed/quepaxa-successor"
+        def control(voter, action, *, approval=approved, **options):
+            return successor_control(
+                cluster,
+                stores,
+                group,
+                "placed",
+                voter,
+                action,
+                approval=approval,
+                **options,
             )
-            deadline = time.monotonic() + 40
-            while True:
-                headers = {
-                    "Content-Type": "application/json",
-                    "X-Antfly-Trusted-Principal": service_token(cluster.credentials),
-                    "X-Antfly-Timeout-Ms": "5000",
-                }
-                if grant:
-                    headers["X-Antfly-Setting-Grant"] = setting_grant(
-                        cluster.credentials, command, "admin"
-                    )
-                status, body = json_request(endpoint, "POST", command, headers=headers)
-                retryable = status in (503, 504) or (
-                    wait_for_decoder
-                    and status == 426
-                    and body == b"ApplicationDecoderUnavailable"
-                )
-                if not retryable or time.monotonic() >= deadline:
-                    break
-                time.sleep(0.2)
-            assert status == expected_status, (voter, status, body)
-            return json.loads(body) if status == 200 else body
 
         def activate_replacement(ready, receipts):
-            evidence = {"ready": ready, "receipts": receipts}
-            assert (
-                catalog_call(
-                    cluster, node, {"record_quepaxa_successor_readiness": evidence}
-                )
-                == ready
-            )
-            assert (
-                catalog_call(cluster, node, {"activate_quepaxa_successor": ready})
-                == ready
-            )
+            activate_successor(cluster, node, ready, receipts)
 
         def assert_roster(voters):
             intents = catalog_snapshot()["placement_intents"]

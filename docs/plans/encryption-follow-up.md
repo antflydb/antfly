@@ -64,9 +64,17 @@ for the local tests matched the installed files after the build.
 ### Checks on draft PR #2300
 
 On December 29 UTC, [CI on the merge](https://github.com/antflydb/antfly/commit/a41203f0dc7e8907f01ac934987f090c3551523e/checks)
-reported two failures, 22 successes, 12 skips and a pending release
-preflight. The failures were the SDK check below and the
+initially reported failures in the SDK check below and the
 [native read-session test](#read-sessions-across-the-native-boundary).
+By 14:56 UTC the same revision had eight failing checks, including the
+aggregate Zig check. The additional jobs were Zig x86_64, signed native
+primary, Pgwire conformance, remote authentication and speech inference.
+The branch refreshes the generated error list, installs xz before Nix
+and checks retained directory entries on filesystems with coarse clocks.
+A stripped Debug CLI (`28b4c54f604b`) passed all four remote Better Auth
+cases locally on macOS arm64. The Linux CI process had exited with
+SIGABRT. Its cause is unconfirmed. Local encryption tests exclude speech
+inference. Check CI for current results.
 The Linux media cache and Apple Silicon lake matrix jobs were skipped.
 The [million-chunk test](../../zig/e2e/antfly/test_artifacts.py) passed
 on the earlier macOS arm64 package `b36da18c7666` in 1,406 seconds.
@@ -145,7 +153,15 @@ with its own database objects. On macOS arm64, Zig 0.17.0 passed all six
 tests in `opaque-read-session-abi-integration-test` with the stripped
 Debug settings above. This includes full-index document writes, vector
 lookups, retained reads, failed callbacks and invalid handle checks.
-Linux x86_64 CI still needs a rerun.
+On Linux arm64 the same six tests passed with 65 of 65 build steps.
+The isolated container checked the package source manifest
+`b6f239bb73e1` and build script `72c437a513be`. That manifest adds the
+two read-session probe files from the fix to the [Linux arm64
+package snapshot](#linux-arm64-ownership-and-object-storage).
+Using those same inputs, a stripped Debug build for
+`x86_64-linux-musl` passed 71 of 71 steps. QEMU 7.2.22 ran all six
+checks in the isolated container. Native Linux x86_64 CI still needs
+a rerun.
 
 ### SQL, grant revocation and receipt policy on the follow-up
 
@@ -218,6 +234,84 @@ write.
 
 These runs used one host and fixed target membership. The result does
 not qualify changing the returned roster or losing a volume.
+
+### Replacing a source before returning to Raft
+
+The [protected replacement drill](../../zig/bench/consensus/native_raft_return_repair.py)
+passed on December 29 UTC on macOS arm64. The stripped Debug CLI had
+SHA-256 prefix `28b4c54f604b` and local inference disabled. QuePaxa
+voter 17 replaced voter 13. The return used the second source epoch,
+closed at index 10 and imported eight receipts. The two lagging Raft
+targets, 16 and 14, installed snapshots at 58 and 94 respectively.
+Each installation replaced three group stores. The driver recorded
+zero checkpoint write retries.
+
+After cold restart the three targets served direct reads. Recovery
+reconciled 18 live stores and 26 retained directories. The donor
+audit checked 98 copies, repeated after restart and rejected an
+inventory missing a donor. All 12 donor keys blocked retirement.
+A key outside that inventory still required voter recovery evidence.
+This run covers one source replacement with fixed Raft membership
+and local keys. It does not certify an arbitrary repair chain or a
+provider key deletion.
+
+### Checkpoint rotation and cold voter admission
+
+The CLI with SHA-256 prefix `28b4c54f604b` passed the three- and
+five-voter directory checkpoint cases on encrypted APFS. The first
+rollover attempt dropped the old transfer key too early. A returning
+voter rejected its local checkpoint at startup on both rosters.
+The [corrected drill](../../zig/e2e/antfly/test_backup_restore.py)
+retains both transfer keys through catch-up, verifies the new cut with
+the replacement and rejects the former key alone. A retained hard link
+still blocked retirement. After the test expired that link, the returning
+voters reopened with only the replacement keys and served local reads
+without installing another checkpoint.
+
+The frozen-generation and replacement-voter tests passed on the same
+package. After an unknown write outcome interrupted offline catch-up,
+the driver began checking the original transaction receipt and exact
+row before advancing the workload. It can resubmit only a write that
+the server explicitly declined before commit. The offline voter then
+passed catch-up. All 42 focused decision and retry cases passed.
+
+With a clear WAL and a separately encrypted directory checkpoint, the
+same CLI verified both a detached transfer and a cold snapshot tree.
+An additional retained name after collection invalidated the tree for
+the local audit and for mounted recovery. Keeping only the listed
+retained link still blocked retirement. This check covers the listed
+cold trees. It cannot discover unlisted volumes.
+
+### Released metadata voters and index publication
+
+On an encrypted APFS volume the same CLI passed all four Raft verifier
+upgrades from v0.3.12 in 240 seconds. Both the metadata-first and
+data-first orders exercised document and relational tables, verifier
+enrollment, publication signatures and cold restart. Before the fix,
+both data-first cases could send an undecodable catalog command to
+an older metadata voter. The new proposal gate checks the decoder
+floor across the cohort. Committed historical commands still replay.
+
+The earlier CLI (`416ab607adac`) passed four indexed upgrades from
+v0.3.12 in 367 seconds. These covered document and relational stores
+on both Raft and QuePaxa. The [index publication checks](../../zig/e2e/antfly/test_index_source_proof.py)
+also passed six offline cases and two three-voter restart cases in
+115 seconds. A pending page may resume only after fresh authorization
+for the exact frozen target and seal. Ambiguous delivery stops the
+driver. Both restart cases passed again with the newer CLI
+(`28b4c54f604b`). The Raft case spent 42 seconds in the test body and
+the QuePaxa case spent 51 seconds.
+
+The native return suite passed 44 cases and 35 subtests. Independently
+created checkpoints at an identical index may have different ciphertext.
+Reusing a single capture identity for different payload digests must
+block retirement. The test fixture now models both cases explicitly.
+
+On Linux arm64, 900 offline inventory and recovery cases passed with
+one packaged case skipped. The focused 54 cases passed five times
+with an unchanged directory clock simulated during entry changes.
+The collector compares directory entries as well as file generations
+when it rechecks a stopped replica.
 
 ### Linux arm64 ownership and object storage
 

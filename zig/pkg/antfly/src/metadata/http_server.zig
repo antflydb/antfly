@@ -126,7 +126,7 @@ fn schemaReaderReadinessCall(comptime Service: type) *const fn (*anyopaque, oper
         fn call(ptr: *anyopaque, request: operation.RequestContext) !metadata_api.StoreDecoderReadiness {
             const svc: *Service = @ptrCast(@alignCast(ptr));
             try svc.ensureSchemaReaderDecoderReadyWithContext(request);
-            return storeDecoderReadinessCall(Service, @import("topology_protocol.zig").schema_reader_capability_version)(ptr, request);
+            return storeDecoderReadinessCall(Service, @import("topology_protocol.zig").schema_reader_admission_version)(ptr, request);
         }
     }.call;
 }
@@ -255,7 +255,7 @@ test "system catalog schema reader readiness binds exact durable membership afte
         }
         pub fn ensureTableTopologyProtocolReadyWithContext(self: *@This(), _: operation.RequestContext, required: u16) !service.TableTopologyProtocolReadiness {
             try std.testing.expect(self.prepared);
-            try std.testing.expectEqual(protocol.schema_reader_capability_version, required);
+            try std.testing.expectEqual(protocol.schema_reader_admission_version, required);
             return self.proof;
         }
         pub fn projectedStore(self: *@This()) ?*@This() {
@@ -271,7 +271,7 @@ test "system catalog schema reader readiness binds exact durable membership afte
     };
     const proof: service.TableTopologyProtocolReadiness = .{
         .term = 7,
-        .required_version = protocol.schema_reader_capability_version,
+        .required_version = protocol.schema_reader_admission_version,
         .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
         .protected_member_count = 2,
         .protected_membership_fingerprint = @splat(3),
@@ -280,8 +280,8 @@ test "system catalog schema reader readiness binds exact durable membership afte
     const call = comptime schemaReaderReadinessCall(Fake);
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(&fake, .{}));
     try std.testing.expect(!fake.validated);
-    fake.activation = .{ .version = protocol.schema_reader_capability_version, .incarnation = proof.metadata_incarnation.?, .member_count = 2, .membership_fingerprint = @splat(3) };
-    try std.testing.expectEqual(protocol.schema_reader_capability_version, (try call(&fake, .{})).activated_version);
+    fake.activation = .{ .version = protocol.schema_reader_admission_version, .incarnation = proof.metadata_incarnation.?, .member_count = 2, .membership_fingerprint = @splat(3) };
+    try std.testing.expectEqual(protocol.schema_reader_admission_version, (try call(&fake, .{})).activated_version);
     fake.validated = false;
     fake.activation.?.membership_fingerprint[0] ^= 1;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(&fake, .{}));
@@ -289,7 +289,7 @@ test "system catalog schema reader readiness binds exact durable membership afte
     fake.activation.?.membership_fingerprint = @splat(3);
     fake.activation.?.version -= 1;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(&fake, .{}));
-    fake.activation.?.version = protocol.schema_reader_capability_version;
+    fake.activation.?.version = protocol.schema_reader_admission_version;
     fake.fail_validation = true;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(&fake, .{}));
     try std.testing.expect(!fake.validated);

@@ -31,6 +31,7 @@ test {
     _ = runtime;
     _ = @import("replication/return_export.zig");
     _ = @import("replication/handoff.zig");
+    _ = @import("data/native_return_lineage.zig");
     _ = @import("data/runtime_status_group_index_test.zig");
     _ = @import("quepaxa/follower.zig");
     _ = @import("quepaxa/handoff_client.zig");

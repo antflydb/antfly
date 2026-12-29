@@ -76,8 +76,9 @@ fn activateCatalog(host: anytype) !void {
 
 test "QuePaxa proof decoder advertisement matches catalog admission" {
     const testing = @import("std").testing;
-    const expected = @import("topology_protocol.zig").lost_native_settlement_version;
+    const expected = @import("topology_protocol.zig").native_return_cutover_version;
     try testing.expectEqual(expected, Application.decoder_version);
+    try testing.expectEqual(@as(?u16, null), catalog.topologyActivationDecoder(expected));
     // A proof can be checked under a higher active floor without being an
     // independently admissible activation. Keep these two cases distinct.
     inline for (comptime @import("std").meta.tags(ProofPolicy).*) |policy| {

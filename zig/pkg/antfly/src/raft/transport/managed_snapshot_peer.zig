@@ -308,7 +308,9 @@ pub const Access = struct {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         if (self.directory_namespace) |namespace| {
             if (t.bootstrap_read or t.cohort != null) return error.ManagedSnapshotPeerRejected;
-            hash.update("antfly/raft/directory-snapshot-peer/v1");
+            // A v1 directory peer persisted only the body. Require explicit
+            // agreement on carrying its sealed materialization witness too.
+            hash.update("antfly/raft/directory-snapshot-peer/v2");
             hash.update(&namespace);
         } else hash.update("antfly/raft/managed-snapshot-peer/nrsp4/v1");
         var fields: [10]u8 = undefined;
