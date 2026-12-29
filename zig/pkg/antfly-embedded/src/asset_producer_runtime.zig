@@ -3837,8 +3837,7 @@ pub const Runtime = struct {
             // rejection independently of the missing framed final.
             if ((err == error.DocumentStorageNotConfigured or err == error.InferenceTransportUnavailable) and
                 transport.status != 0 and (transport.status < 200 or transport.status >= 300)) return documentRemoteStatus(transport.status);
-            if (err == error.Timeout or err == error.ConnectionTimedOut or err == error.DeadlineExceeded) return error.ReadRequestTimeout;
-            return err;
+            return readers.document_failure.readTransportError(err);
         };
         defer response.deinit();
         // A deadline can arrive before the duplex RPC opens. Parse the
@@ -10434,13 +10433,15 @@ test "index document checkpoint producer replays accepted work and completed out
 
 fn documentRemoteError(a: Allocator, status: i32, body: []const u8, retry_after_ms: ?*?u64) anyerror {
     if (status == 503 and readers.document_failure.captureCapacityRefusal(a, 503, body, retry_after_ms)) return error.InferenceCapacityUnavailable;
-    if (readers.document_failure.recognized(a, body)) |failure| return failure.cause.?;
-    if (readers.document_failure.readTimeout(a, status, body)) |err| return err;
+    if (readers.document_failure.documentResponseError(a, status, body)) |err| return err;
     return documentRemoteStatus(status);
 }
 test "index document checkpoint producer keeps reader timeout phases across signed status codes" {
     try std.testing.expectEqual(error.ReadRequestTimeout, documentRemoteStatus(504));
     try std.testing.expectEqual(error.InferenceTransportUnavailable, documentRemoteError(std.testing.allocator, -1, "", null));
+    const execution = "{\"error\":\"ReadExecutionTimeout\"}";
+    try std.testing.expectEqual(error.ReadExecutionTimeout, documentRemoteError(std.testing.allocator, 504, execution, null));
+    try std.testing.expectEqual(error.ReadRequestTimeout, documentRemoteError(std.testing.allocator, 524, execution, null));
     try std.testing.expectEqual(error.ReadModelLoadTimeout, documentRemoteError(std.testing.allocator, 504,
         \\{"error":"INFERENCE_TIMEOUT","phase":"loading_model","retryable":true}
     , null));

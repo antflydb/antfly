@@ -250,7 +250,8 @@ pub const Owner = struct {
         self.status = response.status.code;
         // A refusal has no RPC frames. The duplex client cancels the upload
         // once it has read the response, including when the peer closed early.
-        if (self.status == 503 or self.status == 504 or self.status == 408) return;
+        if (self.status == document_failure.proxy_timeout_status) return error.ReadRequestTimeout;
+        if (self.status == 503 or document_failure.isRequestTimeoutStatus(self.status)) return;
         if (self.status == 429) @import("mod.zig").recordAdmissionRetryAfter(response, self.io, self.retry_after_ms);
         if (self.status != 200) {
             if (self.status == 400 or self.status == 401 or self.status == 403 or self.status == 404 or self.status == 405 or self.status == 415) return error.DocumentStorageNotConfigured;
@@ -260,8 +261,11 @@ pub const Owner = struct {
         if (!std.mem.eql(u8, mime, content_type)) return error.DocumentStorageNotConfigured;
     }
     pub fn writeAll(self: *Owner, bytes: []const u8) !void {
-        if (self.status == 503 or self.status == 504 or self.status == 408) {
-            if (bytes.len > document_failure.max_envelope_bytes - self.refusal_body.items.len) return error.InferenceTransportUnavailable;
+        if (self.status == 503 or document_failure.isRequestTimeoutStatus(self.status)) {
+            if (bytes.len > document_failure.max_envelope_bytes - self.refusal_body.items.len) {
+                // A partial envelope cannot establish a phase or capacity refusal.
+                return if (self.status == 503) error.InferenceTransportUnavailable else error.ReadRequestTimeout;
+            }
             return self.refusal_body.appendSlice(self.a, bytes);
         }
         try self.parser.feed(bytes, self, dispatch);
