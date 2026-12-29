@@ -624,18 +624,22 @@ pub const Split = struct {
 
         pub fn select(plan: *const Prepared, group: u64, decision: *const Decision, key: [32]u8, donor_key: ?[32]u8) !Parents {
             if (decision.proofs.len != plan.prior.ranges.len) return error.InvalidTimelineRecord;
-            if (plan.kind == .merge and group == plan.destination) {
+            const indexes = try plan.predecessors(group);
+            if (indexes.donor != null) {
                 var keys: [2][32]u8 = undefined;
                 keys[plan.receiver_slot] = key;
                 keys[1 - plan.receiver_slot] = donor_key orelse return error.InvalidTimelineOwner;
                 return .{ .proofs = decision.proofs[plan.parent_start..][0..2], .keys = keys, .sequence = decision.sequence };
             }
-            if (donor_key != null or (plan.kind == .merge and group == plan.source)) return error.InvalidTimelineOwner;
-            const parent = if (group == plan.destination) plan.source else group;
-            for (plan.prior.ranges, 0..) |range, i| {
-                if (range.group == parent) return single(&decision.proofs[i], key, decision.sequence);
-            }
-            return error.InvalidTimelineOwner;
+            if (donor_key != null) return error.InvalidTimelineOwner;
+            return single(&decision.proofs[indexes.primary], key, decision.sequence);
+        }
+
+        pub fn verifyDelivery(plan: *const Prepared, group: u64, decision: *const Decision, key: [32]u8, donor_key: ?[32]u8) !void {
+            const parents = try select(plan, group, decision, key, donor_key);
+            const start = if (parents.proofs.len == 2) plan.parent_start else (try plan.predecessors(group)).primary;
+            for (parents.proofs, 0..) |proof, i|
+                try proof.verify(plan, start + i, parents.sequence, parents.keys[i]);
         }
 
         pub fn single(proof: *const Frozen, key: [32]u8, seq: u64) Parents {
@@ -674,6 +678,24 @@ pub const Split = struct {
         destination_bounds: [32]u8,
         transition: u64,
         attempt: u64,
+
+        /// A split child inherits its source. A merged receiver keeps its
+        /// own identity and additionally proves the donor's frozen cut.
+        /// The donor itself never receives an installation.
+        pub fn predecessors(self: *const Prepared, group: u64) !struct { primary: usize, donor: ?usize = null } {
+            if (self.kind == .merge) {
+                if (group == self.source) return error.InvalidTimelineOwner;
+                if (group == self.destination) return .{
+                    .primary = self.parent_start + self.receiver_slot,
+                    .donor = self.parent_start + 1 - self.receiver_slot,
+                };
+            }
+            const parent = if (group == self.destination) self.source else group;
+            for (self.prior.ranges, 0..) |range, i| {
+                if (range.group == parent) return .{ .primary = i };
+            }
+            return error.InvalidTimelineOwner;
+        }
 
         fn isMergeParent(self: *const Prepared, group: u64) bool {
             return self.kind == .merge and (group == self.source or group == self.destination);
@@ -2385,6 +2407,15 @@ test "metadata raft apply store statement frontier binds one native merge decisi
         try std.testing.expectEqualSlices(u8, request, try read.freezeRequest().encode(a));
         try std.testing.expectEqualSlices(u8, bytes, try read.encode(a));
         try Split.Frozen.verifyCover(plan, seq, read.proofs, &f.keys);
+        // Delivery addresses the receiving root first, regardless of
+        // whether it falls to the left or right in the frozen cover.
+        const receiver_key = f.keys[1 + plan.receiver_slot];
+        const donor_key = f.keys[2 - plan.receiver_slot];
+        try Split.Parents.verifyDelivery(plan, plan.destination, &read, receiver_key, donor_key);
+        try Split.Parents.verifyDelivery(plan, read.prior.ranges[0].group, &read, f.keys[0], null);
+        try std.testing.expectError(error.InvalidTimelineOwner, Split.Parents.verifyDelivery(plan, plan.destination, &read, donor_key, receiver_key));
+        try std.testing.expectError(error.InvalidTimelineOwner, Split.Parents.verifyDelivery(plan, plan.destination, &read, receiver_key, null));
+        try std.testing.expectError(error.InvalidTimelineOwner, Split.Parents.verifyDelivery(plan, plan.source, &read, donor_key, null));
 
         var invalid = frozen;
         invalid.sequence = seq;

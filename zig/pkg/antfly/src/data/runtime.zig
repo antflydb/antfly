@@ -27632,10 +27632,8 @@ pub const DataServer = struct {
         const prior = decision.prior;
         const plan = try decision.split.prepare(a, ActivationControl.Receipt.from(prior), prior);
         const child = plan.kind == .split and group == plan.destination;
-        const parent = if (child) plan.source else group;
-        const ordinal = for (prior.ranges, 0..) |r, i| {
-            if (r.group == parent) break i;
-        } else return error.InvalidTimelineOwner;
+        const ordinal = (try plan.predecessors(group)).primary;
+        const parent = prior.ranges[ordinal].group;
         const parents = try ActivationControl.Split.Parents.select(&plan, group, &decision, delivery.parent_key, delivery.other_parent_key);
         const catalog = self.write_source.catalog;
         const until = catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
@@ -28020,7 +28018,9 @@ pub const DataServer = struct {
     }
 
     fn receiveStatementParent(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, request_id: [32]u8, deadline: u64, retire: bool) anyerror!ParentReply {
-        while (platform_time.monotonicNs() < deadline) {
+        // Every page checks support and the original request deadline
+        // before accessing the owner, including on first admission.
+        while (true) {
             return receiveParentStep(ptr, group, table, table_id, request_id, deadline, retire) catch |err| switch (err) {
                 // The last durable page is the only cursor. Release the
                 // allocator, grant and owner before acquiring a new prefix.
@@ -28028,7 +28028,6 @@ pub const DataServer = struct {
                 else => return err,
             };
         }
-        return error.Timeout;
     }
 
     fn receiveParentStep(ptr: *anyopaque, group: u64, table: []const u8, table_id: u64, request_id: [32]u8, deadline: u64, retire: bool) anyerror!ParentReply {

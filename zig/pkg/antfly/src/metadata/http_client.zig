@@ -573,11 +573,7 @@ pub const MetadataHttpClient = struct {
         const cut = try activation.Split.Decision.read(a, decision);
         if (cut.prior.table != table) return error.InvalidTableTransitionFence;
         const plan = try cut.split.prepare(a, activation.Receipt.from(cut.prior), cut.prior);
-        const parent = if (group == plan.destination) plan.source else group;
-        const ordinal = for (cut.prior.ranges, 0..) |range, i| {
-            if (range.group == parent) break i;
-        } else return error.InvalidTableTransitionFence;
-        try cut.proofs[ordinal].verify(&plan, ordinal, cut.sequence, reply.value.parent_key);
+        try activation.Split.Parents.verifyDelivery(&plan, group, &cut, reply.value.parent_key, reply.value.other_parent_key);
         try ensureRoutingBudget(budget);
         return .{ .decision = decision, .parent_key = reply.value.parent_key, .other_parent_key = reply.value.other_parent_key };
     }

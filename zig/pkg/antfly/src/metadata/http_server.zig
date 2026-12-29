@@ -3931,6 +3931,8 @@ pub const MetadataHttpServer = struct {
             return ctx.status(400).text("invalid merge request");
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
         self.tableOperations().requestMerge(ctx.allocator, requestContext(ctx), table_name, merge_request) catch |err| {
+            if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
+                std.log.warn("metadata merge admission deferred err={s}", .{@errorName(err)});
             if (metadata_authority.isRetryableError(err) or err == error.MetadataMutationOutcomeUnknown or err == error.MetadataMutationNotApplied or err == error.MetadataProposalApplyTimeout)
                 return metadataMutationError(ctx, err);
             return switch (err) {
@@ -5254,8 +5256,18 @@ fn validateMergeDocIdentityCompatibility(
     if (!runtimeDocIdentitySameNamespace(donor.doc_identity, receiver.doc_identity)) return error.DocIdentityNamespaceMismatch;
 }
 
+// This read runs before the first call to the mutation backend. Losing
+// authority here proves non-submission. The same failure after dispatch
+// carries no such guarantee, including while confirming a durable intent.
+fn topologyValidationSnapshot(source: AdminSource) !metadata_api.AdminSnapshot {
+    return source.adminSnapshot() catch |err| {
+        if (metadata_authority.isRetryableError(err)) return error.MetadataTopologyNotSubmitted;
+        return err;
+    };
+}
+
 fn validateMergeRequestDocIdentity(source: AdminSource, table_name: []const u8, req: MergeRequest) !void {
-    var snapshot = try source.adminSnapshot();
+    var snapshot = try topologyValidationSnapshot(source);
     defer source.freeAdminSnapshot(&snapshot);
     const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
     // An accepted retry can arrive after the donor has stopped reporting.
@@ -5277,7 +5289,7 @@ fn validateSplitDocIdentityCompatibility(
 }
 
 fn validateSplitRequestDocIdentity(source: AdminSource, table_name: []const u8, req: SplitRequest) !void {
-    var snapshot = try source.adminSnapshot();
+    var snapshot = try topologyValidationSnapshot(source);
     defer source.freeAdminSnapshot(&snapshot);
     const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
     const source_group_id = req.source_group_id orelse findRangeForKey(snapshot.ranges, table.table_id, req.split_key) orelse return error.RangeNotFound;
@@ -8629,6 +8641,7 @@ test "metadata http server rejects split and merge during active doc identity re
 test "metadata http server maps source split merge doc identity conflicts" {
     const FakeSource = struct {
         split_count: usize = 0,
+        snapshot_failure: ?anyerror = null,
         failure: anyerror = error.DocIdentityNamespaceMismatch,
         merge_count: usize = 0,
 
@@ -8655,7 +8668,9 @@ test "metadata http server maps source split merge doc identity conflicts" {
             return .{ .metadata_group_id = 1, .metadata_epoch = 2, .metrics = .{} };
         }
 
-        fn adminSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+        fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+            const source: *@This() = @ptrCast(@alignCast(ptr));
+            if (source.snapshot_failure) |failure| return failure;
             return .{
                 .status = .{ .metadata_group_id = 1, .metadata_epoch = 2, .metrics = .{} },
                 .tables = @constCast((&[_]metadata_table_manager.TableRecord{.{
@@ -8733,8 +8748,25 @@ test "metadata http server maps source split merge doc identity conflicts" {
 
     try std.testing.expectEqual(@as(usize, 1), source.split_count);
     try std.testing.expectEqual(@as(usize, 1), source.merge_count);
+    for ([_]anyerror{ error.MetadataLinearizableReadTimeout, error.MetadataSnapshotUnavailable, error.MetadataSnapshotHeadMismatch }) |failure| {
+        source.snapshot_failure = failure;
+        var unsubmitted_split = try server.executeTypedHandlerWithBodyForTest(.POST, "/internal/v1/tables/docs/split", &table_params, "{\"split_key\":\"doc:m\"}", MetadataHttpServer.metadataRequestTableSplit);
+        defer unsubmitted_split.deinit();
+        var unsubmitted_merge = try server.executeTypedHandlerWithBodyForTest(.POST, "/internal/v1/tables/docs/merge", &table_params, "{\"donor_group_id\":10,\"receiver_group_id\":9}", MetadataHttpServer.metadataRequestTableMerge);
+        defer unsubmitted_merge.deinit();
+        for ([_]*httpx.Response{ &unsubmitted_split, &unsubmitted_merge }) |response| {
+            try std.testing.expectEqual(@as(u16, 503), response.status.code);
+            try std.testing.expectEqualStrings(routes.Routes.raft_mutation_outcome_not_proposed, response.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+            try std.testing.expectEqualStrings("true", response.headers.get(http_common.metadata_mutation_not_admitted_header).?);
+        }
+        try std.testing.expectEqual(1, source.split_count);
+        try std.testing.expectEqual(1, source.merge_count);
+    }
+    source.snapshot_failure = null;
     for ([_]anyerror{
         error.NotLeader,
+        error.MetadataSnapshotUnavailable,
+        error.MetadataSnapshotHeadMismatch,
         error.MetadataLinearizableReadTimeout,
         error.MetadataMutationOutcomeUnknown,
         error.MetadataProposalApplyTimeout,

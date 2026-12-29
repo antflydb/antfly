@@ -1540,7 +1540,14 @@ fn validateGroupStateSnapshotEntryBounds(
             const explicit = decodeSplitAcknowledgement((acknowledgement_entry orelse return error.InvalidGroupStateSnapshot).value, null) catch return error.InvalidGroupStateSnapshot;
             const expected = splitCopyAtCut(group_id, active, byte_range.start, byte_range.end, statement_bounds, explicit, sequence orelse return error.InvalidGroupStateSnapshot) catch return error.InvalidGroupStateSnapshot;
             if (!std.meta.eql(frozen.copy, expected)) return error.InvalidGroupStateSnapshot;
-        } else if (!std.mem.allEqual(u8, &frozen.copy, 0)) return error.InvalidGroupStateSnapshot;
+        } else if (!std.mem.allEqual(u8, &frozen.copy, 0)) {
+            // Both merge parents have copy seals without a split journal.
+            // Their entire mounted interval must match. A split missing its
+            // journal still has a shortened routing interval and fails here.
+            // Native installation also compares the exact seal and receipt.
+            const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest;
+            if (!std.meta.eql(digest(byte_range.start, byte_range.end), frozen.bounds)) return error.InvalidGroupStateSnapshot;
+        }
     }
 
     const acknowledgement_identity: ?SplitAcknowledgementIdentity = if (state) |active| .{
@@ -1848,12 +1855,9 @@ pub fn stageOrderedSuccessor(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, 
         expected.descriptor = before.value.descriptor;
         if (plan.kind == .merge and group == plan.destination) {
             const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest;
-            const interval_key = try groupRangeKeyAlloc(a, group);
-            defer a.free(interval_key);
-            const old = try range_state.decodeRangeBorrowed(try txn.get(interval_key));
+            try requireStatementMergeBounds(txn, a, group, before.value.bounds);
             const enlarged: AppliedDataRange = next.descriptor.initial_range orelse .{ .start = "", .end = "" };
-            if (!std.meta.eql(digest(old.start, old.end), before.value.bounds) or
-                !std.meta.eql(digest(enlarged.start, enlarged.end), next.bounds)) return error.InvalidTimelineOwner;
+            if (!std.meta.eql(digest(enlarged.start, enlarged.end), next.bounds)) return error.InvalidTimelineOwner;
             expected.descriptor.initial_range = next.descriptor.initial_range;
         } else if (group == plan.source) expected.descriptor.initial_range = next.descriptor.initial_range;
         if (!std.meta.eql(try expected.admissionDigest(a), try next.target().admissionDigest(a))) return error.InvalidTimelineOwner;
@@ -1909,10 +1913,10 @@ pub fn stageOrderedSuccessor(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, 
     try stageStatementEffect(a, group, next.installed, writes);
 }
 
-/// Only a retained split appends an edge. Keep these off the query and
-/// ordinary apply paths. A follower missing several splits must be able
-/// to validate the first edge from its own frozen prefix. Each edge adds
-/// one range to the table, so the cover limit also bounds the chain.
+/// A retained owner appends one edge per split or merge. Keep these off
+/// the query and ordinary apply paths. A lagging follower validates the
+/// first missing edge from its frozen prefix. The lifetime bound matches
+/// the metadata activation receipt's limit on committed changes.
 const RouteLineage = struct {
     // Old and new encoded route digests, old drain, exact frozen control,
     // then the installed term/index. Terms and indexes are group-local.
@@ -2259,9 +2263,17 @@ pub fn splitSealTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group
     return splitSealForRouteTxn(txn, alloc, group, &route.value, request);
 }
 
-/// The native stage is the only copy journal. Check the physical range if
-/// the raw replica has materialized it. An unseeded follower still knows
-/// its immutable bounds from the installation record.
+/// Copy and successor apply use the same installed bounds. A follower
+/// may not have materialized its raw projection yet. A conflicting
+/// declaration must always fail before the enlarged range is published.
+fn requireStatementMergeBounds(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, group: u64, bounds: [32]u8) !void {
+    const range = try declaredRangeTxn(txn, a, group) orelse return;
+    defer range_state.freeRange(a, range);
+    const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(range.start, range.end);
+    if (!std.meta.eql(digest, bounds)) return error.InvalidTimelineOwner;
+}
+
+/// The native stage is the only copy journal.
 pub fn checkStatementMergePrefix(store: *docstore.DocStore, a: std.mem.Allocator, group: u64, route: *const statement_route.Record, copy: @import("../statement_entry.zig").MergeCopy.Prefix, previous: StatementPosition, incoming: StatementPosition) !bool {
     if (route.fence.route.group_id != group or !std.meta.eql(route.bounds, copy.bounds)) return error.InvalidTimelineOwner;
     if (copy.predecessor.index < route.installed.index or copy.predecessor.term < route.installed.term or
@@ -2270,11 +2282,7 @@ pub fn checkStatementMergePrefix(store: *docstore.DocStore, a: std.mem.Allocator
     const current = try copy.current(previous, incoming);
     var read = try store.beginProbeTxn();
     defer read.abort();
-    if (try declaredRangeTxn(&read, a, group)) |range| {
-        defer range_state.freeRange(a, range);
-        const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(range.start, range.end);
-        if (!std.meta.eql(digest, route.bounds)) return error.InvalidTimelineOwner;
-    }
+    try requireStatementMergeBounds(&read, a, group, route.bounds);
     if (try currentSplitStateTxn(&read, a, group)) |active| {
         freeSplitState(a, active);
         return error.ConflictingSplitTransition;
@@ -5677,6 +5685,12 @@ test "ordered statement prepare seeds missing follower bounds and rejects mismat
     defer store.close();
     const digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest;
     const bounds = digest("aaaa", "");
+    {
+        var tx = try store.beginReadTxn();
+        defer tx.abort();
+        try t.expect(try declaredRangeTxn(&tx, a, 23) == null);
+        try requireStatementMergeBounds(&tx, a, 23, bounds);
+    }
     const Control = @import("../statement_entry.zig").SourceControl;
     const prepare = Control{ .transition = 41, .attempt = 1, .destination = 42, .prior = @splat(1), .boundary = "doc:m", .kind = .prepare, .original = .{ .start = "aaaa", .end = "" } };
     var ops: std.ArrayListUnmanaged(DataOperation) = .empty;
@@ -5698,6 +5712,12 @@ test "ordered statement prepare seeds missing follower bounds and rejects mismat
         const current = try currentRange(&store, a, 23);
         try t.expectEqualStrings("aaaa", current.start);
         try t.expectEqualStrings(if (i == 1) "doc:m" else "", current.end);
+    }
+    {
+        var tx = try store.beginReadTxn();
+        defer tx.abort();
+        try requireStatementMergeBounds(&tx, a, 23, bounds);
+        try t.expectError(error.InvalidTimelineOwner, requireStatementMergeBounds(&tx, a, 23, digest("", "")));
     }
     // Admission may see unresolved work before PREPARE has ever
     // populated the raw projection. Cancel on an independent group.
@@ -6872,6 +6892,55 @@ test "shard state snapshot recovers the installed statement route after owner re
                 changed.progress.position.index += 1;
                 try std.testing.expectError(error.InvalidTimelineOwner, Frozen.verifyCover(&prepared, 0, &.{changed}, &.{key.public_key}));
                 try std.testing.expectError(error.InvalidTimelineOwner, Frozen.sign(&prepared, 0, intent.ranges[0].placement, changed.progress, head, 0, key));
+            }
+            {
+                // A new merge can freeze the retained owner after a split.
+                // Its old terminal and ACK are not an active split journal.
+                const position = StatementPosition{ .term = 3, .index = 33 };
+                const retained = prepared.next.ranges[0].bounds;
+                const merge_seal = statement_visibility.SourceSeal{
+                    .plan = @splat(7),
+                    .bounds = retained,
+                    .copy = try statement_visibility.SourceSeal.mergeCopy(7002, 2, 92, 91, destination.bounds, retained, bounds, 24, @splat(4)),
+                };
+                var frozen_writes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+                defer freeOwnedWrites(a, &frozen_writes);
+                try stageStatementHead(a, 91, position, merge_seal, &frozen_writes);
+                try putOwnedBatch(&projection, a, frozen_writes.items, &.{});
+                var image: std.Io.Writer.Allocating = .init(a);
+                defer image.deinit();
+                {
+                    var tx = try projection.beginReadTxn();
+                    defer tx.abort();
+                    try writeNativeSnapshotPrefixTxn(&tx, a, 91, &image.writer, 1, null, null);
+                    try image.writer.writeAll("x");
+                }
+                const snapshot_merge = try GroupStateSnapshotStream.init(image.written());
+                try validateGroupStateSnapshotStream(a, 91, snapshot_merge);
+                var shortened = snapshot_merge;
+                shortened.byte_range.end = "doc:l";
+                try std.testing.expectError(error.InvalidGroupStateSnapshot, validateGroupStateSnapshotStream(a, 91, shortened));
+                const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/merge-projection", .{target_tmp.sub_path}, 0);
+                defer a.free(path);
+                {
+                    var restored = try docstore.DocStore.open(a, path.ptr, .{});
+                    defer restored.close();
+                    try std.testing.expectError(error.InvalidTimelinePosition, installNativeSnapshotStreamIntoEmptyStore(&restored, a, 91, snapshot_merge, &checkpoint, &.{}));
+                    {
+                        var tx = try checkpoint.beginWriteTxn();
+                        errdefer tx.abort();
+                        _ = try receipts.stageSeal(&tx, .{ .owner = owner, .term = position.term, .index = position.index, .predecessor = 32 }, 3, .freeze, merge_seal);
+                        try tx.commit();
+                    }
+                    try installNativeSnapshotStreamIntoEmptyStore(&restored, a, 91, snapshot_merge, &checkpoint, &.{});
+                }
+                var reopened = try docstore.DocStore.open(a, path.ptr, .{});
+                defer reopened.close();
+                var read = try reopened.beginReadTxn();
+                defer read.abort();
+                const restored_head = try statementHeadTxn(&read, 91);
+                try std.testing.expectEqualDeep(position, restored_head.position);
+                try std.testing.expectEqualDeep(merge_seal, restored_head.seal.?);
             }
             const rows = try groupState(&projection, a, 91);
             defer freeGroupStateEntries(a, rows);

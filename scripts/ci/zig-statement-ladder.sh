@@ -331,6 +331,8 @@ for required in \
     "data server registered data raft uses wal state backend by default" \
     "table topology mutation rejects obsolete unfenced create and explicit-list drop" \
     "metadata raft apply store statement frontier classifies document and relational destinations before publication" \
+    "metadata raft apply store snapshot key registry covers every durable projection class" \
+    "metadata raft apply store fences stale placement plans across drain cancellation and finalization" \
     "metadata raft apply store statement frontier rejects unmarked document schema replacement and upsert" \
     "metadata.table storage extension preserves statement timeline through cold Raft install and rollback" \
     "metadata.table storage extension preserves statement timeline on snapshot install" \
