@@ -273,7 +273,7 @@ def main():
             exact = C.c_void_p()
             exact_ptx = (
                 Path(__file__).resolve().parents[2]
-                / "src/ops/cuda/lighton_recurrent.ptx"
+                / "src/ops/cuda/gated_delta_recurrent.ptx"
             )
             exact_image = C.create_string_buffer(exact_ptx.read_bytes())
             check(
@@ -283,7 +283,7 @@ def main():
             )
             check(
                 driver.cuModuleGetFunction(
-                    C.byref(exact), exact_module, b"lighton_recurrent_cached_gates"
+                    C.byref(exact), exact_module, b"antfly_gdn_recurrent_cached_gates"
                 )
             )
         if args.tokens:
