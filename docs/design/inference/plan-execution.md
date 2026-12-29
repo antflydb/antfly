@@ -18381,13 +18381,133 @@ norm-add then scale` (new), `GPT plain KV cache steps ... through a plan`,
 head` tests and `metal split QKV heads ...`. The `GPT greedy planned steps`
 tests skip on native.
 
+### Round two: the per-layer input branch, the step pipeline and the first step
+
+Command-buffer timelines (`ANTFLY_METAL_TRACE_COMMAND_BUFFERS=1`) showed
+that once both routes were in steady decode, their GPU time per E2B step
+was the same, with no idle between steps. The gap was elsewhere.
+
+- **The per-layer input branch** now takes two launches: the plan rewrite
+  `gated-rhs-projection` (linearNoBias -> activationMultiply ->
+  linearNoBias, generic) maps to `linearNoBiasActivationRhsProjection`.
+  On Metal one Q4_0 row runs the whole-model route's own kernels on the
+  frame's encoder: `activation_rhs_1x_reduce_out_f16` (16 threadgroups,
+  where the removed attempt ran 4 with the F32-output variant) and then
+  `q4_0_linear_1x_reduce_in_f16_small`. The test checks the result bit
+  for bit against the PLE residual route, in and outside a frame.
+  Dispatches per E2B step: 557 -> 522 (whole-model 518).
+- **The pipeline drained once per KV page.** A pipelined step hands over
+  its successor only when the successor's row is already reserved.
+  Metal's `planned_step_reserve_tokens` was 0 (CUDA's is 256), so every 16
+  tokens the step ran unpipelined and streamed in 17 parts: about 2.4 ms
+  per 16 steps. Metal now reserves 256 tokens ahead. E2B 135.3 -> 139.0
+  tok/s and E4B 80.8 -> 83.0 at 4k, same tokens. Reserve sizes of 0, 32,
+  64 and 256 tokens give the same peak memory at 124k.
+- **The first step started 79 ms after prefill** (whole-model route: 2 ms).
+  - 157 lazily uploaded weights, each committed and waited for, cost 32 ms.
+    Private uploads under 1 MiB now commit without waiting (one queue,
+    tracked hazards). A larger upload still waits, so peak memory holds one
+    staging copy; with every upload async, peak memory at 124k rose by
+    50–70 MiB.
+  - Keeping uploads of 64 KiB or less in shared buffers took E4B's first
+    step from 66 to 58 ms. It was dropped, because RMS slot storage is a
+    per-model policy and two EmbeddingGemma 2 slot-accounting tests
+    count private bytes.
+  - The plan's first two forwards asked about 23 optional entries one at
+    a time, with the device idle between asks. A plain KV decode plan now
+    records its first step in frames assuming the entries answer
+    (`assume_optional_answers`). A decline diverges the step, which reruns
+    asking it; up to eight reruns are allowed. A recurrent model
+    (LightOnOCR-3's decoder) still asks, because a rerun would advance its
+    recurrent state twice.
+  - The first steady frame now starts 27 ms after prefill for E2B and
+    66 ms for E4B at 18k, against 2 / 19 ms for the whole-model route.
+- **E4B's post-attention norm.** The whole-model route runs
+  `antfly_rms_residual_rms_simd4_f32` (post-norm, residual add and the
+  next pre-norm in one kernel). Plan rewrites can now export an
+  intermediate: a pattern node whose result is also read after the
+  pattern's output node. A match is refused when anything outside the
+  pattern reads that result before the output node.
+  - The rules `rms-norm-add-norm` (rmsNorm -> add -> rmsNorm, either
+    operand order) and `rms-norm-add-entry-norm` (rmsNormAddTensor ->
+    rmsNorm) map to Metal's `rmsNormAddRmsNormTensor`. E4B dispatches per
+    step: 629 -> 587 (whole-model 583).
+  - The kernel's sum differs from the norm-add kernel's by 1–4 ulp, so
+    E2B's plan arithmetic now differs from the whole-model route's there.
+    Token ids still match at every depth.
+
+Steady state (r85/r88 traces), ms per step: E2B 4k plan 6.88 against
+whole-model 7.21; E4B 18k plan 12.97 against 13.40.
+
+**After round two** (bin4 = 5b64122e13, which also held the dropped
+shared uploads; wolfspider, ReleaseFast, 256 tokens, interleaved, two
+rounds; tok/s, peak MiB; token ids identical in every row):
+
+| Model, depth | Whole-model (non-plan) | Plan |
+|---|---|---|
+| E2B 4k | 146.2 / 144.2, 1114 | 146.2 / 145.5, 1064 |
+| E2B 18k | 137.0 / 133.8, 1244 | 137.4 / 135.0, 1170 |
+| E2B 124k | 73.2 / 71.5, 1401–1415 | 73.5 / 73.6, 1401–1445 |
+| E4B 4k | 87.8 / 87.2, 1731 | 87.3 / 84.6, 1685 |
+| E4B 18k | 80.7 / 80.7, 2082 | 81.2 / 80.4, 1953 |
+| E4B 124k | 48.0 / 47.8, 2833 | refused (below), 47.5 in r86 at 2863 |
+
+The final tree (272d7bd609, bin5, one round, r91), tok/s and peak MiB,
+whole-model against plan: E2B 4k 146.4 (1130) against 146.8 (1088);
+E2B 18k 137.2 (1249) against 136.6 (1192); E2B 124k 74.2 (1418)
+against 74.3 (1415); E4B 4k 87.6 (1737) against 86.7 (1710); E4B 18k
+81.9 (2086) against 80.9 (1974); E4B 124k 48.0 (2840) against refused.
+
+Qwen3-0.6B (planned by default) went from 249 to 268 tok/s and SmolLM2-135M
+from 424 to 447, with the same token ids. LightOnOCR-3 0.8B output is
+unchanged.
+
+**E4B at 124k is refused on the plan route under memory pressure.**
+- The plan route's admission asks for 18.4 GB: 18.36 GB of KV, from the
+  `.standard` route's `full_history` capacity policy. The whole-model
+  route takes the window-ring policy (`metal_whole_model`).
+- With other tenants holding about 22 GB in the compressor, wolfspider had
+  27.4 GB available, a capacity of 17.8 GB after the 9.6 GB reserve. bin3
+  and bin4 were both refused, while the whole-model route ran.
+- The measured peak is about 2.9 GB on both routes, so the estimate, not
+  the storage, refuses the request.
+- The planned Metal route needs a capacity policy that matches what its
+  paged storage holds. The split SWA ring that CUDA's device route takes
+  is the likely candidate. Not done.
+
+Tests (Debug, wolfspider, final tree, filtered; 19 selected, all passed):
+the activation-rhs projection against the PLE residual route (in and
+outside a frame), the exported-intermediate rewrite, the fused norms
+against F64, the fused Q/K/V head norms, the three PLE residual tests,
+the four greedy Q6_K head tests, the two EmbeddingGemma 2 slot-storage
+tests, GPT plain KV steps through a plan, and the plan rewrite tests.
+
+### Prefill is not planned
+
+`generation.zig` runs PlanCompute only for decode steps.
+- `--mode eager` prefill for E2B is the decoder runtime's shared-KV
+  prefill (`decoder_gated_runtime`, gated by `isGemma4E2bDenseLayout`) on
+  both routes, so its prefill times match.
+- For E4B it is the eager ops forward: 10.5 s against the whole-model
+  route's 9.3 s at 18k, and 138 s against 120 s at 124k. Its dispatch mix
+  matches the whole-model route's to within 8% (r83 profiles), so the gap
+  is per-kernel time or chunking.
+- Both prefill routes are non-plan code. Retiring them needs the prefill
+  forward under PlanCompute, generic across decoders, at least as fast as
+  both routes at 4k, 18k and 124k.
+
 ### Not done
 
-- E2B is within about 1–3% of the whole-model route at 4k and 18k, and
-  within 1% at 124k. E4B is within 1.5–2%. Neither is at parity yet, so the
-  whole-model route and the live executor stay. What is left: the
-  per-layer input branch as two launches without leaving the planned
-  encoder, then E4B's extra GPU time (5164 against 4869 ms gpu_ms at 4k).
+- Decode: E2B planned decode matches or beats the whole-model route at
+  4k, 18k and 124k. E4B is within 0–2%, and the gap is first-step warm-up
+  (58–66 ms against 19 ms at 18k). In steady state the plan is ahead.
+- Prefill: plan it (above), then delete the whole-model route, the live
+  executor and the decoder runtime's prefill.
+- The planned Metal route's KV admission estimate (full history) refuses
+  E4B at 124k under memory pressure where the whole-model route runs.
+- The first planned step still costs 25–58 ms more than the whole-model
+  route's (recording and slot preparation). A server pays it on every
+  request, because a sequence's plan has no shared guides.
 - The greedy head's Q4_0 proxy of the Q6_K vocabulary (226 MB) is a second
   weight copy on both routes. llama.cpp keeps none. Once parity is reached,
   measure whether screening still pays against that memory.
