@@ -87,14 +87,14 @@ test "production distributed join oracle accepts broadcast without a shuffle led
     try std.testing.expect(!try fixture.joinResponseComplete(incomplete));
 }
 
-const ModeledCapacitySource = struct {
+pub const ModeledCapacitySource = struct {
     sim: *vopr.vopr_io.VoprIo,
     root: []const u8,
     catalog: []const u8,
     capacity_bytes: u64,
     domain_id: resource_manager.CapacityDomainId,
 
-    fn source(self: *@This()) resource_manager.CapacitySource {
+    pub fn source(self: *@This()) resource_manager.CapacitySource {
         return .{
             .ptr = self,
             .domain_id = self.domain_id,
@@ -1457,6 +1457,17 @@ pub const Fixture = struct {
     }
 
     pub fn bootstrap(self: *Fixture) !void {
+        try self.bootstrapFor(.full_cluster);
+    }
+
+    /// Start the real servers, voters and control drivers. The calling
+    /// scenario creates its own tables and drives its own public requests.
+    pub fn startPublicScenario(self: *Fixture) !void {
+        try self.bootstrapFor(.public_scenario);
+        self.startDrivers();
+    }
+
+    fn bootstrapFor(self: *Fixture, comptime mode: enum { full_cluster, public_scenario }) !void {
         if (self.phase != .created) return error.ProductionFixtureAlreadyBootstrapped;
         if (self.graph_hydration_enabled and !self.graph_enabled)
             return error.InvalidProductionClusterGraphHydrationMode;
@@ -1518,7 +1529,10 @@ pub const Fixture = struct {
         const alloc = self.alloc;
         const sim = self.sim;
         self.metadata = try metadata_vopr.VoprPublicClusterFixture.create(alloc, sim);
-        try self.metadata.?.bootstrapExternalDataPlane();
+        switch (mode) {
+            .full_cluster => try self.metadata.?.bootstrapExternalDataPlane(),
+            .public_scenario => try self.metadata.?.bootstrapExternalQuorum(),
+        }
         try self.ensureMetadataIncarnation();
         self.phase = .metadata_quorum_ready;
         std.log.debug("production data-plane VOPR initialized metadata-only quorum", .{});
@@ -1712,10 +1726,12 @@ pub const Fixture = struct {
         try self.waitForPublishedDataServerEndpoints();
         self.phase = .endpoints_published;
         std.log.debug("production data-plane VOPR published DataServer endpoints", .{});
-        try self.waitForDataRaftTopology();
-        self.phase = .topology_ready;
-        try self.waitForInitialDataLeaders();
-        self.phase = .leaders_ready;
+        if (mode == .full_cluster) {
+            try self.waitForDataRaftTopology();
+            self.phase = .topology_ready;
+            try self.waitForInitialDataLeaders();
+            self.phase = .leaders_ready;
+        }
         try self.installExternalTransitionRouting();
         self.client = api_http_client.ApiHttpClient.init(
             alloc,
@@ -2419,9 +2435,9 @@ pub const Fixture = struct {
         return error.ProductionHttpListenerStartupTimeout;
     }
 
-    fn registerDataServer(self: *Fixture, index: usize) !void {
+    fn registerDataServer(self: *Fixture, server: *DataServer) !void {
         for (0..256) |_| {
-            self.data_servers[index].registerNodeIfConfigured() catch |err| switch (err) {
+            server.registerNodeIfConfigured() catch |err| switch (err) {
                 error.NotLeader,
                 error.StoreRegistrationNotVisible,
                 => {
@@ -2445,9 +2461,14 @@ pub const Fixture = struct {
     }
 
     fn publishDataServerEndpoint(self: *Fixture, index: usize) !void {
+        try self.enrollDataServer(&self.data_servers[index], self.data_roots[index]);
+    }
+
+    pub fn enrollDataServer(self: *Fixture, server: *DataServer, root: []const u8) !void {
+        const registration = server.store_registration orelse return error.StoreRegistrationRequired;
         // Both initial registration and restart publish the root, live reporter
         // and actual transport addresses through the normal registration RPC.
-        try self.registerDataServer(index);
+        try self.registerDataServer(server);
 
         // The simulated cluster owns these disposable physical roots. Enroll
         // them once. A restarted server has to recover the same identity.
@@ -2455,7 +2476,6 @@ pub const Fixture = struct {
         const enrollment = @import("../metadata/store_root_enrollment.zig");
         const cluster = &self.metadata.?.cluster;
         const leader = cluster.node(cluster.currentMetadataLeaderIndex() orelse return error.MetadataLeaderUnavailable);
-        const root = self.data_roots[index];
         var identity = try keys.load(self.alloc, self.sim.io(), root);
         defer std.crypto.secureZero(u8, &identity.seed);
         var pq = try keys.preparePqIdentity(self.alloc, self.sim.io(), root);
@@ -2463,8 +2483,8 @@ pub const Fixture = struct {
         var proof: enrollment.HybridProof = undefined;
         const request = try proof.sign(.{
             .metadata_incarnation = (try leader.metadataIncarnation()) orelse return error.MetadataIncarnationUnavailable,
-            .node_id = index + 1,
-            .store_id = index + 1,
+            .node_id = registration.node_id,
+            .store_id = registration.store_id,
             .root_incarnation = identity.root_incarnation,
             .public_key = identity.public_key,
         }, identity, &pq);
@@ -2623,7 +2643,7 @@ pub const Fixture = struct {
         }
     }
 
-    fn runOneControlRound(self: *Fixture) !void {
+    pub fn runOneControlRound(self: *Fixture) !void {
         if (self.driver_failure) |err| return err;
         if (self.driver_stop or self.control_driver_stop) return error.ProductionDataControlDriverStopped;
         self.control_requests.post(self.sim.io());
@@ -2707,7 +2727,7 @@ pub const Fixture = struct {
         }
     }
 
-    fn runDataControlRound(self: *Fixture) !void {
+    pub fn runDataControlRound(self: *Fixture) !void {
         for (&self.data_servers, 0..) |*server, index| {
             if (self.data_server_paused[index] or !self.data_server_live[index]) continue;
             self.noteStandbyScalingWait("data control round", index + 1);
@@ -2725,7 +2745,7 @@ pub const Fixture = struct {
         try self.data_servers[server_index].runStoreStatusRoundOnly();
     }
 
-    fn runManagedIndexMaintenance(self: *Fixture, server_index: usize) !void {
+    pub fn runManagedIndexMaintenance(self: *Fixture, server_index: usize) !void {
         // Root reconciliation can make runtime status dirty after a refresh
         // that was scheduled in the same turn. Two production scheduling
         // passes preserve that causal order without running unrelated control
@@ -2965,7 +2985,17 @@ pub const Fixture = struct {
         self.data_raft_uri_live[index] = false;
     }
 
+    pub fn restartPublicScenarioDataServer(self: *Fixture, index: usize) !void {
+        try self.stopDataServerForRestart(index);
+        errdefer self.data_server_paused[index] = false;
+        try self.restartDataServerFor(index, .public_scenario);
+    }
+
     fn restartDataServer(self: *Fixture, index: usize) !void {
+        try self.restartDataServerFor(index, .full_cluster);
+    }
+
+    fn restartDataServerFor(self: *Fixture, index: usize, comptime mode: enum { full_cluster, public_scenario }) !void {
         try self.initializeDataServer(index);
         errdefer {
             if (self.data_raft_listener_live[index]) {
@@ -2992,14 +3022,17 @@ pub const Fixture = struct {
         // the reporter incarnation and rebinding its advertised endpoints.
         // Register through the production metadata path so delayed reports
         // from the destroyed process are fenced and leader routing can move.
-        try self.registerDataServer(index);
+        try self.registerDataServer(&self.data_servers[index]);
         for (self.data_servers[0..self.data_server_count], 0..) |*server, server_index| {
             if (!self.data_server_live[server_index]) continue;
             try server.refreshRemoteMetadataSnapshot();
         }
         self.data_server_paused[index] = false;
-        try self.waitForStableDataLeaders();
-        try self.waitForDataRoutingReady();
+        // The public scenario checks its own groups and acknowledged keys.
+        if (mode == .full_cluster) {
+            try self.waitForStableDataLeaders();
+            try self.waitForDataRoutingReady();
+        }
     }
 
     /// Execute one cacheable embedding computation on the cache owned by the
@@ -3172,7 +3205,7 @@ pub const Fixture = struct {
         return error.ProductionDataRoutingRecoveryTimeout;
     }
 
-    pub fn start(self: *Fixture) void {
+    fn startDrivers(self: *Fixture) void {
         std.debug.assert(self.driver_future == null);
         std.debug.assert(self.workload_future == null);
         for (0..node_count) |index| {
@@ -3182,6 +3215,10 @@ pub const Fixture = struct {
         std.debug.assert(self.metadata_driver_future == null);
         self.metadata_driver_future = self.sim.io().async(driveMetadataRaft, .{self});
         self.driver_future = self.sim.io().async(driveControl, .{self});
+    }
+
+    pub fn start(self: *Fixture) void {
+        self.startDrivers();
         self.workload_future = self.sim.io().async(runWorkload, .{self});
         self.phase = .workload_started;
     }

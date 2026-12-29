@@ -7038,6 +7038,27 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const run_production_cluster_baseline_vopr_tests = b.addRunArtifact(production_cluster_baseline_vopr_tests);
     b.step("production-cluster-baseline-vopr-test", "Exact-replay the production DataServer baseline").dependOn(&run_production_cluster_baseline_vopr_tests.step);
+    const public_document_vopr_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = full_cluster_vopr_consumer_mod,
+        .filters = &.{
+            "metadata VOPR http cluster serves public lifecycle from a non-host node after public create",
+            "metadata VOPR http cluster forwards public split flow from a non-host node after public create",
+            "metadata VOPR http cluster uses live median key for automatic split planning",
+            "metadata VOPR http cluster uses remote live median key when metadata leader is not a shard replica",
+            "metadata VOPR http cluster serves public traffic across automatic split under delayed raft transport",
+            "metadata VOPR http cluster serves public traffic across automatic split after leader restart under delayed raft transport",
+            "metadata VOPR http cluster serves public traffic across automatic split after source leader restart under delayed raft transport",
+            "metadata VOPR http cluster serves public traffic across automatic split after leader partition under delayed raft transport",
+            "metadata VOPR http cluster serves public traffic across automatic split after metadata leader partition",
+            "metadata VOPR http cluster forwards public table io from a non-host node",
+            "metadata VOPR http cluster forwards public table io across split ranges from a non-host node",
+        },
+        .max_rss = full_cluster_vopr_max_rss,
+    });
+    const run_public_document_vopr_tests = b.addRunArtifact(public_document_vopr_tests);
+    b.step("production-cluster-public-document-vopr-test", "Exercise native distributed CREATE, non-host IO and split recovery on production data servers").dependOn(&run_public_document_vopr_tests.step);
+
     const production_cluster_bounded_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = full_cluster_vopr_consumer_mod,

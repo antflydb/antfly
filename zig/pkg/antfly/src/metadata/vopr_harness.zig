@@ -2208,7 +2208,7 @@ fn runAutomaticSplitPublicTrafficScenario(cfg: AutomaticSplitPublicTrafficScenar
         try cluster.restartNode(restart_index);
         try healMetadataFaults(&cluster);
         _ = (try cluster.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
-        try waitForMetadataReadAuthority(&cluster, cfg.post_failure_leader_wait_rounds);
+        _ = try waitForMetadataReadAuthority(&cluster, cfg.post_failure_leader_wait_rounds);
         try public_api.initLeaderBackedInPlace(std.testing.allocator, &cluster, roots);
         public_api_open = true;
         client = public_api.client;
@@ -6477,7 +6477,7 @@ fn healMetadataFaults(cluster: *MetadataHttpClusterVopr) !void {
     }
 }
 
-fn waitForMetadataReadAuthority(cluster: *MetadataHttpClusterVopr, max_rounds: usize) !void {
+fn waitForMetadataReadAuthority(cluster: *MetadataHttpClusterVopr, max_rounds: usize) !PublicApiLinearizableReadProof {
     for (0..max_rounds) |_| {
         try cluster.stepAll();
         const leader_index = cluster.currentMetadataLeaderIndex() orelse continue;
@@ -6488,7 +6488,7 @@ fn waitForMetadataReadAuthority(cluster: *MetadataHttpClusterVopr, max_rounds: u
         _ = proof.authoritativeNode(cluster) catch |err| switch (err) {
             error.NotLeader, error.MetadataLinearizableReadTimeout => continue,
         };
-        return;
+        return proof;
     }
     return error.MetadataLinearizableReadTimeout;
 }
@@ -6621,6 +6621,11 @@ fn applyDropTableMutation(
         }) orelse return if (binding.expected_table_id != null) error.TableDropBindingChanged else error.TableNotFound;
         defer projection.deinit(alloc);
         binding.check(projection.table.table_id) catch return error.TableDropBindingChanged;
+        const revision = if (binding.creation_fence != null and binding.creation_fence.? == .catalog)
+            (try store.systemCatalogMeta(alloc, target.cluster.metadata_group_id)).revision
+        else
+            null;
+        try binding.checkCreation(projection.fence.generation, revision);
         if (projection.fence.active()) return error.TableTransitionActive;
         if (projection.extension_owned) return error.ExtensionOwnedObject;
 
@@ -7163,6 +7168,8 @@ pub const MetadataAdminVoprSource = struct {
                 .free_admin_snapshot = freeAdminSnapshot,
                 .create_table = createTable,
                 .drop_table = dropTable,
+                .drop_table_exact_with_context = dropTableExact,
+                .mutate_schema = mutateSchema,
                 .update_schema = updateSchema,
                 .create_index = createIndex,
                 .drop_index = dropIndex,
@@ -7614,7 +7621,32 @@ pub const MetadataAdminVoprSource = struct {
         table_name: []const u8,
     ) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        _ = try applyDropTableMutation(self.node, alloc, .{ .name = table_name });
+        var result = try applyDropTableMutation(self.node, alloc, .{ .name = table_name });
+        defer result.deinit(alloc);
+    }
+
+    fn dropTableExact(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        binding: @import("topology_protocol.zig").DropTarget,
+    ) !metadata_table_topology_mutations.DropResult {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        try request.ensureActive();
+        return applyDropTableMutation(self.node, alloc, binding);
+    }
+
+    fn mutateSchema(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        mode: api_tables.SchemaMutationMode,
+        body: []const u8,
+        expected_version: ?u32,
+    ) !api_tables.SchemaMutationResult {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        var source = PublicApiStatusSource{ .node = self.node };
+        return PublicApiStatusSource.mutateSchema(&source, alloc, table_name, mode, body, expected_version);
     }
 
     pub fn updateSchema(
@@ -8296,7 +8328,11 @@ pub const VoprPublicClusterFixture = struct {
         return self.bootstrapWithDataPlaneOwnership(.external);
     }
 
-    fn bootstrapWithDataPlaneOwnership(
+    pub fn bootstrapExternalQuorum(self: *VoprPublicClusterFixture) !void {
+        try self.bootstrapQuorum(.external);
+    }
+
+    fn bootstrapQuorum(
         self: *VoprPublicClusterFixture,
         data_plane_ownership: MetadataHttpClusterVopr.DataPlaneOwnership,
     ) !void {
@@ -8432,7 +8468,15 @@ pub const VoprPublicClusterFixture = struct {
         }
         self.metadata_leader_index = try finishBootstrappedMetadataCluster(&self.cluster, 48, true);
         self.bootstrap_phase = .metadata_quorum_ready;
+    }
 
+    fn bootstrapWithDataPlaneOwnership(
+        self: *VoprPublicClusterFixture,
+        data_plane_ownership: MetadataHttpClusterVopr.DataPlaneOwnership,
+    ) !void {
+        try self.bootstrapQuorum(data_plane_ownership);
+        const alloc = self.alloc;
+        const sim = self.sim;
         var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
         defer workflow.deinit();
         const ranges = [_]metadata_table_manager.RangeRecord{
@@ -8748,10 +8792,11 @@ pub const VoprPublicClusterFixture = struct {
     pub fn configureStatementTransport(self: *VoprPublicClusterFixture, executor: http_common.RequestExecutor) !void {
         const cluster = &self.cluster;
         if (cluster.data_plane_ownership != .external or cluster.statements != null) return error.InvalidArgument;
-        const leader = cluster.currentMetadataLeaderIndex() orelse return error.NotLeader;
-        const node = cluster.node(leader);
+        const proof = try waitForMetadataReadAuthority(cluster, 48);
+        const node = cluster.node(proof.node_index);
         const identity = try node.metadataIncarnation() orelse return error.MetadataIncarnationUnavailable;
         const status = node.sim().raftStatus(metadata_group_id) orelse return error.NotLeader;
+        if (status.soft.role != .leader or status.hard.current_term != proof.term) return error.NotLeader;
         const fingerprint = try StatementRuntime.roster(cluster, status);
         for (cluster.cluster.node_live, 0..) |live, index| {
             if (!live or cluster.restart_in_progress[index]) return error.SimulationNodeUnavailable;
@@ -8770,7 +8815,7 @@ pub const VoprPublicClusterFixture = struct {
         };
         const encoded = try std.json.Stringify.valueAlloc(self.alloc, activation, .{});
         defer self.alloc.free(encoded);
-        try node.proposeInTerm(&.{.{ .activate_topology_protocol = encoded }}, status.hard.current_term, .{});
+        try node.proposeInTerm(&.{.{ .activate_topology_protocol = encoded }}, proof.term, .{});
         cluster.statements = .{ .executor = executor, .io = self.sim.io(), .activation = activation };
         errdefer cluster.statements = null;
         var owner = try StatementOwner.open(cluster);
@@ -8877,6 +8922,10 @@ pub const VoprPublicClusterFixture = struct {
     /// Native publication commits both routes and the terminal transition
     /// together. Only retire the marker after observing that exact cut.
     pub fn retireExternalDataSplit(self: *VoprPublicClusterFixture, transition_id: u64) !void {
+        try self.retireTableSplit(table_id, transition_id);
+    }
+
+    fn retireTableSplit(self: *VoprPublicClusterFixture, expected_table: u64, transition_id: u64) !void {
         var owner = try StatementOwner.open(&self.cluster);
         defer owner.close();
         const request = StatementRequest{ .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s };
@@ -8884,12 +8933,12 @@ pub const VoprPublicClusterFixture = struct {
         var snapshot = try owner.node.adminSnapshot();
         defer owner.node.freeAdminSnapshot(&snapshot);
         const row = snapshot.split_transitions[findSplitTransition(snapshot.split_transitions, transition_id) orelse return error.ExternalDataSplitNotFinalized];
-        if (row.phase != .finalized or row.table_contract.table_id != table_id) return error.ExternalDataSplitNotFinalized;
+        if (row.phase != .finalized or row.table_contract.table_id != expected_table) return error.ExternalDataSplitNotFinalized;
         const boundary = row.split_key orelse return error.ExternalDataSplitTopologyPublicationMismatch;
         var left = false;
         var right = false;
         for (snapshot.ranges) |range| {
-            if (range.table_id != table_id) continue;
+            if (range.table_id != expected_table) continue;
             if (range.group_id == row.source_group_id) left = std.mem.eql(u8, range.end_key orelse "", boundary);
             if (range.group_id == row.destination_group_id) right = std.mem.eql(u8, range.start_key, boundary) and
                 (range.end_key == null) == (row.source_range_end == null) and
@@ -12132,77 +12181,14 @@ test "metadata-only cluster preserves external data placements without shadow re
 }
 
 test "metadata VOPR http cluster serves public lifecycle from a non-host node after public create" {
-    var vopr_alloc_state: LeanVoprAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
-    defer _ = vopr_alloc_state.deinit();
-    const vopr_alloc = vopr_alloc_state.allocator();
+    try PublicDocumentScenario.run(publicDocumentLifecycle, 4860);
+}
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var store_a = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_c.deinit();
-    var store_d = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_d.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_a, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_b = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_b, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_c = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_c, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_d = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_d, .peers = &.{ 1, 2, 3, 4 } };
-
-    const root_a = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-a", .{tmp.sub_path});
-    defer vopr_alloc.free(root_a);
-    const root_b = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-b", .{tmp.sub_path});
-    defer vopr_alloc.free(root_b);
-    const root_c = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-c", .{tmp.sub_path});
-    defer vopr_alloc.free(root_c);
-    const root_d = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-d", .{tmp.sub_path});
-    defer vopr_alloc.free(root_d);
-    const cat_a = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-a.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-b.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-c.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_c);
-    const cat_d = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-lifecycle-d.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_d);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, 4860, root_a, cat_a),
-        makeHostVoprConfig(2, 4860, root_b, cat_b),
-        makeHostVoprConfig(3, 4860, root_c, cat_c),
-        makeHostVoprConfig(4, 4860, root_d, cat_d),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-        makeHostVoprDeps(&factory_d),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(vopr_alloc, 4860, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    try cluster.startAll();
-    defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
-    try cluster.publishClusterNodes(leader_index);
-    try cluster.publishClusterStores(leader_index);
-
-    var api_base_uris: [4][]const u8 = undefined;
-    const roots = [_][]const u8{ root_a, root_b, root_c, root_d };
-
-    var public_api: PublicApiTestRig(4) = undefined;
-    try public_api.initLeaderBackedInPlace(vopr_alloc, &cluster, roots);
-    defer public_api.deinit();
-    api_base_uris = public_api.api_base_uris;
-    var client = public_api.client;
-
+fn publicDocumentLifecycle(scenario: *PublicDocumentScenario) !void {
+    const cluster = scenario.cluster();
+    const fixture = scenario.fixture;
+    var client = scenario.publicClient();
+    const api_base_uris = &fixture.data_api_uris;
     const create_body = try test_contract_helpers.encodeCreateTableRequest(std.heap.page_allocator, "clustered public docs");
     defer std.heap.page_allocator.free(create_body);
     var created = try client.createTable(api_base_uris[0], "docs", create_body);
@@ -12211,11 +12197,17 @@ test "metadata VOPR http cluster serves public lifecycle from a non-host node af
     defer created_table.deinit();
     try std.testing.expectEqualStrings("docs", created_table.value.name);
 
-    const created_range = try waitForFirstProjectedRange(&cluster, leader_index, null, 3, true, 48);
+    const created_range = try waitForFirstProjectedRange(cluster, (try scenario.leader()).index, 1, 0, false, 96);
+    const table_id = created_range.table_id;
     const group_id = created_range.group_id;
-    try std.testing.expectEqual(@as(usize, 3), created_range.active_count);
-    const client_index = created_range.non_host_index orelse return error.TestExpectedEqual;
-    const client_base = api_base_uris[client_index];
+    try std.testing.expect(table_id != 0);
+    try std.testing.expect(group_id != 0);
+    _ = try scenario.awaitActivation(table_id, group_id, 3);
+    try scenario.maintainAll();
+    const gateway = try scenario.addNonHost();
+    try gateway.expectAbsent(group_id);
+    const client_index = gateway.follower;
+    const client_base = gateway.api_url.?;
 
     // Exercise the local/eventual and leader-authoritative compact routing
     // paths independently. The authoritative capture must complete a real
@@ -12240,9 +12232,6 @@ test "metadata VOPR http cluster serves public lifecycle from a non-host node af
     try std.testing.expectEqual(cluster.metadata_group_id, authoritative_routing.value.metadata_group_id);
     try std.testing.expect(authoritative_routing.value.catalog_revision >= eventual_routing.value.catalog_revision);
 
-    const group_leader_index = (try waitForGroupLeaderIndex(&cluster, group_id, 96)) orelse return error.TestExpectedEqual;
-    try ensureGroupTextIndex(&cluster, roots[group_leader_index], group_id, api_tables.default_full_text_index_name, 40);
-
     const TableListEntry = struct { name: []const u8 };
 
     var listed_tables = try client.fetchTables(client_base, null);
@@ -12263,15 +12252,16 @@ test "metadata VOPR http cluster serves public lifecycle from a non-host node af
     );
     defer updated_schema.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, updated_schema.body, "\"document_schemas\"") != null);
-    try std.testing.expect(try waitForProjectedTableFieldContains(&cluster, "docs", .schema_json, "\"body\":{\"type\":\"text\"}", true, 40));
-    try std.testing.expect(try waitForNodeProjectedTableFieldContains(&cluster, client_index, "docs", .indexes_json, "\"full_text_index_v0\"", true, 96));
+    try std.testing.expect(try waitForProjectedTableFieldContains(cluster, "docs", .schema_json, "\"body\":{\"type\":\"text\"}", true, 40));
+    try std.testing.expect(try waitForNodeProjectedTableFieldContains(cluster, client_index, "docs", .indexes_json, "\"full_text_index_v0\"", true, 96));
 
     const create_index_body = try test_contract_helpers.encodeCreateIndexRequest(std.heap.page_allocator, "embed_idx");
     defer std.heap.page_allocator.free(create_index_body);
     var created_index = try client.createTableIndex(client_base, "docs", "embed_idx", create_index_body);
     defer created_index.deinit(std.heap.page_allocator);
-    try std.testing.expect(try waitForProjectedTableFieldContains(&cluster, "docs", .indexes_json, "\"embed_idx\"", true, 40));
+    try std.testing.expect(try waitForProjectedTableFieldContains(cluster, "docs", .indexes_json, "\"embed_idx\"", true, 40));
 
+    try scenario.maintainAll();
     var listed_indexes = try client.fetchTableIndexes(client_base, "docs");
     defer listed_indexes.deinit(std.heap.page_allocator);
     var parsed_indexes = try std.json.parseFromSlice([]std.json.Value, std.heap.page_allocator, listed_indexes.body, .{});
@@ -12307,6 +12297,7 @@ test "metadata VOPR http cluster serves public lifecycle from a non-host node af
     var dropped_index = try client.deleteTableIndex(client_base, "docs", "embed_idx");
     defer dropped_index.deinit(std.heap.page_allocator);
 
+    try gateway.server.?.refreshRemoteMetadataSnapshot();
     var listed_indexes_after_drop = try client.fetchTableIndexes(client_base, "docs");
     defer listed_indexes_after_drop.deinit(std.heap.page_allocator);
     var parsed_indexes_after_drop = try std.json.parseFromSlice([]std.json.Value, std.heap.page_allocator, listed_indexes_after_drop.body, .{});
@@ -12315,6 +12306,7 @@ test "metadata VOPR http cluster serves public lifecycle from a non-host node af
 
     var dropped_table = try client.dropTable(client_base, "docs");
     defer dropped_table.deinit(std.heap.page_allocator);
+    try gateway.server.?.refreshRemoteMetadataSnapshot();
     var listed_tables_after_drop = try client.fetchTables(client_base, null);
     defer listed_tables_after_drop.deinit(std.heap.page_allocator);
     var parsed_tables_after_drop = try std.json.parseFromSlice([]TableListEntry, std.heap.page_allocator, listed_tables_after_drop.body, .{ .ignore_unknown_fields = true });
@@ -12417,131 +12409,14 @@ test "metadata VOPR http cluster seeds default admin for auth-enabled public api
 }
 
 test "metadata VOPR http cluster forwards public split flow from a non-host node after public create" {
-    var vopr_alloc_state: LeanVoprAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
-    defer _ = vopr_alloc_state.deinit();
-    const vopr_alloc = vopr_alloc_state.allocator();
+    try PublicDocumentScenario.run(publicDocumentSplit, 4861);
+}
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var store_a = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_c.deinit();
-    var store_d = raft_engine.core.MemoryStorage.init(vopr_alloc);
-    defer store_d.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_a, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_b = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_b, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_c = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_c, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_d = TestDescriptorFactory{ .alloc = vopr_alloc, .store = &store_d, .peers = &.{ 1, 2, 3, 4 } };
-
-    const root_a = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-a", .{tmp.sub_path});
-    defer vopr_alloc.free(root_a);
-    const root_b = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-b", .{tmp.sub_path});
-    defer vopr_alloc.free(root_b);
-    const root_c = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-c", .{tmp.sub_path});
-    defer vopr_alloc.free(root_c);
-    const root_d = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-d", .{tmp.sub_path});
-    defer vopr_alloc.free(root_d);
-    const cat_a = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-a.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-b.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-c.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_c);
-    const cat_d = try std.fmt.allocPrint(vopr_alloc, ".zig-cache/tmp/{s}/meta-sim-public-split-d.txt", .{tmp.sub_path});
-    defer vopr_alloc.free(cat_d);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, 4861, root_a, cat_a),
-        makeHostVoprConfig(2, 4861, root_b, cat_b),
-        makeHostVoprConfig(3, 4861, root_c, cat_c),
-        makeHostVoprConfig(4, 4861, root_d, cat_d),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-        makeHostVoprDeps(&factory_d),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(vopr_alloc, 4861, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    try cluster.startAll();
-    defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
-    try cluster.publishClusterNodes(leader_index);
-    try cluster.publishClusterStores(leader_index);
-
-    var http_io = std.Io.Threaded.init(leanVoprHttpAllocator(), .{ .stack_size = lean_vopr_thread_stack_size });
-    defer http_io.deinit();
-
-    var metadata_admin_listeners: [4]metadata_http_test_runtime.Runtime = undefined;
-    var metadata_admin_servers: [4]metadata_http_server.MetadataHttpServer = undefined;
-    var metadata_admin_sources: [4]MetadataAdminVoprSource = undefined;
-    var metadata_apis: [4][]const u8 = undefined;
-    try startMetadataAdminServers(
-        4,
-        vopr_alloc,
-        &cluster,
-        &http_io,
-        &metadata_admin_listeners,
-        &metadata_admin_servers,
-        &metadata_admin_sources,
-        &metadata_apis,
-    );
-    defer for (&metadata_admin_listeners) |*listener| listener.deinit();
-    defer deinitMetadataAdminServers(4, &metadata_admin_servers);
-    defer for (metadata_apis) |uri| vopr_alloc.free(uri);
-
-    var listeners: [4]api_http_test_runtime.Runtime = undefined;
-    var servers: [4]api_http_server.ApiHttpServer = undefined;
-    var status_sources: [4]PublicApiStatusSource = undefined;
-    var catalog_sources: [4]PublicApiCatalogSource = undefined;
-    var routers: [4]PublicApiRouter(4) = undefined;
-    var read_sources: [4]api_table_reads.HostedProvisionedTableReadSource = undefined;
-    var write_sources: [4]api_table_writes.HostedProvisionedTableWriteSource = undefined;
-    var api_base_uris: [4][]const u8 = undefined;
-    const roots = [_][]const u8{ root_a, root_b, root_c, root_d };
-
-    var forward_executor: std_http_executor.StdHttpExecutor = undefined;
-    forward_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer forward_executor.deinit();
-    try startPublicApiServers(
-        4,
-        vopr_alloc,
-        &cluster,
-        http_io.io(),
-        http_io.async_limit,
-        &roots,
-        .local,
-        forward_executor.executor(),
-        &listeners,
-        &servers,
-        &status_sources,
-        &catalog_sources,
-        &routers,
-        &read_sources,
-        &write_sources,
-        .{},
-        &api_base_uris,
-    );
-    defer for (api_base_uris) |uri| vopr_alloc.free(uri);
-    defer deinitPublicApiStack(4, &listeners, &servers, &write_sources);
-
-    var client_executor: std_http_executor.StdHttpExecutor = undefined;
-    client_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer client_executor.deinit();
-    var client = api_http_client.ApiHttpClient.init(std.heap.page_allocator, client_executor.executor());
-    _ = client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-    var metadata_client = metadata_http_client.MetadataHttpClient.init(std.heap.page_allocator, client_executor.executor());
-
+fn publicDocumentSplit(scenario: *PublicDocumentScenario) !void {
+    const cluster = scenario.cluster();
+    const fixture = scenario.fixture;
+    var client = scenario.publicClient();
+    const api_base_uris = &fixture.data_api_uris;
     const create_body = try test_contract_helpers.encodeCreateTableRequest(std.heap.page_allocator, "split public docs");
     defer std.heap.page_allocator.free(create_body);
     var created = try client.createTable(api_base_uris[0], "docs", create_body);
@@ -12550,46 +12425,44 @@ test "metadata VOPR http cluster forwards public split flow from a non-host node
     defer created_table.deinit();
     try std.testing.expectEqualStrings("docs", created_table.value.name);
 
-    const created_range = try waitForFirstProjectedRange(&cluster, leader_index, null, 3, false, 96);
+    const created_range = try waitForFirstProjectedRange(cluster, (try scenario.leader()).index, 1, 0, false, 96);
     const table_id = created_range.table_id;
-    const source_group_id = created_range.group_id;
+    const group_id = created_range.group_id;
     try std.testing.expect(table_id != 0);
-    try std.testing.expect(source_group_id != 0);
-    try ensureGroupTextIndexOnActiveReplicas(&cluster, roots[0..], source_group_id, api_tables.default_full_text_index_name, 40);
-    try reportSplitCandidateStatus(&cluster.node(leader_index), source_group_id, 12, 4096, "doc:m");
-
+    try std.testing.expect(group_id != 0);
+    _ = try scenario.awaitActivation(table_id, group_id, 3);
+    try scenario.maintainAll();
+    for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+    var metadata_client = metadata_http_client.MetadataHttpClient.init(std.heap.page_allocator, fixture.executor.executor());
+    _ = metadata_client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
     const split_body = try std.fmt.allocPrint(std.testing.allocator, "{{\"transition_id\":486101,\"source_group_id\":{d},\"destination_group_id\":{d},\"split_key\":\"doc:m\"}}", .{
-        source_group_id,
-        source_group_id + 1,
+        group_id,
+        group_id + 1,
     });
     defer std.testing.allocator.free(split_body);
     try metadata_client.requestTableSplit(
-        metadata_apis[currentMetadataLeaderIndex(&cluster) orelse leader_index],
+        fixture.metadata_base_uris[(try scenario.leader()).index],
         "docs",
         split_body,
     );
 
-    try std.testing.expect(try waitForSplitTransitionFinalized(&cluster, 486101, null, leader_index, 48));
-    var workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
-    defer workflow.deinit();
-    const reconcile_index = currentMetadataLeaderIndex(&cluster) orelse leader_index;
-    try workflow.bootstrapDesiredFromCommitted(&cluster.node(reconcile_index));
-    _ = try retireFinalizedSplitTransition(cluster.node(reconcile_index), workflow.controlLoop());
-
-    const split_route = try waitForPublicSplitRoute(&cluster, catalog_sources[0..], "docs", leader_index, 48);
-    const left_group = split_route.left_group;
-    const right_group = split_route.right_group;
+    try scenario.finishSplit(table_id, 486101);
+    const gateway = try scenario.addNonHost();
+    const route = try waitForSplitResolvedGroups(cluster, gateway.server.?.read_source.catalog, "docs", 48);
+    const left_group = route.left_group;
+    const right_group = route.right_group;
     try std.testing.expect(left_group != 0);
     try std.testing.expect(right_group != 0);
     try std.testing.expect(left_group != right_group);
-    const routed_client_index = split_route.client_index orelse return error.TestExpectedEqual;
-    const client_base = api_base_uris[routed_client_index];
-
-    const left_leader_index = (try waitForGroupLeaderIndex(&cluster, left_group, 96)) orelse return error.TestExpectedEqual;
-    const right_leader_index = (try waitForGroupLeaderIndex(&cluster, right_group, 96)) orelse return error.TestExpectedEqual;
-    try ensureGroupTextIndex(&cluster, roots[left_leader_index], left_group, api_tables.default_full_text_index_name, 40);
-    try ensureGroupTextIndex(&cluster, roots[right_leader_index], right_group, api_tables.default_full_text_index_name, 40);
-    try reportMergeCandidateStatuses(&cluster.node(leader_index), left_group, 16, 4096, right_group, 12, 3072);
+    try std.testing.expectEqual(group_id, left_group);
+    try std.testing.expectEqual(group_id + 1, right_group);
+    _ = try scenario.waitGroupLeader(left_group, 3);
+    _ = try scenario.waitGroupLeader(right_group, 3);
+    try gateway.expectAbsent(left_group);
+    try gateway.expectAbsent(right_group);
+    const client_base = gateway.api_url.?;
+    try scenario.maintainAll();
+    for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
 
     var batch = try client.fetchBatch(client_base, "docs",
         \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left side","status":"published"},"doc:b":{"title":"beta","body":"hello left beta","status":"published"},"doc:y":{"title":"gamma","body":"hello right gamma","status":"published"},"doc:z":{"title":"zeta","body":"hello right side","status":"published"}}}
@@ -13459,238 +13332,19 @@ test "metadata VOPR http cluster drives automatic split through the control loop
 }
 
 test "metadata VOPR http cluster uses live median key for automatic split planning" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var store_a = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_c.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_a, .peers = &.{ 1, 2, 3 } };
-    var factory_b = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_b, .peers = &.{ 1, 2, 3 } };
-    var factory_c = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_c, .peers = &.{ 1, 2, 3 } };
-
-    const root_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-live-median-a", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_a);
-    const root_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-live-median-b", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_b);
-    const root_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-live-median-c", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_c);
-    factory_a.split_runtime.replica_root_dir = root_a;
-    factory_b.split_runtime.replica_root_dir = root_b;
-    factory_c.split_runtime.replica_root_dir = root_c;
-    const cat_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-live-median-a.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-live-median-b.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-live-median-c.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_c);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, 4510, root_a, cat_a),
-        makeHostVoprConfig(2, 4510, root_b, cat_b),
-        makeHostVoprConfig(3, 4510, root_c, cat_c),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 4510, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    defer cluster.stopAll();
-    const leader_index = try startBootstrappedMetadataCluster(&cluster, 48, true);
-
-    var workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
-    defer workflow.deinit();
-    const initial_ranges = [_]metadata_table_manager.RangeRecord{.{
-        .group_id = 45112,
-        .table_id = 4512,
-        .start_key = "doc:a",
-        .end_key = null,
-    }};
-    try createActiveTableRanges(&workflow, &cluster, leader_index, .{
-        .table_id = 4512,
-        .name = "docs",
-        .indexes_json = api_tables.default_indexes_json,
-        .desired_replica_count = 3,
-        .min_ranges = 1,
-    }, initial_ranges[0..], 32);
-
-    var auto_loop = metadata_control_loop.MetadataControlLoop.initWithConfig(std.testing.allocator, .{
-        .max_shard_size_bytes = 100,
-    });
-    defer auto_loop.deinit();
-    try bootstrapDesiredLoop(cluster.node(leader_index), &auto_loop);
-
-    const roots = [_][]const u8{ root_a, root_b, root_c };
-    var public_api: PublicApiTestRig(3) = undefined;
-    try public_api.initLeaderBackedInPlace(std.testing.allocator, &cluster, roots);
-    defer public_api.deinit();
-    var client = public_api.client;
-    const client_index = (try waitForGroupLeaderIndex(&cluster, 45112, 64)) orelse return error.TestExpectedEqual;
-    const client_base = public_api.api_base_uris[client_index];
-    try ensureGroupTextIndex(&cluster, roots[client_index], 45112, api_tables.default_full_text_index_name, 40);
-
-    var batch = try client.fetchBatch(client_base, "docs",
-        \\{"inserts":{"doc:a":{"title":"alpha","body":"left"},"doc:m":{"title":"mid","body":"middle"},"doc:z":{"title":"zeta","body":"right"}}}
-    );
-    defer batch.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":3") != null);
-
-    var lookup = try client.fetchLookup(client_base, "docs", "doc:m", null);
-    defer lookup.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, lookup.body, "\"mid\"") != null);
-
-    try reportSplitCandidateStatus(cluster.node(leader_index), 45112, 256, 180, "doc:t");
-    try cluster.stepAll();
-
-    const split_summary = try requireLeasedReconcile(cluster.node(leader_index), &auto_loop);
-    try std.testing.expectEqual(@as(usize, 1), split_summary.split_admissions);
-
-    const query_index = currentMetadataLeaderIndex(&cluster) orelse leader_index;
-    const transitions = try cluster.node(query_index).listProjectedSplitTransitions(std.testing.allocator);
-    defer cluster.node(query_index).freeProjectedSplitTransitions(std.testing.allocator, transitions);
-    try std.testing.expectEqual(@as(usize, 1), transitions.len);
-    try std.testing.expectEqualStrings("doc:m", transitions[0].split_key.?);
+    try PublicDocumentScenario.run(struct {
+        fn check(scenario: *PublicDocumentScenario) !void {
+            try scenario.liveMedian(4512, 45112, false);
+        }
+    }.check, 4512);
 }
 
 test "metadata VOPR http cluster uses remote live median key when metadata leader is not a shard replica" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var store_a = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_c.deinit();
-    var store_d = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_d.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_a, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_b = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_b, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_c = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_c, .peers = &.{ 1, 2, 3, 4 } };
-    var factory_d = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_d, .peers = &.{ 1, 2, 3, 4 } };
-
-    const root_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-a", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_a);
-    const root_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-b", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_b);
-    const root_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-c", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_c);
-    const root_d = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-d", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_d);
-    factory_a.split_runtime.replica_root_dir = root_a;
-    factory_b.split_runtime.replica_root_dir = root_b;
-    factory_c.split_runtime.replica_root_dir = root_c;
-    factory_d.split_runtime.replica_root_dir = root_d;
-    const cat_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-a.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-b.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-c.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_c);
-    const cat_d = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/metadata-vopr-auto-split-remote-median-d.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_d);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, 4510, root_a, cat_a),
-        makeHostVoprConfig(2, 4510, root_b, cat_b),
-        makeHostVoprConfig(3, 4510, root_c, cat_c),
-        makeHostVoprConfig(4, 4510, root_d, cat_d),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-        makeHostVoprDeps(&factory_d),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 4510, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    defer cluster.stopAll();
-    const initial_leader = try startBootstrappedMetadataCluster(&cluster, 48, true);
-
-    var workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
-    defer workflow.deinit();
-    const initial_ranges = [_]metadata_table_manager.RangeRecord{.{
-        .group_id = 45113,
-        .table_id = 4513,
-        .start_key = "doc:a",
-        .end_key = null,
-    }};
-    try createActiveTableRanges(&workflow, &cluster, initial_leader, .{
-        .table_id = 4513,
-        .name = "docs",
-        .indexes_json = api_tables.default_indexes_json,
-        .desired_replica_count = 3,
-        .min_ranges = 1,
-    }, initial_ranges[0..], 48);
-
-    var remote_metadata_leader: ?usize = null;
-    for (0..4) |i| {
-        if (cluster.node(i).status(45113) != .active) {
-            remote_metadata_leader = i;
-            break;
+    try PublicDocumentScenario.run(struct {
+        fn check(scenario: *PublicDocumentScenario) !void {
+            try scenario.liveMedian(4513, 45113, true);
         }
-    }
-    const forced_leader = remote_metadata_leader orelse return error.TestExpectedEqual;
-
-    // An ordinary campaign can be rejected while the leader lease is
-    // valid. Let the leader catch up the non-host and hand off explicitly.
-    {
-        cluster.scheduler_gate.lock();
-        defer cluster.scheduler_gate.unlock();
-        const current = cluster.currentMetadataLeaderIndex() orelse return error.TestExpectedEqual;
-        if (current != forced_leader) {
-            const target_id = cluster.cluster.configs[forced_leader].host.http.host.local_node_id;
-            try cluster.node(current).sim().transferLeader(cluster.metadata_group_id, target_id);
-        }
-    }
-    try std.testing.expect(try waitForMetadataLeaderIndex(&cluster, forced_leader, 96));
-    try std.testing.expect(cluster.node(forced_leader).status(45113) != .active);
-
-    var auto_loop = metadata_control_loop.MetadataControlLoop.initWithConfig(std.testing.allocator, .{
-        .max_shard_size_bytes = 100,
-    });
-    defer auto_loop.deinit();
-    try bootstrapDesiredLoop(cluster.node(forced_leader), &auto_loop);
-
-    const roots = [_][]const u8{ root_a, root_b, root_c, root_d };
-    var public_api: PublicApiTestRig(4) = undefined;
-    try public_api.initLeaderBackedInPlace(std.testing.allocator, &cluster, roots);
-    defer public_api.deinit();
-    var client = public_api.client;
-    const client_index = (try waitForGroupLeaderIndex(&cluster, 45113, 64)) orelse return error.TestExpectedEqual;
-    const client_base = public_api.api_base_uris[client_index];
-    try ensureGroupTextIndex(&cluster, roots[client_index], 45113, api_tables.default_full_text_index_name, 40);
-
-    var batch = try client.fetchBatch(client_base, "docs",
-        \\{"inserts":{"doc:a":{"title":"alpha","body":"left"},"doc:m":{"title":"mid","body":"middle"},"doc:z":{"title":"zeta","body":"right"}}}
-    );
-    defer batch.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":3") != null);
-
-    var lookup = try client.fetchLookup(client_base, "docs", "doc:m", null);
-    defer lookup.deinit(std.heap.page_allocator);
-    try std.testing.expect(std.mem.indexOf(u8, lookup.body, "\"mid\"") != null);
-
-    try reportSplitCandidateStatus(cluster.node(forced_leader), 45113, 256, 180, "doc:t");
-    try cluster.stepAll();
-
-    const split_summary = try requireLeasedReconcile(cluster.node(forced_leader), &auto_loop);
-    try std.testing.expectEqual(@as(usize, 1), split_summary.split_admissions);
-
-    const query_index = currentMetadataLeaderIndex(&cluster) orelse forced_leader;
-    const transitions = try cluster.node(query_index).listProjectedSplitTransitions(std.testing.allocator);
-    defer cluster.node(query_index).freeProjectedSplitTransitions(std.testing.allocator, transitions);
-    try std.testing.expectEqual(@as(usize, 1), transitions.len);
-    try std.testing.expectEqualStrings("doc:m", transitions[0].split_key.?);
+    }.check, 4513);
 }
 
 test "metadata VOPR http cluster completes automatic split after metadata leader restart" {
@@ -14444,8 +14098,16 @@ test "metadata VOPR http cluster completes automatic split after leader partitio
     try std.testing.expectEqual(@as(usize, 2), ranges.len);
 }
 
+fn runNativeSplitTraffic(comptime cfg: AutomaticSplitPublicTrafficScenario) !void {
+    try PublicDocumentScenario.run(struct {
+        fn check(scenario: *PublicDocumentScenario) !void {
+            try scenario.automaticSplit(cfg);
+        }
+    }.check, cfg.table_id);
+}
+
 test "metadata VOPR http cluster serves public traffic across automatic split under delayed raft transport" {
-    try runAutomaticSplitPublicTrafficScenario(.{
+    try runNativeSplitTraffic(.{
         .table_id = 4518,
         .path_prefix = "metadata-vopr-auto-split-public-delay",
         .description = "automatic split public delay docs",
@@ -14465,7 +14127,7 @@ test "metadata VOPR http cluster serves public traffic across automatic split un
 }
 
 test "metadata VOPR http cluster serves public traffic across automatic split after leader restart under delayed raft transport" {
-    try runAutomaticSplitPublicTrafficScenario(.{
+    try runNativeSplitTraffic(.{
         .table_id = 4523,
         .path_prefix = "metadata-vopr-auto-split-public-delay-restart",
         .description = "automatic split public delay restart docs",
@@ -14488,7 +14150,7 @@ test "metadata VOPR http cluster serves public traffic across automatic split af
 }
 
 test "metadata VOPR http cluster serves public traffic across automatic split after source leader restart under delayed raft transport" {
-    try runAutomaticSplitPublicTrafficScenario(.{
+    try runNativeSplitTraffic(.{
         .table_id = 4548,
         .path_prefix = "metadata-vopr-auto-split-public-source-restart",
         .description = "automatic split public source restart docs",
@@ -14510,7 +14172,7 @@ test "metadata VOPR http cluster serves public traffic across automatic split af
 }
 
 test "metadata VOPR http cluster serves public traffic across automatic split after leader partition under delayed raft transport" {
-    try runAutomaticSplitPublicTrafficScenario(.{
+    try runNativeSplitTraffic(.{
         .table_id = 4522,
         .path_prefix = "metadata-vopr-auto-split-public-delay-partition",
         .description = "automatic split public delay partition docs",
@@ -14533,7 +14195,7 @@ test "metadata VOPR http cluster serves public traffic across automatic split af
 }
 
 test "metadata VOPR http cluster serves public traffic across automatic split after metadata leader partition" {
-    try runAutomaticSplitPublicTrafficScenario(.{
+    try runNativeSplitTraffic(.{
         .table_id = 4527,
         .path_prefix = "metadata-vopr-auto-split-public-partition",
         .description = "automatic split public partition docs",
@@ -16044,218 +15706,495 @@ test "metadata VOPR http cluster retires merge donor replicas across nodes" {
     try std.testing.expect(try cluster.waitForGroupStatus(4822, .absent, 40));
 }
 
-test "metadata VOPR http cluster forwards public table io from a non-host node" {
-    const TestStatusSource = struct {
-        node: MetadataHttpNodeVopr,
+// Real storage owners for document tests. Metadata hosts no shadow replicas.
+// Keep the fixture and every in-flight request alive through scheduler drain.
+const PublicDocumentScenario = struct {
+    const Fixture = @import("../vopr/production_cluster.zig").Fixture;
+    const Scenario = *const fn (*PublicDocumentScenario) anyerror!void;
 
-        fn iface(self: *@This()) api_http_server.StatusSource {
-            return .{
-                .ptr = self,
-                .vtable = &.{
-                    .status = status,
-                    .admin_snapshot = adminSnapshot,
-                    .free_admin_snapshot = freeAdminSnapshot,
-                },
+    fixture: *Fixture,
+    non_host: ?*NonHost = null,
+
+    // The non-host connects after all three voters are placed. It owns a
+    // separate enrolled store, API listener and Raft transport. Start with
+    // a follower and keep all voters available for authoritative requests.
+    const NonHost = struct {
+        const Lane = @import("../storage/vopr_durable_job_lane.zig").Lane;
+        const Backend = @import("antfly_local_sources").storage_background_runtime.BackendRuntimeHandle;
+        const Capacity = @import("../vopr/production_cluster.zig").ModeledCapacitySource;
+
+        runtime: ?Backend = null,
+        jobs: ?Lane = null,
+        root_buffer: [128]u8 = undefined,
+        catalog_buffer: [128]u8 = undefined,
+        capacity: Capacity = undefined,
+        server: ?data_mod.runtime.DataServer = null,
+        transport: ?raft_transport.HttpxRuntime = null,
+        api_url: ?[]u8 = null,
+        follower: usize = 0,
+
+        fn start(self: *NonHost, fixture: *Fixture) !void {
+            const alloc = fixture.alloc;
+            const io = fixture.sim.io();
+            const quorum = &fixture.metadata.?.cluster;
+            const current = (try waitForMetadataReadAuthority(quorum, 48)).node_index;
+            self.follower = (current + 1) % VoprPublicClusterFixture.node_count;
+            var metadata_urls: [VoprPublicClusterFixture.node_count][]const u8 = undefined;
+            for (&metadata_urls, 0..) |*url, i| url.* = fixture.metadata_base_uris[(self.follower + i) % metadata_urls.len];
+            const executors: [VoprPublicClusterFixture.node_count]http_common.RequestExecutor = @splat(fixture.executor.executor());
+            self.runtime = try Backend.init(alloc, .{
+                .backend = .manual,
+                .borrowed_io = .{ .general = io },
+                .filesystem_io = io,
+            });
+            self.jobs = Lane.init(alloc, io);
+            self.runtime.?.ptr().durable_jobs = self.jobs.?.lane();
+            self.capacity = .{
+                .sim = fixture.sim,
+                .root = try std.fmt.bufPrint(&self.root_buffer, ".zig-cache/tmp/{s}/production-data-4", .{fixture.metadata.?.tmp.sub_path}),
+                .catalog = try std.fmt.bufPrint(&self.catalog_buffer, ".zig-cache/tmp/{s}/production-data-4.catalog", .{fixture.metadata.?.tmp.sub_path}),
+                .capacity_bytes = 2 * 1024 * 1024 * 1024,
+                .domain_id = @as(u128, vopr.id.stable("full-cluster", "public-nonhost")),
             };
-        }
-
-        fn status(ptr: *anyopaque) !metadata_api.MetadataStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return try self.node.metadataStatus();
-        }
-
-        fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return try self.node.adminSnapshot();
-        }
-
-        fn freeAdminSnapshot(ptr: *anyopaque, snapshot: *metadata_api.AdminSnapshot) void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.node.freeAdminSnapshot(snapshot);
-        }
-    };
-
-    const TestCatalogSource = PublicApiCatalogSource;
-
-    const TestRouter = struct {
-        node: MetadataHttpNodeVopr,
-        cluster: *MetadataHttpClusterVopr,
-        api_base_uris: *const [3][]const u8,
-
-        fn iface(self: *@This()) api_table_router.HostedGroupRouter {
-            return .{
-                .ptr = self,
-                .vtable = &.{
-                    .local_node_id = localNodeId,
-                    .local_status = localStatus,
-                    .group_leader_node_id = groupLeaderNodeId,
-                    .node_status = nodeStatus,
-                    .node_base_uri = nodeBaseUri,
+            self.server = try data_mod.runtime.DataServer.initFromMetadataApiUrls(alloc, .{
+                .replica_root_dir = self.capacity.root,
+                .replica_catalog_path = self.capacity.catalog,
+                .data_raft_state_backend = .file_image,
+                .store_registration = .{
+                    .node_id = 4,
+                    .store_id = 4,
+                    .api_url = "",
+                    .raft_url = "",
+                    .failure_domain = "rack-d",
                 },
-            };
-        }
-
-        fn localNodeId(ptr: *anyopaque) u64 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return @as(u64, @intCast(self.node.index + 1));
-        }
-
-        fn localStatus(ptr: *anyopaque, group_id: u64) raft_host.HostedReplicaStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.node.status(group_id);
-        }
-
-        fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64) ?u64 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            for (self.cluster.cluster.nodes) |*sim| {
-                if (sim.leaderId(group_id)) |leader_id| return leader_id;
+                .process_memory_limit_bytes = 512 * 1024 * 1024,
+                .capacity_source = self.capacity.source(),
+                .backend_runtime = self.runtime.?.ptr(),
+                .h1_disconnect_probe = fixture.http_disconnect_probe.iface(),
+                .api_server_cfg = .{
+                    .internal_service_secret = vopr_internal_service_secret,
+                    .internal_service_issuer = "metadata-vopr",
+                },
+                .metadata_request_executors = &executors,
+                .data_raft_request_executor = fixture.raft_executor.executor(),
+                .data_raft_listener_external = true,
+                .data_raft_async_send_worker_count = 1,
+            }, &metadata_urls);
+            const server = &self.server.?;
+            const raft = server.data_raft orelse return error.MissingDataRaft;
+            self.transport = try raft_transport.HttpxRuntime.start(alloc, io, raft.host.http_host.server.executor());
+            server.store_registration.?.raft_url = self.transport.?.base_uri;
+            try server.startPublicHttp();
+            self.api_url = try server.baseUri(alloc);
+            try fixture.enrollDataServer(server, self.capacity.root);
+            try server.refreshRemoteMetadataSnapshot();
+            try server.runControlRoundOnly();
+            const leader_index = (try waitForMetadataReadAuthority(quorum, 48)).node_index;
+            try std.testing.expect(leader_index != self.follower);
+            const leader_node = quorum.node(leader_index);
+            var snapshot = try leader_node.adminSnapshot();
+            defer leader_node.freeAdminSnapshot(&snapshot);
+            for (snapshot.stores) |store| {
+                if (store.store_id != 4 or store.node_id != 4) continue;
+                try std.testing.expect(store.reporter_incarnation != 0);
+                try std.testing.expect(store.replica_root_incarnation != 0);
+                try std.testing.expect(!std.mem.allEqual(u8, &store.replica_root_public_key, 0));
+                try std.testing.expectEqualStrings(self.api_url.?, store.api_url);
+                try std.testing.expectEqualStrings(self.transport.?.base_uri, store.raft_url);
+                return;
             }
-            return null;
+            return error.StoreRegistrationNotVisible;
         }
 
-        fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64) raft_host.HostedReplicaStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (node_id == 0 or node_id > self.cluster.cluster.nodes.len) return .absent;
-            return self.cluster.node(@intCast(node_id - 1)).status(group_id);
+        fn expectAbsent(self: *NonHost, group: u64) !void {
+            const raft = self.server.?.data_raft orelse return error.MissingDataRaft;
+            try std.testing.expectEqual(raft_host.HostedReplicaStatus.absent, raft.host.http_host.host.status(group));
+            try std.testing.expect(raft.host.http_host.host.raftStatus(group) == null);
         }
 
-        fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (node_id == 0 or node_id > self.api_base_uris.len) return null;
-            return try alloc.dupe(u8, self.api_base_uris[node_id - 1]);
+        fn stop(self: *NonHost) void {
+            if (self.server) |*server| {
+                server.beginTeardown();
+                if (server.data_raft) |raft| raft.beginTransportShutdown();
+            }
+            if (self.transport) |*transport| transport.requestStop();
+        }
+
+        fn deinit(self: *NonHost, alloc: std.mem.Allocator) void {
+            if (self.server) |*server| server.quiesceBackgroundWork();
+            if (self.transport) |*transport| transport.deinit();
+            if (self.server) |*server| server.deinit();
+            if (self.api_url) |url| alloc.free(url);
+            if (self.jobs) |*jobs| jobs.deinit();
+            if (self.runtime) |*runtime| runtime.deinit();
+            alloc.destroy(self);
         }
     };
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var store_a = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_c.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_a, .peers = &.{ 1, 2, 3 } };
-    var factory_b = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_b, .peers = &.{ 1, 2, 3 } };
-    var factory_c = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_c, .peers = &.{ 1, 2, 3 } };
-
-    const root_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-forward-a", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_a);
-    const root_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-forward-b", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_b);
-    const root_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-forward-c", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_c);
-    const cat_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-forward-a.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-forward-b.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-forward-c.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_c);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, 4830, root_a, cat_a),
-        makeHostVoprConfig(2, 4830, root_b, cat_b),
-        makeHostVoprConfig(3, 4830, root_c, cat_c),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 4830, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    try cluster.startAll();
-    defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
-    try cluster.publishClusterNodes(leader_index);
-    try cluster.publishClusterStores(leader_index);
-
-    var workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
-    defer workflow.deinit();
-    const initial_ranges = [_]metadata_table_manager.RangeRecord{.{
-        .group_id = 4831,
-        .table_id = 483,
-        .start_key = "doc:a",
-        .end_key = null,
-    }};
-    const create_summary = try createActiveTableRangesWithSummary(&workflow, &cluster, leader_index, .{
-        .table_id = 483,
-        .name = "docs",
-        .description = "forwarded docs",
-        .indexes_json = api_tables.default_indexes_json,
-        .desired_replica_count = 1,
-        .min_ranges = 1,
-    }, initial_ranges[0..], 40);
-    try std.testing.expectEqual(@as(usize, 1), create_summary.placement_upserts);
-
-    const actual_host_index = try waitForSingleActiveGroupHost(&cluster, 4831, 40);
-    const client_index: usize = if (actual_host_index == 0) 1 else 0;
-    try std.testing.expectEqual(raft_host.HostedReplicaStatus.absent, cluster.node(client_index).status(4831));
-
-    var http_io = std.Io.Threaded.init(leanVoprHttpAllocator(), .{ .stack_size = lean_vopr_thread_stack_size });
-    defer http_io.deinit();
-
-    var listeners: [3]api_http_test_runtime.Runtime = undefined;
-    var servers: [3]api_http_server.ApiHttpServer = undefined;
-    var status_sources: [3]TestStatusSource = undefined;
-    var catalog_sources: [3]TestCatalogSource = undefined;
-    var routers: [3]TestRouter = undefined;
-    var read_sources: [3]api_table_reads.HostedProvisionedTableReadSource = undefined;
-    var write_sources: [3]api_table_writes.HostedProvisionedTableWriteSource = undefined;
-    var api_base_uris: [3][]const u8 = undefined;
-    const roots = [_][]const u8{ root_a, root_b, root_c };
-
-    var forward_executor: std_http_executor.StdHttpExecutor = undefined;
-    forward_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer forward_executor.deinit();
-
-    const http_alloc = leanVoprHttpAllocator();
-    for (0..3) |i| {
-        status_sources[i] = .{ .node = cluster.node(i) };
-        catalog_sources[i] = .{ .node = cluster.node(i) };
-        routers[i] = .{ .node = cluster.node(i), .cluster = &cluster, .api_base_uris = &api_base_uris };
-        read_sources[i] = api_table_reads.HostedProvisionedTableReadSource.init(
-            roots[i],
-            catalog_sources[i].iface(),
-            read_gate.alreadyReadSafeBarrier(),
-            routers[i].iface(),
-            forward_executor.executor(),
-        );
-        _ = read_sources[i].withIo(&http_io);
-        _ = read_sources[i].withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-        write_sources[i] = api_table_writes.HostedProvisionedTableWriteSource.init(
-            roots[i],
-            catalog_sources[i].iface(),
-            routers[i].iface(),
-            forward_executor.executor(),
-        );
-        _ = write_sources[i].withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-        attachHostedSourcesBackendRuntimeForVopr(&read_sources[i], &write_sources[i], cluster.backendRuntime(i));
-        servers[i] = api_http_server.ApiHttpServer.initForTestingWithRequestAllocator(
-            std.testing.allocator,
-            http_alloc,
-            .{ .internal_service_secret = vopr_internal_service_secret, .internal_service_issuer = "metadata-vopr" },
-            status_sources[i].iface(),
-            read_sources[i].source(),
-            write_sources[i].source(),
-        );
-        listeners[i] = try api_http_test_runtime.Runtime.startShared(http_alloc, http_io.io(), &servers[i]);
+    fn addNonHost(self: *PublicDocumentScenario) !*NonHost {
+        const non_host = try self.fixture.alloc.create(NonHost);
+        non_host.* = .{};
+        self.non_host = non_host;
+        try non_host.start(self.fixture);
+        return non_host;
     }
-    for (0..3) |i| api_base_uris[i] = try listeners[i].baseUri(std.testing.allocator);
-    defer for (api_base_uris) |uri| std.testing.allocator.free(uri);
-    defer deinitPublicApiStack(3, &listeners, &servers, &write_sources);
 
-    var client_executor: std_http_executor.StdHttpExecutor = undefined;
-    client_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer client_executor.deinit();
-    var client = api_http_client.ApiHttpClient.init(std.heap.page_allocator, client_executor.executor());
-    _ = client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-    const client_base = api_base_uris[client_index];
+    fn run(scenario: Scenario, seed: u64) !void {
+        var allocator = LeanVoprAllocator.init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
+        defer _ = allocator.deinit();
+        const alloc = allocator.allocator();
+        var sim = try vopr.vopr_io.VoprIo.init(.{
+            .seed = seed,
+            .tasks = .{ .stack_size = 32 * 1024 * 1024 },
+            .network = .{ .max_sockets = 96, .stream_capacity = 256 * 1024 },
+            .files = .{ .capacity_bytes = 64 * 1024 * 1024 },
+            .instrumentation = .{ .enabled = false, .map_digest = seed },
+        });
+        defer sim.deinit();
+        {
+            const fixture = try Fixture.create(alloc, &sim);
+            defer fixture.deinit();
+            var test_case = PublicDocumentScenario{ .fixture = fixture };
+            defer if (test_case.non_host) |server| server.deinit(alloc);
+            var task = try sim.io().concurrent(execute, .{ &test_case, scenario });
+            defer {
+                if (test_case.non_host) |server| server.stop();
+                fixture.beginTeardown();
+                _ = sim.cancelAndDrainTasksForTeardown(alloc, 100_000) catch |err|
+                    std.debug.panic("public scenario teardown failed with {s}", .{@errorName(err)});
+                if (task.any_future != null) task.cancel(sim.io()) catch {};
+            }
+            var choices = vopr.choice.PrefixedCooperativeSeeded.init(&.{}, seed);
+            var enabled: vopr.transition.List = .{};
+            defer enabled.deinit(alloc);
+            var events: vopr.event.Sink = .{};
+            defer events.deinit(alloc);
+            const scheduler = sim.scheduler();
+            for (0..1_000_000) |step| {
+                const snapshot = sim.futureTaskSnapshot(task.any_future orelse break) orelse return error.PublicScenarioTaskMissing;
+                if (snapshot.status == .finished) break;
+                enabled.items.clearRetainingCapacity();
+                events.deinit(alloc);
+                try scheduler.enumerateReady(&enabled, alloc);
+                try enabled.canonicalize();
+                if (enabled.items.items.len == 0) return error.PublicScenarioDeadlock;
+                const selected = try choices.source().choose(.{
+                    .site_id = vopr.id.stable("choice", "metadata.public-document.scheduler"),
+                    .site_name = "metadata.public-document.scheduler",
+                    .occurrence = step,
+                    .enabled = enabled.items.items,
+                });
+                try scheduler.executeReady(selected, &events, alloc);
+            } else return error.PublicScenarioTransitionBudgetExceeded;
+            try task.await(sim.io());
+        }
+        try sim.ensureNoCapabilityViolation();
+        try std.testing.expect(sim.scheduler().quiescent());
+    }
+
+    fn execute(self: *PublicDocumentScenario, scenario: Scenario) anyerror!void {
+        try self.fixture.startPublicScenario();
+        try scenario(self);
+        if (self.fixture.driver_failure) |err| return err;
+    }
+
+    fn cluster(self: *PublicDocumentScenario) *MetadataHttpClusterVopr {
+        return &self.fixture.metadata.?.cluster;
+    }
+
+    fn leader(self: *PublicDocumentScenario) !MetadataHttpNodeVopr {
+        const quorum = self.cluster();
+        return quorum.node(quorum.currentMetadataLeaderIndex() orelse return error.MetadataLeaderUnavailable);
+    }
+
+    fn publicClient(self: *PublicDocumentScenario) api_http_client.ApiHttpClient {
+        var client = api_http_client.ApiHttpClient.init(std.heap.page_allocator, self.fixture.public_executor.executor());
+        _ = client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
+        return client;
+    }
+
+    fn createRange(self: *PublicDocumentScenario, workflow: *metadata_table_workflow.TableWorkflow, id: u64, group: u64, description: []const u8, replicas: u16) !usize {
+        const node = try self.leader();
+        const summary = try workflow.createTable(&node, .{
+            .table_id = id,
+            .name = "docs",
+            .description = description,
+            .schema_json = api_tables.default_schema_json,
+            .indexes_json = api_tables.default_indexes_json,
+            .desired_replica_count = replicas,
+            .min_ranges = 1,
+            .requires_statement_timeline = true,
+        }, .{ .group_id = group, .table_id = id, .start_key = "", .end_key = null });
+        try std.testing.expectEqual(@as(usize, replicas), summary.placement_upserts);
+        return self.awaitActivation(id, group, replicas);
+    }
+
+    fn awaitActivation(self: *PublicDocumentScenario, id: u64, group: u64, replicas: usize) !usize {
+        // The first activation needs a live voter. Run placement and data
+        // Raft before polling the same recovery driver used by the workload.
+        for (0..128) |_| {
+            try self.refreshCatalogs();
+            try self.fixture.runDataControlRound();
+            if (self.groupLeader(group, replicas) != null) break;
+            if (self.fixture.driver_failure) |err| return err;
+            try self.fixture.sim.io().sleep(.fromMilliseconds(100), .awake);
+        } else return error.PublicScenarioPlacementTimeout;
+        for (0..128) |_| {
+            try self.fixture.runOneControlRound();
+            const current = try self.leader();
+            var snapshot = try current.adminSnapshot();
+            defer current.freeAdminSnapshot(&snapshot);
+            const table = api_tables.findTableByName(&snapshot, "docs") orelse return error.TableNotFound;
+            try std.testing.expectEqual(id, table.table_id);
+            try std.testing.expect(table.requires_statement_timeline);
+            if (table.statement_timeline == null) continue;
+            try self.refreshCatalogs();
+            return self.groupLeader(group, replicas) orelse error.PublicScenarioLeaderUnavailable;
+        }
+        return error.PublicScenarioActivationTimeout;
+    }
+
+    fn refreshCatalogs(self: *PublicDocumentScenario) !void {
+        for (&self.fixture.data_servers) |*server| try server.refreshRemoteMetadataSnapshot();
+    }
+
+    fn groupLeader(self: *PublicDocumentScenario, group: u64, replicas: usize) ?usize {
+        var result: ?usize = null;
+        var active: usize = 0;
+        for (&self.fixture.data_servers, 0..) |*server, i| {
+            const raft = server.data_raft orelse return null;
+            const host = &raft.host.http_host.host;
+            if (host.status(group) == .absent) continue;
+            const status = host.raftStatus(group) orelse return null;
+            if (host.status(group) != .active or status.conf_state.voters.len != replicas or
+                status.conf_state.voters_outgoing.len != 0 or
+                std.mem.indexOfScalar(u64, status.conf_state.voters, status.id) == null) return null;
+            active += 1;
+            if (status.soft.role == .leader) {
+                if (result != null) return null;
+                result = i;
+            }
+        }
+        return if (active == replicas) result else null;
+    }
+
+    fn waitGroupLeader(self: *PublicDocumentScenario, group: u64, replicas: usize) !usize {
+        return self.waitGroupLeaderWithin(group, replicas, 96);
+    }
+
+    fn waitGroupLeaderWithin(self: *PublicDocumentScenario, group: u64, replicas: usize, rounds: usize) !usize {
+        for (0..rounds) |_| {
+            if (self.groupLeader(group, replicas)) |index| return index;
+            try self.fixture.runOneControlRound();
+        }
+        return error.PublicScenarioLeaderUnavailable;
+    }
+
+    fn maintainAll(self: *PublicDocumentScenario) !void {
+        try self.refreshCatalogs();
+        for (0..VoprPublicClusterFixture.node_count) |index| try self.fixture.runManagedIndexMaintenance(index);
+        if (self.non_host) |gateway| try gateway.server.?.refreshRemoteMetadataSnapshot();
+    }
+
+    fn expectNonHost(self: *PublicDocumentScenario, i: usize, group: u64) !void {
+        const raft = self.fixture.data_servers[i].data_raft orelse return error.MissingDataRaft;
+        try std.testing.expectEqual(raft_host.HostedReplicaStatus.absent, raft.host.http_host.host.status(group));
+        try std.testing.expect(raft.host.http_host.host.raftStatus(group) == null);
+    }
+
+    // The adapter performs the same authenticated median RPC as deployment
+    // scaling. Never look for a shadow database below a metadata replica.
+    fn admitAtMedian(self: *PublicDocumentScenario, group: u64, metadata_leader: usize) !u64 {
+        const quorum = self.cluster();
+        const fixture = self.fixture;
+        const metadata = fixture.metadata.?;
+        var adapter = @import("../raft/hosted_shard_ops.zig").HostedShardDbAdapter.init(
+            fixture.alloc,
+            try metadata.externalCatalogSource(metadata_leader),
+            fixture.transition_routers[metadata_leader].router(),
+            fixture.executor.executor(),
+            null,
+        );
+        _ = adapter.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
+        quorum.external_shard_db_adapter = adapter.adapter();
+        defer quorum.external_shard_db_adapter = null;
+        try std.testing.expect(try waitForMedianKeyEquals(quorum, quorum.node(metadata_leader), group, "doc:m", 64));
+
+        var loop = metadata_control_loop.MetadataControlLoop.initWithConfig(fixture.alloc, .{
+            .max_shard_size_bytes = 100,
+        });
+        defer loop.deinit();
+        loop.setClock(fixture.backend_runtimes[0].ptr().clock());
+        loop.reconciler.config.monotonic_clock = fixture.backend_runtimes[0].ptr().monotonicClock();
+        try loop.stateRef().syncProjected(quorum.node(metadata_leader));
+        try loop.stateRef().seedDesiredFromProjected();
+        // A real report includes physical roots, the current leader and its
+        // voter fingerprint. Do not synthesize sizes or a split key.
+        for (0..32) |_| {
+            for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+            try quorum.stepAll();
+            const summary = try requireLeasedReconcile(quorum.node(metadata_leader), &loop);
+            if (summary.split_admissions != 0) {
+                try std.testing.expectEqual(@as(usize, 1), summary.split_admissions);
+                const current = try self.leader();
+                const records = try current.listProjectedSplitTransitions(fixture.alloc);
+                defer current.freeProjectedSplitTransitions(fixture.alloc, records);
+                try std.testing.expectEqual(@as(usize, 1), records.len);
+                try std.testing.expectEqual(group, records[0].source_group_id);
+                try std.testing.expectEqualStrings("doc:m", records[0].split_key.?);
+                return records[0].transition_id;
+            }
+            try fixture.runOneControlRound();
+        }
+        return error.PublicScenarioAutomaticSplitAdmissionTimeout;
+    }
+
+    fn liveMedian(self: *PublicDocumentScenario, table: u64, group: u64, transfer: bool) !void {
+        var workflow = metadata_table_workflow.TableWorkflow.init(self.fixture.alloc);
+        defer workflow.deinit();
+        const source = try self.createRange(&workflow, table, group, "live median docs", 3);
+        const quorum = self.cluster();
+        var metadata_leader = (try self.leader()).index;
+        if (transfer) {
+            const target = (metadata_leader + 1) % VoprPublicClusterFixture.node_count;
+            const target_id = quorum.cluster.configs[target].host.http.host.local_node_id;
+            try quorum.node(metadata_leader).sim().transferLeader(quorum.metadata_group_id, target_id);
+            try std.testing.expect(try waitForMetadataLeaderIndex(quorum, target, 96));
+            metadata_leader = (try waitForMetadataReadAuthority(quorum, 96)).node_index;
+            try std.testing.expectEqual(target, metadata_leader);
+            try std.testing.expect(quorum.node(metadata_leader).status(group) != .active);
+        }
+
+        var client = self.publicClient();
+        const client_base = self.fixture.data_api_uris[source];
+        try self.maintainAll();
+        var batch = try client.fetchBatch(client_base, "docs",
+            \\{"inserts":{"doc:a":{"title":"alpha","body":"left"},"doc:m":{"title":"mid","body":"middle"},"doc:z":{"title":"zeta","body":"right"}}}
+        );
+        defer batch.deinit(std.heap.page_allocator);
+        try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":3") != null);
+        var lookup = try client.fetchLookup(client_base, "docs", "doc:m", null);
+        defer lookup.deinit(std.heap.page_allocator);
+        try std.testing.expect(std.mem.indexOf(u8, lookup.body, "\"mid\"") != null);
+        _ = try self.admitAtMedian(group, metadata_leader);
+    }
+
+    fn automaticSplit(self: *PublicDocumentScenario, cfg: AutomaticSplitPublicTrafficScenario) !void {
+        const fixture = self.fixture;
+        const quorum = self.cluster();
+        const group = cfg.table_id * 10 + 1;
+        var workflow = metadata_table_workflow.TableWorkflow.init(fixture.alloc);
+        defer workflow.deinit();
+        const source = try self.createRange(&workflow, cfg.table_id, group, cfg.description, 3);
+        try self.maintainAll();
+        try std.testing.expect(try waitForNodeProjectedTableFieldContains(quorum, source, "docs", .indexes_json, "\"full_text_index_v0\"", true, cfg.projected_index_rounds));
+        var client = self.publicClient();
+        const previous_delays = quorum.virtual_network.delayed_count;
+        if (cfg.delayed_transport) quorum.virtual_network.delayNextTicks(2);
+        var seed = try client.fetchBatch(fixture.data_api_uris[source], "docs", split_seed_batch_body);
+        defer seed.deinit(std.heap.page_allocator);
+        if (cfg.delayed_transport) try std.testing.expect(quorum.virtual_network.delayed_count > previous_delays);
+        try std.testing.expect(std.mem.indexOf(u8, seed.body, "\"inserted\":3") != null);
+        if (cfg.ensure_source_group_text_index_before_transition) try self.maintainAll();
+        const transition = try self.admitAtMedian(group, (try self.leader()).index);
+        const owner = (try self.leader()).index;
+        const phase = try fixture.metadata.?.externalDataSplitPhase(transition) orelse return error.PublicScenarioSplitMissing;
+        switch (phase) {
+            .prepare, .bootstrap_peer, .replay_deltas, .cutover_ready => {},
+            else => return error.PublicScenarioSplitClosedBeforeFault,
+        }
+        switch (cfg.failure_mode) {
+            .none => {},
+            .restart_metadata_leader => {
+                fixture.transition_registrations[owner].?.deinit();
+                fixture.transition_registrations[owner] = null;
+                try quorum.restartNode(owner);
+                fixture.transition_registrations[owner] = try fixture.metadata.?.replaceExternalTransitionOps(
+                    owner,
+                    fixture.transition_adapters[owner].adapter(),
+                );
+                _ = (try quorum.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
+            },
+            .restart_source_group_leader => {
+                const live_source = self.groupLeader(group, 3) orelse return error.PublicScenarioLeaderUnavailable;
+                try fixture.restartPublicScenarioDataServer(live_source);
+                _ = (try quorum.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
+            },
+            .partition_metadata_leader => {
+                try isolateMetadataNode(quorum, owner);
+                _ = (try waitForMetadataLeaderExcluding(quorum, owner, cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
+            },
+            .partition_then_restart_source_with_storage_crash => return error.ModeledStorageRequired,
+        }
+        if (cfg.failure_mode != .none) {
+            const proof = try waitForMetadataReadAuthority(quorum, cfg.post_failure_leader_wait_rounds);
+            if (cfg.failure_mode == .partition_metadata_leader) try std.testing.expect(proof.node_index != owner);
+        }
+        try self.finishSplitWithin(cfg.table_id, transition, cfg.finalize_rounds);
+
+        // The statement decision publishes both ranges atomically, before
+        // marker retirement. Verify the two committed records and all data
+        // through ordinary reads without repairing either group by hand.
+        const current = try self.leader();
+        const ranges = try current.listProjectedRanges(fixture.alloc);
+        defer current.freeProjectedRanges(fixture.alloc, ranges);
+        try std.testing.expectEqual(@as(usize, 2), ranges.len);
+        const verify = cfg.verify;
+        const groups = try waitForSplitResolvedGroups(quorum, fixture.data_servers[source].read_source.catalog, "docs", verify.route_rounds);
+        try std.testing.expectEqual(group, groups.left_group);
+        try std.testing.expect(groups.right_group != group);
+        for ([_]u64{ groups.left_group, groups.right_group }, [_]usize{ verify.left_active_count, verify.right_active_count }) |id, required| {
+            _ = try self.waitGroupLeaderWithin(id, 3, verify.leader_rounds);
+            var active: usize = 0;
+            for (&fixture.data_servers) |*server| {
+                const raft = server.data_raft orelse return error.MissingDataRaft;
+                if (raft.host.http_host.host.status(id) == .active) active += 1;
+            }
+            try std.testing.expect(active >= required);
+        }
+        try self.maintainAll();
+        for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+        // A replacement server owns new endpoint storage. Acquire the URI
+        // after the fault, never retain its predecessor across the restart.
+        const base = fixture.data_api_uris[source];
+        try std.testing.expect(try waitForLookupContains(quorum, &client, base, "docs", "doc:a", "\"alpha\"", verify.lookup_rounds));
+        try std.testing.expect(try waitForLookupContains(quorum, &client, base, "docs", "doc:m", "\"mid\"", verify.lookup_rounds));
+        try std.testing.expect(try waitForLookupContains(quorum, &client, base, "docs", "doc:z", "\"zeta\"", verify.lookup_rounds));
+        var inserted = try client.fetchBatch(base, "docs", split_post_batch_body);
+        defer inserted.deinit(std.heap.page_allocator);
+        try expectBodyContainsAll(inserted.body, &.{"\"inserted\":2"});
+        try self.maintainAll();
+        try std.testing.expect(try waitForQueryContainsAll(quorum, &client, base, "docs", shared_hello_query_body, &split_query_needles, verify.lookup_rounds));
+        try std.testing.expect(try waitForHelloCountProfile(quorum, &client, base, "docs", 5, 2, true, verify.count_profile_rounds orelse verify.lookup_rounds));
+    }
+
+    fn finishSplit(self: *PublicDocumentScenario, id: u64, transition: u64) !void {
+        try self.finishSplitWithin(id, transition, 512);
+    }
+
+    fn finishSplitWithin(self: *PublicDocumentScenario, id: u64, transition: u64, rounds: usize) !void {
+        const metadata = self.fixture.metadata.?;
+        for (0..rounds) |_| {
+            if (try metadata.externalDataSplitFinalized(transition)) break;
+            try self.fixture.runOneControlRound();
+        } else return error.PublicScenarioSplitTimeout;
+        try metadata.retireTableSplit(id, transition);
+        try self.refreshCatalogs();
+    }
+};
+
+test "metadata VOPR http cluster forwards public table io from a non-host node" {
+    try PublicDocumentScenario.run(forwardPublicTableIo, 4830);
+}
+
+fn forwardPublicTableIo(scenario: *PublicDocumentScenario) !void {
+    var workflow = metadata_table_workflow.TableWorkflow.init(scenario.fixture.alloc);
+    defer workflow.deinit();
+    const actual_host_index = try scenario.createRange(&workflow, 483, 4831, "forwarded docs", 1);
+    const client_index: usize = if (actual_host_index == 0) 1 else 0;
+    try scenario.expectNonHost(client_index, 4831);
+    var client = scenario.publicClient();
+    const client_base = scenario.fixture.data_api_uris[client_index];
 
     var batch = try client.fetchBatch(client_base, "docs",
         \\{"inserts":{"doc:z":{"title":"zeta","body":"hello forwarded world","status":"published","created_at":"2026-03-01T00:00:00Z"},"doc:y":{"title":"gamma","body":"hello forwarded extra","status":"published","created_at":"2026-03-20T00:00:00Z"},"doc:x":{"title":"beta","body":"hello hidden","status":"draft","created_at":"2026-03-10T00:00:00Z"},"doc:w":{"title":"alpine","body":"wild forwarded token","status":"published","created_at":"2026-03-12T00:00:00Z"}}}
@@ -16263,7 +16202,7 @@ test "metadata VOPR http cluster forwards public table io from a non-host node" 
     defer batch.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":4") != null);
 
-    try ensureGroupTextIndex(&cluster, roots[actual_host_index], 4831, api_tables.default_full_text_index_name, 40);
+    try scenario.fixture.runManagedIndexMaintenance(actual_host_index);
 
     var lookup = try client.fetchLookup(client_base, "docs", "doc:z", null);
     defer lookup.deinit(std.heap.page_allocator);
@@ -16324,208 +16263,40 @@ test "metadata VOPR http cluster forwards public table io from a non-host node" 
 }
 
 test "metadata VOPR http cluster forwards public table io across split ranges from a non-host node" {
-    const TestStatusSource = struct {
-        node: MetadataHttpNodeVopr,
-        fn iface(self: *@This()) api_http_server.StatusSource {
-            return .{ .ptr = self, .vtable = &.{ .status = status, .admin_snapshot = adminSnapshot, .free_admin_snapshot = freeAdminSnapshot } };
-        }
-        fn status(ptr: *anyopaque) !metadata_api.MetadataStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return try self.node.metadataStatus();
-        }
-        fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return try self.node.adminSnapshot();
-        }
-        fn freeAdminSnapshot(ptr: *anyopaque, snapshot: *metadata_api.AdminSnapshot) void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.node.freeAdminSnapshot(snapshot);
-        }
-    };
-    const TestCatalogSource = PublicApiCatalogSource;
-    const TestRouter = struct {
-        node: MetadataHttpNodeVopr,
-        cluster: *MetadataHttpClusterVopr,
-        api_base_uris: *const [3][]const u8,
-        fn iface(self: *@This()) api_table_router.HostedGroupRouter {
-            return .{ .ptr = self, .vtable = &.{ .local_node_id = localNodeId, .local_status = localStatus, .group_leader_node_id = groupLeaderNodeId, .node_status = nodeStatus, .node_base_uri = nodeBaseUri } };
-        }
-        fn localNodeId(ptr: *anyopaque) u64 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return @as(u64, @intCast(self.node.index + 1));
-        }
-        fn localStatus(ptr: *anyopaque, group_id: u64) raft_host.HostedReplicaStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.node.status(group_id);
-        }
-        fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64) ?u64 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            for (self.cluster.cluster.nodes) |*sim| {
-                if (sim.leaderId(group_id)) |leader_id| return leader_id;
-            }
-            return null;
-        }
-        fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64) raft_host.HostedReplicaStatus {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (node_id == 0 or node_id > self.cluster.cluster.nodes.len) return .absent;
-            return self.cluster.node(@intCast(node_id - 1)).status(group_id);
-        }
-        fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (node_id == 0 or node_id > self.api_base_uris.len) return null;
-            return try alloc.dupe(u8, self.api_base_uris[node_id - 1]);
-        }
-    };
+    try PublicDocumentScenario.run(forwardSplitPublicTableIo, 4840);
+}
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var store_a = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_a.deinit();
-    var store_b = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_b.deinit();
-    var store_c = raft_engine.core.MemoryStorage.init(std.testing.allocator);
-    defer store_c.deinit();
-
-    var factory_a = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_a, .peers = &.{ 1, 2, 3 } };
-    var factory_b = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_b, .peers = &.{ 1, 2, 3 } };
-    var factory_c = TestDescriptorFactory{ .alloc = std.testing.allocator, .store = &store_c, .peers = &.{ 1, 2, 3 } };
-
-    const root_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-split-a", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_a);
-    const root_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-split-b", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_b);
-    const root_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-split-c", .{tmp.sub_path});
-    defer std.testing.allocator.free(root_c);
-    const cat_a = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-split-a.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_a);
-    const cat_b = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-split-b.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_b);
-    const cat_c = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/meta-sim-api-split-c.txt", .{tmp.sub_path});
-    defer std.testing.allocator.free(cat_c);
-
-    const configs = [_]raft_vopr.ManagedHttpHostSimulationConfig{
-        makeHostVoprConfig(1, 4840, root_a, cat_a),
-        makeHostVoprConfig(2, 4840, root_b, cat_b),
-        makeHostVoprConfig(3, 4840, root_c, cat_c),
-    };
-    const deps = [_]raft_vopr.ManagedHttpHostSimulationDeps{
-        makeHostVoprDeps(&factory_a),
-        makeHostVoprDeps(&factory_b),
-        makeHostVoprDeps(&factory_c),
-    };
-
-    var cluster = try MetadataHttpClusterVopr.init(std.testing.allocator, 4840, configs[0..], deps[0..]);
-    defer cluster.deinit();
-    try cluster.startAll();
-    defer cluster.stopAll();
-    try cluster.bootstrapMetadataReplicas();
-    const leader_index = (try cluster.waitForMetadataLeader(24)) orelse return error.TestExpectedEqual;
-    try cluster.node(leader_index).campaignMetadataGroup();
-    try cluster.stepAll();
-    try cluster.publishClusterNodes(leader_index);
-    try cluster.publishClusterStores(leader_index);
-
-    var workflow = metadata_table_workflow.TableWorkflow.init(std.testing.allocator);
+fn forwardSplitPublicTableIo(scenario: *PublicDocumentScenario) !void {
+    var workflow = metadata_table_workflow.TableWorkflow.init(scenario.fixture.alloc);
     defer workflow.deinit();
-    const initial_ranges = [_]metadata_table_manager.RangeRecord{.{
-        .group_id = 4841,
-        .table_id = 484,
-        .start_key = "doc:a",
-        .end_key = null,
-    }};
-    const create_summary = try createActiveTableRangesWithSummary(&workflow, &cluster, leader_index, .{
-        .table_id = 484,
-        .name = "docs",
-        .description = "split forwarded docs",
-        .indexes_json = api_tables.default_indexes_json,
-        .desired_replica_count = 1,
-        .min_ranges = 1,
-    }, initial_ranges[0..], 40);
-    try std.testing.expectEqual(@as(usize, 1), create_summary.placement_upserts);
-    try reportSplitCandidateStatus(&cluster.node(leader_index), 4841, 12, 4096, "doc:m");
-
-    _ = try workflow.requestSplit(&cluster.node(leader_index), .{
+    _ = try scenario.createRange(&workflow, 484, 4841, "split forwarded docs", 1);
+    for (&scenario.fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+    const leader = try scenario.leader();
+    const admission = try workflow.requestSplit(&leader, .{
         .transition_id = 48401,
         .table_id = 484,
         .source_group_id = 4841,
         .destination_group_id = 4842,
         .split_key = "doc:m",
     });
+    try std.testing.expectEqual(@as(usize, 1), admission.split_admissions);
+    try scenario.finishSplit(484, 48401);
 
-    try std.testing.expect(try waitForSplitTransitionFinalized(&cluster, 48401, null, leader_index, 40));
-
-    const query_index = currentMetadataLeaderIndex(&cluster) orelse leader_index;
-    _ = try retireFinalizedSplitTransition(cluster.node(query_index), workflow.controlLoop());
-
-    var left_host: ?usize = null;
-    var right_host: ?usize = null;
-    for (0..3) |i| {
-        if (cluster.node(i).status(4841) == .active) left_host = i;
-        if (cluster.node(i).status(4842) == .active) right_host = i;
-    }
-    const left = left_host orelse return error.TestExpectedEqual;
-    const right = right_host orelse return error.TestExpectedEqual;
+    const left = try scenario.waitGroupLeader(4841, 1);
+    const right = try scenario.waitGroupLeader(4842, 1);
     try std.testing.expect(left != right);
-    const client_index: usize = for (0..3) |i| {
+    const client_index: usize = for (0..VoprPublicClusterFixture.node_count) |i| {
         if (i != left and i != right) break i;
     } else return error.TestExpectedEqual;
-
-    var http_io = std.Io.Threaded.init(leanVoprHttpAllocator(), .{ .stack_size = lean_vopr_thread_stack_size });
-    defer http_io.deinit();
-
-    var listeners: [3]api_http_test_runtime.Runtime = undefined;
-    var servers: [3]api_http_server.ApiHttpServer = undefined;
-    var status_sources: [3]TestStatusSource = undefined;
-    var catalog_sources: [3]TestCatalogSource = undefined;
-    var routers: [3]TestRouter = undefined;
-    var read_sources: [3]api_table_reads.HostedProvisionedTableReadSource = undefined;
-    var write_sources: [3]api_table_writes.HostedProvisionedTableWriteSource = undefined;
-    var api_base_uris: [3][]const u8 = undefined;
-    const roots = [_][]const u8{ root_a, root_b, root_c };
-
-    var forward_executor: std_http_executor.StdHttpExecutor = undefined;
-    forward_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer forward_executor.deinit();
-    const http_alloc = leanVoprHttpAllocator();
-    for (0..3) |i| {
-        status_sources[i] = .{ .node = cluster.node(i) };
-        catalog_sources[i] = .{ .node = cluster.node(i) };
-        routers[i] = .{ .node = cluster.node(i), .cluster = &cluster, .api_base_uris = &api_base_uris };
-        read_sources[i] = api_table_reads.HostedProvisionedTableReadSource.init(
-            roots[i],
-            catalog_sources[i].iface(),
-            read_gate.alreadyReadSafeBarrier(),
-            routers[i].iface(),
-            forward_executor.executor(),
-        );
-        _ = read_sources[i].withIo(&http_io);
-        _ = read_sources[i].withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-        write_sources[i] = api_table_writes.HostedProvisionedTableWriteSource.init(
-            roots[i],
-            catalog_sources[i].iface(),
-            routers[i].iface(),
-            forward_executor.executor(),
-        );
-        _ = write_sources[i].withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-        attachHostedSourcesBackendRuntimeForVopr(&read_sources[i], &write_sources[i], cluster.backendRuntime(i));
-        servers[i] = api_http_server.ApiHttpServer.initForTestingWithRequestAllocator(std.testing.allocator, http_alloc, .{ .internal_service_secret = vopr_internal_service_secret, .internal_service_issuer = "metadata-vopr" }, status_sources[i].iface(), read_sources[i].source(), write_sources[i].source());
-        listeners[i] = try api_http_test_runtime.Runtime.startShared(http_alloc, http_io.io(), &servers[i]);
-    }
-    for (0..3) |i| api_base_uris[i] = try listeners[i].baseUri(std.testing.allocator);
-    defer for (api_base_uris) |uri| std.testing.allocator.free(uri);
-    defer deinitPublicApiStack(3, &listeners, &servers, &write_sources);
-
-    const routed_groups = try waitForSplitResolvedGroups(&cluster, catalog_sources[client_index].iface(), "docs", 40);
+    try scenario.expectNonHost(client_index, 4841);
+    try scenario.expectNonHost(client_index, 4842);
+    const catalog = scenario.fixture.data_servers[client_index].read_source.catalog;
+    const routed_groups = try waitForSplitResolvedGroups(scenario.cluster(), catalog, "docs", 40);
     try std.testing.expectEqual(@as(u64, 4841), routed_groups.left_group);
     try std.testing.expectEqual(@as(u64, 4842), routed_groups.right_group);
-
-    var client_executor: std_http_executor.StdHttpExecutor = undefined;
-    client_executor.initSharedInPlace(std.heap.page_allocator, .{}, &http_io);
-    defer client_executor.deinit();
-    var client = api_http_client.ApiHttpClient.init(std.heap.page_allocator, client_executor.executor());
-    _ = client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
-    const client_base = api_base_uris[client_index];
+    try std.testing.expectEqual(@as(?u64, 4842), try api_table_catalog.resolveGroupForKey(scenario.fixture.alloc, catalog, "docs", "doc:m"));
+    var client = scenario.publicClient();
+    const client_base = scenario.fixture.data_api_uris[client_index];
 
     var batch = try client.fetchBatch(client_base, "docs",
         \\{"inserts":{"doc:a":{"title":"alpha","body":"hello left","status":"published","score":10},"doc:b":{"title":"beta","body":"hello draft","status":"draft","score":3},"doc:y":{"title":"gamma","body":"hello extra right","status":"published","score":8},"doc:z":{"title":"zeta","body":"hello right","status":"published","score":9},"doc:m":{"title":"alpine","body":"midpoint hello","status":"published","score":6}}}
@@ -16533,8 +16304,8 @@ test "metadata VOPR http cluster forwards public table io across split ranges fr
     defer batch.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":5") != null);
 
-    try ensureGroupTextIndex(&cluster, roots[left], 4841, api_tables.default_full_text_index_name, 40);
-    try ensureGroupTextIndex(&cluster, roots[right], 4842, api_tables.default_full_text_index_name, 40);
+    try scenario.fixture.runManagedIndexMaintenance(left);
+    try scenario.fixture.runManagedIndexMaintenance(right);
 
     var lookup = try client.fetchLookup(client_base, "docs", "doc:z", null);
     defer lookup.deinit(std.heap.page_allocator);
