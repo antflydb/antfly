@@ -155,6 +155,41 @@ class CacheTest(unittest.TestCase):
             self.assertEqual(gc.read_index(self.cache / gc.INDEX).targets, self.current)
             self.assertFalse(journal.exists())
 
+    def test_direct_nonflat_consumer_keeps_its_compiler_inputs(self):
+        # A compiler may emit a debug bundle alongside the executable.
+        # It cannot be retired as a flat artifact, but still owns inputs.
+        consumer = self.historical("1" * 32)
+        (consumer / "probe.dSYM").mkdir()
+        journal = self.direct_record(self.new)
+        (journal / "2").write_bytes(
+            b"\0".join(
+                [OTHER.encode(), os.fsencode(consumer), os.fsencode(self.old), b"", b""]
+            )
+        )
+        with mock.patch.object(gc, "idle", return_value=True):
+            gc.collect("zig", self.cache, {}, maker=os.getppid())
+        self.assertTrue(self.old.exists())
+        self.assertEqual(
+            gc.read_index(self.cache / gc.INDEX).targets[OTHER][consumer.name], [OLD]
+        )
+
+    def test_busy_sweep_preserves_direct_receipt_after_interrupted_unlink(self):
+        journal = self.direct_record(self.old)
+        with (
+            mock.patch.object(gc, "idle", return_value=True),
+            mock.patch.object(Path, "unlink", side_effect=OSError("busy")),
+        ):
+            with self.assertRaises(OSError):
+                gc.collect("zig", self.cache, self.current)
+        self.old.mkdir(exist_ok=True)
+        (self.old / "test_zcu.o").touch()
+        with mock.patch.object(gc, "idle", return_value=False):
+            gc.collect("zig", self.cache, self.current)
+        self.assertTrue(journal.exists())
+        with mock.patch.object(gc, "idle", return_value=True):
+            gc.collect("zig", self.cache, {}, maker=os.getppid())
+        self.assertEqual(gc.read_index(self.cache / gc.INDEX).targets, self.current)
+
     def test_busy_wrapper_leaves_live_direct_journal(self):
         journal = self.direct_record(self.new)
         with mock.patch.object(gc, "idle", return_value=False):

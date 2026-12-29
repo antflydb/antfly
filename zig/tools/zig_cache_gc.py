@@ -475,8 +475,6 @@ def collect(
     # another Maker's in-progress records.
     direct = list(direct_journals(cache))
     direct_busy = bool(direct) and maker is None and not cache_idle(cache)
-    if direct_busy:
-        direct = []
     for journal in direct:
         if journal.is_symlink() or not journal.is_dir():
             raise ValueError("invalid direct journal")
@@ -494,21 +492,32 @@ def collect(
             # An interrupted older recorder could leave a partial receipt.
             continue
         validate(journal_id)
-        receipts.add(journal_id)
+        # Receipts are immutable and published under the directory lock.
+        # Preserve a previous commit even if its record unlink failed and
+        # this pass cannot inspect the possibly live compiler records.
         if journal_id in applied:
+            receipts.add(journal_id)
             continue
+        if direct_busy:
+            continue
+        receipts.add(journal_id)
         records = read_records(cache, journal)
         # A wrapper may have advanced the index during this build. Treat
         # unordered observations and legacy receipts as history only.
         authoritative = (
             maker is not None and not backlog and snapshot == index_identity(index)
         )
-        destination = current if authoritative else targets
         for target, versions in records.items():
             observed.update(versions)
-            history = destination.setdefault(target, {})
+            # Preserve every observed consumer, including non-flat outputs
+            # that cannot themselves qualify as a successful replacement.
+            history = targets.setdefault(target, {})
             for digest, inputs in versions.items():
                 merge_inputs(history, digest, inputs)
+                if authoritative:
+                    merge_inputs(current.setdefault(target, {}), digest, inputs)
+    if direct_busy:
+        direct = []
     for journal in backlog:
         if journal.is_symlink() or not journal.is_file():
             raise ValueError("invalid compiler journal")
