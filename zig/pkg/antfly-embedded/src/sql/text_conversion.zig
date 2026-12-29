@@ -201,19 +201,91 @@ pub fn borrowUtf8(bytes: []const u8, label: []const u8, limit: usize, work: *Bud
     const kind = try encoding(label);
     if (kind != .utf8 and kind != .sql_ascii) return null;
     if (bytes.len > limit) return error.SqlProgramLimitExceeded;
+    try validateUtf8(bytes, work);
+    return bytes;
+}
+
+fn validateUtf8(bytes: []const u8, work: *Budget) !void {
     var at: usize = 0;
     while (at < bytes.len) {
         try work.consume(1);
         _ = try utf8Point(bytes, &at);
     }
-    return bytes;
+}
+
+// PostgreSQL's direct LATIN2 <-> WIN1250 map passes through the C1
+// positions not reassigned to Central European letters, even where the
+// Windows byte is undefined in Unicode. Do not route these through UTF-8.
+fn centralByte(byte: u8, source: Encoding, destination: Encoding) !u8 {
+    return switch (byte) {
+        0x8a, 0x8c...0x8f, 0x9a, 0x9c...0x9f, 0xa0...0xbf => try encodePoint(try decodeByte(byte, source), destination),
+        else => byte,
+    };
+}
+
+/// Convert bytea directly. A null slice borrows the entire immutable input.
+/// Resolve both names and validate the source before choosing a converter.
+/// SQL_ASCII preserves octets but cannot bypass destination UTF-8 checks.
+pub fn transcodeAlloc(a: A, bytes: []const u8, source_label: []const u8, destination_label: []const u8, limit: usize, work: *Budget) !?[]u8 {
+    try work.consume(source_label.len);
+    const source = try encoding(source_label);
+    try work.consume(destination_label.len);
+    const destination = try encoding(destination_label);
+    if (bytes.len == 0) return null;
+    const identity = source == destination or source == .sql_ascii or destination == .sql_ascii;
+    if (!identity and (source == .utf8 or destination == .utf8)) {
+        // Share the normal two-pass converter. Only an unmappable byte can
+        // hide a later source error, which PostgreSQL reports first.
+        const kind = if (source == .utf8) destination else source;
+        return convertUtf8Alloc(a, bytes, kind, destination == .utf8, limit, work) catch |err| {
+            if (err == error.SqlCharsetUntranslatableCharacter) try validateSource(bytes, source, work);
+            return err;
+        };
+    }
+    try validateSource(bytes, if (source == .sql_ascii) destination else source, work);
+    if (identity) {
+        if (bytes.len > limit) return error.SqlProgramLimitExceeded;
+        return null;
+    }
+    if (!((source == .latin2 and destination == .win1250) or (source == .win1250 and destination == .latin2)))
+        return error.SqlUndefinedFunction;
+    if (bytes.len > limit) return error.SqlProgramLimitExceeded;
+    const result = try a.alloc(u8, bytes.len);
+    errdefer {
+        std.crypto.secureZero(u8, result);
+        a.free(result);
+    }
+    for (bytes, result) |byte, *out| {
+        try work.consume(1);
+        out.* = try centralByte(byte, source, destination);
+    }
+    return result;
+}
+
+fn validateSource(bytes: []const u8, source: Encoding, work: *Budget) !void {
+    if (source == .utf8) {
+        try validateUtf8(bytes, work);
+    } else {
+        // Every nonzero byte is a valid single-byte source unit. Only a
+        // requested conversion may reject an unassigned Windows code.
+        var at: usize = 0;
+        while (at < bytes.len) {
+            const chunk = bytes[at..][0..@min(4096, bytes.len - at)];
+            try work.consume(chunk.len);
+            if (std.mem.indexOfScalar(u8, chunk, 0) != null) return error.SqlInvalidCharacterEncoding;
+            at += chunk.len;
+        }
+    }
 }
 
 /// Two bounded passes: validate/count before allocation, then emit directly
 /// into the exact output size. BOMs are data and never change the encoding.
 pub fn convertAlloc(a: A, bytes: []const u8, label: []const u8, to_utf8: bool, limit: usize, work: *Budget) ![]u8 {
     try work.consume(label.len);
-    const kind = try encoding(label);
+    return convertUtf8Alloc(a, bytes, try encoding(label), to_utf8, limit, work);
+}
+
+fn convertUtf8Alloc(a: A, bytes: []const u8, kind: Encoding, to_utf8: bool, limit: usize, work: *Budget) ![]u8 {
     var size: usize = 0;
     var at: usize = 0;
     while (at < bytes.len) {
@@ -232,7 +304,10 @@ pub fn convertAlloc(a: A, bytes: []const u8, label: []const u8, to_utf8: bool, l
         if (size > limit) return error.SqlProgramLimitExceeded;
     }
     const result = try a.alloc(u8, size);
-    errdefer a.free(result);
+    errdefer {
+        std.crypto.secureZero(u8, result);
+        a.free(result);
+    }
     at = 0;
     var out: usize = 0;
     while (at < bytes.len) {
@@ -368,6 +443,56 @@ test "pgcrypto SQL bytea LATIN9 round trips and rejects displaced LATIN1 charact
     try std.testing.expectError(error.SqlProgramLimitExceeded, convertAlloc(none.allocator(), "\xa4", "LATIN9", true, 2, &work));
 }
 
+test "pgcrypto SQL bytea convert matches PostgreSQL direct Central European maps" {
+    // PostgreSQL 18.7, all differing byte positions in both directions.
+    const c1 = "\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8b\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9b";
+    const latin2 = "AZ" ++ c1 ++ "\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf" ++
+        "\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xff";
+    const win1250 = "AZ" ++ c1 ++ "\xa0\xa5\xa2\xa3\xa4\xbc\x8c\xa7\xa8\x8a\xaa\x8d\x8f\xad\x8e\xaf" ++
+        "\xb0\xb9\xb2\xb3\xb4\xbe\x9c\xa1\xb8\x9a\xba\x9d\x9f\xbd\x9e\xbf\xc0\xff";
+    const a = std.testing.allocator;
+    var work: Budget = .{};
+    inline for (.{
+        .{ "ISO 8859-2", "Windows 1250", latin2, win1250, "\x8a\x8c\x8d\x8e\x8f\x9a\x9c\x9d\x9e\x9f" },
+        .{ "WIN1250", "LATIN2", win1250, latin2, "\xa6\xa9\xab\xac\xae\xb1\xb5\xb6\xb7\xbb" },
+    }) |case| {
+        const mapped = (try transcodeAlloc(a, case[2], case[0], case[1], case[3].len, &work)).?;
+        defer a.free(mapped);
+        try std.testing.expectEqualSlices(u8, case[3], mapped);
+        for (case[4]) |bad| {
+            try std.testing.expectError(error.SqlCharsetUntranslatableCharacter, transcodeAlloc(a, &.{ 'x', bad }, case[0], case[1], 2, &work));
+        }
+    }
+    // Stop partway through filling the result after source validation.
+    var limited: Budget = .{ .remaining = "LATIN2".len + "WIN1250".len + latin2.len + 2 };
+    try std.testing.expectError(error.SqlProgramLimitExceeded, transcodeAlloc(a, latin2, "LATIN2", "WIN1250", latin2.len, &limited));
+}
+
+test "pgcrypto SQL bytea convert validates both encodings and source before dispatch" {
+    var none = std.heap.FixedBufferAllocator.init(&.{});
+    const a = none.allocator();
+    var work: Budget = .{};
+    inline for (.{
+        .{ "", "LATIN1", "WIN1252" },
+        .{ "\x81", "WIN1250", "Windows-1250" },
+        .{ "\xff", "SQL_ASCII", "WIN1250" },
+        .{ "\x81", "WIN1250", "SQL_ASCII" },
+        .{ "é", "SQL_ASCII", "UTF8" },
+        .{ "é", "UTF8", "SQL_ASCII" },
+    }) |case| try std.testing.expect(try transcodeAlloc(a, case[0], case[1], case[2], case[0].len, &work) == null);
+    try std.testing.expectError(error.SqlInvalidParameterValue, transcodeAlloc(a, "\xff", "UTF8", "bad", 2, &work));
+    try std.testing.expectError(error.SqlInvalidParameterValue, transcodeAlloc(a, "", "bad", "UTF8", 2, &work));
+    try std.testing.expectError(error.SqlInvalidCharacterEncoding, transcodeAlloc(a, "\x00", "LATIN1", "WIN1252", 2, &work));
+    try std.testing.expectError(error.SqlInvalidCharacterEncoding, transcodeAlloc(a, "\xff", "SQL_ASCII", "UTF8", 2, &work));
+    try std.testing.expectError(error.SqlInvalidCharacterEncoding, transcodeAlloc(a, "\xff", "UTF8", "SQL_ASCII", 2, &work));
+    try std.testing.expectError(error.SqlInvalidCharacterEncoding, transcodeAlloc(a, "€\xff", "UTF8", "LATIN1", 8, &work));
+    try std.testing.expectError(error.SqlInvalidCharacterEncoding, transcodeAlloc(a, "\x81\x00", "WIN1250", "UTF8", 8, &work));
+    try std.testing.expectError(error.SqlUndefinedFunction, transcodeAlloc(a, "a", "LATIN1", "WIN1252", 1, &work));
+    try std.testing.expectError(error.SqlProgramLimitExceeded, transcodeAlloc(a, "a", "LATIN1", "LATIN1", 0, &work));
+    try std.testing.expectError(error.SqlProgramLimitExceeded, transcodeAlloc(a, "a", "LATIN2", "WIN1250", 0, &work));
+    try std.testing.expectError(error.SqlProgramLimitExceeded, transcodeAlloc(a, "\x80", "WIN1252", "UTF8", 2, &work));
+}
+
 test "SQL bytea charset conversion polls shared cancellation and unwinds allocation failures" {
     const a = std.testing.allocator;
     const Faults = struct {
@@ -389,6 +514,14 @@ test "SQL bytea charset conversion polls shared cancellation and unwinds allocat
         }
     };
     const bytes: [1024]u8 = @splat(0xe9);
+    {
+        // Cancel while writing the direct mapping after the source scan.
+        var control: Control = .{ .fail_at = 2 };
+        var shared: @import("numeric/value.zig").Context = .{ .alloc = a, .checkpoint = Control.check, .ptr = &control, .since_poll = 0 };
+        var work: Budget = .{ .shared = &shared };
+        try std.testing.expectError(error.Canceled, transcodeAlloc(a, &bytes, "LATIN2", "WIN1250", bytes.len, &work));
+        try std.testing.expectError(error.Canceled, work.consume(0));
+    }
     for (1..8) |cut| {
         var control: Control = .{ .fail_at = cut };
         var shared: @import("numeric/value.zig").Context = .{ .alloc = a, .checkpoint = Control.check, .ptr = &control };

@@ -894,6 +894,7 @@ pub const Function = enum {
     get_bit,
     set_bit,
     bit_count,
+    convert,
 
     pub fn volatility(self: Function) Volatility {
         if (@import("advisory_effects.zig").function(@tagName(self)) != null) return .@"volatile";
@@ -1511,6 +1512,11 @@ pub fn validateTypedInstructions(instructions: []const Instruction, root: u32, o
                         const element = array_type.element_type orelse return error.InvalidSqlProgram;
                         if (array_type.kind != .array or instruction.type.kind != arrayScalarType(element) or instruction.type.element_type != element) return error.InvalidSqlProgram;
                         for (op.args[1..]) |ordinal| try requireInstructionKind(instructions[ordinal].type, .integer);
+                    },
+                    .convert => {
+                        try requireInstructionKind(instructions[op.args[0]].type, .bytea);
+                        for (op.args[1..]) |ordinal| try requireInstructionKind(instructions[ordinal].type, .string);
+                        if (instruction.type.kind != .bytea) return error.InvalidSqlProgram;
                     },
                     .get_byte, .set_byte, .get_bit, .set_bit, .bit_count => {
                         try requireInstructionKind(instructions[op.args[0]].type, .bytea);
@@ -4304,7 +4310,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         .armor => count == 1 or count == 3,
         .gen_salt => count == 1 or count == 2,
         .digest, .crypt, .get_byte, .get_bit => count == 2,
-        .hmac, .encrypt, .decrypt, .set_byte, .set_bit => count == 3,
+        .hmac, .encrypt, .decrypt, .set_byte, .set_bit, .convert => count == 3,
         .encrypt_iv, .decrypt_iv => count == 4,
         .dearmor, .pgp_key_id, .gen_random_bytes, .sha224, .sha256, .sha384, .sha512, .bit_count => count == 1,
         .fips_mode => count == 0,
@@ -4322,7 +4328,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_advisory_unlock_all, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared => unreachable,
         .@"$routine" => false,
         .numrange, .daterange, .tsrange, .tstzrange, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => unreachable,
-        .armor, .dearmor, .pgp_key_id, .get_byte, .set_byte, .get_bit, .set_bit, .bit_count => unreachable,
+        .armor, .dearmor, .pgp_key_id, .get_byte, .set_byte, .get_bit, .set_bit, .bit_count, .convert => unreachable,
         .convert_from, .convert_to, .encode, .decode => count == 2,
         .lastval => count == 0,
         .nextval, .currval => count == 1,
@@ -4822,10 +4828,10 @@ const Binder = struct {
                 }
                 const pgp = pgpSignature(function);
                 const fixed_digest = byteaDigest(function) != null;
-                const binary_input = fixed_digest or function == .convert_from or function == .encode or function == .armor or function == .pgp_key_id;
+                const binary_input = fixed_digest or function == .convert or function == .convert_from or function == .encode or function == .armor or function == .pgp_key_id;
                 if (pgp != null or binary_input or function == .decode or function == .convert_to or function == .dearmor) {
                     const first: ast.ColumnType = if (pgp) |sig| sig.input else if (binary_input) .bytea else .string;
-                    const result: ast.ColumnType = if (pgp) |sig| sig.result else if (binary_input and !fixed_digest) .string else .bytea;
+                    const result: ast.ColumnType = if (pgp) |sig| sig.result else if (binary_input and !fixed_digest and function != .convert) .string else .bytea;
                     var nullable = false;
                     for (call.args, 0..) |arg, i| {
                         const input = try self.infer(arg, depth + 1);
@@ -5694,7 +5700,7 @@ const Binder = struct {
                     .sha224, .sha256, .sha384, .sha512 => .bytea,
                     .pgp_pub_encrypt => if (i == 1) .bytea else .string,
                     .pgp_pub_encrypt_bytea => if (i < 2) .bytea else .string,
-                    .pgp_key_id, .encode, .convert_from, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea, .pgp_sym_encrypt_bytea => if (i == 0) .bytea else .string,
+                    .pgp_key_id, .encode, .convert, .convert_from, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea, .pgp_sym_encrypt_bytea => if (i == 0) .bytea else .string,
                     .armor => if (i == 0) .bytea else .array,
                     .dearmor, .decode, .convert_to, .pgp_sym_encrypt => .string,
                     .@"$record_validate" => .json,
@@ -7243,6 +7249,27 @@ const Evaluator = struct {
                     try self.charge(@sizeOf(Bytea.Value));
                     const owned = try self.alloc.create(Bytea.Value);
                     owned.* = .{ .bytes = bytes };
+                    break :blk Datum.typedBytes(owned);
+                }
+                if (call.function == .convert) {
+                    var inputs: [3]Datum = undefined;
+                    if (!try self.strictCryptoInputs(call.args, &inputs, depth)) break :blk .{};
+                    const bytes = inputs[0].bytes() orelse return error.SqlTypeMismatch;
+                    if (inputs[1].value != .string or inputs[2].value != .string) return error.SqlTypeMismatch;
+                    var work = self.workBudget();
+                    try self.charge(@sizeOf(Bytea.Value));
+                    const limit = self.limits.output_bytes -| self.outputBytes().*;
+                    const output = try @import("text_conversion.zig").transcodeAlloc(self.alloc, bytes, inputs[1].value.string, inputs[2].value.string, limit, &work) orelse {
+                        try self.charge(bytes.len);
+                        break :blk inputs[0];
+                    };
+                    errdefer {
+                        std.crypto.secureZero(u8, output);
+                        self.alloc.free(output);
+                    }
+                    try self.charge(output.len);
+                    const owned = try self.alloc.create(Bytea.Value);
+                    owned.* = .{ .bytes = output };
                     break :blk Datum.typedBytes(owned);
                 }
                 if (call.function == .convert_from or call.function == .convert_to or call.function == .encode or call.function == .decode) {
@@ -12076,6 +12103,59 @@ test "SQL bytea conversions own typed parameters and compose with JSON predicate
     var wrong = try compiler.compileScalar(a, "convert_from('text'::text,'UTF8')", .{});
     defer wrong.deinit();
     try std.testing.expectError(error.SqlUndefinedFunction, bindTyped(a, wrong.expression, &.{}, &.{}, .{}));
+}
+
+test "pgcrypto SQL bytea convert binds binary data and strict text operands" {
+    const a = std.testing.allocator;
+    const compiler = @import("compiler.zig");
+    const Frame = @import("parameter_frame.zig").Frame;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var parsed = try compiler.compileScalar(a, "pg_catalog.convert($1,$2,$3)", .{});
+    defer parsed.deinit();
+    var bound = try bindTyped(a, parsed.expression, &.{}, &.{}, .{});
+    defer bound.deinit();
+    try std.testing.expect(bound.output_type.kind == .bytea);
+    try std.testing.expect(bound.parameter_descriptors[0].kind == .bytea);
+    for (bound.parameter_descriptors[1..]) |descriptor| try std.testing.expect(descriptor.kind == .string);
+    var frame = try Frame.prepare(a, bound.parameter_descriptors, &.{ .{ .text = "\\x80e9" }, .{ .text = "Windows 1252" }, .{ .text = "UTF-8" } }, .{});
+    defer frame.deinit();
+    const ready = try bound.bindParameters(&frame);
+    const converted = try ready.evaluate(arena.allocator(), &.{}, .{});
+    try std.testing.expectEqualSlices(u8, "€é", converted.bytes().?);
+    try std.testing.expectEqualSlices(u8, "\x80\xe9", frame.values[0].bytes().?);
+    try std.testing.expectError(error.SqlProgramLimitExceeded, ready.evaluate(std.testing.failing_allocator, &.{}, .{ .output_bytes = @sizeOf(Bytea.Value) + 4 }));
+    // A previous expression consumed one byte. Reject the five-byte
+    // conversion before allocation even when the nominal limit would fit.
+    var shared: EvaluationBudget = .{ .work = .{ .alloc = a }, .output_bytes = 1 };
+    const limits: EvalLimits = .{ .output_bytes = @sizeOf(Bytea.Value) + 5, .shared_budget = &shared };
+    try std.testing.expectError(error.SqlProgramLimitExceeded, ready.evaluate(std.testing.failing_allocator, &.{}, limits));
+
+    var identity = try Frame.prepare(a, bound.parameter_descriptors, &.{ .{ .text = "\\x81" }, .{ .text = "WIN1250" }, .{ .text = "SQL_ASCII" } }, .{});
+    defer identity.deinit();
+    const borrowed = try (try bound.bindParameters(&identity)).evaluate(std.testing.failing_allocator, &.{}, .{});
+    try std.testing.expect(borrowed.bytes().?.ptr == identity.values[0].bytes().?.ptr);
+    for ([_][]const u8{
+        "convert(NULL::bytea, 'bad', 'unknown')",
+        "convert(gen_random_bytes(0), NULL::text, 'UTF8')",
+        "convert(gen_random_bytes(0), 'UTF8', NULL::text)",
+    }) |sql| {
+        var expression = try compiler.compileScalar(a, sql, .{});
+        defer expression.deinit();
+        var program = try bindTyped(a, expression.expression, &.{}, &.{}, .{});
+        defer program.deinit();
+        try std.testing.expect((try program.evaluate(arena.allocator(), &.{}, &.{}, .{})).sql_null);
+    }
+    for ([_][]const u8{
+        "convert('x'::text, 'UTF8', 'UTF8')",
+        "convert('x', 'UTF8')",
+        "convert('x', 1, 'UTF8')",
+        "convert('x', 'UTF8', 1)",
+    }) |sql| {
+        var expression = try compiler.compileScalar(a, sql, .{});
+        defer expression.deinit();
+        try std.testing.expectError(error.SqlUndefinedFunction, bindTyped(a, expression.expression, &.{}, &.{}, .{}));
+    }
 }
 
 test "SQL bytea PostgreSQL reference preserves strict codecs types and diagnostics" {

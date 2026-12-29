@@ -9491,7 +9491,7 @@ key can fall in a gap between two members of an `IN` list. The existing
 snapshot barrier for joins and public filtering before decryption still
 apply.
 
-Managed expressions support `convert_from`, `convert_to`, `lower`, `upper`,
+Managed expressions support `convert`, `convert_from`, `convert_to`, `lower`, `upper`,
 `starts_with`, `strpos`, `replace`, `split_part`, `LIKE`, `ILIKE`,
 `substring` / `substr`, `left`, `right`, `trim` / `btrim`, `ltrim`, `rtrim`,
 `reverse`, `translate`, `lpad`, `rpad`, `initcap`, `ascii`, `char_length`,

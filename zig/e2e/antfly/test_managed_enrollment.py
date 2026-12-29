@@ -7959,8 +7959,23 @@ def test_clustered_relational_column_replacement(
 
             return execute
 
+        # A write-only principal may supply all three inputs. Check the
+        # direct map and ensure replay cannot overwrite a later import.
+        marker = secrets.token_hex(16).encode()
+        original = marker + b"\xa1\xa9"
+        transcoded = marker + b"\xa5\x8a"
+        convert_write = tracked_update(
+            "UPDATE column_records SET notes = "
+            "convert($1::bytea, $2::text, $3::text) WHERE _id = $4",
+            ["\\x" + original.hex(), "LATIN2", "WIN1250", row_key],
+        )
+        convert_write()
+        assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
+            (transcoded, attachment, 2)
+        ]
         import_write = tracked_update(import_binary, [armored, passphrase, row_key])
         import_write()
+        convert_write()
         assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
             (source_bytes, attachment, 2)
         ]
@@ -8190,6 +8205,10 @@ def test_clustered_relational_column_replacement(
                 attachment_marker,
                 source_text.encode(),
                 source_bytes,
+                original,
+                transcoded,
+                base64.b64encode(original),
+                base64.b64encode(transcoded),
                 passphrase.encode(),
                 wrong_password.encode(),
                 base64.b64encode(notes_marker),
@@ -9675,6 +9694,20 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def protected_convert():
+            # Only the encodings use private inputs. Both grants must follow
+            # this prepared read through revocation and the owner change.
+            return reads.execute(
+                "SELECT pg_catalog.convert(%s::bytea, "
+                "CASE WHEN r.notes = %s THEN 'LATIN1' ELSE 'WIN1252' END, "
+                "CASE WHEN l.notes = %s THEN 'UTF8' ELSE 'SQL_ASCII' END) "
+                "FROM range_records r LEFT JOIN range_labels l ON r._id = l._id "
+                "WHERE r.visits > 0 ORDER BY r.visits",
+                (b"\x80", rows[0][2], label_marker),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def protected_escape():
             # Only the pattern and escape depend on private columns. Check
             # both grants on every execution, including after revocation.
@@ -10437,6 +10470,7 @@ def test_clustered_managed_relational_range_reads(
                 (None, None),
                 (None, None),
             ]
+            assert protected_convert() == [(b"\xc2\x80",), (b"\x80",), (b"\x80",)]
             assert protected_escape() == [(True,), (False,), (False,)]
             assert protected_rank() == [(rows[0][0],)]
             assert protected_cosine() == [(1.0,), (-1.0,), (-1.0,)]
@@ -10749,6 +10783,7 @@ def test_clustered_managed_relational_range_reads(
             export_join,
             encrypt_options,
             protected_text,
+            protected_convert,
             protected_escape,
             protected_rank,
             protected_cosine,
@@ -10996,6 +11031,7 @@ def test_clustered_managed_relational_range_reads(
             export_join,
             encrypt_options,
             protected_text,
+            protected_convert,
             protected_escape,
             protected_rank,
             protected_cosine,
@@ -11881,6 +11917,7 @@ def test_clustered_managed_relational_range_reads(
             export_join,
             encrypt_options,
             protected_text,
+            protected_convert,
             protected_escape,
             protected_rank,
             protected_cosine,

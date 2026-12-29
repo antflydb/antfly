@@ -113,6 +113,7 @@ const ScalarInputs = struct {
         .{ "coalesce", .coalesce },
         .{ "concat", .concat },
         .{ "concat_ws", .concat_ws },
+        .{ "convert", .convert },
         .{ "convert_from", .convert_from },
         .{ "convert_to", .convert_to },
         .{ "cosine_similarity", .cosine_similarity },
@@ -151,6 +152,7 @@ const ScalarInputs = struct {
         .{ "octet_length", .octet_length },
         .{ "overlay", .overlay },
         .{ "pg_catalog\x00bit_count", .bit_count },
+        .{ "pg_catalog\x00convert", .convert },
         .{ "pg_catalog\x00get_bit", .get_bit },
         .{ "pg_catalog\x00get_byte", .get_byte },
         .{ "pg_catalog\x00set_bit", .set_bit },
@@ -821,7 +823,7 @@ fn constantAssignment(expression: *const local.sql_ast.Scalar, depth: usize) boo
         .call => |call| {
             const function = ScalarInputs.rowFunction(call.name) orelse return false;
             switch (function) {
-                .convert_to, .convert_from, .encode, .decode, .digest, .hmac, .encrypt, .encrypt_iv => {},
+                .convert, .convert_to, .convert_from, .encode, .decode, .digest, .hmac, .encrypt, .encrypt_iv => {},
                 // Import a caller-supplied packet. The password, options
                 // and any armor must pass the same check as the payload.
                 .dearmor, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea => {},
@@ -1982,6 +1984,31 @@ test "managed text conversions bind nested input and encoding dependencies" {
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
 }
 
+test "managed pgcrypto convert binds data and both nested encoding grants" {
+    const Scalar = local.sql_ast.Scalar;
+    const data: Scalar = .{ .column = "payload" };
+    const source: Scalar = .{ .column = "input_charset" };
+    const dest: Scalar = .{ .column = "output_charset" };
+    const utf8: Scalar = .{ .literal = .{ .string = "UTF8" } };
+    const from: Scalar = .{ .call = .{ .name = "convert_from", .args = &.{ &source, &utf8 } } };
+    const to: Scalar = .{ .call = .{ .name = "convert_from", .args = &.{ &dest, &utf8 } } };
+    inline for (.{ "convert", "pg_catalog\x00convert" }) |name| {
+        var selected: PrivateColumns = .empty;
+        const inputs: ScalarInputs = .{
+            .source = null,
+            .target = .{ .table = "records" },
+            .names = &.{ "payload", "unused", "input_charset", "output_charset" },
+            .selected = &selected,
+        };
+        const expression: Scalar = .{ .call = .{ .name = name, .args = &.{ &data, &from, &to } } };
+        try ScalarInputs.visitProjection(inputs, &expression);
+        try std.testing.expect(selected.isSet(0) and !selected.isSet(1) and selected.isSet(2) and selected.isSet(3));
+        try std.testing.expect(!constantAssignment(&expression, 32));
+        const malformed: Scalar = .{ .call = .{ .name = name, .args = &.{ &data, &from } } };
+        try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &malformed));
+    }
+}
+
 test "managed exact search binds both score operands before ranking" {
     const Scalar = local.sql_ast.Scalar;
     const document: Scalar = .{ .column = "document" };
@@ -2786,6 +2813,7 @@ test "managed point assignments accept deterministic pgcrypto without row access
     const a = std.testing.allocator;
     for ([_][]const u8{
         "UPDATE records SET payload = decode(encode($1::bytea, 'hex'), 'hex') WHERE _id = $2",
+        "UPDATE records SET payload = convert($1::bytea, $2::text, $3::text) WHERE _id = $4",
         "UPDATE records SET payload = hmac(convert_to($1::text, 'UTF8'), $2::bytea, 'sha256') WHERE _id = $3",
         "UPDATE records SET payload = digest($1::bytea, 'sha256') WHERE _id = $2",
         "UPDATE records SET payload = encrypt_iv($1::bytea, $2::bytea, $3::bytea, 'aes-cbc') WHERE _id = $4",
@@ -2799,6 +2827,9 @@ test "managed point assignments accept deterministic pgcrypto without row access
     for ([_][]const u8{
         "UPDATE records SET payload = hmac($1, secret, 'sha256') WHERE _id = $2",
         "UPDATE records SET payload = decode(encode(secret, 'hex'), 'hex') WHERE _id = $1",
+        "UPDATE records SET payload = convert(secret, 'UTF8', 'LATIN1') WHERE _id = $1",
+        "UPDATE records SET payload = convert($1::bytea, convert_from(secret, 'UTF8'), 'UTF8') WHERE _id = $2",
+        "UPDATE records SET payload = convert($1::bytea, 'UTF8', convert_from(secret, 'UTF8')) WHERE _id = $2",
         "UPDATE records SET payload = digest(convert_from(secret, 'UTF8'), 'sha256') WHERE _id = $1",
         "UPDATE records SET payload = digest(gen_random_bytes(16), 'sha256') WHERE _id = $1",
         "UPDATE records SET payload = pgp_sym_encrypt($1, $2) WHERE _id = $3",

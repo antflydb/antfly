@@ -52,7 +52,7 @@ describes the function signatures. Antfly implements the following subset.
 | Recipient OpenPGP | `pgp_pub_encrypt` and `pgp_pub_encrypt_bytea` accept a trusted version 4 binary certificate with one RSA encryption subkey (3,072, 4,096, 6,144 or 8,192 bits, exponent 65,537). Authenticate the certificate in the application. The recipient decrypts outside Antfly. This compatibility path uses classical cryptography. |
 | Message handling | `armor` wraps bytes in ASCII, optionally with paired arrays of header names and values. `dearmor` checks the CRC and returns `bytea`. `pgp_armor_headers` and `pgp_key_id` inspect metadata without authenticating the message. |
 | Binary encodings | `encode(bytea, format)` and `decode(text, format)` convert between bytes and the `hex`, `base64` and `escape` formats. |
-| Character sets | `convert_to(text, encoding)` returns `bytea`. `convert_from(bytea, encoding)` returns text. Supported names include `UTF8`, `LATIN1`, `LATIN2`, `LATIN5`, `LATIN9`, `WIN1250`, `WIN1252` and `SQL_ASCII`. |
+| Character sets | `convert_to(text, encoding)` returns `bytea`. `convert_from(bytea, encoding)` returns text. `convert(bytea, source, destination)` returns `bytea`. Supported names are `UTF8`, `LATIN1`, `LATIN2`, `LATIN5`, `LATIN9`, `WIN1250`, `WIN1252` and `SQL_ASCII`. |
 | Hashes and MACs | `digest` and `hmac` accept text or binary data and return `bytea`. For `hmac`, bind the data and key with the same type. See [algorithm names](../../zig/pkg/antfly-embedded/src/sql/pgcrypto_hash.zig). |
 | Random bytes | `gen_random_bytes(n)` returns 1 through 1,024 bytes per call. |
 | Password compatibility | `crypt` and `gen_salt` support bcrypt costs 4 through 12 and SHA-256-crypt and SHA-512-crypt settings from 1,000 through 1,000,000 rounds. `crypt` also accepts existing MD5-crypt settings. |
@@ -104,8 +104,25 @@ the euro sign in `WIN1250` and the U+0080 control in `LATIN2`. Keep
 the encoding name with the ciphertext so that the reader can decode
 the recovered bytes unambiguously.
 
-Antfly checks UTF-8 when using either `UTF8` or `SQL_ASCII`. Keep arbitrary bytes,
-including zero bytes, in `bytea`.
+To change encodings while keeping the result in `bytea`, bind the input
+bytes to `$1`. With hex input `a1a9` (`ĄŠ`), this query returns `a58a`.
+
+```sql
+SELECT encode(convert($1::bytea, 'LATIN2', 'WIN1250'), 'hex');
+```
+
+Use `UTF8` on either side for Unicode conversion. The direct `LATIN2` and
+`WIN1250` conversions follow PostgreSQL's byte mapping in both directions.
+For example, byte `80` passes through unchanged even though its meaning
+differs between the two encodings. A nonempty input with no direct
+converter, such as `LATIN1` to `WIN1252`, returns SQLSTATE `42883`.
+
+`convert` preserves bytes when the encodings match or either side is
+`SQL_ASCII`. Pairing `SQL_ASCII` with `UTF8` still requires valid UTF-8,
+as does using `SQL_ASCII` with `convert_from` or `convert_to`. A zero byte
+or malformed UTF-8 returns `22021`. An unmappable character returns
+`22P05`. Both encoding names must be valid even for empty input.
+For arbitrary binary values, use `bytea` without character conversion.
 
 ## Importing an encrypted value into a managed column
 

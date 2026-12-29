@@ -49,6 +49,10 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg, password):
         "SELECT convert_to(%s::text, %s), convert_from(%s::bytea, %s), "
         "digest(convert_to(%s::text, %s), 'sha256')"
     )
+    transcode = (
+        "SELECT convert(%s::bytea, %s, 'UTF8'), "
+        "pg_catalog.convert(%s::bytea, 'UTF8', %s)"
+    )
     win1250 = bytes(i for i in range(1, 256) if i not in (0x81, 0x83, 0x88, 0x90, 0x98))
     for label, text, payload in (
         ("ISO 8859-1", "\u0080é", b"\x80\xe9"),
@@ -71,6 +75,36 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg, password):
         for binary in (True, False):
             cursor = antfly.execute(convert, args, prepare=True, binary=binary)
             assert [column.type_code for column in cursor.description] == [17, 25, 17]
+            assert cursor.fetchone() == expected
+
+        utf8 = text.encode() if text is not None else None
+        args = (payload, label, utf8, label)
+        expected = reference.execute(transcode, args).fetchone()
+        assert expected == (utf8, payload)
+        for binary in (True, False):
+            cursor = antfly.execute(transcode, args, prepare=True, binary=binary)
+            assert [column.type_code for column in cursor.description] == [17, 17]
+            assert cursor.fetchone() == expected
+
+    # The direct Central European maps differ from a UTF8 round trip, even
+    # for some unassigned Windows bytes. Check every accepted source octet.
+    direct = "SELECT convert(%s::bytea, %s::text, %s::text)"
+    latin_gaps = bytes.fromhex("8a 8c 8d 8e 8f 9a 9c 9d 9e 9f")
+    win_gaps = bytes.fromhex("a6 a9 ab ac ae b1 b5 b6 b7 bb")
+    for args in (
+        (bytes(i for i in range(1, 256) if i not in latin_gaps), "LATIN2", "WIN1250"),
+        (bytes(i for i in range(1, 256) if i not in win_gaps), "WIN1250", "LATIN2"),
+        (b"\x81", "WIN1250", "WIN1250"),
+        (b"\xff", "SQL_ASCII", "LATIN1"),
+        (b"\x81", "WIN1250", "SQL_ASCII"),
+        (b"", "LATIN1", "WIN1252"),
+        (b"\x00", None, "UTF8"),
+        (b"\x00", "UTF8", None),
+    ):
+        expected = reference.execute(direct, args).fetchone()
+        for binary in (True, False):
+            cursor = antfly.execute(direct, args, prepare=True, binary=binary)
+            assert cursor.description[0].type_code == 17
             assert cursor.fetchone() == expected
 
     # Keep non-UTF8 data binary through encryption and decode on the peer.
@@ -212,6 +246,21 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg, password):
         ("SELECT get_byte('abc'::text, 1)", (), "42883"),
         ("SELECT get_byte('abc', 1::bigint)", (), "42883"),
         ("SELECT set_byte('abc', 1, 0::bigint)", (), "42883"),
+        (direct, (b"\xff", "UTF8", "bad"), "22023"),
+        (direct, (b"", "bad", "UTF8"), "22023"),
+        (direct, (b"\xff", "UTF8", "SQL_ASCII"), "22021"),
+        (direct, (b"\xff", "SQL_ASCII", "UTF8"), "22021"),
+        (direct, (b"\xc0\x80", "UTF8", "UTF8"), "22021"),
+        (direct, (b"\x81\x00", "WIN1250", "UTF8"), "22021"),
+        (direct, ("€".encode() + b"\xff", "UTF8", "LATIN1"), "22021"),
+        (direct, (b"\x00", "SQL_ASCII", "SQL_ASCII"), "22021"),
+        (direct, (b"\x00", "WIN1252", "WIN1252"), "22021"),
+        (direct, (b"\x00", "LATIN1", "WIN1252"), "22021"),
+        (direct, (b"\x81", "WIN1250", "UTF8"), "22P05"),
+        (direct, (b"\x8a", "LATIN2", "WIN1250"), "22P05"),
+        (direct, (b"\xa6", "WIN1250", "LATIN2"), "22P05"),
+        (direct, (b"\xe9", "LATIN1", "WIN1252"), "42883"),
+        ("SELECT convert('abc'::text, 'UTF8', 'LATIN1')", (), "42883"),
         ("SELECT convert_from(%s::bytea, %s)", (b"\xff", "UTF.8"), "22021"),
         ("SELECT convert_from(%s::bytea, %s)", (b"\x81", "Windows 1252"), "22P05"),
         ("SELECT convert_to(%s::text, %s)", ("€", "ISO 8859-1"), "22P05"),
@@ -262,11 +311,13 @@ def assert_strict_call_interoperability(antfly, reference, psycopg):
         "crypt(encode(gen_random_bytes(0), 'hex'), NULL::text), "
         "gen_salt(encode(gen_random_bytes(0), 'hex'), NULL::integer), "
         "pgp_sym_encrypt(encode(gen_random_bytes(0), 'hex'), NULL::text), "
-        "armor(gen_random_bytes(0), NULL::text[], ARRAY['value'])"
+        "armor(gen_random_bytes(0), NULL::text[], ARRAY['value']), "
+        "convert(gen_random_bytes(0), 'UTF8', NULL::text)"
     )
     for connection in (reference, antfly):
-        assert connection.execute(folded).fetchone() == (None,) * 7
+        assert connection.execute(folded).fetchone() == (None,) * 8
         for expression in (
+            "convert(f.payload::bytea, 'UTF8', get_byte('x'::bytea, f.pos)::text)",
             "armor(f.payload::bytea, ARRAY['Key'], ARRAY[get_byte('x'::bytea, f.pos)::text])",
             "pgp_sym_encrypt(f.payload, 'pw', get_byte('x'::bytea, f.pos)::text)",
             "pgp_sym_decrypt('x'::bytea, f.payload, get_byte('x'::bytea, f.pos)::text)",
