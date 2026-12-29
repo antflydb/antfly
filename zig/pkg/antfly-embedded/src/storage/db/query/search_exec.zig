@@ -334,6 +334,7 @@ pub const SearchTextQueryExecutor = struct {
     /// Bulk visibility providers must honor control while traversing rows.
     /// Without this callback adaptive visibility stays on bounded candidates.
     live_filter_doc_set_controlled: ?ControlledLiveDocFilter = null,
+    sparse_text_visibility: ?*const fn (?*anyopaque, Allocator, ?u64, QueryExecutionControl) anyerror!?doc_identity.SparseTextVisibility = null,
     all_docs_visible: ?*const fn (
         ctx: ?*anyopaque,
         generation: ?u64,
@@ -13856,6 +13857,14 @@ fn searchQueryCanUseSnapshotWithControl(
     return searchQueryCanUseSnapshotWithCoverage(snapshot, query, text_analysis, runtime_schema, allow_analyzed_terms, control, false);
 }
 
+threadlocal var test_numeric_coverage_checks: ?*usize = null;
+
+fn numericRangeCoverageMode(range: search_mod.NumericRangeQuery) ?MappedCoverageMode {
+    if (range.exact_bounds != null) return .standard_numeric_range;
+    if (range.stored_standard_range != null) return null;
+    return .numeric_range;
+}
+
 fn searchQueryCanUseSnapshotWithCoverage(
     snapshot: *const index_mod.IndexSnapshot,
     query: search_mod.SearchQuery,
@@ -13882,10 +13891,7 @@ fn searchQueryCanUseSnapshotWithCoverage(
             try queryFieldUsesKeywordAnalyzer(item.field, text_analysis, runtime_schema)) and
             (snapshot.liveDocCount() == 0 or try snapshot.hasInvertedField(item.field)),
         .fuzzy => |item| try snapshot.hasInvertedField(item.field),
-        .numeric_range => |item| if (item.stored_standard_range != null and item.exact_bounds == null)
-            false
-        else
-            try searchQueryCanUseMappedDocValues(snapshot, item.field, runtime_schema, .numeric, if (item.exact_bounds == null) .numeric_range else .standard_numeric_range, control),
+        .numeric_range => |item| try searchQueryCanUseMappedDocValues(snapshot, item.field, runtime_schema, .numeric, numericRangeCoverageMode(item) orelse return false, control),
         .date_range => |item| try searchQueryCanUseMappedDocValues(snapshot, item.field, runtime_schema, .datetime, .sort_or_legacy_filter, control),
         .bool_field => |item| try searchQueryCanUseMappedDocValues(snapshot, item.field, runtime_schema, .boolean, .sort_or_legacy_filter, control),
         .geo_distance => |item| try searchQueryCanUseMappedGeoDocValues(snapshot, item.field, runtime_schema),
@@ -13899,14 +13905,22 @@ fn searchQueryCanUseSnapshotWithCoverage(
         .wildcard => |item| try snapshot.hasInvertedField(item.field),
         .regexp => |item| try snapshot.hasInvertedField(item.field),
         .bool_query => |item| {
-            for (item.must) |child| {
-                if (!(try searchQueryCanUseSnapshotWithCoverage(snapshot, child, text_analysis, runtime_schema, allow_analyzed_terms, control, empty_analyzed_fields_authoritative))) return false;
-            }
-            for (item.should) |child| {
-                if (!(try searchQueryCanUseSnapshotWithCoverage(snapshot, child, text_analysis, runtime_schema, allow_analyzed_terms, control, empty_analyzed_fields_authoritative))) return false;
-            }
-            for (item.must_not) |child| {
-                if (!(try searchQueryCanUseSnapshotWithCoverage(snapshot, child, text_analysis, runtime_schema, allow_analyzed_terms, control, empty_analyzed_fields_authoritative))) return false;
+            // Coverage walks every segment. In a list of numeric points only
+            // the field and coverage mode affect that proof, never the bounds.
+            var proven: ?struct { field: []const u8, mode: MappedCoverageMode } = null;
+            for ([_][]const search_mod.SearchQuery{ item.must, item.should, item.must_not }) |clauses| {
+                for (clauses) |child| {
+                    if (child == .numeric_range) {
+                        try control.check();
+                        const range = child.numeric_range;
+                        const mode = numericRangeCoverageMode(range) orelse return false;
+                        if (proven) |last| {
+                            if (last.mode == mode and std.mem.eql(u8, last.field, range.field)) continue;
+                        }
+                        if (!try searchQueryCanUseMappedDocValues(snapshot, range.field, runtime_schema, .numeric, mode, control)) return false;
+                        proven = .{ .field = range.field, .mode = mode };
+                    } else if (!try searchQueryCanUseSnapshotWithCoverage(snapshot, child, text_analysis, runtime_schema, allow_analyzed_terms, control, empty_analyzed_fields_authoritative)) return false;
+                }
             }
             return true;
         },
@@ -13947,6 +13961,9 @@ fn searchQueryCanUseMappedDocValues(
     numeric_range_mode: MappedCoverageMode,
     control: query_mod.ExecutionControl,
 ) !bool {
+    if (builtin.is_test and expected_type == .numeric) if (test_numeric_coverage_checks) |n| {
+        n.* += 1;
+    };
     const schema = runtime_schema orelse return false;
     const mapping = runtime_schema_mod.resolveDeclaredFieldType(schema, field) orelse blk: {
         if (!schemaInfersDynamicFieldType(schema, field)) return false;
@@ -17407,6 +17424,7 @@ const TextLiveVisibilityProducer = struct {
     control: @FieldType(search_mod.SearchRequest, "control"),
     materialize_after: u64,
     controlled_filter: ?ControlledLiveDocFilter = null,
+    sparse: ?doc_identity.SparseTextVisibility = null,
     resolved_filter: ?*const doc_set.ResolvedDocFilter = null,
     skip_live_filter: bool = false,
     examined: AtomicU64 = .init(0),
@@ -17418,6 +17436,7 @@ const TextLiveVisibilityProducer = struct {
     }
 
     fn deinit(self: *@This()) void {
+        if (self.sparse) |*visibility| visibility.deleted.deinit(self.alloc);
         if (self.complete.load(.acquire)) |bitmap| {
             bitmap.deinit();
             self.alloc.destroy(bitmap);
@@ -17493,7 +17512,9 @@ const TextLiveVisibilityProducer = struct {
         // Bound selective probes before a broad query pays for one population
         // projection. Never wait for another builder: concurrent lanes keep
         // refining their candidates until immutable membership is published.
-        if (before + incoming >= self.materialize_after and self.building.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
+        // The sparse domain is already complete in ordinal space. Projecting
+        // it to every physical doc number would reintroduce a table scan.
+        if (self.sparse == null and before + incoming >= self.materialize_after and self.building.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
             if (try self.buildComplete()) |bitmap| self.complete.store(bitmap, .release);
         }
         if (self.complete.load(.acquire)) |bitmap| return self.fromComplete(bitmap, alloc, offset, count, candidates);
@@ -17520,6 +17541,12 @@ const TextLiveVisibilityProducer = struct {
                 position = doc +| 1;
                 if (try ordinal_cursor.get(doc)) |ordinal| {
                     if (!resolvedContains(self.resolved_filter, ordinal)) continue;
+                    // Resolve the candidate first: old/unmapped text rows
+                    // cannot be rejected by a negative doc-number mask.
+                    if (self.sparse) |*visibility| {
+                        if (visibility.contains(ordinal)) try result.add(doc);
+                        continue;
+                    }
                     if (self.skip_live_filter) {
                         try result.add(doc);
                         continue;
@@ -17836,6 +17863,9 @@ fn searchTextQueryScoped(
                     .materialize_after = @max(1024, snapshot.liveDocCount() / 128),
                     .controlled_filter = executor.live_filter_doc_set_controlled,
                 };
+                if (executor.sparse_text_visibility) |resolve| {
+                    live_visibility.?.sparse = try resolve(executor.ctx, alloc, effective_req.identity_read_generation, live_visibility.?.control);
+                }
                 apply_broad_live_all_docs = false;
             }
         }
@@ -43542,6 +43572,11 @@ test "text live visibility refines posting candidates and skips an all-visible f
             }
             return result;
         }
+        fn sparse(_: ?*anyopaque, alloc: Allocator, generation: ?u64, control: QueryExecutionControl) !?doc_identity.SparseTextVisibility {
+            try control.check();
+            try std.testing.expectEqual(@as(?u64, 9), generation);
+            return .{ .next_ordinal = 10001, .deleted = try doc_set.fromOrdinalsAlloc(alloc, &.{112}) };
+        }
         fn controlled(raw: ?*anyopaque, alloc: Allocator, requested: *const doc_set.ResolvedDocSet, generation: ?u64, control: QueryExecutionControl) !doc_set.ResolvedDocSet {
             try control.check();
             return filter(raw, alloc, requested, generation);
@@ -43769,6 +43804,19 @@ test "text live visibility refines posting candidates and skips an all-visible f
     harness.broad = .forbidden;
     harness.fail = true;
     try std.testing.expectError(error.TestVisibilityFailure, searchTextQuery(a, req, query, executor));
+    // Both fallback callbacks now fail. The sparse proof must stay in
+    // candidate space even beyond the adaptive threshold, across segments.
+    var sparse_executor = executor;
+    sparse_executor.sparse_text_visibility = Harness.sparse;
+    var sparse_all = try searchTextQuery(a, count_req, .match_all, sparse_executor);
+    defer sparse_all.deinit();
+    try std.testing.expectEqual(@as(u64, 9999), sparse_all.total_hits);
+    var restricted_req = count_req;
+    var restricted_filter: doc_set.ResolvedDocFilter = .{ .exclude = .{ .ordinals = &.{7001} } };
+    restricted_req.resolved_doc_filter = @ptrCast(&restricted_filter);
+    var sparse_hits = try searchTextQuery(a, restricted_req, query, sparse_executor);
+    defer sparse_hits.deinit();
+    try std.testing.expectEqual(@as(u64, 2), sparse_hits.total_hits);
     harness.indexed_kind = .borrowed;
     var failed_req = req;
     failed_req.filter_query_json = "{\"doc_id\":[\"doc:17\",\"doc:111\",\"doc:7000\"]}";
@@ -45074,6 +45122,103 @@ test "time series exact keyword filters admit empty shards without accepting mis
     defer a.free(bytes);
     try writer.addSegment(bytes);
     try std.testing.expect(!try searchQueryCanUseSnapshot(writer.snapshot(), query, .{}, schema, false));
+}
+
+test "optional numeric range disjunction compiles one scan and preserves scoped membership" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const schema: runtime_schema_mod.TableSchema = .{
+        .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+        .exact_fields = &.{.{ .field = "rank", .source_field = "rank", .mapping = .{ .field_type = .numeric, .doc_values = true } }},
+    };
+    const bytes = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "a", .value = "{\"rank\":1}" },
+        .{ .key = "gap", .value = "{\"rank\":2}" },
+        .{ .key = "b", .value = "{\"rank\":3.5}" },
+        .{ .key = "missing", .value = "{\"body\":\"page\"}" },
+        .{ .key = "large", .value = "{\"rank\":9007199254740993}" },
+        .{ .key = "neighbor", .value = "{\"rank\":9007199254740992}" },
+    }, .{}, schema)).?;
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+    const snapshot = writer.snapshot();
+    var clauses: [40]search_mod.SearchQuery = undefined;
+    for (&clauses, 0..) |*clause, i| {
+        const point: f64 = switch (i) {
+            0, 2 => 3.5,
+            1 => 1,
+            else => @floatFromInt(i + 10),
+        };
+        clause.* = .{ .numeric_range = .{ .field = "rank", .min = point, .max = point, .inclusive_max = true } };
+    }
+    var boolean: search_mod.BoolQuery = .{ .should = &clauses, .min_should = 1 };
+    var proofs: usize = 0;
+    test_numeric_coverage_checks = &proofs;
+    defer test_numeric_coverage_checks = null;
+    try std.testing.expect(try searchQueryCanUseSnapshot(snapshot, .{ .bool_query = boolean }, .{}, schema, false));
+    try std.testing.expectEqual(@as(usize, 1), proofs);
+    clauses[1].numeric_range.field = "missing_field";
+    try std.testing.expect(!try searchQueryCanUseSnapshot(snapshot, .{ .bool_query = boolean }, .{}, schema, false));
+    clauses[1].numeric_range.field = "rank";
+    const residual: std.json.Value = .null;
+    clauses[1].numeric_range.stored_standard_range = &residual;
+    try std.testing.expect(!try searchQueryCanUseSnapshot(snapshot, .{ .bool_query = boolean }, .{}, schema, false));
+    clauses[1].numeric_range.stored_standard_range = null;
+    const compiled = try search_mod.searchQueryToFilterArena(scratch, .{ .bool_query = boolean });
+    try std.testing.expectEqual(@as(usize, 1), compiled.bool_filter.should.len);
+    try std.testing.expectEqual(@as(usize, 39), compiled.bool_filter.should[0].range.points.len);
+    const hits = try snapshot.executeFilter(a, compiled);
+    defer a.free(hits);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, hits);
+    var scope = roaring.RoaringBitmap.init(a);
+    defer scope.deinit();
+    try scope.addRange(1, 4);
+    var limited = try compiled.executeWithinScope(a, &snapshot.segments[0], 0, &scope, .{});
+    defer limited.deinit();
+    try std.testing.expect(limited.cardinality() == 1 and limited.contains(2));
+
+    boolean.min_should = 2;
+    const threshold = try search_mod.searchQueryToFilterArena(scratch, .{ .bool_query = boolean });
+    const duplicate = try snapshot.executeFilter(a, threshold);
+    defer a.free(duplicate);
+    try std.testing.expectEqualSlices(u32, &.{2}, duplicate);
+    boolean.min_should = 1;
+    boolean.should = clauses[0..2];
+    clauses[0].numeric_range.inclusive_max = false;
+    const open = try search_mod.searchQueryToFilterArena(scratch, .{ .bool_query = boolean });
+    try std.testing.expectEqual(@as(usize, 2), open.bool_filter.should.len);
+    clauses[0].numeric_range.inclusive_max = true;
+    const large: typed_dv.NumericValue = .{ .u64_val = 9007199254740993 };
+    const small: typed_dv.NumericValue = .{ .i64_val = 1 };
+    clauses[0].numeric_range.exact_bounds = .{ .min = large, .max = large };
+    clauses[1].numeric_range.exact_bounds = .{ .min = small, .max = small };
+    const exact = try search_mod.searchQueryToFilterArena(scratch, .{ .bool_query = boolean });
+    try std.testing.expectEqual(@as(usize, 1), exact.bool_filter.should.len);
+    const exact_hits = try snapshot.executeFilter(a, exact);
+    defer a.free(exact_hits);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 4 }, exact_hits);
+
+    // Interleaving a second condition must not turn a long point list into
+    // one comparison per clause per row. Keep both comparison modes separate.
+    clauses[4] = .{ .match_none = {} };
+    clauses[6] = .{ .numeric_range = .{ .field = "rank", .min = 1.5, .max = 2.5 } };
+    boolean.should = &clauses;
+    const mixed = try search_mod.searchQueryToFilterArena(scratch, .{ .bool_query = boolean });
+    const children = mixed.bool_filter.should;
+    try std.testing.expectEqual(@as(usize, 4), children.len);
+    try std.testing.expectEqual(@as(usize, 2), children[0].range.points.len);
+    try std.testing.expectEqual(@as(usize, 36), children[1].range.points.len);
+    try std.testing.expect(children[2] == .match_none and children[3].range.points.len == 0);
+    const mixed_hits = try snapshot.executeFilter(a, mixed);
+    defer a.free(mixed_hits);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 4 }, mixed_hits);
+    var mixed_limited = try mixed.executeWithinScope(a, &snapshot.segments[0], 0, &scope, .{});
+    defer mixed_limited.deinit();
+    try std.testing.expect(mixed_limited.cardinality() == 2 and mixed_limited.contains(1) and mixed_limited.contains(2));
 }
 
 test "cold numeric range proof contention preserves filtered ANN eligibility" {
