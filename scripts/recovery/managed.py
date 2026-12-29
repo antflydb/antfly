@@ -108,12 +108,11 @@ def _check_member(path, info):
 
 def _generation(directory, visit_file=None, *, visit_table=None):
     table_dir = os.fsencode(directory / "embedded/tables")
-    prefix = table_dir + os.fsencode(os.sep)
 
     def visit(path, info):
-        # Native generations are flat. A retained copy in a subdirectory
-        # contributes to the tree digest but has no catalog dependency row.
-        if path.endswith(b".aflite") and path.startswith(prefix):
+        # The entire managed root is pinned. Only direct children of
+        # embedded/tables can have authenticated catalog dependency rows.
+        if path.endswith(b".aflite"):
             if os.path.dirname(path) != table_dir:
                 raise ValueError("untracked_managed_generation")
             if visit_table is not None:

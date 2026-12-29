@@ -163,7 +163,7 @@ def command(optimize):
         "compiled-image-native-test",
         "-Dshared-image-operations=true",
         f"-Doptimize={optimize}",
-        f"-Dstrip={str(optimize != 'debug').lower()}",
+        "-Dstrip=true",
         "-Dcpu=baseline",
         "-Dmetal=false",
         "-Dcuda=false",

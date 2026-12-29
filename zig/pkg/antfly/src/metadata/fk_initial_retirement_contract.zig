@@ -24,6 +24,8 @@ const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const retirement = @import("fk_initial_retirement.zig");
 
 pub const ticket_encoded_len = 256;
+pub const journal_name = ".antfly-initial-fk-retirement";
+pub const trash_name = ".antfly-initial-fk-trash";
 pub const intent_encoded_len = 296;
 pub const receipt_encoded_len = 336;
 pub const Digest = [32]u8;
@@ -79,6 +81,21 @@ pub const Ticket = struct {
         const encoded = try self.encode();
         return encoded[224..256].*;
     }
+
+    pub fn namespace(self: @This()) @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace {
+        return .{ .table_id = self.replica.child_table_id, .shard_id = self.replica.group_id, .range_id = self.replica.range_id };
+    }
+
+    pub fn requirePublication(self: @This(), record: anytype) !void {
+        if (!self.namespace().eql(record.namespace) or !std.meta.eql(record.plan_id, self.replica.plan_id) or
+            !std.meta.eql(record.plan_digest, self.replica.plan_digest)) return error.InitialChildPublicationChanged;
+    }
+
+    pub fn intentName(self: @This(), buf: *[128]u8) []const u8 {
+        return std.fmt.bufPrint(buf, "group-{d}-replica-{d}-generation-{d}.bin", .{
+            self.replica.group_id, self.replica.replica_id, self.replica.root_generation,
+        }) catch unreachable;
+    }
 };
 
 /// The same file is rewritten and fsynced at the logical unlink boundary.
@@ -90,6 +107,20 @@ pub const Intent = struct {
     phase: Phase,
 
     pub const Phase = enum(u8) { prepared = 1, unlinked = 2 };
+
+    pub fn loadFromDir(alloc: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, name: []const u8) !?Intent {
+        var file = directory.openFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer file.close(io);
+        if ((try file.stat(io)).kind != .file) return error.InvalidInitialFkRetirementIntent;
+        var buffer: [intent_encoded_len + 1]u8 = undefined;
+        var reader = file.reader(io, &buffer);
+        const raw = try reader.interface.allocRemaining(alloc, .limited(intent_encoded_len + 1));
+        defer alloc.free(raw);
+        return try Intent.decode(raw);
+    }
 
     pub fn encode(self: @This()) ![intent_encoded_len]u8 {
         var bytes: [intent_encoded_len]u8 = @splat(0);

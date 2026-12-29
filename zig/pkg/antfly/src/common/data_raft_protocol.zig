@@ -156,14 +156,17 @@ pub const batch_restore_artifact_lineage_protocol_version: u16 = 122;
 pub const batch_restore_query_lineage_protocol_version: u16 = 123;
 pub const batch_protocol_version: u16 = batch_restore_query_lineage_protocol_version;
 
-// Catalog-only decoder capability. The adjacent batch numbers independently
-// opt into snapshot formats, so a higher batch number cannot signal support.
+// Independent artifact reader capability. The adjacent batch numbers opt
+// into snapshot formats, so a higher batch number cannot signal support.
 pub const model_rotation_protocol: u16 = 29;
 pub const ordered_repair_protocol: u16 = 30;
+// The catalog effect version remains bounded by the catalog schema.
 pub const artifact_effect_protocol = ordered_repair_protocol;
+pub const statement_audience_protocol: u16 = 31;
+pub const artifact_reader_protocol = statement_audience_protocol;
 
 pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
-    if (req.context_dependency) |command| if (command.carries_inherited_rows) return batch_context_inherited_rows_protocol_version;
+    if (req.context_dependency) |command| if (command.carries_inherited_rows or command.carries_statement_audience) return batch_context_inherited_rows_protocol_version;
     if (req.context_dependency) |command| if (command.carries_row_digests) return batch_context_row_evidence_protocol_version;
     if (req.artifact_publication_transport) |upload| {
         if (upload.graph_journal) return batch_graph_upload_journal_protocol_version;

@@ -562,6 +562,8 @@ class Database:
         """Write a portable backup, including named tables unless scoped.
 
         With a keyring, stream to a new .afe file under an independent archive key.
+        Plaintext .afb exports may replace an earlier backup. Older libraries
+        without antfly_db_backup_file require a new destination.
         """
         destination = _archive_path(path)
         options = _ffi.borrow_slice(encode_json_input({"tables": tables} if tables is not None else {}))
@@ -572,7 +574,7 @@ class Database:
             if export is None:
                 # Older libraries can only return an owned archive buffer.
                 with self._backup_view(tables) as view:
-                    _write_file_atomically(os.fspath(path), view)
+                    _write_new_archive(os.fsdecode(destination), view)
                 return
             args = (destination, options)
         else:
@@ -585,6 +587,32 @@ class Database:
         handle = self._acquire()
         try:
             errors.raise_for_code(export(ctypes.c_void_p(handle), *args))
+        finally:
+            self._release()
+
+    def import_backup_file(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        source_sha256: str | None = None,
+    ) -> None:
+        """Stream a plaintext .afb into this empty, writable database.
+
+        The mounted destination retains its storage encryption. A trusted
+        source_sha256 pins all archive bytes, including the trailing checksum.
+        A failed integrity check leaves the generation unpublished. Inspect
+        an unknown durability outcome before attempting another restore.
+        """
+        archive = _archive_path(path)
+        if not archive.endswith(b".afb"):
+            raise errors.InvalidArgumentError()
+        pin = _archive_pin(source_sha256)
+        restore = getattr(self._lib, "antfly_db_import_backup_file", None)
+        if restore is None:
+            raise errors.UnsupportedError(message="This native library lacks antfly_db_import_backup_file")
+        handle = self._acquire()
+        try:
+            errors.raise_for_outcome_code(restore(ctypes.c_void_p(handle), archive, pin))
         finally:
             self._release()
 
@@ -602,20 +630,16 @@ class Database:
         source_sha256 pins the entire AFE file, including the wrapping envelope,
         to a trusted SHA-256 hex digest. Older libraries cannot verify a pin.
         """
-        if not str(path).endswith(".afe"):
+        archive = _archive_path(path)
+        if not archive.endswith(b".afe"):
             raise errors.InvalidArgumentError()
+        keys = _archive_path(keyring)
+        staging = _archive_path(staging_dir) if staging_dir is not None else None
         symbol = "antfly_db_import_encrypted_file"
         extra: tuple[_ffi.AntflySlice, ...] = ()
         if source_sha256 is not None:
-            if (
-                not isinstance(source_sha256, str)
-                or len(source_sha256) != 64
-                or any(c not in "0123456789abcdefABCDEF" for c in source_sha256)
-            ):
-                raise errors.InvalidArgumentError()
             symbol += "_pinned"
-            pin, _keep = _ffi.make_slice(source_sha256.encode("ascii"))
-            extra = (pin,)
+            extra = (_archive_pin(source_sha256),)
         restore = getattr(self._lib, symbol, None)
         if restore is None:
             raise errors.UnsupportedError(message=f"This native library lacks {symbol}")
@@ -624,9 +648,9 @@ class Database:
             errors.raise_for_outcome_code(
                 restore(
                     ctypes.c_void_p(handle),
-                    _archive_path(path),
-                    _archive_path(keyring),
-                    _archive_path(staging_dir) if staging_dir is not None else None,
+                    archive,
+                    keys,
+                    staging,
                     *extra,
                 )
             )
@@ -1157,6 +1181,18 @@ def _build_participants(participants: Sequence[str]):
     return arr, keep
 
 
+def _archive_pin(source_sha256: str | None) -> _ffi.AntflySlice:
+    if source_sha256 is None:
+        return _ffi.AntflySlice()
+    if (
+        not isinstance(source_sha256, str)
+        or len(source_sha256) != 64
+        or any(c not in "0123456789abcdefABCDEF" for c in source_sha256)
+    ):
+        raise errors.InvalidArgumentError()
+    return _ffi.borrow_slice(source_sha256.encode("ascii"))
+
+
 def _archive_path(path: str | os.PathLike[str]) -> bytes:
     encoded = _ffi.path_to_bytes(path)
     if not encoded or b"\0" in encoded:
@@ -1164,8 +1200,7 @@ def _archive_path(path: str | os.PathLike[str]) -> bytes:
     return encoded
 
 
-def _write_file_atomically(path: str, data: memoryview) -> None:
-    import os
+def _write_new_archive(path: str, data: memoryview) -> None:
     import tempfile
 
     directory = os.path.dirname(path) or "."
@@ -1176,11 +1211,11 @@ def _write_file_atomically(path: str, data: memoryview) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
-    except BaseException:
+        # The legacy ABI cannot identify mounted files and peer keyrings.
+        # Publish the complete private inode only if the target is still free.
         try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-        raise
+            os.link(tmp_path, path)
+        except FileExistsError as exc:
+            raise errors.UnsupportedError(message="Replacing an existing .afb requires antfly_db_backup_file") from exc
+    finally:
+        os.unlink(tmp_path)

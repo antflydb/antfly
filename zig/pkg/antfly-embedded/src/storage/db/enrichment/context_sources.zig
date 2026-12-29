@@ -890,6 +890,77 @@ pub fn graphOnlyRequestValue(request: std.json.ObjectMap) bool {
 /// overwrites it, so a declaration cannot name another principal.
 pub const statement_grant_field = "_antfly_execution_grant_v1";
 
+/// Artifact projections on a stored statement are bound as a canonical set.
+/// Dotted suffixes select subfields of an artifact, never another name.
+pub fn validStatementArtifactNames(names: []const []const u8) bool {
+    if (names.len == 0 or names.len > max_fields) return false;
+    for (names, 0..) |name, i| {
+        if (!validName(name) or std.mem.indexOfScalar(u8, name, '.') != null) return false;
+        if (i != 0 and !std.mem.lessThan(u8, names[i - 1], name)) return false;
+    }
+    return true;
+}
+
+pub const StatementProjection = struct {
+    names: []const []const u8,
+    fields: []const []const u8,
+    table_id: []const u8,
+};
+
+/// The host adapter advertises support only for statements that actually
+/// require a captured artifact page. The resolver also supplies its declared
+/// projection, so omission of a signed name cannot select a second read.
+/// Credential verification and the live policy check belong to the issuer.
+pub fn requiresStatementEvidence(a: Allocator, request: []const u8, expected: ?StatementProjection) !bool {
+    if (request.len == 0) return false;
+    const shape = try boundRequestShape(a, request);
+    if (!shape.sql and !shape.cypher) return false;
+    if (shape.sql and shape.cypher) return error.InvalidContextSourcesConfig;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, request, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidContextSourcesConfig;
+    const spec = parsed.value.object.get(if (shape.sql) "sql" else "cypher") orelse return error.InvalidContextSourcesConfig;
+    if (spec != .object) return error.InvalidContextSourcesConfig;
+    const grant = spec.object.get(statement_grant_field) orelse {
+        if (expected) |projection| if (projection.names.len != 0) return error.StoredDestinationAuthorizationMissing;
+        return false;
+    };
+    if (grant != .object) return error.StoredDestinationAuthorizationInvalid;
+    const signed = grant.object.get("artifact_names") orelse {
+        if (grant.object.contains("artifact_fields") or grant.object.contains("artifact_source")) return error.StoredDestinationAuthorizationInvalid;
+        if (expected) |projection| if (projection.names.len != 0) {
+            // Only pre-existing, explicitly anonymous grants may use the
+            // original host read. Their issuer must also verify this grant.
+            const principal = grant.object.get("principal") orelse return error.StoredDestinationAuthorizationInvalid;
+            const signature = grant.object.get("signature") orelse return error.StoredDestinationAuthorizationInvalid;
+            if (principal != .string or signature != .string or
+                !std.mem.eql(u8, principal.string, "service:auth-disabled") or
+                !std.mem.eql(u8, signature.string, "auth-disabled")) return error.StoredDestinationAuthorizationInvalid;
+        };
+        return false;
+    };
+    if (signed != .array or signed.array.items.len > max_fields) return error.StoredDestinationAuthorizationInvalid;
+    var buffer: [max_fields][]const u8 = undefined;
+    const names = buffer[0..signed.array.items.len];
+    for (names, signed.array.items) |*name, item| {
+        if (item != .string) return error.StoredDestinationAuthorizationInvalid;
+        name.* = item.string;
+    }
+    if (!validStatementArtifactNames(names)) return error.StoredDestinationAuthorizationInvalid;
+    const source = grant.object.get("artifact_source") orelse return error.StoredDestinationAuthorizationInvalid;
+    const fields = grant.object.get("artifact_fields") orelse return error.StoredDestinationAuthorizationInvalid;
+    if (source != .string or fields != .array or fields.array.items.len > max_fields) return error.StoredDestinationAuthorizationInvalid;
+    if (expected) |projection| {
+        if (projection.names.len != names.len or projection.fields.len != fields.array.items.len or
+            !std.mem.eql(u8, projection.table_id, source.string)) return error.StoredDestinationAuthorizationInvalid;
+        for (names, projection.names) |name, required| if (!std.mem.eql(u8, name, required)) return error.StoredDestinationAuthorizationInvalid;
+        for (fields.array.items, projection.fields) |field, required| {
+            if (field != .string or !std.mem.eql(u8, field.string, required)) return error.StoredDestinationAuthorizationInvalid;
+        }
+    }
+    return true;
+}
+
 /// A stored request that runs a read-only Cypher statement against a graph
 /// instead of a QueryRequest: `{"cypher":{graph,query,parameters?},
 /// "limit"?}`. Its members are the source table's nodes the statement
@@ -5065,6 +5136,36 @@ test "cypher result members are the source table's nodes, in order, once" {
     try testing.expectEqual(@as(usize, 1), capped.len);
     const people = try cypherResultKeysAlloc(arena.allocator(), result, "people", 10);
     try testing.expectEqualStrings("p:1", people[0]);
+}
+
+test "statement artifact inputs require the declared source and exact signed projection" {
+    const a = testing.allocator;
+    const request =
+        \\{"sql":{"statement":"SELECT _id FROM docs","_antfly_execution_grant_v1":{"principal":"basic:one","signature":"test","artifact_source":"srv:7","artifact_names":["summary"],"artifact_fields":["_artifacts.summary.label","title"]}}}
+    ;
+    const declared: StatementProjection = .{ .table_id = "srv:7", .names = &.{"summary"}, .fields = &.{ "_artifacts.summary.label", "title" } };
+    try testing.expect(try requiresStatementEvidence(a, request, declared));
+    var changed = declared;
+    changed.table_id = "srv:8";
+    try testing.expectError(error.StoredDestinationAuthorizationInvalid, requiresStatementEvidence(a, request, changed));
+    changed = declared;
+    changed.fields = &.{ "_artifacts.summary", "title" };
+    try testing.expectError(error.StoredDestinationAuthorizationInvalid, requiresStatementEvidence(a, request, changed));
+    changed = declared;
+    changed.names = &.{"other"};
+    try testing.expectError(error.StoredDestinationAuthorizationInvalid, requiresStatementEvidence(a, request, changed));
+    try testing.expectError(error.StoredDestinationAuthorizationInvalid, requiresStatementEvidence(a,
+        \\{"sql":{"statement":"SELECT _id FROM docs","_antfly_execution_grant_v1":{"principal":"basic:one","signature":"test"}}}
+    , declared));
+    try testing.expectError(error.StoredDestinationAuthorizationMissing, requiresStatementEvidence(a,
+        \\{"sql":{"statement":"SELECT _id FROM docs"}}
+    , declared));
+    try testing.expect(!try requiresStatementEvidence(a,
+        \\{"sql":{"statement":"SELECT _id FROM docs","_antfly_execution_grant_v1":{"principal":"service:auth-disabled","signature":"auth-disabled"}}}
+    , declared));
+    try testing.expect(!validStatementArtifactNames(&.{ "summary", "summary" }));
+    try testing.expect(!validStatementArtifactNames(&.{ "summary", "detail" }));
+    try testing.expect(!validStatementArtifactNames(&.{"summary.title"}));
 }
 
 test "sql query sources are snapshots whose members come from the _id column" {

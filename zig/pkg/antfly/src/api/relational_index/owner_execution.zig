@@ -415,11 +415,13 @@ pub const ReleaseControlResponse = struct {
     root_generation: u64,
     expected_revision: u64,
     outcome: native.ReleaseOutcome,
+    adopted_predecessor: ?publication.Digest = null,
     signed_receipt: ?publication.SignedReceipt = null,
     owner_mldsa87: ?[]const u8 = null,
     signing_failure: ?SigningFailure = null,
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-        return @import("../../metadata/hybrid_proof.zig").Family.index_owner_ack.skipAbsent(self, field);
+        return (std.mem.eql(u8, field, "adopted_predecessor") and self.adopted_predecessor == null) or
+            @import("../../metadata/hybrid_proof.zig").Family.index_owner_ack.skipAbsent(self, field);
     }
 
     pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
@@ -443,7 +445,10 @@ pub const ReleaseControlResponse = struct {
     fn ack(self: @This(), request: Request) !?publication.Ack {
         try self.validate(request);
         const signed = self.signed_receipt orelse return null;
-        const result: publication.Ack = .{ .table_id = request.table_id, .expected_revision = self.expected_revision, .owner_mldsa87 = self.owner_mldsa87, .signed = signed };
+        var result: publication.Ack = .{ .table_id = request.table_id, .expected_revision = self.expected_revision, .owner_mldsa87 = self.owner_mldsa87, .signed = signed };
+        if (self.adopted_predecessor) |prior| {
+            result.terminal = try publication.TerminalWitness.fromNativeAdoption(.{ .release = .{ .intent = self.outcome.intent, .position = .{ .native = self.outcome.position } } }, prior);
+        }
         try result.validate();
         return result;
     }
@@ -454,12 +459,13 @@ const ReleaseResult = struct {
     expected_revision: u64,
     outcome: std.json.Parsed(native.ReleaseOutcome),
     signing: publication.NativeSigningView,
+    adopted_predecessor: ?publication.Digest = null,
     signed_receipt: ?publication.SignedReceipt = null,
     owner_mldsa87: ?[]const u8 = null,
     signing_failure: ?SigningFailure = null,
 
     fn response(self: *const @This()) ReleaseControlResponse {
-        return .{ .root_generation = self.root_generation, .expected_revision = self.expected_revision, .outcome = self.outcome.value, .signed_receipt = self.signed_receipt, .owner_mldsa87 = self.owner_mldsa87, .signing_failure = self.signing_failure };
+        return .{ .root_generation = self.root_generation, .expected_revision = self.expected_revision, .outcome = self.outcome.value, .adopted_predecessor = self.adopted_predecessor, .signed_receipt = self.signed_receipt, .owner_mldsa87 = self.owner_mldsa87, .signing_failure = self.signing_failure };
     }
     fn needsSigning(self: *const @This()) bool {
         return self.outcome.value.receipt != null and self.signed_receipt == null and self.signing_failure == null;
@@ -1709,6 +1715,7 @@ fn CancellationCheckpointResult(comptime releasing: bool) type {
         metadata_incarnation: local.metadata_incarnation.MetadataClusterIncarnation,
         signing: publication.NativeSigningView,
         outcome: std.json.Parsed(if (releasing) native.CancellationReleaseOutcome else native.CancellationCompletionOutcome),
+        adopted_predecessor: ?publication.Digest = null,
         signed_receipt: ?publication.SignedReceipt = null,
         owner_mldsa87: ?[]const u8 = null,
         signing_failure: ?SigningFailure = null,
@@ -1736,7 +1743,12 @@ fn CancellationCheckpointResult(comptime releasing: bool) type {
             if (self.signing_failure != null or self.root_generation != self.pinned_root_generation or signed.proof.root_generation != self.root_generation) return error.IndexOwnerReceiptChanged;
             try self.outcome.value.validate();
             const binding = if (releasing) self.outcome.value.intent.canceled.binding else self.outcome.value.binding;
-            const result: publication.Ack = .{ .table_id = binding.fence.namespace.table_id, .expected_revision = self.expected_revision, .owner_mldsa87 = self.owner_mldsa87, .signed = signed, .cancellation = if (releasing) null else .{ .record = self.outcome.value.record orelse return error.InvalidPrivateIndexCancellation } };
+            var result: publication.Ack = .{ .table_id = binding.fence.namespace.table_id, .expected_revision = self.expected_revision, .owner_mldsa87 = self.owner_mldsa87, .signed = signed, .cancellation = if (releasing) null else .{ .record = self.outcome.value.record orelse return error.InvalidPrivateIndexCancellation } };
+            if (releasing) {
+                if (self.adopted_predecessor) |prior| {
+                    result.terminal = try publication.TerminalWitness.fromNativeAdoption(.{ .cancel_release = .{ .intent = self.outcome.value.intent, .position = .{ .native = self.outcome.value.position } } }, prior);
+                }
+            }
             try result.validate();
             return result;
         }
@@ -1980,10 +1992,13 @@ pub fn cancelReleaseStep(alloc: std.mem.Allocator, source: anytype, metadata: an
     try requireTable(permission.value, table_name);
     const grant = permission.value.cancellation_release orelse return error.InvalidCatalogRecord;
     const view = permission.value.native_signing orelse return error.IndexOwnerReceiptChanged;
-    var rooted = try source.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, request.group_id, table_name, grant.intent(), grant.cleanup_proof.root_generation, view.identity.root_incarnation, context);
+    const adopted = if (permission.value.native_adoption) |proof| proof.binding else null;
+    var rooted = try source.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, request.group_id, table_name, grant.intent(), grant.cleanup_proof.root_generation, view.identity.root_incarnation, adopted, context);
     errdefer rooted.deinit();
-    if (rooted.root_generation != grant.cleanup_proof.root_generation) return error.IndexOwnerReceiptChanged;
-    return .{ .released = .{ .root_generation = rooted.root_generation, .pinned_root_generation = grant.cleanup_proof.root_generation, .expected_revision = permission.value.head.revision, .metadata_incarnation = permission.value.metadata_incarnation, .signing = view, .outcome = rooted.outcome } };
+    try rooted.outcome.value.validate();
+    if (rooted.root_generation != grant.cleanup_proof.root_generation or !std.meta.eql(rooted.outcome.value.intent, grant.intent())) return error.IndexOwnerReceiptChanged;
+    const prior = if (permission.value.native_adoption != null) permission.value.owner.attestations[@backingInt(local.storage_db_relational_index_publication_progress.Action.canceled)] else null;
+    return .{ .released = .{ .root_generation = rooted.root_generation, .pinned_root_generation = grant.cleanup_proof.root_generation, .expected_revision = permission.value.head.revision, .metadata_incarnation = permission.value.metadata_incarnation, .signing = view, .outcome = rooted.outcome, .adopted_predecessor = prior } };
 }
 
 fn requireCancellationProgress(result: native.CleanupOutcome, expected: ?jobs.Binding, intent: native.Admission) !void {
@@ -2081,11 +2096,13 @@ pub fn step(alloc: std.mem.Allocator, source: anytype, metadata: anytype, table_
         const view = permission.value.native_signing orelse return error.NativeIndexSigningUnavailable;
         const grant = permission.value.release orelse return error.InvalidCatalogRecord;
         const intent = try permission.value.nativeReleaseIntent(hot_request);
-        var rooted = try source.applyNativeIndexOwnerReleaseAtRoot(alloc, request.group_id, table_name, intent, grant.installation_proof.root_generation, view.identity.root_incarnation, context);
+        const adopted = if (permission.value.native_adoption) |proof| proof.binding else null;
+        var rooted = try source.applyNativeIndexOwnerReleaseAtRoot(alloc, request.group_id, table_name, intent, grant.installation_proof.root_generation, view.identity.root_incarnation, adopted, context);
         errdefer rooted.outcome.deinit();
         try rooted.outcome.value.validate();
         if (rooted.root_generation != grant.installation_proof.root_generation or !std.meta.eql(rooted.outcome.value.intent, intent)) return error.InvalidPrivateIndexNativeReceipt;
-        return .{ .releasing = .{ .root_generation = rooted.root_generation, .expected_revision = permission.value.head.revision, .outcome = rooted.outcome, .signing = view } };
+        const prior = if (permission.value.native_adoption != null) permission.value.owner.attestations[@backingInt(local.storage_db_relational_index_publication_progress.Action.installed)] else null;
+        return .{ .releasing = .{ .root_generation = rooted.root_generation, .expected_revision = permission.value.head.revision, .outcome = rooted.outcome, .signing = view, .adopted_predecessor = prior } };
     }
     if (request.operation == .source) {
         var rooted = try source.readNativeIndexClaimSourceAtRoot(alloc, request.group_id, table_name, identity, context);
@@ -2343,7 +2360,7 @@ const TestDriver = struct {
             value.release = null;
         } else if (request.operation == .release) {
             const installed = self.installation_response.?.installed.logical;
-            value.release = .{ .installed = .{ .command = installed.command, .position = .{ .native = installed.position } }, .decision_digest = try publication.ReleaseGrant.decisionDigest(value.metadata_group_id, value.metadata_incarnation, value.head), .installation_proof = self.installation_proof orelse value.release.?.installation_proof };
+            value.release = .{ .installed = .{ .command = installed.command, .position = .{ .native = installed.position } }, .decision_digest = try publication.ReleaseGrant.decisionDigest(value.metadata_group_id, value.metadata_incarnation, value.head), .installation_proof = self.installation_proof orelse value.release.?.installation_proof, .predecessor_pq = if (value.release) |grant| grant.predecessor_pq else null };
         } else if (self.installation_acks != 0 and request.operation == .install) {
             value.disposition = .acknowledged;
             value.dispatch = null;
@@ -2452,8 +2469,9 @@ const TestDriver = struct {
         return .{ .root_generation = self.root_generation, .outcome = try parsed(native.InstallationResponse, alloc, value) };
     }
 
-    pub fn applyNativeIndexOwnerReleaseAtRoot(self: *TestDriver, alloc: std.mem.Allocator, _: u64, _: []const u8, intent: @FieldType(native.ReleaseOutcome, "intent"), expected_root_generation: u64, root_incarnation: u128, context: operation.RequestContext) !struct { root_generation: u64, outcome: std.json.Parsed(native.ReleaseOutcome) } {
+    pub fn applyNativeIndexOwnerReleaseAtRoot(self: *TestDriver, alloc: std.mem.Allocator, _: u64, _: []const u8, intent: @FieldType(native.ReleaseOutcome, "intent"), expected_root_generation: u64, root_incarnation: u128, adopted: ?local.common_topology_records.RelationPersistence.NativeBinding, context: operation.RequestContext) !struct { root_generation: u64, outcome: std.json.Parsed(native.ReleaseOutcome) } {
         try context.ensureActive();
+        if (self.value.native_adoption) |proof| try std.testing.expectEqualDeep(proof.binding, adopted orelse return error.TestMissingAdoptedBinding) else try std.testing.expect(adopted == null);
         try intent.validate();
         if (expected_root_generation == 0 or expected_root_generation != self.root_generation or self.value.native_signing.?.identity.root_incarnation != root_incarnation) return error.PrivateIndexRootRecoveryRequired;
         const duplicate = self.release_outcome != null;
@@ -3801,6 +3819,28 @@ test "relational index publication installed receiver binds fresh decision and r
     driver.root_generation += 1;
     try std.testing.expectEqual(@as(u64, 9), result.rootGeneration().?);
     try std.testing.expectError(error.IndexOwnerReceiptChanged, result.signNative(root, 2, 3, 5));
+    {
+        const signing = local.storage_db_root_signing_identity;
+        const pq_seed: [32]u8 = @splat(81);
+        const public = (try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
+        const pq: signing.PqIdentity = .{ .seed = pq_seed, .root_incarnation = root.root_incarnation, .key_id = signing.pqKeyId(&public) };
+        const auth = @import("../../metadata/sql/relation_lifecycle/attestation.zig");
+        const namespace = binding.fence.namespace;
+        const descriptor: local.common_topology_records.RelationPersistence.Descriptor = .{ .kind = .unlogged, .owner_node_id = 2, .owner_store_id = 3, .generation_instance = @splat(1), .data_generation = 1 };
+        var adoption = try (auth.SignedBinding{
+            .kind = .adopted,
+            .metadata_group_id = driver.value.metadata_group_id,
+            .boot_generation = 2,
+            .identity = signing_view.identity,
+            .reporter_incarnation = 5,
+            .previous_binding_digest = @splat(8),
+            .previous_descriptor_fingerprint = try descriptor.fingerprint(),
+            .binding = .{ .descriptor = descriptor, .native_instance = @splat(2), .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id, .physical_root_incarnation = validated.physical.audit.physical_root_incarnation, .schema_version = 2, .schema_digest = @splat(3), .catalog_generation = 2, .catalog_fingerprint = @splat(4) },
+        }).sign(root);
+        const signature = try adoption.signHybrid(root, &pq);
+        try adoption.verifyPq(&public, &signature);
+        try testCleanAdoptedRelease(alloc, driver.value, result, acknowledged.head, adoption, root, &pq, &public);
+    }
     try testHybridResponse(result, request, root);
     try result.signNative(root, 2, 3, 4);
     const response = try result.response();
@@ -3829,6 +3869,116 @@ test "relational index publication installed receiver binds fresh decision and r
     try std.testing.expect(!pending.needsSigning());
     try std.testing.expectError(error.NativeIndexSigningUnavailable, pending.signNative(root, 2, 3, 4));
     try std.testing.expect(try (try pending.response()).installationAck(request) == null);
+}
+
+fn testCleanAdoptedRelease(a: std.mem.Allocator, permission: publication.OwnerDecision, installing: Result, before_decision: local.storage_db_relational_index_publication_progress.Head, adoption: @import("../../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding, root: local.storage_db_root_signing_identity.State, pq: *const local.storage_db_root_signing_identity.PqIdentity, public: *const local.storage_db_root_signing_identity.PqPublicKey) !void {
+    const progress = local.storage_db_relational_index_publication_progress;
+    const auth = @import("../../metadata/sql/relation_lifecycle/attestation.zig");
+    const generation = installing.installing.root_generation;
+    const installed = installing.installing.outcome.value.installed;
+    const binding = installed.physical.binding;
+    const namespace = binding.fence.namespace;
+    var view = permission.native_signing.?;
+    view.native_pin = try local.common_topology_records.RelationPersistence.PhysicalPin.fromBinding(adoption.binding);
+    view.binding_digest = try auth.nativeAuthorityDigest(view.identity, view.native_pin.?);
+    view.ack_pq_key_id = pq.key_id;
+
+    for ([_]bool{ false, true }) |cancel| {
+        var active = permission;
+        active.installation = null;
+        if (cancel) active.head = try before_decision.cancel(before_decision.revision, .requested);
+        const request: Request = .{ .table_id = namespace.table_id, .group_id = binding.fence.owner_group_id, .id = binding.id, .operation = if (cancel) .cancel_complete else .install };
+        const canceled: jobs.Canceled = .{
+            .binding = binding,
+            .intent_position = .{ .native = .{ .namespace = namespace, .sequence = 9 } },
+            .cleanup = .{ .intent = native.Admission.fromBinding(binding), .position = .{ .native = .{ .namespace = namespace, .sequence = 10 } }, .claim_allocation = active.dispatch.?.native_claim_allocation },
+            .position = .{ .native = .{ .namespace = namespace, .sequence = 11 } },
+        };
+        var old = installing;
+        if (cancel) {
+            const outcome = try TestDriver.parsed(native.CancellationCompletionOutcome, a, .{ .binding = binding, .position = canceled.position.native, .duplicate = false, .record = canceled, .receipt = try canceled.receipt() });
+            old = .{ .canceling = .{ .request = request, .result = .{ .completed = .{ .root_generation = generation, .pinned_root_generation = generation, .expected_revision = active.head.revision, .metadata_incarnation = active.metadata_incarnation, .signing = view, .outcome = outcome } } } };
+        } else old.installing.signing = view;
+        defer if (cancel) old.deinit();
+        try old.signNativeHybrid(request, root, 2, 3, 4, pq);
+        const old_response = try old.response();
+        const ack = (if (cancel) try old_response.cancellationAck(request) else try old_response.installationAck(request)).?;
+        try ack.verifyEnrolled(public);
+        const prior = try publication.StoredProof.decode(a, (try ack.storedProof()).slice());
+        const update = try progress.acknowledge(active.head, active.owner, active.head.revision, prior.signed.receipt);
+        active.head = update.head;
+        active.owner = update.owner;
+        active.owner.attestations[@backingInt(prior.signed.receipt.action)] = try prior.signed.commitment();
+        active.native_signing = view;
+        active.native_signing.?.reporter_incarnation = adoption.reporter_incarnation;
+        if (cancel) {
+            active.cancellation_release = .{ .canceled = canceled, .decision_digest = try publication.cancellationReleaseDecisionDigest(active.metadata_group_id, active.metadata_incarnation, active.head), .cleanup_proof = prior.signed.proof, .predecessor_pq = prior.signed.mldsa87 };
+        } else {
+            active.release = .{ .installed = .{ .command = installed.logical.command, .position = prior.signed.receipt.position }, .decision_digest = try publication.ReleaseGrant.decisionDigest(active.metadata_group_id, active.metadata_incarnation, active.head), .installation_proof = prior.signed.proof, .predecessor_pq = prior.signed.mldsa87 };
+        }
+        const lookup: publication.OwnerRequest = .{ .table_id = request.table_id, .group_id = request.group_id, .id = request.id, .operation = if (cancel) .cancel_release else .release };
+        try std.testing.expectError(error.InvalidCatalogRecord, active.requireRequest(lookup));
+        active.native_adoption = adoption;
+        try active.requireRequest(lookup);
+        var invalid = active;
+        invalid.native_adoption.?.signature[0] ^= 1;
+        try std.testing.expectError(error.InvalidCatalogRecord, invalid.requireRequest(lookup));
+        invalid = active;
+        invalid.native_signing.?.ack_pq_key_id.?[0] ^= 1;
+        try std.testing.expectError(error.InvalidCatalogRecord, invalid.requireRequest(lookup));
+        invalid = active;
+        invalid.native_signing.?.native_pin.?.physical_root_incarnation += 1;
+        try std.testing.expectError(error.InvalidCatalogRecord, invalid.requireRequest(lookup));
+
+        var source: TestDriver = .{ .value = active, .installation_response = installing.installing.outcome.value, .root_generation = generation };
+        const terminal: Request = .{ .table_id = request.table_id, .group_id = request.group_id, .id = request.id, .operation = if (cancel) .cancel_release else .release };
+        // A successful physical effect followed by a lost ACK must rejoin
+        // the same terminal slot, without a second installation or cleanup.
+        for (0..2) |retry| {
+            var released = if (cancel) blk: {
+                const Receiver = struct {
+                    generation: u64,
+                    duplicate: bool,
+                    expected: local.common_topology_records.RelationPersistence.NativeBinding,
+
+                    const Rooted = struct {
+                        root_generation: u64,
+                        outcome: std.json.Parsed(native.CancellationReleaseOutcome),
+
+                        pub fn deinit(self: *@This()) void {
+                            self.outcome.deinit();
+                        }
+                    };
+
+                    pub fn applyNativeIndexOwnerCancellationReleaseAtRoot(self: *@This(), alloc: std.mem.Allocator, _: u64, _: []const u8, intent: @FieldType(native.CancellationReleaseOutcome, "intent"), expected_root: u64, _: u128, adopted: ?local.common_topology_records.RelationPersistence.NativeBinding, _: operation.RequestContext) !Rooted {
+                        try std.testing.expectEqual(self.generation, expected_root);
+                        try std.testing.expectEqualDeep(self.expected, adopted orelse return error.TestMissingAdoptedBinding);
+                        var cut = intent.canceled.position.native;
+                        cut.sequence += 1;
+                        return .{ .root_generation = self.generation, .outcome = try TestDriver.parsed(native.CancellationReleaseOutcome, alloc, .{ .intent = intent, .position = cut, .duplicate = self.duplicate, .receipt = try intent.receipt(cut) }) };
+                    }
+                };
+                var receiver: Receiver = .{ .generation = generation, .duplicate = retry != 0, .expected = adoption.binding };
+                const result = try cancelReleaseStep(a, &receiver, &source, active.dispatch.?.table_name, .{ .id = request.id, .table_id = request.table_id, .group_id = request.group_id }, .{});
+                break :blk Result{ .canceling = .{ .request = terminal, .result = result } };
+            } else try step(a, &source, &source, active.dispatch.?.table_name, terminal, .{});
+            defer released.deinit();
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, released.signNativeHybrid(terminal, root, 2, 3, 4, pq));
+            try released.signNativeHybrid(terminal, root, 2, 3, 5, pq);
+            var wire = try TestDriver.parsed(ControlResponse, a, try released.response());
+            defer wire.deinit();
+            const fresh = (if (cancel) try wire.value.cancellationAck(terminal) else try wire.value.releaseAck(terminal)).?;
+            try fresh.verifyEnrolled(public);
+            const retained = try publication.StoredProof.decode(a, (try fresh.storedProof()).slice());
+            const check: *const fn (u64, local.metadata_incarnation.MetadataClusterIncarnation, progress.Head, progress.OwnerState, publication.StoredProof.Decoded, publication.SignedReceipt, ?publication.TerminalWitness) anyerror!void = if (cancel) &publication.requireCancellationReleaseReceipt else &publication.requireReleaseReceipt;
+            try check(active.metadata_group_id, active.metadata_incarnation, active.head, active.owner, prior, retained.signed, retained.terminal);
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, check(active.metadata_group_id, active.metadata_incarnation, active.head, active.owner, prior, retained.signed, null));
+            var damaged = retained.terminal.?;
+            damaged.record_digest[0] ^= 1;
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, check(active.metadata_group_id, active.metadata_incarnation, active.head, active.owner, prior, retained.signed, damaged));
+        }
+        if (!cancel) try std.testing.expectEqual(@as(usize, 1), source.release_effects);
+    }
 }
 
 fn testHybridResponse(result: Result, request: Request, root: local.storage_db_root_signing_identity.State) !void {

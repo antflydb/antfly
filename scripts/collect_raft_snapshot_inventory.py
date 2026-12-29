@@ -151,7 +151,7 @@ def _profiles(entries, roots, label):
 
 
 def _journal(entry, position, inputs, layouts):
-    """Only import the envelope from a successful local recovery preview.
+    """Collect the operator envelope and verified successor history together.
 
     This is candidate inventory. The separate retained verifier still opens
     the envelope and all WAL controls with the independently approved owner.
@@ -162,28 +162,20 @@ def _journal(entry, position, inputs, layouts):
         raise ValueError("duplicate operator journal")
     pins = pin_file(filename)
     inputs.extend(pins)
-    report = json.loads(read_bytes(pins, limit=65536), object_pairs_hook=unique_fields)
-    if (
-        not isinstance(report, dict)
-        or report.get("failure", True) is not None
-        or report.get("confirmed", True) is not None
-        or not isinstance(report.get("binding"), dict)
-        or not isinstance(report["binding"].get("ref"), dict)
-        or not isinstance(report.get("next"), dict)
-        or report["next"].get("ref") != report["binding"]["ref"]
-        or type(report.get("generation")) is not int
-        or not 0 < report["generation"] < 2**64
-        or type(report["next"].get("generation")) is not int
-        or report["next"]["generation"] != report["generation"]
-    ):
-        raise ValueError("expected a recovered managed-checkpoint preview")
+    # The verify result includes the public descriptors for two archived
+    # manifests per generation. It contains no archived payload bytes.
+    report = json.loads(
+        read_bytes(pins, limit=64 * 1024 * 1024), object_pairs_hook=unique_fields
+    )
+    if not isinstance(report, dict) or not isinstance(report.get("journal"), dict):
+        raise ValueError("expected a managed-checkpoint verify report")
     snapshot = directory_envelope_members(root, track_payloads=True)
     envelopes, _, _, snapshots = snapshot
     if envelopes != {root / "directory.key"} or snapshots:
         raise ValueError("expected a dedicated operator journal")
     layouts[root] = snapshot
     return checkpoint_journal_inventory(
-        root, owner, report.get("journal"), ref=f"operator-{position}"
+        root, owner, report["journal"], verification=report, ref=f"operator-{position}"
     )
 
 
@@ -420,10 +412,10 @@ def main(argv=None):
         action="append",
         nargs=3,
         default=[],
-        metavar=("DIRECTORY", "OWNER", "PREVIEW_JSON"),
+        metavar=("DIRECTORY", "OWNER", "VERIFY_JSON"),
         help=(
             "stopped operator directory and successful antfly storage managed-checkpoint "
-            "preview output. Audit each directory with --directory-envelope-root, "
+            "verify output with the complete successor history. Audit each directory with --directory-envelope-root, "
             "--directory-keyring and --require-key-descriptors"
         ),
     )

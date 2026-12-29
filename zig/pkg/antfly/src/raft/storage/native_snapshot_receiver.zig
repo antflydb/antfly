@@ -59,34 +59,41 @@ pub const Receipt = struct {
     replicated_leann: bool = false,
 };
 
-fn rewriteCut(alloc: std.mem.Allocator, io: std.Io, src: []const u8, src_key: ?local.storage_lsm_backend.DirectoryKey, dst: []const u8, dst_key: local.storage_lsm_backend.DirectoryKey, cancellation: Cancellation) !void {
-    const source = try Dir.cwd().openDir(io, src, .{ .iterate = true, .follow_symlinks = false });
+/// Both donor forms have already been encrypted under the local policy.
+/// Move only the sealed controls, runs and optional frozen directory
+/// after authenticating the outer stream. Both trees are private siblings
+/// of the same transition. A partial move cannot touch the live generation.
+fn adoptEnrollment(alloc: std.mem.Allocator, io: std.Io, root: []const u8, current: []const u8, target: []const u8, identity: wire.Identity) !void {
+    const source = try Dir.cwd().openDir(io, current, .{ .follow_symlinks = false });
     defer source.close(io);
-    const target = try Dir.cwd().openDir(io, dst, .{ .iterate = true, .follow_symlinks = false });
-    defer target.close(io);
-    try local.storage_db_native_backup.writeUnpublishedManagedPrimary(alloc, io, source, src_key, target, dst_key, cancellation);
+    const destination = try Dir.cwd().openDir(io, target, .{ .follow_symlinks = false, .iterate = true });
+    defer destination.close(io);
+    var entries = destination.iterate();
+    if (try entries.next(io) != null) return error.InvalidNativeCheckpointDestination;
+    if (identity.frozen_base) |binding| {
+        const archive = try local.storage_db_relational_frozen_contract.installedPathAlloc(alloc, root, binding.scope);
+        defer alloc.free(archive);
+        try Dir.renamePreserve(.cwd(), archive, destination, std.fs.path.basename(archive), io);
+    }
+    for ([_][]const u8{ "runs", local.storage_lsm_backend.checkpoint_format.managed_key_file, "manifest.bin" }) |name|
+        try Dir.renamePreserve(source, name, destination, name, io);
 }
 
-fn materialize(alloc: std.mem.Allocator, io: std.Io, native: []const u8, identity: wire.Identity, preparation: *lifecycle.PreparationTransition, stage: *const lifecycle.StagedGeneration, managed: Managed, cancellation: Cancellation) !void {
+fn materialize(alloc: std.mem.Allocator, io: std.Io, input: anytype, identity: wire.Identity, preparation: *lifecycle.PreparationTransition, stage: *const lifecycle.StagedGeneration, managed: Managed, cancellation: Cancellation) ![32]u8 {
     if ((managed.destination.frozen != null) != (identity.frozen_base != null)) return error.InvalidSnapshot;
     if (managed.activated_protocol < @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version) return error.UnsupportedSnapshotFormat;
     var received = try preparation.beginStaging();
     defer received.deinit();
-    if (managed.source) |keys| {
-        try wire.extractManaged(alloc, io, native, received.path(), identity, managed.activated_protocol, keys, cancellation);
-    } else try wire.extractForEnrollment(alloc, io, native, received.path(), identity, cancellation);
+    const mode: wire.Extraction = if (managed.source) |keys|
+        .{ .managed = .{ .activated_protocol = managed.activated_protocol, .keys = keys, .destination = managed.destination } }
+    else
+        .{ .enrollment = managed.destination };
+    const digest = try wire.extractStream(alloc, io, input, received.path(), mode, cancellation);
+    try cancellation.check();
     const current = try std.fs.path.join(alloc, &.{ received.path(), local.storage_db_core.primary_lsm_checkpoint_directory_name });
     defer alloc.free(current);
-    try rewriteCut(alloc, io, current, if (managed.source) |keys| keys.primary else null, stage.path(), managed.destination.primary, cancellation);
-    if (identity.frozen_base) |binding| {
-        const frozen = local.storage_db_relational_frozen_contract;
-        const src = try frozen.installedPathAlloc(alloc, received.path(), binding.scope);
-        defer alloc.free(src);
-        const dst = try frozen.installedPathAlloc(alloc, stage.path(), binding.scope);
-        defer alloc.free(dst);
-        try Dir.cwd().createDir(io, dst, .default_dir);
-        try rewriteCut(alloc, io, src, if (managed.source) |keys| keys.frozen.? else null, dst, managed.destination.frozen.?, cancellation);
-    }
+    try adoptEnrollment(alloc, io, received.path(), current, stage.path(), identity);
+    return digest;
 }
 
 fn verify(candidate: *db.DB, expected: wire.Identity, receipt: Receipt) !void {
@@ -101,18 +108,29 @@ fn verify(candidate: *db.DB, expected: wire.Identity, receipt: Receipt) !void {
 /// is needed to reopen the destination or to read its retained frozen image.
 pub fn prepare(alloc: std.mem.Allocator, io: std.Io, native: []const u8, receipt: Receipt, preparation: *lifecycle.PreparationTransition, stage: *const lifecycle.StagedGeneration, managed: ?Managed, cancellation: Cancellation) !db.DB {
     try cancellation.check();
-    const expected = try wire.identity(native);
+    var input = wire.SliceInput.init(native, try wire.identity(native));
+    return prepareStream(alloc, io, &input, receipt, preparation, stage, managed, cancellation);
+}
+
+/// Recheck the previewed identity while consuming a forward-only native
+/// stream. The enclosing transport must accept the verified native digest
+/// and physical EOF before adoption, DB open or repair.
+pub fn prepareStream(alloc: std.mem.Allocator, io: std.Io, input: anytype, receipt: Receipt, preparation: *lifecycle.PreparationTransition, stage: *const lifecycle.StagedGeneration, managed: ?Managed, cancellation: Cancellation) !db.DB {
+    try cancellation.check();
+    const expected = input.expected;
     if (receipt.group_id != expected.group_id or receipt.applied_index == 0 or receipt.applied_index != expected.through_index or
         !std.mem.eql(u8, &receipt.namespace, &expected.namespace)) return error.InvalidSnapshot;
     try stage.validatePath(stage.path());
     if (!preparation.active or stage.sealed or stage.published or stage.manager != preparation.manager or
         stage.transition_id != preparation.id or !std.mem.eql(u8, stage.livePath(), preparation.path)) return error.InvalidGenerationTransition;
     var opts = db.OpenOptions.inspectTransportedPrimary();
-    if (managed) |keys| {
-        try materialize(alloc, io, native, expected, preparation, stage, keys, cancellation);
+    const digest = if (managed) |keys| block: {
+        const verified_digest = try materialize(alloc, io, input, expected, preparation, stage, keys, cancellation);
         opts.primary_backend.lsm.directory_key = keys.destination.primary;
         opts.frozen_directory_key = keys.destination.frozen;
-    } else try wire.extract(alloc, io, native, stage.path(), expected, cancellation);
+        break :block verified_digest;
+    } else try wire.extractStream(alloc, io, input, stage.path(), .direct, cancellation);
+    try cancellation.check();
     {
         var candidate = try db.DB.open(alloc, stage.path(), opts);
         defer candidate.close();
@@ -130,6 +148,6 @@ pub fn prepare(alloc: std.mem.Allocator, io: std.Io, native: []const u8, receipt
     var candidate = try db.DB.open(alloc, stage.path(), opts);
     errdefer candidate.close();
     try verify(&candidate, expected, receipt);
-    try wire.persistInstalledOriginForRecipient(alloc, io, stage.path(), expected, native[native.len - 32 ..][0..32].*, candidate.root_incarnation, receipt.replicated_leann);
+    try wire.persistInstalledOriginForRecipient(alloc, io, stage.path(), expected, digest, candidate.root_incarnation, receipt.replicated_leann);
     return candidate;
 }

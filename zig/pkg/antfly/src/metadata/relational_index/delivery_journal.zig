@@ -459,6 +459,8 @@ pub const Request = struct {
 
     pub fn decoderVersion(self: Request) u16 {
         const protocol = @import("../topology_protocol.zig");
+        if (self.signed.proof.native_pin != null or (self.consumed != null and self.consumed.?.proof.native_pin != null)) return protocol.index_command_fence_version;
+        for (self.signed.data.parts.items) |part| if (part.target.proof.native_pin != null) return protocol.index_command_fence_version;
         const hybrid = @import("../hybrid_proof.zig").Policy.index_publication.version();
         if (self.signed.closure_mldsa87 != null or (self.consumed != null and self.consumed.?.consumption_mldsa87 != null)) return hybrid;
         for (self.signed.data.parts.items) |part| if (part.target.claim_mldsa87 != null) return hybrid;
@@ -471,6 +473,7 @@ pub const CompletionRequest = struct {
     consumed: Consumed,
     pub fn decoderVersion(self: CompletionRequest) u16 {
         const protocol = @import("../topology_protocol.zig");
+        if (self.consumed.proof.native_pin != null) return protocol.index_command_fence_version;
         if (self.consumed.consumption_mldsa87 != null) return @import("../hybrid_proof.zig").Policy.index_publication.version();
         return if (self.consumed.proof.quepaxa_prefix != null) protocol.quepaxa_index_delivery_version else protocol.index_delivery_version;
     }
@@ -776,7 +779,7 @@ fn requireEnrollment(alloc: std.mem.Allocator, reader: anytype, group: u64, proo
 pub const Counts = struct { sources: usize = 0, targets: usize = 0, completed: u16 = 0, source_rows: u64 = 0, target_rows: u64 = 0 };
 /// Complete forward checkpoint verification; online acceptance never scans the
 /// owner cohort. Exact owner anchors also protect zero-row source decisions.
-pub fn verifyOwner(alloc: std.mem.Allocator, reader: anytype, group: u64, head: progress.Head, owner: progress.OwnerState, incarnation: Digest) !Counts {
+pub fn verifyOwner(alloc: std.mem.Allocator, reader: anytype, group: u64, head: progress.Head, owner: progress.OwnerState, incarnation: Digest, image: *publication.RetainedNativeImage) !Counts {
     var result: Counts = .{};
     var buf: [192]u8 = undefined;
     if (try anchored(reader, try sourceKey(&buf, group, head.table_id, owner.owner.ordinal), owner.source_delivery)) |bytes| {
@@ -785,13 +788,16 @@ pub fn verifyOwner(alloc: std.mem.Allocator, reader: anytype, group: u64, head: 
         if (!equal(record.head.metadata_incarnation, incarnation) or record.signed.value.data.source.ordinal != owner.owner.ordinal) return error.InvalidCatalogRecord;
         if (owner.source_completed != (record.completion != null)) return error.InvalidCatalogRecord;
         if (record.completion) |complete| {
+            try image.require(owner.owner, complete.proof, complete.consumption_mldsa87 != null);
             try requireEnrollment(alloc, reader, group, complete.proof, incarnation, complete.consumption_mldsa87);
             result.completed = 1;
         }
         try requireRetainedBinding(alloc, reader, group, head, record.signed.value.data.source, incarnation);
+        try image.require(owner.owner, record.signed.value.proof, record.signed.value.closure_mldsa87 != null);
         try requireEnrollment(alloc, reader, group, record.signed.value.proof, incarnation, record.signed.value.closure_mldsa87);
         for (record.signed.value.data.parts.items) |part| {
             try requireRetainedBinding(alloc, reader, group, head, part.target.outcome.binding, incarnation);
+            try image.require(owner.owner, part.target.proof, part.target.claim_mldsa87 != null);
             try requireEnrollment(alloc, reader, group, part.target.proof, incarnation, part.target.claim_mldsa87);
         }
         result.sources = 1;
@@ -833,6 +839,12 @@ test "relational index publication snapshot decoder checks the retained completi
     try std.testing.expectEqual(@as(u16, 0), try SourceRecord.snapshotDecoderVersion(&legacy));
     const hybrid = header ++ "{\"closure_\\u006dldsa87\":\"proof\"}".*;
     try std.testing.expectEqual(protocol.index_ack_pq_version, try SourceRecord.snapshotDecoderVersion(&hybrid));
+    const pinned = "{\"proof\":{\"native_\\u0070in\":{}},\"consumption_mldsa87\":\"proof\"}";
+    const native_source = header ++ "{\"parts\":[{\"target\":{\"proof\":{\"native_pin\":{}}}]}".*;
+    try std.testing.expectEqual(protocol.index_command_fence_version, try SourceRecord.snapshotDecoderVersion(&native_source));
+    var native_completion = header ++ pinned.* ++ "{\"closure_mldsa87\":\"proof\"}".*;
+    std.mem.writeInt(u32, native_completion[SourceRecord.prefix_len - 4 ..][0..4], pinned.len, .little);
+    try std.testing.expectEqual(protocol.index_command_fence_version, try SourceRecord.snapshotDecoderVersion(&native_completion));
     const completion = "{\"consumption_mldsa87\":\"proof\"}";
     var mixed = header ++ completion.* ++ "{\"proof\":{\"quepaxa_prefix\":{}}}".*;
     const boundary = mixed[SourceRecord.prefix_len - 4 ..][0..4];

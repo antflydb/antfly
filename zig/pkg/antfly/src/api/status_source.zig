@@ -269,6 +269,11 @@ pub const StatusSource = struct {
             .resolve_many => {
                 var parsed = try std.json.parseFromSlice(system_catalog.ResolvedMany, alloc, bytes, .{ .ignore_unknown_fields = true });
                 defer parsed.deinit();
+                // A peer that omitted the requested policy cut cannot attest
+                // unrestricted reads. Never pass unsolicited policy data on
+                // to a caller that only requested ordinary identities.
+                if (input.resolve_many.include_storage_policy_status or parsed.value.storage_policy_status.len != 0)
+                    try parsed.value.validateAuthority(alloc, input.resolve_many);
                 for (parsed.value.tables) |table| if (table) |value| try value.requireRequestAccess(context.native_service, context.sql_relation_owner);
                 for (parsed.value.storage_tables) |table| if (table) |value| try value.requireRequestAccess(context.native_service, context.sql_relation_owner);
                 for (parsed.value.relations) |relation| if (relation) |value| try value.table.requireRequestAccess(context.native_service, context.sql_relation_owner);
@@ -955,6 +960,40 @@ pub const StatusSource = struct {
         return fromMetadataHttpService(srv.svc);
     }
 };
+
+test "system catalog storage policy reads reject missing and unsolicited decisions" {
+    const Call = @import("../system_catalog/server_call.zig").Call;
+    const Fixture = struct {
+        calls: usize = 0,
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return error.UnexpectedCall;
+        }
+        fn catalog(raw: *anyopaque, a: std.mem.Allocator, context: api_operation.RequestContext, input: Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expectEqual(input.resolve_many.include_storage_policy_status, context.row_policy_install_authority);
+            // Simulate an old peer omitting the projection, then a peer
+            // returning the projection to an ordinary reverse lookup.
+            return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{
+                .revision = 3,
+                .tables = &.{},
+                .storage_tables = &.{null},
+                .logical_names = &.{null},
+                .storage_policy_status = if (input.resolve_many.include_storage_policy_status) &.{} else &.{null},
+            }, .{});
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{};
+    const source: StatusSource = .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } };
+    var lookup: Call = .{ .resolve_many = .{ .storage_names = &.{"rows"}, .include_storage_bindings = true, .include_source_epoch = true, .include_storage_policy_status = true } };
+    try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{ .setting_admin = true }, lookup));
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    try std.testing.expectError(error.InvalidSqlBackendResponse, source.systemCatalog(a, .{ .row_policy_install_authority = true }, lookup));
+    lookup.resolve_many.include_storage_policy_status = false;
+    try std.testing.expectError(error.InvalidSqlBackendResponse, source.systemCatalog(a, .{}, lookup));
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+}
 
 fn restoreExtensionsOnService(
     service: anytype,

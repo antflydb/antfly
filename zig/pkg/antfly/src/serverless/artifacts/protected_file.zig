@@ -117,7 +117,11 @@ pub const Mount = struct {
     }
 
     pub fn verify(self: *const Mount, io: std.Io, path: []const u8, id: []const u8, expected: u64, checksum: []const u8, token: Token) !void {
-        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
+        return self.verifyAt(io, .cwd(), path, id, expected, checksum, token);
+    }
+
+    pub fn verifyAt(self: *const Mount, io: std.Io, base: std.Io.Dir, path: []const u8, id: []const u8, expected: u64, checksum: []const u8, token: Token) !void {
+        const file = try base.openFile(io, path, .{ .follow_symlinks = false });
         defer file.close(io);
         var input = try self.reader(file, io, id, token);
         defer input.deinit();
@@ -137,7 +141,11 @@ pub const Mount = struct {
     }
 
     pub fn read(self: *const Mount, a: Allocator, io: std.Io, path: []const u8, id: []const u8, offset: u64, size: ?usize, expected: ?u64, budget: ?*u64, token: Token) ![]u8 {
-        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
+        return self.readAt(a, io, .cwd(), path, id, offset, size, expected, budget, token);
+    }
+
+    pub fn readAt(self: *const Mount, a: Allocator, io: std.Io, base: std.Io.Dir, path: []const u8, id: []const u8, offset: u64, size: ?usize, expected: ?u64, budget: ?*u64, token: Token) ![]u8 {
+        const file = try base.openFile(io, path, .{ .follow_symlinks = false });
         defer file.close(io);
         if (budget) |b| try stores.chargeReadBudget(b, try pages.physicalSize(0));
         var input = try self.reader(file, io, id, token);

@@ -204,7 +204,13 @@ fn submit(
     defer if (held) svc.unlockCatalogMutation();
     if (!checkpoint)
         try svc.validateTableTopologyProtocolReadinessWithContext(context, ready);
-    const verified = try store.storeRootControlJson(alloc, svc.metadata_group_id, @unionInit(wire.Control, @tagName(check), input));
+    const verified = store.storeRootControlJson(alloc, svc.metadata_group_id, @unionInit(wire.Control, @tagName(check), input)) catch |err| {
+        // Missing or inconsistent voter reports may converge again. Preserve
+        // the retryable status through the metadata proxy and operator HTTP
+        // endpoint. Only a definitive refusal can release a fresh pin.
+        if (successor and err == error.ReadUnavailable) return error.CheckpointLeaderUnavailable;
+        return err;
+    };
     if (successor) {
         // A lost reply may have left an authenticated terminal receipt.
         // Never submit the next change or repeat it based on the cohort alone.
@@ -212,6 +218,9 @@ fn submit(
         const progress = try std.json.parseFromSlice(change.Progress, alloc, verified, .{});
         defer progress.deinit();
         if (progress.value.observed) return verified;
+        // An inspection carries the live roster and is observation-only.
+        // Never propose an incomplete inspection as a replacement command.
+        if (progress.value.live != null) return error.MetadataMutationOutcomeUnknown;
     }
     alloc.free(verified);
     const proposal = Session.commitConditional(svc, context, command);
@@ -267,6 +276,7 @@ test "catalog root control observes the original successor and checkpoint cut af
         proposals: usize = 0,
         lookups: usize = 0,
         installed: bool = false,
+        preflight: enum { ordinary, missing_leader, higher_term, incomplete_inspection } = .ordinary,
 
         pub fn ensureLinearizableReadWithContext(self: *Self, _: Context) !void {
             try std.testing.expect(!self.locked);
@@ -292,7 +302,13 @@ test "catalog root control observes the original successor and checkpoint cut af
             if (self.locked) {
                 if (input == .preflight_checkpoint_change) {
                     try std.testing.expectEqualStrings(payload, input.preflight_checkpoint_change);
-                    const progress: change.Progress = .{ .ref = reference, .observed = self.installed };
+                    var progress: change.Progress = .{ .ref = reference, .observed = self.installed };
+                    switch (self.preflight) {
+                        .ordinary => {},
+                        .missing_leader => return error.ReadUnavailable,
+                        .higher_term => return error.CheckpointActivationChanged,
+                        .incomplete_inspection => progress.live = .{ .catalog_revision = 42, .count = 2 },
+                    }
                     return std.json.Stringify.valueAlloc(a, progress.bindObserved(payload), .{});
                 }
                 try std.testing.expect(input == .preflight_enrollment or input == .preflight_checkpoint_policy);
@@ -339,6 +355,18 @@ test "catalog root control observes the original successor and checkpoint cut af
         try std.testing.expectEqual(1, replay.barriers);
         try std.testing.expectEqual(0, replay.proposals);
         try std.testing.expectEqual(0, replay.lookups);
+    }
+    inline for (.{
+        .{ .missing_leader, error.CheckpointLeaderUnavailable },
+        .{ .higher_term, error.CheckpointActivationChanged },
+        .{ .incomplete_inspection, error.MetadataMutationOutcomeUnknown },
+    }) |case| {
+        var refused: Backend = .{ .mode = .applied, .preflight = case[0] };
+        try std.testing.expectError(case[1], submit(&refused, a, .{}, .preflight_checkpoint_change, payload, {}));
+        try std.testing.expect(!refused.locked);
+        try std.testing.expectEqual(1, refused.barriers);
+        try std.testing.expectEqual(0, refused.proposals);
+        try std.testing.expectEqual(0, refused.lookups);
     }
     const Action = enum { begin, replace, enroll };
     for (std.enums.values(Backend.Mode)) |mode| {

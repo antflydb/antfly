@@ -25,10 +25,36 @@ import sys
 import tempfile
 import time
 import unittest
-from check_lake_execution_runtime import observations, run_logged, PHASES, FAMILIES
+from check_lake_execution_runtime import (
+    FAMILIES,
+    PHASES,
+    build_command,
+    observations,
+    parse_args,
+    run_logged,
+)
 
 
 class ProbeProcessBudgets(unittest.TestCase):
+    def test_disabling_local_inference_preserves_the_stripped_probe_build(self):
+        for optimize in ("debug", "fast", "safe"):
+            with self.subTest(optimize=optimize):
+                args = ["--report", "probe.json", "--optimize", optimize]
+                default = build_command(parse_args(args))
+                disabled = build_command(parse_args([*args, "--no-local-inference"]))
+                self.assertIn("lake-execution-runtime-probe-build", default)
+                self.assertIn(f"-Doptimize={optimize}", default)
+                self.assertIn("-j1", default)
+                self.assertEqual(
+                    [arg for arg in default if arg.startswith("-Dstrip=")],
+                    ["-Dstrip=true"],
+                )
+                self.assertFalse(
+                    any(arg.startswith("-Dlocal-inference=") for arg in default)
+                )
+                disabled.remove("-Dlocal-inference=false")
+                self.assertEqual(disabled, default)
+
     def test_separate_phase_budgets_retain_phase_logs(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

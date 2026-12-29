@@ -32,4 +32,11 @@ pub const Capture = struct {
     resource: local.system_catalog_domain.Resource,
     ranges: []const local.common_topology_records.RangeRecord,
     boot: ?@import("boots.zig").Observation = null,
+    drop_preparation: ?@import("lost_native_settlement.zig").PendingDrop = null,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        if (self.drop_preparation != null)
+            return writer.write(.{ .relation = self.relation, .resource = self.resource, .ranges = self.ranges, .boot = self.boot, .drop_preparation = self.drop_preparation });
+        try writer.write(.{ .relation = self.relation, .resource = self.resource, .ranges = self.ranges, .boot = self.boot });
+    }
 };

@@ -1010,6 +1010,56 @@ def test_directory_full_text_survives_background_merge_and_cold_reopen(require_n
         assert b"confidentialterm" not in data and b"replacementterm" not in data
 
 
+@pytest.mark.parametrize("pinned", [False, True])
+def test_mounted_afb_stream_preserves_destination_encryption(require_native, tmp_path, pinned):
+    source = tmp_path / "source.aflite"
+    archive = tmp_path / "retained.afb"
+    dest = tmp_path / "target.aflite"
+    ring = write_ring(tmp_path / "target-keys.afb")
+    marker = "mounted-afb-destination-canary"
+    # Cross the stream buffer boundary so the pin covers more than a header.
+    with af.create(source) as db:
+        db.batch_json({"inserts": {str(i): {"note": marker, "payload": "x" * 4096} for i in range(80)}})
+        db.create_table("patients", {})
+        with db.open_table("patients") as patients:
+            patients.batch_json({"inserts": {"row": {"note": marker}}})
+        db.backup_to_file(archive)
+    original = archive.read_bytes()
+    assert len(original) > 256 * 1024
+    assert marker.encode() in original
+    pin = hashlib.sha256(original).hexdigest()
+    damaged = tmp_path / "damaged.afb"
+    damaged.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    with af.create(dest, file_keyring=ring) as db:
+        before = dest.read_bytes()
+        keys = ring.read_bytes()
+        with pytest.raises(af.errors.InvalidArgumentError):
+            db.backup_to_file(ring)
+        assert ring.read_bytes() == keys
+        for wrong in ("", "x" * 64, pin[:-1], "0" * 64, original[-32:].hex()):
+            with pytest.raises(af.errors.InvalidArgumentError):
+                db.import_backup_file(archive, source_sha256=wrong)
+            assert dest.read_bytes() == before
+            assert db.list_tables() == ["default"]
+        for invalid in (damaged, archive.with_suffix(".afe")):
+            with pytest.raises(af.errors.InvalidArgumentError):
+                db.import_backup_file(invalid)
+            assert dest.read_bytes() == before
+        db.import_backup_file(archive, source_sha256=pin.upper() if pinned else None)
+        assert db.lookup("79")["note"] == marker
+        with pytest.raises(af.errors.InvalidArgumentError):
+            db.import_backup_file(archive)
+    assert archive.read_bytes() == original
+    archive.unlink()
+    assert marker.encode() not in dest.read_bytes()
+    with pytest.raises(af.errors.InvalidArgumentError, match="LiteFileKeyRequired"):
+        af.open(dest)
+    with af.open_readonly(dest, file_keyring=ring) as db:
+        assert db.check()["valid"]
+        with db.open_table("patients") as patients:
+            assert patients.lookup("row") == {"note": marker}
+
+
 @pytest.mark.parametrize("key_bytes", [4010, 3900])
 def test_streamed_afb_reopens_named_indexes_after_large_keys(require_native, tmp_path, key_bytes):
     source = tmp_path / "source.aflite"

@@ -190,12 +190,7 @@ fn collectSelected(alloc: std.mem.Allocator, source: anytype, reader: reads.Tabl
     for (owners.items, 0..) |owner, i| {
         try request.ensureActive();
         if (owner.restore_backup_id.len != 0 or !std.mem.eql(u8, owner.start_key, expected_start) or ((i + 1 == owners.items.len) != (owner.end_key == null))) return error.TopologyChanged;
-        var response = (try reader.lookup(alloc, name, owner.start_key, .{
-            .relational_index_status_json = request_json,
-            .execution_deadline_ns = request.deadline_ns,
-            .execution_io = request.deadline_io,
-            .cancellation = request.cancellation,
-        }, .read_index)) orelse return error.Unavailable;
+        var response = (try @import("../relational_constraint_status.zig").lookupIndexStatus(alloc, reader, snapshot, table.*, owner.start_key, request_json, request)) orelse return error.Unavailable;
         defer response.deinit(alloc);
         try request.ensureActive();
         if (response.json.len > native.max_response_bytes) return error.ResourceBudgetExceeded;
@@ -258,6 +253,8 @@ fn collectSelected(alloc: std.mem.Allocator, source: anytype, reader: reads.Tabl
     }
     var current = (try source.adminSnapshot()) orelse return error.Unavailable;
     defer source.freeAdminSnapshot(&current);
+    if (current.status.metadata_group_id != snapshot.status.metadata_group_id or
+        !std.meta.eql(current.status.metadata_incarnation, snapshot.status.metadata_incarnation)) return error.TopologyChanged;
     const current_table = tables.findTableByName(&current, name) orelse return error.TopologyChanged;
     if (!metadata.tableDefinitionsEqual(table.*, current_table.*)) return error.TopologyChanged;
     var found: usize = 0;
@@ -413,6 +410,126 @@ test "relational index status requires complete current owner coverage and stand
     fixture.changed_topology = true;
     fixture.snapshots = 0;
     try std.testing.expectError(error.TopologyChanged, collect(alloc, &fixture, reader, "rows", "by_id", Fixture.schema_json, .{}));
+}
+
+test "SQL concurrent index and CLUSTER status require the exact TEMP connection and native image" {
+    const local = @import("antfly_local_sources");
+    const persistence = local.common_topology_records.RelationPersistence;
+    const api = @import("../../metadata/api.zig");
+    const a = std.testing.allocator;
+    const owner: persistence.Owner = .{ .connection_id = @splat(2), .wire_epoch = @splat(3), .execution_instance = @splat(4), .connection_generation = 1, .principal_digest = @splat(5) };
+    const fixture_schema =
+        \\{"version":2,"storage_mode":"relational","default_type":"row","relational_indexes":[{"name":"by_id","keys":[{"column":"id"}]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    const Fixture = struct {
+        table: [1]metadata.TableRecord,
+        replacement: [1]metadata.TableRecord,
+        ranges: [1]metadata.RangeRecord = .{.{ .table_id = 7, .group_id = 11, .range_id = 13, .start_key = "", .end_key = null }},
+        comparison: [32]u8,
+        replace_during_read: bool = false,
+        replaced: bool = false,
+        calls: usize = 0,
+
+        pub fn adminSnapshot(self: *@This()) !?api.AdminSnapshot {
+            return .{
+                .status = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a'), .metrics = .{} },
+                .tables = if (self.replaced) &self.replacement else &self.table,
+                .ranges = &self.ranges,
+                .stores = &.{},
+                .placement_intents = &.{},
+                .split_transitions = &.{},
+                .merge_transitions = &.{},
+            };
+        }
+        pub fn freeAdminSnapshot(_: *@This(), _: *api.AdminSnapshot) void {}
+        fn sign(_: *anyopaque, _: std.mem.Allocator, _: persistence.Owner, _: local.common_relation_owner_authority.Scope) ![]u8 {
+            return error.UnexpectedPeerRequest;
+        }
+        fn routed(raw: *anyopaque, alloc: std.mem.Allocator, fence: api.CatalogRouteFence, group: u64, name: []const u8, key: []const u8, opts: local.storage_db_types.LookupOptions, consistency: local.storage_read_consistency.ReadConsistency) !?reads.LookupResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try fence.validate();
+            try std.testing.expect(consistency == .read_index and !opts.route_captured_group);
+            try std.testing.expectEqualStrings("rows", name);
+            try std.testing.expectEqualStrings("", key);
+            try std.testing.expectEqual(@as(u64, 7), fence.table_id);
+            try std.testing.expectEqual(@as(u64, 11), group);
+            try std.testing.expectEqual(group, fence.route.group_id);
+            const descriptor = self.table[0].sql_persistence.?;
+            try std.testing.expect(fence.route.execution == .native_local and descriptor.eql(fence.route.execution.native_local));
+            if (descriptor.owner) |expected| {
+                try std.testing.expect(expected.eql(fence.admission_sql_relation_owner.?));
+                const minter = fence.admission_relation_minter.?;
+                try std.testing.expect(minter.ptr == raw and expected.eql(minter.owner));
+            } else try std.testing.expect(fence.admission_sql_relation_owner == null and fence.admission_relation_minter == null);
+            var request = try std.json.parseFromSlice(native.Request, alloc, opts.relational_index_status_json, .{});
+            defer request.deinit();
+            try std.testing.expectEqual(@as(u32, 2), request.value.schema_version);
+            if (request.value.name) |index| try std.testing.expectEqualStrings("by_id", index);
+            self.calls += 1;
+            self.replaced = self.replace_during_read;
+            const status: native.Status = .{
+                .table_id = 7,
+                .schema_version = 2,
+                .generation = 1,
+                .slot = 0,
+                .catalog = @splat(1),
+                .comparison = self.comparison,
+                .owner = @splat(3),
+                .range_start = "",
+                .range_end = "",
+                .state = .ready,
+                .rows_scanned = 1,
+                .failure = .none,
+                .progress_digest = @splat(4),
+                .maintenance_epoch = 0,
+                .last_maintenance_request = @splat(0),
+            };
+            const bytes = if (request.value.name != null)
+                try std.json.Stringify.valueAlloc(alloc, status, .{})
+            else
+                try std.json.Stringify.valueAlloc(alloc, native.Batch{ .statuses = &.{.{ .name = "by_id", .status = status }} }, .{});
+            return .{ .version = 0, .json = bytes };
+        }
+    };
+    var schema = try local.schema_mod.parseValidatedTableSchema(a, fixture_schema);
+    defer schema.deinit(a);
+    const table: metadata.TableRecord = .{
+        .table_id = 7,
+        .name = "rows",
+        .schema_json = fixture_schema,
+        .sql_persistence = .{ .kind = .temporary, .owner_node_id = 8, .owner_store_id = 9, .generation_instance = @splat(1), .data_generation = 1, .owner = owner },
+    };
+    var fixture: Fixture = .{ .table = .{table}, .replacement = .{table}, .comparison = try expectedComparison(a, schema, "by_id") };
+    fixture.replacement[0].sql_persistence.?.data_generation += 1;
+    const reader: reads.TableReadSource = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .lookup_group_local_routed = Fixture.routed } };
+    const context: operation.RequestContext = .{ .bound_catalog_incarnation = @splat(0xaa), .sql_relation_owner = owner, .sql_relation_owner_minter = .{ .ptr = &fixture, .sign_fn = Fixture.sign, .owner = owner } };
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, collect(a, &fixture, reader, "rows", "by_id", fixture_schema, .{}));
+    var denied = context;
+    denied.sql_relation_owner_minter = null;
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, collectAll(a, &fixture, reader, "rows", fixture_schema, denied));
+    denied = context;
+    denied.sql_relation_owner_minter.?.owner.connection_generation += 1;
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, collect(a, &fixture, reader, "rows", "by_id", fixture_schema, denied));
+    denied = context;
+    denied.sql_relation_owner.?.wire_epoch = @splat(9);
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, collectAll(a, &fixture, reader, "rows", fixture_schema, denied));
+    denied = context;
+    denied.bound_catalog_incarnation = @splat(0xbb);
+    try std.testing.expectError(error.CatalogGenerationChanged, collect(a, &fixture, reader, "rows", "by_id", fixture_schema, denied));
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    const single = try collect(a, &fixture, reader, "rows", "by_id", fixture_schema, context);
+    a.free(single);
+    var all = try collectAll(a, &fixture, reader, "rows", fixture_schema, context);
+    defer all.deinit();
+    try std.testing.expectEqual(.ready, all.statuses[0].state);
+    fixture.table[0].sql_persistence.?.kind = .unlogged;
+    fixture.table[0].sql_persistence.?.owner = null;
+    const unlogged = try collect(a, &fixture, reader, "rows", "by_id", fixture_schema, context);
+    a.free(unlogged);
+    fixture.table[0] = table;
+    fixture.replace_during_read = true;
+    try std.testing.expectError(error.TopologyChanged, collect(a, &fixture, reader, "rows", "by_id", fixture_schema, context));
+    try std.testing.expectEqual(@as(usize, 4), fixture.calls);
 }
 
 test "relational index status batches many indexes once per owner with complete proofs and cancellation" {

@@ -33,7 +33,13 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-from lite_backup_encryption import archive_sha256, generation_guard
+from lite_backup_encryption import (
+    archive_sha256,
+    checked_bytes,
+    generation_guard,
+    index_replay_complete,
+    verified_segments,
+)
 from vector_fixture import vector_indexes, vector_request, vector_value, verify_vectors
 
 
@@ -132,26 +138,6 @@ def build(db_path, options, batches, indexed, dimensions=0):
     }
 
 
-def verified_segments(db, rows):
-    # SDK status omits null fields. A complete count alone is insufficient
-    # while replay is pending or the index has entered repair.
-    indexes = db.status()["stats"]["indexes"]
-    (index,) = (item for item in indexes if item["name"] == "full_text_index_v0")
-    if (
-        index["kind"] != "full_text"
-        or index["doc_count"] != rows
-        or index["replay_catch_up_required"]
-        or index["catch_up_active"]
-        or index["replay_applied_sequence"] != index["replay_target_sequence"]
-        or index["repair_degraded"]
-        or index.get("load_error") is not None
-        or index.get("index_repair_id") is not None
-        or index["text_active_segments"] < 1
-    ):
-        raise ValueError(f"incomplete reopened text index: {index}")
-    return index["text_active_segments"]
-
-
 def verify_secondary(db, rows, dimensions):
     verify_vectors(db, rows, dimensions)
     verify_replay(db, rows, ("profiles", "terms", "links"))
@@ -165,9 +151,7 @@ def verify_replay(db, rows, names):
             raise ValueError(f"incomplete or duplicate secondary index: {name}")
         index = matches[0]
         if (
-            index["replay_catch_up_required"]
-            or index["catch_up_active"]
-            or index["replay_applied_sequence"] != index["replay_target_sequence"]
+            not index_replay_complete(index)
             or index["repair_degraded"]
             or index.get("load_error") is not None
             or index.get("index_repair_id") is not None
@@ -298,10 +282,6 @@ def read(
     read_start = time.monotonic_ns()
     with af.open(db_path, mode=af.OpenMode.READONLY, **options) as db:
         reader_ready = time.monotonic_ns()
-        if profile and search_probes:
-            segments = verified_segments(db, profile_rows)
-        if secondary_searches:
-            verify_secondary(db, profile_rows, dimensions)
         lookup_start = time.monotonic_ns()
         verify_lookups(db, probes)
         read_end = time.monotonic_ns()
@@ -319,6 +299,12 @@ def read(
             secondary = measure_secondary(
                 db, profile_rows, secondary_searches, dimensions
             )
+        # A status or catalog lookup can load index metadata. Keep both
+        # verification passes outside the timed reader's first access.
+        if profile and search_probes:
+            segments = verified_segments(db, profile_rows)
+        if secondary_searches:
+            verify_secondary(db, profile_rows, dimensions)
     result = {
         "reopen_ms": (reader_ready - read_start) / 1e6,
         "lookup_ms": (read_end - lookup_start) / 1e6,
@@ -391,7 +377,7 @@ def trial(root, managed, batches, probes, binary, repeat_reads, search_probes):
     options = storage_options(root, managed, create=True)
     db_path = root / "db"
     result = build(db_path, options, batches, bool(search_probes))
-    rows = sum(map(len, batches)) if binary and managed else None
+    rows = sum(map(len, batches))
     result.update(
         read(db_path, options, probes, repeat_reads, search_probes, profile_rows=rows)
     )
@@ -496,6 +482,7 @@ def isolated_trial(root, managed, args, check_inputs):
         ) as pool:
             metrics = pool.submit(isolated_worker, root, managed, args, phase).result()
         check_inputs()
+        checked_bytes([metrics.get(f"{phase}_peak_rss_bytes")])
         if phase == "recovery":
             result["recovery_peak_rss_bytes"] = metrics.pop("recovery_peak_rss_bytes")
             metrics = recovery_metrics(result, metrics)
@@ -632,6 +619,11 @@ def main():
         raise ValueError("benchmark executable or library changed during comparison")
     check_inputs()
     for mode, trials in results.items():
+        peaks = {
+            key.removesuffix("_peak_rss_bytes"): max(row[key] for row in trials)
+            for key in trials[0]
+            if key.endswith("_peak_rss_bytes")
+        }
         print(
             json.dumps(
                 {
@@ -640,6 +632,7 @@ def main():
                     "workload": {
                         "rows": args.rows,
                         "value_bytes": args.value_bytes,
+                        "hex_payload_bytes_per_row": args.value_bytes * 2,
                         "lookups": args.lookups,
                         "repeat_reads": args.repeat_reads,
                         "searches": args.searches,
@@ -648,9 +641,11 @@ def main():
                         if args.secondary_searches
                         else 0,
                         "isolated": args.isolate,
+                        "write_includes_fixture_generation": args.isolate,
                         "rotated": bool(args.binary and mode == "managed"),
                     },
                     "trials": trials,
+                    "worst_peak_rss_bytes": peaks,
                     "median": {
                         key: statistics.median(row[key] for row in trials)
                         for key in trials[0]

@@ -265,6 +265,17 @@ fn exerciseSharedSpool(encrypted: bool) !void {
         defer a.free(after);
         try std.testing.expectEqualSlices(u8, physical, after);
     }
+    // An external rewrap retires the mounted envelope. Even a worker
+    // holding the old data key must reopen before reading or uploading.
+    // Keep two independent current handles for the late-writer checks.
+    var refreshed: ?FsStore = null;
+    defer if (refreshed) |*owner| owner.deinit();
+    if (encrypted) {
+        try std.testing.expectError(error.PgSpoolStorageUnsupported, reference.load(&store, a, .none));
+        try std.testing.expectError(error.PgSpoolStorageUnsupported, reference.put(&store, &bytes, .none));
+        refreshed = try FsStore.openReplicationSpool(a, path, successor);
+        store = try refreshed.?.sharedSpoolArtifactStore(reference.namespace, .none);
+    }
     var replacement = try FsStore.openReplicationSpool(a, path, if (encrypted) successor else null);
     defer replacement.deinit();
     var reopened = try replacement.sharedSpoolArtifactStore(reference.namespace, .none);

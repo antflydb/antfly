@@ -1046,6 +1046,19 @@ test "raft protocol barrier classifies inherited context publication intents" {
     var inherited_entry = try decode(a, inherited_wire);
     defer inherited_entry.deinit(a);
     try std.testing.expect(inherited_entry.batch.req.context_dependency.?.carries_inherited_rows);
+
+    // Empty statement coverage still requires the independent reader even
+    // though no inherited IDs or exact rows are carried on the command.
+    req.context_dependency.?.carries_inherited_audience = false;
+    req.context_dependency.?.carries_row_digests = false;
+    req.context_dependency.?.carries_inherited_rows = false;
+    req.context_dependency.?.carries_statement_audience = true;
+    try std.testing.expectEqual(@as(?u16, inherited_rows_version), protocol.contextArtifactProtocolVersion(req));
+    const statement_wire = try encode(a, "rows", req);
+    defer a.free(statement_wire);
+    var statement_entry = try decode(a, statement_wire);
+    defer statement_entry.deinit(a);
+    try std.testing.expect(statement_entry.batch.req.context_dependency.?.carries_statement_audience);
 }
 
 test "raft protocol barrier classifies journaled artifact upload stages" {

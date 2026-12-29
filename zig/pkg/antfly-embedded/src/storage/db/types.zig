@@ -1893,6 +1893,9 @@ pub const LookupOptions = struct {
     /// the preferred replica is unavailable. Local coordinator option only.
     /// Never set on mutation, lock or maintenance requests.
     retry_remote_read_index: bool = false,
+    /// The coordinator chose a group from a pinned catalog cut. Resolve its
+    /// owner once for a private control read. This flag is never on the wire.
+    route_captured_group: bool = false,
     /// Private optimistic observation: captures version and SHA256 of the
     /// exact primary bytes from one snapshot, regardless of JSON projection.
     include_primary_digest: bool = false,
@@ -7243,6 +7246,59 @@ pub const IndexTargetVisibility = struct {
 pub fn requiresScalarWindowRetirementProtocol(req: BatchRequest) bool {
     if (req.artifact_publication) |publication| if (publication.execution_identity != null and publication.mutations.len > 1) return true;
     return requiresCatalogEffectProtocol(req, @import("artifact_inventory.zig").scalar_window_retirement_protocol);
+}
+
+/// Transferred audience keys retain their original semantics, including
+/// publications staged before the receiver installed its current catalog.
+pub fn carriesStatementAudiencePage(req: BatchRequest) bool {
+    if (req.merge_page) |page| {
+        for (page.context_audience_keys) |key| if (statementAudienceKey(key) catch true) return true;
+    }
+    if (req.restore_staging) |command| switch (command) {
+        .import_page, .rewrite_page => |page| {
+            for (page.artifacts) |record| {
+                if (statementAudienceKey(record.key) catch true) return true;
+                // A separate, later lineage page may carry the only copy
+                // of a downstream artifact's inherited selector in this batch.
+                if (page.artifact_lineage_page and (statementLineageReader(record.value) catch true)) return true;
+            }
+        },
+        else => {},
+    };
+    return false;
+}
+
+pub const statementAudienceKey = @import("enrichment/context_dependency_store.zig").statementAudienceKey;
+const statementAudienceIdentity = @import("enrichment/context_dependency_store.zig").statementAudienceIdentity;
+
+/// Inspect only the inherited identities. Scanning avoids copying an entire
+/// archived manifest into the protocol probe, and a document key or a recipe
+/// containing "statement:" does not change the reader floor. The encoder
+/// emits unescaped field names and IDs. Ambiguous input requires the newer
+/// reader, which still has to validate the full manifest before apply.
+fn statementLineageReader(value: []const u8) !bool {
+    var scratch: [512]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    var scanner = std.json.Scanner.initCompleteInput(fixed.allocator(), value);
+    defer scanner.deinit();
+    if (try scanner.next() != .object_begin) return true;
+    var seen = false;
+    while (true) {
+        const field = try scanner.next();
+        if (field == .object_end) return try scanner.next() != .end_of_document;
+        if (field != .string) return true;
+        if (!std.mem.eql(u8, field.string, "inherited_source_table_ids")) {
+            try scanner.skipValue();
+            continue;
+        }
+        if (seen or try scanner.next() != .array_begin) return true;
+        seen = true;
+        while (true) {
+            const id = try scanner.next();
+            if (id == .array_end) break;
+            if (id != .string or statementAudienceIdentity(id.string)) return true;
+        }
+    }
 }
 
 pub fn requiresOrderedRepairReader(req: BatchRequest) bool {

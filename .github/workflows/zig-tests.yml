@@ -445,6 +445,10 @@ jobs:
             scripts/verify_local_backup_recovery.py \
             scripts/test_verify_local_backup_recovery.py \
             scripts/test_storage_callback_abi.py \
+            scripts/bench/cluster_portable_backup.py \
+            scripts/bench/test_cluster_portable_backup.py \
+            scripts/bench/embedded_archive_export.py \
+            scripts/bench/test_embedded_archive_export.py \
             scripts/bench/embedded_archive_restore.py \
             scripts/bench/lite_backup_encryption.py \
             scripts/bench/test_lite_backup_encryption.py \
@@ -457,6 +461,7 @@ jobs:
             scripts/bench/directory_primary_encryption.py \
             scripts/test_key_dependency.py \
             scripts/test_managed_generations.py \
+            scripts/test_checkpoint_archive.py \
             scripts/test_checkpoint_journal_retention.py \
             scripts/collect_quepaxa_catalog_inventory.py \
             scripts/verify_quepaxa_activation.py \
@@ -881,7 +886,13 @@ jobs:
           antfly-storage-protection-test antfly-metadata-proof-policy-test
           antfly-index-proof-recovery-test antfly-cohort-recovery-test
           antfly-api-artifact-http-test antfly-resolver-adjudication-api-test
-          antfly-storage-contract-bin -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
+          antfly-storage-contract-bin leann-storage-bench -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
+
+      - name: Check encrypted LEANN benchmark enrollment and cold rankings
+        if: needs.changes.outputs.zig_tests == 'true'
+        run: >-
+          python3 -B scripts/bench/leann_storage_encryption.py
+          --rows 128 --dims 16 --queries 8 --pairs 1
 
       - name: Verify managed Raft proofs and terminal journal retirement
         if: needs.changes.outputs.zig_tests == 'true'
@@ -2330,6 +2341,7 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/py/packages/embedded/src
         run: >-
           uv run --project py/packages/embedded --locked python -m pytest -q
+          scripts/bench/test_embedded_archive_export.py
           scripts/test_managed_lifecycle.py
           scripts/test_recovery_authority.py
           scripts/test_recovery_digest.py
@@ -2517,7 +2529,7 @@ jobs:
         env:
           ANTFLY_BIN: zig/zig-out/bin/antfly
         run: >-
-          uv run --no-project --with pytest --with cryptography --with requests --with blake3 python -m pytest -q
+          uv run --locked --project zig/e2e/antfly python -m pytest -q
           scripts/test_verify_local_backup_recovery.py
           scripts/test_storage_callback_abi.py
           scripts/bench/test_lite_backup_encryption.py
@@ -2527,6 +2539,7 @@ jobs:
           scripts/bench/test_embedded_volume_recovery.py
           scripts/test_key_dependency.py
           scripts/test_managed_generations.py
+          scripts/test_checkpoint_archive.py
           scripts/test_checkpoint_journal_retention.py
           scripts/test_kind_recovery.py
           scripts/test_kind_receipts.py
@@ -2561,6 +2574,10 @@ jobs:
           scripts/test_verify_gcs_backup_recovery.py
           scripts/test_verify_aws_storage_encryption.py
           scripts/test_verify_gcp_disk_retirement.py
+      - name: Check portable backup measurements with the E2E cluster fixtures
+        run: >-
+          uv run --locked --project zig/e2e/antfly python -m pytest -q
+          -c zig/e2e/antfly/pyproject.toml scripts/bench/test_cluster_portable_backup.py
       - name: Verify retained tenant generations on Raft and QuePaxa
         timeout-minutes: 10
         env:

@@ -99,7 +99,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 156 carries model selection and ordered replay observations through the artifact owner.
 // Version 157 prevents older snapshot receivers from silently ignoring the
 // recipient's choice of replicated LEANN storage.
-pub const abi_version: u32 = 157;
+// Version 158 binds cold FK inspection to the terminal ticket. A provider
+// expecting just a namespace must fail before reporting an absent table.
+pub const abi_version: u32 = 158;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -2050,6 +2052,8 @@ pub const HiddenRestoreRequest = extern struct {
         cancel_initial_child_retirement = 4,
         inspect_native_root = 5,
         replace_native_empty = 6,
+        /// The snapshot token is a canonical binary initial FK retirement
+        /// ticket. Never accept a namespace alone, even for a missing table.
         inspect_initial_child_retirement = 7,
         /// Returns the exact stored restore cursor bytes for a live encrypted
         /// native primary, or an empty buffer before admission.

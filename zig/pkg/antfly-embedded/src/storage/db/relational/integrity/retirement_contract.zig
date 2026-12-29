@@ -22,6 +22,15 @@ pub const key = "\x00\x00__metadata__:relational_integrity_retirement";
 
 pub const Phase = enum(u8) { fenced, foreign_keys, unique, ready };
 
+pub fn jobIdentity(generation_set: integrity.Digest, target_schema_digest: integrity.Digest) integrity.Generation {
+    var identity: [64]u8 = undefined;
+    @memcpy(identity[0..32], &generation_set);
+    @memcpy(identity[32..64], &target_schema_digest);
+    var result: integrity.Digest = undefined;
+    std.crypto.hash.Blake3.hash(&identity, &result, .{});
+    return result[0..16].*;
+}
+
 pub const Progress = struct {
     job_id: integrity.Generation,
     generation_set: integrity.Digest,

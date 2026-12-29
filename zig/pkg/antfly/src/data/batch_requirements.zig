@@ -22,10 +22,13 @@ const protocol = @import("../common/data_raft_protocol.zig");
 pub const ArtifactReader = enum(u16) {
     model_rotation = protocol.model_rotation_protocol,
     ordered_repair = protocol.ordered_repair_protocol,
+    statement_audience = protocol.statement_audience_protocol,
 
     // A merge installs its source catalog once. Later pages still need a
     // suitable decoder, but must not re-probe the membership on every page.
     fn installation(req: types.BatchRequest) ?ArtifactReader {
+        if (req.context_dependency) |command| if (command.carries_statement_audience) return .statement_audience;
+        if (types.carriesStatementAudiencePage(req)) return .statement_audience;
         if (!types.installsCatalogEffectProtocol(req, protocol.model_rotation_protocol)) return null;
         return if (types.installsCatalogEffectProtocol(req, protocol.ordered_repair_protocol)) .ordered_repair else .model_rotation;
     }

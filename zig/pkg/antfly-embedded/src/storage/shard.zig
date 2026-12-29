@@ -260,21 +260,66 @@ fn encodeSplitDeltaCombinedAlloc(
     return buf;
 }
 
+/// Consume the borrowed fields in wire order. Shape validation and the
+/// owning decoder must agree, including on empty fields and trailing bytes.
+const SplitDeltaReader = struct {
+    timestamp: u64,
+    writes_left: usize,
+    deletes_left: usize,
+    rest: []const u8,
+
+    const Change = union(enum) { write: KVPair, delete: []const u8 };
+
+    fn init(data: []const u8) error{InvalidDelta}!SplitDeltaReader {
+        if (data.len < 16) return error.InvalidDelta;
+        const writes: usize = std.mem.readInt(u32, data[8..12], .little);
+        const deletes: usize = std.mem.readInt(u32, data[12..16], .little);
+        const body = data[16..];
+        // Reserve space for both sets of length words without overflowing.
+        if (writes > body.len / 8 or deletes > (body.len - writes * 8) / 4) return error.InvalidDelta;
+        return .{
+            .timestamp = std.mem.readInt(u64, data[0..8], .little),
+            .writes_left = writes,
+            .deletes_left = deletes,
+            .rest = body,
+        };
+    }
+
+    fn field(self: *SplitDeltaReader) error{InvalidDelta}![]const u8 {
+        if (self.rest.len < 4) return error.InvalidDelta;
+        const n: usize = std.mem.readInt(u32, self.rest[0..4], .little);
+        self.rest = self.rest[4..];
+        if (n > self.rest.len) return error.InvalidDelta;
+        const bytes = self.rest[0..n];
+        self.rest = self.rest[n..];
+        return bytes;
+    }
+
+    fn next(self: *SplitDeltaReader) error{InvalidDelta}!?Change {
+        if (self.writes_left != 0) {
+            self.writes_left -= 1;
+            const key = try self.field();
+            return .{ .write = .{ .key = key, .value = try self.field() } };
+        }
+        if (self.deletes_left != 0) {
+            self.deletes_left -= 1;
+            return .{ .delete = try self.field() };
+        }
+        if (self.rest.len != 0) return error.InvalidDelta;
+        return null;
+    }
+};
+
+/// Validate the complete delta without allocating or copying document bytes.
+pub fn validateSplitDelta(data: []const u8) error{InvalidDelta}!void {
+    var reader = try SplitDeltaReader.init(data);
+    while (try reader.next()) |_| {}
+}
+
 /// Decode a delta from binary. Caller owns returned SplitDelta memory.
 pub fn decodeSplitDeltaAlloc(alloc: Allocator, seq: u64, data: []const u8) !SplitDelta {
-    if (data.len < 16) return error.InvalidDelta;
-    var pos: usize = 0;
-
-    const timestamp = std.mem.readInt(u64, data[pos..][0..8], .little);
-    pos += 8;
-
-    const nw = std.mem.littleToNative(u32, @as(*align(1) const u32, @ptrCast(data[pos..][0..4])).*);
-    pos += 4;
-    const nd = std.mem.littleToNative(u32, @as(*align(1) const u32, @ptrCast(data[pos..][0..4])).*);
-    pos += 4;
-
-    if (nw > (data.len - pos) / 8 or nd > (data.len - pos) / 4) return error.InvalidDelta;
-    var writes = try alloc.alloc(OwnedKVPair, nw);
+    var reader = try SplitDeltaReader.init(data);
+    const writes = try alloc.alloc(OwnedKVPair, reader.writes_left);
     var writes_initialized: usize = 0;
     errdefer {
         for (writes[0..writes_initialized]) |w| {
@@ -283,57 +328,26 @@ pub fn decodeSplitDeltaAlloc(alloc: Allocator, seq: u64, data: []const u8) !Spli
         }
         alloc.free(writes);
     }
-
-    for (0..nw) |idx| {
-        if (data.len - pos < 4) return error.InvalidDelta;
-        const kl = std.mem.littleToNative(u32, @as(*align(1) const u32, @ptrCast(data[pos..][0..4])).*);
-        pos += 4;
-        if (kl > data.len - pos) return error.InvalidDelta;
-        const key = try alloc.dupe(u8, data[pos..][0..kl]);
-        pos += kl;
-        if (data.len - pos < 4) {
-            alloc.free(key);
-            return error.InvalidDelta;
-        }
-        const vl = std.mem.littleToNative(u32, @as(*align(1) const u32, @ptrCast(data[pos..][0..4])).*);
-        pos += 4;
-        if (vl > data.len - pos) {
-            alloc.free(key);
-            return error.InvalidDelta;
-        }
-        const val = alloc.dupe(u8, data[pos..][0..vl]) catch |err| {
-            alloc.free(key);
-            return err;
-        };
-        pos += vl;
-        writes[idx] = .{ .key = key, .value = val };
-        writes_initialized += 1;
-    }
-
-    var del_list = try alloc.alloc([]u8, nd);
+    const deletes = try alloc.alloc([]u8, reader.deletes_left);
     var deletes_initialized: usize = 0;
     errdefer {
-        for (del_list[0..deletes_initialized]) |d| alloc.free(d);
-        alloc.free(del_list);
+        for (deletes[0..deletes_initialized]) |key| alloc.free(key);
+        alloc.free(deletes);
     }
 
-    for (0..nd) |idx| {
-        if (data.len - pos < 4) return error.InvalidDelta;
-        const kl = std.mem.littleToNative(u32, @as(*align(1) const u32, @ptrCast(data[pos..][0..4])).*);
-        pos += 4;
-        if (kl > data.len - pos) return error.InvalidDelta;
-        del_list[idx] = try alloc.dupe(u8, data[pos..][0..kl]);
-        pos += kl;
-        deletes_initialized += 1;
-    }
-    if (pos != data.len) return error.InvalidDelta;
-
-    return .{
-        .sequence = seq,
-        .timestamp = timestamp,
-        .writes = writes,
-        .deletes = del_list,
+    while (try reader.next()) |change| switch (change) {
+        .write => |kv| {
+            const key = try alloc.dupe(u8, kv.key);
+            errdefer alloc.free(key);
+            writes[writes_initialized] = .{ .key = key, .value = try alloc.dupe(u8, kv.value) };
+            writes_initialized += 1;
+        },
+        .delete => |key| {
+            deletes[deletes_initialized] = try alloc.dupe(u8, key);
+            deletes_initialized += 1;
+        },
     };
+    return .{ .sequence = seq, .timestamp = reader.timestamp, .writes = writes, .deletes = deletes };
 }
 
 /// Free a SplitDelta.
@@ -1067,6 +1081,52 @@ test "shard split basic lifecycle" {
     const va = try store.get(alloc, "a");
     defer alloc.free(va);
     try std.testing.expectEqualStrings("1", va);
+}
+
+test "shard split delta validation and owned decoding accept the same records" {
+    const Check = struct {
+        fn invalid(data: []const u8) !void {
+            try std.testing.expectError(error.InvalidDelta, validateSplitDelta(data));
+            try std.testing.expectError(error.InvalidDelta, decodeSplitDeltaAlloc(std.testing.allocator, 7, data));
+        }
+
+        fn decode(a: Allocator, data: []const u8) !void {
+            const delta = try decodeSplitDeltaAlloc(a, 7, data);
+            defer freeDelta(a, &delta);
+            try std.testing.expectEqual(@as(u64, 7), delta.sequence);
+            try std.testing.expectEqual(@as(u64, 123), delta.timestamp);
+            try std.testing.expectEqual(@as(usize, 2), delta.writes.len);
+            try std.testing.expectEqualStrings("a", delta.writes[0].key);
+            try std.testing.expectEqualStrings("xyz", delta.writes[0].value);
+            try std.testing.expectEqualStrings("", delta.writes[1].key);
+            try std.testing.expectEqualStrings("", delta.writes[1].value);
+            try std.testing.expectEqual(@as(usize, 2), delta.deletes.len);
+            try std.testing.expectEqualStrings("z", delta.deletes[0]);
+            try std.testing.expectEqualStrings("", delta.deletes[1]);
+        }
+    };
+    const a = std.testing.allocator;
+    const encoded = try encodeSplitDeltaAlloc(a, 123, &.{
+        .{ .key = "a", .value = "xyz" },
+        .{ .key = "", .value = "" },
+    }, &.{ "z", "" });
+    defer a.free(encoded);
+    try validateSplitDelta(encoded);
+    try std.testing.checkAllAllocationFailures(a, Check.decode, .{@as([]const u8, encoded)});
+    for (0..encoded.len) |end| try Check.invalid(encoded[0..end]);
+
+    const extra = try a.alloc(u8, encoded.len + 1);
+    defer a.free(extra);
+    @memcpy(extra[0..encoded.len], encoded);
+    extra[encoded.len] = 0;
+    try Check.invalid(extra);
+    // Corrupt both counts, the first write's lengths and a delete length.
+    for ([_]usize{ 8, 12, 16, 21, encoded.len - 4 }) |offset| {
+        const copy = extra[0..encoded.len];
+        @memcpy(copy, encoded);
+        std.mem.writeInt(u32, copy[offset..][0..4], std.math.maxInt(u32), .little);
+        try Check.invalid(copy);
+    }
 }
 
 test "shard split delta tracking" {

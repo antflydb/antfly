@@ -97,6 +97,25 @@ Encoding `€` in `LATIN1` or `¤` in `LATIN9` returns SQLSTATE `22P05`.
 Antfly checks UTF-8 when using either `UTF8` or `SQL_ASCII`. Keep arbitrary bytes,
 including zero bytes, in `bytea`.
 
+## Importing an encrypted value into a managed column
+
+An application with write permission can supply an ASCII-armored OpenPGP
+packet and its password as parameters. This exact-key update decrypts
+the packet and stores the resulting bytes under the column policy.
+
+```sql
+UPDATE column_records
+SET notes = pgp_sym_decrypt_bytea(dearmor($1::text), $2::text)
+WHERE _id = $3;
+```
+
+Use `pgp_sym_decrypt` for a text message. The SQL server sees the password
+and plaintext. Bind parameters over a protected connection and keep them
+out of logs. Write permission alone cannot read an existing protected
+value. Supply every argument, including any options, as a constant or
+bound input. Randomized encryption calls are excluded from replayable
+assignments. If authentication fails, the stored value stays unchanged.
+
 ## Joining on protected columns
 
 A prepared join needs permission to read the columns in its condition

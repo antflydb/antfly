@@ -4799,7 +4799,8 @@ fn isEnrichmentProgressPending(err: anyerror) bool {
 // publication. Keep the replay cursor pinned and apply the bounded pipeline
 // budget even if an earlier request left a retry authorization behind.
 fn requiresPipelineRetry(err: anyerror) bool {
-    return err == error.ArtifactCatalogDrift or err == error.ContextDependencyNotOwner or err == error.NotLeader;
+    return err == error.ArtifactCatalogDrift or err == error.ContextDependencyNotOwner or
+        err == error.NotLeader or err == error.TableTopologyProtocolUpgradeRequired;
 }
 
 fn isEnrichmentControlError(err: anyerror) bool {
@@ -4813,7 +4814,7 @@ fn isEnrichmentControlError(err: anyerror) bool {
 }
 
 test "enrichment voter handoff cannot park a document or bypass the pipeline retry cap" {
-    for ([_]anyerror{ error.ContextDependencyNotOwner, error.NotLeader }) |err| {
+    for ([_]anyerror{ error.ContextDependencyNotOwner, error.NotLeader, error.TableTopologyProtocolUpgradeRequired }) |err| {
         var runtime = EnrichmentRuntime{
             .alloc = std.testing.allocator,
             .io_impl = null,
@@ -21472,6 +21473,7 @@ fn planContextPublishTxn(runtime: *EnrichmentRuntime, batch: anytype, doc_key: [
         .frontier = resolution.frontier,
         .inherited_source_table_ids = resolution.inherited_source_table_ids,
         .inherited_rows = resolution.inherited_rows,
+        .statement_coverage = resolution.statement_coverage,
         .producer_recipe = recipe,
         .output_digest = dependency.output_digest,
         .record_publication_audience = dependency.output_digest != null,
@@ -21537,7 +21539,8 @@ fn recordContextPublishIntent(runtime: *EnrichmentRuntime, doc_key: []const u8, 
         .frontier = resolution.frontier,
         .inherited_source_table_ids = resolution.inherited_source_table_ids,
         .inherited_rows = resolution.inherited_rows,
-        .record_publication_audience = resolution.inherited_source_table_ids.len != 0 or context_dependency_store.hasRowDigests(resolution.inputs),
+        .statement_coverage = resolution.statement_coverage,
+        .record_publication_audience = resolution.statement_coverage or resolution.inherited_source_table_ids.len != 0 or context_dependency_store.hasRowDigests(resolution.inputs),
         .published_at_ms = @intCast(now_ms),
         .inputs = resolution.inputs,
         .queries = resolution.queries,
@@ -54113,6 +54116,10 @@ fn publishLocalAssetOnce(runtime: *EnrichmentRuntime, writes: []const KVPair, va
         const reader = runtime.config.context_source_reader orelse return error.ContextSourceTableUnavailable;
         const ready = reader.row_evidence_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
         if (!try ready(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
+        if (dependency.publish.resolution.statement_coverage) {
+            const statements = reader.statement_audience_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
+            if (!try statements(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
+        }
         if (dependency.publish.resolution.inherited_rows.len != 0) {
             const inherited = reader.inherited_rows_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
             if (!try inherited(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;

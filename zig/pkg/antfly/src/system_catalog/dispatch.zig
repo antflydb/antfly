@@ -93,6 +93,10 @@ pub fn prepare(session: anytype, a: std.mem.Allocator, request: Context, input: 
         .sql_catalog => {
             const command = input.sql_catalog_mutate;
             if (!request.setting_admin) return error.Forbidden;
+            if (command.sql_relation) |relation| {
+                if (relation.change == .sql_index_retirement)
+                    try session.ensureSubmissionDecoder(request, topology_protocol.index_command_fence_version);
+            }
             if (command.sql_view) |view| {
                 if (view.operation == .publish and view.operation.publish.definition.requiredFormat() >= 3)
                     try session.ensureSubmissionDecoder(request, topology_protocol.sql_document_view_indexes_version);
@@ -113,14 +117,16 @@ pub fn prepare(session: anytype, a: std.mem.Allocator, request: Context, input: 
                 .relational_index_source_accept => |value| value.decoderVersion(),
                 .relational_index_source_complete => |value| value.decoderVersion(),
                 .relational_index_publish_decide => topology_protocol.index_publication_decision_version,
-                .relational_index_owner_ack => |ack| if (ack.signed.mldsa87 != null or ack.owner_mldsa87 != null) ProofPolicy.index_publication.version() else if (ack.signed.quepaxa != null) topology_protocol.quepaxa_index_receipt_version else topology_protocol.index_publication_head_version,
+                .relational_index_owner_ack => |ack| ack.decoderVersion(),
                 .relational_index_prepare => |preparation| tbl: {
                     try session.ensureLinearizableReadWithContext(request);
                     break :tbl try (session.projectedStore() orelse return error.MissingMetadataStore).relationalIndexPlacementDecoder(session.metadata_group_id, preparation.guard.owner.table_id);
                 },
                 .relational_index_begin => |begin| tbl: {
                     try session.ensureLinearizableReadWithContext(request);
-                    break :tbl try (session.projectedStore() orelse return error.MissingMetadataStore).relationalIndexPlacementDecoder(session.metadata_group_id, begin.begin.plan.before.table_id);
+                    const plan = begin.begin.plan;
+                    const placement = try (session.projectedStore() orelse return error.MissingMetadataStore).relationalIndexPlacementDecoder(session.metadata_group_id, plan.before.table_id);
+                    break :tbl @max(placement, plan.beginDecoderVersion());
                 },
                 .relational_index_cancel => topology_protocol.index_publication_head_version,
                 else => unreachable,
@@ -179,7 +185,11 @@ pub fn prepare(session: anytype, a: std.mem.Allocator, request: Context, input: 
         .relation_persistence => {
             if (!request.setting_admin) return error.Forbidden;
             if (input == .sql_relation_boot_submit and request.sql_command_fence != null) return error.Forbidden;
-            try session.ensureSubmissionDecoder(request, topology_protocol.sql_relation_persistence_version);
+            const required = if (input == .sql_relation_boot_submit)
+                @import("../metadata/schema_reader_wire.zig").sqlRelationBootDecoderVersion(input.sql_relation_boot_submit)
+            else
+                topology_protocol.sql_relation_persistence_version;
+            try session.ensureSubmissionDecoder(request, required);
         },
         .store_root => {
             const proof = input.store_root_enroll;

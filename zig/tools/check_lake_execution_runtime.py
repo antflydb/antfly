@@ -202,7 +202,7 @@ def run_logged(command, env, log, timeout):
     return time.monotonic() - started
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--rows", type=int, default=128)
@@ -216,6 +216,12 @@ def main():
         "--optimize", choices=("debug", "fast", "safe"), default="debug"
     )
     parser.add_argument(
+        "--no-local-inference",
+        dest="local_inference",
+        action="store_false",
+        help="Build the probe with -Dlocal-inference=false.",
+    )
+    parser.add_argument(
         "--timeout",
         type=int,
         default=1800,
@@ -227,22 +233,24 @@ def main():
         default=5400,
         help="Cold compilation timeout in seconds",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not 1 <= args.rows <= 4096 or not 1 <= args.rounds <= 8:
         parser.error("rows must be 1..4096 and rounds 1..8")
     if args.timeout <= 0 or args.build_timeout <= 0:
         parser.error("timeouts must be positive")
-    args.report = args.report.resolve()
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    log = args.report.with_suffix(".log")
-    command = [
+    return args
+
+
+def build_command(args):
+    return [
         sys.executable,
         "tools/run_bounded_zig_build.py",
         "--",
         "build",
         "lake-execution-runtime-probe-build",
         f"-Doptimize={args.optimize}",
-        f"-Dstrip={str(args.optimize != 'debug').lower()}",
+        "-Dstrip=true",
+        *([] if args.local_inference else ["-Dlocal-inference=false"]),
         "-Dcpu=baseline",
         "-Dshared-image-operations=true",
         "-Dshared-lake-execution=true",
@@ -253,6 +261,14 @@ def main():
         "all",
         "-j1",
     ]
+
+
+def main():
+    args = parse_args()
+    args.report = args.report.resolve()
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    log = args.report.with_suffix(".log")
+    command = build_command(args)
     env = dict(
         os.environ,
         ANTFLY_LAKE_PROBE_ROWS=str(args.rows),
@@ -266,6 +282,7 @@ def main():
     report = {
         "format_version": 2,
         "optimize": args.optimize,
+        "local_inference": args.local_inference,
         "passed": False,
         "host": platform.platform(),
         "build_command": command,
