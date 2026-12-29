@@ -35013,7 +35013,9 @@ fn testNativeSubgroupLifecycleMode(directory_mode: HBCConfig.CentroidDirectoryMo
         try std.testing.expect(ann.profile.subgroup_leaves_scored > 0);
         try std.testing.expect(ann.profile.subgroup_vectors_skipped > 0);
         if (idx.nativeCertifiedSubgroupsEnabled()) {
-            if (config.quantization_bits == 4) try std.testing.expect(ann.profile.ex_refined_vectors > 0);
+            try std.testing.expectEqual(@as(u8, 4), idx.config.quantization_bits);
+            try std.testing.expect(ann.profile.ex_refined_vectors > 0);
+            try std.testing.expect(ann.profile.reranked_vectors >= 10);
             try std.testing.expect(ann.profile.traversal_bound_resolutions > 0);
             try std.testing.expect(ann.profile.traversal_bound_stops > 0);
             // Certificates, unlike hints, must preserve ordering and public
