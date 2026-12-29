@@ -83,6 +83,10 @@ pub fn requiredDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("../topology_protocol.zig");
     const manifest = decoderJson(bytes) orelse return protocol.current_version;
     const wire = @import("../schema_reader_wire.zig");
+    // The accepting catalog verifies a TEMP or UNLOGGED owner's physical
+    // pin even on the first preparation. Enroll before that preflight.
+    // A cohort can also carry a fenced command and replicated owners.
+    if (wire.requiresNativeOwnerPin(manifest)) return protocol.index_command_fence_version;
     // The assignment carries a ConsensusProof independently of the inner
     // schema receipt. Its decoder must cover both before adoption.
     if (wire.requiresQuePaxaSchemaReplay(manifest)) return protocol.consensus_proof_version;
@@ -5111,6 +5115,8 @@ test "schema validation publication partition manifests require the partition de
         .{ .manifest = "{\"begin\":{\"preparations\":[{\"completed\":{\"quepaxa\":{}}}]}}", .version = protocol.quepaxa_schema_replay_version, .activation = protocol.consensus_proof_version },
         .{ .manifest = "{\"begin\":{\"preparations\":[{\"completed\":{\"quepaxa\":{}},\"schema_validation_mldsa87\":\"signature\"}]}}", .version = protocol.schema_validation_pq_version, .activation = protocol.consensus_proof_version },
         .{ .manifest = "{\"begin\":{\"preparations\":[{\"completed\":{\"quepaxa\":null},\"schema_validation_mldsa87\":\"signature\"}]}}", .version = protocol.schema_validation_pq_version },
+        .{ .manifest = "{\"begin\":{\"preparations\":[{\"proof\":{\"native_p\\u0069n\":{}}},{\"completed\":{\"quepaxa\":{}}}],\"schema_command_fence\":{}}}", .version = protocol.index_command_fence_version },
+        .{ .manifest = "{\"begin\":{\"preparations\":[{\"proof\":{\"native_pin\":null}}],\"note\":\"native_pin\"}}", .version = protocol.schema_validation_publication_version },
     };
     for (fixtures) |fixture| {
         var frame: [512]u8 = @splat(0);
@@ -5125,4 +5131,5 @@ test "schema validation publication partition manifests require the partition de
     try std.testing.expectEqual(protocol.quepaxa_schema_prefix_version, requiredDecoderVersion("{\"ack\":{\"signed\":{\"raft\":{\"rooted\":{\"completed\":{\"que\\u0070axa\":{}}}}}}}"));
     try std.testing.expectEqual(protocol.schema_validation_publication_version, requiredDecoderVersion("{\"ack\":{\"annotation\":\"quepaxa\",\"completed\":{\"quepaxa\":null}}}"));
     try std.testing.expectEqual(protocol.consensus_proof_version, requiredDecoderVersion("{\"adopt_root\":{\"lineage\":{\"quepaxa_replay\":{}}}}"));
+    try std.testing.expectEqual(protocol.index_command_fence_version, requiredDecoderVersion("{\"ack\":{\"signed\":{\"native\":{\"proof\":{\"native_pin\":{}}}}}}"));
 }

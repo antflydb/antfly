@@ -13537,18 +13537,29 @@ pub const DataServer = struct {
 
     const SchemaRecoveryStage = enum(u8) { discovery, lookup, owner_state, replay, authority, witness, permission, action };
 
+    const SchemaNativeOwner = @import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor;
+
     const SchemaRecoveryJob = struct {
         stage: if (@import("builtin").is_test) SchemaRecoveryStage else void = if (@import("builtin").is_test) .discovery else {},
         server: *DataServer,
         group: u64,
         table: []u8,
         table_id: u64,
+        // A distributed TEMP or UNLOGGED relation has no consensus leader.
+        // Copy the generation, including session scope, out of the routing lease.
+        native_owner: ?SchemaNativeOwner = null,
         discovery: bool = false,
         continue_audit: bool = false,
         // Pointer-free, fixed-size proof facts only, never a request arena,
         // row snapshot or physical mutation ticket. The FIFO bounds retention.
         pending_adoption: ?@import("../metadata/schema_validation/root_epoch.zig").Request = null,
         pending_state: ?antfly.public_api.ProvisionedKernelOwnerSource.RootedSchemaOwnerState = null,
+
+        fn requireNativeImage(self: *const @This(), initialized: @import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding) !void {
+            const expected = self.native_owner orelse return error.SchemaValidationJobChanged;
+            if (initialized.table_id != self.table_id or !expected.eql(initialized.descriptor))
+                return error.SchemaValidationJobChanged;
+        }
     };
 
     /// Volatile scheduling hints only; native checkpoints and metadata are the
@@ -13654,8 +13665,8 @@ pub const DataServer = struct {
         if (server.background_jobs_shutdown.load(.acquire)) return;
         if (server.hotStandbyWriteGate()) |gate| try gate.check();
         // Queue admission is provisional. The publishing path checks the
-        // current Raft term or the committed QuePaxa assignment again.
-        if (!job.discovery and !server.mayScheduleSchemaRecovery(job.group)) {
+        // current term, committed assignment or initialized native image.
+        if (!job.discovery and !server.mayScheduleSchemaRecovery(job.group, job.native_owner)) {
             job.continue_audit = false;
             return;
         }
@@ -13775,7 +13786,12 @@ pub const DataServer = struct {
         return true;
     }
 
-    fn mayScheduleSchemaRecovery(self: *DataServer, group: u64) bool {
+    fn mayScheduleSchemaRecovery(self: *DataServer, group: u64, native: ?SchemaNativeOwner) bool {
+        if (native) |descriptor| {
+            const local = self.store_registration orelse
+                return self.data_raft == null and self.remote_metadata == null and self.api_server_cfg.deployment_mode == .standalone;
+            return descriptor.owner_node_id == local.node_id and descriptor.owner_store_id == local.store_id;
+        }
         if (self.quepaxa_shards) |host| switch (host.route(group)) {
             .mounted => return true,
             .unavailable => return false,
@@ -13864,7 +13880,8 @@ pub const DataServer = struct {
             const range_index = indexed.group_indexes.get(task.group_id) orelse continue;
             if (snapshot.ranges[range_index].table_id != physical_table) continue;
             const table_index = indexed.table_id_indexes.get(physical_table) orelse continue;
-            if (!self.mayScheduleSchemaRecovery(task.group_id)) continue;
+            const native = snapshot.tables[table_index].sql_persistence;
+            if (!self.mayScheduleSchemaRecovery(task.group_id, native)) continue;
             self.schema_recovery_pass_had_local_work = true;
             if (self.schema_recovery_queue.contains(task.group_id, physical_table)) continue;
             if (self.schema_recovery_queue.len == self.schema_recovery_queue.slots.len) {
@@ -13877,7 +13894,7 @@ pub const DataServer = struct {
             errdefer self.alloc.destroy(job);
             const name = try self.alloc.dupe(u8, snapshot.tables[table_index].name);
             errdefer self.alloc.free(name);
-            job.* = .{ .server = self, .group = task.group_id, .table = name, .table_id = physical_table };
+            job.* = .{ .server = self, .group = task.group_id, .table = name, .table_id = physical_table, .native_owner = native };
             const admitted = self.schema_recovery_queue.push(job);
             std.debug.assert(admitted);
         }
@@ -14034,7 +14051,8 @@ pub const DataServer = struct {
         // The retained owner binding selects the exact authority path. Native
         // and Raft scopes independently rejoin their live physical owner.
         const native = control.owner.binding.authority == .native;
-        if (native) try self.publishNativeOwnerGroup(group, table, context);
+        if (job.native_owner != null and !native) return error.SchemaValidationJobChanged;
+        if (native) try self.publishSchemaNativeOwner(job, context);
         if (discovered.state.header) |header| {
             const terminal = (header.phase == .released and control.head.phase == .releasing) or
                 (header.phase == .canceled and control.head.phase == .canceling);
@@ -14050,7 +14068,7 @@ pub const DataServer = struct {
                 // and report the fresh physical cut; never acknowledge serving
                 // readiness from the old registry entry or a cached snapshot.
                 discovered = try source.schemaOwnerStateAtRoot(group, table, context);
-                if (native) try self.publishNativeOwnerGroup(group, table, context);
+                if (native) try self.publishSchemaNativeOwner(job, context);
             }
         }
         var root = try local.storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
@@ -41452,14 +41470,24 @@ pub const DataServer = struct {
     }
 
     fn publishNativeOwnerGroup(self: *DataServer, group: u64, table: []const u8, context: antfly.public_api.operation.RequestContext) !void {
+        return self.publishNativeOwnerGroupChecked(group, table, context, null);
+    }
+
+    fn publishSchemaNativeOwner(self: *DataServer, job: *const SchemaRecoveryJob, context: antfly.public_api.operation.RequestContext) !void {
+        return self.publishNativeOwnerGroupChecked(job.group, job.table, context, job);
+    }
+
+    fn publishNativeOwnerGroupChecked(self: *DataServer, group: u64, table: []const u8, context: antfly.public_api.operation.RequestContext, schema: ?*const SchemaRecoveryJob) !void {
         var working = resource_manager_mod.BudgetedAllocator.initReclaiming(&self.provisioned_storage.resource_manager, .relational_preparation_working_set, self.alloc, 1);
         defer working.deinit();
         var arena = std.heap.ArenaAllocator.init(working.allocator());
         defer arena.deinit();
         const source = try self.ensureKernelOwnerSource();
         if (try source.nativeGroupProofAtRoot(arena.allocator(), group, table, context)) |proof| {
+            if (schema) |job| try job.requireNativeImage(proof.initialized);
             return self.publishRelationNativeOwnerGroup(arena.allocator(), source, proof, group, table, context);
         }
+        if (schema) |job| if (job.native_owner != null) return error.SchemaValidationJobChanged;
         const sink = self.native_owner_report orelse return;
         self.publishNativeOwnerGroupAlloc(arena.allocator(), sink, group, table, context) catch |err| {
             if (working.denied()) return error.ResourceBudgetExceeded;
@@ -65406,6 +65434,39 @@ fn consumerTests() type {
                 try std.testing.expect(receipt.schema_validation_mldsa87 == null);
             }
             try std.testing.expectEqual(@as(usize, 5), provider.calls);
+        }
+
+        test "data runtime schema recovery schedules only the assigned native store and rejects a returning generation" {
+            var server: DataServer = undefined;
+            server.store_registration = .{ .node_id = 4, .store_id = 8 };
+            const native: DataServer.SchemaNativeOwner = .{ .kind = .unlogged, .owner_node_id = 4, .owner_store_id = 8, .generation_instance = @splat(1), .data_generation = 1 };
+            const job: DataServer.SchemaRecoveryJob = .{ .server = &server, .group = 7, .table = &.{}, .table_id = 9, .native_owner = native };
+            try std.testing.expect(server.mayScheduleSchemaRecovery(job.group, job.native_owner));
+            var binding: @import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding = .{
+                .descriptor = native,
+                .table_id = 9,
+                .shard_id = 7,
+                .range_id = 7,
+                .native_instance = @splat(2),
+                .physical_root_incarnation = 3,
+                .schema_version = 1,
+                .schema_digest = @splat(4),
+                .catalog_generation = 1,
+                .catalog_fingerprint = @splat(5),
+            };
+            try job.requireNativeImage(binding);
+            binding.descriptor.owner_node_id = 5;
+            try std.testing.expect(!server.mayScheduleSchemaRecovery(job.group, binding.descriptor));
+            binding.descriptor.owner_node_id = 4;
+            binding.descriptor.owner_store_id = 10;
+            try std.testing.expect(!server.mayScheduleSchemaRecovery(job.group, binding.descriptor));
+            binding.descriptor = native;
+            binding.descriptor.data_generation += 1;
+            try std.testing.expect(server.mayScheduleSchemaRecovery(job.group, binding.descriptor));
+            try std.testing.expectError(error.SchemaValidationJobChanged, job.requireNativeImage(binding));
+            binding.descriptor = native;
+            binding.table_id += 1;
+            try std.testing.expectError(error.SchemaValidationJobChanged, job.requireNativeImage(binding));
         }
 
         test "data runtime schema recovery discovers sparse work without opening ten thousand idle owners" {

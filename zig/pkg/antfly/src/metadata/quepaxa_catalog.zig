@@ -51,12 +51,13 @@ pub fn isRelationalIndexDelivery(command: storage.TransitionCommand) bool {
     };
 }
 
-/// Only a scoped admission, proof or retirement may use the higher decoder. Activation does
-/// not change the general SQL or restore command ceiling.
+/// Only a scoped admission, proof or retirement may use the higher decoder.
+/// Inspect the schema manifest separately from the raw owner input bytes.
 pub fn indexCommandFenceDecoder(command: storage.TransitionCommand) ?u16 {
     const wire = @import("schema_reader_wire.zig");
     const scoped = switch (command) {
         .begin_relational_index_publication => |bytes| wire.requiresScopedIndexAdmission(bytes),
+        .apply_schema_validation => |bytes| if (@import("schema_validation/ledger.zig").decoderJson(bytes)) |manifest| wire.requiresNativeOwnerPin(manifest) else false,
         .ack_relational_index_publication => |bytes| wire.indexOwnerAckDecoderVersion(bytes) == topology_protocol.index_command_fence_version,
         .accept_relational_index_delivery, .complete_relational_index_source => |bytes| wire.indexDeliveryDecoderVersion(bytes) == topology_protocol.index_command_fence_version,
         .apply_system_catalog => |bytes| wire.requiresIndexRetirement(bytes),
@@ -311,10 +312,12 @@ test "QuePaxa scoped index admission has a dedicated catalog decoder" {
     for ([_]storage.TransitionCommand{
         .{ .begin_relational_index_publication = "{\"plan\":{\"format_version\":1,\"before\":{\"sql_persistence\":{\"kind\":\"unlogged\"}}}}" },
         .{ .ack_relational_index_publication = pinned },
+        .{ .apply_schema_validation = pinned },
         .{ .accept_relational_index_delivery = pinned },
         .{ .complete_relational_index_source = pinned },
     }) |command| try std.testing.expectEqual(@as(?u16, version), indexCommandFenceDecoder(command));
     try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .ack_relational_index_publication = "{\"proof\":{\"native_pin\":null}}" }));
+    try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .apply_schema_validation = "{\"proof\":{\"native_pin\":null},\"annotation\":\"native_pin\"}" }));
     try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .begin_relational_index_publication = "{\"plan\":{\"format_version\":1}}" }));
     try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .apply_system_catalog = scoped }));
     try std.testing.expectEqual(@as(?u16, version), indexCommandFenceDecoder(.{ .apply_system_catalog = "{\"sql_relation\":{\"change\":{\"sql_index_retirement\":{}}}}" }));
@@ -1629,7 +1632,7 @@ pub fn Group(comptime Peer: type) type {
             }
             const index_wire = @import("schema_reader_wire.zig");
             const index_decoder: u16 = switch (command) {
-                .begin_relational_index_publication, .apply_system_catalog => indexCommandFenceDecoder(command) orelse 0,
+                .begin_relational_index_publication, .apply_schema_validation, .apply_system_catalog => indexCommandFenceDecoder(command) orelse 0,
                 .complete_relational_index_source, .accept_relational_index_delivery => |bytes| index_wire.indexDeliveryDecoderVersion(bytes),
                 .ack_relational_index_publication => |bytes| if (index_wire.indexOwnerAckDecoderVersion(bytes) > table_topology_version) index_wire.indexOwnerAckDecoderVersion(bytes) else 0,
                 else => 0,

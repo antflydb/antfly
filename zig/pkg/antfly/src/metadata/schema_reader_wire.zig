@@ -88,15 +88,21 @@ pub fn requiresHybridIndexDelivery(bytes: []const u8) bool {
     return requiresMarker(bytes, "@index-delivery");
 }
 
+/// Index and schema receipts share the initialized physical image proof.
+/// A standalone owner or a null pin does not require that decoder.
+pub fn requiresNativeOwnerPin(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_pin");
+}
+
 pub fn indexDeliveryDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("topology_protocol.zig");
-    if (requiresMarker(bytes, "native_pin")) return protocol.index_command_fence_version;
+    if (requiresNativeOwnerPin(bytes)) return protocol.index_command_fence_version;
     return if (requiresHybridIndexDelivery(bytes)) @import("hybrid_proof.zig").Policy.index_publication.version() else if (requiresQuePaxaIndexDelivery(bytes)) protocol.quepaxa_index_delivery_version else protocol.index_delivery_version;
 }
 
 pub fn indexOwnerAckDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("topology_protocol.zig");
-    if (requiresMarker(bytes, "native_pin")) return protocol.index_command_fence_version;
+    if (requiresNativeOwnerPin(bytes)) return protocol.index_command_fence_version;
     return if (requiresMarker(bytes, "@index-owner-ack")) @import("hybrid_proof.zig").Policy.index_publication.version() else if (requiresQuePaxaPrefix(bytes)) protocol.quepaxa_index_receipt_version else protocol.index_publication_head_version;
 }
 
