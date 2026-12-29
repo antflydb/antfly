@@ -49897,7 +49897,7 @@ bool antfly_metal_qkv_heads_available(antfly_metal_decode_runtime *runtime) {
 int antfly_metal_encode_qkv_heads(antfly_metal_decode_runtime *runtime,
     const antfly_metal_routed_buffer *io, size_t q_slot, size_t k_slot, uint32_t heads,
     uint32_t kv_heads, uint32_t width, uint32_t rotary_width, uint32_t position,
-    float theta, float freq_scale, float q_scale, float v_eps) {
+    float theta, float freq_scale, float q_scale, float v_eps, float qk_eps) {
     if (!antfly_metal_qkv_heads_available(runtime) ||
         !antfly_metal_qkv_heads_geometry_supported(heads, kv_heads, width, rotary_width) ||
         q_slot >= ANTFLY_METAL_RMS_NORM_SLOT_CAPACITY || k_slot >= ANTFLY_METAL_RMS_NORM_SLOT_CAPACITY ||
@@ -49911,8 +49911,8 @@ int antfly_metal_encode_qkv_heads(antfly_metal_decode_runtime *runtime,
     const size_t sizes[] = { qb, kb, kb, wb, wb, qb, kb, kb };
     const size_t align[] = { 4, 4, 4, 4, 4, 4, 4, 4 };
     antfly_metal_head_rms_rope_params params[] = {
-        { heads, width, rotary_width, position, theta, freq_scale, 0, q_scale, 0, heads, 0 },
-        { kv_heads, width, rotary_width, position, theta, freq_scale, 0, 1, 0, kv_heads, 0 },
+        { heads, width, rotary_width, position, theta, freq_scale, qk_eps, q_scale, 0, heads, 0 },
+        { kv_heads, width, rotary_width, position, theta, freq_scale, qk_eps, 1, 0, kv_heads, 0 },
         { kv_heads, width, 0, 0, 0, 0, v_eps, 1, 0, kv_heads, 0 },
     };
     // Each SIMD group owns one head. After the reduction each lane only reads and writes its own split pair.
@@ -52381,6 +52381,19 @@ int antfly_metal_decode_runtime_hold_q6_head_screen(antfly_metal_decode_runtime 
     return (int)screen->holds;
 }
 
+// Whether a greedy step over a Q6_K head of this shape is screened (the
+// head-screen policy allows the proxy and the kernels serve the shape), or
+// scores every row.
+bool antfly_metal_greedy_q6_screen_applies(antfly_metal_decode_runtime *runtime, size_t width, size_t vocab) {
+    if (runtime == NULL) return false;
+    const antfly_metal_q6_screen *screen = &runtime->q6_screen;
+    return antfly_metal_q6_screen_uses_proxy(screen) &&
+        (width == 1536 || width == 2560) && vocab == 262144 &&
+        runtime->q6_k_reduce_pipeline != nil && runtime->q4_0_reduce_nr4_nsg4_pipeline != nil &&
+        screen->pack != nil && screen->seed != nil && screen->refine != nil &&
+        !antfly_metal_concurrent_planned_dispatch_enabled(runtime);
+}
+
 static int antfly_metal_encode_greedy_q6_projection(
     antfly_metal_decode_runtime *runtime, id<MTLCommandBuffer> command_buffer,
     id<MTLComputeCommandEncoder> encoder, const antfly_metal_quant_matmul_descriptor *descriptor,
@@ -52391,12 +52404,8 @@ static int antfly_metal_encode_greedy_q6_projection(
     id<MTLBuffer> proxy = screen->proxy;
     id<MTLBuffer> bounds = screen->bounds;
     id<MTLBuffer> limits = screen->limits;
-    if (!antfly_metal_q6_screen_uses_proxy(screen) ||
-        descriptor->format != ANTFLY_METAL_QUANT_FORMAT_Q6_K || descriptor->rows != 1 ||
-        (width != 1536 && width != 2560) || vocab != 262144 || suppress_count > UINT32_MAX ||
-        runtime->q6_k_reduce_pipeline == nil || runtime->q4_0_reduce_nr4_nsg4_pipeline == nil ||
-        screen->pack == nil || screen->seed == nil ||
-        screen->refine == nil || antfly_metal_concurrent_planned_dispatch_enabled(runtime))
+    if (descriptor->format != ANTFLY_METAL_QUANT_FORMAT_Q6_K || descriptor->rows != 1 ||
+        suppress_count > UINT32_MAX || !antfly_metal_greedy_q6_screen_applies(runtime, width, vocab))
         goto exhaustive;
 
     const size_t blocks = width / 256, source_bytes = vocab * blocks * 210;

@@ -3674,7 +3674,7 @@ pub fn qkvHeadsGeometrySupported(heads: usize, kv_heads: usize, width: usize, ro
     if (heads > std.math.maxInt(u32) or kv_heads > std.math.maxInt(u32) or width > std.math.maxInt(u32) or rotary_width > std.math.maxInt(u32)) return false;
     return @import("antfly_tile").qkv_heads.supported(@intCast(heads), @intCast(kv_heads), @intCast(width), @intCast(rotary_width));
 }
-extern fn antfly_metal_encode_qkv_heads(runtime: ?*RawMetalDecodeRuntime, io: [*]const HeadBufferView, q_slot: usize, k_slot: usize, heads: u32, kv_heads: u32, width: u32, rotary_width: u32, position: u32, theta: f32, freq_scale: f32, q_scale: f32, v_eps: f32) c_int;
+extern fn antfly_metal_encode_qkv_heads(runtime: ?*RawMetalDecodeRuntime, io: [*]const HeadBufferView, q_slot: usize, k_slot: usize, heads: u32, kv_heads: u32, width: u32, rotary_width: u32, position: u32, theta: f32, freq_scale: f32, q_scale: f32, v_eps: f32, qk_eps: f32) c_int;
 
 pub fn antflyQkvHeadsAvailable(self: anytype) bool {
     return antfly_metal_qkv_heads_available(self.raw_decode_runtime);
@@ -3689,7 +3689,10 @@ pub fn decoderRuntimeApplyQkvHeads(self: anytype, r: anytype) !?QkvHeadResult {
         if (!t.isDevice() or t.dtype != .f32 or t.elemCount() != bytes / @sizeOf(f32) or t.deviceByteLen() < bytes) return null;
     }
     var published = false;
-    var q = try r.q.retainedCopy();
+    // A caller may name a fresh Q output too (`q_dest`); without one the
+    // queries are normalized in place.
+    const q_dest: ?MetalTensor = if (comptime @hasField(@TypeOf(r), "q_dest")) r.q_dest else null;
+    var q = if (q_dest) |t| try t.retainedCopy() else try r.q.retainedCopy();
     defer if (!published) q.deinit();
     var k = if (r.k_dest) |t| try t.retainedCopy() else try r.k.retainedCopy();
     defer if (!published) k.deinit();
@@ -3698,11 +3701,12 @@ pub fn decoderRuntimeApplyQkvHeads(self: anytype, r: anytype) !?QkvHeadResult {
     for ([_]MetalTensor{ k, v }) |t| {
         if (!t.isDevice() or t.dtype != .f32 or t.elemCount() != kb / @sizeOf(f32)) return null;
     }
+    if (!q.isDevice() or q.dtype != .f32 or q.elemCount() != qb / @sizeOf(f32)) return null;
     var views: [6]HeadBufferView = undefined;
     for ([_]MetalTensor{ r.q, r.k, r.v, q, k, v }, &views) |t, *view| {
         view.* = .{ .handle = t.deviceHandle(), .offset = t.deviceByteOffset(), .bytes = t.deviceByteLen() };
     }
-    const rc = antfly_metal_encode_qkv_heads(runtime, &views, r.q_slot, r.k_slot, @intCast(r.heads), @intCast(r.kv_heads), @intCast(r.width), @intCast(r.rotary_width), @intCast(r.position), r.theta, r.freq_scale, r.q_scale, r.v_eps);
+    const rc = antfly_metal_encode_qkv_heads(runtime, &views, r.q_slot, r.k_slot, @intCast(r.heads), @intCast(r.kv_heads), @intCast(r.width), @intCast(r.rotary_width), @intCast(r.position), r.theta, r.freq_scale, r.q_scale, r.v_eps, if (comptime @hasField(@TypeOf(r), "qk_eps")) r.qk_eps else 0);
     if (rc == 1) return null;
     if (rc != 0) return error.MetalQkvHeadEncodeFailed;
     published = true;
@@ -20597,6 +20601,8 @@ pub extern fn antfly_metal_decode_runtime_argmax_into(
 /// One row through a prepared Q6_K linear slot as scores only a greedy
 /// argmax may read (the head screen's -INFINITY rows); -20 when the slot is
 /// not Q6_K.
+/// Whether a greedy step over a Q6_K head of this shape is screened.
+pub extern fn antfly_metal_greedy_q6_screen_applies(runtime: ?*RawMetalDecodeRuntime, width: usize, vocab: usize) bool;
 pub extern fn antfly_metal_decode_runtime_greedy_quant_linear_scores_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,

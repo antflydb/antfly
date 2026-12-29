@@ -458,6 +458,26 @@ pub const LinearTripleResult = struct {
     third: CT,
 };
 
+/// One token's attention inputs after their head norms: Q and K each
+/// `rope(rms_norm_heads(x, weight, eps))` (Q then times `q_scale`), V a bare
+/// per-head RMS norm. The three results are new tensors.
+pub const QkvHeadsNormRopeRequest = struct {
+    q: CT,
+    k: CT,
+    v: CT,
+    q_weight: CT,
+    k_weight: CT,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    eps: f32,
+    theta: f32,
+    freq_scale: f32,
+    position_offset: usize,
+    q_scale: f32,
+};
+
 pub const LinearNoBiasTripleResult = struct {
     first: CT,
     second: CT,
@@ -4222,6 +4242,8 @@ pub const ComputeBackend = struct {
         /// Y = rope(rms_norm_heads(input, weight, eps), ...), optionally scaled.
         /// Backends may fuse Gemma/Qwen Q/K head norm immediately followed by RoPE.
         rmsNormHeadsRope: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, rows: usize, total_dim: usize, head_dim: usize, rope_dim: usize, eps: f32, theta: f32, freq_scale: f32, position_offset: usize, seq_len: usize, consecutive_pairs: bool, scale: f32) anyerror!?CT = null,
+        /// One token's Q, K and V head norms in one entry (`QkvHeadsNormRopeRequest`).
+        rmsNormQkvHeadsRope: ?*const fn (ctx: *anyopaque, request: *const QkvHeadsNormRopeRequest) anyerror!?LinearNoBiasTripleResult = null,
 
         /// Applies three RMSNorm weights to the same input. Backends may share
         /// the denominator reduction used by parallel FFN/router branches.
@@ -7730,6 +7752,11 @@ pub const ComputeBackend = struct {
     pub fn rmsNormAddOutputScaleTensor(self: *const ComputeBackend, input: CT, weight: CT, residual: CT, scalar: CT, dim: usize, eps: f32) !?CT {
         const op = self.vtable.rmsNormAddOutputScaleTensor orelse return null;
         return op(self.ptr, input, weight, residual, scalar, dim, eps);
+    }
+
+    pub fn rmsNormQkvHeadsRope(self: *const ComputeBackend, request: *const QkvHeadsNormRopeRequest) !?LinearNoBiasTripleResult {
+        const op = self.vtable.rmsNormQkvHeadsRope orelse return null;
+        return op(self.ptr, request);
     }
 
     pub fn rmsNormHeadsRope(self: *const ComputeBackend, input: CT, weight: CT, rows: usize, total_dim: usize, head_dim: usize, rope_dim: usize, eps: f32, theta: f32, freq_scale: f32, position_offset: usize, seq_len: usize, consecutive_pairs: bool, scale: f32) !?CT {

@@ -27823,6 +27823,59 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(tensor);
     }
 
+    /// Q and K head norm + RoPE and V's bare head norm for one token in the
+    /// fused head kernel (`antfly_metal_encode_qkv_heads`), into new tensors.
+    /// Like `rmsNormHeadsRopeOp`, only inside a frame that asked for parallel
+    /// row kernels (a plan frame); declines geometries the kernel's
+    /// description does not serve.
+    fn rmsNormQkvHeadsRopeOp(ctx: *anyopaque, r: *const ops.QkvHeadsNormRopeRequest) anyerror!?ops.LinearNoBiasTripleResult {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (!self.frame_parallel_row_kernels or @import("../util/resident_experts.zig").scheduleOff("head_norm_rope_fusion")) return null;
+        if (!metal_runtime.qkvHeadsGeometrySupported(r.heads, r.kv_heads, r.head_dim, r.rope_dim)) return null;
+        if (!metal_runtime.antflyQkvHeadsAvailable(self.provider_impl)) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const q = denseDeviceF32(r.q) orelse return null;
+        const k = denseDeviceF32(r.k) orelse return null;
+        const v = denseDeviceF32(r.v) orelse return null;
+        if (q.elemCount() != r.heads * r.head_dim or k.elemCount() != r.kv_heads * r.head_dim or v.elemCount() != r.kv_heads * r.head_dim) return null;
+        if (bufElemCount(toBuf(r.q_weight)) != r.head_dim or bufElemCount(toBuf(r.k_weight)) != r.head_dim) return null;
+        const kept_q = try self.hostNormWeightDeviceCt(r.q_weight);
+        defer if (kept_q) |kept| freeOp(ctx, kept);
+        const kept_k = try self.hostNormWeightDeviceCt(r.k_weight);
+        defer if (kept_k) |kept| freeOp(ctx, kept);
+        const q_slot = (try self.ensureDynamicRmsNormSlot(kept_q orelse r.q_weight, r.head_dim)) orelse return null;
+        const k_slot = (try self.ensureDynamicRmsNormSlot(kept_k orelse r.k_weight, r.head_dim)) orelse return null;
+        const q_shape = [_]i32{ 1, std.math.cast(i32, r.heads * r.head_dim) orelse return null };
+        const kv_shape = [_]i32{ 1, std.math.cast(i32, r.kv_heads * r.head_dim) orelse return null };
+        var q_out = try MetalTensor.deviceAllocate(runtime, r.heads * r.head_dim * @sizeOf(f32), .private, &q_shape);
+        defer self.retireTemporaryWorkspaceValue(&q_out);
+        var k_out = try MetalTensor.deviceAllocate(runtime, r.kv_heads * r.head_dim * @sizeOf(f32), .private, &kv_shape);
+        defer self.retireTemporaryWorkspaceValue(&k_out);
+        var v_out = try MetalTensor.deviceAllocate(runtime, r.kv_heads * r.head_dim * @sizeOf(f32), .private, &kv_shape);
+        defer self.retireTemporaryWorkspaceValue(&v_out);
+        const result = (try metal_runtime.decoderRuntimeApplyQkvHeads(self.provider_impl, .{
+            .q = q,
+            .k = k,
+            .v = v,
+            .q_dest = @as(?MetalTensor, q_out),
+            .k_dest = @as(?MetalTensor, k_out),
+            .v_dest = @as(?MetalTensor, v_out),
+            .q_slot = q_slot,
+            .k_slot = k_slot,
+            .heads = r.heads,
+            .kv_heads = r.kv_heads,
+            .width = r.head_dim,
+            .rotary_width = r.rope_dim,
+            .position = r.position_offset,
+            .theta = r.theta,
+            .freq_scale = r.freq_scale,
+            .q_scale = r.q_scale,
+            .v_eps = r.eps,
+            .qk_eps = r.eps,
+        })) orelse return null;
+        return try self.takeTensorResults(ops.LinearNoBiasTripleResult, .{ .first = result.q, .second = result.k, .third = result.v });
+    }
+
     fn ropePerItemOp(
         ctx: *anyopaque,
         input: CT,
@@ -41921,6 +41974,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (rows != 1 or in_dim == 0 or out_dim == 0) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        // Where every row would be scored anyway, the plain linear's own
+        // kernel choice stays (it is the faster exhaustive projection).
+        if (!metal_runtime.antfly_metal_greedy_q6_screen_applies(runtime, in_dim, out_dim)) return null;
         const weight_buf = toBuf(weight);
         if ((weight_buf.quantized_storage orelse weight_buf.runtime_quantized_storage) == null) return null;
         const x = denseDeviceF32(input) orelse return null;
@@ -43792,6 +43848,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.modelConstant = modelConstantOp;
         vt.linearPackedNamed = audioTapeLinearPackedNamed;
         vt.rmsNormHeadsRope = rmsNormHeadsRopeOp;
+        vt.rmsNormQkvHeadsRope = rmsNormQkvHeadsRopeOp;
         vt.rope = ropeOp;
         vt.mrope = mropeOp;
         vt.mrope_strided_prefix = true;

@@ -8450,10 +8450,54 @@ fn decoderBlockImpl(
 
     // Gemma 4: apply bare RMS normalization to V (no weight, matching HF v_norm with_scale=False).
     // Use all-ones weight since bare RMS norm is rmsNorm(x, ones, dim, eps).
+    // One token's Q and K head norms + RoPE and V's bare norm, as one entry
+    // where the backend has it (Metal's fused head kernel in a plan frame).
+    var fused_qkv_q: ?CT = null;
+    var fused_qkv_k: ?CT = null;
     const V_normed = blk: {
         if (paged_heads != null or config.global_head_dim == 0 or shares_kv) break :blk V;
         defer if (!v_omitted) freeTensorWithCleanup(cb, V, raw_overrides.cleanup);
         const v_dim: usize = head_dim;
+        if (!v_omitted and total == 1 and batch == 1 and trace_sink == null and cb.vtable.rmsNormQkvHeadsRope != null and
+            config.family == .gemma and config.position_encoding == .rope and config.rope_layout != .consecutive_pairs and
+            !(decode_context != null and decode_context.?.plain_kv_batch != null) and !projected.prepared_rope)
+        qkv: {
+            const q_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.q_norm.weight", .{layer}) catch return error.NameTooLong;
+            const q_base = getModelWeight(cb, config, q_name) catch |err| switch (err) {
+                error.MissingWeight, error.WeightNotFound => break :qkv,
+                else => return err,
+            };
+            defer cb.free(q_base);
+            const q_w = try adjustDecoderNormWeight(cb, allocator, config, q_base, head_dim, .query);
+            defer if (q_w != q_base) cb.free(q_w);
+            const k_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.k_norm.weight", .{layer}) catch return error.NameTooLong;
+            const k_base = getModelWeight(cb, config, k_name) catch |err| switch (err) {
+                error.MissingWeight, error.WeightNotFound => break :qkv,
+                else => return err,
+            };
+            defer cb.free(k_base);
+            const k_w = try adjustDecoderNormWeight(cb, allocator, config, k_base, head_dim, .key);
+            defer if (k_w != k_base) cb.free(k_w);
+            const fused = (try cb.rmsNormQkvHeadsRope(&.{
+                .q = Q,
+                .k = K,
+                .v = V,
+                .q_weight = q_w,
+                .k_weight = k_w,
+                .heads = num_heads,
+                .kv_heads = num_kv_heads,
+                .head_dim = head_dim,
+                .rope_dim = config.layerRopeActiveDim(layer),
+                .eps = config.norm_eps,
+                .theta = config.layerRopeEffectiveTheta(layer),
+                .freq_scale = config.rope_freq_scale,
+                .position_offset = positionOffset(seq_len, total, decode_context),
+                .q_scale = if (config.global_head_dim != 0) @sqrt(@as(f32, @floatFromInt(head_dim))) else 1.0,
+            })) orelse break :qkv;
+            fused_qkv_q = fused.first;
+            fused_qkv_k = fused.second;
+            break :blk fused.third;
+        }
         if (try cb.reshape2d(V, total * num_kv_heads, v_dim)) |reshaped| {
             defer freeTensorWithCleanup(cb, reshaped, raw_overrides.cleanup);
             if (try cb.rmsNormBare(reshaped, v_dim, config.norm_eps)) |normed_flat| {
@@ -8494,9 +8538,9 @@ fn decoderBlockImpl(
     try maybeCaptureActivationTrace(trace_sink, cb, allocator, "k_raw", layer, K, num_kv_heads * head_dim);
     try maybeCaptureActivationTrace(trace_sink, cb, allocator, "v_norm", layer, V_normed, num_kv_heads * head_dim);
 
-    var qk_already_roped = paged_heads != null or projected.prepared_rope;
-    var fused_q_rope: ?CT = null;
-    var fused_k_rope: ?CT = null;
+    var qk_already_roped = paged_heads != null or projected.prepared_rope or fused_qkv_q != null;
+    var fused_q_rope: ?CT = fused_qkv_q;
+    var fused_k_rope: ?CT = fused_qkv_k;
     // A layer that reads its keys from a donor layer (Gemma 4's shared-KV
     // layers, and an assistant's layers reading the target's) normalizes,
     // rotates and scales only its queries, in the fused kernel. Without it
@@ -8509,7 +8553,7 @@ fn decoderBlockImpl(
     // rotates each row at its own position (`plainKvBatchAttention`); the
     // fused norm and RoPE take one offset from the decode context.
     const row_batched = decode_context != null and decode_context.?.plain_kv_batch != null;
-    if (paged_heads == null and !row_batched and (!shares_kv or fuse_queries_only) and config.family == .gemma and config.position_encoding == .rope and batch == 1) fused_blk: {
+    if (fused_qkv_q == null and paged_heads == null and !row_batched and (!shares_kv or fuse_queries_only) and config.family == .gemma and config.position_encoding == .rope and batch == 1) fused_blk: {
         const rope_dim = config.layerRopeActiveDim(layer);
         const rope_theta = config.layerRopeEffectiveTheta(layer);
         const offset = positionOffset(seq_len, total, decode_context);
