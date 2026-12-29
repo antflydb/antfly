@@ -4508,7 +4508,7 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         try std.testing.expect((try target.latestBatch(8181)) == null);
         request.replicated_leann = 0;
         bytes[bytes.len / 2] ^= 1;
-        try std.testing.expect(abi.antfly_storage_snapshot_prepare(&request, &rejected) != .ok);
+        try std.testing.expectEqual(abi.Status.invalid_encrypted_backup, abi.antfly_storage_snapshot_prepare(&request, &rejected));
         try std.testing.expect(rejected == null);
         try std.testing.expect((try target.latestBatch(8181)) == null);
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target_path, .{}));
