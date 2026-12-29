@@ -164,9 +164,9 @@ The same three-by-three fixture can launch dedicated server executables and
 use the focused CLI to enroll store roots. From the Zig directory:
 
 ```bash
-zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=metadata
-zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=data
-zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=cli
+zig build runtime-artifact -Dstrip=true -Dlocal-inference=false -Druntime-artifact-role=metadata
+zig build runtime-artifact -Dstrip=true -Dlocal-inference=false -Druntime-artifact-role=data
+zig build runtime-artifact -Dstrip=true -Dlocal-inference=false -Druntime-artifact-role=cli
 
 ANTFLY_E2E_QUEPAXA=1 \
   ANTFLY_E2E_METADATA_BIN=zig-out/bin/antfly-metadata \
@@ -508,7 +508,8 @@ root. The runner launches fresh Raft/Raft and QuePaxa/QuePaxa clusters for
 each scenario. Keep the selected executable unchanged throughout the run.
 
 ```bash
-(cd zig && python3 tools/run_bounded_zig_build.py -- build antfly -Dstrip=true)
+(cd zig && python3 tools/run_bounded_zig_build.py -- build antfly \
+  -Dstrip=true -Dlocal-inference=false)
 cd zig/e2e/antfly
 uv run --with PyYAML python replication_matrix.py \
   --binary ../../zig-out/bin/antfly --report ../../.zig-cache/replication-matrix.json

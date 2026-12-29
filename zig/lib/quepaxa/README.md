@@ -700,7 +700,7 @@ the archive and receiver spool. Check for the byte count in the test output.
 
 ```sh
 ANTFLY_TEST_QUEPAXA_MAX_SNAPSHOT=1 zig build antfly-data-runtime-test \
-  -Dstrip=true -Doptimize=Debug -Dtest-filter='QuePaxa streams and authenticates'
+  -Dstrip=true -Dlocal-inference=false -Doptimize=Debug -Dtest-filter='QuePaxa streams and authenticates'
 ```
 
 The [maintenance model](../../specs/tla/QuePaxaMaintenance.tla) explores

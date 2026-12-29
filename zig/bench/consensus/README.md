@@ -1271,7 +1271,7 @@ fresh cluster for independent writes, contended writes, concurrent catalog
 changes, metadata voter loss with one or four catalog clients, and data voter loss.
 
 ```sh
-zig build antfly -Doptimize=ReleaseFast -Dstrip=true
+zig build antfly -Doptimize=ReleaseFast -Dstrip=true -Dlocal-inference=false
 uv run --no-project --with psutil python bench/consensus/hosted_failover_comparison.py \
   zig-out/bin/antfly .zig-cache/paired-failover
 ```
@@ -2760,8 +2760,8 @@ Build both server roles from the release source and run the shared recovery
 suite from `zig/`. Use the Antfly CLI from the e2e setup.
 
 ```sh
-zig build runtime-artifact -Dstrip=true -Doptimize=ReleaseFast -Druntime-artifact-role=data
-zig build runtime-artifact -Dstrip=true -Doptimize=ReleaseFast -Druntime-artifact-role=metadata
+zig build runtime-artifact -Dstrip=true -Dlocal-inference=false -Doptimize=ReleaseFast -Druntime-artifact-role=data
+zig build runtime-artifact -Dstrip=true -Dlocal-inference=false -Doptimize=ReleaseFast -Druntime-artifact-role=metadata
 ANTFLY_E2E_QUEPAXA=1 \
   ANTFLY_E2E_METADATA_BIN="$PWD/zig-out/bin/antfly-metadata" \
   ANTFLY_E2E_DATA_BIN="$PWD/zig-out/bin/antfly-data" \
@@ -3255,9 +3255,9 @@ it enrolls each physical store root, binds its ML-DSA-87 verifier and checks
 both enrollment stages on the metadata voters.
 
 ```sh
-zig build antfly -Dstrip=true
-zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=metadata
-zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=data
+zig build antfly -Dstrip=true -Dlocal-inference=false
+zig build runtime-artifact -Dstrip=true -Dlocal-inference=false -Druntime-artifact-role=metadata
+zig build runtime-artifact -Dstrip=true -Dlocal-inference=false -Druntime-artifact-role=data
 TMPDIR="$PWD/.zig-cache/tmp" PYTHONDONTWRITEBYTECODE=1 \
   python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
   --data-binary zig-out/bin/antfly-data --quepaxa-data --voter-replacement
