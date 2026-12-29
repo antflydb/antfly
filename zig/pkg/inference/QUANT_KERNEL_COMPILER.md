@@ -53,9 +53,9 @@ The dispatch-facing API is still the existing graph planning contract:
 - `zig/lib/tile/src/quant_cuda_renderer.zig`: the typed CUDA renderer. Each
   artifact selects a validated `KernelLowering` and exact launch contract (grid
   mapping, output tile, threads, static/dynamic shared memory, and dimension
-  constraints). The Q4_0 MMV/MM/pair family shares one parameterized projection
-  skeleton; fixed fused-FFN bodies remain explicit specializations behind exact
-  640-thread/256-thread and model-dimension contracts.
+  constraints). The Q4_K small-batch and projection artifacts share one
+  parameterized lowering; the Q4_0 Q8_1 gated-down and LM-head argmax bodies
+  remain explicit specializations behind exact launch contracts.
 - `src/backends/metal_kernels.m`: native Metal runtime and provider lowering.
 
 Production Metal compiles the inline kernel copies embedded in
@@ -320,91 +320,31 @@ the manifest preserves that distinction. Runtime dispatch stays driver-only
 
 ## Current CUDA State
 
-The current checked-in state has 5 promotion-evidenced generated CUDA
-artifacts, all Q4_0, measured on an NVIDIA L4 (driver 580.159.03, CUDA 13.2
-nvcc; evidence JSONs under `src/ops/cuda/generated/evidence/`). Their runtime
-routes remain explicit opt-ins pending model-level release evidence:
+The current checked-in state has one promotion-evidenced generated CUDA
+artifact, measured on an NVIDIA L4 (driver 580.159.03, CUDA 13.2 nvcc;
+evidence JSON under `src/ops/cuda/generated/evidence/`):
 
 | kernel | plan | handwritten baseline | measured speedup (geomean) |
 |---|---|---|---|
-| `antfly_q4_0_mmv_f32_v1` | `cuda/q4_0/rows_1/none/mmv` | `antfly_linear_q4_0_f32_tile4` | 1.18 (worst shape 1.02, LM head 1.30) |
-| `antfly_q4_0_mm_f32_v1` | `cuda/q4_0/rows_9_64/none/mm` | `antfly_linear_q4_0_f32` | 5.91 eligible-shape geomean (worst 2.62; 0.75 at in_dim=256 is excluded) |
-| `antfly_q4_0_pair_mmv_f32_v1` | `cuda/q4_0/rows_1/pair/mmv` | `antfly_linear_q4_0_pair_nobias_f32_tile4_w4` | 1.29 |
-| `antfly_q4_0_pair_activation_q8_1_mmv_v1` | `cuda/q4_0/rows_1/pair_activation/mmv` | `antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn` | 1.28 |
-| `antfly_q4_0_down_q8_1_mmv_v1` | `cuda/q4_0/rows_1/gated_down/mmv` | `antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down` | 1.31 |
+| `antfly_q4_0_down_q8_1_mmv_v1` | `cuda/q4_0/rows_1/gated_down/mmv` | `antfly_linear_q4_0_q8_1_f32_row_w8` | pending remeasurement |
 
-The `pair_activation` and `gated_down` epilogues describe the tuned Gemma4
-E4B decode FFN contract (q8_1-quantized activations via DP4A; `pair_activation`
-also fuses the activation multiply and q8_1 output requantization; both are
-hardcoded to the 2560/10240 E4B dims and CUDA-only). Their win over the tuned
-handwritten kernels comes from fetching q4_0 weight words as aligned u16 pairs
-instead of four single-byte loads. They dispatch inside the existing opt-in
-`ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE` path and also
-require their own `ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR_Q8=1` or
-`..._DOWN_Q8=1` opt-in.
-Measured e2e on the tuned E4B QAT llama.cpp pair harness: about -2.1% Antfly
-E2E median and +3% decode from the pair kernel (the down kernel's increment is
-below the harness noise floor); the paired margin vs llama.cpp roughly halved.
-The `pair_activation` output comparison is quantization-aware: the harness
-bounds the dequantized output diff by the global amax quantization step, which
-is looser than the manifest's `correctness_tolerance_abs` field (that field
-applies to the f32-output targets).
+The checked-in evidence was measured against the removed
+`antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down` leaf. The catalog baseline is
+now the production rows=1 Q4_0 x Q8_1 leaf, and
+`bench-cuda --quant-compiler-q4-0-down-q8-ptx` compares against it and reports
+`bit_identical`. The kernel has no dispatch caller: its only caller was the
+removed Q8_1 gate-up precompute FFN. It stays in the catalog, `bench-cuda` and
+the CUDA kernel JIT (its only route kind) until that measurement decides
+whether it is promoted or deleted. The `gated_down` epilogue consumes a
+q8_1-quantized activation via DP4A and fetches q4_0 weight words as aligned u16
+pairs instead of four single-byte loads.
 
-Speedups are geomeans across the Gemma4 E2B QAT dispatch shapes recorded in the
-bench targets (`bench-cuda --quant-compiler-q4-0-{mmv,mm,pair}-ptx`), with
-CPU-reference and baseline-output max-abs-diff at or below 3e-6. The mm
-evidence also records a losing shape: `in_dim=256` (E2B PLE projection) runs at
-about 0.75x the handwritten baseline, so the runtime route only claims rows
-9..64 shapes with `in_dim >= 512` (`cuda_q4_0_generated_mm_min_in_dim` in
-`cuda_compute.zig`); narrower shapes stay on the handwritten kernel. The mmv
-bench additionally cross-checks the Gemma4 LM-head shape (`1536 -> 262144`)
-generated-vs-baseline on device (the CPU reference is skipped above
-`quant_compiler_q4_0_max_reference_out_dim` because it dequantizes the full
-weight tensor to dense f32).
+The generated Q4_0 mmv, mm, pair and pair-activation programs and the E2B FFN
+candidates were removed because they were never default routes.
 
-End-to-end impact, Gemma4 E2B QAT (`--backend cuda`, 128 tokens, generated
-kernels explicitly enabled vs disabled, interleaved runs, bit-identical output):
-
-- prefill: 146-151 ms vs 200-201 ms (about -25%).
-- decode: 61.1/60.8 tok/s vs 59.6/59.5 tok/s (about +2.4%).
-- end-to-end total: 2241/2257 ms vs 2349/2353 ms (about -4.5%).
-- per-run generated launches: 16256 mmv + 92 mm + 4445 pair, zero fallbacks.
-
-Q4_K-only models are unaffected by construction (the promoted routes are keyed
-to Q4_0): clipclap embeddings are bit-identical with the kernels on/off (all
-quant matmuls ride the q4_k tensor-core route), and gliner2 passes the
-`scripts/gliner2/verify_gliner2_cuda.sh` native/CUDA parity gate with identical entity
-counts and warm extraction timing unchanged (12.0 vs 12.1 ms).
-
-Runtime dispatch for the five promoted CUDA routes is default-off. Their
-manifest records keep `production_enabled: true` for benchmark qualification,
-set `runtime_default_enabled: false`, and report the positive opt-in variable
-as `runtime_gate_env`. Enable only
-the route under evaluation with `ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MMV=1`,
-`..._MM=1`, `..._PAIR=1`, `..._PAIR_Q8=1`, or `..._DOWN_Q8=1`; target
-restrictions still apply. The corresponding per-kernel `DISABLE_` variables
-override those opt-ins. `ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0=1` is the master
-rollback and disables every generated Q4_0 route, including FFN candidates.
-The two `_Q8` kernels additionally require the opt-in
-`ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE` tuned path.
-Actual launch counts are reported by `generate --print-timing` as
-`cuda_q4_0_generated_counts:` with per-kernel hit/fallback counters (also in
-`--json-timing`); a fallback dispatches the handwritten baseline for that
-call.
-
-The Q4_0 `pair` epilogue (two no-bias projections sharing one input) is
-CUDA-only; Metal is carved out in `supportsEpilogueForBackend` and keeps its
-own Q4_0 small-batch route unchanged.
-
-Dispatch precedence note: when explicitly enabled, the rows==1 Q4_0 pair
-generated kernel runs ahead of the default-on handwritten
-`ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_TILE4_W4` path (that env defaults to true, so
-it is the production default rather than an opt-in experiment). To select the
-handwritten pair kernel during an opt-in A/B, set
-`ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_PAIR=1`. The plain
-`linearNoBias` route keeps the opposite order: the genuinely opt-in tile8 and
-tile4_w4 experiment envs (default off) still take precedence over the
-generated mmv kernel when explicitly enabled.
+The Q4_0 `pair` epilogue (two no-bias projections sharing one input) is carved
+out for Metal in `supportsEpilogueForBackend`; Metal keeps its own Q4_0
+small-batch route.
 
 Local reproduction note: the manifest-pinned commands build benchmark modules
 as fatbins containing `sm_75`, `sm_80`, `sm_89`, and `sm_90` cubins plus a
@@ -692,10 +632,10 @@ sweep → conformance → decode-runtime-gate → promote loop (with the existin
 machine-load-aware timing discipline) would make exploiting the new op-kinds
 cheap.
 
-**CUDA renderer (FIRST FAMILIES DONE).** The first six quant CUDA artifacts render
-from typed backend plans. Q4_0 MMV, 8-row MM, and paired MMV share one projection
-lowering; Q4_K small batch and the two fixed q8_1 FFN routes are tagged families
-with validated launch contracts. A seventh, operation-typed CUDA artifact covers
+**CUDA renderer (FIRST FAMILIES DONE).** The quant CUDA artifacts render from
+typed backend plans. Q4_K small batch and projection share one lowering; the
+Q4_0 Q8_1 gated-down route and the Q4_0/Q6_K Q8_1 LM-head argmax stage-1 kernels
+are tagged families with validated launch contracts. An operation-typed CUDA artifact covers
 the first GQA decode-attention specialization without placeholder quant route
 fields. Artifact manifest v4 serializes exact CUDA launch metadata, and checked-in
 `.cu` files are full-byte goldens. Remaining work is broader quant and attention
@@ -703,11 +643,9 @@ coverage, schedule variants/autotuning, and making the marker-delimited
 production CUDA region codegen-owned rather than separately deployed with strict
 fragment drift validation.
 
-The Q4_0 Q8_1 pair-activation and gated-down CUDA families now use runtime
-`rows`, `in_dim`, and `out_dim` launch parameters instead of Gemma E4B constants.
-They are therefore valid candidates for E2B and future compatible shapes, but
-shape generality is not promotion evidence: the E2B long-decode comparison
-currently keeps Q8_1 FFN precompute default-off. The generated online-softmax
+The Q4_0 Q8_1 gated-down CUDA family uses runtime `rows`, `in_dim`, and
+`out_dim` launch parameters instead of Gemma E4B constants. Shape generality is
+not promotion evidence. The generated online-softmax
 GQA decode route is independently gated and remains covered by exact-token and
 paired llama.cpp benchmarks. Continuous batching uses the same rule: all
 multi-row CUDA execution remains experimental until the long-run KV

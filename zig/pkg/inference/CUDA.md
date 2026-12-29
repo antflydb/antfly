@@ -2474,12 +2474,7 @@ CUDA-present tests:
 
 Gemma 4 CUDA decode can opt into the generated head-dimension-256 online
 softmax attention kernel with
-`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1`. The generated Q4_0
-Q8_1 pair/down FFN kernels accept runtime row, input, and output dimensions,
-but the fused Q8_1 precompute route remains experimental because its long-run
-E2B throughput gate is slower than the established FFN route. Enable it with
-`ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE=1`; force it
-off with `ANTFLY_INFERENCE_CUDA_DISABLE_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE=1`.
+`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1`.
 
 Server continuous batching is typed configuration and defaults off:
 
