@@ -12413,7 +12413,7 @@ pub const MetadataHttpService = struct {
                 const next = try plan.rebind(a, observations) orelse return false;
                 try self.checkpoint();
                 const bytes = try std.json.Stringify.valueAlloc(a, next, .{});
-                try self.submit(timelineCommand(next, .prepare, bytes));
+                try self.submit(.{ .prepare_statement_timeline = bytes });
                 const saved = try store.getStatementPreparationWithBudget(a, group, plan.table, .{ .deadline_ns = deadline, .cancellation = self.request.cancellation }) orelse return error.InvalidTableTransitionFence;
                 const accepted = try TimelineActivation.decode(a, TimelineActivation.Intent, saved);
                 if (!std.meta.eql(try accepted.digest(a), try next.digest(a))) return error.InvalidTableTransitionFence;

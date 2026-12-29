@@ -14,7 +14,7 @@ const relational_row_schema =
 ;
 
 fn advertiseStatementDecoder(cluster: *Cluster) void {
-    for (&cluster.peers) |*peer| CatalogProbe.decoder(peer, antfly.metadata.topology_protocol.quepaxa_statement_activation_version);
+    for (&cluster.peers) |*peer| CatalogProbe.decoder(peer, antfly.metadata.topology_protocol.statement_version);
 }
 
 fn proposeFirstDocumentUpsert(catalog: anytype, request_id: u128, table: antfly.metadata.TableRecord) !antfly.metadata.quepaxa_catalog.CommittedReceipt {
@@ -1667,7 +1667,7 @@ const CatalogProbe = struct {
 test "QuePaxa HTTP timeline enrollment needs every voter and a retry needs a live decoder quorum" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
-    const version = antfly.metadata.topology_protocol.quepaxa_statement_activation_version;
+    const version = antfly.metadata.topology_protocol.statement_version;
     const group = 41;
     const incarnation: antfly.metadata.MetadataClusterIncarnation = @splat('a');
     var cluster: Cluster = undefined;
@@ -2430,7 +2430,7 @@ test "QuePaxa HTTP mounted split requires distinct enrollment and recovers with 
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
     const Catalog = catalog.Group(fixture.Group);
-    const version = antfly.metadata.topology_protocol.quepaxa_mounted_split_version;
+    const version = antfly.metadata.topology_protocol.statement_version;
     const group = 55;
     var cluster: Cluster = undefined;
     try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
@@ -4530,7 +4530,7 @@ test "QuePaxa HTTP catalog voter requires its enrolled projection before mountin
         defer journal.close();
         var log = try genesis.openLog(a, &journal);
         defer log.deinit();
-        const peer_cfg: Peer.Config = .{ .key = @splat(71), .decoder_version = antfly.metadata.topology_protocol.quepaxa_statement_activation_version, .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 };
+        const peer_cfg: Peer.Config = .{ .key = @splat(71), .decoder_version = antfly.metadata.topology_protocol.statement_version, .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 };
         var voter: Voter = undefined;
         if (mode == .recover) {
             var other = try MetadataStore.init(a, .{ .root_dir = crossed });
