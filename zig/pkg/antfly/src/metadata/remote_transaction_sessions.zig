@@ -455,7 +455,24 @@ test "remote transaction sessions share commits and reject stale read cuts" {
         malformed: ?wire.ReadResult = null,
         reads: usize = 0,
         quorum_gets: usize = 0,
+        edit_opens: usize = 0,
+        last_edit_open: ?usize = null,
+        edit_continuations: usize = 0,
+        rejected_edits: usize = 0,
         const identity: wire.Identity = .{ .group = 7, .incarnation = @splat('a') };
+
+        fn raceLease(self: *@This(), a: A, key: []const u8) !void {
+            const other = self.competitor orelse return;
+            self.competitor = null;
+            var edit = try other.beginWrite();
+            errdefer edit.abort();
+            // Change the canonical bytes but retain the same tenure, as a
+            // renewal would. A stale edit must fail its compare.
+            const updated = try std.mem.concat(a, u8, &.{ try edit.get(key), " " });
+            defer a.free(updated);
+            try edit.put(key, updated);
+            try edit.commit();
+        }
 
         fn call(ptr: *anyopaque, a: A, request: Context, input: catalog.Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -494,28 +511,39 @@ test "remote transaction sessions share commits and reject stale read cuts" {
                             return std.json.Stringify.valueAlloc(a, wire.ReadResult{ .cut = lagging }, .{});
                         }
                     }
-                    if (self.competitor) |other| {
-                        if (query.selection == .get) {
-                            const key = try wire.decodeBytes(a, query.selection.get, 512);
+                    if (self.competitor != null and query.selection == .get) {
+                        const key = try wire.decodeBytes(a, query.selection.get, 512);
+                        defer a.free(key);
+                        if (std.mem.startsWith(u8, key, "\x00\x00__api_txn_session_leases__:"))
+                            try self.raceLease(a, key);
+                    }
+                    const response = read: {
+                        var txn = try self.store.beginRead();
+                        defer txn.abort();
+                        break :read try wire.read(a, &txn, identity, query);
+                    };
+                    errdefer a.free(response);
+                    if (query.selection == .open_keys) {
+                        for (query.selection.open_keys) |encoded| {
+                            const key = try wire.decodeBytes(a, encoded, 512);
                             defer a.free(key);
                             if (std.mem.startsWith(u8, key, "\x00\x00__api_txn_session_leases__:")) {
-                                self.competitor = null;
-                                var edit = try other.beginWrite();
-                                errdefer edit.abort();
-                                // Change the canonical bytes but retain the
-                                // same lease tenure, as a renewal would.
-                                const updated = try std.mem.concat(a, u8, &.{ try edit.get(key), " " });
-                                defer a.free(updated);
-                                try edit.put(key, updated);
-                                try edit.commit();
+                                self.edit_opens += 1;
+                                try self.raceLease(a, key);
+                                // The second gateway uses this same fixture.
+                                // Count continuations only once its nested
+                                // compare has finished and this read returns.
+                                self.last_edit_open = self.reads;
+                                break;
                             }
                         }
                     }
-                    var txn = try self.store.beginRead();
-                    defer txn.abort();
-                    return wire.read(a, &txn, identity, query);
+                    return response;
                 },
                 .transaction_session_compare => |compare_value| {
+                    const edit_open = self.last_edit_open;
+                    if (edit_open) |start| self.edit_continuations += self.reads - start;
+                    self.last_edit_open = null;
                     self.proposals += 1;
                     if (self.reject_compare_once) {
                         self.reject_compare_once = false;
@@ -531,6 +559,7 @@ test "remote transaction sessions share commits and reject stale read cuts" {
                         try txn.commit();
                         break :committed applied;
                     };
+                    if (edit_open != null and !matched) self.rejected_edits += 1;
                     if (self.lose_compare_reply_once) {
                         self.lose_compare_reply_once = false;
                         return error.MetadataMutationOutcomeUnknown;
@@ -626,9 +655,8 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     try std.testing.expect(!try presence.contains("another"));
     try std.testing.expectError(error.SessionLeaseLost, presence.contains("another-session"));
 
-    // A second gateway touches the lease after the first has read
-    // the session and before it reads the lease. Only the rebuilt edit may
-    // reach the compare endpoint. The SQL statement itself runs once.
+    // A second gateway can touch the lease between observing a session and
+    // publishing a change. Only the rebuilt edit may commit.
     var registry = sessions.SessionRegistry.initWithOptions(&first.durable, sessions.SessionLeaseStore.initFromDurable(&first.durable), 30 * std.time.ns_per_s, null, 8, null);
     defer registry.deinit(a);
     const id = sessions.newSessionTxnId(7);
@@ -753,10 +781,20 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     try std.testing.expectEqual(.repeatable_read, updated.state.metadata.isolation);
 
     const proposals = fixture.proposals;
+    const edit_opens = fixture.edit_opens;
+    const continuations = fixture.edit_continuations;
+    const rejected = fixture.rejected_edits;
     fixture.competitor = &second.store;
     _ = (try registry.stageValidated(a, guard, &.{ .tables = &.{} }, null)).?;
     try std.testing.expect(fixture.competitor == null);
-    try std.testing.expectEqual(proposals + 2, fixture.proposals);
+    // The competing renewal, rejected stale compare and rebuilt compare
+    // each reach the journal. Only the last compare may stage the edit.
+    try std.testing.expectEqual(proposals + 3, fixture.proposals);
+    try std.testing.expectEqual(rejected + 1, fixture.rejected_edits);
+    // Both attempts must fetch session, expiry, lease and generation at
+    // their own quorum cut without another RPC for each observed key.
+    try std.testing.expectEqual(edit_opens + 2, fixture.edit_opens);
+    try std.testing.expectEqual(continuations, fixture.edit_continuations);
 
     // The unscoped rollback must also tolerate a concurrent lease refresh
     // between its version read and its guarded deletion. Never adopt a new

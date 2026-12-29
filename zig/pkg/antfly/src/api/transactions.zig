@@ -1909,6 +1909,36 @@ pub const DurableSessionStore = struct {
         context: RoutingContext = .{},
     };
 
+    /// Fetch the known inputs of a versioned SQL edit at its opening quorum
+    /// cut. Every attempt opens a fresh cut, and putSessionAndExpiryTxn still
+    /// observes each key through the transaction before comparing it.
+    fn beginSessionEdit(self: *DurableSessionStore, store: *backend_erased.Store, key: []const u8, session: Session, options: SaveOptions) !backend_erased.WriteTxn {
+        if (self.routing_access == null or session.sql == null or options.expected == null)
+            return self.beginRoutingWrite(store, options.context);
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var buffer: [7][]const u8 = undefined;
+        var keys = std.ArrayList([]const u8).initBuffer(&buffer);
+        keys.appendAssumeCapacity(key);
+        const id = session.txn_id;
+        const old_touch = options.expected.?.touched;
+        keys.appendAssumeCapacity(try makeSessionExpiryKey(a, old_touch, id));
+        if (old_touch != session.last_touched_timestamp)
+            keys.appendAssumeCapacity(try makeSessionExpiryKey(a, session.last_touched_timestamp, id));
+        const guarded = options.guard != null and options.guard.?.tenure != null;
+        if (options.ttl_ns != null or guarded) keys.appendAssumeCapacity(try makeSessionLeaseKey(a, id));
+        if (guarded) keys.appendAssumeCapacity(try readerGenerationKey(a, id));
+        var execution: [96]u8 = undefined;
+        if (session.connection_id != null) {
+            keys.appendAssumeCapacity(try connectionExecutionKey(&execution, id));
+        } else if (authorizationProjectionEligible(session) and !sessionContainsNativePayload(session)) {
+            keys.appendAssumeCapacity(try authorizationProjectionKey(a, id));
+        }
+        if (sessionNeedsRecovery(session)) keys.appendAssumeCapacity(try makeSessionRecoveryKey(a, id));
+        return self.beginRoutingWriteForKeys(store, options.context, keys.items);
+    }
+
     fn saveRecord(self: *DurableSessionStore, session: Session, max_record_bytes: ?usize, options: SaveOptions) !void {
         const mutation = self.mutationMutex();
         while (!mutation.tryLock()) {
@@ -1949,7 +1979,7 @@ pub const DurableSessionStore = struct {
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
                     try options.context.ensureActive();
-                    var txn = try self.beginRoutingWrite(store, options.context);
+                    var txn = try self.beginSessionEdit(store, key, session, options);
                     const result: anyerror!bool = if (putSessionAndExpiryTxn(self, &txn, key, value, session, options)) true else |err| err;
                     if (result) |_| {
                         options.context.ensureActive() catch |err| {
