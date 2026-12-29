@@ -656,6 +656,22 @@ pub const BatchRequest = struct {
         return owner;
     }
 
+    /// Only an ordinary participant ACK can enter the local transaction
+    /// dispatcher without a route or an ordered apply receipt. A restore
+    /// uses its own descriptor and plan checks.
+    pub fn validateLocalParticipantAcknowledgement(self: @This()) !bool {
+        if (self.restore_staging_scope != null) return false;
+        switch (self.transaction orelse return false) {
+            .acknowledge => |ack| if (ack.external_decision_owner != null) return error.InvalidTxnRequest,
+            .acknowledge_many => |ack| if (ack.external_decision_owner != null or
+                ack.replication_source_ack != null or ack.dag_receipt_release != null or
+                ack.participants.len == 0 or ack.participants.len > 64) return error.InvalidTxnRequest,
+            else => return false,
+        }
+        if (!self.hasNoExternalControlEffects()) return error.InvalidTxnRequest;
+        return true;
+    }
+
     pub fn validateMergeCutoverReceipt(self: @This()) !bool {
         const checkpoint = self.merge_checkpoint orelse return false;
         if (checkpoint.kind != .qualify_cutover) return false;

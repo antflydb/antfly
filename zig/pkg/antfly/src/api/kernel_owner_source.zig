@@ -3149,6 +3149,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .concurrent_document_batches = concurrentDocumentBatches,
                 .foreground_document_batch = foregroundDocumentBatch,
                 .batch_group_local = batchGroupLocal,
+                .batch_group_local_with_cancellation = batchGroupLocalWithCancellation,
                 .batch_group_local_routed = batchGroupLocalRouted,
                 .replicated_batch_group_local = replicatedBatchGroupLocal,
                 .backup_table_group_local = backupTableGroupLocal,
@@ -14664,16 +14665,36 @@ pub const ProvisionedKernelOwnerSource = struct {
         table_name: []const u8,
         req: db_types.BatchRequest,
     ) !?void {
+        return batchGroupLocalWithCancellation(ptr, alloc, group_id, table_name, req, .none);
+    }
+
+    fn batchGroupLocalWithCancellation(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        req: db_types.BatchRequest,
+        cancellation: db_types.CancellationToken,
+    ) !?void {
+        try cancellation.check();
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
+        if (try req.validateLocalParticipantAcknowledgement()) {
+            // The document writer cannot execute transaction controls.
+            // Resolve the same owner as a typed ACK, including a retained
+            // participant, and recheck cancellation after acquiring it.
+            if (self.replication_write_gate) |gate| try gate.check();
+            try self.applyTransactionGroupLocalWithContext(alloc, group_id, table_name, req, .{ .cancellation = cancellation }, 0);
+            return {};
+        }
         if (req.sql_lock != null) {
             if (try self.applyNativeSqlLock(alloc, group_id, table_name, req)) return {};
         }
         if (req.restore_staging_scope) |scope| {
-            var descriptor = try self.resolveRestoreDescriptor(alloc, group_id, table_name, scope, req.restore_staging_plan_id, restoreDescriptorUseForBatch(req), .{});
+            var descriptor = try self.resolveRestoreDescriptor(alloc, group_id, table_name, scope, req.restore_staging_plan_id, restoreDescriptorUseForBatch(req), .{ .cancellation = cancellation });
             defer descriptor.deinit(alloc);
-            return self.batchGroupLocalWithDescriptor(alloc, group_id, table_name, req, descriptor.view());
+            return self.batchGroupLocalWithDescriptorAndControls(alloc, group_id, table_name, req, descriptor.view(), .{ .cancellation = cancellation });
         }
-        return self.batchGroupLocalWithDescriptor(alloc, group_id, table_name, req, null);
+        return self.batchGroupLocalWithDescriptorAndControls(alloc, group_id, table_name, req, null, .{ .cancellation = cancellation });
     }
 
     pub fn readArtifactUploadFormat(
@@ -14754,17 +14775,6 @@ pub const ProvisionedKernelOwnerSource = struct {
             .recovery = .join_write,
             .cancellation = cancellation,
         });
-    }
-
-    fn batchGroupLocalWithDescriptor(
-        self: *ProvisionedKernelOwnerSource,
-        alloc: std.mem.Allocator,
-        group_id: u64,
-        table_name: []const u8,
-        req: db_types.BatchRequest,
-        descriptor: ?descriptor_contract.Descriptor,
-    ) !?void {
-        return self.batchGroupLocalWithDescriptorAndControls(alloc, group_id, table_name, req, descriptor, .{});
     }
 
     fn batchGroupLocalWithDescriptorAndControls(
