@@ -10017,7 +10017,7 @@ fn validateDecisionRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchReq
     var empty_registry = @import("antfly_local_sources").common_provider_registry.Registry.init(a);
     defer empty_registry.deinit();
     const configs = registry orelse &empty_registry;
-    const raw = try std.json.parseFromSliceLeaky(std.json.Value, a, req.evaluation_json, .{});
+    const raw = try ant_json.parseFromSliceLeaky(ant_json.Value, a, req.evaluation_json, .{});
     const plan = try @import("antfly_local_sources").functions_expressions.Plan.parse(a, raw);
     if (plan.graph_query) |name| {
         var found = false;
@@ -14216,7 +14216,7 @@ fn retainedRecoveryIndexesJson(alloc: std.mem.Allocator, db: *db_mod.DB) ![]u8 {
     var root: std.json.Value = .{ .object = .{} };
     for (db.core.index_manager.dense_indexes.items) |entry| {
         if (!entry.leann_transient) continue;
-        var value = try std.json.parseFromSliceLeaky(std.json.Value, scratch, entry.config.config_json, .{});
+        var value = try ant_json.parseFromSliceLeaky(ant_json.Value, scratch, entry.config.config_json, .{});
         if (value != .object) return error.InvalidManagedEmbeddingIndex;
         try value.object.put(scratch, "type", .{ .string = "embeddings" });
         if (value.object.get("dims")) |dims| try value.object.put(scratch, "dimension", dims);
@@ -14346,7 +14346,7 @@ fn loadTableAggregationTextAnalysis(
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
 
-    var parsed_indexes = try std.json.parseFromSlice(std.json.Value, alloc, table.indexes_json, .{});
+    var parsed_indexes = try ant_json.parseFromSlice(ant_json.Value, alloc, table.indexes_json, .{});
     defer parsed_indexes.deinit();
     if (parsed_indexes.value != .object) return error.InvalidTableIndexMetadata;
     const indexes = parsed_indexes.value.object;
@@ -16245,7 +16245,7 @@ fn openCatalogAlgebraicPlannerIndex(
     const indexes_json = (try loadTableIndexesJson(alloc, catalog, table_name)) orelse return null;
     defer alloc.free(indexes_json);
     if (indexes_json.len == 0) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{}) catch return null;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, indexes_json, .{}) catch return null;
     defer parsed.deinit();
     const root = switch (parsed.value) {
         .object => |object| object,
@@ -16390,11 +16390,11 @@ fn queryNeedsDistributedTextStats(req: db_mod.types.SearchRequest) bool {
 fn withNativeCutEnvelope(a: std.mem.Allocator, req: db_mod.types.SearchRequest, owned: []u8) ![]u8 {
     const cut = req.native_query_cut orelse return owned;
     defer a.free(owned);
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, owned, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, a, owned, .{});
     defer parsed.deinit();
     const pa = parsed.arena.allocator();
     const encoded = try std.json.Stringify.valueAlloc(pa, cut.forDeadline(req.execution_deadline_ns), .{});
-    try parsed.value.object.put(pa, "_native_cut", try std.json.parseFromSliceLeaky(std.json.Value, pa, encoded, .{}));
+    try parsed.value.object.put(pa, "_native_cut", try ant_json.parseFromSliceLeaky(ant_json.Value, pa, encoded, .{}));
     return std.json.Stringify.valueAlloc(a, parsed.value, .{});
 }
 
@@ -18005,7 +18005,7 @@ fn textStatsRemote(
     defer if (bound) |bytes| alloc.free(bytes);
     const unbound_body = bound orelse input;
     const body = if (req.privacy_policy_version) |version| blk: {
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, unbound_body, .{});
+        var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, unbound_body, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return error.InvalidQueryRequest;
         try parsed.value.object.put(alloc, "_privacy_policy_version", .{ .string = if (std.mem.allEqual(u8, &version, 0)) "none" else &version });
@@ -19095,7 +19095,7 @@ fn consumerTests() type {
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.calls += 1;
-                    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, request.body, .{});
+                    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, request.body, .{});
                     defer parsed.deinit();
                     const envelope = parsed.value.object;
                     const query = (envelope.get("query_request") orelse parsed.value).object;
@@ -20747,7 +20747,7 @@ fn consumerTests() type {
             try http_client.TypedLookup.requireCanonical("{\"a\":null,\"b\":null}", &.{ "a", "b" });
             try std.testing.expectError(error.InvalidResponse, http_client.TypedLookup.requireCanonical("{\"a\":null}", &.{ "a", "a" }));
             try std.testing.expectError(error.InvalidResponse, http_client.TypedLookup.requireCanonical("{\"a\":null,\"b\":null}", &.{ "b", "a" }));
-            var references = try std.json.parseFromSlice(std.json.Value, alloc, "{\"a\":null,\"b\":0}", .{});
+            var references = try ant_json.parseFromSlice(ant_json.Value, alloc, "{\"a\":null,\"b\":0}", .{});
             defer references.deinit();
             try @import("sql/triggers/raw.zig").requireNullFieldReferences(references.value, &.{"a"});
             try std.testing.expectError(error.InvalidResponse, @import("sql/triggers/raw.zig").requireNullFieldReferences(references.value, &.{"b"}));
@@ -20900,7 +20900,7 @@ fn consumerTests() type {
                 calls: std.atomic.Value(usize) = .init(0),
                 fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, req.body, .{});
+                    var parsed = try ant_json.parseFromSlice(ant_json.Value, allocator, req.body, .{});
                     defer parsed.deinit();
                     const keys = parsed.value.object.get("native_doc_id_constraints").?.object.get("include_doc_ids").?.array.items;
                     try std.testing.expectEqual(@as(usize, 1), keys.len);
@@ -22775,14 +22775,14 @@ fn consumerTests() type {
             // Explicitly excluding the marker triggers one full-payload validation
             // lookup; the ancestor exclusion retains it and completes in one read.
             try std.testing.expectEqual(@as(usize, 3), source.calls);
-            var stored = try std.json.parseFromSlice(std.json.Value, alloc, result.hits[0].stored_data.?, .{});
+            var stored = try ant_json.parseFromSlice(ant_json.Value, alloc, result.hits[0].stored_data.?, .{});
             defer stored.deinit();
             try std.testing.expect(stored.value.object.get("text") == null);
             try std.testing.expectEqualStrings("current title", stored.value.object.get("title").?.string);
             try std.testing.expectEqualStrings("current secret", stored.value.object.get("secret").?.string);
             try std.testing.expect(stored.value.object.get(hierarchy_navigation_unit_fingerprint_field) == null);
 
-            var ancestor = try std.json.parseFromSlice(std.json.Value, alloc, result.hits[0].ancestor_unit_data.?, .{});
+            var ancestor = try ant_json.parseFromSlice(ant_json.Value, alloc, result.hits[0].ancestor_unit_data.?, .{});
             defer ancestor.deinit();
             try std.testing.expectEqualStrings("current text", ancestor.value.object.get("text").?.string);
             try std.testing.expectEqualStrings("current title", ancestor.value.object.get("title").?.string);
@@ -24952,7 +24952,7 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings("missing", graph_result.matches[0].null_aliases[0]);
             try std.testing.expectEqual(@as(usize, 1), graph_result.hits.len);
             try std.testing.expectEqualStrings("people", graph_result.hits[0].source_table.?);
-            var document = try std.json.parseFromSlice(std.json.Value, alloc, graph_result.hits[0].stored_data.?, .{});
+            var document = try ant_json.parseFromSlice(ant_json.Value, alloc, graph_result.hits[0].stored_data.?, .{});
             defer document.deinit();
             try std.testing.expectEqualStrings("Ada", document.value.object.get("title").?.string);
         }
@@ -25578,7 +25578,7 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     self.calls += 1;
                     try std.testing.expect(std.mem.endsWith(u8, req.uri, "/groups/7001/tables/docs/query"));
-                    var body = try std.json.parseFromSlice(std.json.Value, a, req.body, .{});
+                    var body = try ant_json.parseFromSlice(ant_json.Value, a, req.body, .{});
                     defer body.deinit();
                     try std.testing.expect(body.value.object.get("pruner") == null);
                     try std.testing.expect(body.value.object.get("_native_cut") != null);
@@ -25639,7 +25639,7 @@ fn consumerTests() type {
                 var response = (try hosted.source().query(alloc, "docs", request, .read_index)).?;
                 defer response.deinit(alloc);
                 try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-                var parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.json, .{});
+                var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, response.json, .{});
                 defer parsed.deinit();
                 const wire = parsed.value.object.get("responses").?.array.items[0].object;
                 try std.testing.expectEqual(@as(i64, 2), wire.get("profile").?.object.get("shards").?.object.get("total").?.integer);
@@ -27962,7 +27962,7 @@ fn consumerTests() type {
                 try std.testing.expect(vector == null);
                 const body = try encodeQueryRequest(alloc, req);
                 defer alloc.free(body);
-                var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+                var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, body, .{});
                 defer parsed.deinit();
                 try std.testing.expect(parsed.value.object.contains(key));
                 try std.testing.expect(parsed.value.object.contains("embeddings"));
@@ -32486,7 +32486,7 @@ fn implementationTests() type {
             }.generation };
             var response = (try ProvisionedTableReadSource.queryGroupLocalPhysical(&source, alloc, 7001, "docs", .{ .limit = 1 }, .stale)).?;
             defer response.deinit(alloc);
-            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.json, .{});
+            var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, response.json, .{});
             defer parsed.deinit();
             try std.testing.expectEqual(@as(i64, 7), parsed.value.object.get("responses").?.array.items[0].object.get("took").?.integer);
             try std.testing.expectEqual(resident.leases, resident.releases);
@@ -36593,11 +36593,11 @@ fn implementationTests() type {
             var catalog_arena = std.heap.ArenaAllocator.init(alloc);
             defer catalog_arena.deinit();
             const catalog_alloc = catalog_arena.allocator();
-            var admitted_root = try std.json.parseFromSliceLeaky(std.json.Value, catalog_alloc, indexes, .{});
+            var admitted_root = try ant_json.parseFromSliceLeaky(ant_json.Value, catalog_alloc, indexes, .{});
             const original_config = admitted_root.object.get("semantic").?;
             const admitted_config = (try managed_embedder.normalizeEmbeddingsIndexDimensionJsonForCatalogWithOptions(alloc, "semantic", original_config, admitted_root, .{ .antfly_provider = provider, .io = runtime.ptr().io() })) orelse return error.TestUnexpectedResult;
             defer alloc.free(admitted_config);
-            try admitted_root.object.put(catalog_alloc, "semantic", try std.json.parseFromSliceLeaky(std.json.Value, catalog_alloc, admitted_config, .{}));
+            try admitted_root.object.put(catalog_alloc, "semantic", try ant_json.parseFromSliceLeaky(ant_json.Value, catalog_alloc, admitted_config, .{}));
             const admitted_indexes = try std.json.Stringify.valueAlloc(alloc, admitted_root, .{});
             defer alloc.free(admitted_indexes);
             {
@@ -36606,10 +36606,10 @@ fn implementationTests() type {
                 defer writer.close();
                 _ = try metadata_table_provisioner.reconcileDbIndexesWithOptions(alloc, &writer, admitted_indexes, .{ .drain_resolver_backfill = false, .embedding_options = .{ .antfly_provider = provider, .io = runtime.ptr().io() } });
                 const pinned_config = writer.core.index_manager.denseIndex("semantic").?.config.config_json;
-                var admitted = try std.json.parseFromSlice(std.json.Value, alloc, pinned_config, .{});
+                var admitted = try ant_json.parseFromSlice(ant_json.Value, alloc, pinned_config, .{});
                 defer admitted.deinit();
                 const producer_json = admitted.value.object.get("semantic_producer").?.string;
-                var producer_identity = try std.json.parseFromSlice(std.json.Value, alloc, producer_json, .{});
+                var producer_identity = try ant_json.parseFromSlice(ant_json.Value, alloc, producer_json, .{});
                 defer producer_identity.deinit();
                 try std.testing.expectEqualStrings("antfly:embedded", producer_identity.value.object.get("endpoint").?.string);
                 var writes: [300]db_mod.types.BatchWrite = undefined;
@@ -37519,7 +37519,7 @@ fn implementationTests() type {
             try std.testing.expectEqual(db_mod.OpenMode.query_readonly, db_lease.db.open_mode);
             const raw = (try db_lease.db.get(alloc, "doc:a")) orelse return error.TestExpectedDocument;
             defer alloc.free(raw);
-            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+            var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, raw, .{});
             defer parsed.deinit();
             try std.testing.expectEqualStrings("hello", parsed.value.object.get("body").?.string);
             if (parsed.value.object.get("_artifacts")) |artifacts| {
@@ -39206,7 +39206,7 @@ fn jsonValueContainsString(value: std.json.Value, expected: []const u8) bool {
 }
 
 fn expectJsonStringPresence(alloc: std.mem.Allocator, actual_json: []const u8, expected: []const u8, present: bool) !void {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, actual_json, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, actual_json, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(present, jsonValueContainsString(parsed.value, expected));
 }

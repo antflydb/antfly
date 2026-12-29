@@ -7,6 +7,16 @@
   "paths": {},
   "components": {
     "schemas": {
+      "SharedFields": {
+        "type": "object",
+        "properties": {
+          "toolUseId": {"type": "string"},
+          "error": {"type": "string"},
+          "task-count": {"type": "integer"},
+          "values": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["toolUseId", "values"]
+      },
       "RequiredFields": {
         "type": "object",
         "properties": {

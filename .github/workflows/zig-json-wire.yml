@@ -1,0 +1,47 @@
+name: Zig JSON wire measurements
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/zig-json-wire.yml'
+      - 'zig/json_wire.build.zig'
+      - 'zig/lib/json/bench/wire.zig'
+      - 'zig/lib/openapi/src/object_writer.zig.txt'
+      - 'zig/tools/measure_json_wire.py'
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Git commit for the reference generated writers
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '2' }}
+      - uses: ./.github/actions/load-toolchain-policy
+        id: toolchain
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          nix_path: nixpkgs=https://github.com/NixOS/nixpkgs/archive/${{ steps.toolchain.outputs.zig_nixpkgs_revision }}.tar.gz
+      - name: Install pinned Zig
+        env:
+          ZIG_NIX_ATTRIBUTE: ${{ steps.toolchain.outputs.zig_nix_attribute }}
+          ZIG_VERSION: ${{ steps.toolchain.outputs.zig_version }}
+        run: |
+          zig_path="$(nix-build '<nixpkgs>' -A "$ZIG_NIX_ATTRIBUTE" --no-out-link)"
+          test "$("$zig_path/bin/zig" version)" = "$ZIG_VERSION"
+          echo "$zig_path/bin" >> "$GITHUB_PATH"
+      - name: Measure isolated JSON units
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || inputs.baseline }}
+        run: |
+          python3 zig/tools/measure_json_wire.py "$BASE" --rounds 7 | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash

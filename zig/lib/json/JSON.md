@@ -104,13 +104,12 @@ Rules:
 - explicit `.simd` and large-slice `.auto` use the partial SIMD backend
 - typed objects containing dynamic `Value` fields reuse the outer structural
   index and quote cursor. The dynamic parser consumes exactly one field
-- automatic parsing with `ignore_unknown_fields` uses the scanner for escaped
-  inputs and explicit value-length limits. Plain inputs can use SIMD
+- automatic parsing with `ignore_unknown_fields` validates skipped escapes
+  and decoded names on SIMD. Explicit value-length limits retain the scanner
 - the SIMD path validates non-ASCII input as UTF-8 and uses the standard
   scanner at 128 levels of nesting to bound recursive parser stack use
-- auto typed selection stays on `stdlib` for types that contain custom
-  `jsonParse` subtrees, because the benchmarked partial SIMD path is slower
-  there
+- a `jsonParseFromSliceLeaky` hook can consume one indexed subtree. Opaque
+  scanner-only hooks retain the standard path where detected
 - when the custom backend cannot yet cover a case, it falls back internally to
   `std.json` rather than changing the external API
 
@@ -174,8 +173,7 @@ The first `zig build json-bench && ./zig-out/bin/json_bench` run on local
 - escaped-string-heavy payloads improved from near parity to a modest win on
   the auto backend, but string decoding is still an obvious remaining
   bottleneck
-- typed payloads that contain custom `jsonParse` subtrees should stay on
-  stdlib in auto mode; explicit `.simd` remains available but is slower there
+- the original custom hook benchmark used scanner-only `jsonParse` subtrees
 - ignored-unknown typed payloads regress on explicit `.simd` for both plain
   and escape-heavy inputs, pointing more at composite traversal/skip overhead
   than at escape decoding alone
@@ -186,3 +184,49 @@ The first `zig build json-bench && ./zig-out/bin/json_bench` run on local
 
 That is enough signal to justify the current architecture; further parser work
 should be driven by benchmark deltas rather than only by API coverage.
+
+## Measuring JSON changes without the server
+
+From `zig/`, use a Git commit containing the reference admin OpenAPI types.
+For a quick serialization check or the complete matrix, run
+
+```sh
+python3 tools/measure_json_wire.py origin/main --mode debug --operation write
+python3 tools/measure_json_wire.py origin/main --rounds 7
+```
+
+The standalone build needs only Zig and Python. Use the pinned Nix Zig on
+Linux. The **Zig JSON wire measurements** workflow runs on changes to the
+probe and writer template. It can also be dispatched with a baseline SHA.
+
+Each JSON line compares a reference executable with the working tree in
+one mode and direction. Both compile with `-Dstrip=true`. The reader
+compares `std.json` on the reference types with automatic `antfly-json`
+selection. The writer compares generated serializers via the same
+`std.json.Stringify` API. Use wire-compatible fixtures on both revisions.
+Reader fixtures check decoded fields before timing. Writer timings include
+allocation, hashing the bytes and freeing them. A checksum mismatch fails
+the run. Lower median nanoseconds per operation means higher throughput.
+
+The first build uses an empty local cache with the global toolchain cache
+retained. The second forces recompilation by editing an options module
+with warm dependencies. This measures a one-shot rebuild, distinct from
+incremental watch mode. Each entry reports wrapper wall time, compiler
+duration and compiler peak RSS. The probes share `zig-out/bin/json-wire`,
+so run comparisons serially. The driver removes isolated caches on exit.
+
+These sizes include the benchmark driver and any standard library paths
+linked into that executable. They measure the marginal cost of using a
+backend in a small program. Avoid extrapolating them to server size or
+end-to-end HTTP latency.
+
+### Generated object writers
+
+The OpenAPI generator specializes simple objects with at least three
+fields and a strict optional property. It reuses the existing ordered
+field metadata to derive static offsets, prequoted ASCII keys and writer
+functions shared by field type. Nested values use the standard writer,
+including its escaping, number formatting and array handling. Required
+nullable properties retain explicit null. Strict optional nulls are
+omitted even if the writer would normally print them. Presence unions,
+composed schemas and names needing escaping keep their dedicated writers.

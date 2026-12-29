@@ -23056,7 +23056,7 @@ pub const ApiHttpServer = struct {
                     if (source.search.request.len == 0 or source.search.k != self.limit) continue;
                     const id = if (source.table_id.len == 0) self.owner_id else @import("context_host.zig").parseIdentity(source.table_id) orelse continue;
                     if (id != self.table_id) continue;
-                    const root = try std.json.parseFromSliceLeaky(std.json.Value, a, source.search.request, .{});
+                    const root = try ant_json.parseFromSliceLeaky(ant_json.Value, a, source.search.request, .{});
                     if (root != .object) continue;
                     const spec = root.object.get(@tagName(kind)) orelse continue;
                     if (spec != .object) continue;
@@ -23140,7 +23140,7 @@ pub const ApiHttpServer = struct {
                 if (digest != .string or store.parseRevision(digest.string) == null) return error.InvalidDependencyState;
                 const encoded = fields.get("frontier") orelse return error.InvalidDependencyState;
                 if (encoded != .string) return error.InvalidDependencyState;
-                const frontier = try std.json.parseFromSliceLeaky(std.json.Value, a, encoded.string, .{});
+                const frontier = try ant_json.parseFromSliceLeaky(ant_json.Value, a, encoded.string, .{});
                 if (frontier != .object) return error.InvalidDependencyState;
                 for (frontier.object.keys(), frontier.object.values()) |id, position| {
                     if (position != .string) return error.InvalidDependencyState;
@@ -23193,7 +23193,7 @@ pub const ApiHttpServer = struct {
             for (projection.names, evidence.manifests, values.object.values()) |name, encoded, value| {
                 try context.ensureActive();
                 if (encoded) |bytes| {
-                    const manifest = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+                    const manifest = try ant_json.parseFromSliceLeaky(ant_json.Value, a, bytes, .{});
                     try audience.include(a, owner, name, manifest, inputs.inherited_rows != null);
                     if (authenticated and !try server.canReadArtifactManifest(a, context, admitted.tables, self.table, name, manifest))
                         return error.Forbidden;
@@ -24090,7 +24090,7 @@ pub const ApiHttpServer = struct {
                     .bound => |bound| {
                         if (std.crypto.timing_safe.eql([32]u8, bound.projection_digest, try wire.artifactProjectionDigest(a, value))) {
                             if (catalog == null) catalog = try ProjectionCatalog.capture(self, a, bounded, table, fence.table_id);
-                            const manifest = try std.json.parseFromSliceLeaky(std.json.Value, a, bound.manifest, .{});
+                            const manifest = try ant_json.parseFromSliceLeaky(ant_json.Value, a, bound.manifest, .{});
                             if (table_names == null) table_names = try ArtifactLineage.tableNames(a, catalog.?.tables);
                             if (try self.artifactManifestLineage(a, bounded, catalog.?.tables, table_names.?, table, name, manifest)) |lineage| {
                                 if (!lineage.statements.empty() and self.source.vtable.system_catalog != null) {
@@ -39896,7 +39896,7 @@ const StatementProjection = struct {
             try paths.append(a, field[sources.artifacts_prefix.len..]);
         };
         const selected = try sources.projectTreeAlloc(a, values, paths.items);
-        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, selected, .{});
+        const parsed = try ant_json.parseFromSliceLeaky(ant_json.Value, a, selected, .{});
         // A missing subfield remains missing. Retain the outer name so the
         // consumer can check the exact ordered set even for null results.
         var out: std.json.ObjectMap = .empty;

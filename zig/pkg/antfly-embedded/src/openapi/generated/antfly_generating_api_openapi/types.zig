@@ -149,18 +149,7 @@ pub const ClarificationRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("question");
-        try jw.write(self.question);
-        if (self.options) |value| {
-            try jw.objectField("options");
-            try jw.write(value);
-        }
-        if (self.required) |value| {
-            try jw.objectField("required");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -189,20 +178,7 @@ pub const ClassificationStepConfig = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.with_reasoning) |value| {
-            try jw.objectField("with_reasoning");
-            try jw.write(value);
-        }
-        if (self.force_strategy) |value| {
-            try jw.objectField("force_strategy");
-            try jw.write(value);
-        }
-        if (self.force_semantic_mode) |value| {
-            try jw.objectField("force_semantic_mode");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -249,36 +225,7 @@ pub const ClassificationTransformationResult = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("route_type");
-        try jw.write(self.route_type);
-        try jw.objectField("strategy");
-        try jw.write(self.strategy);
-        try jw.objectField("semantic_mode");
-        try jw.write(self.semantic_mode);
-        try jw.objectField("improved_query");
-        try jw.write(self.improved_query);
-        try jw.objectField("semantic_query");
-        try jw.write(self.semantic_query);
-        if (self.step_back_query) |value| {
-            try jw.objectField("step_back_query");
-            try jw.write(value);
-        }
-        if (self.sub_questions) |value| {
-            try jw.objectField("sub_questions");
-            try jw.write(value);
-        }
-        if (self.multi_phrases) |value| {
-            try jw.objectField("multi_phrases");
-            try jw.write(value);
-        }
-        if (self.reasoning) |value| {
-            try jw.objectField("reasoning");
-            try jw.write(value);
-        }
-        try jw.objectField("confidence");
-        try jw.write(self.confidence);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -391,22 +338,7 @@ pub const GenerationResult = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.generation_confidence) |value| {
-            try jw.objectField("generation_confidence");
-            try jw.write(value);
-        }
-        if (self.context_relevance) |value| {
-            try jw.objectField("context_relevance");
-            try jw.write(value);
-        }
-        try jw.objectField("generation");
-        try jw.write(self.generation);
-        if (self.followup_questions) |value| {
-            try jw.objectField("followup_questions");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -551,6 +483,64 @@ pub const SemanticQueryMode = enum {
 pub const ToolCall = antfly_generating_openapi.ToolCall;
 
 pub const ToolCallFunction = antfly_generating_openapi.ToolCallFunction;
+
+// Share the loop across records and the field writer across identical field types.
+// The source record remains borrowed for the duration of this synchronous call.
+const OpenApiWriteField = struct {
+    name: []const u8,
+    offset: usize,
+    emit: *const fn (*std.json.Stringify, []const u8, [*]const u8) std.json.Stringify.Error!void,
+
+    fn forType(comptime T: type, comptime metadata: anytype) OpenApiWriteField {
+        const Field = @FieldType(T, metadata[1]);
+        return .{
+            .name = "\"" ++ metadata[0] ++ "\"",
+            .offset = @offsetOf(T, metadata[1]),
+            .emit = emitter(Field, metadata[2]),
+        };
+    }
+
+    fn emitter(comptime Field: type, comptime omit_null: bool) @FieldType(OpenApiWriteField, "emit") {
+        return struct {
+            fn emit(jw: *std.json.Stringify, name: []const u8, address: [*]const u8) std.json.Stringify.Error!void {
+                const field: *const Field = @ptrCast(@alignCast(address));
+                if (omit_null and field.* == null) return;
+                try jw.objectFieldRaw(name);
+                try jw.write(if (omit_null) field.*.? else field.*);
+            }
+        }.emit;
+    }
+};
+
+noinline fn openApiWriteFields(jw: *std.json.Stringify, record: [*]const u8, fields: []const OpenApiWriteField) std.json.Stringify.Error!void {
+    try jw.beginObject();
+    for (fields) |field| try field.emit(jw, field.name, record + field.offset);
+    try jw.endObject();
+}
+
+fn openApiWriteObject(record: anytype, jw: anytype) !void {
+    const T = @TypeOf(record.*);
+    const metadata = T.openApiFieldMetadata;
+    if (@TypeOf(jw) == *std.json.Stringify) {
+        const fields = comptime blk: {
+            @setEvalBranchQuota(100_000);
+            var descriptors: [metadata.len]OpenApiWriteField = undefined;
+            for (metadata, 0..) |field, i| descriptors[i] = OpenApiWriteField.forType(T, field);
+            break :blk descriptors;
+        };
+        return openApiWriteFields(jw, @ptrCast(record), &fields);
+    }
+    // Custom writers retain their own error set and formatting.
+    try jw.beginObject();
+    inline for (metadata) |field| {
+        const value = @field(record.*, field[1]);
+        if (!field[2] or value != null) {
+            try jw.objectField(field[0]);
+            try jw.write(if (field[2]) value.? else value);
+        }
+    }
+    try jw.endObject();
+}
 
 /// Parse an OpenAPI object without materializing a second JSON tree while
 /// rejecting explicit null for optional properties whose schemas are non-nullable.

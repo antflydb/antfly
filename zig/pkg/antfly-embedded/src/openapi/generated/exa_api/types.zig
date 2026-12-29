@@ -176,56 +176,7 @@ pub const CommonRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.num_results) |value| {
-            try jw.objectField("numResults");
-            try jw.write(value);
-        }
-        if (self.include_domains) |value| {
-            try jw.objectField("includeDomains");
-            try jw.write(value);
-        }
-        if (self.exclude_domains) |value| {
-            try jw.objectField("excludeDomains");
-            try jw.write(value);
-        }
-        if (self.start_crawl_date) |value| {
-            try jw.objectField("startCrawlDate");
-            try jw.write(value);
-        }
-        if (self.end_crawl_date) |value| {
-            try jw.objectField("endCrawlDate");
-            try jw.write(value);
-        }
-        if (self.start_published_date) |value| {
-            try jw.objectField("startPublishedDate");
-            try jw.write(value);
-        }
-        if (self.end_published_date) |value| {
-            try jw.objectField("endPublishedDate");
-            try jw.write(value);
-        }
-        if (self.include_text) |value| {
-            try jw.objectField("includeText");
-            try jw.write(value);
-        }
-        if (self.exclude_text) |value| {
-            try jw.objectField("excludeText");
-            try jw.write(value);
-        }
-        if (self.context) |value| {
-            try jw.objectField("context");
-            try jw.write(value);
-        }
-        if (self.moderation) |value| {
-            try jw.objectField("moderation");
-            try jw.write(value);
-        }
-        if (self.contents) |value| {
-            try jw.objectField("contents");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -283,48 +234,7 @@ pub const ContentsRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.text) |value| {
-            try jw.objectField("text");
-            try jw.write(value);
-        }
-        if (self.highlights) |value| {
-            try jw.objectField("highlights");
-            try jw.write(value);
-        }
-        if (self.summary) |value| {
-            try jw.objectField("summary");
-            try jw.write(value);
-        }
-        if (self.livecrawl) |value| {
-            try jw.objectField("livecrawl");
-            try jw.write(value);
-        }
-        if (self.livecrawl_timeout) |value| {
-            try jw.objectField("livecrawlTimeout");
-            try jw.write(value);
-        }
-        if (self.max_age_hours) |value| {
-            try jw.objectField("maxAgeHours");
-            try jw.write(value);
-        }
-        if (self.subpages) |value| {
-            try jw.objectField("subpages");
-            try jw.write(value);
-        }
-        if (self.subpage_target) |value| {
-            try jw.objectField("subpageTarget");
-            try jw.write(value);
-        }
-        if (self.extras) |value| {
-            try jw.objectField("extras");
-            try jw.write(value);
-        }
-        if (self.context) |value| {
-            try jw.objectField("context");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -355,24 +265,7 @@ pub const CostDollars = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.total) |value| {
-            try jw.objectField("total");
-            try jw.write(value);
-        }
-        if (self.break_down) |value| {
-            try jw.objectField("breakDown");
-            try jw.write(value);
-        }
-        if (self.per_request_prices) |value| {
-            try jw.objectField("perRequestPrices");
-            try jw.write(value);
-        }
-        if (self.per_page_prices) |value| {
-            try jw.objectField("perPagePrices");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -994,26 +887,7 @@ pub const ResearchTaskDto = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        try jw.objectField("instructions");
-        try jw.write(self.instructions);
-        if (self.schema) |value| {
-            try jw.objectField("schema");
-            try jw.write(value);
-        }
-        if (self.data) |value| {
-            try jw.objectField("data");
-            try jw.write(value);
-        }
-        if (self.citations) |value| {
-            try jw.objectField("citations");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1434,32 +1308,7 @@ pub const SearchResponse = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.request_id) |value| {
-            try jw.objectField("requestId");
-            try jw.write(value);
-        }
-        if (self.results) |value| {
-            try jw.objectField("results");
-            try jw.write(value);
-        }
-        if (self.search_type) |value| {
-            try jw.objectField("searchType");
-            try jw.write(value);
-        }
-        if (self.context) |value| {
-            try jw.objectField("context");
-            try jw.write(value);
-        }
-        if (self.output) |value| {
-            try jw.objectField("output");
-            try jw.write(value);
-        }
-        if (self.cost_dollars) |value| {
-            try jw.objectField("costDollars");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1506,6 +1355,64 @@ pub fn OpenApiOptionalNullable(comptime T: type) type {
             }
         }
     };
+}
+
+// Share the loop across records and the field writer across identical field types.
+// The source record remains borrowed for the duration of this synchronous call.
+const OpenApiWriteField = struct {
+    name: []const u8,
+    offset: usize,
+    emit: *const fn (*std.json.Stringify, []const u8, [*]const u8) std.json.Stringify.Error!void,
+
+    fn forType(comptime T: type, comptime metadata: anytype) OpenApiWriteField {
+        const Field = @FieldType(T, metadata[1]);
+        return .{
+            .name = "\"" ++ metadata[0] ++ "\"",
+            .offset = @offsetOf(T, metadata[1]),
+            .emit = emitter(Field, metadata[2]),
+        };
+    }
+
+    fn emitter(comptime Field: type, comptime omit_null: bool) @FieldType(OpenApiWriteField, "emit") {
+        return struct {
+            fn emit(jw: *std.json.Stringify, name: []const u8, address: [*]const u8) std.json.Stringify.Error!void {
+                const field: *const Field = @ptrCast(@alignCast(address));
+                if (omit_null and field.* == null) return;
+                try jw.objectFieldRaw(name);
+                try jw.write(if (omit_null) field.*.? else field.*);
+            }
+        }.emit;
+    }
+};
+
+noinline fn openApiWriteFields(jw: *std.json.Stringify, record: [*]const u8, fields: []const OpenApiWriteField) std.json.Stringify.Error!void {
+    try jw.beginObject();
+    for (fields) |field| try field.emit(jw, field.name, record + field.offset);
+    try jw.endObject();
+}
+
+fn openApiWriteObject(record: anytype, jw: anytype) !void {
+    const T = @TypeOf(record.*);
+    const metadata = T.openApiFieldMetadata;
+    if (@TypeOf(jw) == *std.json.Stringify) {
+        const fields = comptime blk: {
+            @setEvalBranchQuota(100_000);
+            var descriptors: [metadata.len]OpenApiWriteField = undefined;
+            for (metadata, 0..) |field, i| descriptors[i] = OpenApiWriteField.forType(T, field);
+            break :blk descriptors;
+        };
+        return openApiWriteFields(jw, @ptrCast(record), &fields);
+    }
+    // Custom writers retain their own error set and formatting.
+    try jw.beginObject();
+    inline for (metadata) |field| {
+        const value = @field(record.*, field[1]);
+        if (!field[2] or value != null) {
+            try jw.objectField(field[0]);
+            try jw.write(if (field[2]) value.? else value);
+        }
+    }
+    try jw.endObject();
 }
 
 /// Parse an OpenAPI object without materializing a second JSON tree while

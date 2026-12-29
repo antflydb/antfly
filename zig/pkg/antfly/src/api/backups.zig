@@ -10041,7 +10041,7 @@ fn parseClusterManifestBytesDecoded(
     body: []const u8,
     backup_id: []const u8,
 ) !DecodedClusterManifest {
-    var value = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    var value = try ant_json.parseFromSlice(ant_json.Value, alloc, body, .{});
     defer value.deinit();
     const root = switch (value.value) {
         .object => |object| object,

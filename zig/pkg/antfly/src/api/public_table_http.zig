@@ -1747,7 +1747,7 @@ fn selectorRefUnsupported(selector: std.json.Value) bool {
 }
 
 fn graphMatchOperationCountFromBody(alloc: std.mem.Allocator, body: []const u8) usize {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return graph_query_mod.max_match_queries_per_request + 1;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, body, .{}) catch return graph_query_mod.max_match_queries_per_request + 1;
     defer parsed.deinit();
     if (parsed.value != .object) return graph_query_mod.max_match_queries_per_request + 1;
     if (parsed.value.object.get("graph_queries")) |queries| {
@@ -2424,7 +2424,7 @@ fn publicFilterQueryErrorResponse(
 }
 
 fn bodyHasInternalShardQueryFields(alloc: std.mem.Allocator, body: []const u8) !bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return error.InvalidQueryRequest;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, body, .{}) catch return error.InvalidQueryRequest;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
     return objectHasInternalShardQueryField(parsed.value.object);
@@ -2951,7 +2951,7 @@ pub fn handlePutArtifactEnrichment(
 /// effective tracking (and what made a snapshot one), so a ranking clause
 /// can never silently turn a live source into a snapshot.
 fn putEnrichmentResponseAlloc(alloc: std.mem.Allocator, body: []const u8) ![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return alloc.dupe(u8, "{}");
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, body, .{}) catch return alloc.dupe(u8, "{}");
     defer parsed.deinit();
     if (parsed.value != .object) return alloc.dupe(u8, "{}");
     const sources = parsed.value.object.get("context_sources") orelse return alloc.dupe(u8, "{}");
@@ -3027,7 +3027,7 @@ pub fn handleDocumentArtifactManifest(
     defer manifest.deinit(alloc);
 
     var resolution: ?std.json.Parsed(std.json.Value) = if (std.mem.eql(u8, manifest.content_type, "application/vnd.antfly.resolution+json"))
-        try std.json.parseFromSlice(std.json.Value, alloc, manifest.manifest_json, .{})
+        try ant_json.parseFromSlice(ant_json.Value, alloc, manifest.manifest_json, .{})
     else
         null;
     defer if (resolution) |*parsed| parsed.deinit();

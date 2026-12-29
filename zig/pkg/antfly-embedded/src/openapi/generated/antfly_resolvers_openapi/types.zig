@@ -209,32 +209,7 @@ pub const CurationProposalDecisionRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.options) |value| {
-            try jw.objectField("options");
-            try jw.write(value);
-        }
-        if (self.pin_distinct) |value| {
-            try jw.objectField("pin_distinct");
-            try jw.write(value);
-        }
-        if (self.actor) |value| {
-            try jw.objectField("actor");
-            try jw.write(value);
-        }
-        if (self.reason) |value| {
-            try jw.objectField("reason");
-            try jw.write(value);
-        }
-        if (self.expected_revision) |value| {
-            try jw.objectField("expected_revision");
-            try jw.write(value);
-        }
-        if (self.wait) |value| {
-            try jw.objectField("wait");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -270,40 +245,7 @@ pub const CurationProposalDecisionResult = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.proposal) |value| {
-            try jw.objectField("proposal");
-            try jw.write(value);
-        }
-        if (self.complete) |value| {
-            try jw.objectField("complete");
-            try jw.write(value);
-        }
-        if (self.changed) |value| {
-            try jw.objectField("changed");
-            try jw.write(value);
-        }
-        if (self.atomicity) |value| {
-            try jw.objectField("atomicity");
-            try jw.write(value);
-        }
-        if (self.applied) |value| {
-            try jw.objectField("applied");
-            try jw.write(value);
-        }
-        if (self.progress_url) |value| {
-            try jw.objectField("progress_url");
-            try jw.write(value);
-        }
-        if (self.namespaces) |value| {
-            try jw.objectField("namespaces");
-            try jw.write(value);
-        }
-        if (self.results) |value| {
-            try jw.objectField("results");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -328,20 +270,7 @@ pub const CurationProposalOptions = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.replace) |value| {
-            try jw.objectField("replace");
-            try jw.write(value);
-        }
-        if (self.pin_distinct) |value| {
-            try jw.objectField("pin_distinct");
-            try jw.write(value);
-        }
-        if (self.absorbed) |value| {
-            try jw.objectField("absorbed");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -530,30 +459,7 @@ pub const EntityCurationResult = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("entity_table");
-        try jw.write(self.entity_table);
-        try jw.objectField("key");
-        try jw.write(self.key);
-        try jw.objectField("complete");
-        try jw.write(self.complete);
-        try jw.objectField("atomicity");
-        try jw.write(self.atomicity);
-        if (self.applied) |value| {
-            try jw.objectField("applied");
-            try jw.write(value);
-        }
-        if (self.progress_url) |value| {
-            try jw.objectField("progress_url");
-            try jw.write(value);
-        }
-        if (self.namespaces) |value| {
-            try jw.objectField("namespaces");
-            try jw.write(value);
-        }
-        try jw.objectField("results");
-        try jw.write(self.results);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -582,26 +488,7 @@ pub const EntityDistinctRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.expected_revision) |value| {
-            try jw.objectField("expected_revision");
-            try jw.write(value);
-        }
-        try jw.objectField("into");
-        try jw.write(self.into);
-        if (self.actor) |value| {
-            try jw.objectField("actor");
-            try jw.write(value);
-        }
-        if (self.reason) |value| {
-            try jw.objectField("reason");
-            try jw.write(value);
-        }
-        if (self.wait) |value| {
-            try jw.objectField("wait");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -634,34 +521,7 @@ pub const EntityMergeRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.expected_revision) |value| {
-            try jw.objectField("expected_revision");
-            try jw.write(value);
-        }
-        if (self.actor) |value| {
-            try jw.objectField("actor");
-            try jw.write(value);
-        }
-        if (self.reason) |value| {
-            try jw.objectField("reason");
-            try jw.write(value);
-        }
-        try jw.objectField("into");
-        try jw.write(self.into);
-        if (self.replace) |value| {
-            try jw.objectField("replace");
-            try jw.write(value);
-        }
-        if (self.pin_distinct) |value| {
-            try jw.objectField("pin_distinct");
-            try jw.write(value);
-        }
-        if (self.wait) |value| {
-            try jw.objectField("wait");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -701,32 +561,7 @@ pub const EntitySuppressRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.absorbed) |value| {
-            try jw.objectField("absorbed");
-            try jw.write(value);
-        }
-        if (self.pin_distinct) |value| {
-            try jw.objectField("pin_distinct");
-            try jw.write(value);
-        }
-        if (self.actor) |value| {
-            try jw.objectField("actor");
-            try jw.write(value);
-        }
-        if (self.reason) |value| {
-            try jw.objectField("reason");
-            try jw.write(value);
-        }
-        if (self.expected_revision) |value| {
-            try jw.objectField("expected_revision");
-            try jw.write(value);
-        }
-        if (self.wait) |value| {
-            try jw.objectField("wait");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -848,24 +683,7 @@ pub const ResolverCurationState = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.version) |value| {
-            try jw.objectField("version");
-            try jw.write(value);
-        }
-        if (self.suppress) |value| {
-            try jw.objectField("suppress");
-            try jw.write(value);
-        }
-        if (self.distinct) |value| {
-            try jw.objectField("distinct");
-            try jw.write(value);
-        }
-        if (self.removed_aliases) |value| {
-            try jw.objectField("removed_aliases");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -890,16 +708,7 @@ pub const ResolverDistinctPair = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("from");
-        try jw.write(self.from);
-        try jw.objectField("to");
-        try jw.write(self.to);
-        if (self.origin) |value| {
-            try jw.objectField("origin");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -952,36 +761,7 @@ pub const ResolverMergeRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.actor) |value| {
-            try jw.objectField("actor");
-            try jw.write(value);
-        }
-        if (self.reason) |value| {
-            try jw.objectField("reason");
-            try jw.write(value);
-        }
-        try jw.objectField("from");
-        try jw.write(self.from);
-        try jw.objectField("to");
-        try jw.write(self.to);
-        if (self.replace) |value| {
-            try jw.objectField("replace");
-            try jw.write(value);
-        }
-        if (self.pin_distinct) |value| {
-            try jw.objectField("pin_distinct");
-            try jw.write(value);
-        }
-        if (self.expected_revision) |value| {
-            try jw.objectField("expected_revision");
-            try jw.write(value);
-        }
-        if (self.wait) |value| {
-            try jw.objectField("wait");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1081,36 +861,7 @@ pub const ResolverNamespaceRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("table");
-        try jw.write(self.table);
-        try jw.objectField("key_template");
-        try jw.write(self.key_template);
-        if (self.reset_merges) |value| {
-            try jw.objectField("reset_merges");
-            try jw.write(value);
-        }
-        if (self.reset_curation) |value| {
-            try jw.objectField("reset_curation");
-            try jw.write(value);
-        }
-        if (self.key_map) |value| {
-            try jw.objectField("key_map");
-            try jw.write(value);
-        }
-        if (self.aliases) |value| {
-            try jw.objectField("aliases");
-            try jw.write(value);
-        }
-        if (self.expected_revision) |value| {
-            try jw.objectField("expected_revision");
-            try jw.write(value);
-        }
-        if (self.wait) |value| {
-            try jw.objectField("wait");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1135,16 +886,7 @@ pub const ResolverRedirect = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("key");
-        try jw.write(self.key);
-        try jw.objectField("target");
-        try jw.write(self.target);
-        if (self.origin) |value| {
-            try jw.objectField("origin");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1175,16 +917,7 @@ pub const ResolverRenderRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("text");
-        try jw.write(self.text);
-        try jw.objectField("label");
-        try jw.write(self.label);
-        if (self.local_id) |value| {
-            try jw.objectField("local_id");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1218,16 +951,7 @@ pub const ResolverReplayProgress = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("applied");
-        try jw.write(self.applied);
-        try jw.objectField("shards");
-        try jw.write(self.shards);
-        if (self.observation_error) |value| {
-            try jw.objectField("observation_error");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1260,36 +984,7 @@ pub const ResolverReplayStage = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.enabled) |value| {
-            try jw.objectField("enabled");
-            try jw.write(value);
-        }
-        if (self.target_sequence) |value| {
-            try jw.objectField("target_sequence");
-            try jw.write(value);
-        }
-        if (self.applied_sequence) |value| {
-            try jw.objectField("applied_sequence");
-            try jw.write(value);
-        }
-        if (self.catch_up_required) |value| {
-            try jw.objectField("catch_up_required");
-            try jw.write(value);
-        }
-        if (self.blocked) |value| {
-            try jw.objectField("blocked");
-            try jw.write(value);
-        }
-        if (self.blocked_reason) |value| {
-            try jw.objectField("blocked_reason");
-            try jw.write(value);
-        }
-        if (self.error_count) |value| {
-            try jw.objectField("error_count");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1372,52 +1067,7 @@ pub const ResolverResolvedEntity = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("local_id");
-        try jw.write(self.local_id);
-        try jw.objectField("doc_ref");
-        try jw.write(self.doc_ref);
-        try jw.objectField("confidence");
-        try jw.write(self.confidence);
-        try jw.objectField("decision");
-        try jw.write(self.decision);
-        if (self.label) |value| {
-            try jw.objectField("label");
-            try jw.write(value);
-        }
-        if (self.canonical_name) |value| {
-            try jw.objectField("canonical_name");
-            try jw.write(value);
-        }
-        if (self.surface_form) |value| {
-            try jw.objectField("surface_form");
-            try jw.write(value);
-        }
-        if (self.rendered_key) |value| {
-            try jw.objectField("rendered_key");
-            try jw.write(value);
-        }
-        if (self.redirected_from) |value| {
-            try jw.objectField("redirected_from");
-            try jw.write(value);
-        }
-        if (self.suppressed) |value| {
-            try jw.objectField("suppressed");
-            try jw.write(value);
-        }
-        if (self.suppression_reason) |value| {
-            try jw.objectField("suppression_reason");
-            try jw.write(value);
-        }
-        if (self.identity_restored) |value| {
-            try jw.objectField("identity_restored");
-            try jw.write(value);
-        }
-        if (self.adjudication) |value| {
-            try jw.objectField("adjudication");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1457,34 +1107,7 @@ pub const ResolverReview = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(self.id);
-        try jw.objectField("source_key");
-        try jw.write(self.source_key);
-        try jw.objectField("local_id");
-        try jw.write(self.local_id);
-        try jw.objectField("label");
-        try jw.write(self.label);
-        try jw.objectField("surface_form");
-        try jw.write(self.surface_form);
-        try jw.objectField("key");
-        try jw.write(self.key);
-        if (self.table) |value| {
-            try jw.objectField("table");
-            try jw.write(value);
-        }
-        try jw.objectField("confidence");
-        try jw.write(self.confidence);
-        if (self.config_generation) |value| {
-            try jw.objectField("config_generation");
-            try jw.write(value);
-        }
-        if (self.adjudication) |value| {
-            try jw.objectField("adjudication");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1515,30 +1138,7 @@ pub const ResolverReviewDecision = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.actor) |value| {
-            try jw.objectField("actor");
-            try jw.write(value);
-        }
-        if (self.reason) |value| {
-            try jw.objectField("reason");
-            try jw.write(value);
-        }
-        try jw.objectField("decision");
-        try jw.write(self.decision);
-        if (self.key) |value| {
-            try jw.objectField("key");
-            try jw.write(value);
-        }
-        if (self.table) |value| {
-            try jw.objectField("table");
-            try jw.write(value);
-        }
-        if (self.wait) |value| {
-            try jw.objectField("wait");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1713,40 +1313,7 @@ pub const ResolverSuppressionRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.actor) |value| {
-            try jw.objectField("actor");
-            try jw.write(value);
-        }
-        if (self.reason) |value| {
-            try jw.objectField("reason");
-            try jw.write(value);
-        }
-        if (self.keys) |value| {
-            try jw.objectField("keys");
-            try jw.write(value);
-        }
-        if (self.texts) |value| {
-            try jw.objectField("texts");
-            try jw.write(value);
-        }
-        if (self.add) |value| {
-            try jw.objectField("add");
-            try jw.write(value);
-        }
-        if (self.remove) |value| {
-            try jw.objectField("remove");
-            try jw.write(value);
-        }
-        if (self.expected_revision) |value| {
-            try jw.objectField("expected_revision");
-            try jw.write(value);
-        }
-        if (self.wait) |value| {
-            try jw.objectField("wait");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1808,28 +1375,7 @@ pub const ResolverUnmergeRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.actor) |value| {
-            try jw.objectField("actor");
-            try jw.write(value);
-        }
-        if (self.reason) |value| {
-            try jw.objectField("reason");
-            try jw.write(value);
-        }
-        if (self.pin_distinct) |value| {
-            try jw.objectField("pin_distinct");
-            try jw.write(value);
-        }
-        if (self.expected_revision) |value| {
-            try jw.objectField("expected_revision");
-            try jw.write(value);
-        }
-        if (self.wait) |value| {
-            try jw.objectField("wait");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1885,28 +1431,7 @@ pub const RuntimeResolverSuppression = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.keys) |value| {
-            try jw.objectField("keys");
-            try jw.write(value);
-        }
-        if (self.texts) |value| {
-            try jw.objectField("texts");
-            try jw.write(value);
-        }
-        if (self.min_text_chars) |value| {
-            try jw.objectField("min_text_chars");
-            try jw.write(value);
-        }
-        if (self.entries) |value| {
-            try jw.objectField("entries");
-            try jw.write(value);
-        }
-        if (self.text_entries) |value| {
-            try jw.objectField("text_entries");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -1953,6 +1478,64 @@ pub fn OpenApiOptionalNullable(comptime T: type) type {
             }
         }
     };
+}
+
+// Share the loop across records and the field writer across identical field types.
+// The source record remains borrowed for the duration of this synchronous call.
+const OpenApiWriteField = struct {
+    name: []const u8,
+    offset: usize,
+    emit: *const fn (*std.json.Stringify, []const u8, [*]const u8) std.json.Stringify.Error!void,
+
+    fn forType(comptime T: type, comptime metadata: anytype) OpenApiWriteField {
+        const Field = @FieldType(T, metadata[1]);
+        return .{
+            .name = "\"" ++ metadata[0] ++ "\"",
+            .offset = @offsetOf(T, metadata[1]),
+            .emit = emitter(Field, metadata[2]),
+        };
+    }
+
+    fn emitter(comptime Field: type, comptime omit_null: bool) @FieldType(OpenApiWriteField, "emit") {
+        return struct {
+            fn emit(jw: *std.json.Stringify, name: []const u8, address: [*]const u8) std.json.Stringify.Error!void {
+                const field: *const Field = @ptrCast(@alignCast(address));
+                if (omit_null and field.* == null) return;
+                try jw.objectFieldRaw(name);
+                try jw.write(if (omit_null) field.*.? else field.*);
+            }
+        }.emit;
+    }
+};
+
+noinline fn openApiWriteFields(jw: *std.json.Stringify, record: [*]const u8, fields: []const OpenApiWriteField) std.json.Stringify.Error!void {
+    try jw.beginObject();
+    for (fields) |field| try field.emit(jw, field.name, record + field.offset);
+    try jw.endObject();
+}
+
+fn openApiWriteObject(record: anytype, jw: anytype) !void {
+    const T = @TypeOf(record.*);
+    const metadata = T.openApiFieldMetadata;
+    if (@TypeOf(jw) == *std.json.Stringify) {
+        const fields = comptime blk: {
+            @setEvalBranchQuota(100_000);
+            var descriptors: [metadata.len]OpenApiWriteField = undefined;
+            for (metadata, 0..) |field, i| descriptors[i] = OpenApiWriteField.forType(T, field);
+            break :blk descriptors;
+        };
+        return openApiWriteFields(jw, @ptrCast(record), &fields);
+    }
+    // Custom writers retain their own error set and formatting.
+    try jw.beginObject();
+    inline for (metadata) |field| {
+        const value = @field(record.*, field[1]);
+        if (!field[2] or value != null) {
+            try jw.objectField(field[0]);
+            try jw.write(if (field[2]) value.? else value);
+        }
+    }
+    try jw.endObject();
 }
 
 /// Parse an OpenAPI object without materializing a second JSON tree while

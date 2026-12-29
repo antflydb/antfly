@@ -81,3 +81,25 @@ test "untyped JSON preserves absent null and scalar documents through both parse
     try std.testing.expectError(error.MissingField, std.json.parseFromSlice(types.DocumentEnvelope, a, "{}", .{}));
     try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(types.DocumentEnvelope, a, "{\"requiredDocument\":null,\"objectOnly\":null}", .{}));
 }
+
+test "shared object writer preserves order, escaping and strict optional omission" {
+    const a = std.testing.allocator;
+    var obj: types.SharedFields = .{ .tool_use_id = "a\nb", .values = &.{ "a", "b" } };
+    for ([_]bool{ true, false }) |emit_nulls| {
+        const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = emit_nulls };
+        obj.@"error" = null;
+        obj.task_count = null;
+        const minimal = try std.json.Stringify.valueAlloc(a, obj, options);
+        defer a.free(minimal);
+        try std.testing.expectEqualStrings(
+            \\{"toolUseId":"a\nb","values":["a","b"]}
+        , minimal);
+        obj.@"error" = "a\"b";
+        obj.task_count = 0;
+        const full = try std.json.Stringify.valueAlloc(a, obj, options);
+        defer a.free(full);
+        try std.testing.expectEqualStrings(
+            \\{"toolUseId":"a\nb","error":"a\"b","task-count":0,"values":["a","b"]}
+        , full);
+    }
+}

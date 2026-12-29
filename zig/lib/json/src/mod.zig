@@ -291,9 +291,7 @@ pub fn backendSelectionForTypedSliceWithOptions(
     config: BackendConfig,
 ) BackendSelection {
     const selection = backendSelectionForSlice(input, config);
-    if (selection.selected == .simd and config.preferred_backend == .auto and options.ignore_unknown_fields and T != Value and
-        (options.max_value_len != null or std.mem.indexOfScalar(u8, input, '\\') != null))
-    {
+    if (selection.selected == .simd and config.preferred_backend == .auto and options.ignore_unknown_fields and T != Value and options.max_value_len != null) {
         return .{
             .requested = config.preferred_backend,
             .selected = .stdlib,
@@ -759,4 +757,54 @@ test "SIMD enum parsing follows slice semantics even with a value-only hook" {
         defer actual.deinit();
         try std.testing.expectEqual(expected.value, actual.value);
     }
+}
+
+test "ignore unknown fields validates escapes and preserves decoded keys" {
+    const T = struct { id: u32, label: []const u8 };
+    const opts: ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+    const cfg: BackendConfig = .{ .simd_min_input_len = 0 };
+    const input =
+        \\{"i\u0064":4,"extra":{"nested":["\uD83C\uDFB5","a\"b"]},"label":"one\ntwo"}
+    ;
+    if (simdTargetSupported()) try std.testing.expectEqual(.simd, backendSelectionForTypedSliceWithOptions(T, input, opts, cfg).selected);
+    const expected = try std.json.parseFromSlice(T, std.testing.allocator, input, opts);
+    defer expected.deinit();
+    const actual = try parseFromSliceWithConfig(T, std.testing.allocator, input, opts, cfg);
+    defer actual.deinit();
+    try std.testing.expectEqualDeep(expected.value, actual.value);
+    for ([_][]const u8{
+        \\{"id":1,"extra":"\q","label":"ok"}
+        ,
+        \\{"id":1,"extra":"\uD800","label":"ok"}
+        ,
+        \\{"id":1,"extra":{"\uDC00":1},"label":"ok"}
+    }) |bad| {
+        try std.testing.expectError(error.SyntaxError, std.json.parseFromSlice(T, std.testing.allocator, bad, opts));
+        try std.testing.expectError(error.SyntaxError, parseFromSliceWithConfig(T, std.testing.allocator, bad, opts, cfg));
+    }
+}
+
+test "slice-aware custom fields consume one subtree between escaped strings" {
+    const Nested = struct {
+        x: u32,
+        pub fn jsonParseFromSliceLeaky(a: Allocator, raw: []const u8, opts: ParseOptions) !@This() {
+            return .{ .x = (try std.json.parseFromSliceLeaky(struct { x: u32 }, a, raw, opts)).x };
+        }
+        pub fn jsonParse(a: Allocator, scanner: anytype, opts: ParseOptions) !@This() {
+            return .{ .x = (try std.json.innerParse(struct { x: u32 }, a, scanner, opts)).x };
+        }
+    };
+    const T = struct { first: []const u8, nested: Nested, last: []const u8 };
+    const input =
+        \\{"first":"a\"b","nested":{"x":42,"ignored":["}","]"]},"last":"c\nd"}
+    ;
+    const opts: ParseOptions = .{ .ignore_unknown_fields = true };
+    const cfg: BackendConfig = .{ .simd_min_input_len = 0 };
+    if (simdTargetSupported()) try std.testing.expectEqual(.simd, backendSelectionForTypedSliceWithOptions(T, input, opts, cfg).selected);
+    const expected = try std.json.parseFromSlice(T, std.testing.allocator, input, opts);
+    defer expected.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const actual = try parseFromSliceLeakyWithConfig(T, arena.allocator(), input, opts, cfg);
+    try std.testing.expectEqualDeep(expected.value, actual);
 }

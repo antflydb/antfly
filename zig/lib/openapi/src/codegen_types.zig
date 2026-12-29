@@ -44,6 +44,7 @@ pub const TypeGenerator = struct {
     optional_nullable_type_name: ?[]const u8 = null,
     uses_optional_nullable: bool = false,
     uses_presence_aware_object: bool = false,
+    uses_shared_writer: bool = false,
     type_names_initialized: bool = false,
 
     pub fn init(arena: Allocator, w: *SourceWriter, resolver: *Resolver) TypeGenerator {
@@ -106,6 +107,10 @@ pub const TypeGenerator = struct {
         }
         if (self.uses_optional_nullable) {
             try self.emitOptionalNullableType(optional_nullable_type_name);
+            try self.w.blank();
+        }
+        if (self.uses_shared_writer) {
+            try self.w.raw(@embedFile("object_writer.zig.txt"));
             try self.w.blank();
         }
         if (self.uses_presence_aware_object) {
@@ -664,10 +669,26 @@ pub const TypeGenerator = struct {
             try self.w.blank();
             try self.w.line("pub fn jsonStringify(self: @This(), jw: anytype) !void {{", .{});
             self.w.indent();
-            try self.w.line("try jw.beginObject();", .{});
-            var emitted_json_props = std.StringArrayHashMapUnmanaged(void){};
-            try self.emitFlattenedSchemaJsonStringifyFields(schema, &emitted_json_props, &required_set, true, true);
-            try self.w.line("try jw.endObject();", .{});
+            // For ordinary objects metadata order is wire order. Nullable
+            // presence unions and external optional aliases need bespoke rules.
+            const shared = strict_optional_fields.count() > 0 and schema.properties.count() >= 3 and
+                for (schema.properties.keys()) |key| {
+                    if (!required_set.contains(key) and !strict_optional_fields.contains(key)) break false;
+                    // Raw quoted keys must be identical under every escaping option.
+                    for (key) |c| {
+                        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') break;
+                    } else continue;
+                    break false;
+                } else true;
+            if (shared) {
+                self.uses_shared_writer = true;
+                try self.w.line("try openApiWriteObject(&self, jw);", .{});
+            } else {
+                try self.w.line("try jw.beginObject();", .{});
+                var emitted_json_props = std.StringArrayHashMapUnmanaged(void){};
+                try self.emitFlattenedSchemaJsonStringifyFields(schema, &emitted_json_props, &required_set, true, true);
+                try self.w.line("try jw.endObject();", .{});
+            }
             self.w.dedent();
             try self.w.line("}}", .{});
         }

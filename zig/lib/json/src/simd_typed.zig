@@ -70,8 +70,10 @@ pub fn supportsType(comptime T: type) bool {
 pub fn containsCustomJsonParseType(comptime T: type) bool {
     if (T == json.Value) return false;
     @setEvalBranchQuota(100_000);
-    if (std.meta.hasFn(T, "jsonParseFromSliceLeaky") or
-        (std.meta.hasFn(T, "jsonParse") and !hasOpenApiFieldMetadata(T))) return true;
+    // A complete-slice hook consumes one indexed subtree without
+    // forcing the enclosing object through a scanner.
+    if (std.meta.hasFn(T, "jsonParseFromSliceLeaky")) return false;
+    if (std.meta.hasFn(T, "jsonParse") and !hasOpenApiFieldMetadata(T)) return true;
 
     switch (@typeInfo(T)) {
         .optional => |info| return containsCustomJsonParseType(info.child),

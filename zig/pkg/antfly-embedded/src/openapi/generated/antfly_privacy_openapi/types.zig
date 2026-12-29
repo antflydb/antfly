@@ -24,18 +24,7 @@ pub const PrivacyCategory = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("name");
-        try jw.write(self.name);
-        if (self.description) |value| {
-            try jw.objectField("description");
-            try jw.write(value);
-        }
-        if (self.threshold) |value| {
-            try jw.objectField("threshold");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -73,32 +62,7 @@ pub const PrivacyFinding = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("document");
-        try jw.write(self.document);
-        try jw.objectField("field");
-        try jw.write(self.field);
-        try jw.objectField("category");
-        try jw.write(self.category);
-        try jw.objectField("start");
-        try jw.write(self.start);
-        try jw.objectField("end");
-        try jw.write(self.end);
-        if (self.confidence) |value| {
-            try jw.objectField("confidence");
-            try jw.write(value);
-        }
-        try jw.objectField("policy_version");
-        try jw.write(self.policy_version);
-        if (self.source_fingerprint) |value| {
-            try jw.objectField("source_fingerprint");
-            try jw.write(value);
-        }
-        if (self.producer_revision) |value| {
-            try jw.objectField("producer_revision");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -184,32 +148,7 @@ pub const PrivacyFindingsRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.cursor) |value| {
-            try jw.objectField("cursor");
-            try jw.write(value);
-        }
-        if (self.document) |value| {
-            try jw.objectField("document");
-            try jw.write(value);
-        }
-        if (self.field) |value| {
-            try jw.objectField("field");
-            try jw.write(value);
-        }
-        if (self.category) |value| {
-            try jw.objectField("category");
-            try jw.write(value);
-        }
-        if (self.policy_version) |value| {
-            try jw.objectField("policy_version");
-            try jw.write(value);
-        }
-        if (self.limit) |value| {
-            try jw.objectField("limit");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -247,36 +186,7 @@ pub const PrivacyPolicy = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("mode");
-        try jw.write(self.mode);
-        try jw.objectField("fields");
-        try jw.write(self.fields);
-        if (self.category_groups) |value| {
-            try jw.objectField("category_groups");
-            try jw.write(value);
-        }
-        if (self.categories) |value| {
-            try jw.objectField("categories");
-            try jw.write(value);
-        }
-        if (self.sensitivity) |value| {
-            try jw.objectField("sensitivity");
-            try jw.write(value);
-        }
-        if (self.replacement) |value| {
-            try jw.objectField("replacement");
-            try jw.write(value);
-        }
-        if (self.producer) |value| {
-            try jw.objectField("producer");
-            try jw.write(value);
-        }
-        if (self.execution) |value| {
-            try jw.objectField("execution");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -305,20 +215,7 @@ pub const PrivacyPreview = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("policy_version");
-        try jw.write(self.policy_version);
-        try jw.objectField("sampled");
-        try jw.write(self.sampled);
-        try jw.objectField("complete_table_scan");
-        try jw.write(self.complete_table_scan);
-        if (self.external_processing) |value| {
-            try jw.objectField("external_processing");
-            try jw.write(value);
-        }
-        try jw.objectField("documents");
-        try jw.write(self.documents);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -375,16 +272,7 @@ pub const PrivacyProducer = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.revision) |value| {
-            try jw.objectField("revision");
-            try jw.write(value);
-        }
-        try jw.objectField("config");
-        try jw.write(self.config);
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -535,20 +423,7 @@ pub const PrivacyScanRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.from_key) |value| {
-            try jw.objectField("from_key");
-            try jw.write(value);
-        }
-        if (self.to_key) |value| {
-            try jw.objectField("to_key");
-            try jw.write(value);
-        }
-        if (self.limit) |value| {
-            try jw.objectField("limit");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -587,46 +462,7 @@ pub const PrivacyStatus = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("configured");
-        try jw.write(self.configured);
-        if (self.policy) |value| {
-            try jw.objectField("policy");
-            try jw.write(value);
-        }
-        if (self.policy_version) |value| {
-            try jw.objectField("policy_version");
-            try jw.write(value);
-        }
-        if (self.resource_version) |value| {
-            try jw.objectField("resource_version");
-            try jw.write(value);
-        }
-        if (self.generation) |value| {
-            try jw.objectField("generation");
-            try jw.write(value);
-        }
-        if (self.scan_id) |value| {
-            try jw.objectField("scan_id");
-            try jw.write(value);
-        }
-        if (self.etag) |value| {
-            try jw.objectField("etag");
-            try jw.write(value);
-        }
-        if (self.resolved_producer) |value| {
-            try jw.objectField("resolved_producer");
-            try jw.write(value);
-        }
-        if (self.external_processing) |value| {
-            try jw.objectField("external_processing");
-            try jw.write(value);
-        }
-        if (self.coverage) |value| {
-            try jw.objectField("coverage");
-            try jw.write(value);
-        }
-        try jw.endObject();
+        try openApiWriteObject(&self, jw);
     }
 };
 
@@ -673,6 +509,64 @@ pub fn OpenApiOptionalNullable(comptime T: type) type {
             }
         }
     };
+}
+
+// Share the loop across records and the field writer across identical field types.
+// The source record remains borrowed for the duration of this synchronous call.
+const OpenApiWriteField = struct {
+    name: []const u8,
+    offset: usize,
+    emit: *const fn (*std.json.Stringify, []const u8, [*]const u8) std.json.Stringify.Error!void,
+
+    fn forType(comptime T: type, comptime metadata: anytype) OpenApiWriteField {
+        const Field = @FieldType(T, metadata[1]);
+        return .{
+            .name = "\"" ++ metadata[0] ++ "\"",
+            .offset = @offsetOf(T, metadata[1]),
+            .emit = emitter(Field, metadata[2]),
+        };
+    }
+
+    fn emitter(comptime Field: type, comptime omit_null: bool) @FieldType(OpenApiWriteField, "emit") {
+        return struct {
+            fn emit(jw: *std.json.Stringify, name: []const u8, address: [*]const u8) std.json.Stringify.Error!void {
+                const field: *const Field = @ptrCast(@alignCast(address));
+                if (omit_null and field.* == null) return;
+                try jw.objectFieldRaw(name);
+                try jw.write(if (omit_null) field.*.? else field.*);
+            }
+        }.emit;
+    }
+};
+
+noinline fn openApiWriteFields(jw: *std.json.Stringify, record: [*]const u8, fields: []const OpenApiWriteField) std.json.Stringify.Error!void {
+    try jw.beginObject();
+    for (fields) |field| try field.emit(jw, field.name, record + field.offset);
+    try jw.endObject();
+}
+
+fn openApiWriteObject(record: anytype, jw: anytype) !void {
+    const T = @TypeOf(record.*);
+    const metadata = T.openApiFieldMetadata;
+    if (@TypeOf(jw) == *std.json.Stringify) {
+        const fields = comptime blk: {
+            @setEvalBranchQuota(100_000);
+            var descriptors: [metadata.len]OpenApiWriteField = undefined;
+            for (metadata, 0..) |field, i| descriptors[i] = OpenApiWriteField.forType(T, field);
+            break :blk descriptors;
+        };
+        return openApiWriteFields(jw, @ptrCast(record), &fields);
+    }
+    // Custom writers retain their own error set and formatting.
+    try jw.beginObject();
+    inline for (metadata) |field| {
+        const value = @field(record.*, field[1]);
+        if (!field[2] or value != null) {
+            try jw.objectField(field[0]);
+            try jw.write(if (field[2]) value.? else value);
+        }
+    }
+    try jw.endObject();
 }
 
 /// Parse an OpenAPI object without materializing a second JSON tree while

@@ -148,7 +148,7 @@ pub fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []cons
     // index type to reach catalog publication before local admission rejected
     // it. Performing public index validation first keeps the compatibility
     // fallback without making it an admission bypass.
-    var raw_parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    var raw_parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, body, .{});
     defer raw_parsed.deinit();
     const raw_root = switch (raw_parsed.value) {
         .object => |object| object,
@@ -202,11 +202,11 @@ pub fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []cons
                     if (indexes_value != .null) {
                         const normalized_indexes = try normalizeCreateTableIndexesWithDefaults(alloc, indexes_value, include_default_index);
                         defer alloc.free(normalized_indexes);
-                        var indexes = try std.json.parseFromSlice(std.json.Value, alloc, normalized_indexes, .{});
+                        var indexes = try ant_json.parseFromSlice(ant_json.Value, alloc, normalized_indexes, .{});
                         defer indexes.deinit();
                         // Preserve exact schema literal tokens while replacing only
                         // the index object. Neither parsed arena owns the other.
-                        var exact = try std.json.parseFromSlice(std.json.Value, alloc, body, .{ .parse_numbers = false });
+                        var exact = try ant_json.parseFromSlice(ant_json.Value, alloc, body, .{ .parse_numbers = false });
                         defer exact.deinit();
                         exact.value.object.getPtr("indexes").?.* = indexes.value;
                         const normalized_body = try stringifyJsonAlloc(alloc, exact.value);
@@ -435,7 +435,7 @@ test "table storage creation intent survives public and internal forwarding" {
 
 pub fn parseSchemaUpdateRequest(alloc: std.mem.Allocator, body: []const u8) ![]u8 {
     if (body.len == 0) return error.InvalidSchemaUpdateRequest;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return error.InvalidSchemaUpdateRequest;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, body, .{}) catch return error.InvalidSchemaUpdateRequest;
     defer parsed.deinit();
     if (parsed.value == .object) {
         if (@import("antfly_local_sources").schema_table_schema_impl.hasFlatTtlFields(parsed.value)) return error.InvalidSchemaUpdateRequest;
@@ -509,7 +509,7 @@ pub fn parseCreateIndexRequest(alloc: std.mem.Allocator, index_name: []const u8,
     // Typed literal binding must see the caller's exact numeric token. Keep
     // artifact validation's established numeric representation unchanged.
     const relational = try @import("relational_index/mutation.zig").isRelational(alloc, body);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{ .parse_numbers = !relational });
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, body, .{ .parse_numbers = !relational });
     defer parsed.deinit();
     const root = switch (parsed.value) {
         .object => |object| object,
@@ -551,7 +551,7 @@ fn validateCreateTableIndexSemantics(alloc: std.mem.Allocator, indexes_json: []c
 pub fn parseArtifactEnrichmentRequest(alloc: std.mem.Allocator, artifact_name: []const u8, body: []const u8) ![]u8 {
     if (body.len == 0) return error.InvalidArtifactEnrichmentRequest;
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, body, .{});
     defer parsed.deinit();
     const root = switch (parsed.value) {
         .object => |object| object,
@@ -1552,7 +1552,7 @@ fn appendCanonicalPublicValue(
             defer alloc.free(raw);
             if (try @import("antfly_decisions").cascade.normalizeDisabledAgreementJson(alloc, raw, &.{"decider"})) |normalized| {
                 defer alloc.free(normalized);
-                const parsed = try std.json.parseFromSlice(std.json.Value, alloc, normalized, .{ .parse_numbers = false });
+                const parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, normalized, .{ .parse_numbers = false });
                 defer parsed.deinit();
                 return appendCanonicalPublicValue(alloc, out, parsed.value, null);
             }
