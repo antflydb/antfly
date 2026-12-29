@@ -5299,6 +5299,7 @@ const RemoteSearchParser = struct {
         hit.sort_values = try db_mod.types.cloneJsonValues(self.alloc, wire._sort orelse &.{});
         hit.ancestor_source_data = try remoteHierarchyAncestorDocumentAlloc(self.alloc, wire.hierarchy, .source);
         hit.ancestor_unit_data = try remoteHierarchyAncestorDocumentAlloc(self.alloc, wire.hierarchy, .unit);
+        hit.unit_metadata_json = try remoteUnitMetadataAlloc(self.alloc, wire.hierarchy);
         hit.artifact_ref = try parseRemoteHierarchyArtifactRefAlloc(self.alloc, wire.hierarchy);
         hit.chunk_hits = try parseRemoteHierarchyMatchesAlloc(self.alloc, wire.hierarchy);
         hit.highlights = try parseRemoteHighlightsAlloc(self.alloc, wire._highlights);
@@ -5571,11 +5572,24 @@ pub fn parseRemoteHierarchyMatchesAlloc(
         hit.stored_data = if (match._source) |source| try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(source, .{})}) else null;
         hit.ancestor_source_data = try remoteHierarchyAncestorDocumentAlloc(alloc, match.hierarchy, .source);
         hit.ancestor_unit_data = try remoteHierarchyAncestorDocumentAlloc(alloc, match.hierarchy, .unit);
+        hit.unit_metadata_json = try remoteUnitMetadataAlloc(alloc, match.hierarchy);
         hit.artifact_ref = try parseRemoteHierarchyArtifactRefAlloc(alloc, match.hierarchy);
         out[i] = hit;
         initialized += 1;
     }
     return out;
+}
+
+// The passage source and the ancestor document have independent masks.
+// Retain only the additional public metadata, once, even when the selected
+// passage no longer contains the underlying provenance or producer fields.
+fn remoteUnitMetadataAlloc(alloc: std.mem.Allocator, hierarchy: anytype) ![]const u8 {
+    const ancestors = (hierarchy orelse return "").ancestors orelse return "";
+    var unit = ancestors.unit orelse return "";
+    if (unit.key == null and unit.artifact_name == null and unit.source_field == null and unit.provenance == .absent) return "";
+    unit.id = null;
+    unit.document = null;
+    return std.json.Stringify.valueAlloc(alloc, unit, .{});
 }
 
 pub const RemoteHierarchyAncestorLevel = enum { source, unit };

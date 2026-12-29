@@ -282,6 +282,30 @@ pub const Backend = struct {
         }
     };
 
+    // Pin the persistent tree once. The generic cursor scope would copy
+    // every body into scratch, even for a batch that only needs presence.
+    const ReadScope = struct {
+        alloc: Allocator,
+        tree: ordered.Tree,
+        namespace: backend_types.Namespace,
+
+        pub fn get(self: *@This(), key: []const u8) ![]const u8 {
+            return self.tree.get(self.namespace.name, key) orelse error.NotFound;
+        }
+
+        pub fn getManySorted(self: *@This(), keys: []const []const u8, values: []?[]const u8) !void {
+            if (keys.len != values.len) return error.InvalidBatch;
+            for (keys, values) |key, *value| value.* = self.tree.get(self.namespace.name, key);
+        }
+
+        pub fn reset(_: *@This()) void {}
+
+        pub fn close(self: *@This()) void {
+            self.tree.release(self.alloc);
+            self.* = undefined;
+        }
+    };
+
     const BoundTxn = struct {
         allocator: Allocator,
         backend: *Backend,
@@ -350,6 +374,11 @@ pub const Backend = struct {
         pub fn delete(self: *@This(), key: []const u8) !void {
             if (self.read_only) return error.ReadOnly;
             try self.rc.?.state.delete(self.allocator, self.namespace, key);
+        }
+
+        pub fn openReadScope(self: *@This(), _: Allocator) !ReadScope {
+            const rc = self.rc orelse return error.TransactionClosed;
+            return .{ .alloc = self.allocator, .tree = rc.state.tree.snapshot(), .namespace = self.namespace };
         }
 
         pub fn openCursor(self: *@This()) !BoundCursor {
@@ -557,6 +586,44 @@ test "memory backend runtime erases bound store handles with cursor access" {
         try std.testing.expectEqualStrings("doc:b", (try cur.seekAtOrAfter("doc:b")).?.key);
         try std.testing.expectEqualStrings("doc:a", (try cur.seekAtOrBefore("doc:a")).?.key);
     }
+}
+
+test "memory backend read scopes borrow values from one tree across batches" {
+    const a = std.testing.allocator;
+    var backend = Backend.init(a, .{});
+    defer backend.close();
+    var runtime = try backend.runtimeStore(a, .{ .name = "docs" });
+    defer runtime.deinit();
+    {
+        var txn = try runtime.beginWrite();
+        errdefer txn.abort();
+        try txn.put("one", "before");
+        try txn.commit();
+    }
+    var reader = try runtime.beginRead();
+    defer reader.abort();
+    const before = try reader.get("one");
+    var scope = try reader.openReadScope(a);
+    defer scope.close();
+    var writer = try runtime.beginWrite();
+    defer writer.abort();
+    var pending = try writer.openReadScope(a);
+    defer pending.close();
+    try writer.put("one", "after");
+    try writer.put("two", "new");
+
+    // The writer advances its own root. Neither scope should copy the
+    // original body or start returning the new rows after a reset.
+    for ([_]*backend_erased.ReadScope{ &scope, &pending }) |view| {
+        var values: [3]?[]const u8 = undefined;
+        try view.getManySorted(&.{ "one", "one", "two" }, &values);
+        for (values[0..2]) |value| try std.testing.expect(value.?.ptr == before.ptr);
+        try std.testing.expect(values[2] == null);
+        try view.reset();
+        try std.testing.expectEqualStrings("before", try view.get("one"));
+        try std.testing.expectError(error.NotFound, view.get("two"));
+    }
+    try std.testing.expectEqualStrings("after", try writer.get("one"));
 }
 
 test "memory backend read transactions are snapshot isolated" {

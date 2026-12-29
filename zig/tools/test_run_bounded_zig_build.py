@@ -158,15 +158,22 @@ pub fn build(b: *std.Build) void {
                 (["-Dmemory-overrides=antfly-runtime-local_query=2GiB"], 2 << 30),
             ):
                 output = subprocess.check_output(
-                    [os.environ.get("ZIG", "zig"), "build", "--print-configuration", *flags],
+                    [
+                        os.environ.get("ZIG", "zig"),
+                        "build",
+                        "--print-configuration",
+                        *flags,
+                    ],
                     cwd=fixture,
                     text=True,
                 )
-                claims = dict(re.findall(
-                    r'\.name = "compile lib (\S+) [^"]+",.*?\.max_rss = (\d+),',
-                    output,
-                    re.DOTALL,
-                ))
+                claims = dict(
+                    re.findall(
+                        r'\.name = "compile lib (\S+) [^"]+",.*?\.max_rss = (\d+),',
+                        output,
+                        re.DOTALL,
+                    )
+                )
                 self.assertEqual(int(claims["antfly-runtime-local_query"]), expected)
                 self.assertEqual(int(claims["antfly-pdf-font-assets"]), 4096)
 

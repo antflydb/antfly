@@ -25,9 +25,12 @@ import (
 // LiteralDifferences contains untrusted document content. Only return it to
 // authorized reviewers. It never participates in qualification or retention.
 type LiteralDifferences struct {
-	Changes     []LiteralChange `json:"changes,omitempty"`
-	Truncated   bool            `json:"truncated,omitempty"`
-	Unsupported bool            `json:"unsupported,omitempty"`
+	// Diagnostic only. A row containing populated data must never be
+	// reported as an empty layout or silently exempted from review.
+	HeadingLayout bool            `json:"heading_layout,omitempty"`
+	Changes       []LiteralChange `json:"changes,omitempty"`
+	Truncated     bool            `json:"truncated,omitempty"`
+	Unsupported   bool            `json:"unsupported,omitempty"`
 }
 
 type LiteralChange struct {
@@ -66,11 +69,29 @@ func CompareLiteral(before, after string) (d LiteralDifferences) {
 	if before == after {
 		return
 	}
-	left, err := project(before)
-	right, other := project(after)
+	var aText, bText strings.Builder
+	left, err := projectWithReadingOrder(before, &aText)
+	right, other := projectWithReadingOrder(after, &bText)
 	if err != nil || other != nil {
 		d.Unsupported = true
 		return
+	}
+	if (len(left.cells) == 0) != (len(right.cells) == 0) {
+		grid := left.cells
+		if len(grid) == 0 {
+			grid = right.cells
+		}
+		headingsOnly := true
+		for _, c := range grid {
+			if c.role != "th" && strings.TrimSpace(c.text) != "" {
+				headingsOnly = false
+				break
+			}
+		}
+		if headingsOnly && !strings.ContainsAny(left.body, "|\t") && !strings.ContainsAny(right.body, "|\t") {
+			x, y := aText.String(), bText.String()
+			d.HeadingLayout = strings.TrimSpace(x) != "" && sameVisibleWords(x, y)
+		}
 	}
 	for i, j := 0, 0; i < len(left.cells) || j < len(right.cells); {
 		var ref cell
@@ -191,4 +212,22 @@ func CompareLiteral(before, after string) (d LiteralDifferences) {
 func cellLabel(c cell) *string {
 	value := c.role + " " + c.span + " " + c.text
 	return &value
+}
+
+// Compare exact token bytes in order. Case, signs and multiplicity matter.
+func sameVisibleWords(a, b string) bool {
+	for word := range strings.FieldsSeq(a) {
+		b = strings.TrimLeftFunc(b, unicode.IsSpace)
+		if !strings.HasPrefix(b, word) {
+			return false
+		}
+		b = b[len(word):]
+		if b != "" {
+			r, _ := utf8.DecodeRuneInString(b)
+			if !unicode.IsSpace(r) {
+				return false
+			}
+		}
+	}
+	return strings.TrimSpace(b) == ""
 }

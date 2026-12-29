@@ -128,7 +128,8 @@ pub const ManifestHeader = struct {
     ocr_retryable_failed_count: u64 = 0,
     retryable_unit_error: ?[]const u8 = null,
     ocr_failed_page_numbers: []const u64 = &.{},
-    ocr_failure_details: []const struct { retryable: bool = false, error_code: ?[]const u8 = null, error_message: ?[]const u8 = null } = &.{},
+    ocr_failed_pages_truncated: bool = false,
+    ocr_failure_details: []const struct { page_number: ?u64 = null, retryable: ?bool = null, error_code: ?[]const u8 = null, error_message: ?[]const u8 = null } = &.{},
 
     /// Older sidecars may be the only source of identity. Any binding
     /// present on the manifest must agree before reusing that sidecar.
@@ -163,7 +164,7 @@ pub const ManifestHeader = struct {
             .retryable = self.retryable_incomplete_unit_count != 0 or self.ocr_retryable_failed_count != 0,
         };
         for (self.ocr_failure_details) |detail| {
-            if (!detail.retryable) continue;
+            if (detail.retryable != true) continue;
             value.retryable = true;
             value.retry_error = retryErrorForName(detail.error_code orelse unitFailureCode(detail.error_message orelse ""));
             break;
@@ -244,9 +245,23 @@ pub fn reusableHeader(alloc: std.mem.Allocator, h: *const ManifestHeader, manife
         h.incomplete_unit_count == 0 or h.ocr_failed_count != h.incomplete_unit_count or
         h.ocr_failure_details.len != h.ocr_failed_count) return false;
     // A bounded diagnostic sample alone cannot prove that every failure is terminal.
-    for (h.ocr_failure_details) |detail| {
+    // Current writers emit the two lists in page order. Check their one-to-one
+    // correspondence without allocating a set or scanning any page payloads.
+    if (h.ocr_failed_pages_truncated or (h.ocr_failed_page_numbers.len != 0 and h.ocr_failed_page_numbers.len != h.ocr_failed_count)) return false;
+    var previous_page: u64 = 0;
+    for (h.ocr_failure_details, 0..) |detail, i| {
+        if (h.ocr_failed_page_numbers.len != 0) {
+            const number = h.ocr_failed_page_numbers[i];
+            if (number <= previous_page or (h.unit_count != 0 and number > h.unit_count) or detail.page_number != number) return false;
+            previous_page = number;
+        }
         const code = detail.error_code orelse return false;
-        if (!std.mem.eql(u8, code, "ReadOutputTruncated") and !std.mem.eql(u8, code, "RenderedPageOutputTooLarge")) return false;
+        if (std.mem.eql(u8, code, "ReadOutputTruncated") or std.mem.eql(u8, code, "RenderedPageOutputTooLarge")) continue;
+        // An unresolved reading can also result from interrupted recovery.
+        // Require an explicit terminal receipt before suppressing work on
+        // consumer replay. Explicit operator retries still run.
+        if ((h.manifest_version >= 2 and h.ocr_failed_page_numbers.len == 0) or detail.retryable != false or h.retryable_unit_error != null or
+            !(std.mem.eql(u8, code, "DocumentUnresolved") or std.mem.eql(u8, code, "InvalidVisualDescription"))) return false;
     }
     const merge = h.merge_plan orelse h.merge;
     if (merge) |m| if (!std.mem.eql(u8, m.status orelse "", "converged")) return false;
@@ -595,13 +610,27 @@ test "retry reporting preserves the selected retryable failure independently of 
     try std.testing.expectEqual(error.ReadTransientFailure, retryErrorForName("OutOfMemory"));
 }
 
-test "terminal PDF truncation reuse requires a complete failure inventory and unchanged policy" {
+test "incomplete PDF resume requires a complete terminal inventory and unchanged policy for reuse" {
     const a = std.testing.allocator;
     const base =
         \\{"generation":3,"source_fingerprint":"paper","route_type":"pdf","merge_status":"converged","incomplete_unit_count":1,"ocr_failed_count":1,"ocr_failure_details":[{"error_code":"ReadOutputTruncated","retryable":false}],"execution":{"regions":2,"tokens":4000}}
     ;
     const same = "{\"tokens\":4000,\"regions\":2}";
     try std.testing.expect(try reusableForUnchangedSource(a, base, "paper", same));
+    for ([_][]const u8{ "DocumentUnresolved", "InvalidVisualDescription" }) |code| {
+        const failed = try std.mem.replaceOwned(u8, a, base, "ReadOutputTruncated", code);
+        defer a.free(failed);
+        try std.testing.expect(try reusableForUnchangedSource(a, failed, "paper", same));
+        try std.testing.expectEqual(PublicationState.failed, try publicationState(a, failed));
+        try std.testing.expect(!try reusableForUnchangedSource(a, failed, "paper", "{}"));
+        try std.testing.expect(!try reusableForUnchangedSource(a, failed, "paper", null));
+        const unknown = try std.mem.replaceOwned(u8, a, failed, "false", "null");
+        defer a.free(unknown);
+        try std.testing.expect(!try reusableForUnchangedSource(a, unknown, "paper", same));
+        const transient = try std.mem.replaceOwned(u8, a, failed, "false", "true");
+        defer a.free(transient);
+        try std.testing.expect(!try reusableForUnchangedSource(a, transient, "paper", same));
+    }
     const oversized = try std.mem.replaceOwned(u8, a, base, "ReadOutputTruncated", "RenderedPageOutputTooLarge");
     defer a.free(oversized);
     try std.testing.expect(try reusableForUnchangedSource(a, oversized, "paper", same));

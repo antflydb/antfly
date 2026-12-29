@@ -25,8 +25,10 @@ pub fn isPublicArtifactId(key: []const u8) bool {
     return std.mem.startsWith(u8, key, public_id_prefix);
 }
 
-/// Graph nodes can also be ordinary document keys that begin with "af1:".
-pub fn graphArtifactRef(alloc: Allocator, key: []const u8) !?types.ArtifactRef {
+pub const graphArtifactRef = possibleArtifactRef;
+
+/// In mixed namespaces even a malformed "af1:" key can be a literal document.
+pub fn possibleArtifactRef(alloc: Allocator, key: []const u8) !?types.ArtifactRef {
     return decodeArtifactPublicIdAlloc(alloc, key) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
@@ -76,6 +78,15 @@ const DecodedInternalComponent = struct {
     value: []u8,
     next: usize,
 };
+
+/// Internal member keys carry the source even when the hit has no stored
+/// fields. A public-looking id alone is also a legal ordinary document id.
+pub fn memberDocumentIdAlloc(alloc: Allocator, key: []const u8) !?[]u8 {
+    if (!internal_keys.isChunkArtifactRecordKey(key) and
+        !internal_keys.isAssetArtifactKey(key) and
+        !internal_keys.isDocumentUnitArtifactRecordKey(key)) return null;
+    return internal_keys.decodeDocumentComponentAlloc(alloc, key);
+}
 
 pub fn resolvePublicHitIdentityAlloc(alloc: Allocator, key: []const u8) !PublicIdentity {
     if (try internal_keys.decodeStoredDocumentRowKeyAlloc(alloc, key)) |doc_id| {

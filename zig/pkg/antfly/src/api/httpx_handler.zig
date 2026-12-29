@@ -3848,6 +3848,10 @@ pub const AntflyApiHandler = struct {
                 .status = 409,
                 .message = "doc identity namespace mismatch",
             },
+            error.UnsupportedHierarchyGrouping => .{
+                .status = 422,
+                .message = "UnsupportedHierarchyGrouping",
+            },
             error.HierarchyCursorStale => .{
                 .status = 409,
                 .message = "HierarchyCursorStale",
@@ -18607,6 +18611,9 @@ test "typed internal HTTP errors preserve conflict semantics" {
     const spec = AntflyApiHandler.sharedInternalHttpErrorSpec(error.DocIdentityNamespaceMismatch).?;
     try std.testing.expectEqual(@as(u16, 409), spec.status);
     try std.testing.expectEqualStrings("doc identity namespace mismatch", spec.message);
+    const unsupported_group = AntflyApiHandler.sharedInternalHttpErrorSpec(error.UnsupportedHierarchyGrouping).?;
+    try std.testing.expectEqual(@as(u16, 422), unsupported_group.status);
+    try std.testing.expectEqualStrings("UnsupportedHierarchyGrouping", unsupported_group.message);
     const stale_cursor = AntflyApiHandler.sharedInternalHttpErrorSpec(error.HierarchyCursorStale).?;
     try std.testing.expectEqual(@as(u16, 409), stale_cursor.status);
     try std.testing.expectEqualStrings("HierarchyCursorStale", stale_cursor.message);

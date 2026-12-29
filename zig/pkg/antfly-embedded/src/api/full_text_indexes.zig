@@ -429,7 +429,7 @@ fn extractChunkedFullTextSourceAlloc(
         if (template_value == .string and template_value.string.len > 0) template_value.string else ""
     else
         "";
-    const artifact_name = try std.fmt.allocPrint(alloc, "{s}_chunks", .{index_name});
+    const artifact_name = try @import("index_metadata.zig").embeddingChunkNameAlloc(alloc, index_name);
     errdefer alloc.free(artifact_name);
     return .{
         .source_field = try alloc.dupe(u8, source_field),

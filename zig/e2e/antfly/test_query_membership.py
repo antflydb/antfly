@@ -286,31 +286,25 @@ def test_similar_membership_predicate(stateful_api, num_shards):
         == set()
     )
 
-    # `similar.text` against an index with no configured embedder fails
-    # closed instead of matching nothing.
-    response = stateful_api._request(
-        "POST",
-        f"/tables/{name}/query",
-        {
-            "fields": [],
-            "limit": 10,
-            "query": {
-                "bool": {
-                    "filter": [
-                        {
-                            "similar": {
-                                "index": "emb",
-                                "text": "irrelevant",
-                                "max_distance": 0.5,
-                            }
-                        }
-                    ]
-                }
+    # A declared, vector-only index has no query embedder. The public
+    # planner distinguishes that dependency from a missing catalog entry.
+    for index, status, code in (
+        ("emb", 422, "embedding_index_not_found"),
+        ("absent", 404, "index_not_found"),
+    ):
+        spec = {"index": index, "text": "irrelevant", "max_distance": 0.5}
+        response = stateful_api._request(
+            "POST",
+            f"/tables/{name}/query",
+            {
+                "fields": [],
+                "limit": 10,
+                "query": {"bool": {"filter": [{"similar": spec}]}},
             },
-        },
-    )
-    if response.status_code >= 400:
-        assert response.status_code == 400, response.text
-    else:
-        result = response.json()["responses"][0]
-        assert result["status"] >= 400, result
+        )
+        assert response.status_code == status, response.text
+        error = response.json()
+        assert error["code"] == code, error
+        assert error["retryable"] is False, error
+        if status == 404:
+            assert error["index"] == index, error

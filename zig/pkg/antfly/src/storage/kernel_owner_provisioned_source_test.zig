@@ -3391,6 +3391,8 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
     });
     const txn_id: db_mod.types.TxnId = .{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
     const txn_participant = "table2:00000008:articles:7001";
+    const peer = "table2:00000008:articles:7002";
+    const peers: []const []const u8 = &.{ "table2:00000008:articles:7003", "table2:00000008:articles:7004" };
     try std.testing.expect((try write_source.source().txnBeginGroupLocal(
         alloc,
         7001,
@@ -3399,7 +3401,7 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
         5_000,
         0,
         true,
-        &.{txn_participant},
+        &.{ txn_participant, peer, peers[0], peers[1] },
     )) != null);
     try std.testing.expectEqual(
         db_mod.types.TxnStatus.pending,
@@ -3426,6 +3428,37 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
         0,
         .full_index,
     )) != null);
+    // A deadline sends journal acknowledgements through the cancellable
+    // batch port. The standalone owner must still execute transaction
+    // controls and keep mixed document effects out of that dispatcher.
+    {
+        const distributed = @import("../api/distributed_txn.zig");
+        var canceled = std.atomic.Value(bool).init(true);
+        const token: db_mod.types.CancellationToken = .fromAtomic(&canceled);
+        const ack: distributed.TxnAcknowledgeRequest = .{ .txn_id = txn_id, .participant = peer };
+        try std.testing.expectError(error.Canceled, distributed.acknowledgeGroupLocalWithRequest(write_source.source(), alloc, 7001, "articles", ack, token));
+        // Hold admission with a reader. Cancel only once this ACK has
+        // actually queued. The next attempt must not find a leaked waiter.
+        {
+            const Waiter = struct {
+                fn check(ptr: *const anyopaque) !void {
+                    const writer: *table_writes.ProvisionedTableWriteSource = @ptrCast(@alignCast(@constCast(ptr)));
+                    if (writer.testingGroupOperationWaiterCount("articles", 7001) != 0) return error.Canceled;
+                }
+            };
+            var read = write_source.readPreparation().beginRead("articles", .general).?;
+            defer read.deinit();
+            try std.testing.expectError(error.Canceled, distributed.acknowledgeGroupLocalWithRequest(write_source.source(), alloc, 7001, "articles", ack, .{ .ptr = &write_source, .check_fn = Waiter.check }));
+            try std.testing.expectEqual(0, write_source.testingGroupOperationWaiterCount("articles", 7001));
+        }
+        canceled.store(false, .release);
+        try std.testing.expect((try distributed.acknowledgeGroupLocalWithRequest(write_source.source(), alloc, 7001, "articles", ack, token)) != null);
+        try std.testing.expectError(error.InvalidTxnRequest, write_source.source().batchGroupLocalWithCancellation(alloc, 7001, "articles", .{
+            .transaction = .{ .acknowledge_many = .{ .txn_id = txn_id, .participants = peers } },
+            .deletes = &.{"doc:a"},
+        }, token));
+        try std.testing.expect((try distributed.acknowledgeManyGroupLocalWithRequest(write_source.source(), alloc, 7001, "articles", .{ .txn_id = txn_id, .participants = peers }, token)) != null);
+    }
     try std.testing.expect((try write_source.source().txnAcknowledgeGroupLocal(
         alloc,
         7001,
