@@ -538,9 +538,12 @@ test "Inkling 2 ops vision tower layers follow the F32 reference" {
         defer allocator.free(expected);
         const agreement = LayerAgreement.of(expected, ours, vision_schema.text_width);
         std.debug.print("Inkling vision {s} rows: relative L2 {d:.5}, worst row cosine {d:.6}, largest difference {d:.4} (worst layer relative L2 {d:.5})\n", .{ name, agreement.relative_l2, agreement.worst_cosine, agreement.max_difference, captured.worst });
-        // A BF16 tower against F32 arithmetic: a few BF16 steps of drift.
+        // A BF16 tower against F32 arithmetic. vLLM's own BF16 tower measured
+        // rows relative L2 0.008-0.028 and worst row cosines down to 0.962
+        // (2048x1536) against the same reference
+        // (scripts/inkling2/vision_reference_vllm.py).
         try std.testing.expect(agreement.relative_l2 < 0.05);
-        try std.testing.expect(agreement.worst_cosine > 0.99);
+        try std.testing.expect(agreement.worst_cosine > 0.95);
         checked += 1;
     }
     if (checked == 0) return error.SkipZigTest;
