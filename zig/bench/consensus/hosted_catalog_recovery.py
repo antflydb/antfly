@@ -2376,6 +2376,46 @@ def restart_catalog_majority(
         await_raft_metadata_leader(cluster)
 
 
+def check_ranked_sql(cluster, voter, *, activate=False):
+    """Enroll a fresh group once, then require the same activation after recovery."""
+    binding = {"incarnation": cluster.default_incarnation, "generation": ""}
+    deadline = time.monotonic() + 15
+
+    def control(action, **params):
+        status, raw = request(
+            cluster,
+            voter,
+            "POST",
+            "/internal/v1/catalog/ranked-sql",
+            {**binding, "action": action, **params},
+            request_deadline=deadline,
+        )
+        if status == 503:
+            return None
+        assert status == 200, (voter, status, raw)
+        ack = json.loads(raw)
+        assert ack["version"] == 1 and ack["node"] == voter, ack
+        assert all(ack[key] == value for key, value in binding.items()), ack
+        return ack
+
+    attempted = False
+    while time.monotonic() < deadline:
+        state = control("status")
+        if state is not None:
+            if activate and state["epoch"] == 0:
+                assert state["active"] is False, state
+                attempted = True
+                state = control("activate", expected_epoch=state["epoch"])
+            if state is not None:
+                assert attempted or not activate, state
+                assert state["active"] is True and state["epoch"] == 1, state
+                return
+        # An activation can have committed despite a lost acknowledgement.
+        # Re-observe the epoch before deciding whether to submit it again.
+        time.sleep(0.1)
+    raise AssertionError(("ranked SQL activation unavailable", voter))
+
+
 def ddl_not_admitted(status, reply):
     return ddl_nonadmission_reason(status, reply) is not None
 
@@ -5093,8 +5133,12 @@ def assert_public_sql_recovery(
             reply = create(statement, endpoint=survivor)
             assert reply["catalog_receipt"]["state"] == "committed", reply
             receipts.append(reply["catalog_receipt"])
+        read_rows(survivor, "SELECT qualification_marker()", [["7"]])
         cluster.stop(1)
         restart_metadata()
+        if cluster.quorum_ranked_sql:
+            for voter in (2, 3):
+                check_ranked_sql(cluster, voter)
         for node in (101, 102):
             for receipt in receipts:
                 assert_exact_sql_catalog_receipt(apis[node], receipt)
@@ -6114,6 +6158,8 @@ def assert_initial_placement(
             args.extend(consensus_link_cut.arguments(node_id))
         if quepaxa_data:
             args.append("--quepaxa-data")
+            if cluster.quorum_ranked_sql:
+                args.append("--quorum-ranked-sql")
         if compact_group is not None:
             args.extend(("--quepaxa-compact-group", str(compact_group)))
         if compact_after_slots is not None:
@@ -14032,7 +14078,8 @@ def exercise_placed(
     mixed_metadata_crash=False,
     **workload,
 ):
-    with MetadataCluster(str(binary), root) as cluster:
+    ranked = metadata_backend == "quepaxa" and bool(workload.get("journaled_ddl"))
+    with MetadataCluster(str(binary), root, quorum_ranked_sql=ranked) as cluster:
         cluster.credentials.update(
             ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE="enforce",
             ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
@@ -14067,6 +14114,8 @@ def exercise_placed(
                 repair_failed_stores=voter_replacement in ("outage", "split"),
             )
         await_ready(cluster, (1, 2, 3))
+        if cluster.quorum_ranked_sql:
+            check_ranked_sql(cluster, 1, activate=True)
         node = 2 if sql_drop or sql_fk or sql_session or sql_ddl else 1
         if metadata_backend == "raft":
             node = await_raft_metadata_leader(cluster)

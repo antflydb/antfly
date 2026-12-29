@@ -1096,7 +1096,10 @@ The cold data voters verified 16 counters and 16 deletions per stack.
 Use `--sql-journaled-ddl` with the same backend selectors to verify table,
 role, extension, and native index receipts through two gateways after a
 cold metadata restart. The fixture registers an immutable WASM package and
-calls its SQL function after recovery. Set `ANTFLY_WASMTIME_LIB` to the
+calls its SQL function before and after recovery. On QuePaxa, the fixture
+[activates quorum routine reads](../../../docs/design/tenant-placement-controller.md#replicated-ranked-sql-activation)
+with all voters online. Both cold survivors must report the original
+activation epoch before serving the function. Set `ANTFLY_WASMTIME_LIB` to the
 Wasmtime C API library when it is installed outside the system library paths.
 Both stacks recovered all four receipts with the stripped macOS arm64
 builds. Each gateway also confirmed that a fresh nonce for the same object
