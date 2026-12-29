@@ -13524,7 +13524,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         position: db_types.OrderedApplyReceipt,
     ) ?anyerror {
         const retry: anyerror = switch (err) {
-            error.StorageOwnerAdmissionPending => if (db_types.appliesArtifactPublication(req)) error.RaftApplyWriterUnavailable else return null,
+            error.StorageOwnerAdmissionPending => if (db_types.needsApplyCatalogRefresh(req)) error.RaftApplyWriterUnavailable else return null,
             error.StorageReadTemporarilyUnavailable => if (req.prepared_enrichments_json != null) err else return null,
             else => return null,
         };
@@ -19286,6 +19286,25 @@ test "committed owner apply queues one catalog refresh for a blocked statement p
     try std.testing.expectEqual(retry, normalize(pending, &chunk));
     try std.testing.expectEqual(retry, normalize(error.WriterLocked, &census));
     try std.testing.expectEqual(pending, normalize(pending, &finalize));
+    const grouped = db_types.BatchRequest{ .group_source = .{
+        .action = .backfill,
+        .namespace = @splat(1),
+        .definition = .{ .table_incarnation = 1, .configuration = @splat(2) },
+        .artifact = "turns",
+        .backfill = .{ .route = .{ .value = "" }, .page = .{
+            .generation = 1,
+            .incarnation = 1,
+            .phase = .scan,
+            .cursor = "",
+            .next = "",
+            .done = true,
+            .candidates = &.{},
+        } },
+    } };
+    try std.testing.expect(!db_types.appliesArtifactPublication(grouped));
+    try std.testing.expectEqual(retry, normalize(error.WriterLocked, &grouped));
+    const grouped_status = kernel_error_identity.statusFromError(normalize(pending, &grouped));
+    try std.testing.expectError(pending, kernel_error_identity.statusToError(grouped_status));
     const status = kernel_error_identity.statusFromError(normalize(pending, &census));
     try std.testing.expectError(pending, kernel_error_identity.statusToError(status));
 
@@ -19320,6 +19339,15 @@ test "committed owner apply queues one catalog refresh for a blocked statement p
     try std.testing.expect(source.deferForApplyCatalog(pending, chunk, lease.entry, descriptor, position) == null);
     try std.testing.expectEqual(@as(usize, 0), source.apply_control_pending.items.len);
     try std.testing.expect(lease.entry.apply_handoff_until_ns.load(.acquire) != 0);
+    try std.testing.expect(source.deferForApplyCatalog(retry, grouped, lease.entry, descriptor, position) == null);
+    try std.testing.expectEqual(0, source.apply_control_pending.items.len);
+    // A follower can receive an ordered backfill before its local
+    // projection is installed. Replaying the same log entry alone would
+    // never repair the plan. Schedule one refresh for that exact position.
+    for (0..2) |_| try std.testing.expectEqual(@as(?anyerror, retry), source.deferForApplyCatalog(pending, grouped, lease.entry, descriptor, position));
+    try std.testing.expectEqual(0, lease.entry.apply_handoff_until_ns.load(.acquire));
+    try std.testing.expectEqual(1, source.apply_control_pending.items.len);
+    try std.testing.expectEqual(position, source.apply_control_pending.items[0].entry.?);
     try std.testing.expectEqual(@as(?anyerror, stale), source.deferForApplyCatalog(stale, direct, lease.entry, descriptor, position));
     direct.commit_requires = null;
     lease.entry.apply_handoff_until_ns.store(std.math.maxInt(u64), .release);

@@ -41,7 +41,7 @@ pub fn normalizeOrderedApplyError(err: anyerror) anyerror {
 /// The owner control worker must distinguish a missing publication plan
 /// from ordinary writer contention on both ordered batch entry points.
 pub fn normalizeOrderedBatchApplyError(err: anyerror, req: ?*const types.BatchRequest) anyerror {
-    if (err == error.StorageOwnerAdmissionPending and req != null and types.appliesArtifactPublication(req.?.*)) return err;
+    if (err == error.StorageOwnerAdmissionPending and req != null and types.needsApplyCatalogRefresh(req.?.*)) return err;
     return normalizeOrderedApplyError(err);
 }
 

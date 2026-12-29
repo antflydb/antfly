@@ -6392,6 +6392,13 @@ pub fn appliesArtifactPublication(req: BatchRequest) bool {
         (req.artifact_publication_transport != null and req.artifact_publication_transport.?.action == .finalize);
 }
 
+/// A committed command can require a serving plan newer than the
+/// historical apply handle. Only these commands can turn an explicit
+/// admission-pending result into catalog work. A chunk needs no plan.
+pub fn needsApplyCatalogRefresh(req: BatchRequest) bool {
+    return req.group_source != null or appliesArtifactPublication(req);
+}
+
 pub fn canBindContextArtifactOutput(req: BatchRequest) bool {
     if (req.artifact_publication) |publication| {
         return publication.mode == .publish and publication.producer_kind == .enrichment and publication.execution_identity != null;
