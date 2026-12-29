@@ -489,11 +489,21 @@ test "Inkling 2 ops vision tower layers follow the F32 reference" {
     const cb = h.cb();
     var tower = try vision_ops.Vision.load(cb, &h.source);
     defer tower.deinit(cb);
-    const sizes = [_][2]u32{ .{ 57, 62 }, .{ 201, 123 }, .{ 2048, 1536 }, .{ 4096, 4096 } };
+    // vLLM 0.35's own BF16 tower against the same reference at each size
+    // (scripts/inkling2/vision_reference_vllm.py, GB10): rows relative L2
+    // and worst row cosine. Ours may be at most 10% above vLLM's relative
+    // L2 and 1.5x its cosine deficit.
+    const Size = struct { x: u32, y: u32, vllm_relative_l2: f64, vllm_worst_cosine: f64 };
+    const sizes = [_]Size{
+        .{ .x = 57, .y = 62, .vllm_relative_l2 = 0.00835, .vllm_worst_cosine = 0.999863 },
+        .{ .x = 201, .y = 123, .vllm_relative_l2 = 0.01281, .vllm_worst_cosine = 0.999203 },
+        .{ .x = 2048, .y = 1536, .vllm_relative_l2 = 0.02764, .vllm_worst_cosine = 0.961818 },
+        .{ .x = 4096, .y = 4096, .vllm_relative_l2 = 0.01375, .vllm_worst_cosine = 0.990967 },
+    };
     var checked: usize = 0;
     for (sizes) |size| {
-        const x = size[0];
-        const y = size[1];
+        const x = size.x;
+        const y = size.y;
         var name_buf: [32]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "{d}x{d}", .{ x, y });
         const geometry = vision_schema.Geometry.fromDimensions(x, y);
@@ -538,12 +548,8 @@ test "Inkling 2 ops vision tower layers follow the F32 reference" {
         defer allocator.free(expected);
         const agreement = LayerAgreement.of(expected, ours, vision_schema.text_width);
         std.debug.print("Inkling vision {s} rows: relative L2 {d:.5}, worst row cosine {d:.6}, largest difference {d:.4} (worst layer relative L2 {d:.5})\n", .{ name, agreement.relative_l2, agreement.worst_cosine, agreement.max_difference, captured.worst });
-        // A BF16 tower against F32 arithmetic. vLLM's own BF16 tower measured
-        // rows relative L2 0.008-0.028 and worst row cosines down to 0.962
-        // (2048x1536) against the same reference
-        // (scripts/inkling2/vision_reference_vllm.py).
-        try std.testing.expect(agreement.relative_l2 < 0.05);
-        try std.testing.expect(agreement.worst_cosine > 0.95);
+        try std.testing.expect(agreement.relative_l2 <= size.vllm_relative_l2 * 1.1);
+        try std.testing.expect(agreement.worst_cosine >= 1 - (1 - size.vllm_worst_cosine) * 1.5);
         checked += 1;
     }
     if (checked == 0) return error.SkipZigTest;
