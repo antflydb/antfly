@@ -28,7 +28,7 @@ import pytest
 from recovery_files import assert_no_cleartext
 
 
-def assert_byte_codec_interoperability(antfly, reference, psycopg):
+def assert_byte_codec_interoperability(antfly, reference, psycopg, password):
     encode = "SELECT encode(%s::bytea, %s::text)"
     decode = "SELECT decode(%s::text, %s::text)"
     # Base64 wraps at 76 characters only after complete three-byte groups.
@@ -51,6 +51,8 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
     )
     for label, text, payload in (
         ("ISO 8859-1", "\u0080é", b"\x80\xe9"),
+        ("ISO 8859-9", "IiĞİŞğış", b"Ii\xd0\xdd\xde\xf0\xfd\xfe"),
+        ("LATIN5", bytes(range(1, 256)).decode("iso8859-9"), bytes(range(1, 256))),
         ("ISO 8859-15", "\u0080€é", b"\x80\xa4\xe9"),
         ("LATIN9", bytes(range(1, 256)).decode("iso8859-15"), bytes(range(1, 256))),
         ("Windows 1252", "€é", b"\x80\xe9"),
@@ -65,6 +67,18 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
             cursor = antfly.execute(convert, args, prepare=True, binary=binary)
             assert [column.type_code for column in cursor.description] == [17, 25, 17]
             assert cursor.fetchone() == expected
+
+    # Keep non-UTF8 data binary through encryption and decode on the peer.
+    encrypt = (
+        "SELECT pgp_sym_encrypt_bytea(convert_to(%s::text, 'LATIN5'), %s, "
+        "'cipher-algo=aes256,s2k-digest-algo=sha256')"
+    )
+    decrypt = "SELECT convert_from(pgp_sym_decrypt_bytea(%s::bytea, %s), 'ISO 8859-9')"
+    sample = "Iğdır, İstanbul, Şişli"
+    for sender, receiver in ((reference, antfly), (antfly, reference)):
+        packet = sender.execute(encrypt, (sample, password), prepare=True).fetchone()[0]
+        recovered = receiver.execute(decrypt, (packet, password), prepare=True)
+        assert recovered.fetchone() == (sample,)
 
     # Binary substring must preserve arbitrary octets, not the bytea display
     # encoding. Start and length are int4 even for a bound NULL.
@@ -188,6 +202,8 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg):
         ("SELECT convert_from(%s::bytea, %s)", (b"\xff", "UTF.8"), "22021"),
         ("SELECT convert_from(%s::bytea, %s)", (b"\x81", "Windows 1252"), "22P05"),
         ("SELECT convert_to(%s::text, %s)", ("€", "ISO 8859-1"), "22P05"),
+        ("SELECT convert_to(%s::text, %s)", ("Ý", "ISO 8859-9"), "22P05"),
+        ("SELECT convert_from(%s::bytea, %s)", (b"\x00", "LATIN5"), "22021"),
         ("SELECT convert_to(%s::text, %s)", ("¤", "ISO 8859-15"), "22P05"),
         ("SELECT convert_from(%s::bytea, %s)", (b"\x00", "LATIN9"), "22021"),
         ("SELECT convert_from(%s::bytea, %s)", (b"", "UTF.8x"), "22023"),
@@ -974,7 +990,7 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             reference.execute("CREATE EXTENSION pgcrypto")
             password = secrets.token_hex(20)
             text = "雪-" + secrets.token_hex(20)
-            assert_byte_codec_interoperability(antfly, reference, psycopg)
+            assert_byte_codec_interoperability(antfly, reference, psycopg, password)
             assert_strict_call_interoperability(antfly, reference, psycopg)
             assert_armor_interoperability(antfly, reference, psycopg, text, password)
             assert_key_id_interoperability(antfly, reference, psycopg, text, password)

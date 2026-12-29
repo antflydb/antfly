@@ -52,7 +52,7 @@ describes the function signatures. Antfly implements the following subset.
 | Recipient OpenPGP | `pgp_pub_encrypt` and `pgp_pub_encrypt_bytea` accept a trusted version 4 binary certificate with one RSA encryption subkey (3,072, 4,096, 6,144 or 8,192 bits, exponent 65,537). Authenticate the certificate in the application. The recipient decrypts outside Antfly. This compatibility path uses classical cryptography. |
 | Message handling | `armor` wraps bytes in ASCII, optionally with paired arrays of header names and values. `dearmor` checks the CRC and returns `bytea`. `pgp_armor_headers` and `pgp_key_id` inspect metadata without authenticating the message. |
 | Binary encodings | `encode(bytea, format)` and `decode(text, format)` convert between bytes and the `hex`, `base64` and `escape` formats. |
-| Character sets | `convert_to(text, encoding)` returns `bytea`. `convert_from(bytea, encoding)` returns text. Supported names include `UTF8`, `LATIN1`, `LATIN9`, `WIN1252` and `SQL_ASCII`. |
+| Character sets | `convert_to(text, encoding)` returns `bytea`. `convert_from(bytea, encoding)` returns text. Supported names include `UTF8`, `LATIN1`, `LATIN5`, `LATIN9`, `WIN1252` and `SQL_ASCII`. |
 | Hashes and MACs | `digest` and `hmac` accept text or binary data and return `bytea`. For `hmac`, bind the data and key with the same type. See [algorithm names](../../zig/pkg/antfly-embedded/src/sql/pgcrypto_hash.zig). |
 | Random bytes | `gen_random_bytes(n)` returns 1 through 1,024 bytes per call. |
 | Password compatibility | `crypt` and `gen_salt` support bcrypt costs 4 through 12 and SHA-256-crypt and SHA-512-crypt settings from 1,000 through 1,000,000 rounds. `crypt` also accepts existing MD5-crypt settings. |
@@ -94,6 +94,10 @@ SELECT encode(digest(convert_to($1::text, 'WIN1252'), 'sha256'), 'hex');
 The euro sign encodes as hex `80` in `WIN1252` and `a4` in `LATIN9`
 (`ISO 8859-15`). `LATIN1` assigns `a4` to the currency sign (`¤`).
 Encoding `€` in `LATIN1` or `¤` in `LATIN9` returns SQLSTATE `22P05`.
+For Turkish text, `LATIN5` (`ISO 8859-9`) encodes `İ` as hex `dd` and `ı`
+as `fd`. Use `pgp_sym_encrypt_bytea` to encrypt those bytes and
+`convert_from(pgp_sym_decrypt_bytea($1, $2), 'LATIN5')` to recover the text.
+
 Antfly checks UTF-8 when using either `UTF8` or `SQL_ASCII`. Keep arbitrary bytes,
 including zero bytes, in `bytea`.
 
