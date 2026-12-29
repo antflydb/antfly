@@ -107208,6 +107208,36 @@ fn exerciseNativeSettlementStandby(a: std.mem.Allocator, txn: *docstore.DocStore
     try standby.append(txn, group, prefix, header.key, header.value);
     try txn.put(header.key, header.value);
     try standby.verify(a, txn, group, tableKeyForGroup, decodeTableRecord);
+
+    // After cold reopen the settlement itself still needs a boot signature.
+    // The same enrolled root signed the prior image, but its detached binding
+    // proof cannot replace the boot countersignature on this admitted action.
+    {
+        var archived = try sql_relation_boot_wire.Request.parse(a, header.value);
+        defer archived.deinit();
+        const original = try archived.value.digest();
+        const before = archived.value.command.settle_lost_native.before;
+        const subject = try before.digest();
+        var key: [256]u8 = undefined;
+        const raw = try txn.get(try before.proofKey(&key));
+        try std.testing.expectEqual(@sizeOf(StoreRootSigning.PqSignature), raw.len);
+        const binding_signature = StoreRootSigning.encodeSignature(raw[0..@sizeOf(StoreRootSigning.PqSignature)]);
+        for ([_]bool{ true, false }) |strip| {
+            archived.value.boot_mldsa87 = if (strip) null else binding_signature;
+            try archived.value.verify(); // The classical signature is still valid.
+            const invalid = try std.json.Stringify.valueAlloc(a, archived.value, .{});
+            defer a.free(invalid);
+            try txn.put(header.key, invalid);
+            const expected: anyerror = if (strip) error.Forbidden else error.InvalidSqlRelationPersistence;
+            try std.testing.expectError(expected, native_settlement.observed(a, txn, group, subject));
+            try std.testing.expectError(expected, standby.verify(a, txn, group, tableKeyForGroup, decodeTableRecord));
+            var scan: SequenceCheckpointRows = .{ .cursor = try txn.openCursor(), .group = group };
+            defer scan.cursor.close();
+            try std.testing.expectError(expected, native_settlement.verifyDirectory(a, txn, group, &scan, null));
+        }
+        try txn.put(header.key, header.value);
+        try std.testing.expectEqual(original, (try native_settlement.observed(a, txn, group, subject)).?);
+    }
     if (prior_source) |active| {
         // Drop only the matching close from this otherwise complete effect.
         const closed = try a.dupe(u8, try txn.get(active.key));
