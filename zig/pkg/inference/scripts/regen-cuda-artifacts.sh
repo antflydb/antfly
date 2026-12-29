@@ -279,12 +279,9 @@ required_symbols=(
   antfly_rms_channel_source_finish_bf16_values_f32_kernel
   antfly_source_sinusoidal_bf16_values_f32_kernel
   antfly_source_clamp_bf16_values_f32_kernel
-  antfly_embedding_gemma2_rms_norm_input_vjp_f32
   antfly_embedding_gemma2_training_rms_norm_input_vjp_f32
   antfly_embedding_gemma2_training_pack_bhsd_bf16
   antfly_embedding_gemma2_training_unpack_bhsd_bf16
-  antfly_embedding_gemma2_rope_bf16
-  antfly_embedding_gemma2_rope_vjp_f32
   antfly_embedding_gemma2_training_rope_bf16
   antfly_embedding_gemma2_training_rope_vjp_f32
   antfly_embedding_gemma2_attention_bf16
@@ -304,9 +301,6 @@ required_symbols=(
   antfly_embedding_gemma2_scale_device_bf16
   antfly_embedding_gemma2_residual_bf16
   antfly_embedding_gemma2_residual_vjp_f32
-  antfly_embedding_gemma2_contrastive_prob_f32
-  antfly_embedding_gemma2_contrastive_query_vjp_f32
-  antfly_embedding_gemma2_contrastive_candidate_vjp_f32
   antfly_embedding_gemma2_training_contrastive_ce_f32
   antfly_embedding_gemma2_training_softmax_f32
   antfly_embedding_gemma2_training_softmax_vjp_f32
@@ -317,10 +311,6 @@ required_symbols=(
   antfly_prefix_l2_accumulate_vjp_f32
   antfly_embedding_gemma2_mrl_normalize_f32
   antfly_embedding_gemma2_mrl_normalize_vjp_f32
-  antfly_embedding_gemma2_pack_bshd_bf16_f32
-  antfly_embedding_gemma2_pack_bshd_f32
-  antfly_embedding_gemma2_unpack_bhsd_f32
-  antfly_embedding_gemma2_unpack_bhsd_f32_bf16
   antfly_embedding_gemma2_scale_device_f32_bf16
   antfly_embedding_gemma2_accumulate_f32
   antfly_embedding_gemma2_accumulate_bf16_boundary_f32
