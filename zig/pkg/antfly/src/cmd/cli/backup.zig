@@ -680,7 +680,7 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
 
     if (opts.job_id) |job_id| {
         const budget = if (opts.wait) backup_wait.WaitBudget.start(opts.wait_timeout_ms) else null;
-        var response = if (budget) |wait| try wait.fetch(client, job_id) else try client.getRestoreJobResponse(job_id);
+        var response = if (budget) |wait| try wait.lookup(client, io, job_id) else try client.getRestoreJobResponse(job_id);
         defer response.deinit();
         try writeRestoreResponse(allocator, io, client, &response, budget);
         return;
@@ -739,37 +739,7 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
     try writeRestoreResponse(allocator, io, client, &resp, if (opts.wait) backup_wait.WaitBudget.start(opts.wait_timeout_ms) else null);
 }
 
-fn writeRestoreResponse(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    client: *antfly_client.AntflyClient,
-    accepted: *antfly_client.openapi.ApiResponse(antfly_client.types.RestoreJob),
-    budget: ?backup_wait.WaitBudget,
-) !void {
-    cli.expectHttpSuccess(accepted.*);
-    const initial = if (accepted.data) |*data| data.value else return error.InvalidRestoreResponse;
-    if (budget == null or isTerminalRestorePhase(initial.phase)) {
-        try cli.writeJson(allocator, io, initial);
-        return restorePhaseResult(initial.phase);
-    }
-
-    var terminal = backup_wait.waitForAcceptedRestore(client, io, initial, budget.?) catch |err| {
-        try cli.writeJson(allocator, io, initial);
-        return err;
-    };
-    defer terminal.deinit();
-    if (terminal.data == null) try cli.writeJson(allocator, io, initial);
-    cli.expectHttpSuccess(terminal);
-    const job = if (terminal.data) |*data| data.value else return error.InvalidRestoreResponse;
-    try cli.writeJson(allocator, io, job);
-    return restorePhaseResult(job.phase);
-}
-
-pub const waitForRestoreJob = backup_wait.waitForRestoreJob;
-
-pub const isTerminalRestorePhase = backup_wait.isTerminalRestorePhase;
-
-pub const restorePhaseResult = backup_wait.restorePhaseResult;
+const writeRestoreResponse = backup_wait.writeRestoreResponse;
 
 pub fn prepareInputRestorePlan(
     allocator: std.mem.Allocator,
@@ -952,8 +922,7 @@ fn validateRestoreArgs(opts: RestoreArgs) !void {
             opts.restore_mode != null or opts.input_path != null or opts.keyring != null or opts.staging_dir != null or
             opts.connection != null or opts.idempotency_key != null or opts.destination_primary_key_policy_id != null)
             return error.RestoreJobLookupConflict;
-        if (job_id.len == 0 or job_id.len > 19 or job_id[0] == '0') return error.InvalidRestoreJobId;
-        for (job_id) |digit| if (!std.ascii.isDigit(digit)) return error.InvalidRestoreJobId;
+        if (!antfly_client.AntflyClient.validRestoreJobId(job_id)) return error.InvalidRestoreJobId;
         return;
     }
     if (opts.input_path == null and (opts.keyring != null or opts.staging_dir != null)) return error.RestoreInputRequired;

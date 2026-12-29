@@ -924,22 +924,17 @@ const PromoteOptions = struct {
     }
 };
 
-const PromoteRestoreAcceptance = struct {
-    job_id: []u8,
-    encoded: []u8,
-};
+const PromoteRestoreAcceptance = antfly_client.openapi.ApiResponse(antfly_client.types.RestoreJob);
 
 const PromoteRestoreFn = *const fn (ctx: *anyopaque, allocator: Allocator, table: []const u8, request: antfly_client.types.RestoreRequest, idempotency_key: ?[]const u8) anyerror!PromoteRestoreAcceptance;
 
 const PromoteSubmission = struct {
     staged: lite_restore_staging.StagedRestore,
-    restore_job_id: []u8,
-    accepted_json: []u8,
+    accepted: PromoteRestoreAcceptance,
 
     pub fn deinit(self: *PromoteSubmission, allocator: Allocator) void {
         self.staged.deinit(allocator);
-        allocator.free(self.restore_job_id);
-        allocator.free(self.accepted_json);
+        self.accepted.deinit();
         self.* = undefined;
     }
 };
@@ -972,20 +967,16 @@ fn promote(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *
     defer client.deinit();
     try client.setBaseUrl(opts.target);
 
+    const original_format = cli.policy.format;
+    defer cli.policy.format = original_format;
+    try cli.selectFormat(.compact);
     var submission = try promoteWithRestore(file_key, allocator, path, opts, &client, promoteRestoreWithClient);
     defer submission.deinit(allocator);
 
-    if (!opts.wait) {
-        writeJsonLine(io, submission.accepted_json);
-        return;
-    }
-
-    var response = try cli.backup.waitForRestoreJob(&client, io, submission.restore_job_id, opts.wait_timeout_ms);
-    defer response.deinit();
-    cli.expectHttpSuccess(response);
-    const job = if (response.data) |*data| data.value else return error.InvalidRestoreResponse;
-    try cli.writeJson(allocator, io, job);
-    try cli.backup.restorePhaseResult(job.phase);
+    // Lite commands emit standalone JSON. A retained admission must also
+    // be usable as a receipt when the caller detaches or times out.
+    const budget = if (opts.wait) cli.backup.WaitBudget.start(opts.wait_timeout_ms) else null;
+    try cli.backup.writeRestoreResponse(allocator, io, &client, &submission.accepted, budget);
 }
 
 fn promoteWithRestore(
@@ -1004,24 +995,12 @@ fn promoteWithRestore(
         .location = staged.location,
         .connection = opts.connection,
     }, opts.idempotency_key);
-    errdefer {
-        allocator.free(accepted.job_id);
-        allocator.free(accepted.encoded);
-    }
-
-    return .{ .staged = staged, .restore_job_id = accepted.job_id, .accepted_json = accepted.encoded };
+    return .{ .staged = staged, .accepted = accepted };
 }
 
-fn promoteRestoreWithClient(ctx: *anyopaque, allocator: Allocator, table: []const u8, request: antfly_client.types.RestoreRequest, idempotency_key: ?[]const u8) !PromoteRestoreAcceptance {
+fn promoteRestoreWithClient(ctx: *anyopaque, _: Allocator, table: []const u8, request: antfly_client.types.RestoreRequest, idempotency_key: ?[]const u8) !PromoteRestoreAcceptance {
     const client: *antfly_client.AntflyClient = @ptrCast(@alignCast(ctx));
-    var resp = try client.restoreTableWithOptions(table, request, .{ .idempotency_key = idempotency_key });
-    defer resp.deinit();
-    cli.expectHttpSuccess(resp);
-    const job = if (resp.data) |*data| data.value else return error.InvalidRestoreResponse;
-    const job_id = try allocator.dupe(u8, job.job_id);
-    errdefer allocator.free(job_id);
-    const encoded = try std.json.Stringify.valueAlloc(allocator, job, .{});
-    return .{ .job_id = job_id, .encoded = encoded };
+    return client.restoreTableWithOptions(table, request, .{ .idempotency_key = idempotency_key });
 }
 
 fn parsePromoteOptions(allocator: Allocator, path: []const u8, args: *std.process.Args.Iterator) !PromoteOptions {
@@ -3264,10 +3243,27 @@ test "lite promote helper stages backup then submits normal restore request" {
             self.backup_id = request.backup_id;
             self.location = request.location;
             self.connection = request.connection;
-            const job_id = try allocator_inner.dupe(u8, "9223372036854775807");
-            errdefer allocator_inner.free(job_id);
-            const encoded = try allocator_inner.dupe(u8, "{\"job_id\":\"9223372036854775807\",\"phase\":\"queued\"}");
-            return .{ .job_id = job_id, .encoded = encoded };
+            const job: antfly_client.types.RestoreJob = .{
+                .job_id = "9223372036854775807",
+                .attempt_id = 1,
+                .scope = "table",
+                .table_name = table,
+                .backup_id = request.backup_id,
+                .phase = "queued",
+                .cancel_requested = false,
+                .durability_pending_table_count = 0,
+                .published_table_count = 0,
+                .completed_table_count = 0,
+                .created_at_ms = 1,
+                .updated_at_ms = 1,
+            };
+            const encoded = try std.json.Stringify.valueAlloc(allocator_inner, job, .{});
+            defer allocator_inner.free(encoded);
+            return .{
+                .status_code = 202,
+                .allocator = allocator_inner,
+                .data = try std.json.parseFromSlice(antfly_client.types.RestoreJob, allocator_inner, encoded, .{ .allocate = .alloc_always }),
+            };
         }
     };
 
@@ -3277,8 +3273,10 @@ test "lite promote helper stages backup then submits normal restore request" {
     const staged = submission.staged;
 
     try std.testing.expect(capture.called);
-    try std.testing.expectEqualStrings("9223372036854775807", submission.restore_job_id);
-    try std.testing.expectEqualStrings("{\"job_id\":\"9223372036854775807\",\"phase\":\"queued\"}", submission.accepted_json);
+    const admitted = submission.accepted.data.?.value;
+    try std.testing.expectEqualStrings("9223372036854775807", admitted.job_id);
+    try std.testing.expectEqualStrings("queued", admitted.phase);
+    try std.testing.expectEqualStrings(staged.backup_id, admitted.backup_id);
     try std.testing.expectEqualStrings("docs", capture.table);
     try std.testing.expectEqualStrings(staged.backup_id, capture.backup_id);
     try std.testing.expectEqualStrings(staged.location, capture.location);
