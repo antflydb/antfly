@@ -1686,6 +1686,23 @@ test "HTTP connection recovers only an exact committed pgwire startup after a lo
     try std.testing.expectEqual(@as(usize, 2), host.proposals);
     try std.testing.expectError(error.DeadlineExceeded, createWire(&store, absent, now, .{ .deadline_ns = 0 }));
     try std.testing.expectEqual(@as(usize, 2), host.proposals);
+    // A rejected directory compare can be retried. If the next attempt
+    // loses its reply, only a matching record can complete that startup.
+    // Neither result permits a third submission, even with budget left.
+    for ([_]bool{ false, true }, 0..) |applied, i| {
+        var raced = value;
+        raced.id = routing.encode(7, @splat(@intCast(5 + i)));
+        host.reject_next = 1;
+        host.lose_before_apply = !applied;
+        const before = host.proposals;
+        if (applied) {
+            try createWire(&store, raced, now, context);
+        } else {
+            try std.testing.expectError(error.SessionWriteOutcomeUnknown, createWire(&store, raced, now, context));
+        }
+        try std.testing.expectEqual(before + 2, host.proposals);
+        try std.testing.expectEqual(context.deadline_ns, host.read_deadline);
+    }
     {
         var txn = try logical.beginWrite();
         defer txn.abort();
