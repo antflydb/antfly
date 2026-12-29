@@ -3225,6 +3225,8 @@ fn appendOrdinalStateWrite(
     ordinal: DocOrdinal,
     state: OrdinalState,
 ) !void {
+    // Never commit an ordinal that the next reader cannot decode.
+    try state.validate();
     const state_key = internal_keys.identityOrdinalStateKey(ordinal);
     const encoded_state = encodeOrdinalState(state);
     try writes.append(alloc, .{

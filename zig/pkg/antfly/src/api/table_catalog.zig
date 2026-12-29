@@ -432,13 +432,13 @@ pub const CatalogSource = struct {
         self: CatalogSource,
         alloc: std.mem.Allocator,
         tables: []const @import("antfly_local_sources").api_local_transaction_contract.TableCommitRequest,
-        budget: RoutingBudget,
+        routing_budget: RoutingBudget,
     ) !bool {
-        var routes = try RoutingSession.initWithBudget(alloc, self, budget);
+        var routes = try RoutingSession.initWithBudget(alloc, self, routing_budget);
         defer routes.deinit();
         var found = false;
         for (tables) |table| {
-            const view = try routes.tableRoutingView(table.table_name, budget);
+            const view = try routes.tableRoutingView(table.table_name, routing_budget);
             found = found or view.has_dag;
         }
         return found;

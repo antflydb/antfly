@@ -187069,6 +187069,49 @@ test "db ordered timeline merge resumes only beyond the durable cursor and resta
     try std.testing.expectEqual(@as(usize, 0), (try db.timelineMergeDocumentsPage(arena.allocator(), group, f.donor, null)).rows.len);
 }
 
+test "db ordered timeline merge cold retry cannot backdate deletes after an abandoned replay reservation" {
+    const F = TimelineMergeTest;
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("timeline-merge-retry-ordinal");
+    defer dir.cleanup();
+    var f = F.init(true);
+    var page = types.BatchRequest{
+        .sync_level = .write,
+        .timestamp_ns = 1,
+        .document_version_scheme = .revision_v1,
+        .merge_replication = f.context,
+        .writes = &.{.{ .key = f.doc, .value = F.payload }},
+        .timeline_merge_timestamps = &.{F.stamp},
+    };
+    {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        _ = try f.start(&db);
+        try F.apply(&db, 2, f.control(.begin_copy));
+        // One voter has a local gap. Neither that reservation nor the
+        // hidden page appends a record to the serving journal.
+        _ = db.core.reserveDerivedAppendSequence();
+        const watermark = db.core.nextDerivedSequence();
+        const reserved = db.core.nextDerivedAppendSequence();
+        try F.apply(&db, 3, page);
+        try std.testing.expectEqual(watermark, db.core.nextDerivedSequence());
+        try std.testing.expectEqual(reserved, db.core.nextDerivedAppendSequence());
+        try F.apply(&db, 4, f.control(.rollback));
+    }
+    {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        f.context.copy_attempt.sequence += 1;
+        try F.apply(&db, 5, f.control(.begin_copy));
+        try F.apply(&db, 6, .{ .sync_level = .write, .timestamp_ns = 1, .merge_replication = f.context, .deletes = &.{f.doc} });
+        try doc_identity.validateStoreAlloc(a, db.core.store);
+        page.merge_replication = f.context;
+        try F.apply(&db, 7, page);
+        try doc_identity.validateStoreAlloc(a, db.core.store);
+        try F.apply(&db, 8, f.control(.bootstrap_complete));
+    }
+}
+
 test "db ordered timeline merge preserves the floor of a fully deleted donor at successor publication" {
     const F = TimelineMergeTest;
     const a = std.testing.allocator;

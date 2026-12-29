@@ -3481,7 +3481,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     changed_graph_artifact_keys.items,
                     derived_changed_flags,
                 ));
-            const sequence = if (elide_semantic_noop_replay)
+            // Hidden pages never append replay. A reservation (including a
+            // gap left by a failed write) can disappear on cold reopen, so
+            // it cannot date their ordinal creation. Use the first possible
+            // replay after the durable cut. Cleanup or successor publication
+            // will be at this generation or later, even after a restart.
+            const hidden_merge_rows = timeline_merge and req.writes.len != 0;
+            const sequence = if (hidden_merge_rows) blk: {
+                const store = S.ownerField(self, "core").*.store;
+                const last = try store.lastReplaySequenceFromTxn(try batchProbe(&batch_probe, self), 0);
+                break :blk try std.math.add(u64, last, 1);
+            } else if (elide_semantic_noop_replay)
                 S.ownerField(self, "core").*.nextDerivedSequence()
             else if (opts.dag_source_preview != null)
                 S.ownerField(self, "core").*.nextDerivedAppendSequence()
@@ -3819,7 +3829,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // could advance an index cursor without indexing the document.
             // The successor publishes the verified keys with the new bounds.
             // Scrub deletes still clear obsolete entries from prior ranges.
-            const append_derived_replay = !(timeline_merge and req.writes.len != 0) and
+            const append_derived_replay = !hidden_merge_rows and
                 !opts.suppress_derived_replay_append and !elide_semantic_noop_replay;
             if (append_derived_replay) {
                 try appendSourceRevisionWritesForEffects(
