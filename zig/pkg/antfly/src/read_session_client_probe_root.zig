@@ -19,22 +19,27 @@ const local = @import("antfly_local_sources");
 const DB = local.storage_db_db.DB;
 const engine = local.storage_engine;
 const contract = engine.session_contract;
-const TypeContract = @import("antfly_runtime_abi").native_abi.TypeContract;
 pub const antfly_sources = @import("source_owner_storage.zig");
 pub const capi_dependencies = @import("capi_dependencies.zig");
 comptime {
-    @export(&probeDocument, .{ .name = "antfly_read_document_client_probe_v1", .visibility = .hidden });
-    @export(&probe, .{ .name = "antfly_read_session_client_probe_v1", .visibility = .hidden });
+    @export(&probeDocument, .{ .name = "antfly_read_document_client_probe_v2", .visibility = .hidden });
+    @export(&probe, .{ .name = "antfly_read_session_client_probe_v2", .visibility = .hidden });
 }
-fn probe(pointer: ?*anyopaque, layout: *const TypeContract, allocator: *const std.mem.Allocator, output: *contract.ProbeResult) callconv(.c) u32 {
+// The test host and production client may have different private storage
+// layouts, including the objects behind DB.core. Share the closed fixture
+// by path so only production-owned objects reach the native read engine.
+fn probeFixture(path: []const u8, alloc: std.mem.Allocator, output: *contract.ProbeResult, comptime exercise: anytype) u32 {
     output.* = .{};
-    mark(output, "db_layout");
-    if (!layout.matches(TypeContract.of(DB))) return failed(output, error.UnsupportedVersion);
-    const raw = pointer orelse return failed(output, error.InvalidArgument);
-    if (@intFromPtr(raw) % @alignOf(DB) != 0) return failed(output, error.InvalidArgument);
-    const db: *DB = @ptrCast(@alignCast(raw));
-    run(db, allocator.*, output) catch |err| return failed(output, err);
+    mark(output, "reopen");
+    if (@import("builtin").is_test or !engine.enabled) return failed(output, error.UnsupportedVersion);
+    var db = DB.open(alloc, path, .{}) catch |err| return failed(output, err);
+    defer db.close();
+    exercise(&db, alloc, output) catch |err| return failed(output, err);
     return 0;
+}
+
+fn probe(path: [*]const u8, len: usize, allocator: *const std.mem.Allocator, output: *contract.ProbeResult) callconv(.c) u32 {
+    return probeFixture(path[0..len], allocator.*, output, run);
 }
 fn failed(output: *contract.ProbeResult, err: anyerror) u32 {
     const text = @errorName(err);
@@ -51,7 +56,6 @@ fn mark(output: *contract.ProbeResult, text: []const u8) void {
 }
 fn run(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !void {
     mark(out, "mode");
-    if (@import("builtin").is_test or !engine.enabled) return error.UnsupportedVersion;
     const descriptor = engine.descriptorForValidation();
     mark(out, "descriptor_version");
     if (descriptor.version != engine.descriptor_version) return error.UnsupportedVersion;
@@ -266,15 +270,8 @@ fn verifyReader(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !
     if ((try typed.typed_cells.?.at(0)).value.integer != 9007199254740993 or (try row.typed_cells.?.at(0)).value.integer != 9007199254740993) return error.InvalidArgument;
 }
 
-fn probeDocument(pointer: ?*anyopaque, layout: *const TypeContract, allocator: *const std.mem.Allocator, output: *contract.ProbeResult) callconv(.c) u32 {
-    output.* = .{};
-    mark(output, "document_reader");
-    if (@import("builtin").is_test or !engine.enabled or !layout.matches(TypeContract.of(DB))) return failed(output, error.UnsupportedVersion);
-    const raw = pointer orelse return failed(output, error.InvalidArgument);
-    if (@intFromPtr(raw) % @alignOf(DB) != 0) return failed(output, error.InvalidArgument);
-    const db: *DB = @ptrCast(@alignCast(raw));
-    verifyDocumentReader(db, allocator.*, output) catch |err| return failed(output, err);
-    return 0;
+fn probeDocument(path: [*]const u8, len: usize, allocator: *const std.mem.Allocator, output: *contract.ProbeResult) callconv(.c) u32 {
+    return probeFixture(path[0..len], allocator.*, output, verifyDocumentReader);
 }
 fn verifyDocumentReader(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !void {
     const padding = try alloc.alloc(u8, 32 * 1024);
