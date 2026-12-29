@@ -51,6 +51,9 @@ test "native public retained cover merges old ranges once on a new owner" {
     const cut: Cut = .{ .id = &id, .table_id = 7, .expires_ms = expiry, .cover = &origins, .recipe = .{ .schema_json = "", .read_schema_json = "", .indexes_json = "{\"body_text\":{\"name\":\"body_text\",\"type\":\"full_text\",\"field\":\"body\"}}" } };
     var owner = try Cover.init(a, &carrier, "docs", cut, .none);
     defer owner.deinit();
+    const original_ranges = owner.source().resident_db.?;
+    try std.testing.expectError(error.CatalogGenerationChanged, original_ranges.leaseGroup(a, "docs", 30, 0, .{}));
+    try std.testing.expectError(error.CatalogGenerationChanged, original_ranges.leaseGroup(a, "other", 10, 0, .{}));
     var owned = try local.api_query.parseQueryRequest(a, null, "docs", "{\"indexes\":[\"body_text\"],\"full_text_search\":{\"match\":\"original\",\"field\":\"body\"},\"limit\":1,\"order_by\":[{\"field\":\"_id\"}]}");
     defer owned.deinit(a);
     owned.req.remote_snapshot = try a.dupe(u8, "native2:test");
@@ -69,12 +72,47 @@ test "native public retained cover merges old ranges once on a new owner" {
     defer a.free(next_json);
     var next = try local.api_query.parseQueryRequest(a, null, "docs", next_json);
     defer next.deinit(a);
+    // Explicit replay must gather term statistics over both original
+    // ranges even after the outer owner has consumed the public token.
+    next.req.remote_snapshot = try a.dupe(u8, "native2:test");
+    next.req.read_mode = .snapshot;
     next.req.profile = true;
     var second_response = try owner.execute(a, next.req);
     defer second_response.deinit(a);
     var second = try std.json.parseFromSlice(std.json.Value, a, second_response.json, .{});
     defer second.deinit();
-    const second_hits = second.value.object.get("responses").?.array.items[0].object.get("hits").?.object.get("hits").?.array.items;
+    const second_page = second.value.object.get("responses").?.array.items[0];
+    try std.testing.expectEqualStrings("native2:test", second_page.object.get("remote_snapshot").?.string);
+    const second_hits = second_page.object.get("hits").?.object.get("hits").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), second_hits.len);
     try std.testing.expectEqualStrings("z", second_hits[0].object.get("_id").?.string);
+
+    // The direct provider routes the whole prior cover to group 30.
+    // Only the original generations contain the second page.
+    const reads = @import("table_reads.zig");
+    const Carrier = struct {
+        fn lease(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, group: u64, _: u64, _: reads.ResidentDbSource.LeaseOptions) !?reads.ResidentDbLease {
+            if (group != 30) return error.CatalogGenerationChanged;
+            return .{ .ptr = ptr, .db = @ptrCast(@alignCast(ptr)), .release_fn = release };
+        }
+        fn release(_: *anyopaque, _: std.mem.Allocator) void {}
+    };
+    var route = cut;
+    route.cover = &.{.{ .group_id = 30, .namespace = carrier.core.identity_namespace, .start_key = "" }};
+    var current = try Cover.init(a, &carrier, "docs", route, .none);
+    defer current.deinit();
+    var direct = current.source();
+    direct.retained_cover = false;
+    direct.resident_db = .{ .ptr = &carrier, .lease_group = Carrier.lease };
+    var replay = next.req;
+    replay.native_query_cut = cut;
+    var direct_page = (try direct.source().query(a, "docs", replay, .stale)) orelse return error.TableNotFound;
+    defer direct_page.deinit(a);
+    var decoded = try std.json.parseFromSlice(std.json.Value, a, direct_page.json, .{});
+    defer decoded.deinit();
+    const original = decoded.value.object.get("responses").?.array.items[0];
+    try std.testing.expectEqualStrings("native2:test", original.object.get("remote_snapshot").?.string);
+    const rows = original.object.get("hits").?.object.get("hits").?.array.items;
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqualStrings("z", rows[0].object.get("_id").?.string);
 }

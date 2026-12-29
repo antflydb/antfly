@@ -67,7 +67,8 @@ pub const Owner = struct {
     fn release(_: *anyopaque, _: A) void {}
     fn lease(ptr: *anyopaque, _: A, table_name: []const u8, group: u64, _: u64, _: reads.ResidentDbSource.LeaseOptions) !?reads.ResidentDbLease {
         const self: *Owner = @ptrCast(@alignCast(ptr));
-        if (!std.mem.eql(u8, self.table[0].name, table_name)) return null;
+        // A null resident would authorize a live filesystem fallback.
+        if (!std.mem.eql(u8, self.table[0].name, table_name)) return error.CatalogGenerationChanged;
         try self.cancellation.check();
         for (self.cut.cover, 0..) |origin, i| if (origin.group_id == group) {
             if (self.dbs[i] == null) {
@@ -76,34 +77,31 @@ pub const Owner = struct {
             }
             return .{ .ptr = self, .db = &self.dbs[i].?, .release_fn = release };
         };
-        return null;
+        return error.CatalogGenerationChanged;
     }
     pub fn source(self: *Owner) reads.ProvisionedTableReadSource {
         var result = reads.ProvisionedTableReadSource.init("", .{ .ptr = self, .vtable = &.{ .admin_snapshot = admin, .free_admin_snapshot = freeAdmin, .routing_snapshot = routing, .linearizable_routing_snapshot = routing, .free_routing_snapshot = freeRouting } }, @import("../raft/read_gate.zig").alreadyReadSafeBarrier());
         result.resident_db = .{ .ptr = self, .lease_group = lease };
+        result.retained_cover = true;
         return result;
     }
-    pub fn preflight(self: *Owner, a: A, req: db_mod.types.SearchRequest, max_work: u32) !db_mod.RuntimePreflightSummary {
+    fn retainedRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
         var retained = req;
+        // Each DB already owns its authenticated cut. Consume mode and
+        // token together so term statistics can round-trip the inner request.
         retained.native_query_cut = null;
-        // The leased DBs already are the retained generation. Forwarding the
-        // public capability after removing its cut descriptor would ask those
-        // DBs to open an unrelated index snapshot, especially on remote storage.
         retained.remote_snapshot = null;
+        if (retained.read_mode == .snapshot) retained.read_mode = null;
+        // The carrier generation cannot identify the original ranges.
         retained.identity_read_generation = null;
+        return retained;
+    }
+    pub fn preflight(self: *Owner, a: A, req: db_mod.types.SearchRequest, max_work: u32) !db_mod.RuntimePreflightSummary {
         var reader = self.source();
-        return (try reader.source().preflightQuery(a, self.table[0].name, retained, .stale, max_work)) orelse error.CatalogGenerationChanged;
+        return (try reader.source().preflightQuery(a, self.table[0].name, retainedRequest(req), .stale, max_work)) orelse error.CatalogGenerationChanged;
     }
     pub fn execute(self: *Owner, a: A, req: db_mod.types.SearchRequest) !query.QueryResponse {
-        var retained = req;
-        retained.native_query_cut = null;
-        // The leased DBs already are the retained generation. Forwarding the
-        // public capability after removing its cut descriptor would ask those
-        // DBs to open an unrelated index snapshot, especially on remote storage.
-        retained.remote_snapshot = null;
-        // The outer routing slot is a carrier, not a logical retained range.
-        // Its generation token cannot be compared with original range tokens.
-        retained.identity_read_generation = null;
+        const retained = retainedRequest(req);
         var reader = self.source();
         var response = (try reader.source().query(a, self.table[0].name, retained, .stale)) orelse return error.CatalogGenerationChanged;
         errdefer response.deinit(a);

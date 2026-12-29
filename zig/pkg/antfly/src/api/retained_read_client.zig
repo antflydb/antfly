@@ -204,8 +204,12 @@ pub const Client = struct {
         }
 
         fn invoke(self: *@This(), a: std.mem.Allocator, request: rpc.Request) !http.HttpResponse {
+            return self.invokeWithDispatch(a, request, null);
+        }
+
+        fn invokeWithDispatch(self: *@This(), a: std.mem.Allocator, request: rpc.Request, dispatched: ?*bool) !http.HttpResponse {
             if (self.cancelled) |token| try token.check();
-            var response = try self.client.callAllocWithCancellation(a, request, self.cancelled);
+            var response = try self.client.callUntil(a, request, self.cancelled, self.client.rpcDeadline(request), dispatched);
             errdefer response.deinit(a);
             if (self.cancelled) |token| try token.check();
             if (time.monotonicNs() >= self.client.rpcDeadline(request)) return error.DeadlineExceeded;
@@ -215,12 +219,14 @@ pub const Client = struct {
         pub fn prepare(a: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema: u32, body: []const u8, deadline: ?u64, admission_deadline_ns: ?u64, cancellation: ?@import("antfly_cancellation").CancellationToken, mode: Mode, statement_id: u128) !@This() {
             const client = try Client.create(a, executor, base_uri, table, route, schema, deadline);
             errdefer client.destroy();
-            errdefer client.cancelUnknown();
+            // Only a dispatched prepare can leave an unknown lease on the owner.
+            var dispatched = false;
+            errdefer if (dispatched) client.cancelUnknown();
             client.telemetry_statement_id = statement_id;
             client.ranked_admission_deadline_ns = admission_deadline_ns;
             var value = @This(){ .client = client, .mode = mode, .scope_pending = mode == .scoped, .cancelled = cancellation, .proof = .{ .table_id = route.table_id, .group_id = route.route.group_id, .topology_epoch = route.topology_epoch, .schema_version = schema, .read_revision = 0, .target_revision = 0, .identity_generation = 0 } };
             const ttl = @min(rpc.max_lease_ms, @max(1, (client.deadline_ns -| time.monotonicNs()) / std.time.ns_per_ms));
-            var response = try value.invoke(a, .{ .operation = .ranked_prepare, .ranked_v1 = mode, .schema_version = schema, .connection = client.connection, .lease_ms = @intCast(ttl), .ranked_body = body });
+            var response = try value.invokeWithDispatch(a, .{ .operation = .ranked_prepare, .ranked_v1 = mode, .schema_version = schema, .connection = client.connection, .lease_ms = @intCast(ttl), .ranked_body = body }, &dispatched);
             defer response.deinit(a);
             var parsed = try std.json.parseFromSlice(rpc.Response, a, response.body, .{});
             defer parsed.deinit();
@@ -527,9 +533,11 @@ pub const Client = struct {
     fn captureInPhase(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, ranked_only: bool, phase: CallPhase, statement_id: u128) !?reads.StatementReadFence {
         const self = try create(alloc, executor, base_uri, table, route, schema_version, deadline_ns);
         errdefer self.destroy();
-        errdefer self.cancelUnknown();
+        var dispatched = false;
+        errdefer if (dispatched) self.cancelUnknown();
         self.telemetry_statement_id = statement_id;
         self.fence_cancellation = route.admission_cancellation;
+        try self.fence_cancellation.check();
         // A lost reply can also lose cancellation. Limit the owner's
         // orphaned apply fence to the remaining admission budget.
         const remaining = self.deadline_ns -| time.monotonicNs();
@@ -539,7 +547,7 @@ pub const Client = struct {
         // activation, graph evaluation or exact fallback. Its wire opcode
         // alone does not distinguish admission from an ordinary cursor.
         const request: rpc.Request = .{ .operation = if (ranked_only and route.statement_timeline != null) .ranked_fence else .capture, .schema_version = schema_version, .lease_ms = @intCast(lease_ms), .connection = self.connection };
-        var response = try self.callInPhase(self.alloc, request, self.fence_cancellation, self.rpcDeadline(request), null, phase);
+        var response = try self.callInPhase(self.alloc, request, self.fence_cancellation, self.rpcDeadline(request), &dispatched, phase);
         defer response.deinit(alloc);
         var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();
@@ -1799,6 +1807,13 @@ fn consumerTests() type {
             client.fence_cancellation = route.admission_cancellation;
             client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
             try std.testing.expectError(error.Cancelled, Client.validate(client));
+            // The prior call left the token canceled. A local rejection must
+            // never start a cleanup RPC or spend time on an unreachable peer.
+            try std.testing.expectError(error.Canceled, Client.Ranked.prepare(a, executor, "http://peer", "docs", route, 5, "{}", null, null, route.admission_cancellation, .fenced, 0));
+            try std.testing.expectError(error.Canceled, Client.capture(a, executor, "http://peer", "docs", route, 5, null));
+            probe.signal.store(false, .release);
+            try std.testing.expectError(error.DeadlineExceeded, Client.Ranked.prepare(a, executor, "http://peer", "docs", route, 5, "{}", null, 0, null, .fenced, 0));
+            try std.testing.expectError(error.DeadlineExceeded, Client.capture(a, executor, "http://peer", "docs", route, 5, 0));
             try std.testing.expectEqual(@as(usize, 3), probe.interrupted);
             try std.testing.expectEqual(@as(usize, 1), probe.cleanups);
             // The cancelled call above poisons its transport. Check the

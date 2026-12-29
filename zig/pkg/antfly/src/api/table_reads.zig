@@ -3537,6 +3537,9 @@ pub const ProvisionedTableReadSource = struct {
     prepare_for_read: ?ReadPreparation = null,
     group_visible_root_generation: ?GroupVisibleRootGenerationSource = null,
     resident_db: ?ResidentDbSource = null,
+    /// Original ranges are already leased at a single retained cut.
+    /// Their synthetic catalog cannot establish a new live statement.
+    retained_cover: bool = false,
     hot_standby_read_gate: ?HotStandbyReadGate = null,
     antfly_provider: ?managed_embedder.AntflyProvider = null,
     decision_registry: ?*const @import("antfly_local_sources").common_provider_registry.Registry = null,
@@ -7066,8 +7069,9 @@ pub const ProvisionedTableReadSource = struct {
             if (try executeOwnerRankedQuery(routed, alloc, table_name, &prepared, routing_session.tableRanges(prepared.table_id), req, consistency, start_ns, delivery)) |page| return page;
             if (pinned_reachable) return error.UnsupportedQueryRequest;
             if (comptime !control_only_storage_sources) {
-                if (routed.local_read_source == null and routed.distributed_router == null) {
-                    if (try rankedShardRequest(alloc, statementRetrievalInput(req))) |shard| capture: {
+                if (!routed.retained_cover and routed.local_read_source == null and routed.distributed_router == null) {
+                    const projected = statementRetrievalInput(req);
+                    if (try directRankedShardRequest(alloc, prepared.statement_timeline != null, projected)) |shard| capture: {
                         statementPhase(self, start_ns, "acquire", 0);
                         defer statementPhase(self, start_ns, "released", 0);
                         errdefer statementPhase(self, start_ns, "failed", 0);
@@ -7094,7 +7098,7 @@ pub const ProvisionedTableReadSource = struct {
             if (group_ids.len > 1) try validateQueryIdentity(alloc, routed.catalog, table_name, req);
         }
         if (group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !distributed_graph_retrievers.requiresCoordinatorFusion(group_ids.len, req)) {
-            if ((control_only_storage_sources or routed.local_read_source != null) and delivery == null and !queryRequiresCoordinatorFinalization(req)) {
+            if ((control_only_storage_sources or routed.local_read_source != null or usesRetainedQueryCarrier(req)) and delivery == null and !queryRequiresCoordinatorFinalization(req)) {
                 const local_source = try routed.groupLocalSourceForGroup(alloc, group_ids[0], table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation);
                 return local_source.queryGroupLocal(alloc, group_ids[0], table_name, graphScopedSearchRequest(req, group_ids.len, table_name, routed.io_impl), .stale) catch |err| switch (err) {
                     error.ResidentDbRetryRequired => {
@@ -7108,7 +7112,7 @@ pub const ProvisionedTableReadSource = struct {
             if (comptime control_only_storage_sources) {
                 // Coordinator-owned aggregation/reranking consumes raw shard
                 // results below through the same routed physical provider.
-            } else if (routed.local_read_source != null) {
+            } else if (routed.local_read_source != null or usesRetainedQueryCarrier(req)) {
                 // Coordinator-owned aggregation/reranking consumes raw shard
                 // results below through the same routed physical provider.
             } else {
@@ -8052,6 +8056,8 @@ pub const ProvisionedTableReadSource = struct {
         consistency: raft_mod.ReadConsistency,
     ) !?query_api.QueryResponse {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        if (usesRetainedQueryCarrier(req))
+            return try queryPhysicalRetainedCover(false, self, alloc, group_id, table_name, req, consistency);
         const start_ns = self.monotonicNs();
         var execution = try queryHostedLocalDetailed(self.resident_db, self.cache, self.replica_root_dir, self.catalog, self.read_safety_barrier, alloc, group_id, self.visibleRootGeneration(group_id), self.managedReadRuntimeConfig(), table_name, req, consistency, self.callerReadActivityHeld());
         defer execution.releaseDb();
@@ -8128,6 +8134,8 @@ pub const ProvisionedTableReadSource = struct {
         consistency: raft_mod.ReadConsistency,
     ) !?db_mod.types.SearchResult {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        if (usesRetainedQueryCarrier(req))
+            return try queryPhysicalRetainedCover(true, self, alloc, group_id, table_name, req, consistency);
         return try queryHostedLocal(self.resident_db, self.cache, self.replica_root_dir, self.catalog, self.read_safety_barrier, alloc, group_id, self.visibleRootGeneration(group_id), self.managedReadRuntimeConfig(), table_name, req, consistency, self.callerReadActivityHeld());
     }
 
@@ -10526,6 +10534,8 @@ pub const HostedProvisionedTableReadSource = struct {
         consistency: raft_mod.ReadConsistency,
     ) !?query_api.QueryResponse {
         const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        if (usesRetainedQueryCarrier(req))
+            return try queryPhysicalRetainedCover(false, self, alloc, group_id, table_name, req, consistency);
         const start_ns = self.monotonicNs();
         var execution = try queryHostedLocalDetailed(null, null, self.replica_root_dir, self.catalog, self.read_safety_barrier, alloc, group_id, self.visibleRootGeneration(group_id), self.managedReadRuntimeConfig(), table_name, req, consistency, false);
         defer execution.releaseDb();
@@ -10571,6 +10581,8 @@ pub const HostedProvisionedTableReadSource = struct {
         consistency: raft_mod.ReadConsistency,
     ) !?db_mod.types.SearchResult {
         const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        if (usesRetainedQueryCarrier(req))
+            return try queryPhysicalRetainedCover(true, self, alloc, group_id, table_name, req, consistency);
         return try queryHostedLocal(null, null, self.replica_root_dir, self.catalog, self.read_safety_barrier, alloc, group_id, self.visibleRootGeneration(group_id), .{ .backend_runtime = self.backend_runtime }, table_name, req, consistency, false);
     }
 
@@ -12335,6 +12347,29 @@ test "retained read client search cohort keeps typed count exclusions on the ind
     try std.testing.expectError(error.UnsupportedQueryRequest, textCountShardRequest(scratch.allocator(), req));
 }
 
+test "retained read client search cohort direct sorted first page uses primary rows only on a live timeline" {
+    const a = std.testing.allocator;
+    var req = db_mod.types.SearchRequest{
+        .limit = 3,
+        .offset = 2,
+        .order_by = &.{.{ .field = "_id" }},
+        .filter_query_json = "{\"doc_id\":[\"allowed\"]}",
+    };
+    const direct = (try directRankedShardRequest(a, true, req)) orelse return error.TestUnexpectedResult;
+    const routed = (try scopedRankedShardRequest(a, req, true)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualDeep(routed.order_by, direct.order_by);
+    try std.testing.expectEqualStrings("_id", direct.order_by[0].field);
+    try std.testing.expectEqualStrings(req.filter_query_json, direct.filter_query_json);
+    try std.testing.expectEqual(5, direct.limit);
+    try std.testing.expectEqual(0, direct.offset);
+    try std.testing.expect(try directRankedShardRequest(a, false, req) == null);
+    req.search_after = &.{.{ .string = "a" }};
+    try std.testing.expect(try directRankedShardRequest(a, true, req) == null);
+    req.search_after = &.{};
+    req.read_mode = .snapshot;
+    try std.testing.expect(try directRankedShardRequest(a, true, req) == null);
+}
+
 test "retained read client search cohort pins counts and ID pages without expanding the scope of join keys" {
     const a = std.testing.allocator;
     var request = db_mod.types.SearchRequest{
@@ -12696,6 +12731,12 @@ pub fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchReq
         return grouped;
     }
     return rankedShardRequest(a, collection);
+}
+
+fn directRankedShardRequest(alloc: std.mem.Allocator, active: bool, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
+    // Direct provisioned reads have the same primary membership pages
+    // as routed owners, including the ascending ID order without an index.
+    return planShard(alloc, req, false, tables_api.activePrimaryRows(active, req));
 }
 
 pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
@@ -17784,6 +17825,55 @@ fn queryLocalDetailed(
     }
 }
 
+// A direct physical owner must resolve the same original generation IDs as
+// the storage ABI. Its current DB supplies the policy fence and repository.
+fn queryPhysicalRetainedCover(
+    comptime raw: bool,
+    self: anytype,
+    alloc: std.mem.Allocator,
+    group_id: u64,
+    table_name: []const u8,
+    req: db_mod.types.SearchRequest,
+    consistency: raft_mod.ReadConsistency,
+) !(if (raw) db_mod.types.SearchResult else query_api.QueryResponse) {
+    if (comptime control_only_storage_sources) return error.UnsupportedQueryRequest;
+    const local = @TypeOf(self) == *ProvisionedTableReadSource;
+    var carrier = try provisionedLocalQueryDbOwner(
+        if (local) self.resident_db else null,
+        if (local) self.cache else null,
+        self.replica_root_dir,
+        self.catalog,
+        alloc,
+        group_id,
+        self.visibleRootGeneration(group_id),
+        self.backend_runtime,
+        table_name,
+        if (local) self.callerReadActivityHeld() else false,
+    );
+    defer carrier.deinit();
+    var reads = raft_mod.FeatureDBReads.init(group_id, self.read_safety_barrier);
+    try reads.reads.prepareSearchWithConsistency(group_id, req, consistency);
+    var policy = try carrier.db().beginSearchPolicyLease();
+    defer policy.release();
+    var cover = try @import("../storage/native_retained_cover.zig").Owner.init(alloc, carrier.db(), table_name, req.native_query_cut.?, req.cancellation orelse .none);
+    defer cover.deinit();
+    var page = try cover.execute(alloc, req);
+    if (!raw) {
+        errdefer page.deinit(alloc);
+        try checkQueryDeadline(req);
+        try policy.check();
+        return page;
+    }
+    defer page.deinit(alloc);
+    var result = try parseStorageKernelSearchResult(alloc, page.json);
+    errdefer result.deinit();
+    try restoreDocumentAuthority(alloc, alloc, group_id, req.document_authority_mode, &result);
+    result.identity_read_generation = page.identity_read_generation;
+    try checkQueryDeadline(req);
+    try policy.check();
+    return result;
+}
+
 fn queryDbDetailed(
     read_safety_barrier: raft_mod.ReadSafetyBarrier,
     alloc: std.mem.Allocator,
@@ -17890,6 +17980,17 @@ fn preflightHostedLocal(
     defer owner.deinit();
     var reads = raft_mod.FeatureDBReads.init(group_id, read_safety_barrier);
     try reads.reads.prepareSearchWithConsistency(group_id, req, consistency);
+    if (usesRetainedQueryCarrier(req)) {
+        var policy = try owner.db().beginSearchPolicyLease();
+        defer policy.release();
+        var cover = try @import("../storage/native_retained_cover.zig").Owner.init(alloc, owner.db(), table_name, req.native_query_cut.?, req.cancellation orelse .none);
+        defer cover.deinit();
+        var summary = try cover.preflight(alloc, req, max_work);
+        errdefer summary.deinit(alloc);
+        try checkQueryDeadline(req);
+        try policy.check();
+        return summary;
+    }
     var summary = try owner.db().preflightSearchRequest(alloc, req, max_work);
     annotateVectorWorkerPreflight(alloc, &summary, req);
     return summary;
@@ -19029,7 +19130,7 @@ fn applyProvisionedQueryAggregations(
     if (req.aggregations_json.len == 0) return;
     const aggregation_req = requestWithResultIdentityGeneration(req, result.*);
     if (comptime !control_only_storage_sources) {
-        if (group_ids.len == 1) {
+        if (group_ids.len == 1 and (captured_db != null or !usesRetainedQueryCarrier(req))) {
             if (captured_db) |db| {
                 return try applyCapturedDbQueryAggregations(
                     alloc,
@@ -19295,7 +19396,7 @@ fn applyHostedProvisionedQueryAggregations(
 ) !void {
     if (req.aggregations_json.len == 0) return;
     const aggregation_req = requestWithResultIdentityGeneration(req, result.*);
-    if (comptime !control_only_storage_sources) if (group_ids.len == 1) {
+    if (comptime !control_only_storage_sources) if (group_ids.len == 1 and (captured_db != null or !usesRetainedQueryCarrier(req))) {
         var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return error.TableNotFound;
         defer route.deinit(alloc);
 

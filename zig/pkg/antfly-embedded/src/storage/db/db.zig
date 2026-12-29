@@ -31721,6 +31721,7 @@ pub const DB = struct {
                 errdefer readonly.close();
                 try self.copyQueryCutRowPolicyAuthority(&readonly);
                 try self.attachRetainedQueryRecovery(&readonly);
+                try readonly.requireRetainedQueryInstant();
                 try control.token().check();
                 readonly.retained_value_scope = @import("../../search/value_membership.zig").Scope.init(self.core.path, request.id, origin, request.expires_ms);
                 readonly.retained_remote_query_lease = lease;
@@ -31769,6 +31770,7 @@ pub const DB = struct {
         errdefer readonly.close();
         try self.copyQueryCutRowPolicyAuthority(&readonly);
         try self.attachRetainedQueryRecovery(&readonly);
+        try readonly.requireRetainedQueryInstant();
         try control.token().check();
         readonly.retained_value_scope = @import("../../search/value_membership.zig").Scope.init(self.core.path, request.id, origin, request.expires_ms).withSourceProof(source_proof);
         readonly.retained_query_lease = reader;
@@ -62049,8 +62051,24 @@ pub const DB = struct {
             return error.IndexRebuilding;
     }
 
+    fn hasLeasedNativeQueryCut(self: *const DB) bool {
+        return self.retained_value_scope != null and self.hasRetainedQueryCut();
+    }
+
+    // A sealed primary can move to a different physical owner. Check the
+    // original receipt before exposing any search, aggregation or row lease.
+    fn requireRetainedQueryInstant(self: *DB) !void {
+        var primary = try self.core.store.beginReadTxn();
+        defer primary.abort();
+        const owner = try apply_receipts.visibility.recoveryOwner(&primary) orelse return;
+        try requirePinnedInstant(&primary, owner.incarnation);
+    }
+
     fn requireDirectInstant(self: *DB, txn: *docstore_mod.DocStore.Txn) !void {
-        const domain = self.statementBinding().domain();
+        try requirePinnedInstant(txn, self.statementBinding().domain());
+    }
+
+    fn requirePinnedInstant(txn: *docstore_mod.DocStore.Txn, domain: ?[16]u8) !void {
         const window = try apply_receipts.visibility.pinnedWindow(txn, domain) orelse return;
         if (try window.interval(domain.?) == null) return error.IndexRebuilding;
     }
@@ -62105,7 +62123,7 @@ pub const DB = struct {
         }
         if (std.meta.eql(exec_ctx, types.ExecutionContext{})) {
             const text_read = db_query_search.hasStatementText(req);
-            if (req.read_mode == null and req.minimum_revision == null and text_read) {
+            if (req.read_mode == null and req.minimum_revision == null and text_read and !self.hasLeasedNativeQueryCut()) {
                 // Legacy shapes keep their existing executor. Once the
                 // statement shape is admitted, missing visibility must never
                 // fall back to mixing current rows with older postings.
@@ -71147,7 +71165,7 @@ pub const DB = struct {
             errdefer db.endDenseSearchAccess(access);
             const wait = if (profile) platform_time.monotonicNs() -| start else 0;
             try db.enforcePortableRuntimeGate();
-            try db.requireLegacyExecutor();
+            if (!db.hasLeasedNativeQueryCut()) try db.requireLegacyExecutor();
             if (force_shared) _ = try @import("privacy_read.zig").requirePublished(db, alloc, req);
             const before_generation = if (profile) platform_time.monotonicNs() else 0;
             const request = try db.searchRequestAtCurrentIdentityGeneration(req);
@@ -71300,6 +71318,18 @@ pub const DB = struct {
     }
 
     fn admitDenseStatement(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
+        // Profiled and ordinary vector reads share this admission path.
+        // A sealed cut owns the original ANN generation and primary. Keep
+        // the privacy check when declining a fresh live statement.
+        if (self.hasLeasedNativeQueryCut()) {
+            try db_query_search.checkSearchRequestDeadline(req);
+            if ((req.read_mode != null and req.read_mode != .snapshot) or req.minimum_revision != null or
+                req.minimum_revision_token != null or req.hasDistributedFloor()) return error.UnsupportedQueryRequest;
+            try self.lockApplySharedForPortableRuntime();
+            defer self.core.unlockApplyShared();
+            _ = try @import("privacy_read.zig").requirePublished(self, alloc, req);
+            return null;
+        }
         // Retry only failed acquisition. The frame holding the old primary
         // and catalog leases has unwound before waiting. A late execution
         // error cannot be retried against a different revision.
@@ -157569,7 +157599,7 @@ test "published text query pins one document generation under continuous replay"
     const runtime = bench and platform.env.getenv("ANTFLY_STATEMENT_RUNTIME_ALLOCATOR") != null;
     const a = if (runtime) platform.allocator.processAllocator(if (builtin.single_threaded) std.heap.page_allocator else std.heap.smp_allocator) else std.testing.allocator;
     const buckets = !bench or platform.env.getenv("ANTFLY_STATEMENT_BUCKETS") != null;
-    const rate = if (platform.env.getenv("ANTFLY_STATEMENT_WRITES_PER_SECOND")) |raw| try std.fmt.parseInt(u32, raw, 10) else 0;
+    const rate: u32 = if (bench) try std.fmt.parseInt(u32, platform.env.getenv("ANTFLY_STATEMENT_WRITES_PER_SECOND") orelse "0", 10) else 0;
     inline for (.{ false, true }) |lite| {
         for ([_]bool{ false, true }) |mixed| {
             for ([_]bool{ true, false }) |locked| {
@@ -205367,6 +205397,89 @@ test "storage.db snapshot admission sees idle closes on cached text and dense pu
         try std.testing.expectEqual(3, fresh.applied_position);
         try std.testing.expectEqual(try T.tick(9).next(), (try fresh.interval(owner.incarnation)).?.upper);
     }
+}
+
+test "storage.db snapshot admission replays an ordered cursor from a retained timeline" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("timeline-retained-query");
+    defer directory.cleanup();
+    const pins = try std.fmt.allocPrint(a, "{s}.query-pins", .{directory.path()});
+    defer a.free(pins);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, pins) catch {};
+    var db = try DB.open(a, directory.path(), .{
+        .identity_namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 },
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"body\":\"original\",\"_embeddings\":{\"vec\":[1,0]}}" },
+        .{ .key = "b", .value = "{\"body\":\"original\",\"_embeddings\":{\"vec\":[0,1]}}" },
+    }, .sync_level = .full_index });
+    try waitForDerivedReplayTarget(&db);
+    const T = @import("../statement_timeline.zig").Time;
+    const owner = apply_receipts.visibility.Owner{ .lineage = @splat(1), .incarnation = db.statementBinding().domain().? };
+    const active = db.core.byteRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
+    _ = try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, T.tick(1), bounds);
+    const cut = @import("native_query_cut.zig");
+    const id: [64]u8 = @splat('e');
+    var request: cut.Request = .{ .id = &id, .table_id = 7, .expires_ms = cut.nowMs() + 300_000, .create = true };
+    try db.captureQueryCut(request, .none);
+    try db.applyTimelineRows(&.{}, &.{"b"}, .{
+        .entry = .{ .owner = owner, .term = 1, .index = 2, .predecessor = 1 },
+        .assignment = .{ .physical = 2, .dependency = T.tick(1), .proposed = T.tick(2) },
+    }, false);
+    const req = types.SearchRequest{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "body", .text = "original" } },
+        .order_by = &.{.{ .field = "_id" }},
+        .search_after = &.{.{ .string = "a" }},
+        .limit = 1,
+        .read_mode = .snapshot,
+    };
+    try std.testing.expectError(error.UnsupportedQueryRequest, db.search(a, req));
+    request.create = false;
+    var retained = try db.openQueryCut(request, .none);
+    defer retained.close();
+    {
+        var txn = try retained.core.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expect(try apply_receipts.visibility.pinnedWindow(&txn, owner.incarnation) != null);
+    }
+    var page = try retained.search(a, req);
+    defer page.deinit();
+    try std.testing.expectEqual(1, page.hits.len);
+    try std.testing.expectEqualStrings("b", page.hits[0].id);
+
+    // An implicit replay must also use the original owner's timeline.
+    var implicit = req;
+    implicit.read_mode = null;
+    implicit.order_by = &.{};
+    implicit.search_after = &.{};
+    implicit.include_stored = false;
+    implicit.limit = 2;
+    var both = try retained.search(a, implicit);
+    defer both.deinit();
+    try std.testing.expectEqual(2, both.hits.len);
+
+    const nearest = types.DenseKnnQuery{ .vector = &.{ 0, 1 }, .k = 1 };
+    var vector = types.SearchRequest{ .index_name = "vec", .dense = nearest, .limit = 1, .include_stored = false };
+    var profiled = try retained.searchWithDenseProfile(a, vector);
+    defer profiled.result.deinit();
+    try std.testing.expectEqual(1, profiled.result.hits.len);
+    try std.testing.expectEqualStrings("b", profiled.result.hits[0].id);
+    vector.privacy_policy_version = @as([64]u8, @splat('x'));
+    try std.testing.expectError(error.IndexRebuilding, retained.searchWithDenseProfile(a, vector));
+
+    var lease = try retained.beginQueryReadLease();
+    defer lease.release();
+    var leased = try lease.search(a, req);
+    defer leased.result.deinit();
+    try std.testing.expectEqual(1, leased.result.hits.len);
+    try std.testing.expectEqualStrings("b", leased.result.hits[0].id);
 }
 
 test "storage.db snapshot admission orders row changes with closes without moving existing readers" {
