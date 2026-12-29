@@ -832,7 +832,12 @@ const Publication = enum { confirmed, unchanged, unknown };
 /// this control step is durable, including its revision, owner, ticket,
 /// request nonce and pending operation. This never grants a TAKE permit.
 fn checkPublication(store: *transactions.DurableSessionStore, expected: Record, prior_digest: ?[32]u8, context: RequestContext) Publication {
-    if ((expected.phase != .beginning and expected.phase != .finishing) or expected.recovery or expected.body_skipped) return .unknown;
+    if (expected.recovery or expected.body_skipped) return .unknown;
+    switch (expected.phase) {
+        .registering, .beginning, .finishing => {},
+        .idle, .ready => if (expected.pending != null) return .unknown,
+        else => return .unknown,
+    }
     context.ensureActive() catch return .unknown;
     const a = store.alloc;
     var observed = (loadModeControlled(store, a, expected.registration.connection, true, context) catch return .unknown) orelse return .unknown;
@@ -895,7 +900,17 @@ fn replaceControlled(store: *transactions.DurableSessionStore, principal: []cons
     const id = prior.registration.connection;
     const node = prior.registration.lease.node;
     changeControlled(store, id, principal, node, edit, context) catch |err| {
-        if (err != error.SessionWriteOutcomeUnknown or prior.phase != .executing or next.phase != .finishing) return err;
+        if (err != error.SessionWriteOutcomeUnknown) return err;
+        // These transitions only acknowledge control already visible in
+        // the native scope. READY still requires a separate, single-use
+        // TAKE. Never grant a permit by observing EXECUTING.
+        if ((prior.phase == .registering or prior.phase == .finishing) and next.phase == .idle or
+            prior.phase == .beginning and next.phase == .ready)
+        {
+            if (observedPublication(store, next, context)) return;
+            return err;
+        }
+        if (prior.phase != .executing or next.phase != .finishing) return err;
         switch (checkPublication(store, next, edit.replace.prior_digest, context)) {
             .confirmed => return,
             .unknown => return err,
@@ -921,9 +936,17 @@ pub fn markTemporaryOwner(store: *transactions.DurableSessionStore, owner: Tempo
 }
 
 pub fn create(store: *transactions.DurableSessionStore, principal: []const u8, registration: authority.scopes.Registration, actor: authority.prepared.Actor, instance: Id, head: u64, nonce: Id, now_ms: u64, previous_revision: u64) !void {
+    return createControlled(store, principal, registration, actor, instance, head, nonce, now_ms, previous_revision, .{});
+}
+
+pub fn createControlled(store: *transactions.DurableSessionStore, principal: []const u8, registration: authority.scopes.Registration, actor: authority.prepared.Actor, instance: Id, head: u64, nonce: Id, now_ms: u64, previous_revision: u64, context: RequestContext) !void {
     var value: Record = .{ .revision = std.math.add(u64, previous_revision, 1) catch return error.SqlProgramLimitExceeded, .registration = registration, .actor = actor, .principal = principal, .instance = instance };
     value.pending = value.controlRequest(head, nonce, .{ .register = registration });
-    try change(store, registration.connection, principal, registration.lease.node, .{ .create = .{ .value = value, .now_ms = now_ms } });
+    changeControlled(store, registration.connection, principal, registration.lease.node, .{ .create = .{ .value = value, .now_ms = now_ms } }, context) catch |err| {
+        // Registration binds both the new backend fence and the native
+        // request nonce. An older occupant of this connection is not proof.
+        if (err != error.SessionWriteOutcomeUnknown or !observedPublication(store, value, context)) return err;
+    };
 }
 pub fn begin(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, command: authority.scopes.Command, body: [32]u8, head: u64, nonce: Id, now_ms: u64) !Ticket {
     try prior.validate(store.alloc);
@@ -991,7 +1014,7 @@ pub fn takeForDelivery(store: *transactions.DurableSessionStore, principal: []co
 }
 /// Cancellation before take cannot justify dropping an existing session's
 /// locks. Persist a body-free begin/finish handoff instead of retiring it.
-pub fn skipBeforeTake(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, nonce: Id) !void {
+pub fn skipBeforeTake(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, nonce: Id, context: RequestContext) !void {
     try prior.validate(store.alloc);
     if (!std.mem.eql(u8, &instance, &ticket.instance) or prior.recovery or !std.meta.eql(prior.ticket, @as(?Ticket, ticket)) or
         (prior.phase != .beginning and prior.phase != .ready)) return error.SqlConnectionBusy;
@@ -1001,10 +1024,14 @@ pub fn skipBeforeTake(store: *transactions.DurableSessionStore, principal: []con
         next.phase = .finishing;
         next.pending = if (prior.pending != null and prior.pending.?.operation == .renew) prior.pending else next.controlRequest(0, nonce, .{ .finish = ticket.command });
     }
-    try replace(store, principal, prior, next);
+    try replaceControlled(store, principal, prior, next, context);
 }
 
 pub fn finish(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, head: u64, nonce: Id) !void {
+    return finishControlled(store, principal, prior, instance, ticket, head, nonce, .{});
+}
+
+pub fn finishControlled(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, head: u64, nonce: Id, context: RequestContext) !void {
     if (store.fail_command_finish_for_test.load(.acquire)) return error.InjectedSessionStoreFailure;
     try prior.validate(store.alloc);
     if (!std.mem.eql(u8, &instance, &ticket.instance) or (prior.pending != null and prior.control_effect == null and prior.pending.?.operation != .renew) or prior.phase != .executing or prior.recovery or !std.meta.eql(prior.ticket, @as(?Ticket, ticket))) return error.SqlConnectionBusy;
@@ -1013,7 +1040,7 @@ pub fn finish(store: *transactions.DurableSessionStore, principal: []const u8, p
     // A renewal may already have escaped. Preserve its exact expiry proof
     // across cancellation; the worker drains it before the saved control.
     next.pending = if (prior.pending != null and prior.pending.?.operation == .renew) prior.pending else next.controlRequest(head, nonce, .{ .finish = ticket.command });
-    try replace(store, principal, prior, next);
+    try replaceControlled(store, principal, prior, next, context);
 }
 pub fn renew(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, expires_at_ms: u64, head: u64, nonce: Id, now_ms: u64) !void {
     return renewControlled(store, principal, prior, instance, expires_at_ms, head, nonce, now_ms, .{});
@@ -1123,7 +1150,7 @@ pub const Port = struct {
     call: *const fn (*anyopaque, A, Call) anyerror![]u8,
     journal_context: ?*const RequestContext = null,
     retire_temporary: ?*const fn (*anyopaque, A, Record) anyerror!TemporaryProgress = null,
-    fn journalContext(self: Port) RequestContext {
+    pub fn journalContext(self: Port) RequestContext {
         var context = if (self.journal_context) |source| source.* else RequestContext{};
         // Control owns its own compare. It cannot submit the caller's SQL.
         context.sql_completion = null;

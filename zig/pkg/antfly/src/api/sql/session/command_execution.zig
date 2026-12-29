@@ -136,7 +136,7 @@ pub const Controller = struct {
                 .principal = try authority.principalDigest(a, self.actor.session_user),
                 .expires_at_ms = self.now() +| source.execution_lease_ms,
             } };
-            source.create(self.store, self.principal, registration, self.actor, self.instance, cut.head, try self.nonce(), self.now(), if (predecessor) |prior| prior.revision else 0) catch |err| switch (err) {
+            source.createControlled(self.store, self.principal, registration, self.actor, self.instance, cut.head, try self.nonce(), self.now(), if (predecessor) |prior| prior.revision else 0, self.port.journalContext()) catch |err| switch (err) {
                 error.SqlConnectionAlreadyExists => {},
                 else => return err,
             };
@@ -173,6 +173,21 @@ pub const Controller = struct {
         stage: enum { connection, predecessor, begin, assist, ticket, permit } = .connection,
         phase: []const u8 = "none",
         pending: []const u8 = "none",
+        retried_control: bool = false,
+
+        fn assist(self: *AdmissionProgress, owner: Controller, a: A, record: source.Record) !void {
+            owner.advance(a, record) catch |err| {
+                if (err != error.MetadataMutationNotApplied or self.retried_control) return err;
+                const request = record.pending orelse return err;
+                if (request.operation != .begin and request.operation != .finish) return err;
+                // Retry only the admission loop. It rereads both the command
+                // journal and the native scope before redelivering a durable
+                // control. Neither TAKE nor the SQL body runs here.
+                self.retried_control = true;
+                try owner.check();
+                try owner.runtime.pause(owner.runtime.ptr, 1);
+            };
+        }
     };
     fn takeCommand(self: Controller, a: A, body: [32]u8, progress: *AdmissionProgress) !Loan {
         try self.check();
@@ -192,6 +207,13 @@ pub const Controller = struct {
                 progress.stage = .begin;
                 const command: authority.scopes.Command = .{ .sequence = prior.next_command, .nonce = try self.nonce(), .executor = self.instance };
                 break :admission_loop source.beginObserved(self.store, a, self.principal, prior, self.instance, command, body, try self.nonce(), self.now(), self.port) catch |err| {
+                    // A lost reservation reply can coincide with a failed
+                    // confirmation read. No ticket escaped to the caller.
+                    // Only the original command nonce may skip this body.
+                    if (err == error.SessionWriteOutcomeUnknown) {
+                        self.abandon(a, .{ .instance = self.instance, .command = command, .body = body }, finish_nonce) catch {};
+                        return err;
+                    }
                     // No ticket was installed by a failed CAS. Assist only a
                     // proven renewal, never retry an unknown result or SQL.
                     if (err != error.SqlConnectionChanged) return err;
@@ -217,7 +239,7 @@ pub const Controller = struct {
             if (prior.phase != .finishing and !(prior.phase == .beginning and prior.body_skipped) and !(prior.phase == .idle and prior.pending != null and prior.pending.?.operation == .renew)) return error.SqlConnectionBusy;
             progress.stage = .assist;
             try self.check();
-            try self.advance(a, prior);
+            try progress.assist(self, a, prior);
             // Assisting an earlier DISCARD can advance the connection's
             // generation. Its successor command must pin the successor owner.
             relation_owner = try self.validateConnection(a, null);
@@ -237,34 +259,47 @@ pub const Controller = struct {
                 return .{ .controller = self, .ticket = ticket.forExecution(finish_nonce), .fence = fence, .finish_nonce = finish_nonce, .relation_owner = relation_owner };
             }
             if (owned.value.phase != .beginning) return error.SqlConnectionBusy;
-            try self.advance(a, owned.value);
+            try progress.assist(self, a, owned.value);
         }
         return error.SqlConnectionBusy;
     }
     fn abandon(self: Controller, a: A, ticket: source.Ticket, nonce_value: [16]u8) !void {
+        const Budget = @import("../../../replication/read_admission.zig").LookupBudget;
+        const cleanup = try Budget.start(Budget.catalog_timeout_ms).bind(.{});
         for (0..8) |_| {
             // The request may already have timed out during BEGIN. As with
             // Loan.finish, cleanup must still be able to read the journal.
-            var owned = try self.loadWithContext(a, .{});
+            // Bound all probes together, including a brief authority gap
+            // immediately after the lost reply.
+            try cleanup.ensureActive();
+            var owned = self.loadWithContext(a, cleanup) catch |err| {
+                if (!@import("antfly_local_sources").sql_errors.catalogReadUnavailable(err)) return err;
+                @import("antfly_platform").time.yieldBriefly();
+                continue;
+            };
             defer owned.deinit();
             if (owned.value.recovery or owned.value.body_skipped) return;
-            if (owned.value.phase == .executing) {
+            const saved = if (owned.value.phase == .executing) blk: {
                 // This errdefer runs only before a Loan could escape. A lost
                 // TAKE reply may have consumed the permit. Surrender only
                 // this attempt's permit, never grant one from a readback.
                 const taken = ticket.forExecution(nonce_value);
                 if (!std.meta.eql(owned.value.ticket, @as(?source.Ticket, taken)) or owned.value.control_effect != null) return;
-                source.finish(self.store, self.principal, owned.value, self.instance, taken, 0, nonce_value) catch |err| switch (err) {
-                    error.SqlConnectionChanged, error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown => continue,
-                    else => return err,
-                };
-                return;
-            }
-            if (!std.meta.eql(owned.value.ticket, @as(?source.Ticket, ticket))) return;
-            if (owned.value.phase != .beginning and owned.value.phase != .ready) return;
-            source.skipBeforeTake(self.store, self.principal, owned.value, self.instance, ticket, nonce_value) catch |err| switch (err) {
+                break :blk source.finishControlled(self.store, self.principal, owned.value, self.instance, taken, 0, nonce_value, cleanup);
+            } else blk: {
+                if (!std.meta.eql(owned.value.ticket, @as(?source.Ticket, ticket))) return;
+                if (owned.value.phase != .beginning and owned.value.phase != .ready) return;
+                break :blk source.skipBeforeTake(self.store, self.principal, owned.value, self.instance, ticket, nonce_value, cleanup);
+            };
+            // The guarded writer must open its own snapshot. If that
+            // observation fails, recheck the ticket before the next CAS.
+            saved catch |err| switch (err) {
                 error.SqlConnectionChanged, error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown => continue,
-                else => return err,
+                else => {
+                    if (!@import("antfly_local_sources").sql_errors.catalogReadUnavailable(err)) return err;
+                    @import("antfly_platform").time.yieldBriefly();
+                    continue;
+                },
             };
             return;
         }
