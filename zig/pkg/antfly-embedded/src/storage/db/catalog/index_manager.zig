@@ -2798,6 +2798,7 @@ pub const IndexManager = struct {
     const DenseVectorLoadContext = struct {
         manager: *IndexManager,
         index_name: []u8,
+        subgroup_training_only: bool = false,
 
         pub fn deinit(self: *DenseVectorLoadContext, alloc: Allocator) void {
             alloc.free(self.index_name);
@@ -21093,6 +21094,7 @@ pub const IndexManager = struct {
         // Subgroup training can borrow projections without persisting a
         // duplicate plane or making that optional plane a readiness dependency.
         configureDensePostingProjectionBuildWithPolicy(index, ctx, retain or subgroups, encoding);
+        ctx.subgroup_training_only = subgroups and !retain;
         index.external_vector_projection_build_retain = retain;
         index.external_vector_projection_build_required = retain and encoding == .float16;
     }
@@ -36855,8 +36857,9 @@ pub const IndexManager = struct {
         return supported;
     }
 
-    fn subgroupTrainingSource(manager: *IndexManager, generation: *const SharedVectorBlockGeneration) bool {
-        const resources = manager.resource_manager orelse return false;
+    fn subgroupTrainingSource(loader: *const DenseVectorLoadContext, generation: *const SharedVectorBlockGeneration) bool {
+        if (!loader.subgroup_training_only) return false;
+        const resources = loader.manager.resource_manager orelse return false;
         return resources.dense_subgroup_count != 0 and generation.opened.scorePrecision() == .authoritative_float32;
     }
 
@@ -36867,11 +36870,16 @@ pub const IndexManager = struct {
         const generation = loader.manager.acquireVectorBlockGenerationForRead() orelse return error.Unsupported;
         errdefer generation.release();
         if (generation.source_snapshot) |*snapshot| {
-            if (snapshot.store.wal_has_mutations) return error.Unsupported;
+            // A training-only build consumes exact values from this pinned
+            // source snapshot and never persists a WAL locator. Keep the
+            // original fence for every retained projection build.
+            if (snapshot.store.wal_has_mutations and
+                (!subgroupTrainingSource(loader, generation) or generation.opened.external_payloads != snapshot))
+                return error.Unsupported;
         }
         if (!vectorBlockGenerationExactAtSequence(generation, source_sequence) or
             (generation.opened.scorePrecision() != .authoritative_float32_with_bounded_float16 and
-                !subgroupTrainingSource(loader.manager, generation)))
+                !subgroupTrainingSource(loader, generation)))
             return error.Unsupported;
 
         // Descriptor admission is an optimization boundary, not a correctness
@@ -36960,7 +36968,7 @@ pub const IndexManager = struct {
             break :blk acquired;
         };
         defer if (release_generation) generation.release();
-        const train_from_source = subgroupTrainingSource(manager, generation) and !entry.index.external_vector_projection_build_retain;
+        const train_from_source = subgroupTrainingSource(loader, generation) and !entry.index.external_vector_projection_build_retain;
         if (!vectorBlockGenerationExactAtSequence(generation, source_sequence) or
             (generation.opened.scorePrecision() != .authoritative_float32_with_bounded_float16 and !train_from_source))
             return error.Unsupported;
@@ -37037,6 +37045,9 @@ pub const IndexManager = struct {
         for (reads, requests) |read, request| {
             if (request.err) |err| return err;
             const value = request.value orelse return error.NotFound;
+            // Training reads own only temporary scratch. Convert into the
+            // caller's buffer before the batch arena is reset.
+            if (train_from_source and value.encoding != .float32) return error.Unsupported;
             if ((train_from_source or request.located == .wal) and value.encoding == .float32) {
                 if (decode_scratch.len == 0) decode_scratch = try read_alloc.alloc(f32, dims);
                 values[read.position] = try nativePostingProjectionFromFloat32(
@@ -57998,6 +58009,7 @@ test "posting locality defaults to no copy and preserves explicit opt in and tra
     index.setExternalVectorBatchLocatedDistanceLoader(&context, IndexManager.scoreDenseVectorsFromNativeLocations);
     for ([_]vector_block_store_mod.Encoding{ .float16, .float32 }) |encoding| {
         IndexManager.configureDensePostingProjectionLayout(&index, &context, true, false, encoding);
+        try std.testing.expect(!context.subgroup_training_only);
         try std.testing.expect(index.external_vector_projection_build_loader != null);
         try std.testing.expect(index.external_vector_projection_build_retain);
         try std.testing.expectEqual(encoding == .float16, index.external_vector_projection_build_required);
@@ -58007,10 +58019,12 @@ test "posting locality defaults to no copy and preserves explicit opt in and tra
         try std.testing.expect(!index.external_vector_projection_build_retain);
         try std.testing.expect(!index.external_vector_projection_build_required);
         IndexManager.configureDensePostingProjectionLayout(&index, &context, null, true, encoding);
+        try std.testing.expect(context.subgroup_training_only);
         try std.testing.expect(index.external_vector_projection_build_loader != null);
         try std.testing.expect(!index.external_vector_projection_build_retain);
         try std.testing.expect(!index.external_vector_projection_build_required);
         IndexManager.configureDensePostingProjectionLayout(&index, &context, false, false, encoding);
+        try std.testing.expect(!context.subgroup_training_only);
         try std.testing.expect(index.external_vector_projection_build_loader == null);
         try std.testing.expect(index.hasExternalVectorLoader());
         try std.testing.expect(index.external_vector_batch_bounded_distance_loader != null);

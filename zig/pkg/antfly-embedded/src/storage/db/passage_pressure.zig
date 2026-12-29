@@ -569,6 +569,48 @@ fn truth(rows: usize, answers: []const Result) !void {
     }
 }
 
+// Exercise the normal external-vector build, including source rows that
+// remain in a pinned WAL at checkpoint time. An empty plan would preserve
+// the digest too, so require the native range scorer on both opens.
+pub fn checkSubgroupPublication(comptime DB: type, path: []const u8) !void {
+    const rows = 8192;
+    const a = std.heap.page_allocator;
+    var first: [8]Result = undefined;
+    for (0..2) |iteration| {
+        var manager = Manager.init(.{});
+        defer manager.deinit(a);
+        var cache = Cache.init(a, 64 * 1024 * 1024);
+        cache.attachResourceManager(&manager);
+        defer cache.deinit();
+        const db = try DB.openOwned(a, path, .{
+            .resource_manager = &manager,
+            .lsm_cache = &cache,
+            .ttl_cleanup = .{ .enabled = false },
+            .table_storage = .{ .dense_embeddings = .vector_store },
+        });
+        defer db.closeOwned();
+        if (iteration == 0) {
+            try configure(db, a);
+            _ = try ingest(db, rows, true);
+            try db.runUntilIdle();
+            try db.sync(false);
+        }
+        try db.waitForCurrentSyncLevel(.full_index);
+        for (&first, 0..) |*expected, q| {
+            var work = Work{};
+            var request = Sample{ .mode = "hbc" };
+            const answer = try searchSample(db, rows, q, &work, &request);
+            try std.testing.expect(work.hbc_subgroup_leaves_scored != 0);
+            if (iteration == 0) {
+                expected.* = answer;
+            } else {
+                try std.testing.expectEqualSlices(u32, &expected.ids, &answer.ids);
+                try std.testing.expectEqualSlices(f32, &expected.scores, &answer.scores);
+            }
+        }
+    }
+}
+
 pub fn run(comptime DB: type, path: []const u8, schedule: []const u8) !void {
     const controlled = std.mem.eql(u8, schedule, "controlled");
     if (!controlled and !std.mem.eql(u8, schedule, "live")) return error.InvalidSchedule;

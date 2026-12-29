@@ -826,6 +826,12 @@ python3 "$probe" "$binary" zig-out/routing.json --study routing \
   source blocks and no retained projection plane, the builder can train
   from up to 8 MiB of temporary source bytes per leaf. It uses the
   ordinary verified batch reader and retains the subgroup metadata only.
+  Training can also consume float32 rows from the pinned source WAL
+  when the reference map covers the exact posting sequence and resolves
+  into that same snapshot. It cannot persist WAL references. The focused
+  subgroup suite checks that broad searches actually score grouped
+  leaves both after ingestion and after reopening. Successful coverage
+  alone does not imply a single row was safe to skip.
   Inspect the broad probe's coverage for plans, grouped leaves, missing
   groups and row snapshots before interpreting a zero skip count.
 * Routing uses a separate text fixture with nested eligibility sets.
