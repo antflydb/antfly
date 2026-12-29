@@ -8503,7 +8503,11 @@ fn decoderBlockImpl(
     // no keys.
     const fuse_queries_only = shares_kv and config.gemma4_mtp_assistant and
         decode_context != null and decode_context.?.plain_kv != null;
-    if (paged_heads == null and (!shares_kv or fuse_queries_only) and config.family == .gemma and config.position_encoding == .rope and batch == 1) fused_blk: {
+    // A row-batched plain-KV step (a speculative verify, even of one row)
+    // rotates each row at its own position (`plainKvBatchAttention`); the
+    // fused norm and RoPE take one offset from the decode context.
+    const row_batched = decode_context != null and decode_context.?.plain_kv_batch != null;
+    if (paged_heads == null and !row_batched and (!shares_kv or fuse_queries_only) and config.family == .gemma and config.position_encoding == .rope and batch == 1) fused_blk: {
         const rope_dim = config.layerRopeActiveDim(layer);
         const rope_theta = config.layerRopeEffectiveTheta(layer);
         const offset = positionOffset(seq_len, total, decode_context);
