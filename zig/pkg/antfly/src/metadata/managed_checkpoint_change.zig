@@ -305,6 +305,30 @@ pub const Progress = struct {
     }
 };
 
+/// The same envelope also carries installations, approvals and read-only
+/// probes. Only a new publication may move past an unrelated catalog slot.
+pub fn decodePublication(arena: A, bytes: []const u8) !@FieldType(Command, "publish") {
+    const command = try decode(arena, bytes);
+    if (command != .publish or command.publish.observed_archive != null) return error.CheckpointActivationChanged;
+    return command.publish;
+}
+
+/// Bind the preflight result to the exact publication before allowing the
+/// state machine to do the compare at a later position. The predicted
+/// revision and archive hash are not receipts for that later position.
+pub fn requirePublication(a: A, bytes: []const u8, progress: *const Progress) !void {
+    if (progress.observed or progress.live != null or progress.checksum == null) return error.InvalidCheckpointActivation;
+    const published = progress.published orelse return error.InvalidCheckpointActivation;
+    const decision = progress.decision orelse return error.InvalidCheckpointActivation;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const publication = try decodePublication(arena.allocator(), bytes);
+    if (!std.meta.eql(progress.ref, publication.ref) or
+        !std.meta.eql(published.scope, decision.predecessor.scope) or
+        !std.meta.eql(published.cohort, decision.cut.cohort)) return error.CheckpointActivationChanged;
+    try decision.requireRetry(publication.decision);
+}
+
 /// A lost publication reply must resolve through the signed terminal
 /// archive. A matching cohort alone does not identify a particular change.
 pub fn publishedProgress(a: A, reader: anytype, terminal: archive.Terminal, command: *const Command) !Progress {
@@ -798,6 +822,17 @@ pub const testing = if (@import("builtin").is_test) struct {
         }
         const ready = try txn.propose(auth, publish);
         try t.expectEqual(commit.published, ready.progress.published.?);
+        const encoded_publication = try std.json.Stringify.valueAlloc(scratch, publish, .{});
+        var verified = ready.progress;
+        try t.expectError(error.InvalidCheckpointActivation, requirePublication(a, encoded_publication, &verified));
+        verified.checksum = @splat(1);
+        try requirePublication(a, encoded_publication, &verified);
+        try t.expectError(error.CheckpointActivationChanged, requirePublication(a, try std.json.Stringify.valueAlloc(scratch, collect, .{}), &verified));
+        verified.decision.?.cut.leader_term += 1;
+        try t.expectError(error.CheckpointActivationChanged, requirePublication(a, encoded_publication, &verified));
+        verified.decision = ready.progress.decision;
+        verified.ref.operation[0] ^= 1;
+        try t.expectError(error.CheckpointActivationChanged, requirePublication(a, encoded_publication, &verified));
         try t.expectEqualSlices(u8, commit.source_manifest, ready.publication.?.source_manifest);
         try t.expectEqualSlices(u8, commit.converted_manifest, ready.publication.?.converted_manifest);
         try t.expectEqualSlices(activation.Approval, commit.approvals, ready.publication.?.approvals);

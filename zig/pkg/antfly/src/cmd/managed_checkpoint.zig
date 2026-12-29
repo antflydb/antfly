@@ -46,7 +46,8 @@ const usage =
     \\with "decision" and "converted_manifest". Refresh current after membership
     \\changes. Confirm each installed file and approval with confirm_slot.
     \\Preview, retry and verify also accept {"binding": ..., "generation": N}.
-    \\Use retry for a pending command. Verify only observes a committed archive.
+    \\Preview after an unknown outcome. Retry only the pending command at the
+    \\reported generation. Verify only observes a committed archive.
     \\After an election, supersede a pinned collect or publish with the new
     \\leader's current and ballot at the exact journal generation. Confirm all
     \\installed slots again, collect the new ballot and obtain fresh approvals.
@@ -297,9 +298,10 @@ fn advance(a: A, context: Context, source: anytype, action: Action, input: *cons
     // after reply loss. A new action must target the exact observed cursor.
     if (action == .enroll or action == .preview) return .{ .next = before };
     if (action == .retry) {
+        if (input.generation.? != before.generation) return error.CheckpointActivationChanged;
         if (before.pending_command == null) return error.IncompleteCheckpointActivation;
         switch (before.phase) {
-            .start, .collect, .publish => return store.retry(source, a, context),
+            .start, .collect, .publish => return store.retryObserved(source, a, context, before),
             .install, .approve, .verify => return error.InvalidCheckpointActivation,
         }
     }
@@ -592,7 +594,7 @@ pub const testing = if (@import("builtin").is_test) struct {
         try t.expectEqual(0, owner.calls);
         input.generation = out.generation;
         input.source_manifest = commit.source_manifest;
-        owner.lose = 2;
+        owner.lose = 4;
         try t.expectError(error.MetadataMutationOutcomeUnknown, invoke(a, &owner, keys, path, .start, input, &out));
         const pending = out.next.?.pending_command.?;
         var cold: Input = .{ .binding = binding, .generation = input.generation };
@@ -600,6 +602,19 @@ pub const testing = if (@import("builtin").is_test) struct {
         try t.expectEqual(pending, out.next.?.pending_command.?);
         try t.expectError(error.MetadataMutationOutcomeUnknown, invoke(a, &owner, keys, path, .verify, cold, &out));
         try t.expectEqual(2, owner.calls);
+        // The old high-water mark can inspect the journal but cannot
+        // authorize dispatch. A second lost reply must leave the exact
+        // command pinned at its new generation across a cold reopen.
+        try t.expectError(error.CheckpointActivationChanged, invoke(a, &owner, keys, path, .retry, cold, &out));
+        try t.expectEqual(2, owner.calls);
+        cold.generation = out.generation;
+        try t.expectError(error.MetadataMutationOutcomeUnknown, invoke(a, &owner, keys, path, .retry, cold, &out));
+        try t.expectEqual(4, owner.calls);
+        try t.expectEqual(cold.generation.? + 1, out.generation.?);
+        try t.expectEqual(pending, out.next.?.pending_command.?);
+        try invoke(a, &owner, keys, path, .preview, cold, &out);
+        try t.expectEqual(pending, out.next.?.pending_command.?);
+        cold.generation = out.generation;
         try invoke(a, &owner, keys, path, .retry, cold, &out);
         try t.expectEqual(pending, out.confirmed.?.command_sha256.?);
         input.source_manifest = null;

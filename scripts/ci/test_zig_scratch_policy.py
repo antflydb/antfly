@@ -4521,13 +4521,21 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn(
             "if(native_initial)ProofPolicy.native_initial_child.version()", submit
         )
+        recovery = function_flow(command, "recoveryDecoderVersion")
         self.assertIn(
-            "constdurable_minimum=if(native_begin_minimum==protocol.native_fk_lifetime_version)"
-            "@max(proof_minimum,native_begin_minimum)elseproof_minimum;",
+            "if(self.track_native_lifetime)returnprotocol.native_fk_lifetime_version;",
+            recovery,
+        )
+        self.assertIn(
+            "if(plan.track_native_lifetime)protocol.native_fk_lifetime_version",
+            recovery,
+        )
+        self.assertIn(
+            "constactivation=@max(proof_minimum,command.recoveryDecoderVersion(0));",
             submit,
         )
         self.assertLess(
-            submit.index("ensureDurableDecoderActivation(svc,context,durable_minimum)"),
+            submit.index("ensureDurableDecoderActivation(svc,context,activation)"),
             submit.index("store.preflightFkInitialCreateCommand("),
         )
         store = (root / "metadata/storage/apply_store.zig").read_text()

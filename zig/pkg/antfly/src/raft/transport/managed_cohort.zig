@@ -388,6 +388,7 @@ pub const Link = struct {
             channel: ?Token = null,
             sequence: u64 = 0,
         } = .{},
+        membership_delivery: std.Io.Mutex = .init,
         checkpoint: ?CheckpointAttempt = null,
     };
 
@@ -1209,6 +1210,25 @@ pub const Link = struct {
         return (RowActivation{ .challenge = challenge, .signatures = signatures[0..self.peers.len], .contributions = contributions }).encode(a);
     }
 
+    pub const LearnerDelivery = struct {
+        mutex: *std.Io.Mutex,
+        io: std.Io,
+
+        pub fn release(self: LearnerDelivery) void {
+            self.mutex.unlock(self.io);
+        }
+    };
+
+    /// The private receiver has one pending channel per source voter. Drain
+    /// a live delivery and keep its next heartbeat from replacing the
+    /// bootstrap sender's channel between open and prefix acceptance.
+    pub fn reserveLearnerDelivery(self: *Link, node: u64) !LearnerDelivery {
+        if (!self.membership_only or node == self.local_node) return error.Forbidden;
+        const peer = &self.peers[findPeer(self.voter_ids, node) orelse return error.Forbidden];
+        try peer.membership_delivery.lock(self.io);
+        return .{ .mutex = &peer.membership_delivery, .io = self.io };
+    }
+
     /// The bootstrap sender must observe the receiver's explicit HTTP
     /// acceptance. Ordinary Raft delivery may instead defer a failed batch.
     pub fn sendLearnerPrefix(self: *Link, message: raft.core.Message) !void {
@@ -1424,6 +1444,10 @@ pub const Link = struct {
         const peer = &self.peers[findPeer(self.voter_ids, batch.peer_id) orelse return error.Forbidden];
         const base = peer.endpoint orelse return error.MissingPeerEndpoint;
         if (!std.mem.eql(u8, base, batch.base_uri) or batch.source_id != self.local_node) return error.Forbidden;
+        // A busy learner lane only defers this peer's regenerable Raft
+        // traffic. Never hold up the other voters on the same sender worker.
+        if (self.membership_only and !peer.membership_delivery.tryLock()) return error.CohortChannelUnavailable;
+        defer if (self.membership_only) peer.membership_delivery.unlock(self.io);
         const checkpoint = std.mem.eql(u8, batch.content_type, checkpoint_media_type);
         const attempt = if (checkpoint) std.mem.readInt(u64, batch.body[0..8], .big) else 0;
         const payload = if (checkpoint) batch.body[8..] else batch.body;
@@ -2201,9 +2225,16 @@ test "managed cohort peer envelopes enforce sender pins across open, accept, bat
         accepted: usize = 0,
         opens: usize = 0,
         fault: enum { none, strip_open, wrong_key, corrupt_accept, strip_batch, corrupt_batch, replay } = .none,
+        live: ?*Link = null,
+        heartbeat: ?raft.runtime.transport_iface.PeerBatch = null,
+        competing: bool = false,
+        blocked: usize = 0,
 
         fn accept(ptr: *anyopaque, _: Identity, batch: raft.runtime.transport_iface.PeerBatch) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            // A temporary learner accepts the pinned log prefix but cannot
+            // participate in ordinary Raft traffic until import.
+            if (self.competing) return error.Forbidden;
             try t.expectEqual(.heartbeat, batch.groups[0].messages[0].msg_type);
             self.accepted += 1;
         }
@@ -2223,6 +2254,17 @@ test "managed cohort peer envelopes enforce sender pins across open, accept, bat
             if (!open and self.fault == .corrupt_batch) bytes[bytes.len - 1] ^= 1;
             var reply = try self.follower.handle(a, incoming);
             errdefer reply.deinit(a);
+            if (open and !self.competing) if (self.live) |live| {
+                // Schedule a second, authenticated sender from the same
+                // voter between opening the channel and its first batch.
+                self.competing = true;
+                defer self.competing = false;
+                live.sendBatch(self.heartbeat.?) catch |err| switch (err) {
+                    error.CohortChannelUnavailable => self.blocked += 1,
+                    error.CohortChannelRejected => {},
+                    else => return err,
+                };
+            };
             if (open and self.fault == .corrupt_accept) reply.body[reply.body.len - 1] ^= 1;
             if (!open and self.fault == .replay) try t.expectError(error.ReplayedCohortBatch, self.follower.acceptEnvelope(bytes, false));
             return reply;
@@ -2300,6 +2342,28 @@ test "managed cohort peer envelopes enforce sender pins across open, accept, bat
     try leader.sendBatch(batch);
     try t.expectEqual(opens + 1, fixture.opens);
     try t.expectEqual(2, fixture.accepted);
+    try t.expectError(error.Forbidden, leader.reserveLearnerDelivery(5));
+    leader.membership_only = true;
+    follower.membership_only = true;
+    try t.expectError(error.Forbidden, leader.reserveLearnerDelivery(3));
+    try t.expectError(error.Forbidden, leader.reserveLearnerDelivery(7));
+    var transfer = leader;
+    var transfer_peers = peers;
+    transfer_peers[1].outbound = .{};
+    transfer.peers = &transfer_peers;
+    peers[1].outbound = .{};
+    fixture.live = &leader;
+    fixture.heartbeat = batch;
+    {
+        const delivery = try leader.reserveLearnerDelivery(batch.peer_id);
+        defer delivery.release();
+        try transfer.sendBatch(batch);
+    }
+    try t.expectEqual(1, fixture.blocked);
+    try t.expectEqual(3, fixture.accepted);
+    fixture.live = null;
+    try leader.sendBatch(batch);
+    try t.expectEqual(4, fixture.accepted);
     leader.max_bytes = Link.batch_overhead;
     try t.expectError(error.RequestTooLarge, leader.sendBatch(batch));
 }

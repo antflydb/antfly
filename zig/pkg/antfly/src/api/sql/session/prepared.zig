@@ -25,7 +25,7 @@ const ast = @import("antfly_local_sources").sql_ast;
 const Budget = @import("antfly_local_sources").sql_memory_budget;
 const connection_record = @import("connection_record.zig");
 
-const key = "\x00sql-prepared-v1";
+pub const key = "\x00sql-prepared-v1";
 pub const max_resources = 128;
 pub const max_statement_bytes = 64 << 10;
 pub const max_record_bytes = 4 << 20;
@@ -486,7 +486,7 @@ test "SQL prepared resources follow journal ownership without transferring issue
         reads: usize = 0,
         writes: usize = 0,
 
-        fn read(raw: *anyopaque, _: std.mem.Allocator, ctx: RequestContext) !Erased.ReadTxn {
+        fn read(raw: *anyopaque, _: std.mem.Allocator, ctx: RequestContext, _: []const []const u8) !Erased.ReadTxn {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), ctx.deadline_ns);
             self.reads += 1;

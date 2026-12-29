@@ -56,12 +56,28 @@ fn onlyFields(opts: Options, comptime extra: []const []const u8) bool {
 /// require the privacy fence and the recipient's full command validation.
 pub fn isCapturedGroupRead(key: []const u8, opts: Options) bool {
     if (!opts.route_captured_group or !onlyFields(opts, &.{
-        "route_captured_group", "privacy_policy_version", "relational_integrity_catalog", "relational_topology_json",
+        "route_captured_group", "retry_remote_read_index", "privacy_policy_version", "relational_integrity_catalog", "relational_topology_json",
     })) return false;
     const json = opts.relational_topology_json;
     if (opts.relational_integrity_catalog) return json.len == 0;
     if (std.mem.eql(u8, json, "{\"mode\":\"identity\"}")) return true;
     return key.len == 0 and std.mem.startsWith(u8, json, "{\"mode\":\"context_read\",\"context\":{");
+}
+
+/// Routing hints only. A native status probe still crosses the ordinary
+/// privacy and owner checks and must carry exactly one read-only control.
+pub fn isCapturedNativeStatus(opts: Options) bool {
+    if (!opts.route_captured_group or !onlyFields(opts, &.{
+        "route_captured_group",       "privacy_policy_version",       "relational_topology_json",
+        "relational_activation_json", "relational_index_status_json",
+    })) return false;
+    if (opts.relational_topology_json.len != 0)
+        return opts.relational_activation_json.len == 0 and opts.relational_index_status_json.len == 0 and
+            std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"sql_relation_binding\"}");
+    if (opts.relational_activation_json.len != 0)
+        return opts.relational_index_status_json.len == 0 and
+            std.mem.eql(u8, opts.relational_activation_json, "{\"mode\":\"status\"}");
+    return opts.relational_index_status_json.len != 0;
 }
 
 pub fn classify(key: []const u8, opts: Options) ?Kind {

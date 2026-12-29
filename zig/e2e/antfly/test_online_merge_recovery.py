@@ -1187,6 +1187,56 @@ def test_fault_proxy_tick_override_handles_cli_defaults(explicit):
         assert command[command.index(option) + 1] == "50"
 
 
+class PartitionBirthFault(OwnerLinkFault):
+    """Stop the new child's receipt while allowing setup and late parent retries."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.prior_tables = None
+        self.blocked_children = set()
+
+    def hold_next_child(self, prior_tables):
+        with self.lock:
+            self.prior_tables = frozenset(prior_tables)
+
+    def block(self, index, body):
+        if not body.get("_fault_path", "").endswith("/system-catalog"):
+            return False
+        command = body.get("fk_initial_create_mutate", {})
+        if command.get("action") != "child_provisioned":
+            return False
+        child = command["child_table_id"]
+        with self.lock:
+            if self.healed or self.prior_tables is None or child in self.prior_tables:
+                return False
+            self.hits.add(index)
+            self.blocked_children.add(child)
+            return True
+
+    def held(self, child):
+        with self.lock:
+            return self.blocked_children == {child}
+
+
+def test_partition_birth_fault_targets_only_new_child_receipts():
+    fault = PartitionBirthFault("partition_child_receipt")
+    receipt = {
+        "_fault_path": "/internal/system-catalog",
+        "fk_initial_create_mutate": {
+            "action": "child_provisioned",
+            "child_table_id": 23,
+        },
+    }
+    assert not fault.block(0, receipt)
+    fault.hold_next_child([12, 23])
+    assert not fault.block(0, receipt)
+    receipt["fk_initial_create_mutate"]["child_table_id"] = 34
+    assert fault.block(1, receipt)
+    assert fault.held(34)
+    fault.heal()
+    assert not fault.block(2, receipt)
+
+
 class OcrPublicationFault(OwnerLinkFault):
     def __init__(self, window):
         super().__init__(window)
@@ -1873,6 +1923,8 @@ def inject_owner_link_fault(window, params, monkeypatch):
         "backup_freeze_crash",
     ):
         fault_type = BackupReplyFault
+    elif window == "partition_child_receipt":
+        fault_type = PartitionBirthFault
     elif window in ("ocr_decoder", "ocr_stage"):
         fault_type = OcrPublicationFault
     elif window.startswith("cdc_"):
@@ -1890,7 +1942,8 @@ def inject_owner_link_fault(window, params, monkeypatch):
         "ocr_stage",
     )
     proxy_catalog = (
-        window == "initial_fk_child_provision" or window in _INITIAL_FK_BARRIERS
+        window in ("initial_fk_child_provision", "partition_child_receipt")
+        or window in _INITIAL_FK_BARRIERS
     )
     options = params.get("three_by_three_backup_cluster")
     data_voters = options.get("data_voters", 3) if isinstance(options, dict) else 3

@@ -68,20 +68,21 @@ fn bindIdentityMode(root: *execution.Adapter, a: std.mem.Allocator, comptime wir
     try root.context.ensureActive();
     const frame = try root.lockingFrame();
     const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
-    var executing = try frame.loadExecuting(a, now, root.context);
-    const registration = executing.value.registration;
-    executing.deinit();
+    const bound = try @import("../session/connections.zig").loadExecuting(&frame, a, root.server.localSessionNodeId(), now, root.context);
+    var connection = bound.connection;
+    defer connection.deinit();
     var native: producer.NativePort = .{ .server = root.server, .context = root.context };
     const port = native.port();
-    const wire: WireBinding = .{ .frame = frame, .registration = registration, .port = port };
+    const wire: WireBinding = .{ .frame = frame, .registration = bound.registration, .port = port };
     const bytes = try port.call(port.ptr, a, .{ .sql_lock_read = .{ .incarnation = frame.fence.backend.incarnation, .standalone = frame.fence.standalone, .actor = frame.actor, .database = frame.fence.database, .backend = frame.fence.backend } });
     defer a.free(bytes);
     var cut = try std.json.parseFromSlice(authority.Snapshot, a, bytes, .{});
     defer cut.deinit();
     if (!cut.value.notification_capable) return null;
     if (cut.value.group != frame.fence.group or !std.mem.eql(u8, &cut.value.incarnation, &frame.fence.backend.incarnation) or cut.value.standalone != frame.fence.standalone) return error.CatalogGenerationChanged;
-    var connection = try @import("../session/connections.zig").loadControlled(frame.source, a, frame.connection, frame.principal, root.server.localSessionNodeId(), now, root.context.sql_command_fence, port.journalContext());
-    defer connection.deinit();
+    try root.context.ensureActive();
+    const checked_at = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
+    if (bound.registration.lease.expires_at_ms <= checked_at) return error.SqlConnectionBusy;
     if (wire_startup and (!std.meta.eql(connection.value.wire_epoch, @as(?[16]u8, frame.instance)) or connection.value.notification_pid != null)) return error.SqlConnectionChanged;
     var pid: ?i32 = null;
     if (cut.value.notification_binding) |binding| {
@@ -113,7 +114,7 @@ fn bindIdentityMode(root: *execution.Adapter, a: std.mem.Allocator, comptime wir
         if (recovered and !(wire.current(a, connection.value.generation, accepted, null) catch false)) return error.SessionWriteOutcomeUnknown;
         try root.context.ensureActive();
     } else {
-        _ = try connections.mutateWithCommand(frame.source, .{ .notification_identity = .{ .id = frame.connection, .generation = connection.value.generation, .sender_pid = accepted } }, frame.principal, root.server.localSessionNodeId(), now, root.context.sql_command_fence);
+        _ = try connections.mutateWithCommand(frame.source, .{ .notification_identity = .{ .id = frame.connection, .generation = connection.value.generation, .sender_pid = accepted } }, frame.principal, root.server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, root.context.sql_command_fence);
     }
     return accepted;
 }

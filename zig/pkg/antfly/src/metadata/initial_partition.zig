@@ -140,6 +140,34 @@ test "schema validation publication hidden partition birth waits for the admitte
     const intent: Intent = .{ .transition = transition, .parent_guard = guard, .parent_before = .{ .table_id = 7, .name = "parent", .schema_json = parent_schema }, .parent_after = .{ .table_id = 7, .name = "parent", .schema_json = parent_after, .schema_reader_requirements = try local.schema_mod.readerRequirementsForDefinitions(a, parent_after, "") }, .parent_ranges = &.{.{ .table_id = 7, .group_id = 201, .range_id = 201, .doc_identity_shard_id = 201, .doc_identity_range_id = 201, .start_key = "" }} };
     const plan: publication.InitialCreatePlan = .{ .id = @splat(9), .catalog_id = 3, .expected_catalog_revision = 0, .namespace_id = 2, .logical_name = "child", .retirement_scope = .hosted_store, .child = .{ .table_id = child_id, .name = child_name, .schema_json = child_schema, .schema_reader_requirements = try local.schema_mod.readerRequirementsForDefinitions(a, child_schema, "") }, .child_ranges = &.{.{ .table_id = child_id, .group_id = 200, .range_id = 200, .doc_identity_shard_id = 200, .doc_identity_range_id = 200, .start_key = "" }}, .parents = &.{}, .partition_birth = intent };
     try plan.validate(a);
+    const protocol = @import("topology_protocol.zig");
+    var reserve: publication.InitialCommand = .{
+        .plan_id = plan.id,
+        .child_table_id = child_id,
+        .expected_revision = 0,
+        .action = .begin,
+        .plan = plan,
+    };
+    const prefix = protocol.consensus_proof_version;
+    try std.testing.expectEqual(0, reserve.recoveryDecoderVersion(0));
+    try std.testing.expectEqual(prefix, reserve.recoveryDecoderVersion(prefix));
+    reserve.plan.?.child.sql_persistence = .{
+        .kind = .unlogged,
+        .owner_node_id = 7,
+        .owner_store_id = 7,
+        .generation_instance = @splat(6),
+        .data_generation = 1,
+    };
+    try std.testing.expectEqual(protocol.native_initial_fk_provision_recovery_version, reserve.recoveryDecoderVersion(0));
+    try std.testing.expectEqual(prefix, reserve.recoveryDecoderVersion(prefix));
+    reserve.plan.?.partition_birth.?.parent_before.sql_persistence = reserve.plan.?.child.sql_persistence;
+    try std.testing.expectEqual(protocol.index_command_fence_version, reserve.recoveryDecoderVersion(0));
+    try std.testing.expectEqual(protocol.index_command_fence_version, reserve.recoveryDecoderVersion(prefix));
+    reserve.plan.?.partition_birth = null;
+    try std.testing.expectEqual(protocol.native_initial_fk_provision_recovery_version, reserve.recoveryDecoderVersion(prefix));
+    reserve.plan = null;
+    reserve.action = .cancel;
+    try std.testing.expectEqual(0, reserve.recoveryDecoderVersion(prefix));
     const digest = try plan.digest(a);
     var initial: publication.InitialPublication = .{
         .plan = plan,

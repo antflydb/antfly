@@ -14080,13 +14080,24 @@ for intermediate encrypted builds or qualify every signed proof family.
 
 #### Local encrypted replica recovery
 
-Run the 78-case recovery check from the repository root with the E2E
-Python environment and the CLI under test.
+For the 78-case encrypted replica suite and secondary index recovery, build a stripped
+Debug CLI without local inference. These tests use supplied vectors and
+HTTP fixtures for embeddings. Keep the default model runtime for tests
+that exercise local models. Run from the repository root with the E2E
+Python environment installed.
 
 ```sh
+(cd zig && python3 tools/run_bounded_zig_build.py -- build antfly \
+  -Dlocal-inference=false -Dstrip=true -j1)
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus encrypted-replica-recovery --binary zig/zig-out/bin/antfly
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-secondary-index-recovery --binary zig/zig-out/bin/antfly
 ```
+
+Use `--list-cases` with either focus to inspect its current cases without
+starting voters. The runner fingerprints the binary and checks the volume
+evidence recorded by each case.
 
 The [index source test](e2e/antfly/test_index_source_proof.py) delays
 claim delivery until all six Raft or QuePaxa processes have restarted.
@@ -16671,9 +16682,10 @@ until both metadata and data voters have upgraded. During a data-first
 roll, a released metadata group can still reject decision admission
 after the last data restart. Released data leaders cannot validate
 the version 2 decision fence used to guard commits during topology
-changes. For ordinary stateless batches on one table, the upgraded
-coordinator checks locally hosted Raft participant groups before the
-first non-history BEGIN. A group below the required protocol floor
+changes. For ordinary stateless batches spanning multiple groups, the
+upgraded coordinator checks locally hosted Raft participants, including
+those added by foreign keys, before the first non-history BEGIN.
+A group below the required protocol floor
 must pass a peer preflight. If that fails, the coordinator returns
 HTTP 503 with `transaction_precommit_aborted`. Preserve the entire
 batch for retry after the roll. Never split an atomic operation into

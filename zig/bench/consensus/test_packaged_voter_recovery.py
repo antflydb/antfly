@@ -269,6 +269,10 @@ def test_rotation_pins_live_and_retired_voter_wal_controls(tmp_path, monkeypatch
 
     def inspect(command, **_):
         copies = json.loads(command[3].read_bytes())["copies"]
+        # A set of members alone would hide repeated WAL receipts, which
+        # the retention verifier must reject even if the digests agree.
+        assert len({row["ref"] for row in copies}) == len(copies)
+        assert len({row["path"] for row in copies}) == len(copies)
         for store in (live, retired):
             key = next(
                 row for row in copies if Path(row["path"]) == store / "directory.key"
@@ -693,6 +697,101 @@ def test_receipt_header_requires_the_enrolled_format(tmp_path, protected):
                 snapshot_receipt_bytes(path, protected=protected)
         if magic == b"AFQASNP2":
             assert snapshot_receipt_bytes(path, predecessor=True) == (300, 76800)
+
+
+@pytest.mark.parametrize("protected", (False, True))
+def test_successor_snapshot_matches_installed_claim_without_raw_wal_markers(
+    tmp_path, protected
+):
+    from hosted_catalog_recovery import verify_successor_snapshot
+
+    wal = tmp_path / "wal"
+    wal.mkdir()
+    (wal / "4.tbl").write_bytes(b"compressed block")
+    if protected:
+        (wal / "wal.protection").touch()
+    cursor = bytearray(132)
+    cursor[:4] = b"QPC7"
+    cursor[4:12] = (17).to_bytes(8, "little")
+    cursor[12:20] = (18).to_bytes(8, "little")
+    cursor[20:28] = (5).to_bytes(8, "little")
+    cursor[28:60] = b"x" * 32
+    cursor[60:68] = (5).to_bytes(8, "big")
+    cursor[68:100] = b"t" * 32
+    checkpoint = tmp_path / "quepaxa-applied.v1"
+    checkpoint.write_bytes(cursor)
+    image = tmp_path / "quepaxa-compaction-snapshot.v1"
+    header = b"AFQASNP4" if protected else b"AFQASNP3"
+    header += b"".join(value.to_bytes(8, "big") for value in (17, 18, 5))
+    header += b"x" * 32
+    header += b"".join(value.to_bytes(8, "big") for value in (0, 4, 1))
+    package = header + b"data1" + b"t" * 32
+
+    def verify():
+        return verify_successor_snapshot(tmp_path, 17, 18, protected=protected)
+
+    image.write_bytes(package)
+    assert verify() == image
+    for offset in (0, 15, 23, 31, 32, 79, 87, -1):
+        corrupt = bytearray(package)
+        corrupt[offset] ^= 1
+        image.write_bytes(corrupt)
+        with pytest.raises(AssertionError):
+            verify()
+    image.write_bytes(package)
+    for offset in (0, 4, 12, 20, 28, 67, 68):
+        corrupt = cursor.copy()
+        corrupt[offset] ^= 1
+        checkpoint.write_bytes(corrupt)
+        with pytest.raises(AssertionError):
+            verify()
+    # Replaying past the installed cut advances the applied prefix only.
+    cursor[20:28] = (6).to_bytes(8, "little")
+    cursor[28:60] = b"y" * 32
+    checkpoint.write_bytes(cursor)
+    assert verify() == image
+    if protected:
+        (wal / "wal.protection").unlink()
+        with pytest.raises(AssertionError):
+            verify()
+
+
+def test_voter_snapshot_transfer_checks_the_durable_prefix_and_full_copy(tmp_path):
+    from hosted_catalog_recovery import verify_voter_snapshot_copy
+
+    source = tmp_path / "source"
+    copy = tmp_path / "copy"
+    image = b"a" * (1024 * 1024 + 3) + b"t" * 32
+    source.write_bytes(image)
+    synced = len(image) - 32
+    marker = bytearray(120)
+    marker[:8] = b"QPSPOOL1"
+    marker[40:72] = image[-32:]
+    marker[72:80] = len(image).to_bytes(8, "little")
+    marker[80:88] = synced.to_bytes(8, "little")
+
+    copy.write_bytes(image)
+    assert verify_voter_snapshot_copy(source, copy) == len(image)
+    with pytest.raises(AssertionError):
+        verify_voter_snapshot_copy(source, source)
+    for position in (0, 40, 72, 83):
+        invalid = marker.copy()
+        invalid[position] ^= 1
+        with pytest.raises(AssertionError):
+            verify_voter_snapshot_copy(source, copy, progress=invalid)
+
+    # An unfinished tail is legal only before the new selector is published.
+    copy.write_bytes(image[:synced] + b"x" * 32)
+    assert verify_voter_snapshot_copy(source, copy, progress=marker) == synced
+    with pytest.raises(AssertionError, match="differs"):
+        verify_voter_snapshot_copy(source, copy)
+    copy.write_bytes(image[: synced - 1])
+    with pytest.raises(AssertionError):
+        verify_voter_snapshot_copy(source, copy, progress=marker)
+    copy.write_bytes(image[: synced - 1] + b"x" + image[synced:])
+    for progress in (marker, None):
+        with pytest.raises(AssertionError, match="differs"):
+            verify_voter_snapshot_copy(source, copy, progress=progress)
 
 
 def test_agent_recovery_requires_separate_journal_and_projection_envelopes(tmp_path):

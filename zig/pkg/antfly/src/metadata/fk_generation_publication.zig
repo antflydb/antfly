@@ -1347,6 +1347,21 @@ pub const InitialCommand = struct {
         return self.action == .cancel and self.lost_native_boot == null and self.parent_boot_loss == null;
     }
 
+    /// A reservation can outlive the quorum which admitted it. The child
+    /// provisioner and the partition parent's validation journal can need
+    /// different proofs. Enroll both before reserving the child root.
+    pub fn recoveryDecoderVersion(self: *const InitialCommand, replicated_parent_version: u16) u16 {
+        const protocol = @import("topology_protocol.zig");
+        if (self.track_native_lifetime) return protocol.native_fk_lifetime_version;
+        if (self.action != .begin) return 0;
+        const plan = if (self.plan) |*value| value else return 0;
+        if (plan.retirement_scope != .hosted_store) return 0;
+        const child: u16 = if (plan.track_native_lifetime) protocol.native_fk_lifetime_version else if (plan.child.sql_persistence != null) protocol.native_initial_fk_provision_recovery_version else 0;
+        const birth = if (plan.partition_birth) |*value| value else return child;
+        const parent = if (birth.parent_before.sql_persistence != null) protocol.index_command_fence_version else replicated_parent_version;
+        return @max(child, parent);
+    }
+
     /// Fresh work on an existing reservation needs the same activation as
     /// begin. Classify by the owner evidence, even if a signature is absent.
     pub fn requiresNativeChildActivation(self: *const InitialCommand) bool {

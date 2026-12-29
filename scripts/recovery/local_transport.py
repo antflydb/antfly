@@ -2223,6 +2223,7 @@ def checkpoint_replacement(case, catalog, unmatched):
             "group",
             "source",
             "alternate",
+            "publication_queries",
             "sealed",
             "rows",
             "previous_revision",
@@ -2241,6 +2242,7 @@ def checkpoint_replacement(case, catalog, unmatched):
         or row["source"] not in after
         or row["alternate"] not in before
         or row["source"] == row["alternate"]
+        or row["publication_queries"] > 32
         or not row["sealed"] < first < second
         or row["previous_revision"] >= row["successor_revision"]
         or row["cold_revisions"] != [row["successor_revision"]] * 2

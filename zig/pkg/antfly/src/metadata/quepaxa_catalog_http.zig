@@ -106,6 +106,11 @@ fn retryAtCut(
 }
 
 pub const TestDriver = if (@import("builtin").is_test) struct {
+    pub const CheckpointCommand = @import("managed_checkpoint_change.zig").Command;
+    pub fn readQuorum(group: anytype, request: operation.RequestContext, required: u64) !u64 {
+        return AdapterFor(@TypeOf(group.*)).observe(group, request, .quorum, required);
+    }
+
     pub const enrollmentSweep = @import("managed_table_coordinator.zig").Sweep;
     pub const retry = retryUnapplied;
     pub const retryAtPrefix = retryAtCut;
@@ -186,16 +191,75 @@ fn AdapterFor(comptime Group: type) type {
             return task.await(io);
         }
 
+        // Only repeat observations without an application callback. A new
+        // barrier needs fresh probes, the same capabilities and the original
+        // caller deadline. A failed projection, capture or mutation may have
+        // already published an effect and must never enter this loop.
+        const Observation = enum {
+            quorum,
+            ranked,
+            catalog_cut,
+            worker_cut,
+            owner,
+
+            fn Input(comptime kind: Observation) type {
+                return switch (kind) {
+                    .quorum => u64,
+                    .worker_cut => WorkToken,
+                    else => void,
+                };
+            }
+
+            fn Result(comptime kind: Observation) type {
+                return switch (kind) {
+                    .quorum, .ranked => u64,
+                    .catalog_cut, .worker_cut => Catalog.ReadCut,
+                    .owner => WorkToken,
+                };
+            }
+        };
+
+        fn observe(self: *Group, request: operation.RequestContext, comptime kind: Observation, input: kind.Input()) !kind.Result() {
+            const pauses_ms = [_]u32{ 5, 15 };
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                const result = switch (kind) {
+                    .quorum => runRequest(u64, self, request, Group.readBarrierWithCapabilities, .{ self, input }),
+                    .ranked => runRequest(u64, self, request, rankedQuorum, .{self}),
+                    .catalog_cut => runRequest(Catalog.ReadCut, self, request, Group.readCut, .{self}),
+                    .worker_cut => runRequest(Catalog.ReadCut, self, request, Group.readWorkCut, .{ self, input }),
+                    .owner => runRequest(WorkToken, self, request, Group.acquireWork, .{self}),
+                };
+                const value = result catch |err| {
+                    try request.ensureActive();
+                    // Classify the cause before projecting it onto public
+                    // errors. Sealed configurations, storage faults and stale
+                    // ownership can also map to a temporarily unavailable view.
+                    switch (err) {
+                        error.ReadSlotUnavailable, error.QuorumUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => {},
+                        // readCut already drives pending publication proofs.
+                        error.CatalogPublicationProofPending => if (kind == .catalog_cut) return readAvailabilityError(err),
+                        else => return readAvailabilityError(err),
+                    }
+                    if (attempt == pauses_ms.len) return readAvailabilityError(err);
+                    const pause = pauses_ms[attempt];
+                    if (try request.remainingTimeoutMs()) |left| {
+                        if (left <= pause) return readAvailabilityError(err);
+                    }
+                    try self.peer.io.sleep(.fromMilliseconds(pause), .awake);
+                    continue;
+                };
+                try request.ensureActive();
+                return value;
+            }
+        }
+
         fn read(self: *Group, request: operation.RequestContext) !void {
-            return runRequest(void, self, request, quorum, .{ self, 0 });
+            _ = try observe(self, request, .quorum, 0);
         }
 
         fn rankedQuorum(self: *Group) !u64 {
-            return self.ranked_sql.?.barrier(self) catch |err| return readAvailabilityError(err);
-        }
-
-        fn quorum(self: *Group, required: u64) !void {
-            _ = self.readBarrierWithCapabilities(required) catch |err| return readAvailabilityError(err);
+            return self.ranked_sql.?.barrier(self);
         }
 
         fn snapshot(self: *Group, name: ?[]const u8, request: operation.RequestContext, comptime with_definition: bool) !api.CatalogRoutingSnapshot {
@@ -477,12 +541,16 @@ fn AdapterFor(comptime Group: type) type {
                     if (self.ranked_sql) |gate| {
                         if (!gate.readers.tryLockShared(self.peer.io)) return error.MetadataSnapshotUnavailable;
                         defer gate.readers.unlockShared(self.peer.io);
-                        const index = try runRequest(u64, self, request, rankedQuorum, .{self});
+                        const index = try observe(self, request, .ranked, {});
                         return gate.project(self, a, request, input, index);
                     }
                 }
                 const required: u64 = if (input.requiresSqlSnapshotCapability()) Catalog.sql_cast_and_routine_reads else 0;
-                if (session.catalog_worker != null) try session.ensureLinearizableReadWithContext(request) else try runRequest(void, self, request, quorum, .{ self, required });
+                if (session.catalog_worker != null) {
+                    try session.ensureLinearizableReadWithContext(request);
+                } else {
+                    _ = try observe(self, request, .quorum, required);
+                }
                 const cfg = self.peer.log.config;
                 // Check before projecting. A later activation cannot certify a
                 // route built without live grant confirmation. Ordinary tables
@@ -685,11 +753,10 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn ensureLinearizableReadWithContext(self: *@This(), request: operation.RequestContext) !void {
-                const read_cut = if (self.catalog_worker) |owner|
-                    runRequest(Catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, owner })
+                const observed = if (self.catalog_worker) |owner|
+                    try observe(self.group, request, .worker_cut, owner)
                 else
-                    runRequest(Catalog.ReadCut, self.group, request, Group.readCut, .{self.group});
-                const observed = read_cut catch |err| return readAvailabilityError(err);
+                    try observe(self.group, request, .catalog_cut, {});
                 if (self.pressure_guard) |guard| {
                     // The work read has applied the prefix used for conditional
                     // submission. If the projection advances after this read,
@@ -762,14 +829,15 @@ fn AdapterFor(comptime Group: type) type {
                     try self.ensureSubmissionDecoder(request, topology_protocol.sql_document_view_indexes_version);
             }
 
-            fn sequenceDecoderActive(self: *@This(), version: u16) !bool {
-                const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return false;
-                return Catalog.catalogDecoderVersion(active.version) != null and active.satisfies(self.group.topologyActivation(version));
+            fn activatedDecoderVersion(self: *@This(), required: u16) !?u16 {
+                const active = (try self.group.store.topologyActivation(self.metadata_group_id)) orelse return null;
+                if (Catalog.catalogDecoderVersion(active.version) == null or !active.satisfies(self.group.topologyActivation(required))) return null;
+                return active.version;
             }
 
             pub fn sqlSequenceDecoderActive(self: *@This(), request: operation.RequestContext) !bool {
                 try request.ensureActive();
-                return self.sequenceDecoderActive(topology_protocol.sql_sequence_catalog_version);
+                return try self.activatedDecoderVersion(topology_protocol.sql_sequence_catalog_version) != null;
             }
 
             pub fn ensureSqlSequenceDecoderReadyWithContext(self: *@This(), request: operation.RequestContext) !void {
@@ -778,7 +846,7 @@ fn AdapterFor(comptime Group: type) type {
                 // A durable activation proves decoder readiness for this
                 // membership. Mutations still acquire a fresh applied cut
                 // before previewing and proposing the user's command.
-                if (try self.sequenceDecoderActive(version)) return request.ensureActive();
+                if (try self.activatedDecoderVersion(version) != null) return request.ensureActive();
                 return self.ensureCatalogDecoderActivation(request, version);
             }
 
@@ -805,7 +873,7 @@ fn AdapterFor(comptime Group: type) type {
             /// one applied prefix. Do not spend its lifetime finishing an admin
             /// snapshot while store reports compete for the next catalog slot.
             pub fn tableDefinitionSnapshot(self: *@This(), name: []const u8) !api.AdminSnapshot {
-                return captureSnapshot(self.group, self.request, &self.cut, .{ .definition = name });
+                return captureSnapshot(self.group, self.request, &self.cut, .{ .definition = name }, null);
             }
 
             pub fn adminSnapshotWithBudget(self: *@This(), limit: RoutingBudget) !api.AdminSnapshot {
@@ -1049,6 +1117,18 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn proposeTransitionCommandWithReceiptObserved(self: *@This(), command: storage.TransitionCommand, submitted: ?*bool) !Catalog.CommittedReceipt {
+                return self.submitCatalog(command, submitted);
+            }
+
+            const ApplyCompare = @import("catalog_session.zig").ApplyCompare;
+
+            pub fn proposeComparedAtApply(self: *@This(), comparison: ApplyCompare, submitted: ?*bool) !Catalog.CommittedReceipt {
+                return self.submitCatalog(comparison, submitted);
+            }
+
+            fn submitCatalog(self: *@This(), input: anytype, submitted: ?*bool) !Catalog.CommittedReceipt {
+                const compared = @TypeOf(input) == ApplyCompare;
+                const command = if (compared) input.command() else input;
                 const cut = try self.admittedCut(command);
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
@@ -1058,7 +1138,11 @@ fn AdapterFor(comptime Group: type) type {
                 defer if (dispatched) {
                     if (submitted) |observed| observed.* = true;
                 };
-                return runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeAfterObserved, .{ self.group, self.catalog_worker, cut, id, command, &dispatched }) catch |err| {
+                const propose = if (compared) Group.proposeComparedAtApply else Group.proposeAfterObserved;
+                return runRequest(Catalog.CommittedReceipt, self.group, self.request, propose, .{ self.group, self.catalog_worker, cut, id, input, &dispatched }) catch |err| {
+                    // A proposal allowed to follow other commands cannot
+                    // infer non-admission from a competing slot after send.
+                    if (compared and dispatched) return error.MetadataMutationOutcomeUnknown;
                     // An unreachable voter can prevent the all-member decoder
                     // check during encoding. Only a pre-dispatch failure proves
                     // this activation was not proposed. A later quorum loss
@@ -1323,8 +1407,9 @@ fn AdapterFor(comptime Group: type) type {
                 return &self.mutation.group.report_fragment_mutex;
             }
 
-            // Every proposal compares the complete catalog prefix used to
-            // prepare it, including changes committed by another proposer.
+            // Prepare reports outside the catalog gate. commitStoreReportAfter
+            // holds shared admission only through the prefix check and proposal,
+            // so neither telemetry-only reports nor apply waits block writers.
             pub fn lockReportProjection(_: *@This()) void {}
             pub fn unlockReportProjection(_: *@This()) void {}
             pub fn lockCatalogMutation(_: *@This()) void {}
@@ -1446,20 +1531,8 @@ fn AdapterFor(comptime Group: type) type {
             defer a.free(bytes);
             if (bytes.len > @import("fk_generation_publication.zig").max_bytes) return error.CatalogCommandTooLarge;
             const command_decoder = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = bytes });
-            // Partition birth can outlive the current catalog quorum. Enable
-            // its parent owner's signed replay assignments before accepting a
-            // plan that will need them during recovery.
-            const native_begin = command.action == .begin and command.plan.?.child.sql_persistence != null;
-            const requires_quepaxa_prefix = session.group.initial_placement_backend == .quepaxa and
-                command.action == .begin and command.plan.?.partition_birth != null;
-            const required = if (native_begin)
-                // Enroll the decoder for recovery before reserving a root.
-                // A clean successor can then recover on a surviving quorum.
-                @max(command_decoder, topology_protocol.native_initial_fk_provision_recovery_version)
-            else if (requires_quepaxa_prefix)
-                @max(command_decoder, topology_protocol.consensus_proof_version)
-            else
-                command_decoder;
+            const parent_version: u16 = if (session.group.initial_placement_backend == .quepaxa) topology_protocol.consensus_proof_version else 0;
+            const required = @max(command_decoder, command.recoveryDecoderVersion(parent_version));
             // Enrollment and preflight compete with store reports for the
             // same prefix. Retry the immutable step here, never the enclosing
             // SQL statement or a workflow whose submission is uncertain.
@@ -1821,11 +1894,16 @@ fn AdapterFor(comptime Group: type) type {
                     const self: *Group = @ptrCast(@alignCast(raw));
                     var session = CatalogMutation.init(self, request);
                     try session.ensureLinearizableReadWithContext(request);
-                    // A definite decoder refusal leaves an older voter at
-                    // its prior floor. All other errors stop this enrollment.
+                    // Only a definite incompatibility allows enrolling an
+                    // older floor. A lost peer may block an upgrade without
+                    // invalidating a floor already committed for this roster.
                     const activated = if (comptime required_version == topology_protocol.privacy_version)
                         session.ensureDecoderActivation(topology_protocol.split_vector_bootstrap_version) catch |err| switch (err) {
                             error.TableTopologyProtocolUpgradeRequired => try session.ensureDecoderActivation(required_version),
+                            error.MetadataMutationNotApplied => existing: {
+                                try session.ensureLinearizableReadWithContext(request);
+                                break :existing (try session.activatedDecoderVersion(required_version)) orelse return err;
+                            },
                             else => return err,
                         }
                     else
@@ -2157,19 +2235,22 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn adminSnapshotAtCut(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut) !api.AdminSnapshot {
-            return captureSnapshot(self, request, cut, .full);
+            return captureSnapshot(self, request, cut, .full, null);
         }
 
         fn compactSnapshot(raw: *anyopaque, request: operation.RequestContext, view: compact_snapshot.View) !api.AdminSnapshot {
             const self: *Group = @ptrCast(@alignCast(raw));
-            return captureSnapshot(self, request, null, .{ .compact = view });
+            return captureSnapshot(self, request, null, .{ .compact = view }, null);
         }
 
-        fn captureSnapshot(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut, view: AdminCapture.View) !api.AdminSnapshot {
+        fn captureSnapshot(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut, view: AdminCapture.View, assignment: ?WorkToken) !api.AdminSnapshot {
             var capture: AdminCapture = .{ .group = self, .budget = try budget(request), .view = view };
             defer if (capture.inputs) |*inputs| inputs.deinit(self.peer.alloc);
             errdefer if (capture.result) |*owned| freeAdminSnapshot(self, owned);
-            const observed = try runRequest(Catalog.ReadCut, self, request, captureCatalog, .{ self, &capture });
+            const observed = if (assignment) |scheduled|
+                runRequest(Catalog.ReadCut, self, request, Group.captureWorkCut, .{ self, scheduled, &capture }) catch |err| return readAvailabilityError(err)
+            else
+                try runRequest(Catalog.ReadCut, self, request, captureCatalog, .{ self, &capture });
             const result = &capture.result.?;
             if (view == .definition) {
                 // The point read has no deferred projections. Check the
@@ -2558,15 +2639,13 @@ pub fn runCatalogRequest(comptime T: type, group: anytype, request: operation.Re
 /// slot can interrupt a session, restore or catalog worker before submission.
 /// Preserve the proposal path's separate proof of any subsequent submission.
 pub fn readWorkOwner(group: anytype, request: operation.RequestContext) !WorkToken {
-    const Group = @TypeOf(group.*);
-    const owner = runCatalogRequest(WorkToken, group, request, Group.acquireWork, .{group}) catch |err|
-        return readAvailabilityError(err);
-    try request.ensureActive();
-    return owner;
+    return AdapterFor(@TypeOf(group.*)).observe(group, request, .owner, {});
 }
 
-pub fn captureAdminSnapshot(group: anytype, request: operation.RequestContext, cut: *?Catalog.ReadCut) !api.AdminSnapshot {
-    return AdapterFor(@TypeOf(group.*)).adminSnapshotAtCut(group, request, cut);
+/// Planning can finish outside the peer lock. Both the routing inputs and
+/// assignment were observed at the returned cut. Publication rechecks it.
+pub fn captureWorkSnapshot(group: anytype, assignment: WorkToken, request: operation.RequestContext, cut: ?*?Catalog.ReadCut) !api.AdminSnapshot {
+    return AdapterFor(@TypeOf(group.*)).captureSnapshot(group, request, cut, .full, assignment);
 }
 
 pub fn catalogSource(group: anytype) @import("../api/table_catalog.zig").CatalogSource {

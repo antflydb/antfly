@@ -2045,32 +2045,38 @@ pub const Adapter = struct {
                 const producer = @import("../session/command_producer.zig");
                 const store = job.server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
                 const principal = job.credential.sessionPrincipal();
+                const cleanup = @import("../session/session.zig").cleanupContext(.{});
                 // The authenticated socket already owns this exact connection.
                 // Closing must remain possible after credential revocation.
                 for (0..16) |_| {
-                    var record = (try producer.load(store, job.server.alloc, job.connection)) orelse {
-                        try job.closeLogical();
+                    try cleanup.ensureActive();
+                    var record = (try producer.loadControlled(store, job.server.alloc, job.connection, cleanup)) orelse {
+                        try job.closeLogical(cleanup);
                         return;
                     };
                     defer record.deinit();
                     if (record.value.phase == .retired) {
-                        try job.closeLogical();
+                        try job.closeLogical(cleanup);
                         return;
                     }
                     if (!record.value.recovery) {
-                        producer.requestRecovery(store, principal, record.value) catch |err| switch (err) {
+                        producer.requestRecovery(store, principal, record.value, cleanup) catch |err| switch (err) {
                             error.SqlConnectionChanged => continue,
                             else => return err,
                         };
-                    } else try producer.advanceConnection(job.server, job.server.alloc, job.connection, .none);
+                    } else {
+                        var pass = cleanup;
+                        pass.deadline_ns = @min(cleanup.deadline_ns.?, @import("antfly_platform").time.monotonicNs() +| std.time.ns_per_s);
+                        try producer.advanceConnectionWithContext(job.server, job.server.alloc, job.connection, pass);
+                    }
                 }
                 // The source recovery marker is durable. Existing bounded
                 // upkeep owns unfinished decisions and release after this cut.
                 return error.SqlConnectionBusy;
             }
-            fn closeLogical(job: *@This()) !void {
+            fn closeLogical(job: *@This(), cleanup: operation.RequestContext) !void {
                 const store = job.server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-                _ = @import("../session/connections.zig").mutate(store, .{ .close = job.connection }, job.credential.sessionPrincipal(), job.server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms) catch |err| switch (err) {
+                _ = @import("../session/connections.zig").mutateControlled(store, .{ .close = job.connection }, job.credential.sessionPrincipal(), job.server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, cleanup) catch |err| switch (err) {
                     error.SqlConnectionNotFound => 0,
                     else => return err,
                 };
@@ -4298,7 +4304,9 @@ const Job = struct {
             var phase: EnrollmentPhase = .discovery;
             self.runNotificationConnect(&phase) catch |err| {
                 const failure = @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
-                if (!@import("builtin").is_test and failure == error.SqlMutationOutcomeUnknown and
+                // A startup deadline can expire before the first statement,
+                // including during receipt recovery on a new connection.
+                if (!@import("builtin").is_test and (failure == error.SqlMutationOutcomeUnknown or failure == error.DeadlineExceeded) and
                     enrollment_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
                     std.log.warn("pgwire enrollment unresolved phase={s} class={s}", .{ @tagName(phase), @errorName(err) });
                 return failure;
@@ -4330,7 +4338,8 @@ const Job = struct {
                 // Report the failing boundary without logging statement text,
                 // credentials, parameters or a replayable ticket.
                 if ((mapped == error.InvalidSqlBackendResponse or mapped == error.SqlStatementReadUnavailable or mapped == error.SqlCommandAdmissionUnavailable or
-                    mapped == error.SqlMutationOutcomeUnknown or mapped == error.SqlWriteCapacityUnavailable or mapped == error.SqlConnectionChanged) and
+                    mapped == error.SqlMutationOutcomeUnknown or mapped == error.SqlWriteCapacityUnavailable or mapped == error.SqlConnectionChanged or
+                    mapped == error.SqlConnectionBusy or mapped == error.ActiveSqlTransaction) and
                     receipt_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
                     std.log.warn("managed SQL {s} action={s} stage={s} err={s}", .{ if (mapped == error.InvalidSqlBackendResponse) "failed" else "deferred", @tagName(request.action), @tagName(self.managed_stage), @errorName(err) });
             }

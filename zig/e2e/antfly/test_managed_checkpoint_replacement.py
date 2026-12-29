@@ -25,9 +25,11 @@ import secrets
 import signal
 import struct
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 import requests
@@ -48,6 +50,7 @@ from test_backup_restore import _quepaxa_backend
 from test_managed_enrollment import (
     ManagedEnrollmentCluster,
     _binary_hex,
+    _managed_document_get,
     _reserve_enrollment_through_pgwire,
     _strict_tls_enrollment_cluster,
     _write_keyring,
@@ -463,13 +466,16 @@ class Replacement:
         base = (
             self.cluster.data_api_urls[self.cluster.data_node_ids.index(node)] + _PATH
         )
+        private_values = tuple(row["notes"] for row in self.rows.values())
         for key, row in self.rows.items():
             for decrypt in (False, True):
-                response = requests.get(
+                response = _managed_document_get(
+                    requests,
                     f"{base}/documents/{key}",
                     params={"decrypt": "true"} if decrypt else {},
                     auth=self.auth,
-                    timeout=10,
+                    private_values=private_values,
+                    timeout_s=10,
                 )
                 if revoked and decrypt:
                     assert response.status_code == 403, (node, response.status_code)
@@ -520,15 +526,20 @@ def _listeners(cluster, route, *, offset=0, status=b"200"):
 
 
 def _operator_responses(log, offset, worker):
-    """Only statuses for the exact admin route on this TLS listener."""
-    peer = f"peer{worker - 1}~".encode()
+    return _checkpoint_responses(log, offset, worker - 1, _OPERATOR)
+
+
+def _checkpoint_responses(log, offset, listener, route):
+    """Only completed HTTP statuses for this request, listener and route."""
+    peer = f"peer{listener}~".encode()
     with log.open("rb") as stream:
         stream.seek(offset)
         return tuple(
             parts[5]
             for line in stream
-            if line.endswith(b"\n") and _OPERATOR in line
+            if line.endswith(b"\n") and route in line
             if len(parts := line.split()) > 5 and parts[2] == peer
+            if re.fullmatch(rb"[1-5][0-9][0-9]", parts[5])
         )
 
 
@@ -539,10 +550,12 @@ def test_checkpoint_operator_responses_exclude_previous_and_unrelated_calls(tmp_
     with log.open("ab") as stream:
         stream.write(b"addr time peer0~ svc elapsed 409 " + _OPERATOR + b'HTTP/1.1"\n')
         stream.write(b"addr time peer1~ svc elapsed 403 " + _OWNER + b'HTTP/1.1"\n')
+        stream.write(b"addr time peer1~ svc elapsed hidden " + _OWNER + b'HTTP/1.1"\n')
         stream.write(b"addr time peer1~ svc elapsed 200 " + _OPERATOR + b'HTTP/1.1"\n')
         stream.write(b"addr time peer1~ svc elapsed 503 " + _OPERATOR + b'HTTP/1.1"\n')
         stream.write(b"addr time peer1~ svc elapsed 409 " + _OPERATOR)
     assert _operator_responses(log, offset, 2) == (b"200", b"503")
+    assert _checkpoint_responses(log, offset, 1, _OWNER) == (b"403",)
 
 
 def _prepare(cluster, psycopg):
@@ -819,7 +832,7 @@ def _observe_pending_checkpoint(invoke, action, previous, report):
     before = previous["next"]
     assert not before["paused"]
     if action == "retry":
-        assert before["phase"] == "publish"
+        assert before["phase"] in ("start", "collect", "publish")
         assert before["pending_command"] == report["next"]["pending_command"]
     else:
         assert before["phase"] == action and before.get("pending_command") is None
@@ -844,13 +857,160 @@ def _observe_pending_checkpoint(invoke, action, previous, report):
     return expected
 
 
-def _resume_pending_checkpoint(invoke, action, previous, report):
-    """Recover one lost metadata reply using only the independent binding."""
+def _diagnostic_offset(path):
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def _checkpoint_diagnostics(offsets):
+    # Keep the response evidence even if a voter stopped or rotated its log.
+    tags = []
+    for path, offset in offsets:
+        if offset is None:
+            continue
+        try:
+            with path.open("rb") as stream:
+                stream.seek(0, os.SEEK_END)
+                stream.seek(max(offset, stream.tell() - 65536))
+                tags.extend(
+                    re.findall(
+                        rb"managed checkpoint ((?:catalog|operator) deferred err=[A-Za-z0-9_]{1,96}"
+                        rb"(?: budget_ms=[0-9]{1,20} elapsed_ms=[0-9]{1,20})?)\r?$",
+                        stream.read(65536),
+                        re.MULTILINE,
+                    )
+                )
+        except OSError:
+            continue
+    return tags
+
+
+def _pending_checkpoint_evidence(cluster, group, offset, offsets):
+    """Report only HTTP statuses and public Raft positions, never journal bytes."""
+    evidence = {"diagnostics": _checkpoint_diagnostics(offsets)}
+    if offset is not None:
+        try:
+            evidence["responses"] = {
+                node: _operator_responses(cluster.metadata_tls_log, offset, node)
+                for node in range(1, len(cluster.metadata_admin_urls) + 1)
+            }
+        except OSError as exc:
+            evidence["log_error"] = type(exc).__name__
+    try:
+        worker = cluster.metadata_work_owner_once(request_timeout_s=1)
+        evidence["worker"] = worker
+        if worker is not None:
+            response = cluster.metadata_snapshot_response(worker, request_timeout_s=1)
+            evidence["snapshot"] = response.status_code
+            if response.status_code == 200:
+                evidence["voters"] = {
+                    int(store["store_id"]): {
+                        key: status.get(key)
+                        for key in (
+                            "raft_term",
+                            "raft_applied_index",
+                            "local_leader",
+                            "joint_consensus",
+                            "transition_pending",
+                        )
+                    }
+                    for store in response.json()["stores"]
+                    for status in store.get("group_statuses", ())
+                    if int(status["group_id"]) == group and status["local_voter"]
+                }
+    except (
+        requests.RequestException,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+    ) as exc:
+        evidence["snapshot_error"] = type(exc).__name__
+    return evidence
+
+
+def test_pending_checkpoint_evidence_is_scoped_to_current_requests_and_voters(tmp_path):
+    log = tmp_path / "metadata.log"
+    log.write_bytes(b"addr time peer0~ svc elapsed 200 " + _OPERATOR + b'HTTP/1.1"\n')
+    offset = log.stat().st_size
+    with log.open("ab") as stream:
+        stream.write(b"addr time peer1~ svc elapsed 503 " + _OPERATOR + b'HTTP/1.1"\n')
+        stream.write(b"addr time peer0~ svc elapsed 200 " + _OWNER + b'HTTP/1.1"\n')
+
+    class Cluster:
+        metadata_admin_urls = ["one", "two"]
+        metadata_tls_log = log
+
+        def metadata_work_owner_once(self, **kwargs):
+            return 0
+
+        def metadata_snapshot_response(self, worker, **kwargs):
+            assert worker == 0
+            status = dict(group_id=42, local_voter=True, raft_term=8, private="hidden")
+            response = requests.Response()
+            response.status_code = 200
+            response.json = lambda: {
+                "stores": [
+                    {"store_id": 4, "group_statuses": [status]},
+                    {"store_id": 5, "group_statuses": [{**status, "group_id": 43}]},
+                    {
+                        "store_id": 6,
+                        "group_statuses": [{**status, "local_voter": False}],
+                    },
+                ]
+            }
+            return response
+
+    catalog = tmp_path / "catalog.log"
+    catalog.write_bytes(b"managed checkpoint catalog deferred err=OldFailure\n")
+    missing = tmp_path / "missing.log"
+    offsets = [
+        (catalog, _diagnostic_offset(catalog)),
+        (tmp_path / "gone.log", 0),
+        (missing, _diagnostic_offset(missing)),
+    ]
+    missing.write_bytes(catalog.read_bytes())
+    with catalog.open("ab") as stream:
+        stream.write(
+            b"warning: managed checkpoint operator deferred err=MetadataMutationNotApplied\n"
+            b"managed checkpoint catalog deferred err=ReadUnavailable budget_ms=10 elapsed_ms=3\n"
+            b"managed checkpoint catalog deferred err=ReadUnavailable unexpected=hidden\n"
+        )
+    evidence = _pending_checkpoint_evidence(Cluster(), 42, offset, offsets)
+    assert evidence["diagnostics"] == [
+        b"operator deferred err=MetadataMutationNotApplied",
+        b"catalog deferred err=ReadUnavailable budget_ms=10 elapsed_ms=3",
+    ]
+    assert evidence["responses"] == {1: (), 2: (b"503",)}
+    assert set(evidence["voters"]) == {4}
+    assert evidence["voters"][4]["raft_term"] == 8
+    assert "hidden" not in str(evidence)
+    Cluster.metadata_tls_log = tmp_path / "gone.log"
+    assert (
+        _pending_checkpoint_evidence(Cluster(), 42, offset, offsets)["log_error"]
+        == "FileNotFoundError"
+    )
+
+
+def _resume_pending_checkpoint(invoke, action, previous, report, *, diagnose=None):
+    """Retry a lost reply only after independently checking the full cursor."""
     assert action in ("start", "collect", "publish")
-    observed = _observe_pending_checkpoint(invoke, action, previous, report)
-    result = invoke("retry", {key: observed[key] for key in ("binding", "generation")})
-    assert result["generation"] > observed["generation"]
-    return result
+    for _ in range(3):
+        observed = _observe_pending_checkpoint(invoke, action, previous, report)
+        digest = _binary_hex(observed["next"]["pending_command"])
+        pin = {key: observed[key] for key in ("binding", "generation")}
+        report = invoke("retry", pin)
+        if report.get("failure") is None:
+            assert report["generation"] == observed["generation"] + 2
+            assert _binary_hex(report["confirmed"]["command_sha256"]) == digest
+            return report
+        previous, action = observed, "retry"
+    detail = f" {diagnose()}" if diagnose else ""
+    pytest.fail(
+        f"checkpoint {previous['next']['phase']} remains unconfirmed after three pinned retries{detail}"
+    )
 
 
 @pytest.mark.parametrize("phase", ["start", "collect", "publish"])
@@ -878,7 +1038,11 @@ def test_checkpoint_operator_reopens_only_the_pinned_command(phase):
     def invoke(action, body):
         assert body == {"binding": before["binding"], "generation": 9}
         calls.append(action)
-        return observed if action == "preview" else {"generation": 11}
+        return (
+            observed
+            if action == "preview"
+            else {"generation": 11, "confirmed": {"command_sha256": [5] * 32}}
+        )
 
     for changed in (
         {"binding": {"ref": {"data_group": 43}}},
@@ -923,6 +1087,47 @@ def test_checkpoint_operator_reopens_only_the_pinned_command(phase):
                 after,
                 changed,
             )
+
+    def again(action, body):
+        generation = 9 + len(calls) // 2
+        assert body == {"binding": before["binding"], "generation": generation}
+        calls.append(action)
+        if action == "retry" and generation == 10:
+            return {"generation": 12, "confirmed": {"command_sha256": [5] * 32}}
+        if action == "retry":
+            generation += 1
+        return {
+            **after,
+            "generation": generation,
+            "next": {**after["next"], "generation": generation},
+            "failure": None if action == "preview" else lost["failure"],
+        }
+
+    calls.clear()
+    assert _resume_pending_checkpoint(again, phase, before, lost)["generation"] == 12
+    assert calls == ["preview", "retry", "preview", "retry"]
+
+    def changed_retry(action, body):
+        result = again(action, body)
+        if action == "retry":
+            result["next"]["pending_command"] = [6] * 32
+        return result
+
+    calls.clear()
+    with pytest.raises(AssertionError):
+        _resume_pending_checkpoint(changed_retry, phase, before, lost)
+    assert calls == ["preview", "retry"]
+
+    def changed_confirmation(action, body):
+        result = invoke(action, body)
+        if action == "retry":
+            result["confirmed"]["command_sha256"] = [6] * 32
+        return result
+
+    calls.clear()
+    with pytest.raises(AssertionError):
+        _resume_pending_checkpoint(changed_confirmation, phase, before, lost)
+    assert calls == ["preview", "retry"]
 
 
 @dataclass
@@ -1014,9 +1219,20 @@ class _Operator:
         if previous:
             body["generation"] = previous["generation"]
 
+        cluster = self.case.cluster
+        offset = _diagnostic_offset(cluster.metadata_tls_log)
+        logs = [(path, _diagnostic_offset(path)) for path in cluster.metadata_log_paths]
         result = self._invoke(action, body)
         if result.get("failure") == "MetadataMutationOutcomeUnknown":
-            result = _resume_pending_checkpoint(self._invoke, action, previous, result)
+            result = _resume_pending_checkpoint(
+                self._invoke,
+                action,
+                previous,
+                result,
+                diagnose=lambda: _pending_checkpoint_evidence(
+                    cluster, self.case.group, offset, logs
+                ),
+            )
         binding, cursor = result["binding"], result["next"]
         assert result.get("failure") is None
         assert (
@@ -1217,16 +1433,26 @@ class _Change:
         # errors and lost responses under the same unknown outcome.
         cluster = self.case.cluster
         offset = cluster.cohort_tls_log.stat().st_size
-        peer = len(cluster.data_raft_ports) + cluster.data_node_ids.index(node)
+        index = cluster.data_node_ids.index(node)
+        peer = len(cluster.data_raft_ports) + index
+        log = cluster.data_log_paths[index]
+        start = log.stat().st_size
         with pytest.raises(
             pytest.fail.Exception, match=f"{action} on node {node} failed"
         ):
             self.step(node, action, value)
-        assert wait_until(
+        rejected_by = wait_until(
             lambda: _listeners(cluster, _OWNER, offset=offset, status=status),
             timeout_s=10,
             interval_s=0.1,
-        ) == {f"peer{peer}~".encode()}
+        )
+        assert rejected_by == {f"peer{peer}~".encode()}, (
+            node,
+            action,
+            status,
+            _checkpoint_responses(cluster.cohort_tls_log, offset, peer, _OWNER),
+            _owner_failure(log, action, start),
+        )
 
     def status(self, node, action="status", value=None):
         result = self.step(node, action, value)["status"]
@@ -1546,6 +1772,40 @@ class _Change:
         require_ballot()
         return decision, approvals
 
+    def publish_during_sql(self):
+        """Admit unrelated session updates during the signed publication."""
+        import psycopg
+
+        cluster = self.case.cluster
+        start = Barrier(2, timeout=15)
+
+        def publish():
+            start.wait()
+            return self.operator.run("publish", "verify")
+
+        # Use the same gateway as the operator. Native command admission
+        # and completion advance the catalog even for a read-only statement.
+        with (
+            psycopg.connect(
+                host=cluster.host,
+                port=cluster.pgwire_ports[cluster.wait_for_metadata_work_owner()],
+                dbname="default",
+                user=_ADMIN[0],
+                password=_ADMIN[1],
+                autocommit=True,
+                connect_timeout=10,
+            ) as session,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            result = pool.submit(publish)
+            start.wait()
+            for count in range(1, 33):
+                assert session.execute("SELECT 1", prepare=False).fetchone() == (1,)
+                if result.done():
+                    break
+            self.publication_queries = count
+            return result.result()
+
     def publish(self, *, supersede=False):
         positions, converted, installed = self.prepare_files()
         decision, approvals = self.approve(positions, converted, installed)
@@ -1564,7 +1824,8 @@ class _Change:
             )
         seal = converted["seal"]
         op = self.operator
-        published = op.run("publish", "verify")["confirmed"]
+        report = op.run("publish", "verify") if supersede else self.publish_during_sql()
+        published = report["confirmed"]
         floor = published["published"]
         assert floor["scope"] == decision["predecessor"]["scope"]
         assert floor["scope"]["data_group"] == self.case.group
@@ -1822,6 +2083,7 @@ def test_managed_checkpoint_replacement_cold_reopen(
                 "successors": change.successors,
                 "source": case.donor,
                 "alternate": alternate,
+                "publication_queries": change.publication_queries,
                 "sealed": int(change.source["seal"]["cut"]["index"]),
                 "cold_applied": [applied, confirmed],
                 "previous_revision": int(case.policy["policy_revision"]),

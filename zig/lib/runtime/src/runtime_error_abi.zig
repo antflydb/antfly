@@ -1468,6 +1468,11 @@ pub const Detail = enum(c_int) {
     runtime_status_publication_fenced = 1336,
     storage_kernel_owner_transition_required = 1337,
     enrichment_in_use = 1338,
+    prefix_changed = 1339,
+    placement_identity_mismatch = 1340,
+    placement_not_voter = 1341,
+    membership_entry_unavailable = 1342,
+    placement_not_ready = 1343,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2060,6 +2065,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.LockOwnerBusy => status(.retryable, .lock_owner_busy),
         error.PrivateIndexTargetValidationRequired => status(.retryable, .private_index_target_validation_required),
         error.SplitBootstrapIncomplete => status(.retryable, .split_bootstrap_incomplete),
+        error.PrefixChanged => status(.conflict, .prefix_changed),
         error.SplitReplicationSequenceGap => status(.retryable, .split_replication_sequence_gap),
         error.RowPolicyTopologyUnsupported => status(.unsupported, .row_policy_topology_unsupported),
         error.MetadataSnapshotHeadMismatch => status(.retryable, .metadata_snapshot_head_mismatch),
@@ -2274,6 +2280,10 @@ pub fn statusFromError(err: anyerror) Status {
         error.SecretNotFound => status(.not_found, .secret_not_found),
         error.UserNotFound => status(.not_found, .user_not_found),
         error.UnknownGroup => status(.not_found, .unknown_group),
+        error.PlacementIdentityMismatch => status(.conflict, .placement_identity_mismatch),
+        error.PlacementNotVoter => status(.conflict, .placement_not_voter),
+        error.MembershipEntryUnavailable => status(.conflict, .membership_entry_unavailable),
+        error.PlacementNotReady => status(.retryable, .placement_not_ready),
         error.TxnNotFound => status(.not_found, .txn_not_found),
         error.Conflict => status(.conflict, .conflict),
         error.TransactionPrepareAbortedUnavailable => status(.retryable, .transaction_prepare_aborted_unavailable),
@@ -3452,6 +3462,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .lock_owner_busy => "LockOwnerBusy",
         .private_index_target_validation_required => "PrivateIndexTargetValidationRequired",
         .split_bootstrap_incomplete => "SplitBootstrapIncomplete",
+        .prefix_changed => "PrefixChanged",
         .split_replication_sequence_gap => "SplitReplicationSequenceGap",
         .row_policy_topology_unsupported => "RowPolicyTopologyUnsupported",
         .metadata_snapshot_head_mismatch => "MetadataSnapshotHeadMismatch",
@@ -3709,6 +3720,10 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .secret_not_found => "SecretNotFound",
         .user_not_found => "UserNotFound",
         .unknown_group => "UnknownGroup",
+        .placement_identity_mismatch => "PlacementIdentityMismatch",
+        .placement_not_voter => "PlacementNotVoter",
+        .membership_entry_unavailable => "MembershipEntryUnavailable",
+        .placement_not_ready => "PlacementNotReady",
         .txn_not_found => "TxnNotFound",
         .conflict => "Conflict",
         .decision_conflict => "DecisionConflict",
@@ -5311,6 +5326,23 @@ test "history RPC request and receipt errors retain stable boundary identities" 
             else => unreachable,
         };
         try std.testing.expectEqual(@backingInt(expected), transported.code);
+    }
+}
+
+test "replica placement failures preserve distinct outcomes across runtime callbacks" {
+    const failures = [_]anyerror{
+        error.PrefixChanged,
+        error.PlacementIdentityMismatch,
+        error.PlacementNotVoter,
+        error.MembershipEntryUnavailable,
+        error.PlacementNotReady,
+    };
+    for (failures, 1339..) |failure, detail| {
+        const result = statusFromError(failure);
+        const expected: Code = if (failure == error.PlacementNotReady) .retryable else .conflict;
+        try std.testing.expectEqual(@backingInt(expected), result.code);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), result.detail);
+        try std.testing.expectEqual(failure, errorFromStatus(result));
     }
 }
 

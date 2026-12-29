@@ -7720,9 +7720,11 @@ fn lockProjectionForBudget(mutex: *std.Io.Mutex, budget: @import("../api/table_c
         mutex.lockUncancelable(std.Options.debug_io);
         return;
     }
-    try budget.checkpoint();
-    while (!mutex.tryLock()) {
+    while (true) {
+        // A release can race with cancellation while the caller sleeps.
+        // Check the budget before every attempt, including the winning one.
         try budget.checkpoint();
+        if (mutex.tryLock()) return;
         try budget.sleepNs(std.time.ns_per_ms);
     }
 }
@@ -15200,7 +15202,11 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn listProjectedPlacementIntents(self: *MetadataHttpService, alloc: std.mem.Allocator) ![]raft_reconciler.PlacementIntent {
-        self.lockComponents();
+        return self.listProjectedPlacementIntentsWithBudget(alloc, .{});
+    }
+
+    pub fn listProjectedPlacementIntentsWithBudget(self: *MetadataHttpService, alloc: std.mem.Allocator, budget: @import("../api/table_catalog.zig").RoutingBudget) ![]raft_reconciler.PlacementIntent {
+        try lockProjectionForBudget(&self.component_projection_mutex, budget);
         defer self.unlockComponents();
         const snapshot = try self.projectedCoreComponentsLocked(.initMany(&.{.placement_intent}));
         return try cloneProjectedPlacementIntentsOwned(alloc, snapshot.placement_intents);
@@ -15229,7 +15235,11 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn projectedStoreEndpoint(self: *MetadataHttpService, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
-        self.lockProjection();
+        return self.projectedStoreEndpointWithBudget(alloc, node_id, .{});
+    }
+
+    pub fn projectedStoreEndpointWithBudget(self: *MetadataHttpService, alloc: std.mem.Allocator, node_id: u64, budget: @import("../api/table_catalog.zig").RoutingBudget) !?[]u8 {
+        try lockProjectionForBudget(&self.projection_mutex, budget);
         defer self.unlockProjection();
         const snapshot = try self.projectedCoreComponentsLocked(.initMany(&.{.store}));
         const store_id = snapshot.first_store_by_node.get(node_id) orelse return null;
@@ -15239,7 +15249,11 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn listProjectedStores(self: *MetadataHttpService, alloc: std.mem.Allocator) ![]metadata_table_manager.StoreRecord {
-        self.lockProjection();
+        return self.listProjectedStoresWithBudget(alloc, .{});
+    }
+
+    pub fn listProjectedStoresWithBudget(self: *MetadataHttpService, alloc: std.mem.Allocator, budget: @import("../api/table_catalog.zig").RoutingBudget) ![]metadata_table_manager.StoreRecord {
+        try lockProjectionForBudget(&self.projection_mutex, budget);
         const view = blk: {
             defer self.unlockProjection();
             const snapshot = try self.projectedCoreComponentsLocked(.initMany(&.{.store}));
@@ -15247,7 +15261,9 @@ pub const MetadataHttpService = struct {
         };
         var owned = view;
         defer owned.deinit(self.alloc);
+        try budget.checkpoint();
         try owned.materialize(self.alloc);
+        try budget.checkpoint();
         return try self.cloneProjectedStoresWithActivityLocked(alloc, owned.stores);
     }
 
@@ -26839,6 +26855,39 @@ test "selected owner readiness transition index cancels while observations are l
     try std.testing.expectError(error.Canceled, lockProjectionForBudget(&mutex, .{ .cancellation = .{ .ptr = &cancellation, .is_cancelled_fn = Cancel.canceled } }));
     try std.testing.expectEqual(@as(usize, 3), cancellation.calls);
     try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, lockProjectionForBudget(&mutex, .{ .deadline_ns = 0 }));
+
+    // Session and fallback route probes must stop before loading a
+    // projection if their caller has already exhausted its budget.
+    var service: MetadataHttpService = undefined;
+    service.projection_mutex = .init;
+    service.component_projection_mutex = .init;
+    const expired: @import("../api/table_catalog.zig").RoutingBudget = .{ .deadline_ns = 0 };
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, service.listProjectedStoresWithBudget(std.testing.allocator, expired));
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, service.listProjectedPlacementIntentsWithBudget(std.testing.allocator, expired));
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, service.projectedStoreEndpointWithBudget(std.testing.allocator, 1, expired));
+}
+
+test "selected owner readiness transition index rechecks cancellation before taking a released projection" {
+    const Wait = struct {
+        mutex: std.Io.Mutex = .init,
+        cancelled: std.atomic.Value(bool) = .init(false),
+
+        fn sleep(ptr: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.cancelled.store(true, .release);
+            self.mutex.unlock(std.Options.debug_io);
+        }
+    };
+    var wait: Wait = .{};
+    try std.testing.expect(wait.mutex.tryLock());
+    var vtable = std.testing.io.vtable.*;
+    vtable.sleep = Wait.sleep;
+    const io: std.Io = .{ .userdata = &wait, .vtable = &vtable };
+    var budget = @import("../api/table_catalog.zig").RoutingBudget.initIo(null, io);
+    budget.cancellation = .fromAtomic(&wait.cancelled);
+    try std.testing.expectError(error.Canceled, lockProjectionForBudget(&wait.mutex, budget));
+    try std.testing.expect(wait.mutex.tryLock());
+    wait.mutex.unlock(std.Options.debug_io);
 }
 
 test "source control requires its coordinated decoder floor before metadata proposal" {

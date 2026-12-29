@@ -56,7 +56,17 @@ pub fn Peer(comptime Log: type) type {
 
         const VoterSnapshotTransfer = struct {
             mutex: std.Io.Mutex = .init,
-            image: ?struct { file: std.Io.File, index: u64, expires_ns: i96 } = null,
+            image: ?struct { file: std.Io.File, index: u64, expires_ns: i96, sent_until: u64 = 0 } = null,
+
+            // An active transfer can take longer than a minute. Only a new
+            // high-water mark extends the pin, so duplicate requests and
+            // probes for a different image cannot retain an old generation.
+            fn sent(self: *VoterSnapshotTransfer, io: std.Io, through: u64) void {
+                const image = &self.image.?;
+                if (through <= image.sent_until) return;
+                image.sent_until = through;
+                image.expires_ns = std.Io.Clock.now(.awake, io).nanoseconds + std.time.ns_per_min;
+            }
 
             fn close(self: *VoterSnapshotTransfer, io: std.Io) void {
                 if (self.image) |image| image.file.close(io);
@@ -133,6 +143,22 @@ pub fn Peer(comptime Log: type) type {
         pub const VoterSnapshotDonor = struct {
             history: VoterHistoryClient,
             snapshot: @FieldType(Log.Compaction, "snapshot"),
+
+            pub fn stageSnapshot(self: *const VoterSnapshotDonor, a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, generation: std.Io.Dir) !void {
+                if (self.snapshot.index != self.history.upper) return error.WrongApplicationHistory;
+                var receiver = self.history.config;
+                receiver.node = self.history.transfer.receiver;
+                try self.history.transfer.stageVoterSnapshot(
+                    a,
+                    io,
+                    root,
+                    generation,
+                    compaction_snapshot_name,
+                    try receiver.enrollmentIdentity(),
+                    self.snapshot.index,
+                    self.snapshot.hash,
+                );
+            }
         };
 
         pub fn voterSnapshotDonor(self: *const Self, a: std.mem.Allocator, node: u64, context: operation.RequestContext) !?VoterSnapshotDonor {
@@ -447,7 +473,7 @@ pub fn Peer(comptime Log: type) type {
                 };
             };
             defer transfer.file.close(self.io);
-            return self.encodeSnapshotChunk(a, transfer.request, &transfer.key, try Wire.tag(bytes), transfer.request.message.learner_snapshot_chunk, transfer.file);
+            return self.encodeSnapshotChunk(a, transfer.request, &transfer.key, try Wire.tag(bytes), transfer.request.message.learner_snapshot_chunk, transfer.file, null);
         }
 
         // Called with the peer mutex held, including for archived pieces.
@@ -565,7 +591,7 @@ pub fn Peer(comptime Log: type) type {
         fn handleHandoffChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), inherited: bool) ![]u8 {
             const file = try self.handoffArchive(a, req, inherited);
             defer if (file) |archive| archive.close(self.io);
-            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.handoff_snapshot_chunk, file);
+            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.handoff_snapshot_chunk, file, null);
         }
 
         fn voterSnapshotAnchor(self: *Self) !?@FieldType(Log.Compaction, "snapshot") {
@@ -588,7 +614,7 @@ pub fn Peer(comptime Log: type) type {
             const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
             if (transfer.image) |image| if (image.expires_ns <= now) transfer.close(self.io);
             const file = try self.openVoterSnapshot(transfer, req.slot.index, now);
-            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.voter_snapshot_chunk, file);
+            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.voter_snapshot_chunk, file, transfer);
         }
 
         /// Pin one immutable image per requesting voter. The open file
@@ -624,7 +650,7 @@ pub fn Peer(comptime Log: type) type {
             for (&self.voter_snapshot_transfers) |*transfer| transfer.close(self.io);
         }
 
-        fn encodeSnapshotChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), chunk: Wire.SnapshotChunk, archive: ?std.Io.File) ![]u8 {
+        fn encodeSnapshotChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), chunk: Wire.SnapshotChunk, archive: ?std.Io.File, transfer: ?*VoterSnapshotTransfer) ![]u8 {
             var owned: ?[]u8 = null;
             defer if (owned) |bytes| a.free(bytes);
             const message: Wire.Message = piece: {
@@ -642,13 +668,17 @@ pub fn Peer(comptime Log: type) type {
                     return error.InvalidApplicationSnapshot;
                 break :piece .{ .handoff_snapshot_piece = .{ .image_id = id, .total = total, .offset = chunk.offset, .bytes = bytes } };
             };
-            return Wire.encode(a, key, self.config.max_frame_bytes, .{
+            const encoded = try Wire.encode(a, key, self.config.max_frame_bytes, .{
                 .from = req.to,
                 .to = req.from,
                 .slot = req.slot,
                 .correlation = correlation,
                 .message = message,
             });
+            if (transfer) |pin| if (message == .handoff_snapshot_piece) {
+                pin.sent(self.io, chunk.offset + message.handoff_snapshot_piece.bytes.len);
+            };
+            return encoded;
         }
 
         fn historyRange(self: *Self, a: std.mem.Allocator, first: u64, upper: u64, range: Wire.RangeRequest, out: *std.Io.Writer.Allocating) !Wire.Message {
@@ -1704,10 +1734,6 @@ pub fn Peer(comptime Log: type) type {
             return if (got.message.decoder_version >= required) .supported else .incompatible;
         }
 
-        fn decoderReady(self: *Self, voter: usize, required: u16, purpose: ProbePurpose) !bool {
-            return try self.probeDecoder(voter, required, purpose) == .supported;
-        }
-
         /// A failed RPC provides no version evidence. Catalog operations
         /// negotiating a decoder floor may fall back only after a voter
         /// actually advertises an incompatible version.
@@ -1756,12 +1782,20 @@ pub fn Peer(comptime Log: type) type {
         /// Confirm a majority of the current configuration using only the
         /// supplied voters. Reconfiguration can exclude retiring voters.
         pub fn requireDecoderQuorumAmong(self: *Self, required: u16, eligible: []const u64) !void {
-            return self.requireProbeQuorum(required, eligible, .capability);
+            if (try self.decoderQuorumSupportAmong(required, eligible) != .supported)
+                return error.ApplicationDecoderUnavailable;
         }
 
-        fn requireProbeQuorum(self: *Self, required: u16, eligible: []const u64, purpose: ProbePurpose) !void {
+        /// A live quorum takes precedence over negative replies from a
+        /// minority. Without a quorum, distinguish a known decoder mismatch
+        /// from a missing vote so callers can require independent evidence.
+        pub fn decoderQuorumSupportAmong(self: *Self, required: u16, eligible: []const u64) !DecoderSupport {
+            return self.probeQuorum(required, eligible, .capability);
+        }
+
+        fn probeQuorum(self: *Self, required: u16, eligible: []const u64, purpose: ProbePurpose) !DecoderSupport {
             try self.requireLocalDecoderVersion(required);
-            const Calls = RemoteCalls(decoderReady);
+            const Calls = RemoteCalls(probeDecoder);
             var events: [n]Calls.Event = undefined;
             var calls = Calls.init(self.io, &events);
             defer calls.selected.cancelDiscard();
@@ -1771,13 +1805,19 @@ pub fn Peer(comptime Log: type) type {
                 calls.start(.{ self, voter, required, purpose });
                 probes += 1;
             }
-            if (!try self.decoderReady(self.log.local, required, .capability)) return error.ApplicationDecoderUnavailable;
+            if (try self.probeDecoder(self.log.local, required, .capability) != .supported)
+                return error.ApplicationDecoderUnavailable;
             var ready: usize = @intFromBool(std.mem.indexOfScalar(u64, eligible, self.log.config.node) != null);
+            var missing: DecoderSupport = .unavailable;
             for (0..probes) |_| {
-                if (ready > n / 2) return;
-                if (try (try calls.next()).reply) ready += 1;
+                if (ready > n / 2) return .supported;
+                switch (try (try calls.next()).reply) {
+                    .supported => ready += 1,
+                    .incompatible => missing = .incompatible,
+                    .unavailable => {},
+                }
             }
-            if (ready <= n / 2) return error.ApplicationDecoderUnavailable;
+            return if (ready > n / 2) .supported else missing;
         }
 
         /// A draining voter keeps serving but stops counting toward other
@@ -1816,7 +1856,8 @@ pub fn Peer(comptime Log: type) type {
                 others[count] = node;
                 count += 1;
             }
-            try self.requireProbeQuorum(self.config.maintenance_decoder_version orelse self.config.decoder_version, &others, .maintenance);
+            if (try self.probeQuorum(self.config.maintenance_decoder_version orelse self.config.decoder_version, &others, .maintenance) != .supported)
+                return error.ApplicationDecoderUnavailable;
         }
 
         fn readQuorum(self: *Self, required: u64, all: bool) !u64 {

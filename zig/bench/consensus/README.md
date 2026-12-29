@@ -24,7 +24,13 @@ for workload details and remaining release checks.
 | [Disk exhaustion](#a-full-disk-on-a-data-voter) | Both engines recovered acknowledged data after the table store filled. QuePaxa also recovered from data WAL and catalog exhaustion. | Capacity-limited APFS images |
 | [Mixed writes and cold recovery](#mixed-writes-and-cold-recovery-on-a-shared-macos-arm64-host-december-24) | All 24 paired benchmark trials passed cold verification. | Shared host performance measurements need an isolated rerun. |
 
-The [matched harness](hosted_failover_comparison.py) reports two
+In a [matched comparison](hosted_failover_comparison.py), both engines run
+with `sync_level=write` and `consistency=read_index`. Each timed phase
+records the request settings in `write_sync_level` and `read_consistency`.
+The verifier rejects a trial if either field is missing or differs from
+the required setting. Cold quorum reads independently check the outcomes.
+
+The harness reports two
 client-visible measures of interruption. Resume time starts at the fault
 and ends with the first successful request dispatched after it. The longest
 acknowledgement gap measures the largest interval between consecutive
@@ -564,17 +570,34 @@ acknowledged value even when the original proposer never announces it.
 
 ### Production shard worker handoff
 
-Run `python3 bench/consensus/hosted_worker_failover.py zig-out/bin/antfly-metadata zig-out/bin/antfly-data`
-from `zig/` with the matching production runtime binaries. The test holds an
-embedding response and suspends the requesting data voter. It checks that a
-surviving voter publishes its replacement vector while clients send a bounded
-write workload through the surviving voters. After the old voter resumes, the test checks vector
-visibility on every voter and reads back each acknowledged write. It then
-deletes the vector index through the public API and checks a linearizable
-metadata snapshot for its removal. It retries the deletion only after a
-response proving the mutation never applied. The report includes HTTP 503
-responses encountered while the worker was suspended. Pass
-`--root` with an empty directory to retain the replica files and process logs.
+Run from `zig/` with a combined server binary. Each run uses the selected
+backend for both metadata and data. The provider runs on loopback.
+
+```sh
+for engine in raft quepaxa; do
+  python3 bench/consensus/hosted_worker_failover.py \
+    zig-out/bin/antfly zig-out/bin/antfly --backend "$engine"
+done
+```
+
+The test holds an embedding response and suspends the requesting voter.
+A survivor must publish the replacement vector before the old voter
+resumes. Each remaining gateway must acknowledge eight writes during
+the suspension. A proven rejection permits resubmission. An uncertain
+response leaves that key pending and the next insert uses a fresh key.
+After resume, the test verifies the replacement vector and absence of the
+stale vector on every voter, reads back the acknowledged rows, and checks
+each uncertain key with strong reads. An absent row can still commit
+later. The probe deletes the vector index through the public API, retrying
+only proven rejections, and verifies removal in a linearizable catalog
+snapshot. Use `--root` with an empty directory to retain logs and replica
+files.
+
+Two stripped Debug runs per engine on December 29 UTC passed all four
+handoffs. All 64 acknowledged writes survived. The two Raft runs also
+recorded four and two uncertain writes respectively. None was visible
+during the post-resume checks. Both QuePaxa runs completed without an
+uncertain write. The workload ran on a shared host to verify correctness.
 
 ### Production SQL reads
 
@@ -624,6 +647,18 @@ It reads the table after a savepoint, rolls back to that savepoint, and
 checks that named preparation still fails with SQLSTATE `0A000`. It then
 kills the data owner, restarts the metadata majority, and checks that the
 new native boot becomes ready after retiring the old table lifetime.
+
+The same scenario adds a foreign key from an unlogged child to a
+replicated parent. After restarting the native owner, it opens a SQL
+connection on a different data voter. On Raft this voter must also be a
+follower of the parent. The gateway commits a valid child insert, rejects
+a missing parent and a referenced parent deletion with SQLSTATE `23503`,
+then checks both tables from the owner. This exercises owner discovery,
+transaction controls, and rollback across the two storage paths.
+Add `--native-fk-image-loss` to discard the hidden child image or
+`--native-fk-store-loss` to replace the registered root. The latter uses
+the replacement owner as the gateway so it must reach a surviving parent
+voter without a local copy of the parent.
 
 Raft also passed `--sql-database-prepared-lost-reply`. QuePaxa passed
 `--sql-database-prepared-commit` and
@@ -700,9 +735,13 @@ a cold catalog restart, adds a second partition while the catalog runs on a
 majority, and routes writes to both leaves. It checks the inherited foreign key
 after a cold data majority restart. Select `--data-backend raft` with either
 metadata engine, or `--quepaxa-data` with QuePaxa metadata. Add
-`--sql-fk-partition-owner-loss` to kill the assigned QuePaxa parent voter
-after its ready receipt. The surviving voters must adopt a different
+`--sql-fk-partition-owner-loss` to kill the Raft leader or assigned QuePaxa
+voter for the parent after its ready receipt. The survivors must adopt a new
 physical root, preserve the accepted progress, and publish both partitions.
+QuePaxa writes both leaves with the voter offline. For a new Raft group
+created during the outage, the fixture verifies a retryable refusal and
+an empty second leaf before bringing the voter back for decoder activation.
+Both engines then recover the rows on a cold majority that excludes it.
 
 On December 25, the owner-loss scenario passed three consecutive runs
 on macOS arm64 with the stripped Debug server at `a13a429495` (SHA-256
@@ -1096,7 +1135,10 @@ The cold data voters verified 16 counters and 16 deletions per stack.
 Use `--sql-journaled-ddl` with the same backend selectors to verify table,
 role, extension, and native index receipts through two gateways after a
 cold metadata restart. The fixture registers an immutable WASM package and
-calls its SQL function after recovery. Set `ANTFLY_WASMTIME_LIB` to the
+calls its SQL function before and after recovery. On QuePaxa, the fixture
+[activates quorum routine reads](../../../docs/design/tenant-placement-controller.md#replicated-ranked-sql-activation)
+with all voters online. Both cold survivors must report the original
+activation epoch before serving the function. Set `ANTFLY_WASMTIME_LIB` to the
 Wasmtime C API library when it is installed outside the system library paths.
 Both stacks recovered all four receipts with the stripped macOS arm64
 builds. Each gateway also confirmed that a fresh nonce for the same object
@@ -1268,7 +1310,7 @@ fresh cluster for independent writes, contended writes, concurrent catalog
 changes, metadata voter loss with one or four catalog clients, and data voter loss.
 
 ```sh
-zig build antfly -Doptimize=ReleaseFast -Dstrip=true
+zig build antfly -Doptimize=ReleaseFast -Dstrip=true -Dlocal-inference=false
 uv run --no-project --with psutil python bench/consensus/hosted_failover_comparison.py \
   zig-out/bin/antfly .zig-cache/paired-failover
 ```
@@ -2541,11 +2583,25 @@ marker 26. Raft recovered register value 26 and QuePaxa recovered value
 read and write ordering.
 [December 18 histories](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-register-lost-replies-2026-12-18-macos-arm64.jsonl)
 
+On December 29 UTC, both backends passed with one and two writers on
+arm64 macOS. Each of the four histories included 63 reads, 25 acknowledged
+writes and two lost replies. All 12 strong reads attempted during the
+partitions failed with HTTP 504. The surviving voters agreed on the
+register and preserved marker 26 after each cold restart.
+
+In the two-writer QuePaxa run, the second dropped response was HTTP 409
+with an unknown outcome. Both survivors recovered value 27. Raft returned
+the same response class in both runs and recovered value 26. A client
+cannot safely replay the write or conclude it committed from that status.
+These runs used the same stripped Debug binary with local inference off
+(`e53d990205ae5305ad2736d70a1a972c0f80d11e78755872ed812cc45b64dd72`).
+
 #### Indexed inserts during a data writer crash
 
 Run the same public API workload against either full stack by setting
-`engine` to `raft` or `quepaxa`. Build both server roles with `-Dstrip=true`
-and run from `zig/`.
+`engine` to `raft` or `quepaxa`. Build both server roles with
+`-Doptimize=ReleaseFast -Dstrip=true -Dlocal-inference=false` and run
+from `zig/`.
 
 ```sh
 python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
@@ -2757,8 +2813,8 @@ Build both server roles from the release source and run the shared recovery
 suite from `zig/`. Use the Antfly CLI from the e2e setup.
 
 ```sh
-zig build runtime-artifact -Dstrip=true -Doptimize=ReleaseFast -Druntime-artifact-role=data
-zig build runtime-artifact -Dstrip=true -Doptimize=ReleaseFast -Druntime-artifact-role=metadata
+zig build runtime-artifact -Dstrip=true -Dlocal-inference=false -Doptimize=ReleaseFast -Druntime-artifact-role=data
+zig build runtime-artifact -Dstrip=true -Dlocal-inference=false -Doptimize=ReleaseFast -Druntime-artifact-role=metadata
 ANTFLY_E2E_QUEPAXA=1 \
   ANTFLY_E2E_METADATA_BIN="$PWD/zig-out/bin/antfly-metadata" \
   ANTFLY_E2E_DATA_BIN="$PWD/zig-out/bin/antfly-data" \
@@ -3252,9 +3308,9 @@ it enrolls each physical store root, binds its ML-DSA-87 verifier and checks
 both enrollment stages on the metadata voters.
 
 ```sh
-zig build antfly -Dstrip=true
-zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=metadata
-zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=data
+zig build antfly -Dstrip=true -Dlocal-inference=false
+zig build runtime-artifact -Dstrip=true -Dlocal-inference=false -Druntime-artifact-role=metadata
+zig build runtime-artifact -Dstrip=true -Dlocal-inference=false -Druntime-artifact-role=data
 TMPDIR="$PWD/.zig-cache/tmp" PYTHONDONTWRITEBYTECODE=1 \
   python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
   --data-binary zig-out/bin/antfly-data --quepaxa-data --voter-replacement
@@ -3284,12 +3340,34 @@ fresh write once a quorum is available.
 
 Add `--snapshot-repair-mib N` to write N MiB of distinct document fields
 while the receiver is offline. Each batch has its own idempotency key.
-The fixture compares the selected snapshot sizes and anchors, checks a
-lost-reply retry and a fresh write, then restarts the repaired voter. It
+If the server reports a retryable unknown outcome, the client reuses the
+original key and serialized bytes within the same 35-second budget. The
+retry counts distinguish uncertain writes from transaction conflicts.
+Unkeyed histories never replay an uncertain write.
+The fixture checks the snapshot anchors and compares every byte of the
+donor and receiver images in bounded reads. It checks a lost-reply
+retry and a fresh write, then restarts the repaired voter. It
 checks every document directly on that voter's group endpoint using the
 physical table name. A gateway could otherwise read from the donor.
 The fixture also queries the local full-text index for each group of up
 to 64 documents and checks the exact matching IDs after cold restart.
+
+Add `--snapshot-repair-interrupt` with `--snapshot-repair-mib 129` or a
+larger workload to kill the receiver after it syncs part of the image.
+The fixture checks that the receiver has yet to publish a selector.
+The durable marker must name the donor image and every synced byte must
+match the donor. The receiver restarts on the same disk at the marked
+offset. The fixture verifies the installed checkpoint and checks that
+the staging files are gone. Combine this flag with
+`--snapshot-repair-relay` to have the restarted voter repair a second one.
+
+On December 28 the 129 MiB run with both flags stopped voter 104 after
+83,885,295 of 170,487,358 bytes had reached disk at index 135. It reopened
+at exactly that offset, recovered the increment receipt, and repaired
+voter 103 while the original donor was offline. Both cold restarts verified
+all 516 documents and their local full-text matches. The macOS arm64
+stripped Debug binary had SHA-256
+`078e3164a14ca3656774b31223095779953945cd3a51bbc14ecfd09fdfb773cc`.
 
 Use `--snapshot-receiver-binary PATH` to change only the receiving
 voter's executable while it is offline. The voter starts on the original
@@ -3580,7 +3658,9 @@ must survive activation and cold recovery. Use stripped binaries for both
 versions.
 
 Use `--compacted-voter-replacement` to stage a fresh voter from an
-authenticated application snapshot with compacted history. The fixture checks
+authenticated application snapshot with compacted history. The fixture stops
+a retained voter and pauses the spare. The old quorum must refuse to seal
+until the spare returns and confirms the successor quorum. The fixture checks
 the snapshot checkpoint and WAL format before activation. A retained voter
 that was offline through sealing then installs the checkpoint from the only
 online successor. The new quorum recovers the original receipt and a
@@ -3614,7 +3694,7 @@ The repeated replacement run also recovered all acknowledged writes across
 four successive replacements.
 [Hosted results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-packed-inherited-receipts-2026-12-15-macos-arm64.jsonl)
 
-Run `zig build quepaxa-receipt-memory-bench -Doptimize=ReleaseFast -Dstrip=true`
+Run `zig build quepaxa-receipt-memory-bench -Doptimize=ReleaseFast -Dstrip=true -Dlocal-inference=false`
 from `zig/` to measure the heap retained by a cold voter with 65,535 archived
 fingerprints. The benchmark counts consensus allocations separately from
 the in-memory WAL and checks every archived request and fingerprint with
@@ -3653,6 +3733,23 @@ the start of the last window expired exactly at the cut. Lookup made zero
 WAL reads. The voter retained 426,134,184 heap bytes excluding the in-memory
 WAL. The retry window bounds indexed IDs. Committed prefix evidence and
 opaque receipts still grow with history.
+
+On December 29 the [paged payload index](../../lib/quepaxa/src/payload_index.zig)
+reduced retained voter heap by 49.1% in the two-window run on macOS arm64.
+The table shows bytes after cold recovery. Both layouts used stripped
+ReleaseFast builds with local inference disabled and excluded the in-memory WAL.
+
+| Workload | Previous index | Paged payloads and 32-bit positions |
+| --- | ---: | ---: |
+| 65,535 compacted receipts with fingerprints | 16,429,160 | 9,886,624 |
+| 65,535 exact-only compacted receipts | 13,904,872 | 7,362,336 |
+| 65,536 live windowed IDs | 13,904,872 | 7,362,336 |
+| 2,097,152 decisions across two windows | 426,134,184 | 216,709,984 |
+
+Every retry lookup completed without reading the WAL. The two-window run
+again rejected 1,048,577 expired IDs and recovered all 1,048,575 live
+positions and digests. The measurement covers the consensus allocations
+tracked by the benchmark. It does not bound the size of a voter’s history.
 
 Two exploratory loopback pairs used the previous data build (`6daa176939`)
 and the slot-index build (`5295d720ae`) with the same metadata executable.
@@ -3726,8 +3823,14 @@ A cold majority of the newest data voters must recover the write between
 cutovers, enforce the first write's idempotency key, and accept a new write.
 
 Use `--disjoint-compacted-voter-replacement` to reserve three fresh physical
-roots and activate a compacted successor with no predecessor voters. The
-cold successor verifies current shard work authority and rejects a token
+roots and activate a compacted successor with no predecessor voters. Before
+the seal, the fixture rejects destination checks without an admin grant,
+with a different plan digest or sent to the wrong voter. It suspends two
+fresh voters, requires the seal to fail, and commits a write to the
+predecessor. The seal then succeeds with one predecessor and one successor
+offline. Both members of the cold
+successor majority must recover that write. The cold successor also
+verifies current shard work authority and rejects a token
 from the sealed configuration, including when paired with a current
 placement record. The retired listener serves an exact retry and forwards a
 new identified write through the new placement. With the entire predecessor
@@ -3755,9 +3858,17 @@ complete, and verifies the exact counter totals on both cold survivors.
 Use `--automatic-compacted-voter-replacement` to exercise the retiring
 listener after the successor takes over. The fixture retries an identified
 write through the retiring listener, checks that a changed payload conflicts,
-and commits an ordinary document insert through the same listener. A cold
-successor quorum verifies the forwarded insert. Forwarding uses the current
-serving roster and preserves the original route fence and request identity.
+and commits an ordinary document insert through the same listener. It then
+stops all successors. The retired listener must report the original keyed
+write as unknown and direct the client to reuse the same key. A cold
+successor quorum must recover both the original receipt and the forwarded
+insert.
+
+Forwarding keeps the original route fence, request identity and deadline.
+If every candidate is absent or refuses the write before dispatch, the
+gateway refreshes the serving roster. A keyed request can refresh once more
+after the peer cache's miss cooldown when its deadline permits. A lost
+reply ends forwarding immediately.
 
 Three runs with `-Dstrip=true` on the arm64 macOS workstation measured a
 0.85–1.95 s interval from requesting the drain to observing activation. The
@@ -3852,6 +3963,15 @@ absent. In two runs with the outcome header, the cutover streams observed
 aborts, and two inconclusive responses. The cold voters agreed on the
 atomic row pairs for all of them.
 [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-cross-shard-replacement-2026-12-15-macos-arm64.jsonl)
+
+After fixing phase-two delivery on explicit pre-dispatch refusal
+(`e1bfac1b13`), 16 stripped Debug runs on arm64 macOS completed 32 drains
+on December 29 UTC. Across 592 requests, the gateway reported 405
+preflight rejections, 159 commits, 15 aborts, eight commits pending
+recovery, two commits pending visibility, and three unknown outcomes.
+The cold voters agreed on atomic row pairs for every attempt. The
+original unknown responses still count as unknown. A pending commit
+must become visible on both survivors before the test passes.
 
 Three earlier runs of the single-drain scenario with stripped production
 binaries on December 11, 2026 verified 183 acknowledged commits and three

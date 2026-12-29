@@ -66,7 +66,7 @@ pub const Controller = struct {
     }
     fn validateConnection(self: Controller, a: A, database: ?[]const u8) !?@import("../catalog/relation_lifetimes.zig").Owner {
         if (self.request_context) |context| context.sql_relation_owner = null;
-        var connection = try @import("connections.zig").loadControlled(self.store, a, self.connection, self.principal, self.node, self.now(), null, self.port.journalContext());
+        var connection = try @import("connections.zig").loadControlled(self.store, a, self.connection, self.principal, self.node, self.now(), null, if (self.request_context) |context| context.* else self.port.journalContext());
         defer connection.deinit();
         if (database) |name| if (!std.mem.eql(u8, connection.value.database, name)) return error.SqlConnectionChanged;
         if (connection.value.state == .beginning or connection.value.state == .uncertain) return error.SqlConnectionBusy;
@@ -160,6 +160,36 @@ pub const Controller = struct {
     /// Assist only control that cannot evaluate a body. An old ready or
     /// executing command is never adopted, even for byte-identical SQL.
     pub fn take(self: Controller, a: A, body: [32]u8) !Loan {
+        // Keep the failure boundary observable without another authority
+        // read or exposing the connection, command identity or SQL body.
+        var progress: AdmissionProgress = .{};
+        return self.takeCommand(a, body, &progress) catch |err| {
+            if (err == error.SqlConnectionBusy and admission_conflict_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                std.log.warn("SQL command busy stage={s} phase={s} pending={s}", .{ @tagName(progress.stage), progress.phase, progress.pending });
+            return err;
+        };
+    }
+    const AdmissionProgress = struct {
+        stage: enum { connection, predecessor, begin, assist, ticket, permit } = .connection,
+        phase: []const u8 = "none",
+        pending: []const u8 = "none",
+        retried_control: bool = false,
+
+        fn assist(self: *AdmissionProgress, owner: Controller, a: A, record: source.Record) !void {
+            owner.advance(a, record) catch |err| {
+                if (err != error.MetadataMutationNotApplied or self.retried_control) return err;
+                const request = record.pending orelse return err;
+                if (request.operation != .begin and request.operation != .finish) return err;
+                // Retry only the admission loop. It rereads both the command
+                // journal and the native scope before redelivering a durable
+                // control. Neither TAKE nor the SQL body runs here.
+                self.retried_control = true;
+                try owner.check();
+                try owner.runtime.pause(owner.runtime.ptr, 1);
+            };
+        }
+    };
+    fn takeCommand(self: Controller, a: A, body: [32]u8, progress: *AdmissionProgress) !Loan {
         try self.check();
         var relation_owner = try self.validateConnection(a, null);
         // Completion remains publishable after request/task cancellation.
@@ -169,10 +199,21 @@ pub const Controller = struct {
             var owned = try self.load(a);
             defer owned.deinit();
             const prior = owned.value;
+            progress.stage = .predecessor;
+            progress.phase = @tagName(prior.phase);
+            progress.pending = if (prior.pending) |request| @tagName(request.operation) else "none";
             if (prior.recovery or prior.phase == .retired) return error.SqlConnectionNotFound;
             if (prior.phase == .idle and prior.pending == null) {
+                progress.stage = .begin;
                 const command: authority.scopes.Command = .{ .sequence = prior.next_command, .nonce = try self.nonce(), .executor = self.instance };
                 break :admission_loop source.beginObserved(self.store, a, self.principal, prior, self.instance, command, body, try self.nonce(), self.now(), self.port) catch |err| {
+                    // A lost reservation reply can coincide with a failed
+                    // confirmation read. No ticket escaped to the caller.
+                    // Only the original command nonce may skip this body.
+                    if (err == error.SessionWriteOutcomeUnknown) {
+                        self.abandon(a, .{ .instance = self.instance, .command = command, .body = body }, finish_nonce) catch {};
+                        return err;
+                    }
                     // No ticket was installed by a failed CAS. Assist only a
                     // proven renewal, never retry an unknown result or SQL.
                     if (err != error.SqlConnectionChanged) return err;
@@ -196,8 +237,9 @@ pub const Controller = struct {
                 };
             }
             if (prior.phase != .finishing and !(prior.phase == .beginning and prior.body_skipped) and !(prior.phase == .idle and prior.pending != null and prior.pending.?.operation == .renew)) return error.SqlConnectionBusy;
+            progress.stage = .assist;
             try self.check();
-            try self.advance(a, prior);
+            try progress.assist(self, a, prior);
             // Assisting an earlier DISCARD can advance the connection's
             // generation. Its successor command must pin the successor owner.
             relation_owner = try self.validateConnection(a, null);
@@ -207,27 +249,60 @@ pub const Controller = struct {
             try self.check();
             var owned = try self.load(a);
             defer owned.deinit();
+            progress.stage = .ticket;
+            progress.phase = @tagName(owned.value.phase);
+            progress.pending = if (owned.value.pending) |request| @tagName(request.operation) else "none";
             if (owned.value.recovery or !std.meta.eql(owned.value.ticket, @as(?source.Ticket, ticket))) return error.SqlConnectionBusy;
             if (owned.value.phase == .ready) {
-                const fence = try source.takeControlled(self.store, self.principal, owned.value, self.instance, ticket, self.now(), self.port.journalContext());
-                return .{ .controller = self, .ticket = ticket, .fence = fence, .finish_nonce = finish_nonce, .relation_owner = relation_owner };
+                progress.stage = .permit;
+                const fence = try source.takeForDelivery(self.store, self.principal, owned.value, self.instance, ticket, finish_nonce, self.now(), self.port.journalContext());
+                // Cancellation may race the durable compare. The errdefer
+                // still owns this permit until the loan reaches the caller.
+                try self.check();
+                return .{ .controller = self, .ticket = ticket.forExecution(finish_nonce), .fence = fence, .finish_nonce = finish_nonce, .relation_owner = relation_owner };
             }
             if (owned.value.phase != .beginning) return error.SqlConnectionBusy;
-            try self.advance(a, owned.value);
+            try progress.assist(self, a, owned.value);
         }
         return error.SqlConnectionBusy;
     }
     fn abandon(self: Controller, a: A, ticket: source.Ticket, nonce_value: [16]u8) !void {
-        // Cancellation after BEGIN still owes the exact ticket a body-free
-        // handoff. Like FINISH, its read and publication must survive it.
+        const Budget = @import("../../../replication/read_admission.zig").LookupBudget;
+        const cleanup = try Budget.start(Budget.catalog_timeout_ms).bind(.{});
         for (0..8) |_| {
-            var owned = try self.loadWithContext(a, .{});
+            // The request may already have timed out during BEGIN. As with
+            // Loan.finish, cleanup must still be able to read the journal.
+            // Bound all probes together, including a brief authority gap
+            // immediately after the lost reply.
+            try cleanup.ensureActive();
+            var owned = self.loadWithContext(a, cleanup) catch |err| {
+                if (!@import("antfly_local_sources").sql_errors.catalogReadUnavailable(err)) return err;
+                @import("antfly_platform").time.yieldBriefly();
+                continue;
+            };
             defer owned.deinit();
-            if (!std.meta.eql(owned.value.ticket, @as(?source.Ticket, ticket)) or owned.value.recovery or owned.value.body_skipped) return;
-            if (owned.value.phase != .beginning and owned.value.phase != .ready) return;
-            source.skipBeforeTake(self.store, self.principal, owned.value, self.instance, ticket, nonce_value) catch |err| switch (err) {
-                error.SqlConnectionChanged => continue,
-                else => return err,
+            if (owned.value.recovery or owned.value.body_skipped) return;
+            const saved = if (owned.value.phase == .executing) blk: {
+                // This errdefer runs only before a Loan could escape. A lost
+                // TAKE reply may have consumed the permit. Surrender only
+                // this attempt's permit, never grant one from a readback.
+                const taken = ticket.forExecution(nonce_value);
+                if (!std.meta.eql(owned.value.ticket, @as(?source.Ticket, taken)) or owned.value.control_effect != null) return;
+                break :blk source.finishControlled(self.store, self.principal, owned.value, self.instance, taken, 0, nonce_value, cleanup);
+            } else blk: {
+                if (!std.meta.eql(owned.value.ticket, @as(?source.Ticket, ticket))) return;
+                if (owned.value.phase != .beginning and owned.value.phase != .ready) return;
+                break :blk source.skipBeforeTake(self.store, self.principal, owned.value, self.instance, ticket, nonce_value, cleanup);
+            };
+            // The guarded writer must open its own snapshot. If that
+            // observation fails, recheck the ticket before the next CAS.
+            saved catch |err| switch (err) {
+                error.SqlConnectionChanged, error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown => continue,
+                else => {
+                    if (!@import("antfly_local_sources").sql_errors.catalogReadUnavailable(err)) return err;
+                    @import("antfly_platform").time.yieldBriefly();
+                    continue;
+                },
             };
             return;
         }
@@ -248,7 +323,7 @@ pub const Controller = struct {
             });
         }
         try self.check();
-        var connection = try @import("connections.zig").load(self.store, a, self.connection, self.principal, self.node, self.now());
+        var connection = try @import("connections.zig").loadControlled(self.store, a, self.connection, self.principal, self.node, self.now(), null, if (self.request_context) |context| context.* else .{});
         defer connection.deinit();
         if (connection.value.state != .idle) return error.SqlConnectionBusy;
         var attempted_temporary_revision: ?u64 = null;
@@ -270,7 +345,7 @@ pub const Controller = struct {
             stage = if (!owned.value.recovery) .recovery else if (owned.value.phase == .retired) .temporary else .advance;
             last = time.monotonicNs();
             if (!owned.value.recovery) {
-                source.requestRecovery(self.store, self.principal, owned.value) catch |err| switch (err) {
+                source.requestRecovery(self.store, self.principal, owned.value, self.port.journalContext()) catch |err| switch (err) {
                     error.SqlConnectionChanged => continue,
                     else => return err,
                 };
@@ -319,7 +394,7 @@ pub const Controller = struct {
     pub fn retire(self: Controller, a: A) !void {
         var owned = try self.load(a);
         defer owned.deinit();
-        try source.requestRecovery(self.store, self.principal, owned.value);
+        try source.requestRecovery(self.store, self.principal, owned.value, self.port.journalContext());
     }
 };
 pub const Loan = struct {
@@ -360,13 +435,14 @@ pub const Loan = struct {
         if (!std.meta.eql(refreshed.value.ticket, @as(?source.Ticket, self.ticket)) or refreshed.value.phase != .executing or refreshed.value.recovery) return error.SqlConnectionBusy;
         return refreshed.value.registration.lease.expires_at_ms;
     }
-    /// Publication is local and does not inspect a cancelled request context.
+    /// Retirement is independent of the canceled statement.
     /// Independent maintenance subsequently owns all remaining control work.
     /// Retire this exact owner after failed cleanup. An old copied loan can
     /// never retire a newer command or a replacement backend.
-    fn retire(self: *Loan, a: A) !bool {
+    fn retire(self: *Loan, a: A, cleanup: RequestContext) !bool {
         for (0..8) |_| {
-            var owned = try self.controller.loadWithContext(a, .{});
+            try cleanup.ensureActive();
+            var owned = try self.controller.loadWithContext(a, cleanup);
             defer owned.deinit();
             const prior = owned.value;
             if (!prior.registration.lease.backend.eql(self.fence.backend)) return error.SqlConnectionChanged;
@@ -376,7 +452,7 @@ pub const Loan = struct {
             }
             if (self.finished.load(.acquire) or prior.next_command > self.ticket.command.sequence) return false;
             if (!std.meta.eql(prior.ticket, @as(?source.Ticket, self.ticket))) return error.SqlConnectionChanged;
-            source.requestRecovery(self.controller.store, self.controller.principal, prior) catch |err| switch (err) {
+            source.requestRecovery(self.controller.store, self.controller.principal, prior, cleanup) catch |err| switch (err) {
                 error.SqlConnectionChanged => continue,
                 else => return err,
             };
@@ -387,8 +463,12 @@ pub const Loan = struct {
     }
     pub fn finish(self: *Loan, a: A) !void {
         if (self.finished.load(.acquire)) return;
+        // A dispatched statement may outlive its request. Bound the entire
+        // handoff independently of the client's cancellation and SQL result.
+        const cleanup = @import("session.zig").cleanupContext(.{});
         for (0..8) |_| {
-            var owned = try self.controller.loadWithContext(a, .{});
+            try cleanup.ensureActive();
+            var owned = try self.controller.loadWithContext(a, cleanup);
             defer owned.deinit();
             const prior = owned.value;
             if (!prior.registration.lease.backend.eql(self.fence.backend)) return error.SqlConnectionChanged;
@@ -405,7 +485,7 @@ pub const Loan = struct {
                 return;
             }
             const head = if (prior.pending) |pending| pending.admission.head else 0;
-            source.finish(self.controller.store, self.controller.principal, prior, self.controller.instance, self.ticket, head, self.finish_nonce) catch |err| switch (err) {
+            source.finishControlled(self.controller.store, self.controller.principal, prior, self.controller.instance, self.ticket, head, self.finish_nonce, cleanup) catch |err| switch (err) {
                 // Heartbeats and savepoint cleanup share this source CAS.
                 // Retry local publication using the same reserved nonce.
                 error.SqlConnectionChanged => continue,
@@ -543,7 +623,7 @@ pub const Request = struct {
         self.native = .{ .server = server, .context = context };
         const owner = try self.native.controllerForRegistration(lease.key.connection, identity, if (enrolled) |value| value.value.registration.standalone else server.cfg.deployment_mode == .standalone);
         if (enrolled == null or enrolled.?.value.phase == .registering or enrolled.?.value.phase == .retired or enrolled.?.value.registration.lease.expires_at_ms <= owner.now()) {
-            var connection = try @import("connections.zig").loadControlled(store, server.alloc, lease.key.connection, owner.principal, server.localSessionNodeId(), owner.now(), null, owner.port.journalContext());
+            var connection = try @import("connections.zig").loadControlled(store, server.alloc, lease.key.connection, owner.principal, server.localSessionNodeId(), owner.now(), null, context);
             defer connection.deinit();
             // Publish registration before taking a body. Lost registration
             // replies may resume only native control, never execute SQL twice.
@@ -604,17 +684,18 @@ pub const Request = struct {
         errdefer self.signal.retire_required.store(true, .release);
         const server = self.native.server;
         const store = loan.controller.store;
-        var connection = try @import("connections.zig").load(store, server.alloc, loan.controller.connection, loan.controller.principal, loan.controller.node, 0);
+        const cleanup = @import("session.zig").cleanupContext(self.attach(self.native.context));
+        var connection = try @import("connections.zig").loadControlled(store, server.alloc, loan.controller.connection, loan.controller.principal, loan.controller.node, 0, null, cleanup);
         defer connection.deinit();
         const id = connection.value.active_txn orelse return false;
-        var session = (try store.loadInto(server.alloc, id)) orelse return false;
+        var session = (try store.loadIntoControlled(server.alloc, id, cleanup)) orelse return false;
         defer session.deinit(server.alloc);
         if (session.commit_execution_started or session.terminal_commit != null or session.terminal_abort or session.external_preparation != null) return false;
         const metadata = session.sql orelse return false;
         if (metadata.failed) return true;
         var authenticated = identity;
-        var coordinator: @import("session.zig").Coordinator = .{ .server = server, .identity = &authenticated, .context = self.attach(self.native.context) };
-        @import("session.zig").Coordinator.failed(&coordinator, .{ .principal = loan.controller.principal, .database = metadata.database, .namespace = metadata.namespace }, id) catch |err| {
+        var coordinator: @import("session.zig").Coordinator = .{ .server = server, .identity = &authenticated, .context = cleanup };
+        coordinator.failedWithCleanup(.{ .principal = loan.controller.principal, .database = metadata.database, .namespace = metadata.namespace }, id, cleanup) catch |err| {
             std.log.warn("SQL failure cleanup requires connection retirement err={s}", .{@errorName(err)});
             return err;
         };
@@ -625,10 +706,11 @@ pub const Request = struct {
         if (self.loan) |*loan| {
             const server = self.native.server;
             if (self.signal.retire_required.load(.acquire)) {
-                if (try loan.retire(server.alloc)) {
+                const cleanup = @import("session.zig").cleanupContext(.{});
+                if (try loan.retire(server.alloc, cleanup)) {
                     // Retirement is now durable. Only an unsealed session can
                     // be detached; decided work stays in its recovery graph.
-                    if (@import("connections.zig").load(loan.controller.store, server.alloc, loan.controller.connection, loan.controller.principal, loan.controller.node, 0)) |value| {
+                    if (@import("connections.zig").loadControlled(loan.controller.store, server.alloc, loan.controller.connection, loan.controller.principal, loan.controller.node, 0, null, cleanup)) |value| {
                         var connection = value;
                         defer connection.deinit();
                         if (connection.value.active_txn) |id| _ = server.txn_sessions.removeBeforeExecution(server.alloc, id);

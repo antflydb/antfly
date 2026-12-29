@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise QuePaxa artifact worker takeover in production data processes."""
+"""Exercise artifact worker takeover on a matched metadata and data cluster."""
 
 import argparse
+import http.client
 import json
 import signal
 import tempfile
@@ -12,7 +13,65 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from hosted_catalog_recovery import exercise, json_request, json_response
+from hosted_catalog_recovery import (
+    definite_write_rejection,
+    exercise_placed,
+    json_request,
+    json_response,
+    unknown_stateless_conflict,
+)
+
+
+def submit_fixture_insert(batch_url, key, document, deadline):
+    """Return the acknowledgment time or None for an uncertain outcome."""
+    payload = {"inserts": {key: document}, "sync_level": "write"}
+    unavailable = 0
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            status, body = json_request(
+                batch_url, "POST", payload, timeout=min(10, remaining)
+            )
+        except (OSError, http.client.HTTPException):
+            break
+        if status == 201:
+            result = json.loads(body)
+            assert result["status"] == "committed" and result["inserted"] == 1, result
+            return time.monotonic(), unavailable
+        unavailable += int(status == 503)
+        if definite_write_rejection(status, body) is None:
+            assert status in (503, 504) or unknown_stateless_conflict(status, body), (
+                key,
+                status,
+                body,
+            )
+            break
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    else:
+        raise AssertionError(f"No write admitted for {key}")
+
+    return None, unavailable
+
+
+def write_during_failover(batch_url, node, count, deadline):
+    acknowledgments = []
+    pending = []
+    unavailable = 0
+    while len(acknowledgments) < count:
+        # A suspended leader can still have the original request in its
+        # queue. Continue with a different document after a lost reply.
+        ordinal = len(acknowledgments) + len(pending)
+        key = f"worker-load-{node}-{ordinal}"
+        at, retries = submit_fixture_insert(
+            batch_url, key, {"count": ordinal}, deadline
+        )
+        if at is None:
+            pending.append(key)
+        else:
+            acknowledgments.append((key, at))
+        unavailable += retries
+        if len(acknowledgments) < count:
+            time.sleep(0.35)
+    return acknowledgments, pending, unavailable
 
 
 class EmbeddingProbe:
@@ -159,13 +218,18 @@ class EmbeddingProbe:
                 assert time.monotonic() < deadline, (status, body, indexes)
                 time.sleep(0.25)
 
-        def read_row(node, key):
+        def read_row(node, key, *, wait_for_row=False, allow_absent=False):
             uri = apis[node] + table_path + f"/documents/{key}?consistency=read_index"
             deadline = time.monotonic() + 18
             while True:
                 try:
                     status, body = json_request(uri, "GET", timeout=4)
-                    if status != 503:
+                    if status == 404 and allow_absent:
+                        assert body == b"not found", body
+                        return None
+                    if status not in (503, 504) and not (
+                        wait_for_row and status == 404
+                    ):
                         assert status == 200, (status, body)
                         return json.loads(body)
                     last = status, body
@@ -174,45 +238,20 @@ class EmbeddingProbe:
                 assert time.monotonic() < deadline, (key, last)
                 time.sleep(0.25)
 
-        def write_row(nodes, key, document, *, verify_seed=False):
-            # These idempotent writes can retry explicit unavailability. Count
-            # each response so a successful handoff still reports admission loss.
-            deadline = time.monotonic() + 15
-            unavailable = 0
-            while True:
-                for node in nodes:
-                    status, response = json_request(
-                        apis[node] + batch_path,
-                        "POST",
-                        {"inserts": {key: document}, "sync_level": "write"},
-                        timeout=10,
-                    )
-                    if status != 503:
-                        break
-                    unavailable += 1
-                if status != 503 or time.monotonic() >= deadline:
-                    break
-                time.sleep(0.25)
-            if verify_seed and status == 409 and response == b"write outcome unknown":
-                observed = read_row(node, key)
-                assert all(
-                    observed[name] == value for name, value in document.items()
-                ), observed
-                print("Confirmed the fixture row after an ambiguous write.", flush=True)
-                return time.monotonic(), unavailable
-            assert status == 201 and json.loads(response)["status"] == "committed", (
-                node,
-                key,
-                status,
-                response,
+        def seed_row(node, key, document):
+            at, unavailable = submit_fixture_insert(
+                apis[node] + batch_path, key, document, time.monotonic() + 15
             )
-            return time.monotonic(), unavailable
+            if at is None:
+                # No other writer uses the fixture's fresh seed key.
+                row = read_row(node, key, wait_for_row=True)
+                assert all(row[name] == value for name, value in document.items()), row
+            return unavailable
 
         # Establish all serving paths before asking the provider to hold work.
         # The original voter can be suspended as soon as that work starts.
         warmup_unavailable = sum(
-            write_row((node,), f"worker-warmup-{node}", {"count": 0})[1]
-            for node in apis
+            seed_row(node, f"worker-warmup-{node}", {"count": 0}) for node in apis
         )
         status, body = json_request(
             apis[voter] + index_path,
@@ -231,30 +270,16 @@ class EmbeddingProbe:
             timeout=35,
         )
         check_index_mutation(status, body, present=True)
-        _, seed_unavailable = write_row(
-            tuple(apis),
+        seed_unavailable = seed_row(
+            voter,
             self.document,
             {"count": 0, "body": self.text},
-            verify_seed=True,
         )
         assert self.first_call.wait(65), "No voter sent the first provider request"
         owner = self.first_node
         assert owner in processes, owner
         others = [node for node in apis if node != owner]
         writes_per_voter = 8
-
-        def write_during_failover(node):
-            acknowledgments = []
-            unavailable = 0
-            routes = [node, *(peer for peer in others if peer != node)]
-            for ordinal in range(writes_per_voter):
-                key = f"worker-load-{node}-{ordinal}"
-                acknowledged_at, retries = write_row(routes, key, {"count": ordinal})
-                acknowledgments.append((key, acknowledged_at))
-                unavailable += retries
-                if ordinal + 1 < writes_per_voter:
-                    time.sleep(0.35)
-            return acknowledgments, unavailable
 
         owner_process = processes[owner]
         suspended = False
@@ -273,7 +298,14 @@ class EmbeddingProbe:
                     flush=True,
                 )
                 writers = [
-                    executor.submit(write_during_failover, node) for node in others
+                    executor.submit(
+                        write_during_failover,
+                        apis[node] + batch_path,
+                        node,
+                        writes_per_voter,
+                        self.suspended_at + 35,
+                    )
+                    for node in others
                 ]
                 assert self.successor_call.wait(30), (
                     "Surviving voters did not take over embedding work"
@@ -287,8 +319,9 @@ class EmbeddingProbe:
                     apis[self.successor_node], self.replacement_vector, True
                 )
                 write_results = [writer.result() for writer in writers]
-                acknowledgments = [ack for acks, _ in write_results for ack in acks]
-                unavailable = sum(count for _, count in write_results)
+                acknowledgments = [ack for acks, _, _ in write_results for ack in acks]
+                pending = [key for _, keys, _ in write_results for key in keys]
+                unavailable = sum(count for _, _, count in write_results)
             finally:
                 if suspended and owner_process.poll() is None:
                     owner_process.send_signal(signal.SIGCONT)
@@ -311,12 +344,24 @@ class EmbeddingProbe:
         for key in acknowledged:
             row = read_row(self.successor_node, key)
             assert row["count"] == int(key.rsplit("-", 1)[1]), (key, row)
+        visible = 0
+        for key in pending:
+            # A negative read does not exclude later commitment. Once one
+            # voter sees the write, subsequent strong reads must see it too.
+            found = False
+            for node in apis:
+                row = read_row(node, key, allow_absent=not found)
+                if row is not None:
+                    assert row["count"] == int(key.rsplit("-", 1)[1]), (key, row)
+                    found = True
+            visible += int(found)
         print(
             f"Worker moved from voter {owner} to {self.successor_node} in "
             f"{takeover_gap:.2f}s, with {suspended_writes} writes acknowledged "
             f"while the owner was suspended, {during_gap} before the successor called the provider, "
             f"and {unavailable} HTTP 503 responses during the write workload "
-            f"({warmup_unavailable + seed_unavailable} during setup).",
+            f"({warmup_unavailable + seed_unavailable} during setup). "
+            f"Strong reads observed {visible} of {len(pending)} uncertain writes after resume.",
             flush=True,
         )
 
@@ -346,6 +391,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("metadata_binary", type=Path)
     parser.add_argument("data_binary", type=Path)
+    parser.add_argument("--backend", choices=("raft", "quepaxa"), default="quepaxa")
     parser.add_argument(
         "--root", type=Path, help="Preserve test data and logs in an empty directory"
     )
@@ -353,11 +399,12 @@ if __name__ == "__main__":
 
     def run(root):
         with EmbeddingProbe() as probe:
-            exercise(
+            exercise_placed(
                 args.metadata_binary.resolve(),
                 root,
                 data_binary=args.data_binary.resolve(),
-                quepaxa_data=True,
+                metadata_backend=args.backend,
+                quepaxa_data=args.backend == "quepaxa",
                 worker_probe=probe,
             )
 
@@ -367,5 +414,7 @@ if __name__ == "__main__":
             parser.error("--root must be empty")
         run(args.root.resolve())
     else:
-        with tempfile.TemporaryDirectory(prefix="quepaxa-hosted-worker-") as root:
+        with tempfile.TemporaryDirectory(
+            prefix=f"{args.backend}-hosted-worker-"
+        ) as root:
             run(Path(root))

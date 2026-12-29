@@ -26,7 +26,17 @@ pub const Request = struct {
 /// placement cache and both locks for the lifetime of the HTTP listener.
 pub const Reader = struct {
     ptr: *anyopaque,
-    read_fn: *const fn (*anyopaque, std.mem.Allocator, Request) anyerror![]u8,
+    read_fn: @FieldType(VTable, "read"),
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const VTable = struct {
+        read: *const fn (*anyopaque, std.mem.Allocator, Request) anyerror![]u8,
+    };
+    const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(VTable);
+
+    pub fn read(self: Reader, alloc: std.mem.Allocator, request: Request) ![]u8 {
+        return Boundary.call("read", self.boundary_dispatch, self.read_fn, .{ self.ptr, alloc, request });
+    }
 
     pub fn bind(server: anytype) Reader {
         const Adapter = struct {

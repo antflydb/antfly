@@ -62,13 +62,10 @@ fn lookupOwner(alloc: std.mem.Allocator, reader: reads.TableReadSource, snapshot
     fence.admission_deadline_ns = normalized.deadline_ns;
     fence.admission_deadline_io = normalized.deadline_io;
     fence.admission_cancellation = request.cancellation;
-    var routed = reader;
-    routed.route_fence = fence;
-    var scoped_opts = opts;
-    scoped_opts.execution_deadline_ns = normalized.deadline_ns;
-    scoped_opts.execution_io = normalized.deadline_io;
-    scoped_opts.cancellation = normalized.cancellation;
-    return routed.lookupGroupLocal(alloc, plan.groups[0].group_id, name, key, scoped_opts, .read_index);
+    // The coordinator can be a different data gateway. Resolve the pinned
+    // native owner exactly once. Never fall back to an unfenced local read.
+    if (reader.vtable.lookup_group_local_routed == null) return error.CatalogRouteFenceUnsupported;
+    return reader.lookupCapturedGroup(alloc, fence, name, key, opts, .read_index);
 }
 
 /// Index readiness uses the same catalog cut and owner grant as constraint
