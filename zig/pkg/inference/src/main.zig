@@ -318,6 +318,7 @@ pub fn runFromArgs(
     if (std.mem.eql(u8, args[0], "bench-cuda")) return inference.cuda_microbench.main(allocator, init.io, args[1..]);
     if (std.mem.eql(u8, args[0], "cuda-check")) return inference.cuda_info.checkMain(allocator, init.io, args[1..]);
     if (std.mem.eql(u8, args[0], "metal-info")) return inference.printMetalInfo();
+    if (std.mem.eql(u8, args[0], "inspect")) return inference.native_inspect.main(allocator, args[1..]);
     if (comptime inference.dev.all_architectures) return runCommand(init, allocator, usage_name, args);
     if (std.mem.eql(u8, args[0], "version")) return printVersion(usage_name);
     // A -Ddev-architectures build carries only the architecture subcommands:
@@ -388,8 +389,6 @@ fn runCommand(
         try inference.finetune_cli.main(init, command_args);
     } else if (std.mem.eql(u8, command, "cuda-info")) {
         try inference.cuda_info.main(allocator, init.io, command_args);
-    } else if (std.mem.eql(u8, command, "smoke")) {
-        try inference.native_smoke.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "list")) {
         try listModels(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "pull")) {
@@ -895,6 +894,7 @@ fn printArchitectureIndependentUsage() void {
         \\  bench-cuda [options]                          Benchmark CUDA kernel shapes and record kernel evidence
         \\  cuda-check <check>...                         CUDA kernel smoke checks and Gemma 4 GGUF/HF weight parity
         \\  metal-info                                    Inspect Metal build and device availability
+        \\  inspect <model-dir>                           Report GGUF tensor coverage without loading weights
         \\
     , .{});
 }
@@ -919,7 +919,6 @@ fn printTaskUsage(usage_name: []const u8) void {
         \\  read      Run image/document reading from the command line
         \\  extract   Run entity extraction or version 2 extraction with --request
         \\  finetune  Run fine-tuning recipes, datasets, adapters, train/eval, and workflows
-        \\  smoke     Run a native GGUF/SafeTensors smoke test
         \\  cuda-info Inspect CUDA Driver API availability and optionally run CUDA smoke checks
         \\  list      List available models
         \\  pull      Download a HuggingFace model, or pull a hosted tabular_model.json predictor URL

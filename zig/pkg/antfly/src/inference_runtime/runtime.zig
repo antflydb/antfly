@@ -291,8 +291,6 @@ pub fn runFromIterator(
         return try (if (engine.enabled) engine.runCommand(.finetune, init, try collectArgs(alloc, args), "") else inference.finetune_cli.main(init, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "cuda-info")) {
         return try (if (engine.enabled) engine.runCommand(.cuda_info, init, try collectArgs(alloc, args), "") else inference.cuda_info.main(alloc, io, try collectArgs(alloc, args)));
-    } else if (std.mem.eql(u8, command, "smoke")) {
-        return try (if (engine.enabled) engine.runCommand(.smoke, init, try collectArgs(alloc, args), "") else inference.native_smoke.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "list")) {
         return try listModels(alloc, io, args, .auto);
     } else if (std.mem.eql(u8, command, "pull")) {
@@ -1287,7 +1285,6 @@ fn printUsage() void {
         \\  extract     Run entity extraction or version 2 extraction with --request
         \\  finetune    Run LoRA finetuning
         \\  cuda-info   Inspect the compiled CUDA artifact or validate a CUDA device
-        \\  smoke       Run a model smoke test
         \\  list        List available models
         \\  pull        Download a HuggingFace model, or pull a hosted tabular_model.json predictor URL
         \\  rm          Remove a downloaded model installation (owner/name[:variant][@revision])

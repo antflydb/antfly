@@ -142,7 +142,6 @@ fn command(kind: engine.Command, init: *const std.process.Init, allocator: memor
         .extract => try inference.native_extract.main(alloc, io, args),
         .finetune => try inference.finetune_cli.main(local_init, args),
         .cuda_info => try inference.cuda_info.main(alloc, io, args),
-        .smoke => try inference.native_smoke.main(alloc, io, args),
         .convert => try inference.tabular.cli.convertMain(alloc, io, args),
         .rerank => try inference.native_rerank.main(alloc, io, args),
         .decisions => try inference.native_decide.main(alloc, io, args, false),

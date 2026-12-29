@@ -101,7 +101,7 @@ fn mtpPair(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror
     defer argv.deinit(allocator);
     try argv.append(allocator, args.model);
     try argv.appendSlice(allocator, args.rest);
-    try @import("../native_smoke.zig").mtpPairMain(allocator, io, argv.items);
+    try @import("mtp_pair.zig").main(allocator, io, argv.items);
 }
 
 fn parakeetTranscribe(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {

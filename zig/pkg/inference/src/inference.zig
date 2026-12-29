@@ -175,7 +175,7 @@ pub const scraping = @import("antfly_scraping");
 pub const native_extract = @import("native_extract.zig");
 pub const compare_generate = @import("cli/compare_generate.zig");
 pub const run_options = @import("cli/run_options.zig");
-pub const native_smoke = @import("native_smoke.zig");
+pub const native_inspect = @import("native_inspect.zig");
 pub const cuda_info = @import("cuda_info.zig");
 pub const cuda_microbench = @import("bench/cuda_microbench.zig");
 pub const cuda_attention_diff = @import("quant_kernel_cuda_attention_diff.zig");
@@ -448,7 +448,7 @@ test {
     _ = native_extract;
     _ = compare_generate;
     _ = run_options;
-    _ = native_smoke;
+    _ = native_inspect;
     _ = native_compute.native;
     _ = @import("backends/decoder_gated_runtime.zig");
     if (build_options.enable_metal) {
