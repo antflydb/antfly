@@ -109,6 +109,16 @@ pub const ObjectRevision = union(enum) {
     etag: []const u8,
     generation: []const u8,
 
+    /// Only the provider's designated token can guard a write. An empty
+    /// token is missing even if another identity is available on the read.
+    fn captured(source: anytype) ?ObjectRevision {
+        const revision: ObjectRevision = switch (source.revision_kind) {
+            .etag => .{ .etag = source.etag orelse return null },
+            .generation => .{ .generation = source.version_id orelse return null },
+        };
+        return if (revision.token().len == 0) null else revision;
+    }
+
     pub fn token(self: ObjectRevision) []const u8 {
         return switch (self) {
             inline else => |bytes| bytes,
@@ -142,10 +152,7 @@ pub const ObjectMetadata = struct {
     last_modified_unix_ms: ?i64 = null,
 
     pub fn writeRevision(self: ObjectMetadata) ?ObjectRevision {
-        return switch (self.revision_kind) {
-            .etag => .{ .etag = self.etag orelse return null },
-            .generation => .{ .generation = self.version_id orelse return null },
-        };
+        return ObjectRevision.captured(self);
     }
 
     pub fn deinit(self: *ObjectMetadata, alloc: Allocator) void {
@@ -427,10 +434,7 @@ pub const PutResult = struct {
     version_id: ?[]u8 = null,
     revision_kind: enum { etag, generation } = .etag,
     pub fn writeRevision(self: PutResult) ?ObjectRevision {
-        return switch (self.revision_kind) {
-            .etag => .{ .etag = self.etag orelse return null },
-            .generation => .{ .generation = self.version_id orelse return null },
-        };
+        return ObjectRevision.captured(self);
     }
 
     pub fn deinit(self: *PutResult, alloc: Allocator) void {

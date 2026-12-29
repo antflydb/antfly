@@ -191,7 +191,8 @@ pub const Client = struct {
                 if (etag.len == 0) return error.InvalidArgument;
                 conditional.if_match_etag = etag;
             },
-            .generation => {
+            .generation => |generation| {
+                if (generation.len == 0) return error.InvalidArgument;
                 const call = self.vtable.put_at_revision orelse return error.ObjectOperationUnsupported;
                 return call(self.ptr, self.allocator, bucket, key, body, value, opts);
             },
@@ -212,7 +213,8 @@ pub const Client = struct {
                 conditional.if_match_etag = etag;
                 return self.deleteObject(bucket, key, conditional);
             },
-            .generation => {
+            .generation => |generation| {
+                if (generation.len == 0) return error.InvalidArgument;
                 const call = self.vtable.delete_at_revision orelse return error.ObjectOperationUnsupported;
                 return call(self.ptr, bucket, key, revision, opts);
             },
@@ -490,11 +492,26 @@ pub const Client = struct {
     }
 
     pub fn deleteObject(self: *Client, bucket: []const u8, key: []const u8, opts: types.DeleteOptions) !void {
+        var dispatched: bool = undefined;
+        return self.deleteObjectTracked(bucket, key, opts, &dispatched);
+    }
+
+    /// Distinguish cancellation at admission from an interrupted provider
+    /// call. Once dispatched, the operation consumes a cleanup budget slot
+    /// even when the caller loses the reply or the object was already gone.
+    pub fn deleteObjectTracked(self: *Client, bucket: []const u8, key: []const u8, opts: types.DeleteOptions, dispatched: *bool) !void {
+        dispatched.* = false;
         const operation = operation_metrics.runtime.start(.delete);
         defer operation.finish();
         errdefer operation.failed();
         if (opts.cancellation) |token| try token.check();
-        try self.vtable.delete_object(self.ptr, bucket, key, opts);
+        dispatched.* = true;
+        self.vtable.delete_object(self.ptr, bucket, key, opts) catch |err| {
+            // The parallel executor retries this item on the calling worker
+            // once the temporary shortage of execution slots has cleared.
+            if (err == error.ConcurrencyUnavailable) dispatched.* = false;
+            return err;
+        };
         if (opts.cancellation) |token| try token.check();
     }
 
@@ -925,4 +942,66 @@ test "every provider downloads file ranges in parallel with one request each" {
         try std.testing.expectEqual(3, server.reads.load(.monotonic));
         try std.testing.expect(server.peak.load(.monotonic) > 1);
     }
+}
+
+test "tracked delete accounts for cancellation on either side of provider admission" {
+    const a = std.testing.allocator;
+    var memory = @import("memory.zig").MemoryClient.init(a);
+    defer memory.deinit();
+    const Provider = struct {
+        stop: std.atomic.Value(bool) = .init(true),
+        calls: usize = 0,
+
+        fn remove(ptr: *anyopaque, _: []const u8, key: []const u8, _: types.DeleteOptions) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (std.mem.eql(u8, key, "busy")) return error.ConcurrencyUnavailable;
+            if (std.mem.eql(u8, key, "denied")) return error.AccessDenied;
+            self.stop.store(true, .release);
+        }
+    };
+    var provider: Provider = .{};
+    var client = memory.client();
+    var table = client.vtable.*;
+    table.delete_object = Provider.remove;
+    client.vtable = &table;
+    client.ptr = &provider;
+    const opts: types.DeleteOptions = .{ .cancellation = .fromAtomic(&provider.stop) };
+    var dispatched = true;
+    try std.testing.expectError(error.Canceled, client.deleteObjectTracked("bucket", "early", opts, &dispatched));
+    try std.testing.expect(!dispatched);
+    try std.testing.expectEqual(0, provider.calls);
+    provider.stop.store(false, .release);
+    try std.testing.expectError(error.ConcurrencyUnavailable, client.deleteObjectTracked("bucket", "busy", opts, &dispatched));
+    try std.testing.expect(!dispatched);
+    try std.testing.expectError(error.AccessDenied, client.deleteObjectTracked("bucket", "denied", opts, &dispatched));
+    try std.testing.expect(dispatched);
+    try std.testing.expectError(error.Canceled, client.deleteObjectTracked("bucket", "late", opts, &dispatched));
+    try std.testing.expect(dispatched);
+    try std.testing.expectEqual(3, provider.calls);
+}
+
+test "conditional mutations require the captured provider token and refuse empty revisions" {
+    var payload = "v123".*;
+    var meta: types.ObjectMetadata = .{ .bucket = &.{}, .key = &.{}, .content_length = 0 };
+    var result: types.PutResult = .{};
+    var memory = @import("memory.zig").MemoryClient.init(std.testing.allocator);
+    defer memory.deinit();
+    var client = memory.client();
+    for ([_]bool{ false, true }) |generation| {
+        meta.revision_kind = if (generation) .generation else .etag;
+        result.revision_kind = if (generation) .generation else .etag;
+        for ([_]?[]u8{ null, payload[0..0] }) |absent| {
+            meta.etag = if (generation) &payload else absent;
+            meta.version_id = if (generation) absent else &payload;
+            result.etag = meta.etag;
+            result.version_id = meta.version_id;
+            try std.testing.expect(meta.writeRevision() == null);
+            try std.testing.expect(result.writeRevision() == null);
+        }
+        const empty: types.ObjectRevision = if (generation) .{ .generation = "" } else .{ .etag = "" };
+        try std.testing.expectError(error.InvalidArgument, client.compareAndPut("store", "record", "update", empty, .{}));
+        try std.testing.expectError(error.InvalidArgument, client.compareAndDelete("store", "record", empty, .{}));
+    }
+    try std.testing.expectEqual(0, memory.operationCount());
 }
