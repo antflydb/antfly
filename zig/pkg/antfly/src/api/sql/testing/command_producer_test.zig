@@ -1866,6 +1866,10 @@ const IngressRuntime = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         if (self.cancelled) return error.Canceled;
     }
+    fn isCancelled(raw: *const anyopaque) bool {
+        const self: *const @This() = @ptrCast(@alignCast(raw));
+        return self.cancelled;
+    }
     fn pause(raw: *anyopaque, _: u32) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
         self.pauses += 1;
@@ -1971,6 +1975,47 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
     host.reads_blocked = false;
     try std.testing.expectEqual(.finishing, try phase(&source));
     try native.until(&source, .idle, 2);
+
+    // Cancellation can arrive after TAKE but before the request owns a
+    // signal. A lost FINISH reply is recoverable only from an exact read.
+    const admission = @import("../session/connection_admission.zig");
+    const execution = @import("../session/command_execution.zig");
+    var pool: admission.Pool = .{};
+    defer pool.deinit(a);
+    const Failure = enum { canceled, unreadable, occupied_signal };
+    for ([_]Failure{ .canceled, .unreadable, .occupied_signal }) |failure| {
+        const io = std.testing.io;
+        var context: local.api_operation.RequestContext = .{ .cancellation = .{ .ptr = &hooks, .is_cancelled_fn = IngressRuntime.isCancelled } };
+        var controlled = owner;
+        controlled.request_context = &context;
+        controlled.port.journal_context = &context;
+        var request: execution.Request = .{};
+        var occupied: admission.Signal = .{};
+        var lease = try pool.acquire(a, io, .init(connection, "alice"));
+        defer lease.release(io);
+        const taken = try controlled.take(a, @splat(44));
+        if (failure == .occupied_signal) {
+            occupied.expires_at_ms.store(1000, .release);
+            try lease.bindCommand(io, taken.ticket.command);
+            try lease.bindSignal(io, taken.ticket.command, &occupied);
+        } else hooks.cancelled = true;
+        const proposals = host.proposals;
+        host.fault = if (failure == .unreadable) .read_unavailable else .after_apply;
+        const expected: anyerror = switch (failure) {
+            .canceled => error.Canceled,
+            .unreadable => error.SessionWriteOutcomeUnknown,
+            .occupied_signal => error.SqlConnectionExecutionBusy,
+        };
+        try std.testing.expectError(expected, request.bindTaken(a, io, &lease, taken));
+        try std.testing.expect(request.loan == null);
+        try std.testing.expectEqual(failure == .occupied_signal, pool.hasSignal(io, lease.key, taken.ticket.command));
+        try request.finish();
+        try std.testing.expectEqual(proposals + 1, host.proposals);
+        hooks.cancelled = false;
+        host.reads_blocked = false;
+        try std.testing.expectEqual(.finishing, try phase(&source));
+        try native.until(&source, .idle, 2);
+    }
 
     // Observing EXECUTING can never prove that this caller holds a permit.
     const ticket = try begin(&native, &source, 50);
@@ -2315,8 +2360,8 @@ test "SQL command producer native ingress cancellation skips an untaken body wit
     const advisory = @import("../session/advisory_execution.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_]bool{ false, true }) |standalone| for ([_]bool{ false, true }) |replicated| for ([_]bool{ false, true }) |after| {
-        const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/ingress-skipped-{any}-{any}-{any}", .{ tmp.sub_path, standalone, replicated, after });
+    for ([_]bool{ false, true }) |standalone| for ([_]bool{ false, true }) |replicated| for ([_]bool{ false, true }) |after| for ([_]bool{ false, true }) |controlled| {
+        const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/ingress-skipped-{any}-{any}-{any}-{any}", .{ tmp.sub_path, standalone, replicated, after, controlled });
         defer a.free(path);
         var metadata = try storage.RaftApplyStore.init(a, .{ .root_dir = path });
         defer metadata.deinit();
@@ -2325,7 +2370,9 @@ test "SQL command producer native ingress cancellation skips an untaken body wit
         try setup(&metadata, &source, standalone, &native);
         try native.until(&source, .idle, 2);
         var hooks: IngressRuntime = .{ .native = &native };
-        const owner: execution.Controller = .{ .store = &source, .connection = connection, .principal = "alice", .actor = actor, .instance = instance, .node = if (standalone) 0 else 9, .standalone = standalone, .port = .{ .ptr = &hooks, .call = IngressRuntime.call }, .runtime = hooks.runtime() };
+        var request: local.api_operation.RequestContext = .{ .cancellation = .{ .ptr = &hooks, .is_cancelled_fn = IngressRuntime.isCancelled } };
+        const context: ?*local.api_operation.RequestContext = if (controlled) &request else null;
+        const owner: execution.Controller = .{ .store = &source, .connection = connection, .principal = "alice", .actor = actor, .instance = instance, .node = if (standalone) 0 else 9, .standalone = standalone, .port = .{ .ptr = &hooks, .call = IngressRuntime.call, .journal_context = context }, .runtime = hooks.runtime(), .request_context = context };
         var first = try owner.take(a, @splat(8));
         var held = try advisory.Machine.init(advisoryFrame(&source, first.fence), .pg_advisory_lock, &.{local.sql_scalar.Datum.json(.{ .integer = 42 })}, null, native.nonce());
         _ = try finishMachine(&native, &held);
@@ -2335,6 +2382,7 @@ test "SQL command producer native ingress cancellation skips an untaken body wit
         native.before = !after;
         native.after = after;
         try std.testing.expectError(error.Canceled, owner.take(a, @splat(9)));
+        if (context) |ctx| try std.testing.expectError(error.Canceled, ctx.ensureActive());
         {
             var skipped = (try producer.load(&source, a, connection)).?;
             defer skipped.deinit();

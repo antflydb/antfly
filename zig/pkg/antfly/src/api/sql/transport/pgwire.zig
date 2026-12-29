@@ -3660,9 +3660,11 @@ const Credential = struct {
         // may already follow an application effect.
         const admissionError = @import("antfly_local_sources").sql_errors.commandAdmissionError;
         if (!server.source.supports(.sql_command_ownership)) return null;
+        try request.check();
+        const context = requestContext(self, &request).platformDeadline() catch |err| return requestError(request, err);
         if (self.native_connection) |id| {
             const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-            @import("../session/connections.zig").keepWireAlive(store, server.alloc, id, http.transactionPrincipal(identity_value) orelse return error.Unauthorized, server.localSessionNodeId(), try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, server.cfg.session_ttl_ns) catch |err| return admissionError(err);
+            @import("../session/connections.zig").keepWireAliveControlled(store, server.alloc, id, http.transactionPrincipal(identity_value) orelse return error.Unauthorized, server.localSessionNodeId(), try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, server.cfg.session_ttl_ns, context) catch |err| return admissionError(err);
             return id;
         }
         const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
@@ -3672,8 +3674,6 @@ const Credential = struct {
         const id = @import("../execution/resource_routing.zig").encode(server.localSessionNodeId(), random);
         const principal = http.transactionPrincipal(identity_value) orelse return error.Unauthorized;
         const now_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
-        try request.check();
-        const context = requestContext(self, &request).platformDeadline() catch |err| return requestError(request, err);
         @import("../session/connections.zig").createWire(store, .{
             .id = id,
             .principal = principal,
@@ -4189,16 +4189,30 @@ const Job = struct {
         var command: @import("../session/command_execution.zig").Request = .{};
         phase.* = .command;
         if (!try command.start(server, context, user, &lease, .{ .native_backend_identity = self.request.backend_pid })) return error.SqlConnectionUnavailable;
-        {
-            // start cleans up its own errors. Only a failed bind needs this
-            // cleanup; never repeat FINISH after losing its acknowledgement.
-            errdefer command.finish() catch {};
-            var root: execution.Adapter = .{ .server = server, .identity = &user, .context = command.attach(context), .database = self.request.database orelse "default", .namespace = self.request.namespace orelse "public", .connection_id = id, .backend_pid = self.request.backend_pid };
-            phase.* = .notification;
-            if (try @import("../notifications/execution.zig").bindWireIdentity(&root, self.alloc) == null) return error.TableTopologyProtocolUpgradeRequired;
-        }
+        var root: execution.Adapter = .{ .server = server, .identity = &user, .context = command.attach(context), .database = self.request.database orelse "default", .namespace = self.request.namespace orelse "public", .connection_id = id, .backend_pid = self.request.backend_pid };
+        phase.* = .notification;
+        const binding = @import("../notifications/execution.zig").bindWireIdentity(&root, self.alloc);
+        return finishEnrollment(&command, binding, phase);
+    }
+
+    /// FINISH owns its own publication even if binding failed or was canceled.
+    /// Rekeying a colliding PID requires a confirmed handoff of this command.
+    fn finishEnrollment(command: anytype, binding: anyerror!?i32, phase: *EnrollmentPhase) !void {
         phase.* = .finish;
-        try command.finish();
+        const completion = command.finish();
+        const pid = binding catch |err| {
+            completion catch |finish_err| {
+                // A confirmed refusal cannot supersede an unknown outcome.
+                if (err == error.SqlBackendPidInUse or @import("antfly_local_sources").sql_errors.isUnknownOutcome(finish_err) or finish_err == error.SourceOutcomeUnresolved) return finish_err;
+            };
+            phase.* = .notification;
+            return err;
+        };
+        try completion;
+        if (pid == null) {
+            phase.* = .notification;
+            return error.TableTopologyProtocolUpgradeRequired;
+        }
     }
 
     fn runNotifications(self: *Job) !void {
@@ -4236,21 +4250,37 @@ const Job = struct {
         var authority: Authority = .{ .credential = self.credential, .identity = &user, .request = self.request };
         const context = try authority.context();
         var command: @import("../session/command_execution.zig").Request = .{};
-        defer command.finish() catch {};
         if (!try command.start(server, context, user, &lease, .{ .discard_connection = true })) return error.SqlConnectionUnavailable;
-        var connection = try @import("../session/connections.zig").loadWithCommand(server.txn_sessions.durable.?, self.alloc, id, self.credential.sessionPrincipal(), server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, command.attach(context).sql_command_fence);
-        defer connection.deinit();
-        if (connection.value.state != .idle) return error.ActiveSqlTransaction;
-        var coordinator: @import("../session/session.zig").Coordinator = .{ .server = server, .identity = &user, .context = command.attach(context) };
-        // Once publication starts, only its persisted control may resume. An
-        // uncertain reply is never permission to execute DISCARD a second time.
-        coordinator.discard(id, connection.value.revision) catch return error.SqlMutationOutcomeUnknown;
-        command.finish() catch return error.SqlMutationOutcomeUnknown;
+        const publication = self.publishDiscard(&user, id, command.attach(context));
+        try finishDiscard(&command, publication);
         var settled = (@import("../session/command_producer.zig").settleCompletion(server, self.alloc, context, id, self.credential.sessionPrincipal()) catch return error.SqlMutationOutcomeUnknown) orelse return error.SqlMutationOutcomeUnknown;
         defer settled.deinit();
         if (settled.value.phase != .idle or settled.value.recovery) return error.SqlMutationOutcomeUnknown;
         self.credential.notification_interest = false;
         self.credential.notification_observation = .{};
+    }
+
+    fn publishDiscard(self: *Job, user: *?http.AuthenticatedIdentity, id: [32]u8, attached: operation.RequestContext) !void {
+        const server = self.adapter.server;
+        var connection = try @import("../session/connections.zig").loadControlled(server.txn_sessions.durable.?, self.alloc, id, self.credential.sessionPrincipal(), server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, attached.sql_command_fence, attached);
+        defer connection.deinit();
+        if (connection.value.state != .idle) return error.ActiveSqlTransaction;
+        var coordinator: @import("../session/session.zig").Coordinator = .{ .server = server, .identity = user, .context = attached };
+        // Once publication starts, only its persisted control may resume.
+        coordinator.discard(id, connection.value.revision) catch return error.SqlMutationOutcomeUnknown;
+    }
+
+    /// FINISH runs once even on a canceled preflight. After DISCARD was
+    /// published, a failed handoff also leaves the operation unresolved.
+    fn finishDiscard(command: anytype, publication: anyerror!void) !void {
+        const completion = command.finish();
+        publication catch |err| {
+            completion catch |finish_err| {
+                if (@import("antfly_local_sources").sql_errors.isUnknownOutcome(finish_err) or finish_err == error.SourceOutcomeUnresolved) return error.SqlMutationOutcomeUnknown;
+            };
+            return err;
+        };
+        completion catch return error.SqlMutationOutcomeUnknown;
     }
 
     fn runInner(self: *Job) !void {
@@ -4543,7 +4573,7 @@ const Job = struct {
             }
         }
         if (native_connection) |id| {
-            var connection = try @import("../session/connections.zig").loadWithCommand(server.txn_sessions.durable.?, server.alloc, id, self.credential.sessionPrincipal(), server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, context.sql_command_fence);
+            var connection = try @import("../session/connections.zig").loadControlled(server.txn_sessions.durable.?, server.alloc, id, self.credential.sessionPrincipal(), server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, context.sql_command_fence, context);
             defer connection.deinit();
             native_adapter.connection_revision = connection.value.revision;
             native_adapter.connection_generation = connection.value.generation;
@@ -6939,6 +6969,74 @@ test "SQL pgwire warm catalog probes share preparation admission and constants b
     try std.testing.expect(try Adapter.descriptionCurrent(&adapter, std.testing.allocator, identity, req, .{ .stamp = .{ .authority = 7 } }));
     const catalog_stamp: wire.CatalogStamp = .{ .catalog_revision = 1, .relation_epoch = .{ .incarnation = @splat(1), .revision = 1 } };
     try std.testing.expectError(error.SqlWriteCapacityUnavailable, Adapter.descriptionCurrent(&adapter, std.testing.allocator, identity, req, .{ .stamp = .{ .authority = 7, .catalog = catalog_stamp } }));
+}
+
+test "SQL pgwire enrollment requires a confirmed FINISH before rekeying a colliding PID" {
+    const Command = struct {
+        failure: ?anyerror = null,
+        calls: usize = 0,
+
+        fn finish(self: *@This()) !void {
+            self.calls += 1;
+            if (self.failure) |err| return err;
+        }
+    };
+    const Case = struct {
+        bind: anyerror!?i32,
+        finish: ?anyerror = null,
+        failure: ?anyerror = null,
+        phase: Job.EnrollmentPhase = .finish,
+    };
+    for ([_]Case{
+        .{ .bind = 23 },
+        .{ .bind = null, .failure = error.TableTopologyProtocolUpgradeRequired, .phase = .notification },
+        .{ .bind = error.Forbidden, .finish = error.SessionWriteUnavailableBeforeProposal, .failure = error.Forbidden, .phase = .notification },
+        .{ .bind = 23, .finish = error.SessionWriteOutcomeUnknown, .failure = error.SessionWriteOutcomeUnknown },
+        .{ .bind = error.SqlBackendPidInUse, .failure = error.SqlBackendPidInUse, .phase = .notification },
+        .{ .bind = error.SqlBackendPidInUse, .finish = error.SessionWriteOutcomeUnknown, .failure = error.SessionWriteOutcomeUnknown },
+        .{ .bind = error.SqlBackendPidInUse, .finish = error.SessionWriteUnavailableBeforeProposal, .failure = error.SessionWriteUnavailableBeforeProposal },
+        .{ .bind = error.Canceled, .finish = error.SessionWriteOutcomeUnknown, .failure = error.SessionWriteOutcomeUnknown },
+        .{ .bind = error.MetadataMutationOutcomeUnknown, .finish = error.Canceled, .failure = error.MetadataMutationOutcomeUnknown, .phase = .notification },
+    }) |case| {
+        var command: Command = .{ .failure = case.finish };
+        var phase: Job.EnrollmentPhase = .notification;
+        const result = Job.finishEnrollment(&command, case.bind, &phase);
+        if (case.failure) |err| try std.testing.expectError(err, result) else try result;
+        try std.testing.expectEqual(case.phase, phase);
+        try std.testing.expectEqual(@as(usize, 1), command.calls);
+    }
+}
+
+test "SQL pgwire DISCARD hands off once and preserves unresolved publication" {
+    const Command = struct {
+        failure: ?anyerror,
+        calls: usize = 0,
+
+        fn finish(self: *@This()) !void {
+            self.calls += 1;
+            if (self.failure) |err| return err;
+        }
+    };
+    const Case = struct {
+        publication: ?anyerror = null,
+        finish: ?anyerror = null,
+        expected: ?anyerror = null,
+    };
+    for ([_]Case{
+        .{},
+        .{ .publication = error.Canceled, .expected = error.Canceled },
+        .{ .publication = error.ActiveSqlTransaction, .finish = error.SessionWriteUnavailableBeforeProposal, .expected = error.ActiveSqlTransaction },
+        .{ .publication = error.Canceled, .finish = error.SessionWriteOutcomeUnknown, .expected = error.SqlMutationOutcomeUnknown },
+        .{ .publication = error.SqlMutationOutcomeUnknown, .finish = error.Canceled, .expected = error.SqlMutationOutcomeUnknown },
+        .{ .finish = error.SessionWriteOutcomeUnknown, .expected = error.SqlMutationOutcomeUnknown },
+        .{ .finish = error.SessionWriteUnavailableBeforeProposal, .expected = error.SqlMutationOutcomeUnknown },
+    }) |case| {
+        var command: Command = .{ .failure = case.finish };
+        const publication: anyerror!void = if (case.publication) |err| err else {};
+        const result = Job.finishDiscard(&command, publication);
+        if (case.expected) |err| try std.testing.expectError(err, result) else try result;
+        try std.testing.expectEqual(@as(usize, 1), command.calls);
+    }
 }
 
 test "SQL pgwire warm catalog probe returns recoverable cancellation and preserves shutdown" {

@@ -637,13 +637,8 @@ fn change(store: *transactions.DurableSessionStore, id: [32]u8, principal: []con
 
 fn changeControlled(store: *transactions.DurableSessionStore, id: [32]u8, principal: []const u8, node: u64, action: Change, context: RequestContext) !void {
     if (!store.supportsSharedMutations()) return error.SqlConnectionUnavailable;
-    const mutex = store.mutationMutex();
-    while (!mutex.tryLock()) {
-        try context.ensureActive();
-        @import("antfly_platform").time.yieldBriefly();
-    }
+    const mutex = try @import("connections.zig").lockMutation(store, context);
     defer mutex.unlock();
-    try context.ensureActive();
     if (store.fail_writes_for_test) return error.InjectedSessionStoreFailure;
     switch (store.backend) {
         .docstore => |backend| {
@@ -880,9 +875,13 @@ pub fn markTemporaryOwner(store: *transactions.DurableSessionStore, owner: Tempo
 }
 
 pub fn create(store: *transactions.DurableSessionStore, principal: []const u8, registration: authority.scopes.Registration, actor: authority.prepared.Actor, instance: Id, head: u64, nonce: Id, now_ms: u64, previous_revision: u64) !void {
+    return createControlled(store, principal, registration, actor, instance, head, nonce, now_ms, previous_revision, .{});
+}
+
+pub fn createControlled(store: *transactions.DurableSessionStore, principal: []const u8, registration: authority.scopes.Registration, actor: authority.prepared.Actor, instance: Id, head: u64, nonce: Id, now_ms: u64, previous_revision: u64, context: RequestContext) !void {
     var value: Record = .{ .revision = std.math.add(u64, previous_revision, 1) catch return error.SqlProgramLimitExceeded, .registration = registration, .actor = actor, .principal = principal, .instance = instance };
     value.pending = value.controlRequest(head, nonce, .{ .register = registration });
-    try change(store, registration.connection, principal, registration.lease.node, .{ .create = .{ .value = value, .now_ms = now_ms } });
+    try changeControlled(store, registration.connection, principal, registration.lease.node, .{ .create = .{ .value = value, .now_ms = now_ms } }, context);
 }
 pub fn begin(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, command: authority.scopes.Command, body: [32]u8, head: u64, nonce: Id, now_ms: u64) !Ticket {
     try prior.validate(store.alloc);
@@ -921,26 +920,31 @@ pub fn beginObserved(store: *transactions.DurableSessionStore, a: A, principal: 
     next.phase = .beginning;
     next.pending = next.controlRequest(observed.value.head, nonce, .{ .begin = command });
     next.revision = std.math.add(u64, prior.revision, 1) catch return error.SqlProgramLimitExceeded;
-    change(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .begin_observed = .{
+    const context = port.journalContext();
+    changeControlled(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .begin_observed = .{
         .revision = prior.revision,
         .prior_digest = try digest(a, prior),
         .next = next,
         .now_ms = now_ms,
         .native_transaction = if (scope.transaction) |transaction| transaction.id else null,
-    } }) catch |err| {
+    } }, context) catch |err| {
         // A recovered reservation still has to reach READY and win its
         // one-shot TAKE. Never infer permission from an executing record.
-        if (err != error.SessionWriteOutcomeUnknown or !observedPublication(store, next, port.journalContext())) return err;
+        if (err != error.SessionWriteOutcomeUnknown or !observedPublication(store, next, context)) return err;
     };
     return ticket;
 }
 /// Persist execution-start before returning authority. Neither retrying this
 /// call nor reopening the source store can issue a second permit.
 pub fn take(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, now_ms: u64) !authority.scopes.CommandFence {
+    return takeControlled(store, principal, prior, instance, ticket, now_ms, .{});
+}
+
+pub fn takeControlled(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, now_ms: u64, context: RequestContext) !authority.scopes.CommandFence {
     try prior.validate(store.alloc);
     try ticket.validate();
     if (!std.mem.eql(u8, &instance, &ticket.instance) or prior.registration.lease.expires_at_ms <= now_ms) return error.SqlConnectionBusy;
-    try change(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .take = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .ticket = ticket } });
+    try changeControlled(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .take = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .ticket = ticket } }, context);
     return prior.fence();
 }
 /// Cancellation before take cannot justify dropping an existing session's
@@ -1077,7 +1081,7 @@ pub const Port = struct {
     call: *const fn (*anyopaque, A, Call) anyerror![]u8,
     journal_context: ?*const RequestContext = null,
     retire_temporary: ?*const fn (*anyopaque, A, Record) anyerror!TemporaryProgress = null,
-    fn journalContext(self: Port) RequestContext {
+    pub fn journalContext(self: Port) RequestContext {
         var context = if (self.journal_context) |source| source.* else RequestContext{};
         // Control owns its own compare. It cannot submit the caller's SQL.
         context.sql_completion = null;
@@ -1123,7 +1127,7 @@ pub const Port = struct {
                     // Upkeep may have renewed while the next request helped
                     // FINISH. Discard this cut only for a proven renewal of
                     // this exact command. The controller reloads before acting.
-                    var current = (try load(mode.progress, a, value.registration.connection)) orelse return error.InvalidSqlBackendResponse;
+                    var current = (try loadControlled(mode.progress, a, value.registration.connection, self.journalContext())) orelse return error.InvalidSqlBackendResponse;
                     defer current.deinit();
                     if (try renewalOf(a, value, current.value, scope.registration.lease.expires_at_ms)) return error.SqlConnectionChanged;
                 }

@@ -68,7 +68,7 @@ fn bindIdentityMode(root: *execution.Adapter, a: std.mem.Allocator, comptime wir
     try root.context.ensureActive();
     const frame = try root.lockingFrame();
     const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
-    var executing = try frame.loadExecuting(a, now, if (wire_startup) root.context else .{});
+    var executing = try frame.loadExecuting(a, now, root.context);
     const registration = executing.value.registration;
     executing.deinit();
     var native: producer.NativePort = .{ .server = root.server, .context = root.context };
@@ -80,7 +80,7 @@ fn bindIdentityMode(root: *execution.Adapter, a: std.mem.Allocator, comptime wir
     defer cut.deinit();
     if (!cut.value.notification_capable) return null;
     if (cut.value.group != frame.fence.group or !std.mem.eql(u8, &cut.value.incarnation, &frame.fence.backend.incarnation) or cut.value.standalone != frame.fence.standalone) return error.CatalogGenerationChanged;
-    var connection = try @import("../session/connections.zig").loadWithCommand(frame.source, a, frame.connection, frame.principal, root.server.localSessionNodeId(), now, root.context.sql_command_fence);
+    var connection = try @import("../session/connections.zig").loadControlled(frame.source, a, frame.connection, frame.principal, root.server.localSessionNodeId(), now, root.context.sql_command_fence, port.journalContext());
     defer connection.deinit();
     if (wire_startup and (!std.meta.eql(connection.value.wire_epoch, @as(?[16]u8, frame.instance)) or connection.value.notification_pid != null)) return error.SqlConnectionChanged;
     var pid: ?i32 = null;
@@ -123,7 +123,7 @@ pub fn stage(raw: *anyopaque, a: std.mem.Allocator, command: local.sql_ast.notif
     if (try bindIdentity(root, a) == null) return error.TableTopologyProtocolUpgradeRequired;
     const frame = try root.lockingFrame();
     if (command == .unlisten or command == .unlisten_all) {
-        var connection = try @import("../session/connections.zig").loadWithCommand(frame.source, a, frame.connection, frame.principal, root.server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, root.context.sql_command_fence);
+        var connection = try @import("../session/connections.zig").loadControlled(frame.source, a, frame.connection, frame.principal, root.server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, root.context.sql_command_fence, root.context);
         defer connection.deinit();
         if (!connection.value.notification_listen_seen) {
             var has_registration = false;

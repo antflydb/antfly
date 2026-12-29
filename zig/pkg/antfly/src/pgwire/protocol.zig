@@ -385,6 +385,13 @@ pub const Session = struct {
         if (self.timer) |timer| if (timer.finished.isSet()) return error.Canceled;
     }
 
+    fn checkEnrollment(self: *Session, enrollment: backend.Request) !void {
+        // The listener marks the socket finished before canceling its task.
+        // A live socket can instead have a canceled SQL request.
+        try self.checkConnection();
+        try enrollment.check();
+    }
+
     pub fn requestDrain(self: *Session) void {
         if (self.drain_flags.fetchOr(drain_requested, .acq_rel) & reading_idle != 0) {
             if (self.stream) |stream| stream.shutdown(self.io, .recv) catch {};
@@ -709,17 +716,26 @@ pub const Session = struct {
                     try self.io.randomSecure(&pid_bytes);
                     self.backend_pid = @intCast(1 + std.mem.readInt(u32, &pid_bytes, .little) % std.math.maxInt(i32));
                 }
-                var accepted = false;
-                for (0..8) |attempt| {
-                    if (attempt != 0) {
-                        // A PID collision belongs only to the previous attempt.
-                        // It must not mask an admission or lease error on retry.
-                        self.diagnostic.clearNotices();
-                        self.diagnostic = .{ .notice_allocator = self.alloc };
-                    }
-                    start_connection(self.source.context, self.alloc, self.identity.?, self.request("", &.{}, &.{})) catch |err| {
+                const max_attempts = 8;
+                for (0..max_attempts) |attempt| {
+                    const enrollment = self.request("", &.{}, &.{});
+                    start_connection(self.source.context, self.alloc, self.identity.?, enrollment) catch |err| {
+                        // A storage checkpoint reports Canceled for the request
+                        // token. Check only cancellation errors here, so a late
+                        // cancel cannot replace an uncertain write outcome.
+                        if (err == error.Canceled or err == error.DeadlineExceeded) {
+                            if (self.diagnostic.transaction_id != null) return self.startupFailure(error.SqlMutationOutcomeUnknown);
+                            try self.checkEnrollment(enrollment);
+                            if (err == error.DeadlineExceeded) return error.QueryCanceled;
+                        }
                         if (err != error.SqlBackendPidInUse)
                             return self.startupFailure(@import("antfly_local_sources").sql_errors.commandAdmissionError(err));
+                        // A collision must never discard an unresolved receipt.
+                        if (self.diagnostic.transaction_id != null) return self.startupFailure(error.SqlMutationOutcomeUnknown);
+                        if (attempt + 1 == max_attempts) return self.startupFailure(err);
+                        self.diagnostic.clearNotices();
+                        self.diagnostic = .{ .notice_allocator = self.alloc };
+                        try self.checkEnrollment(enrollment);
                         if (self.hooks) |hooks| {
                             try (hooks.rekey orelse return err)(hooks.context, self);
                         } else {
@@ -729,10 +745,11 @@ pub const Session = struct {
                         }
                         continue;
                     };
-                    accepted = true;
+                    // The backend joins its durable cleanup even after the
+                    // socket deadline. Never acknowledge a canceled startup.
+                    try self.checkEnrollment(enrollment);
                     break;
                 }
-                if (!accepted) return error.SqlBackendPidInUse;
             }
         }
         if (self.replication_mode == .logical and self.replication == null) {

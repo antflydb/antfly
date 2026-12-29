@@ -66,7 +66,7 @@ pub const Controller = struct {
     }
     fn validateConnection(self: Controller, a: A, database: ?[]const u8) !?@import("../catalog/relation_lifetimes.zig").Owner {
         if (self.request_context) |context| context.sql_relation_owner = null;
-        var connection = try @import("connections.zig").load(self.store, a, self.connection, self.principal, self.node, self.now());
+        var connection = try @import("connections.zig").loadControlled(self.store, a, self.connection, self.principal, self.node, self.now(), null, self.port.journalContext());
         defer connection.deinit();
         if (database) |name| if (!std.mem.eql(u8, connection.value.database, name)) return error.SqlConnectionChanged;
         if (connection.value.state == .beginning or connection.value.state == .uncertain) return error.SqlConnectionBusy;
@@ -136,7 +136,7 @@ pub const Controller = struct {
                 .principal = try authority.principalDigest(a, self.actor.session_user),
                 .expires_at_ms = self.now() +| source.execution_lease_ms,
             } };
-            source.create(self.store, self.principal, registration, self.actor, self.instance, cut.head, try self.nonce(), self.now(), if (predecessor) |prior| prior.revision else 0) catch |err| switch (err) {
+            source.createControlled(self.store, self.principal, registration, self.actor, self.instance, cut.head, try self.nonce(), self.now(), if (predecessor) |prior| prior.revision else 0, self.port.journalContext()) catch |err| switch (err) {
                 error.SqlConnectionAlreadyExists => {},
                 else => return err,
             };
@@ -209,7 +209,7 @@ pub const Controller = struct {
             defer owned.deinit();
             if (owned.value.recovery or !std.meta.eql(owned.value.ticket, @as(?source.Ticket, ticket))) return error.SqlConnectionBusy;
             if (owned.value.phase == .ready) {
-                const fence = try source.take(self.store, self.principal, owned.value, self.instance, ticket, self.now());
+                const fence = try source.takeControlled(self.store, self.principal, owned.value, self.instance, ticket, self.now(), self.port.journalContext());
                 return .{ .controller = self, .ticket = ticket, .fence = fence, .finish_nonce = finish_nonce, .relation_owner = relation_owner };
             }
             if (owned.value.phase != .beginning) return error.SqlConnectionBusy;
@@ -218,8 +218,10 @@ pub const Controller = struct {
         return error.SqlConnectionBusy;
     }
     fn abandon(self: Controller, a: A, ticket: source.Ticket, nonce_value: [16]u8) !void {
+        // Cancellation after BEGIN still owes the exact ticket a body-free
+        // handoff. Like FINISH, its read and publication must survive it.
         for (0..8) |_| {
-            var owned = try self.load(a);
+            var owned = try self.loadWithContext(a, .{});
             defer owned.deinit();
             if (!std.meta.eql(owned.value.ticket, @as(?source.Ticket, ticket)) or owned.value.recovery or owned.value.body_skipped) return;
             if (owned.value.phase != .beginning and owned.value.phase != .ready) return;
@@ -541,7 +543,7 @@ pub const Request = struct {
         self.native = .{ .server = server, .context = context };
         const owner = try self.native.controllerForRegistration(lease.key.connection, identity, if (enrolled) |value| value.value.registration.standalone else server.cfg.deployment_mode == .standalone);
         if (enrolled == null or enrolled.?.value.phase == .registering or enrolled.?.value.phase == .retired or enrolled.?.value.registration.lease.expires_at_ms <= owner.now()) {
-            var connection = try @import("connections.zig").load(store, server.alloc, lease.key.connection, owner.principal, server.localSessionNodeId(), owner.now());
+            var connection = try @import("connections.zig").loadControlled(store, server.alloc, lease.key.connection, owner.principal, server.localSessionNodeId(), owner.now(), null, owner.port.journalContext());
             defer connection.deinit();
             // Publish registration before taking a body. Lost registration
             // replies may resume only native control, never execute SQL twice.
@@ -553,16 +555,33 @@ pub const Request = struct {
         try std.json.Stringify.value(body, .{}, &writer.writer);
         var digest: [32]u8 = undefined;
         writer.hasher.final(&digest);
-        self.loan = try owner.take(server.alloc, digest);
-        errdefer self.finish() catch {};
-        const io = server.embedding_provider_runtime.io;
-        try self.loan.?.bind(io, lease);
-        var current = try owner.load(server.alloc);
-        defer current.deinit();
-        if (current.value.recovery or current.value.phase != .executing or !std.meta.eql(current.value.ticket, @as(?source.Ticket, self.loan.?.ticket))) return error.SqlConnectionBusy;
-        self.signal.expires_at_ms.store(current.value.registration.lease.expires_at_ms, .release);
-        try lease.bindSignal(io, self.loan.?.ticket.command, &self.signal);
+        const taken = try owner.take(server.alloc, digest);
+        try self.bindTaken(server.alloc, server.embedding_provider_runtime.io, lease, taken);
         return true;
+    }
+
+    /// TAKE has consumed the permit. Until liveness is bound, this call
+    /// alone owns FINISH. A caller's deferred cleanup must never repeat a
+    /// lost publication or mark a statement failed before it was admitted.
+    pub fn bindTaken(self: *Request, a: A, io: std.Io, lease: *admission.Lease, taken: Loan) !void {
+        std.debug.assert(self.loan == null);
+        var loan = taken;
+        self.bindSignal(a, io, lease, &loan) catch |err| {
+            loan.finish(a) catch |finish_err| {
+                if (@import("antfly_local_sources").sql_errors.isUnknownOutcome(finish_err) or finish_err == error.SourceOutcomeUnresolved) return finish_err;
+            };
+            return err;
+        };
+        self.loan = loan;
+    }
+
+    fn bindSignal(self: *Request, a: A, io: std.Io, lease: *admission.Lease, loan: *Loan) !void {
+        try loan.bind(io, lease);
+        var current = try loan.controller.load(a);
+        defer current.deinit();
+        if (current.value.recovery or current.value.phase != .executing or !std.meta.eql(current.value.ticket, @as(?source.Ticket, loan.ticket))) return error.SqlConnectionBusy;
+        self.signal.expires_at_ms.store(current.value.registration.lease.expires_at_ms, .release);
+        try lease.bindSignal(io, loan.ticket.command, &self.signal);
     }
     pub fn attach(self: *Request, context: @import("antfly_local_sources").api_operation.RequestContext) @import("antfly_local_sources").api_operation.RequestContext {
         std.debug.assert(self.loan != null);

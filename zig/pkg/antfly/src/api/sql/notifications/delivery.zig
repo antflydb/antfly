@@ -58,7 +58,7 @@ pub const Owner = struct {
         const store = self.server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
         const principal = http.transactionPrincipal(self.user) orelse "";
         const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
-        var connection = try @import("../session/connections.zig").load(store, a, self.connection, principal, self.server.localSessionNodeId(), now);
+        var connection = try @import("../session/connections.zig").loadControlled(store, a, self.connection, principal, self.server.localSessionNodeId(), now, null, self.context);
         defer connection.deinit();
         try http.requireSqlPrincipalInstance(self.server, self.user, connection.value.principal_instance);
         if (connection.value.state != .idle and (acknowledgement == null or connection.value.state != .active)) {
