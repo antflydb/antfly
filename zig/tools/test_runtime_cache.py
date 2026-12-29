@@ -126,6 +126,38 @@ class RuntimeCacheTest(unittest.TestCase):
         )
         self.build_directory = build.parent
 
+    def identity_inputs(self, backend):
+        """The qualification input domains build/jit_identity.zig hashes, in
+        its order: the backend's qualification list, the contracts, the
+        backend's native dependencies, then the tile source manifest."""
+        inference = self.root / "zig/pkg/inference"
+        identity_source = (inference / "build/jit_identity.zig").read_text()
+
+        def domain_paths(source, name):
+            match = re.search(
+                rf"const {name} = \[[_]\]\[\]const u8\{{(.*?)\n\s*\}};",
+                source,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(match, f"missing identity domain: {name}")
+            paths = re.findall(r'"([^"\n]+)"', match.group(1))
+            self.assertTrue(paths, f"empty identity domain: {name}")
+            return paths
+
+        qualification = re.search(
+            rf"\.{backend} => &\.\{{(.*?)\n        \}},",
+            identity_source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(qualification)
+        tile_manifest = (inference / "src/tile/source_inputs.zig").read_text()
+        return (
+            re.findall(r'"([^"\n]+)"', qualification.group(1)),
+            domain_paths(identity_source, "contracts"),
+            domain_paths(identity_source, f"{backend}_dependencies"),
+            domain_paths(tile_manifest, "paths"),
+        )
+
     def own(self, relative):
         """Copy only edited paths; never write through a repository symlink."""
         path = self.root
@@ -1903,50 +1935,25 @@ class RuntimeCacheTest(unittest.TestCase):
                     if backend == "metal"
                     else None
                 )
-                template_names = (
-                    ("metal_projection_native.metal", "metal_paged_decode_native.metal")
-                    if backend == "metal"
-                    else (
-                        "cuda_attention_scalar_phases.cuh",
-                        "cuda_gqa_flash_prefill_f16_sm89.cuh",
-                        "cuda_gqa_decode_splitk_online_sm89.cuh",
-                        "cuda_gqa_split_decode_f32.cuh",
-                        "cuda_q4_q8_projection.cuh",
+                # Own every declared identity input before warming the cache,
+                # read from the same declarations the build hashes. One input
+                # of each later domain (and each tile source root) is edited
+                # below to show the domain participates in the identity.
+                domains = self.identity_inputs(backend)
+                owned = {
+                    relative: self.own(
+                        os.path.normpath("zig/pkg/inference/" + relative)
                     )
-                )
+                    for domain in domains
+                    for relative in domain
+                }
+                tile_inputs = domains[3]
                 native_templates = [
-                    self.own("zig/pkg/inference/src/graph/templates/" + name)
-                    for name in template_names
+                    owned[domains[1][0]],
+                    owned[domains[2][0]],
+                    owned[next(p for p in tile_inputs if p.startswith("../../lib/"))],
+                    owned[next(p for p in tile_inputs if p.startswith("src/tile/"))],
                 ]
-                native_templates.append(
-                    self.own("zig/pkg/inference/src/graph/kernel_source_owner.zig")
-                )
-                if backend == "cuda":
-                    native_templates.append(
-                        self.own(
-                            "zig/pkg/inference/src/ops/cuda/encoder_multimodal.zig"
-                        )
-                    )
-                    native_templates.extend(
-                        self.own("zig/pkg/inference/" + name)
-                        for name in (
-                            "src/graph/cuda_execution_contract.zig",
-                            "src/ops/cuda/recurrent_device_policy.zig",
-                            "src/ops/cuda/kernels/local_relative_attention_program.cuh",
-                            "src/ops/cuda/kernels/source_scalar_programs.cuh",
-                            "src/ops/cuda/kernels/score_softmax_bf16_program.cuh",
-                        )
-                    )
-                native_templates.append(
-                    self.own("zig/pkg/inference/src/tile/whisper_logits.zig")
-                )
-                native_templates.append(self.own("zig/lib/tile/src/native_math.zig"))
-                if backend == "metal":
-                    native_templates.append(
-                        self.own(
-                            "zig/pkg/inference/src/ops/metal/generated/tile_whisper_logits_partials.msl.h"
-                        )
-                    )
                 first = self.build(
                     "cache-identity", "runtime-unit-cli", backend=backend
                 )
@@ -1976,47 +1983,12 @@ class RuntimeCacheTest(unittest.TestCase):
                 # Read the declarative input domains, then hash them in Python.
                 # This independently checks the Zig tool's count/order/length
                 # framing without maintaining a second native-source registry.
-                identity_source = (
-                    self.root / "zig/pkg/inference/build/jit_identity.zig"
-                ).read_text()
-
-                def domain_paths(name):
-                    match = re.search(
-                        rf"const {name} = \[[_]\]\[\]const u8\{{(.*?)\n    \}};",
-                        identity_source,
-                        re.DOTALL,
-                    )
-                    self.assertIsNotNone(match, f"missing identity domain: {name}")
-                    paths = re.findall(r'"([^"\n]+)"', match.group(1))
-                    self.assertTrue(paths, f"empty identity domain: {name}")
-                    return paths
-
-                qualification = re.search(
-                    rf"\.{backend} => &\.\{{(.*?)\n        \}},",
-                    identity_source,
-                    re.DOTALL,
-                )
-                self.assertIsNotNone(qualification)
-                qualifier = (
-                    re.findall(r'"([^"\n]+)"', qualification.group(1))
-                    + domain_paths("contracts")
-                    + domain_paths(f"{backend}_dependencies")
-                )
-                qualifier += sorted(
-                    os.path.relpath(
-                        Path(directory) / name, self.root / "zig/pkg/inference"
-                    )
-                    for source_root in (
-                        self.root / "zig/lib/tile/src",
-                        self.root / "zig/pkg/inference/src/tile",
-                    )
-                    for directory, _, names in os.walk(source_root, followlinks=True)
-                    for name in names
-                    if name.endswith((".zig", ".cu", ".metal", ".m"))
-                    and name != "source_inputs.zig"
-                )
+                qualifier = [path for domain in domains for path in domain]
                 self.assertEqual(after[1], self.bundle_digest(qualifier))
                 if backend == "cuda":
+                    identity_source = (
+                        self.root / "zig/pkg/inference/build/jit_identity.zig"
+                    ).read_text()
                     dispatch = re.search(
                         r"const dispatch_dependencies = \[_\]\[\]const u8\{(.*?)\n        \};",
                         identity_source,
