@@ -58,14 +58,16 @@ def main():
     module, function = C.c_void_p(), C.c_void_p()
     source = (
         Path(__file__).resolve().parents[2]
-        / "src/ops/cuda/families/qwen35/glide/attention.ptx"
+        / "src/ops/cuda/families/qwen35/decider/attention.ptx"
     )
     image = C.create_string_buffer(source.read_bytes())
     check(driver.cuModuleLoadDataEx(C.byref(module), image, 0, None, None))
     try:
         check(
             driver.cuModuleGetFunction(
-                C.byref(function), module, f"glide_attention_{args_cli.kernel}".encode()
+                C.byref(function),
+                module,
+                f"segment_attention_{args_cli.kernel}".encode(),
             )
         )
         for lengths in (

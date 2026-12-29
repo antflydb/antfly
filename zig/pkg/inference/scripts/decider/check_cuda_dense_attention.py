@@ -93,17 +93,17 @@ def main():
         (
             options.ptx
             or Path(__file__).resolve().parents[2]
-            / "src/ops/cuda/families/qwen35/glide/attention.ptx"
+            / "src/ops/cuda/families/qwen35/decider/attention.ptx"
         ).read_bytes()
     )
     check(lib.cuModuleLoadDataEx(C.byref(module), image, 0, None, None))
     funcs = []
     try:
         for name in (
-            "glide_pack_kv",
-            "glide_pack_q",
-            "glide_softmax",
-            "glide_unpack_o",
+            "segment_pack_kv",
+            "segment_pack_q",
+            "segment_softmax",
+            "segment_unpack_o",
         ):
             fun = C.c_void_p()
             check(lib.cuModuleGetFunction(C.byref(fun), module, name.encode()))

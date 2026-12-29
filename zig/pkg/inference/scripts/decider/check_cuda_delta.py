@@ -232,11 +232,9 @@ def main():
     parser.add_argument("--ptx", type=Path)
     parser.add_argument("--tokens", help="Comma-separated token counts")
     parser.add_argument("--heads", type=int)
-    parser.add_argument("--value-heads-per-key", type=int, choices=(1, 2, 3), default=1)
+    parser.add_argument("--value-heads-per-key", type=int, choices=(2, 3), default=2)
     parser.add_argument("--scan-threads", type=int, default=256)
     args = parser.parse_args()
-    if args.fused and args.value_heads_per_key == 1:
-        parser.error("--fused requires a grouped head layout")
     torch.manual_seed(1649)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.empty(1, device="cuda")
@@ -251,7 +249,7 @@ def main():
         (
             args.ptx
             or Path(__file__).resolve().parents[2]
-            / "src/ops/cuda/families/qwen35/glide/delta.ptx"
+            / "src/ops/cuda/families/qwen35/decider/delta.ptx"
         ).read_bytes()
     )
     check(driver.cuModuleLoadDataEx(C.byref(module), image, 0, None, None))
@@ -262,8 +260,6 @@ def main():
             names = (
                 f"grouped_delta_fused_f16_k128_chunk16_g{args.value_heads_per_key}",
             )
-        elif args.value_heads_per_key == 1:
-            names = ("glide_delta_prepare", "glide_delta_scan")
         else:
             names = (
                 f"grouped_delta_prepare_f16_k128_chunk32_g{args.value_heads_per_key}",

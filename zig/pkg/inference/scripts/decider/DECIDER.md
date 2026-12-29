@@ -73,7 +73,7 @@ checkpoint directories and place your data under `$R`.
 # Run from zig/pkg/inference
 R="$(git rev-parse --show-toplevel)/.benchmark-results/decider"
 mkdir -p "$R"
-zig build train-glide -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast -- \
+zig build train-decider -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast -- \
   --teacher "$TEACHER" "$R/train.jsonl" "$R/distill"
 
 cat > "$R/job.json" <<EOF
@@ -87,8 +87,8 @@ cat > "$R/job.json" <<EOF
   "learning_rate": 0.0001, "teacher_weight": 0.5
 }
 EOF
-zig build train-glide -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast -- "$R/job.json"
-zig build merge-glide -Doptimize=ReleaseFast -- "$STUDENT" "$R/adapter" "$R/merged"
+zig build train-decider -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast -- "$R/job.json"
+zig build merge-decider -Doptimize=ReleaseFast -- "$STUDENT" "$R/adapter" "$R/merged"
 ```
 
 For supervised training, point `train_file` directly at your labeled JSONL.
@@ -97,7 +97,7 @@ Each job writes `report.json` with train and evaluation metrics.
 | Method | Updated parameters | Deployment |
 | --- | --- | --- |
 | `readout` (default) | Active rows of the 255-way decision head | Replace `readout.safetensors` in a private copy of the base checkpoint and discard the stale release manifest |
-| `lora` | Final decoder block's gate, up and down MLP adapters | Merge into the original base with `merge-glide` |
+| `lora` | Final decoder block's gate, up and down MLP adapters | Merge into the original base with `merge-decider` |
 | `qlora` | Same adapters over frozen NF4 projections | Merge into the original base to materialize dense F16 projections |
 
 Adapter training freezes the decision head. To train both, merge the adapters
@@ -112,10 +112,10 @@ Use PyTorch and safetensors to replay the updates from the captured features.
 
 ```sh
 # Run the check that matches the completed job
-python3 scripts/glide/check_readout_training.py "$R/readout-job.json"
-python3 scripts/glide/check_adapter_training.py "$R/job.json" --device cuda
+python3 scripts/decider/check_readout_training.py "$R/readout-job.json"
+python3 scripts/decider/check_adapter_training.py "$R/job.json" --device cuda
 # Check adapter gradients on CPU at each native step and isolate AdamW arithmetic
-python3 scripts/glide/check_adapter_training.py "$R/job.json" --local-replay
+python3 scripts/decider/check_adapter_training.py "$R/job.json" --local-replay
 ```
 
 A smoke run used five training decisions across two joint states, three
@@ -161,7 +161,7 @@ for probability-sensitive decisions.
 
 ## Numerical checks
 
-The backbone uses the [shared decoder CUDA path](CUDA.md) with BF16 embeddings,
+The backbone uses the shared decoder CUDA path with BF16 embeddings,
 F16 projection operands and F32 accumulation. The readout is widened from BF16
 to F32 and uploaded once. Only the 255 logits per marker return to the host.
 Compare probabilities against the publisher's BF16 reference before choosing
@@ -175,11 +175,11 @@ export ANTFLY_DECIDER_CHECKPOINT=/absolute/path/to/checkpoint
 R="$(git rev-parse --show-toplevel)/.benchmark-results/decider"
 mkdir -p "$R"
 export ANTFLY_DECIDER_REFERENCE="$R/decider-reference.json"
-python3 scripts/glide/capture_decider.py "$ANTFLY_DECIDER_CHECKPOINT" "$ANTFLY_DECIDER_REFERENCE"
+python3 scripts/decider/capture_decider.py "$ANTFLY_DECIDER_CHECKPOINT" "$ANTFLY_DECIDER_REFERENCE"
 zig build test-decider-cuda -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
-zig build test-glide test-glide-cuda check-kernel-ownership -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
-python3 scripts/glide/check_cuda_delta.py --heads 32 --value-heads-per-key 2 --tokens 1,31,32,33,255,256,257,513
-python3 scripts/glide/check_cuda_delta.py --heads 32 --value-heads-per-key 2 --tokens 256,512,1024 --bench
+zig build test-decider test-decider-cuda check-kernel-ownership -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
+python3 scripts/decider/check_cuda_delta.py --heads 32 --value-heads-per-key 2 --tokens 1,31,32,33,255,256,257,513
+python3 scripts/decider/check_cuda_delta.py --heads 32 --value-heads-per-key 2 --tokens 256,512,1024 --bench
 ```
 
 The fixture covers three states of 152, 164 and 363 tokens, with a choice,
@@ -194,7 +194,7 @@ measure task accuracy or calibration.
 A complete bidirectional segment can use the shared cuDNN text graph.
 The tiled path uses a second width of the existing Tile softmax program.
 Both paths keep the original visibility ranges. A packed pair contains
-two independent segments. See [dispatch and workspace limits](CUDA.md#long-inputs-on-gb10).
+two independent segments.
 
 ### Flash at 8,192 tokens
 
@@ -243,7 +243,7 @@ Set `ANTFLY_INFERENCE_CUDA_GROUPED_SDPA=0` to time the tiled fallback.
 
 ```sh
 export ANTFLY_DECIDER_BENCH_RUNS=5
-python3 scripts/glide/bench_decider.py "$ANTFLY_DECIDER_CHECKPOINT" \
+python3 scripts/decider/bench_decider.py "$ANTFLY_DECIDER_CHECKPOINT" \
   "$ANTFLY_DECIDER_REFERENCE" --long "$R/decider-8k.json" --lengths 8192 \
   --engine graph --runs "$ANTFLY_DECIDER_BENCH_RUNS"
 ANTFLY_DECIDER_REFERENCE="$R/decider-8k.json" \
@@ -276,7 +276,7 @@ and environment for both commands.
 
 ```sh
 export ANTFLY_DECIDER_BENCH_RUNS=9  # 5 for 27B
-python3 scripts/glide/bench_decider.py "$ANTFLY_DECIDER_CHECKPOINT" \
+python3 scripts/decider/bench_decider.py "$ANTFLY_DECIDER_CHECKPOINT" \
   "$ANTFLY_DECIDER_REFERENCE" --long "$R/decider-long.json" --engine graph \
   --runs "$ANTFLY_DECIDER_BENCH_RUNS"
 ANTFLY_DECIDER_REFERENCE="$R/decider-long.json" \
@@ -320,7 +320,7 @@ uses one GB10, five samples per 27B input, and no optional
 `causal_conv1d` extension. These results do not establish a general
 advantage across workloads or devices.
 
-The 27B measurements used `ANTFLY_GLIDE_CUDA_FFN_TILE_ROWS=2048` to
+The 27B measurements used `ANTFLY_DECIDER_CUDA_FFN_TILE_ROWS=2048` to
 select the schedule before making it the default under the 1 GiB budget.
 At 4,096 and 6,144 tokens, the 4,096-row control with the other fusions
 enabled took 4,561.79 and 5,937.79 ms. A separate 4 GiB retention trial
@@ -346,7 +346,7 @@ took 4.37 ms. With 128 rows, four, two and one KV head at a time took
 and took 3.15 and 4.72 ms. At 1,024 keys the 256-row tile retained an
 advantage over 128 rows (0.75 vs 0.79 ms). The production schedule adds
 a register softmax, head normalization, projection staging and smaller
-MLP tiles as described in [the CUDA notes](CUDA.md#long-inputs-on-gb10).
+MLP tiles.
 
 A Flash trace at 2,048 tokens showed 448 grouped softmax launches,
 14 fused rotary normalizations, seven interleaved gate products and 24
@@ -359,14 +359,14 @@ score and probability planes from 12 MiB to 9 MiB, with the same
 probability errors. A separate pilot of 384-column MLP panels showed
 no consistent advantage over 512, so the long path keeps 512 columns.
 
-The [activation checks](CUDA.md#long-inputs-on-gb10) include numerical
+The activation checks include numerical
 references and native code comparisons. Source accounting against
 `2cb34699d2` reports 1,172 net additional production lines including
 155 in Tile program owners. This step added 382 net production lines.
 
 ## Gated MLP and GEMM plan reuse on GB10
 
-The [column-blocked path](CUDA.md#column-blocked-gated-projections) trades
+The column-blocked path trades
 more launches for smaller intermediate buffers. It shares a single cuBLASLt
 plan across matching GEMMs and fuses SiLU, the gate product and strided
 F16 publication in the Tile epilogue. No weights are repacked. At 2,048
@@ -458,7 +458,7 @@ and removed seven net authored CUDA device lines.
 
 ## Shared projection fusion on GB10
 
-The [shared Tile and graph change](CUDA.md#shared-normalization-and-residual-projections)
+The shared Tile and graph change
 writes normalized rows directly to the F16 projection input and adds the
 F32 residual in the down GEMM. Both builds use the same grouped DeltaNet
 schedule. The comparison below isolates the combined change to normalization
@@ -497,9 +497,7 @@ modes. Maximum absolute probability errors against the publisher's
 reference were unchanged to six decimals for individual and batched
 execution (Flash 0.006619 and 0.006547, 27B 0.005760 and 0.006047).
 The 231 sampled F32 first-marker rows across Flash layers were byte-identical
-between builds. On the separate GLiDE 27B check, both builds retained the
-winning labels and the same reported probability errors of 0.000791 at
-753 tokens and 0.000431 at 2,088 tokens.
+between builds.
 
 ### What changed on the GPU
 
@@ -664,7 +662,7 @@ To regenerate the compute-80 PTX with NVRTC 12.8.93, point `CUDA12` at the
 CUDA 12.8 toolkit and run from the inference package.
 
 ```sh
-python3 tools/cuda/generate_glide_ptx.py --kernel glide_delta \
+python3 tools/cuda/generate_decider_ptx.py --kernel decider_delta \
     --nvrtc "$CUDA12/lib64/libnvrtc.so.12" --include "$CUDA12/include"
 ```
 
@@ -693,7 +691,7 @@ Use seven runs for 27B and thirteen for Flash.
 ```sh
 export PYTHONPATH="$ANTFLY_DECIDER_CHECKPOINT/source/src:$PYTHONPATH"
 export ANTFLY_DECIDER_BENCH_RUNS=13
-python3 scripts/glide/bench_decider.py "$ANTFLY_DECIDER_CHECKPOINT" \
+python3 scripts/decider/bench_decider.py "$ANTFLY_DECIDER_CHECKPOINT" \
     "$ANTFLY_DECIDER_REFERENCE" --extend "$R/bench.json" \
     --runs "$ANTFLY_DECIDER_BENCH_RUNS" --engine graph packed reference
 export ANTFLY_DECIDER_REFERENCE="$R/bench.json"
@@ -715,7 +713,7 @@ cmake -S "$R/llama.cpp" -B "$R/llama-build" -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$R/llama-build" --target llama -j12
 L="$R/llama-build/bin"
 g++ -O3 -std=c++17 -I"$R/llama.cpp/include" -I"$R/llama.cpp/ggml/include" \
-    -I"$R/llama.cpp/vendor" scripts/glide/bench_decider_llama.cpp \
+    -I"$R/llama.cpp/vendor" scripts/decider/bench_decider_llama.cpp \
     -L"$L" -Wl,-rpath,"$L" -lllama -o "$R/bench-llama"
 python3 "$R/llama.cpp/convert_hf_to_gguf.py" "$ANTFLY_DECIDER_CHECKPOINT" \
     --outtype bf16 --outfile "$R/model.gguf"
@@ -729,13 +727,13 @@ zero gate and tails around chunk boundaries.
 
 ```sh
 g++ -O3 -std=c++17 -shared -fPIC -I"$R/llama.cpp/ggml/include" \
-    scripts/glide/bench_delta_ggml.cpp -L"$L" -Wl,-rpath,"$L" \
+    scripts/decider/bench_delta_ggml.cpp -L"$L" -Wl,-rpath,"$L" \
     -lggml-cuda -lggml-base -o "$R/ggml-gdn.so"
 for ratio in 2 3; do
-    python3 scripts/glide/check_cuda_delta.py --heads "$((16 * ratio))" \
+    python3 scripts/decider/check_cuda_delta.py --heads "$((16 * ratio))" \
         --value-heads-per-key "$ratio" --fused \
         --tokens 1,15,16,17,31,32,33,127,128,129,152,164,255,256,257,363,513,1024,2048
-    python3 scripts/glide/check_cuda_delta.py --heads "$((16 * ratio))" \
+    python3 scripts/decider/check_cuda_delta.py --heads "$((16 * ratio))" \
         --value-heads-per-key "$ratio" --fused --tokens 128,152,256,363,512,1024,2048 \
         --compare-decider "$R/ggml-gdn.so"
 done

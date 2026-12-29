@@ -38,7 +38,7 @@ class AdapterMergeTest(unittest.TestCase):
         )
         self.base.mkdir()
         self.run.mkdir()
-        self.name = "model.layers.0.mlp.Wi.weight"
+        self.name = "language_model.layers.0.mlp.gate_proj.weight"
         self.weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)
         save_file({self.name: self.weight}, self.base / "model.safetensors")
         self.report = dict(
@@ -67,12 +67,9 @@ class AdapterMergeTest(unittest.TestCase):
         )
 
     def test_decider_qlora_reconstructs_frozen_weights_and_drops_stale_hashes(self):
-        target = "language_model.layers.0.mlp.gate_proj.weight"
         frozen = "language_model.layers.0.self_attn.q_proj.weight"
-        self.report["target_weights"] = [target]
-        self.adapter = {k.replace(self.name, target): v for k, v in self.adapter.items()}
         save_file(
-            {target: self.weight, frozen: self.weight.bfloat16()},
+            {self.name: self.weight, frozen: self.weight.bfloat16()},
             self.base / "model.safetensors",
         )
         (self.base / "joint_config.json").write_text("{}")
@@ -80,7 +77,9 @@ class AdapterMergeTest(unittest.TestCase):
         self.report.update(method="qlora", quantization="nf4-block64")
         self.merge()
         merged = load_file(self.output / "model.safetensors")
-        torch.testing.assert_close(merged[frozen], nf4_base(self.weight), atol=0, rtol=0)
+        torch.testing.assert_close(
+            merged[frozen], nf4_base(self.weight), atol=0, rtol=0
+        )
         self.assertTrue((self.output / "joint_config.json").is_file())
         self.assertFalse((self.output / "release-manifest.json").exists())
 
@@ -98,25 +97,7 @@ class AdapterMergeTest(unittest.TestCase):
         index = json.loads((self.output / "model.safetensors.index.json").read_text())
         self.assertEqual(index["metadata"]["total_size"], self.weight.nbytes)
 
-    def test_vision_bf16_merge_preserves_frozen_weights(self):
-        vision = "model.visual.blocks.26.mlp.linear_fc2.weight"
-        base = self.weight.bfloat16()
-        save_file(
-            {vision: base, self.name: self.weight}, self.base / "model.safetensors"
-        )
-        self.report.update(target_weights=[vision], projection_dtype="bf16")
-        self.adapter = {
-            vision + ".lora_A": torch.ones(1, 3),
-            vision + ".lora_B": torch.full((2, 1), 0.018),
-        }
-        self.merge()
-        result = load_file(self.output / "model.safetensors")
-        torch.testing.assert_close(
-            result[vision], (base.float() + 0.018).bfloat16(), atol=0, rtol=0
-        )
-        torch.testing.assert_close(result[self.name], self.weight, atol=0, rtol=0)
-
-    def test_merged_vision_adapter_uses_selected_consolidated_file(self):
+    def test_merge_uses_selected_consolidated_file(self):
         stale = "model-00001-of-00001.safetensors"
         save_file({self.name: self.weight + 12}, self.base / stale)
         (self.base / "model.safetensors.index.json").write_text(
@@ -223,7 +204,7 @@ class AdapterMergeTest(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     @unittest.skipUnless(
-        os.environ.get("ANTFLY_GLIDE_MERGE"), "set path to merge-glide"
+        os.environ.get("ANTFLY_DECIDER_MERGE"), "set path to merge-decider"
     )
     def test_native_merge_matches_reference_across_chunk_and_block_boundaries(self):
         generator = torch.Generator().manual_seed(17)
@@ -232,7 +213,7 @@ class AdapterMergeTest(unittest.TestCase):
         def matrix(m, n):
             return torch.randint(-32, 33, (m, n), generator=generator).float() / 64
 
-        frozen = "model.language_model.layers.0.attn.proj.weight"
+        frozen = "language_model.layers.0.self_attn.q_proj.weight"
         save_file(
             {
                 self.name: matrix(rows, cols),
@@ -258,7 +239,7 @@ class AdapterMergeTest(unittest.TestCase):
                 self.merge()
                 native = self.base.parent / f"native-{dtype}"
                 subprocess.run(
-                    [os.environ["ANTFLY_GLIDE_MERGE"], self.base, self.run, native],
+                    [os.environ["ANTFLY_DECIDER_MERGE"], self.base, self.run, native],
                     check=True,
                     env={"PATH": ""},
                 )

@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Offline PyTorch oracle for checking native GLiDE checkpoint merges."""
+"""Offline PyTorch oracle for checking native Decider checkpoint merges."""
 
 import ctypes
 import json
@@ -72,9 +72,7 @@ def is_projection(name, value):
     return (
         value.ndim == 2
         and name.endswith(".weight")
-        and name.startswith(
-            ("model.layers.", "model.language_model.layers.", "language_model.layers.")
-        )
+        and name.startswith("language_model.layers.")
     )
 
 
@@ -150,7 +148,7 @@ def merge(base, run, output):
     report = json.loads((run / "report.json").read_text())
     expected_quant = {"lora": "none", "qlora": "nf4-block64"}[report["method"]]
     if report["quantization"] != expected_quant:
-        raise ValueError("unsupported GLiDE quantization")
+        raise ValueError("unsupported adapter quantization")
     index = checkpoint_index(base)
     adapter = load_file(run / "adapter_model.safetensors")
     targets = set(report["target_weights"])
@@ -179,8 +177,8 @@ def merge(base, run, output):
                 and (base / "joint_config.json").is_file()
             ):
                 continue
-            # Old publisher shards can each be several GB. Preserve all
-            # sidecars regardless of the contents of an obsolete index.
+            # Stale shards from a sharded layout can each be several GB. Preserve
+            # all sidecars regardless of the contents of an obsolete index.
             if shards == {"model.safetensors"} and path.match("model-*.safetensors"):
                 continue
             if path.name not in weight_files:
@@ -202,8 +200,8 @@ def merge(base, run, output):
                 if set(reader.keys()) != expected:
                     raise ValueError(f"weight index differs from shard {shard}")
                 if not nf4 and targets.isdisjoint(expected):
-                    # Vision-only LoRA leaves every decoder shard unchanged. Copy
-                    # their original bytes without materializing or reserializing them.
+                    # A shard without adapter targets is unchanged. Copy its
+                    # original bytes without materializing or reserializing it.
                     total_bytes += sum(
                         reader.get_tensor(name).nbytes for name in expected
                     )
