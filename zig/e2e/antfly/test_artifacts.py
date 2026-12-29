@@ -6226,7 +6226,9 @@ def _assert_artifact_chunk_embeddings(
 def test_grouped_unit_ancestor_selects_array_positions_once(stateful_api):
     api = stateful_api
     table = f"source_array_{time.time_ns()}"
-    api.create_table(table, num_shards=1)
+    # With three ranges, "doc" and its binary unit key route to different
+    # groups. Deferred unit hydration must follow the publishing source.
+    api.create_table(table, num_shards=3 if api.uses_stateful_raft else 1)
     _provision_artifact_full_text(api, table, chunk_size=16)
     api.create_index(
         table,
@@ -6278,11 +6280,12 @@ def test_grouped_unit_ancestor_selects_array_positions_once(stateful_api):
                     "group_by": {"level": "unit"},
                     "ancestors": {"source": {"fields": fields}},
                 },
-                "fields": [],
+                "fields": ["text"],
                 "limit": 2,
             },
         )["responses"][0]
         (hit,) = response["hits"]["hits"]
+        assert "leftmark" in hit["_source"]["text"]
         ancestor = hit["hierarchy"]["ancestors"]["source"]
         assert ancestor == {"id": "doc", "document": {"tags": expected}}
 
