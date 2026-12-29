@@ -5,7 +5,9 @@ on:
     paths:
       - '.github/workflows/zig-json-wire.yml'
       - 'zig/json_wire.build.zig'
-      - 'zig/lib/json/bench/wire.zig'
+      - 'zig/lib/json/bench/*.zig'
+      - 'zig/lib/json/src/record_layout.zig'
+      - 'zig/pkg/antfly-client/src/openapi/generated/antfly_client_openapi/types.zig'
       - 'zig/lib/json/src/mod.zig'
       - 'zig/lib/json/src/simd_*.zig'
       - 'zig/lib/json/src/wire_probe.zig'
@@ -24,7 +26,7 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -43,7 +43,7 @@ def run(*args):
     ).stdout
 
 
-def measure(mode, op, baseline, rounds, cache):
+def measure(mode, op, baseline, rounds, cache, reader=None):
     cmd = [
         sys.executable,
         "tools/run_bounded_zig_build.py",
@@ -53,6 +53,7 @@ def measure(mode, op, baseline, rounds, cache):
         "json_wire.build.zig",
         *(["--cache-dir", cache] if cache else []),
         "-Dstrip=true",
+        *([f"-Dreader={reader}"] if reader else []),
         f"-Doptimize={mode}",
         f"-Dwrite={str(op == 'write').lower()}",
         f"-Dexisting={str(op == 'existing').lower()}",
@@ -89,7 +90,14 @@ def measure(mode, op, baseline, rounds, cache):
             samples.setdefault(key, []).append(int(ns))
     if (
         len(samples)
-        != {"write": 4, "read": 6, "existing": 6, "corpus": 1, "components": 7}[op]
+        != {
+            "write": 4,
+            "read": 6,
+            "existing": 6,
+            "corpus": 1,
+            "components": 7,
+            "records": 1,
+        }[op]
     ):
         raise RuntimeError("incomplete JSON wire benchmark")
     return {
@@ -137,7 +145,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--mode", choices=["debug", "fast"])
     parser.add_argument(
-        "--operation", choices=["read", "existing", "write", "corpus", "components"]
+        "--operation",
+        choices=["read", "existing", "write", "corpus", "components", "records"],
     )
     parser.add_argument(
         "--quick",
@@ -189,8 +198,46 @@ def main():
         for op in (
             [args.operation]
             if args.operation
-            else ["read", "existing", "write", "corpus", "components"]
+            else ["read", "existing", "write", "corpus", "components", "records"]
         ):
+            if op == "records":
+                if mode == (args.mode or "debug"):
+                    # Run actual decoded value comparisons outside the timed binaries.
+                    measure("debug", op, False, 1, None, "check")
+                variants = {}
+                for reader in ("standard", "indexed", "descriptor"):
+                    with (
+                        contextlib.nullcontext()
+                        if args.quick
+                        else tempfile.TemporaryDirectory(
+                            dir=cache, prefix="json-wire-"
+                        ) as local
+                    ):
+                        result = measure(mode, op, False, args.rounds, local, reader)
+                        del result["hashes"]
+                        variants[reader] = result
+                if args.summary:
+                    for name in ("standard", "indexed"):
+                        summary(
+                            args.summary,
+                            mode,
+                            f"records {name} vs descriptor",
+                            variants[name],
+                            variants["descriptor"],
+                        )
+                print(
+                    json.dumps(
+                        {
+                            "host": platform.platform(),
+                            "zig": run("zig", "version").strip(),
+                            "mode": mode,
+                            "operation": op,
+                            **variants,
+                        }
+                    ),
+                    flush=True,
+                )
+                continue
             pair = []
             for baseline in (True, False):
                 if op == "existing" and not baseline and candidate_reader is not None:

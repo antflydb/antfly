@@ -15,6 +15,8 @@
 
 const std = @import("std");
 
+const Reader = enum { standard, indexed, descriptor, check };
+
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const baseline = b.option(bool, "baseline", "Use reference types and std.json parsing") orelse false;
@@ -23,8 +25,9 @@ pub fn build(b: *std.Build) void {
     const corpus = b.option(bool, "corpus", "Measure generated OpenAI object writers") orelse false;
     const write = b.option(bool, "write", "Measure serialization") orelse false;
     const strip = b.option(bool, "strip", "Strip executable") orelse true;
+    const reader = b.option(Reader, "reader", "Compare flat generated record readers");
     const root = b.createModule(.{
-        .root_source_file = b.path("lib/json/bench/wire.zig"),
+        .root_source_file = b.path(if (reader != null) "lib/json/bench/records.zig" else "lib/json/bench/wire.zig"),
         .target = b.graph.host,
         .optimize = optimize,
         .strip = strip,
@@ -36,10 +39,19 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "corpus", corpus);
     opts.addOption(bool, "components", components);
     root.addOptions("options", opts);
-    if (!components) root.addImport("json", b.createModule(.{ .root_source_file = b.path(if (baseline and existing) ".zig-cache/json-wire-reference/src/mod.zig" else "lib/json/src/mod.zig") }));
-    root.addImport("api", b.createModule(.{ .root_source_file = b.path(if (baseline) ".zig-cache/json-wire-reference/types.zig" else "pkg/antfly-server-api/src/openapi/generated/antfly_admin_openapi/types.zig") }));
-    if (corpus) root.addImport("corpus", b.createModule(.{ .root_source_file = b.path(if (baseline) ".zig-cache/json-wire-reference/openai/types.zig" else "pkg/antfly-embedded/src/openapi/generated/openai_api/types.zig") }));
-    if (components) root.addImport("probe", b.createModule(.{ .root_source_file = b.path(if (baseline) ".zig-cache/json-wire-reference/src/wire_probe.zig" else "lib/json/src/wire_probe.zig") }));
+    if (reader) |variant| {
+        opts.addOption(Reader, "reader", variant);
+        const probe = b.createModule(.{ .root_source_file = b.path("lib/json/src/wire_probe.zig") });
+        const client = b.createModule(.{ .root_source_file = b.path("pkg/antfly-client/src/openapi/generated/antfly_client_openapi/types.zig") });
+        client.addImport("antfly-json", probe);
+        root.addImport("antfly-json", probe);
+        root.addImport("client", client);
+    } else {
+        if (!components) root.addImport("json", b.createModule(.{ .root_source_file = b.path(if (baseline and existing) ".zig-cache/json-wire-reference/src/mod.zig" else "lib/json/src/mod.zig") }));
+        root.addImport("api", b.createModule(.{ .root_source_file = b.path(if (baseline) ".zig-cache/json-wire-reference/types.zig" else "pkg/antfly-server-api/src/openapi/generated/antfly_admin_openapi/types.zig") }));
+        if (corpus) root.addImport("corpus", b.createModule(.{ .root_source_file = b.path(if (baseline) ".zig-cache/json-wire-reference/openai/types.zig" else "pkg/antfly-embedded/src/openapi/generated/openai_api/types.zig") }));
+        if (components) root.addImport("probe", b.createModule(.{ .root_source_file = b.path(if (baseline) ".zig-cache/json-wire-reference/src/wire_probe.zig" else "lib/json/src/wire_probe.zig") }));
+    }
     const exe = b.addExecutable(.{ .name = "json-wire", .root_module = root });
     b.installArtifact(exe);
 }

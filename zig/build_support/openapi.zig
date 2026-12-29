@@ -59,6 +59,7 @@ fn addGeneratedDirectory(
         .scripts_root = b.path("../scripts"),
         .spec = source_path,
         .package_name = package_name,
+        .client_json_module = if (std.mem.eql(u8, package_name, "antfly_client_openapi")) "antfly-json" else null,
         .generate = generate_what,
         .external_types_module = external_types_module,
         .import_mappings = import_mappings,

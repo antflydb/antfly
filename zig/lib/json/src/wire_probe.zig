@@ -17,3 +17,6 @@
 // across iterations without exposing parser internals in the public API.
 pub const index = @import("simd_stage1.zig").buildStructuralIndexAlloc;
 pub const decode = @import("simd_typed.zig").parseFromSliceLeaky;
+pub const records = @import("mod.zig");
+pub const RawValue = records.RawValue;
+pub const RawObject = records.RawObject;

@@ -130,6 +130,20 @@ pub fn parseFromSliceLeaky(
     return value;
 }
 
+const record = @import("record_layout.zig");
+
+pub fn parseRecordLeaky(comptime T: type, allocator: Allocator, input: []const u8, options: json.ParseOptions) json.ParseError(json.Scanner)!T {
+    var result: T = undefined;
+    try decodeRecord(record.get(T), @ptrCast(&result), allocator, input, options);
+    return result;
+}
+
+noinline fn decodeRecord(layout: *const record.Layout, dest: [*]u8, allocator: Allocator, input: []const u8, options: json.ParseOptions) json.ParseError(json.Scanner)!void {
+    if (!std.unicode.utf8ValidateSlice(input)) return error.SyntaxError;
+    var parser = Parser.init(allocator, input, options, .{ .offsets = &.{}, .quote_offsets = &.{}, .has_escapes = true, .has_string_controls = true, .has_non_ascii = true });
+    try parser.readRecord(layout, dest);
+}
+
 const Parser = struct {
     allocator: Allocator,
     input: []const u8,
@@ -166,6 +180,136 @@ const Parser = struct {
             .structural_offsets = structural_index.offsets,
             .structural_index = structural_index,
         };
+    }
+
+    fn consume(self: *Parser, byte: u8) bool {
+        if (self.atEnd() or self.input[self.pos] != byte) return false;
+        self.pos += 1;
+        return true;
+    }
+
+    fn key(self: *Parser) json.ParseError(json.Scanner)!ParsedString {
+        if (self.atEnd()) return error.UnexpectedEndOfInput;
+        if (self.input[self.pos] != '"') return error.UnexpectedToken;
+        const name = try self.parseString();
+        errdefer name.deinit(self.allocator);
+        self.skipWhitespace();
+        if (!self.consume(':')) return error.SyntaxError;
+        self.skipWhitespace();
+        return name;
+    }
+
+    // A flat record does not need a structural index. Unknown fields can
+    // contain arbitrarily nested arrays and objects, so skip iteratively.
+    fn skipUnknown(self: *Parser) json.ParseError(json.Scanner)!void {
+        const limit = self.max_value_len;
+        defer self.max_value_len = limit;
+        self.max_value_len = self.input.len;
+        var closes: std.ArrayList(u8) = .empty;
+        defer closes.deinit(self.allocator);
+        while (true) {
+            if (self.atEnd()) return error.UnexpectedEndOfInput;
+            switch (self.input[self.pos]) {
+                '{', '[' => |open| {
+                    self.pos += 1;
+                    self.skipWhitespace();
+                    const close: u8 = if (open == '{') '}' else ']';
+                    if (!self.consume(close)) {
+                        try closes.append(self.allocator, close);
+                        if (open == '{') try self.skipKey();
+                        continue;
+                    }
+                },
+                '"' => try self.skipString(),
+                else => try self.skipScalar(),
+            }
+            while (closes.items.len != 0) {
+                const close = closes.items[closes.items.len - 1];
+                self.skipWhitespace();
+                if (self.consume(close)) {
+                    _ = closes.pop();
+                    continue;
+                }
+                if (!self.consume(',')) return error.SyntaxError;
+                self.skipWhitespace();
+                if (close == '}') try self.skipKey();
+                break;
+            } else return;
+        }
+    }
+
+    fn skipKey(self: *Parser) json.ParseError(json.Scanner)!void {
+        if (self.atEnd() or self.input[self.pos] != '"') return error.SyntaxError;
+        try self.skipString();
+        self.skipWhitespace();
+        if (!self.consume(':')) return error.SyntaxError;
+        self.skipWhitespace();
+    }
+
+    // One implementation per primitive, independent of the enclosing record.
+    fn readField(self: *Parser, field: record.Field, destination: ?[*]u8, missing: bool) json.ParseError(json.Scanner)!void {
+        switch (field.kind) {
+            inline else => |kind| {
+                const T = kind.Type();
+                if (field.optional) {
+                    const value: ?T = if (missing or self.consumeNull()) null else try self.parseType(T);
+                    if (destination) |p| {
+                        const ptr: *?T = @ptrCast(@alignCast(p + field.offset));
+                        ptr.* = value;
+                    }
+                } else {
+                    const value = try self.parseType(T);
+                    if (destination) |p| {
+                        const ptr: *T = @ptrCast(@alignCast(p + field.offset));
+                        ptr.* = value;
+                    }
+                }
+            },
+        }
+    }
+
+    fn consumeNull(self: *Parser) bool {
+        if (!self.startsWith("null")) return false;
+        self.pos += 4;
+        return true;
+    }
+
+    fn readRecord(self: *Parser, layout: *const record.Layout, dest: [*]u8) json.ParseError(json.Scanner)!void {
+        self.skipWhitespace();
+        if (!self.consume('{')) return error.UnexpectedToken;
+        self.skipWhitespace();
+        var seen: u64 = 0;
+        if (!self.consume('}')) {
+            while (true) {
+                const name = try self.key();
+                const match = layout.find(name.slice());
+                name.deinit(self.allocator);
+                if (match) |i| {
+                    const field = layout.fields[i];
+                    if (field.reject_null and self.startsWith("null")) return error.UnexpectedToken;
+                    const bit = @as(u64, 1) << i;
+                    const target: ?[*]u8 = if (seen & bit == 0) dest else switch (self.options.duplicate_field_behavior) {
+                        .@"error" => return error.DuplicateField,
+                        .use_first => null,
+                        .use_last => dest,
+                    };
+                    try self.readField(field, target, false);
+                    seen |= bit;
+                } else if (self.options.ignore_unknown_fields) {
+                    try self.skipUnknown();
+                } else return error.UnknownField;
+                self.skipWhitespace();
+                if (self.consume('}')) break;
+                if (!self.consume(',')) return error.SyntaxError;
+                self.skipWhitespace();
+            }
+        }
+        if (seen & layout.required != layout.required) return error.MissingField;
+        for (layout.fields, 0..) |field, i| {
+            if (seen & (@as(u64, 1) << @intCast(i)) == 0) try self.readField(field, dest, true);
+        }
+        self.skipWhitespace();
+        if (!self.atEnd()) return error.SyntaxError;
     }
 
     fn parseType(self: *Parser, comptime T: type) json.ParseError(json.Scanner)!T {
@@ -238,15 +382,24 @@ const Parser = struct {
 
     fn parseInt(self: *Parser, comptime T: type) json.ParseError(json.Scanner)!T {
         if (!self.atEnd() and self.input[self.pos] == '"') {
-            const owned = try self.parseStringAlloc();
-            defer self.allocator.free(owned);
-            return json.parseFromValueLeaky(T, self.allocator, .{ .string = owned }, self.options);
+            const str = try self.parseString();
+            defer str.deinit(self.allocator);
+            return self.integer(T, str.slice());
         }
+        return self.integer(T, try self.parseNumberLikeSlice());
+    }
 
-        const slice = try self.parseNumberLikeSlice();
-        if (json.isNumberFormattedLikeAnInteger(slice)) return std.fmt.parseInt(T, slice, 10);
-        // Preserve the standard coercion of integral decimals and exponents.
-        return json.parseFromValueLeaky(T, self.allocator, .{ .number_string = slice }, self.options);
+    fn integer(self: *Parser, comptime T: type, text: []const u8) json.ParseError(json.Scanner)!T {
+        if (json.isNumberFormattedLikeAnInteger(text)) return std.fmt.parseInt(T, text, 10);
+        // f128 represents every integer in the record vocabulary exactly.
+        // Retain stdlib coercion for types outside that range.
+        if (@typeInfo(T) != .int or @bitSizeOf(T) > 64)
+            return json.parseFromValueLeaky(T, self.allocator, .{ .number_string = text }, self.options);
+        const number = try std.fmt.parseFloat(f128, text);
+        if (@round(number) != number) return error.InvalidNumber;
+        if (number < @as(f128, @floatFromInt(std.math.minInt(T))) or
+            number > @as(f128, @floatFromInt(std.math.maxInt(T)))) return error.Overflow;
+        return @intFromFloat(number);
     }
 
     fn parseEnum(self: *Parser, comptime T: type) json.ParseError(json.Scanner)!T {
@@ -268,6 +421,7 @@ const Parser = struct {
     }
 
     fn parseStruct(self: *Parser, comptime T: type, comptime info: std.builtin.Type.Struct) json.ParseError(json.Scanner)!T {
+        @setEvalBranchQuota(100_000);
         if (self.atEnd()) return error.UnexpectedEndOfInput;
         if (self.input[self.pos] != '{') return error.UnexpectedToken;
         self.pos += 1;
@@ -764,6 +918,16 @@ const Parser = struct {
     }
 
     fn currentStringClosingQuote(self: *Parser) json.ParseError(json.Scanner)!usize {
+        if (self.quote_offsets.len == 0) {
+            var start = self.pos + 1;
+            while (std.mem.indexOfScalarPos(u8, self.input, start, '"')) |quote| {
+                var i = quote;
+                while (i > start and self.input[i - 1] == '\\') i -= 1;
+                if ((quote - i) % 2 == 0) return quote;
+                start = quote + 1;
+            }
+            return error.UnexpectedEndOfInput;
+        }
         self.syncQuoteCursor();
         if (self.quote_cursor >= self.quote_offsets.len or self.quote_offsets[self.quote_cursor] != self.pos) {
             return error.SyntaxError;

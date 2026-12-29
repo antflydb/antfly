@@ -36,6 +36,8 @@ pub const GenerateOptions = struct {
     /// Generate only framework-agnostic extractors (param structs, body parsers, route table).
     /// Like server but without the httpx-specific ServerRouter layer.
     generate_extractors: bool = false,
+    /// Optional module providing openApi.parseFromSlice and parseFromSliceLeaky.
+    client_json_module: ?[]const u8 = null,
     /// For a server-only output, use an existing generated types module instead
     /// of emitting a second types.zig. Its root must re-export schema types.
     external_types_module: ?[]const u8 = null,
@@ -86,6 +88,10 @@ pub fn generate(arena: Allocator, doc: *const types.OpenApiDoc, opts: GenerateOp
         type_gen.import_mapping = opts.import_mapping;
         type_gen.zig_type_mapping = opts.zig_type_mapping;
         var client_gen = ClientGenerator.init(arena, &body_w, &resolver, &type_gen);
+        if (opts.client_json_module) |name| {
+            try body_w.line("const response_json = @import(\"{f}\").openApi;", .{std.zig.fmtString(name)});
+            client_gen.response_json = "response_json";
+        }
         try client_gen.generate(doc);
         const types_import = opts.external_types_module orelse "types.zig";
         result.client = try buildModule(arena, opts.package_name, &.{ .{ "httpx", "httpx" }, .{ "types", types_import } }, type_gen.used_imports, body_w.toSlice());
@@ -548,4 +554,18 @@ test "server-only output imports one existing types module" {
         .generate_server = true,
         .external_types_module = "shared_api",
     }));
+}
+
+test "generated clients use the configured response decoder only on request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const doc = types.OpenApiDoc{
+        .openapi = "3.0.3",
+        .info = .{ .title = "Example", .version = "1.0" },
+    };
+    const plain = (try generate(arena.allocator(), &doc, .{})).client.?;
+    try std.testing.expect(std.mem.indexOf(u8, plain, "std.json.parseFromSlice(T,") != null);
+    const custom = (try generate(arena.allocator(), &doc, .{ .client_json_module = "wire" })).client.?;
+    try std.testing.expect(std.mem.indexOf(u8, custom, "const response_json = @import(\"wire\").openApi;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, custom, "response_json.parseFromSlice(T,") != null);
 }

@@ -141,6 +141,26 @@ pub const fmt = std.json.fmt;
 pub const Formatter = std.json.Formatter;
 pub const value = Stringify.value;
 pub const valueAlloc = Stringify.valueAlloc;
+/// Opt-in response decoder for generated OpenAPI metadata. Unsupported
+/// schemas retain their generated std.json hooks and allocation behavior.
+pub const openApi = struct {
+    pub const supportsRecord = @import("record_layout.zig").supports;
+
+    pub fn parseFromSliceLeaky(comptime T: type, allocator: Allocator, input: []const u8, options: ParseOptions) ParseError(Scanner)!T {
+        if (comptime supportsRecord(T)) return simd_typed.parseRecordLeaky(T, allocator, input, options);
+        return std.json.parseFromSliceLeaky(T, allocator, input, options);
+    }
+
+    pub fn parseFromSlice(comptime T: type, allocator: Allocator, input: []const u8, options: ParseOptions) ParseError(Scanner)!Parsed(T) {
+        if (comptime !supportsRecord(T)) return std.json.parseFromSlice(T, allocator, input, options);
+        const arena = try allocator.create(std.heap.ArenaAllocator);
+        errdefer allocator.destroy(arena);
+        arena.* = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        return .{ .arena = arena, .value = try simd_typed.parseRecordLeaky(T, arena.allocator(), input, options) };
+    }
+};
+
 pub const SimdStructuralIndex = simd_stage1.StructuralIndex;
 pub const buildStructuralIndexAlloc = simd_stage1.buildStructuralIndexAlloc;
 pub const simdTypedSupportsType = simd_typed.supportsType;
@@ -869,4 +889,84 @@ test "shared string decoding agrees across indexed trees, typed records and the 
             try std.testing.expectEqualStrings(reference.value.b, tree.value.object.get("b").?.string);
         }
     }
+}
+
+test "record descriptor reads strict and nullable fields" {
+    const T = struct {
+        first: []const u8,
+        count: ?u64 = null,
+        flag: ?bool,
+        pub const openApiFieldMetadata = .{ .{ "wire", "first", false }, .{ "count", "count", true }, .{ "flag", "flag", false } };
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try openApi.parseFromSliceLeaky(T, arena.allocator(),
+        \\{"wire":"a\"b","extra":[{},[],{"ok":42}],"flag":null}
+    , .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualStrings("a\"b", result.first);
+    try std.testing.expect(result.count == null and result.flag == null);
+}
+
+test "OpenAPI record lookup handles collisions, ownership, duplicates and unknown values" {
+    const T = struct {
+        a: []const u8,
+        b: ?i32 = null,
+        c: ?[]const []const u8 = null,
+        pub const openApiFieldMetadata = .{ .{ "aaa", "a", false }, .{ "aba", "b", true }, .{ "aca", "c", false } };
+    };
+    const allocator = std.testing.allocator;
+    var input = "{\"aca\":[\"\\u2603\"],\"a\\u0061a\":\"hello\",\"aba\":2e1,\"aba\":\"13\"}".*;
+    const first = try openApi.parseFromSlice(T, allocator, &input, .{ .duplicate_field_behavior = .use_first, .allocate = .alloc_always });
+    defer first.deinit();
+    const last = try openApi.parseFromSlice(T, allocator, &input, .{ .duplicate_field_behavior = .use_last });
+    defer last.deinit();
+    try std.testing.expectEqual(@as(i32, 20), first.value.b.?);
+    try std.testing.expectEqual(@as(i32, 13), last.value.b.?);
+    try std.testing.expectError(error.DuplicateField, openApi.parseFromSlice(T, allocator, &input, .{}));
+    @memset(&input, 0);
+    try std.testing.expectEqualStrings("hello", first.value.a);
+    try std.testing.expectEqualStrings("☃", first.value.c.?[0]);
+    try std.testing.expectError(error.MissingField, openApi.parseFromSlice(T, allocator, "{}", .{}));
+    try std.testing.expectError(error.UnexpectedToken, openApi.parseFromSlice(T, allocator, "{\"aaa\":\"\",\"aba\":null}", .{}));
+    try std.testing.expectError(error.UnknownField, openApi.parseFromSlice(T, allocator, "{\"ada\":1}", .{}));
+    try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(T, allocator, "{\"aaa\":\"abcd\"}", .{ .max_value_len = 3 }));
+    const opts: ParseOptions = .{ .ignore_unknown_fields = true };
+    const deep = "{\"aaa\":\"\",\"ada\":" ++ repeatBytesComptime("[", 512) ++ "false" ++ repeatBytesComptime("]", 512) ++ "}";
+    const skipped = try openApi.parseFromSlice(T, allocator, deep, opts);
+    defer skipped.deinit();
+    for ([_][]const u8{ "[1,]", "{\"x\":}", "01", "\"\\uDC00\"", "\"\xff\"", "[}", "true}{}", "[", "nullx" }) |bad| {
+        const raw = try std.mem.concat(allocator, u8, &.{ "{\"aaa\":\"\",\"ada\":", bad, "}" });
+        defer allocator.free(raw);
+        if (openApi.parseFromSlice(T, allocator, raw, opts)) |parsed| {
+            defer parsed.deinit();
+            return error.AcceptedInvalidRecord;
+        } else |err| if (err == error.OutOfMemory) return err;
+    }
+}
+
+test "OpenAPI response decoder preserves generated defaults outside the record subset" {
+    const T = struct {
+        id: i64 = 42,
+        pub const openApiFieldMetadata = .{.{ "id", "id", false }};
+    };
+    try std.testing.expect(!openApi.supportsRecord(T));
+    const result = try openApi.parseFromSlice(T, std.testing.allocator, "{}", .{});
+    defer result.deinit();
+    try std.testing.expectEqual(@as(i64, 42), result.value.id);
+}
+
+test "record numeric coercion checks integer bounds before conversion" {
+    const T = struct {
+        i: i64,
+        u: u64,
+        pub const openApiFieldMetadata = .{ .{ "i", "i", false }, .{ "u", "u", false } };
+    };
+    const allocator = std.testing.allocator;
+    const ok = try openApi.parseFromSlice(T, allocator, "{\"i\":-9223372036854775808.0,\"u\":\"18446744073709551615.0\"}", .{});
+    defer ok.deinit();
+    try std.testing.expectEqual(std.math.minInt(i64), ok.value.i);
+    try std.testing.expectEqual(std.math.maxInt(u64), ok.value.u);
+    try std.testing.expectError(error.Overflow, openApi.parseFromSlice(T, allocator, "{\"u\":18446744073709551616.0}", .{}));
+    try std.testing.expectError(error.Overflow, openApi.parseFromSlice(T, allocator, "{\"i\":-9223372036854775809.0}", .{}));
+    try std.testing.expectError(error.InvalidNumber, openApi.parseFromSlice(T, allocator, "{\"u\":0.5}", .{}));
 }
