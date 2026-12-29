@@ -773,7 +773,7 @@ test "fresh statement timeline keeps owner installation routes but denies pendin
     const realm: [32]u8 = @splat('a');
     var tables = [_]metadata_table_manager.TableRecord{
         .{ .table_id = 7, .name = "docs", .requires_statement_timeline = true },
-        .{ .table_id = 8, .name = "legacy" },
+        .{ .table_id = 8, .name = "materialized", .sql_materialized_view_id = 91 },
     };
     var ranges = [_]metadata_table_manager.RangeRecord{
         .{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" },
@@ -805,8 +805,8 @@ test "fresh statement timeline keeps owner installation routes but denies pendin
     try std.testing.expect(install.requires_statement_timeline);
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, pending.validateGroupFence(install, .{}));
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, tableRoutingSnapshotForWrite(a, source, "docs", null));
-    const legacy = try session.fenceForGroup(8, 8001, .{});
-    try legacy.requireStatementReady();
+    const view = try session.fenceForGroup(8, 8001, .{});
+    try view.requireStatementReady();
 }
 
 test "retained read client search cohort completion probes preserve each activated shard fence" {

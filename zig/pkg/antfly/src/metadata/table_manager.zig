@@ -119,13 +119,28 @@ const TimelineSchema = @import("antfly_local_sources").schema_mod.ParsedTableSch
 pub fn usesDocumentTimeline(table: TableRecord, schema: ?*const TimelineSchema) bool {
     if (table.storage.engine != .local or table.sql_persistence != null or table.sql_materialized_view_id != null) return false;
     const parsed = schema orelse return true; // implicit document schema
-    return parsed.storage_mode == .document and parsed.sql_triggers == null;
+    return isDocumentSchema(parsed);
+}
+
+// Classify the full authored definition before compact routing discards
+// its schema. A replacement may carry an old read schema during a rewrite.
+pub fn documentTimelineRequired(alloc: std.mem.Allocator, table: TableRecord) !bool {
+    return usesDocumentTimeline(table, null) and try documentSchemaRequiresTimeline(alloc, table.schema_json);
+}
+
+pub fn documentSchemaRequiresTimeline(alloc: std.mem.Allocator, authored: []const u8) !bool {
+    if (authored.len == 0) return true;
+    var schema = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(alloc, authored);
+    defer schema.deinit(alloc);
+    return isDocumentSchema(&schema);
+}
+
+fn isDocumentSchema(schema: *const TimelineSchema) bool {
+    return schema.storage_mode == .document and schema.sql_triggers == null;
 }
 
 pub fn freshDocumentTimeline(alloc: std.mem.Allocator, table: TableRecord) !bool {
-    var schema: ?TimelineSchema = if (table.schema_json.len == 0) null else try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(alloc, table.schema_json);
-    defer if (schema) |*parsed| parsed.deinit(alloc);
-    if (!usesDocumentTimeline(table, if (schema) |*parsed| parsed else null)) return false;
+    if (!try documentTimelineRequired(alloc, table)) return false;
     if (!table.eligibleForFreshTimeline()) return error.InvalidTableTopologyMutation;
     return true;
 }

@@ -56887,6 +56887,7 @@ pub const ApplyStore = struct {
         if (encoded_existing) |encoded| {
             const existing = try decodeTableRecord(self.alloc, encoded);
             retained = existing;
+            if (try self.invalidTimelineReplacement(existing, record)) return .rejected;
             const renamed = !std.mem.eql(u8, existing.name, record.name);
             const root_sealed = try hasNativeRootCohortSealTxn(txn, group_id, existing.name);
             if (renamed and root_sealed) return .rejected;
@@ -59787,6 +59788,18 @@ pub const ApplyStore = struct {
         return required != table.requires_statement_timeline;
     }
 
+    // Only CREATE reserves the timeline. A replicated replacement cannot
+    // turn an ordinary SQL table into an untracked document collection.
+    fn invalidTimelineReplacement(self: *ApplyStore, before: metadata.TableRecord, after: metadata.TableRecord) !bool {
+        if (self.active_resolver_apply_position.index == 0 or before.requires_statement_timeline) return false;
+        if (metadata_table_manager.usesDocumentTimeline(before, null) == metadata_table_manager.usesDocumentTimeline(after, null) and
+            std.mem.eql(u8, before.schema_json, after.schema_json)) return false;
+        return metadata_table_manager.documentTimelineRequired(self.alloc, after) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => true,
+        };
+    }
+
     fn applyTableTopologyMutationTxn(
         self: *ApplyStore,
         txn: *docstore.DocStore.Txn,
@@ -61044,6 +61057,10 @@ pub const ApplyStore = struct {
         var key_buf: [160]u8 = undefined;
         const key = try tableKeyForGroup(&key_buf, group_id, current.table_id);
         if (!try privacyKeysReady(self.alloc, txn, group_id, replacement)) return false;
+        if (try self.invalidTimelineReplacement(current, replacement)) {
+            try self.recordTableDefinitionRejectionTxn(txn, group_id, current, replacement);
+            return false;
+        }
         // The progress-only branch preserves every authored dependency. Check
         // definition changes before any rejection/bookkeeping keys are touched.
         if (!try self.admitTableIndexMutationTxn(txn, group_id, current, replacement)) return false;
@@ -75659,6 +75676,9 @@ const BorrowedTableProjection = struct {
     full_text_read_index: ?[]const u8 = null,
     sql_native_indexes_json: []const u8 = "",
     raw_indexes_json: []const u8 = "{}",
+    // For snapshot admission, borrow just the authored schema from
+    // unmarked local tables. The index catalog can be arbitrarily large.
+    unmarked_local_schema: ?[]const u8 = null,
     fn clone(self: @This(), alloc: std.mem.Allocator) !system_catalog.ResolvedTable {
         return (system_catalog.ResolvedTable{ .table_id = self.table_id, .name = self.name, .sql_persistence = self.sql_persistence, .query_definition = self.query_definition }).clone(alloc);
     }
@@ -75724,7 +75744,15 @@ fn borrowTableProjection(encoded: []const u8, mode: TableProjectionMode) !Borrow
     if (materialized_view_id == table_id) return error.InvalidMetadataTransitionEncoding;
     // Serving projections do not transport the key policy to the owner.
     if (mode != .snapshot_policy) try storage.requireServerPrimaryAvailable();
-    return .{ .requires_statement_timeline = requires_statement_timeline, .statement_timeline = statement_timeline, .managed_primary = storage.primary_key_policy_id != null, .relational_retirement_json = relational_retirement_json, .sql_persistence = sql_persistence, .sql_native_indexes_json = sql_native_indexes_json, .raw_indexes_json = fields[if (count == 5) 2 else 3], .sql_materialized_view_id = materialized_view_id, .restore_pending = count == 8 and fields[6].len != 0, .table_id = table_id, .name = name, .schema_reader_requirements = reader_requirements, .full_text_read_index = full_text_read_index, .query_definition = if (mode != .identity and mode != .snapshot_policy) system_catalog.QueryDefinition{
+    const unmarked_schema = if (mode == .snapshot_policy and !requires_statement_timeline and storage.primary_key_policy_id == null and
+        metadata_table_manager.usesDocumentTimeline(.{
+            .table_id = table_id,
+            .name = name,
+            .storage = storage,
+            .sql_persistence = sql_persistence,
+            .sql_materialized_view_id = materialized_view_id,
+        }, null)) fields[1] else null;
+    return .{ .unmarked_local_schema = unmarked_schema, .requires_statement_timeline = requires_statement_timeline, .statement_timeline = statement_timeline, .managed_primary = storage.primary_key_policy_id != null, .relational_retirement_json = relational_retirement_json, .sql_persistence = sql_persistence, .sql_native_indexes_json = sql_native_indexes_json, .raw_indexes_json = fields[if (count == 5) 2 else 3], .sql_materialized_view_id = materialized_view_id, .restore_pending = count == 8 and fields[6].len != 0, .table_id = table_id, .name = name, .schema_reader_requirements = reader_requirements, .full_text_read_index = full_text_read_index, .query_definition = if (mode != .identity and mode != .snapshot_policy) system_catalog.QueryDefinition{
         .sql_persistence = sql_persistence,
         .statement_timeline = if (mode == .query) statement_timeline else null,
         .full_text_read_index = if (mode == .query) full_text_read_index else null,
@@ -80270,16 +80298,26 @@ fn snapshotTableIdentity(group: u64, row: anytype) !BorrowedTableProjection {
     return view;
 }
 
-fn requireSnapshotAuthority(view: BorrowedTableProjection, authority: ?MetadataIncarnationRecord) !void {
-    const timeline = view.statement_timeline orelse return;
+fn requireSnapshotAuthority(alloc: std.mem.Allocator, view: BorrowedTableProjection, authority: ?MetadataIncarnationRecord) !void {
+    if (!view.requires_statement_timeline) {
+        if (view.statement_timeline != null) return error.InvalidMetadataSnapshot;
+        if (view.unmarked_local_schema) |schema| {
+            const floor = authority orelse return;
+            if (floor.statement_format == .native and (metadata_table_manager.documentSchemaRequiresTimeline(alloc, schema) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidMetadataSnapshot,
+            })) return error.InvalidMetadataSnapshot;
+        }
+        return;
+    }
     const floor = authority orelse return error.InvalidMetadataSnapshot;
     if (floor.statement_format == .none) return error.InvalidMetadataSnapshot;
-    timeline.requireAuthority(floor.incarnation, view.table_id) catch return error.InvalidMetadataSnapshot;
+    if (view.statement_timeline) |timeline|
+        timeline.requireAuthority(floor.incarnation, view.table_id) catch return error.InvalidMetadataSnapshot;
 }
 
-/// Called under the install recheck on the same rows being replaced. A
-/// dropped table may disappear. A surviving ID cannot revert to legacy or
-/// switch lineage, even when the incoming decoder floor is still present.
+/// Recheck against the same rows the installation will replace. Dropped
+/// tables may disappear. Surviving IDs must retain their lineage.
 fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []const docstore.OwnedKVPair, rows: anytype, incoming: *const SnapshotTimelines) !void {
     var buf: [192]u8 = undefined;
     const prefix = try statementActivationPrefix(&buf, group);
@@ -80491,12 +80529,17 @@ test "metadata.table storage extension preserves statement timeline through cold
     }
     const legacy = try source.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(legacy);
-    // The decoder floor can precede the first activated table and must
-    // survive even when no table record happens to require it yet.
+    // Seed the durable CREATE reservation and the matching recovery key.
+    table.requires_statement_timeline = true;
     {
+        const pending = try encodeTableRecord(a, table);
+        defer a.free(pending);
+        var buf: [160]u8 = undefined;
         var txn = try source.store.beginWriteTxn();
         errdefer txn.abort();
         try writeMetadataIncarnationRecordTxn(&txn, group, .{ .incarnation = cluster, .statement_format = .native });
+        try txn.put(try tableKeyForGroup(&buf, group, 7), pending);
+        try txn.put(try statementInitializationKey(&buf, group, 7), "1");
         try txn.commit();
     }
     const prepared = try source.snapshotBuilder().buildSnapshot(a, group);
@@ -80511,6 +80554,7 @@ test "metadata.table storage extension preserves statement timeline through cold
         var txn = try source.store.beginWriteTxn();
         errdefer txn.abort();
         try txn.put(try tableKeyForGroup(&buf, group, 7), encoded);
+        try txn.delete(try statementInitializationKey(&buf, group, 7));
         const routes = [_]SnapshotStatementRange{SnapshotStatementRange.from(record)};
         const digest = statement_activation.Intent.cutDigest(cluster, @splat(2), group, 7, 4, 6, &routes);
         const receipt = StatementActivationReceipt{ .table = 7, .generation = 4, .incarnation = cluster, .digest = digest, .definition = @splat(2), .baseline = 6 };
@@ -80602,26 +80646,34 @@ test "metadata.table storage extension preserves statement timeline on snapshot 
     const cluster: [32]u8 = @splat('a');
     const floor: MetadataIncarnationRecord = .{ .incarnation = cluster, .statement_format = .native };
     const timeline = try metadata.TableRecord.StatementTimeline.derive(cluster, 7, 5);
-    const bytes = try encodeTableRecord(a, .{ .table_id = 7, .name = "rows", .statement_timeline = timeline });
+    const bytes = try encodeTableRecord(a, .{ .table_id = 7, .name = "rows", .requires_statement_timeline = true, .statement_timeline = timeline });
     defer a.free(bytes);
     var buf: [160]u8 = undefined;
     const group = group_ids.main_metadata_group_id;
     const row: docstore.OwnedKVPair = .{ .key = @constCast(try tableKeyForGroup(&buf, group, 7)), .value = bytes };
     const view = try snapshotTableIdentity(group, row);
-    try requireSnapshotAuthority(view, floor);
-    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotAuthority(view, null));
-    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotAuthority(view, .{ .incarnation = cluster }));
-    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotAuthority(view, .{ .incarnation = @splat('b'), .statement_format = .native }));
+    try requireSnapshotAuthority(a, view, floor);
+    var stripped = view;
+    stripped.requires_statement_timeline = false;
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotAuthority(a, stripped, floor));
+    const unmarked = try encodeTableRecord(a, .{ .table_id = 7, .name = "rows", .schema_json = "{}" });
+    defer a.free(unmarked);
+    const old = try snapshotTableIdentity(group, docstore.OwnedKVPair{ .key = row.key, .value = unmarked });
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotAuthority(a, old, floor));
+    try requireSnapshotAuthority(a, old, null);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotAuthority(a, view, null));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotAuthority(a, view, .{ .incarnation = cluster }));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotAuthority(a, view, .{ .incarnation = @splat('b'), .statement_format = .native }));
     var incoming: SnapshotTimelines = .empty;
     defer incoming.deinit(a);
     try checkSnapshotTimelines(group, &.{row}, &incoming);
     try incoming.put(a, 7, .{});
     try std.testing.expectError(error.InvalidMetadataSnapshot, checkSnapshotTimelines(group, &.{row}, &incoming));
-    try incoming.put(a, 7, .{ .timeline = try metadata.TableRecord.StatementTimeline.derive(cluster, 7, 6) });
-    try std.testing.expectError(error.InvalidMetadataSnapshot, checkSnapshotTimelines(group, &.{row}, &incoming));
-    try incoming.put(a, 7, .{ .timeline = timeline, .required = true });
+    try incoming.put(a, 7, .{ .required = true, .timeline = try metadata.TableRecord.StatementTimeline.derive(cluster, 7, 6) });
     try std.testing.expectError(error.InvalidMetadataSnapshot, checkSnapshotTimelines(group, &.{row}, &incoming));
     try incoming.put(a, 7, .{ .timeline = timeline });
+    try std.testing.expectError(error.InvalidMetadataSnapshot, checkSnapshotTimelines(group, &.{row}, &incoming));
+    try incoming.put(a, 7, .{ .timeline = timeline, .required = true });
     try checkSnapshotTimelines(group, &.{row}, &incoming);
     try std.testing.expectError(error.InvalidMetadataSnapshot, snapshotTableIdentity(group + 1, row));
 }
@@ -80845,7 +80897,7 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: any
         }
         if (!std.mem.startsWith(u8, row.key, tables_prefix)) continue;
         const view = try snapshotTableIdentity(group_id, row);
-        try requireSnapshotAuthority(view, authority);
+        try requireSnapshotAuthority(alloc, view, authority);
         if (view.requires_statement_timeline and view.statement_timeline == null and
             !seen.contains(try statementInitializationKey(&work_buf, group_id, view.table_id))) return error.InvalidMetadataSnapshot;
         if (view.statement_timeline != null) {
@@ -95396,6 +95448,55 @@ test "metadata raft apply store statement frontier classifies document and relat
         \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
     ;
     try std.testing.expect(!try metadata_table_manager.freshDocumentTimeline(a, table));
+}
+
+test "metadata raft apply store statement frontier rejects unmarked document schema replacement and upsert" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/timeline-schema", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try ApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    const group = 21;
+    const before: metadata.TableRecord = .{
+        .table_id = 42,
+        .name = "rows",
+        .schema_json =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+        ,
+    };
+    const after = try @import("../../api/tables.zig").applySchemaMutationRecord(a, &before, .replace, "{}");
+    defer metadata_table_manager.freeTable(a, after);
+    try std.testing.expect(after.read_schema_json.len != 0 and !after.requires_statement_timeline);
+    const replace: TransitionCommand = .{ .compare_and_replace_table = .{ .expected = before, .replacement = after } };
+    const commands = [_]TransitionCommand{
+        .{ .initialize_metadata_incarnation = "01010101010101010101010101010101".* },
+        .{ .upsert_table = before },
+        .{ .upsert_table = after },
+        replace,
+    };
+    for (commands, 1..) |command, index| {
+        const encoded = try encodeTransitionCommand(a, command);
+        defer a.free(encoded);
+        const entries = try replication_apply.encodeCommittedEntries(a, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = encoded }});
+        defer a.free(entries);
+        try store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = index, .entries_bytes = entries });
+        if (index == 1) continue;
+        const current = (try store.getTable(a, group, before.table_id)) orelse return error.MissingTable;
+        defer metadata_table_manager.freeTable(a, current);
+        try std.testing.expect(metadata_table_manager.tableDefinitionsEqual(before, current));
+    }
+    try std.testing.expectEqual(4, (try store.latestCheckpoint(group)).?.commit_index);
+    try std.testing.expect(try store.tableDefinitionReplacementRejected(a, group, 1, 4, before, after));
+    var cursor: u64 = 0;
+    try std.testing.expectEqual(null, try store.nextFreshStatement(group, &cursor, .{}));
+
+    // The same edit remains valid through the standalone catalog writer.
+    try store.applyStandaloneCommand(group, replace);
+    const local = (try store.getTable(a, group, before.table_id)) orelse return error.MissingTable;
+    defer metadata_table_manager.freeTable(a, local);
+    try std.testing.expect(metadata_table_manager.tableDefinitionsEqual(after, local));
 }
 
 test "metadata raft apply store rejects unmarked document CREATE before topology or catalog publication" {

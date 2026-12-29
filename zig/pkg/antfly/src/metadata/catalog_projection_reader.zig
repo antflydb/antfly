@@ -722,6 +722,12 @@ pub const CatalogProjectionReader = struct {
         snapshot.execution_indexes_required = try alloc.alloc(bool, snapshot.tables.len);
         for (snapshot.tables, 0..) |table, index| {
             try budget.checkpointIndex(index);
+            // This reader publishes the replicated metadata service's catalog.
+            // Check the full record once, before compact point routes can
+            // lose the distinction between SQL and implicit document schemas.
+            if (!table.requires_statement_timeline and
+                (table.statement_timeline != null or try metadata_table_manager.documentTimelineRequired(alloc, table)))
+                return error.InvalidCatalogProjection;
             snapshot.tables[index].routing_has_dag = try metadata_table_manager.tableRoutingHasDag(alloc, table);
             snapshot.execution_indexes_required[index] = try requiresExecutionIndexes(alloc, table);
             snapshot.privacy_policy_versions[index] = @import("antfly_local_sources").privacy_catalog.policyBinding(alloc, table.indexes_json) catch |err| switch (err) {
@@ -904,14 +910,16 @@ test "catalog projection point reads materialize namespace execution at the rout
     const Fixture = struct {
         calls: usize = 0,
         changed: bool = false,
+        marked: bool = false,
         fn listen(_: *anyopaque) !void {}
         fn epoch(_: *anyopaque) u64 {
             return 1;
         }
-        fn capture(_: *anyopaque, a: std.mem.Allocator, _: u64, _: ProjectionBudget) !metadata_storage.CatalogProjectionSnapshot {
+        fn capture(ptr: *anyopaque, a: std.mem.Allocator, _: u64, _: ProjectionBudget) !metadata_storage.CatalogProjectionSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
             const tables = try a.alloc(metadata_table_manager.TableRecord, 1);
             errdefer a.free(tables);
-            tables[0] = try metadata_table_manager.cloneTable(a, .{ .table_id = 7, .name = "docs", .indexes_json = "{\"projection_only\":true}", .restore_backup_id = "backup-7", .restore_location = "object://private/backup-7" });
+            tables[0] = try metadata_table_manager.cloneTable(a, .{ .table_id = 7, .requires_statement_timeline = self.marked, .name = "docs", .indexes_json = "{\"projection_only\":true}", .restore_backup_id = "backup-7", .restore_location = "object://private/backup-7" });
             return .{ .metadata_incarnation = null, .catalog_revision = 9, .tables = tables, .ranges = &.{} };
         }
         fn execution(ptr: *anyopaque, a: std.mem.Allocator, group: u64, name: []const u8, revision: u64) ![]u8 {
@@ -929,6 +937,9 @@ test "catalog projection point reads materialize namespace execution at the rout
     var reader: CatalogProjectionReader = .{};
     defer reader.deinit(a);
     const source: CatalogProjectionReader.Source = .{ .ptr = &fixture, .vtable = &.{ .ensure_listener_registered = Fixture.listen, .catalog_epoch = Fixture.epoch, .capture_projection = Fixture.capture, .execution_indexes = Fixture.execution } };
+    try std.testing.expectError(error.InvalidCatalogProjection, reader.tableRoutingSnapshot(a, 1, source, "docs", null));
+    try std.testing.expectEqual(0, fixture.calls);
+    fixture.marked = true;
     var point = try reader.tableRoutingSnapshot(a, 1, source, "docs", null);
     defer reader.freeRoutingSnapshot(a, &point);
     try std.testing.expectEqualStrings("{\"projection_only\":false}", point.tables[0].indexes_json);
@@ -957,7 +968,7 @@ test "catalog projection point reads retain restore admission identity" {
         fn capture(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: ProjectionBudget) !metadata_storage.CatalogProjectionSnapshot {
             const tables = try alloc.alloc(metadata_table_manager.TableRecord, 1);
             errdefer alloc.free(tables);
-            tables[0] = try metadata_table_manager.cloneTable(alloc, .{ .table_id = 7, .name = "docs", .indexes_json = "{}" });
+            tables[0] = try metadata_table_manager.cloneTable(alloc, .{ .table_id = 7, .requires_statement_timeline = true, .name = "docs", .indexes_json = "{}" });
             errdefer metadata_table_manager.freeTable(alloc, tables[0]);
             const ranges = try alloc.alloc(metadata_table_manager.RangeRecord, 1);
             errdefer alloc.free(ranges);
@@ -1624,9 +1635,9 @@ test "privacy compact bindings exclude retained job bytes and refresh at semanti
             self.captures += 1;
             const tables = try alloc.alloc(metadata_table_manager.TableRecord, 2);
             errdefer alloc.free(tables);
-            tables[0] = try metadata_table_manager.cloneTable(alloc, .{ .table_id = 7, .name = "docs", .schema_json = "{}", .indexes_json = self.indexes });
+            tables[0] = try metadata_table_manager.cloneTable(alloc, .{ .table_id = 7, .requires_statement_timeline = true, .name = "docs", .schema_json = "{}", .indexes_json = self.indexes });
             errdefer metadata_table_manager.freeTable(alloc, tables[0]);
-            tables[1] = try metadata_table_manager.cloneTable(alloc, .{ .table_id = 8, .name = "bad", .schema_json = "{}", .indexes_json = "{\"_privacy\":{}}" });
+            tables[1] = try metadata_table_manager.cloneTable(alloc, .{ .table_id = 8, .requires_statement_timeline = true, .name = "bad", .schema_json = "{}", .indexes_json = "{\"_privacy\":{}}" });
             return .{ .metadata_incarnation = @splat('1'), .catalog_revision = self.epoch_value, .tables = tables, .ranges = &.{} };
         }
     };
