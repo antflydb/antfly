@@ -1014,6 +1014,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         }
         return err;
     };
+    debugGenerateSetup("kv capacity policy={s} prefill_chunk_size={d}", .{ @tagName(kv_capacity_policy), config.prefill_chunk_size });
 
     var generation_resources = try acquireCliGenerationResources(
         &model_manager,
