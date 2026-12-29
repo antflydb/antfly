@@ -16237,6 +16237,112 @@ live-length split. The Q4 receipts are re-bound strictly.
   already generates them.
 - The F32 projections behind BERT's remaining gap to PyTorch bf16.
 
+## Kernels moved into lib/tile, 2026-12-28
+
+Branch `plan-2106-tilemove`. Every move here keeps the output bits of the
+kernel it replaces, or is validated against an F64 reference where the
+operand rounding changes. Each route is no slower than the kernel it
+replaces, and the original is deleted.
+
+### Metal simd-row attention (Inkling 2 tower)
+
+`matrix_tile` gains an accumulate mode, `simd_rows`:
+
+- Every 8 query rows form a row tile, served by one to eight simdgroups
+  (`8 * warps / query_rows`). Simdgroup `c` of a tile owns the key and
+  output columns `c, c + G, ...`.
+- Q is held as F16 simdgroup-matrix fragments in registers. K and V are
+  staged as F16 per 32-key tile.
+- The scores, the online state and the accumulators are F32.
+- `vector = 4` stages four head columns per packed load.
+- Ragged segments (cumulative starts, one segment per grid z) are
+  supported.
+- All threadgroup memory is static, at most 32 KiB.
+
+The Inkling 2 patch transformer's attention stage is now
+`patch_transformer_bf16.attention`, rendered from this mode (64 rows, 8
+simdgroups, `vector = 4`). The scalar `antfly_bidirectional_attention_d64_bf16`
+Metal kernel is deleted. Q and K round to F16, so the stage is validated
+against the F64 reference ("Metal patch transformer attention matches the
+F64 reference"), not by hash. The error is within half a BF16 ulp plus 1e-3,
+the same as the scalar kernel's.
+
+Laptop M4 Max, GPU time, 16 heads x 64:
+
+| rows | scalar kernel | simd rows | speedup |
+|---|---|---|---|
+| 197 | 541 µs | 182 µs | 2.97x |
+| 1,024 | 1,541 µs | 619 µs | 2.49x |
+| 10,600 | 220 ms | 100 ms | 2.20x |
+
+Not routed:
+
+- **F32 d64 (LightOnOCR-3, Qwen3-VL).** The live route is
+  `vision_pack_half` plus the packed MPP kernel. It is 1.5x faster than the
+  simd-row tile at 32,640 and 65,536 rows: 627 against 948 ms, and 2,915
+  against 4,299 ms at 16 heads. The two tie at 16,384 rows (232 against
+  227 ms). Reading the packed half head-major planes does not close the
+  gap: the same tile over them, plus the pack, is 0.70-0.76x the live
+  route at 16,384 and 32,640 rows. The remaining difference is the MPP
+  TensorOps product (16 queries by 128 keys a step). Replacing it needs a
+  TensorOps lowering in lib/tile, not another simdgroup-matrix schedule.
+- **d72 (SigLIP, 2,520 patches).** TensorOps `sdpa_f32_tensor_hd72_q16` takes
+  4.2 to 5.4 ms. The best tile takes 5.2 ms F32 and 4.9 ms BF16, and beats
+  hd72_q24 (8.4 to 11.3 ms) but not TensorOps.
+
+### CUDA grouped flash attention (the Decider, Gemma 4)
+
+`antfly_unmasked_gqa_flash_hd256_f16kv_f32` and `_hd512_` now:
+
+- load the key operands with `ldmatrix.x4` (four times fewer shared loads in
+  QK);
+- run CTAs longest causal tile first, and at hd256 group the query heads of
+  one KV head next to each other so they share each key tile in L2;
+- skip the mask on interior causal tiles;
+- skip the rescale when no row's maximum moved.
+
+None of these changes an output bit. The source now lives in lib/tile
+(`grouped_flash_attention.zig`, family `attention.grouped_flash`) and is
+written into `unmasked_gqa_flash.cu`. The PTX is unchanged by the move.
+
+GB10, standalone, causal, rows = keys:
+
+| width | heads (q/kv) | rows | before | after | differing bits |
+|---|---|---|---|---|---|
+| 256 | 16/4 | 65,536 | 492.8 ms | 435.4 ms | 0 |
+| 256 | 16/4 | 131,072 | 1,971 ms | 1,749 ms | 0 |
+| 512 | 16/2 | 32,768 | 507.4 ms | 481.3 ms | 0 |
+| 512 | 8/2 | 32,768 | 259.5 ms | 241.6 ms | 0 |
+
+The Decider at 131,072 tokens, end to end. Base is `decider-c4`, and flash
+is the same binary with only the embedded PTX replaced. Both arms give
+max_dprob 0.009554 and flips 0:
+
+| arm | session 1 | session 2 (with PyTorch) |
+|---|---|---|
+| base | 43.02, 42.90 s | 43.55 s (a second run at 84 s was contended and is discarded) |
+| flash | 41.74, 41.57 s | 41.98, 42.20 s |
+| PyTorch | | 42.36, 42.13 s |
+
+The Decider at 131k is now at parity with PyTorch in the same session:
+42.09 s against 42.24 s, the means of two runs each. It was 1.9% behind.
+
+### A4B routed prefill: record tiles (prototype)
+
+I repacked the q8_1 activation rows into `dense_q4_0_i8_projection`'s
+m16n8k32 A-fragment records and added a routed expert-tile mode. This keeps
+the integer dots and the K-ordered fmaf chain, so the outputs are
+bit-identical to `routed_q4_q8_block_projection` (0 differing of 11.5M and
+46M outputs).
+
+GB10, 2,048-row chunk, uniform routes:
+
+- **down:** 2.83 ms against 4.14 ms, repack included.
+- **gate/up:** 4.39 ms against 3.10 ms, slower.
+
+At 1,055 rows neither is faster. Both kernels re-read each expert's weights
+for every 64-route group. Groups of 128 routes are being measured.
+
 ## The Decider and GLiDE on plans, round two, 2026-12-28
 
 Follow-up to the section above. Every row in this section is a plan
