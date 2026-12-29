@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from copy import copy as copy_options
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -131,7 +132,7 @@ from recovery.key_dependency import (
     RAFT_COHORT_ROLES as RAFT_COHORT_ROLES,
 )
 from recovery import managed_generations, raft_transfer, retained_return, return_lineage
-from recovery.native import native_report
+from recovery.native import native_report, verification_deadline, verification_timeout
 from recovery.native_return import (
     RETURN_FIELDS,
     pin_bundle,
@@ -319,7 +320,7 @@ def verify_directory_checkpoint(
             )
         if args.max_input_bytes is not None:
             command.extend(("--max-input-bytes", str(args.max_input_bytes)))
-        report = native_report(command, args.timeout)
+        report = native_report(command, verification_timeout(args))
         # Pin the manifest independently of the envelope so rewrapped
         # copies can be reconciled while the same generation is held.
         manifest_digest = digest_pinned([manifest_pin])
@@ -458,7 +459,7 @@ def verify_directory_artifact(
             command.extend(("--index-name", copy["index_name"]))
         if args.max_input_bytes is not None:
             command.extend(("--max-input-bytes", str(args.max_input_bytes)))
-        report = native_report(command, args.timeout)
+        report = native_report(command, verification_timeout(args))
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
         if report["format"] != copy["format"]:
@@ -606,7 +607,7 @@ def verify_native_return_bundle(
 ):
     """Authenticate a cold transfer only. This does not authorize mounting it."""
     try:
-        deadline = time.monotonic() + args.timeout
+        deadline = verification_deadline(args, time.monotonic())
         validate_return_inventory(copy)
         observed = [recovery_generation(Path(keyring))]
         if profile_generation is not None:
@@ -705,7 +706,7 @@ def verify_raft_retention_artifact(
             or profile_generation is not None
         ):
             observed.append(args.keyring_profiles_generation)
-        report = native_report(command, args.timeout)
+        report = native_report(command, verification_timeout(args))
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
         if report["format"] != fmt or any(
@@ -860,7 +861,7 @@ def verify_physical_generation(
             observed.append(args.keyring_profiles_generation)
         report = native_report(
             command,
-            args.timeout,
+            verification_timeout(args),
             request=json.dumps(descriptor, allow_nan=False).encode(),
         )
         if not current_generations(observed):
@@ -955,7 +956,7 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
                 scratch,
             ]
             append_limits(command, args)
-            report = native_report(command, args.timeout, scratch=scratch)
+            report = native_report(command, verification_timeout(args), scratch=scratch)
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
         if report["completeness"]["scan_complete"] is not True:
@@ -1059,7 +1060,8 @@ def verify_cache_key(copy, args, root, keyring, profile_generation, verified_sou
             observed.append(profile_generation)
         # The native verifier hashes exactly the bytes it unlocks under OWNER.lock.
         report = native_report(
-            [args.antfly, "storage", "verify-lake-cache-key", root, ring], args.timeout
+            [args.antfly, "storage", "verify-lake-cache-key", root, ring],
+            verification_timeout(args),
         )
         if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
@@ -1261,14 +1263,20 @@ def verify_with_deadline(copy, args, verified_sources, blob_reports):
             return {"status": "unverified", "reason": "source_changed"}
     except OSError:
         return {"status": "unverified", "reason": "source_changed"}
-    result = verify(copy, args, verified_sources, blob_reports)
-    try:
-        stable = current_generations(pins)
-    except OSError:
-        stable = False
     timed_out = time.monotonic() >= deadline
-    if stable and not timed_out:
-        return result
+    if not timed_out:
+        # Authority checks can block. Carry the original cutoff into every
+        # native dispatch without sharing it with another copy or retry.
+        bounded = copy_options(args)
+        bounded.copy_deadline = deadline
+        result = verify(copy, bounded, verified_sources, blob_reports)
+        try:
+            stable = current_generations(pins)
+        except OSError:
+            stable = False
+        timed_out = time.monotonic() >= deadline
+        if stable and not timed_out:
+            return result
     verified_sources.pop(copy["ref"], None)
     # A late scan or a changed authority invalidates shared blob evidence.
     # Force subsequent repositories to authenticate those bytes again.
@@ -1414,7 +1422,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
             return {"status": "unverified", "reason": "invalid_source_type"}
         if args.max_input_bytes is not None and initial.st_size > args.max_input_bytes:
             return {"status": "unverified", "reason": "input_limit_exceeded"}
-        deadline = time.monotonic() + args.timeout
+        deadline = verification_deadline(args, time.monotonic())
         observed = [
             (source_path, file_generation(initial)),
             recovery_generation(Path(keyring)),

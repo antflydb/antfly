@@ -1358,6 +1358,135 @@ def test_native_audit_checks_both_ciphers_across_all_signed_objects(
             ]
 
 
+@pytest.mark.parametrize(
+    ("costs", "timeouts"),
+    [((4, 0, 0), []), ((1, 3, 0), [3]), ((1, 1, 2), [3, 2])],
+    ids=["authority", "manifest", "catalog"],
+)
+def test_per_copy_deadline_covers_native_dispatch_and_retry(
+    native_inventory, monkeypatch, costs, timeouts
+):
+    from recovery import native
+
+    inventory, _, calls, scan = native_inventory
+    (copy,) = retention.inventory(inventory.read_bytes())
+    args = SimpleNamespace(
+        inventory=inventory,
+        antfly="antfly",
+        native_catalog_keyring=inventory.parent / "catalog",
+        archive_keyring=inventory.parent / "shards",
+        manifest_openssl_library=inventory.parent / "crypto",
+        retiring_keys={"old"},
+        timeout=4,
+        max_input_bytes=None,
+        max_expanded_bytes=None,
+    )
+    args.authority_pins = retention.pin_recovery_authorities([copy], args)
+    now = 10
+    clock = SimpleNamespace(monotonic=lambda: now)
+    for module in (retention, repository, native):
+        monkeypatch.setattr(module, "time", clock)
+    current = retention.current_generations
+    budgets = []
+
+    def check(pins):
+        nonlocal now
+        if not calls:
+            now += costs[0]
+        return current(pins)
+
+    def dispatch(command, **kwargs):
+        nonlocal now
+        budgets.append(kwargs["timeout"])
+        result = scan(command, **kwargs)
+        if len(calls) < len(costs):
+            now += costs[len(calls)]
+        return result
+
+    monkeypatch.setattr(retention, "current_generations", check)
+    monkeypatch.setattr(retention.subprocess, "run", dispatch)
+    sources, cache = {}, {"prior": {}}
+    result = retention.verify_with_deadline(copy, args, sources, cache)
+    assert result == {"status": "unverified", "reason": "verification_timeout"}
+    assert budgets == timeouts
+    assert not sources and not cache
+
+    # A new attempt gets its own budget and must authenticate every blob.
+    costs = (1, 1, 1)
+    calls.clear()
+    budgets.clear()
+    result = retention.verify_with_deadline(copy, args, sources, cache)
+    assert result["status"] == "verified_other_key"
+    assert budgets == [3, 2, 1]
+    assert copy["ref"] in sources and len(cache) == 2
+
+
+def test_per_copy_deadline_expires_during_cache_pinning(tmp_path, monkeypatch):
+    from recovery import native
+
+    marker = tmp_path / "cache" / "encrypted-v1" / "lake-range.key"
+    marker.parent.mkdir(parents=True)
+    marker.write_bytes(b"marker")
+    ring = tmp_path / "ring"
+    ring.write_bytes(b"ring")
+    copy = {
+        "ref": "cache",
+        "path": "cache",
+        "format": "lake_cache_key",
+        "owner": "ab" * 32,
+        "sha256": hashlib.sha256(marker.read_bytes()).hexdigest(),
+    }
+    args = SimpleNamespace(
+        inventory=tmp_path / "inventory",
+        timeout=1,
+        antfly="antfly",
+        max_input_bytes=None,
+        lake_cache_keyring=ring,
+    )
+    args.authority_pins = retention.pin_recovery_authorities([copy], args)
+    now = 10
+    clock = SimpleNamespace(monotonic=lambda: now)
+    pin = retention.recovery_generation
+
+    def slow_pin(path):
+        nonlocal now
+        now += 1
+        return pin(path)
+
+    def late_scan(*args, **kwargs):
+        pytest.fail("started a native verifier after the copy deadline")
+
+    monkeypatch.setattr(retention, "time", clock)
+    monkeypatch.setattr(native, "time", clock)
+    monkeypatch.setattr(retention, "recovery_generation", slow_pin)
+    monkeypatch.setattr(retention.subprocess, "run", late_scan)
+    assert retention.verify_with_deadline(copy, args, {}, {}) == {
+        "status": "unverified",
+        "reason": "verification_timeout",
+    }
+
+
+def test_per_copy_deadline_charges_scratch_mount_probe(tmp_path, monkeypatch):
+    from recovery import native
+
+    now = 10
+    probe = native.scratch_environment
+
+    def slow_probe(root):
+        nonlocal now
+        now += 1
+        return probe(root)
+
+    def late_scan(*args, **kwargs):
+        pytest.fail("started a native verifier after the staging probe timed out")
+
+    monkeypatch.setattr(native, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(native, "scratch_environment", slow_probe)
+    monkeypatch.setattr(native.subprocess, "run", late_scan)
+    with pytest.raises(subprocess.TimeoutExpired):
+        native.native_report(["antfly"], 1, scratch=tmp_path)
+
+
 @pytest.mark.parametrize("elapsed", [0.9, 1.0, 1.1])
 def test_per_copy_deadline_includes_cleanup_and_cache_publication(monkeypatch, elapsed):
     now = 10.0

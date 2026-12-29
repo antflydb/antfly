@@ -20,6 +20,7 @@ import heapq
 import json
 import re
 import subprocess
+import time
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,14 +33,31 @@ from .key_dependency import require_descriptors, valid_nonempty_pin, valid_sourc
 from .manifest_trust import match_trust, policy_binding, trust_pin
 
 
+def verification_deadline(args, now):
+    """Share a retained copy's cutoff or start a standalone verification."""
+    return getattr(args, "copy_deadline", now + args.timeout)
+
+
+def verification_timeout(args):
+    """Charge inventory, pinning and staging to the same verifier budget."""
+    now = time.monotonic()
+    return verification_deadline(args, now) - now
+
+
 def native_report(command, timeout, *, request=None, scratch=None):
+    env = None
+    if scratch is not None and timeout > 0:
+        # A filesystem probe on the staging mount can block before dispatch.
+        start = time.monotonic()
+        env = scratch_environment(scratch)
+        timeout -= time.monotonic() - start
     if timeout <= 0:
         raise subprocess.TimeoutExpired(command, timeout)
     run = subprocess.run(
         command,
         stdin=subprocess.DEVNULL if request is None else None,
         input=request,
-        env=scratch_environment(scratch) if scratch is not None else None,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         timeout=timeout,
