@@ -3090,6 +3090,7 @@ fn exerciseTypedOutcome(compact: bool) !void {
     var recovered: Watch = .{};
     var other_machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
     var replica = try Cursor.openWithResults(io, other.dir, cold.log, other_machine.stateMachine(), .create, .{
+        .native_policy = .allow_native,
         .ptr = &recovered,
         .apply = Watch.apply,
         .rejection = Watch.rejection,

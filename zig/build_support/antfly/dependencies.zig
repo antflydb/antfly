@@ -1538,6 +1538,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .build_info = build_info,
 
         .build_options = build_options,
+        .statement_terminal_trace = trace_terminal,
         .lake_execution_options = lake_source_module,
         .lake_provider_options = lake_source_module,
         .local_inference = local_inference,

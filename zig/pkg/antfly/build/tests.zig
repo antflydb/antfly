@@ -7025,8 +7025,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     );
     production_cluster_global_query_owner_restart_vopr_test_step.dependOn(&run_production_cluster_global_query_owner_restart_vopr_tests.step);
 
+    const statement_vopr_runner = if (antfly_imports.statement_terminal_trace)
+        b.path("pkg/antfly-embedded/src/statement_test_runner.zig")
+    else
+        b.path("pkg/antfly-embedded/src/test_runner.zig");
     const production_cluster_baseline_vopr_tests = b.addTest(.{
-        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .test_runner = .{ .path = statement_vopr_runner, .mode = .simple },
         .root_module = full_cluster_vopr_consumer_mod,
         .filters = &.{
             "metadata VOPR statement activation requires the exact stable voter roster",
@@ -7039,7 +7043,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_production_cluster_baseline_vopr_tests = b.addRunArtifact(production_cluster_baseline_vopr_tests);
     b.step("production-cluster-baseline-vopr-test", "Exact-replay the production DataServer baseline").dependOn(&run_production_cluster_baseline_vopr_tests.step);
     const public_document_vopr_tests = b.addTest(.{
-        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .test_runner = .{ .path = statement_vopr_runner, .mode = .simple },
         .root_module = full_cluster_vopr_consumer_mod,
         .filters = &.{
             "metadata VOPR http cluster serves public lifecycle from a non-host node after public create",
