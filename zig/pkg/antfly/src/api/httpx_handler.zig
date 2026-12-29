@@ -24565,7 +24565,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
             fn status(_: *anyopaque, _: u64) @import("../raft/host.zig").HostedReplicaStatus {
                 return .active;
             }
-            fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+            fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: @import("table_router.zig").RouteBudget) !?[]u8 {
                 return null;
             }
         };
@@ -32880,7 +32880,7 @@ test "SQL pgwire native HTTP connection capacity proves no execution and failed 
         fn node(_: *anyopaque) u64 {
             return 2;
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, _: u64) !?[]u8 {
+        fn uri(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: @import("table_router.zig").RouteBudget) !?[]u8 {
             return try alloc.dupe(u8, "http://owner");
         }
         fn execute(_: *anyopaque, _: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
@@ -33140,7 +33140,7 @@ test "httpx SQL connection routes preserve settings and retire prepared resource
         fn local(_: *anyopaque) u64 {
             return 2;
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, _: u64) !?[]u8 {
+        fn uri(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: @import("table_router.zig").RouteBudget) !?[]u8 {
             return try alloc.dupe(u8, "http://owner");
         }
         fn execute(raw: *anyopaque, _: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
@@ -33279,7 +33279,7 @@ test "httpx SQL connection routes preserve settings and retire prepared resource
         fn local(_: *anyopaque) u64 {
             return 2;
         }
-        fn nodeUri(_: *anyopaque, a: std.mem.Allocator, node: u64) !?[]u8 {
+        fn nodeUri(_: *anyopaque, a: std.mem.Allocator, node: u64, _: @import("table_router.zig").RouteBudget) !?[]u8 {
             try std.testing.expectEqual(@as(u64, 7), node);
             return try a.dupe(u8, "http://owner");
         }
@@ -33557,10 +33557,10 @@ test "subscription receipt RPC binds internal service, group and deadline before
         fn localStatus(_: *anyopaque, _: u64) @import("../raft/host.zig").HostedReplicaStatus {
             return .absent;
         }
-        fn leader(_: *anyopaque, group: u64) ?u64 {
+        fn leader(_: *anyopaque, group: u64, _: @import("table_router.zig").RouteBudget) ?u64 {
             return if (group == 9) 2 else null;
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64) !?[]u8 {
+        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64, _: @import("table_router.zig").RouteBudget) !?[]u8 {
             if (node != 2) return null;
             return try alloc.dupe(u8, "http://remote");
         }

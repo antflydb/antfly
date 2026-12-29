@@ -7245,7 +7245,7 @@ fn consumerTests() type {
                     return .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
@@ -7253,11 +7253,11 @@ fn consumerTests() type {
                     return try alloc.dupe(u64, &.{ 1, 2, 3 });
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) raft_host.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: table_router.RouteBudget) raft_host.HostedReplicaStatus {
                     return if (node_id >= 1 and node_id <= 3) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     return try std.fmt.allocPrint(alloc, "http://node-{d}", .{node_id});
                 }
             };
@@ -7435,7 +7435,7 @@ fn consumerTests() type {
                 return .absent;
             }
 
-            fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+            fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                 return 1;
             }
 
@@ -7443,11 +7443,11 @@ fn consumerTests() type {
                 return try alloc.dupe(u64, &.{ 1, 2, 3 });
             }
 
-            fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) raft_host.HostedReplicaStatus {
+            fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: table_router.RouteBudget) raft_host.HostedReplicaStatus {
                 return if (node_id >= 1 and node_id <= 3) .active else .absent;
             }
 
-            fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+            fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                 return try std.fmt.allocPrint(alloc, "http://node-{d}", .{node_id});
             }
         };
@@ -7875,7 +7875,7 @@ fn consumerTests() type {
                     return .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
@@ -7885,11 +7885,11 @@ fn consumerTests() type {
                     return try alloc.dupe(u64, &.{ 1, 2, 3 });
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) raft_host.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: table_router.RouteBudget) raft_host.HostedReplicaStatus {
                     return if (node_id >= 1 and node_id <= 3) .active else .absent;
                 }
 
-                fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.fail_node_uri == node_id) return error.TestCandidateRouteFailure;
                     return try std.fmt.allocPrint(alloc, "http://node-{d}", .{node_id});
@@ -7985,7 +7985,7 @@ fn consumerTests() type {
                     return .active;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 99;
                 }
 
@@ -7993,11 +7993,11 @@ fn consumerTests() type {
                     return try alloc.dupe(u64, &.{ 99, 2 });
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) raft_host.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: table_router.RouteBudget) raft_host.HostedReplicaStatus {
                     return if (node_id == 2) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     return try std.fmt.allocPrint(alloc, "http://node-{d}", .{node_id});
                 }
             };

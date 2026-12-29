@@ -457,7 +457,7 @@ test "hosted catalog routes retained credentials to their data gateway without a
     const Fixture = struct {
         calls: usize = 0,
 
-        fn nodeUri(ptr: *anyopaque, a: std.mem.Allocator, node: u64) !?[]u8 {
+        fn nodeUri(ptr: *anyopaque, a: std.mem.Allocator, node: u64, _: router.RouteBudget) !?[]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
             try std.testing.expectEqual(@as(u64, 4), node);

@@ -1570,6 +1570,7 @@ const RoutePinnedCatalog = struct {
         .restore_scope_for_group = restoreScopeForGroup,
         .restore_plan_for_group = restorePlanForGroup,
         .admin_snapshot = adminSnapshot,
+        .admin_snapshot_with_budget = adminSnapshotWithBudget,
         .free_admin_snapshot = freeAdminSnapshot,
         .routing_snapshot = routingSnapshot,
         .linearizable_routing_snapshot = linearizableRoutingSnapshot,
@@ -1608,6 +1609,10 @@ const RoutePinnedCatalog = struct {
     fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
         const self = cast(ptr);
         return try self.base.adminSnapshot();
+    }
+
+    fn adminSnapshotWithBudget(ptr: *anyopaque, budget: table_catalog.RoutingBudget) !metadata_api.AdminSnapshot {
+        return cast(ptr).base.adminSnapshotWithBudget(budget);
     }
 
     fn freeAdminSnapshot(ptr: *anyopaque, snapshot: *metadata_api.AdminSnapshot) void {
@@ -8126,8 +8131,9 @@ pub const HostedProvisionedTableReadSource = struct {
         consistency: raft_mod.ReadConsistency,
         initial_route: table_router.GroupRoute,
     ) !?LookupResponse {
-        const nodes = (try self.router.withBudget(.fromRequest(opts)).groupNodeIds(alloc, group_id)) orelse blk: {
-            var snapshot = try self.catalog.adminSnapshot();
+        const router = self.router.withBudget(.fromRequest(opts));
+        const nodes = (try router.groupNodeIds(alloc, group_id)) orelse blk: {
+            var snapshot = try self.catalog.adminSnapshotWithBudget(table_router.catalogBudget(self.catalog, router.budget));
             defer self.catalog.freeAdminSnapshot(&snapshot);
             const placements = try metadata_admin.listGroupPlacement(alloc, &snapshot, group_id);
             defer metadata_admin.freePlacementRefs(alloc, placements);
@@ -8148,6 +8154,7 @@ pub const HostedProvisionedTableReadSource = struct {
         };
 
         for (nodes) |node_id| {
+            try router.budget.check();
             if (node_id == local_node_id) {
                 if (tried_local or self.router.localStatus(group_id) != .active) continue;
                 // A remote leader failure can leave the ingress voter next
@@ -8175,10 +8182,10 @@ pub const HostedProvisionedTableReadSource = struct {
                 continue;
             }
             if (node_id == tried_remote_node_id) continue;
-            if (self.router.nodeStatus(node_id, group_id)) |status| {
+            if (router.nodeStatus(node_id, group_id)) |status| {
                 if (status != .active) continue;
             }
-            const base_uri = (try self.router.withBudget(.fromRequest(opts)).nodeBaseUriForGroup(alloc, group_id, node_id)) orelse continue;
+            const base_uri = (try router.nodeBaseUriForGroup(alloc, group_id, node_id)) orelse continue;
             defer alloc.free(base_uri);
             const forwarded = try self.destinationLookupOptions(opts, true);
             if (lookupRemote(self.internalExecutor(), alloc, base_uri, group_id, table_name, key, forwarded, consistency)) |result| {
@@ -8194,6 +8201,7 @@ pub const HostedProvisionedTableReadSource = struct {
                 else => return err,
             }
         }
+        try router.budget.check();
         // Exhausting replicas is not a ReadIndex absence proof. An unmarked
         // HTTP miss or a failed endpoint can occur while a published owner is
         // still converging. Keep that uncertainty on the availability path so
@@ -20167,6 +20175,7 @@ fn consumerTests() type {
                 captured_only: bool = false,
                 projection_error: ?anyerror = null,
                 cancel_on_discovery: ?*std.atomic.Value(bool) = null,
+                remote_leader_healthy: bool = false,
                 fn work(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?table_router.GroupRoute {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.cancel_on_discovery) |signal| signal.store(true, .release);
@@ -20204,7 +20213,7 @@ fn consumerTests() type {
                 fn localNodeId(_: *anyopaque) u64 {
                     return 1;
                 }
-                fn leader(ptr: *anyopaque, _: u64) ?u64 {
+                fn leader(ptr: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     return if (self.remote) 2 else 1;
                 }
@@ -20213,7 +20222,7 @@ fn consumerTests() type {
                     if (self.captured_only) return .absent;
                     return .active;
                 }
-                fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (!self.remote) return error.UnexpectedReplicaRead;
                     return try alloc.dupe(u8, "http://worker");
@@ -20429,6 +20438,60 @@ fn consumerTests() type {
                 }
                 fixture.cancel_on_discovery = null;
                 try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+                // A router without compact placement hints must keep the
+                // capture's deadline and caller cancellation on the catalog
+                // read, both before dispatch and after losing the leader.
+                const Placement = struct {
+                    fn status(ptr: *anyopaque, node: u64, _: u64, budget: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
+                        const source: *Fixture = @ptrCast(@alignCast(ptr));
+                        if (node == 2 and source.remote_leader_healthy) return .active;
+                        if (node == 3) {
+                            source.cancel_on_discovery.?.store(true, .release);
+                            std.debug.assert(budget.routing().cancellation.isCancelled());
+                        }
+                        return .absent;
+                    }
+                    fn read(ptr: *anyopaque, budget: table_catalog.RoutingBudget) !metadata_api.AdminSnapshot {
+                        const source: *Fixture = @ptrCast(@alignCast(ptr));
+                        const request_cancel = source.cancel_on_discovery.?;
+                        try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64) - 1), budget.deadline_ns);
+                        request_cancel.store(true, .release);
+                        try std.testing.expect(budget.cancellation.isCancelled());
+                        return error.Cancelled;
+                    }
+                };
+                var placement_catalog = catalog.vtable.*;
+                placement_catalog.admin_snapshot_with_budget = Placement.read;
+                coordinator.catalog.vtable = &placement_catalog;
+                routing.prefer_projection_worker = false;
+                routing.group_node_ids = null;
+                var bounded_cut = cut;
+                bounded_cut.admission_deadline_ns = std.math.maxInt(u64) - 1;
+                options.execution_deadline_ns = std.math.maxInt(u64);
+                fixture.cancel_on_discovery = &request_signal;
+                for ([_]bool{ false, true }) |has_leader| {
+                    request_signal.store(false, .release);
+                    fixture.reads = 0;
+                    routing.group_leader_node_id = if (has_leader) Fixture.leader else null;
+                    try std.testing.expectError(error.Cancelled, coordinator.source().lookupCapturedGroup(a, bounded_cut, "rows", "", options, .read_index));
+                    try std.testing.expectEqual(@as(usize, @intFromBool(has_leader)), fixture.reads);
+                    try std.testing.expect(request_signal.load(.acquire));
+                }
+                // Health probes return a status, not an error. Cancellation
+                // on the last probe must survive both discovery paths.
+                routing.group_node_ids = Fixture.groupNodeIds;
+                routing.node_status = Placement.status;
+                for ([_]bool{ false, true }) |after_failure| {
+                    request_signal.store(false, .release);
+                    fixture.reads = 0;
+                    fixture.remote_leader_healthy = after_failure;
+                    routing.group_leader_node_id = if (after_failure) Fixture.leader else null;
+                    try std.testing.expectError(error.Cancelled, coordinator.source().lookupCapturedGroup(a, bounded_cut, "rows", "", options, .read_index));
+                    try std.testing.expectEqual(@as(usize, @intFromBool(after_failure)), fixture.reads);
+                    try std.testing.expect(request_signal.load(.acquire));
+                }
+                fixture.remote_leader_healthy = false;
+                fixture.cancel_on_discovery = null;
                 fixture.status = 404;
                 fixture.captured_only = false;
             }
@@ -20772,15 +20835,15 @@ fn consumerTests() type {
                     return .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 2;
                 }
 
-                fn nodeStatus(_: *anyopaque, _: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, _: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return .active;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, allocator: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, allocator: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return try allocator.dupe(u8, "http://remote.test");
                 }
             };
@@ -21226,15 +21289,15 @@ fn consumerTests() type {
                     return .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 2;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return if (node_id == 2) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, alloc_inner: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, alloc_inner: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     if (node_id != 2) return null;
                     return try alloc_inner.dupe(u8, "http://remote.test");
                 }
@@ -21505,15 +21568,15 @@ fn consumerTests() type {
                     return .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 2;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return if (node_id == 2) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, alloc_inner: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, alloc_inner: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     if (node_id != 2) return null;
                     return try alloc_inner.dupe(u8, "http://remote.test");
                 }
@@ -22934,7 +22997,7 @@ fn consumerTests() type {
                 fn groupNodeIds(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: table_router.RouteBudget) ![]u64 {
                     return alloc.alloc(u64, 0);
                 }
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return error.UnexpectedHttpRequest;
                 }
                 fn adminSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
@@ -25435,14 +25498,14 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     return if (self.remote) .absent else .active;
                 }
-                fn leader(raw: *anyopaque, _: u64) ?u64 {
+                fn leader(raw: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     return if (self.remote) 2 else 1;
                 }
-                fn nodeStatus(_: *anyopaque, _: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, _: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return .active;
                 }
-                fn uri(_: *anyopaque, a: std.mem.Allocator, _: u64) !?[]u8 {
+                fn uri(_: *anyopaque, a: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return try a.dupe(u8, "http://remote.test");
                 }
                 fn search(raw: *anyopaque, a: std.mem.Allocator, _: u64, _: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?db_mod.types.SearchResult {
@@ -26199,15 +26262,15 @@ fn consumerTests() type {
                     return .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7 or group_id == 8) 2 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return if (node_id == 2 and (group_id == 7 or group_id == 8)) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, inner_alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, inner_alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     if (node_id != 2) return null;
                     return try inner_alloc.dupe(u8, "http://remote.test");
                 }
@@ -29992,7 +30055,7 @@ fn consumerTests() type {
                 fn localStatus(_: *anyopaque, _: u64) raft_mod.HostedReplicaStatus {
                     return .absent;
                 }
-                fn nodeUri(_: *anyopaque, allocator: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeUri(_: *anyopaque, allocator: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return try allocator.dupe(u8, "http://peer.test");
                 }
                 fn routes(ptr: *anyopaque, allocator: std.mem.Allocator, ids: []const u64, _: table_router.RoutePolicy, _: table_router.RouteBudget) !?[]table_router.GroupRoute {
@@ -31381,15 +31444,15 @@ fn implementationTests() type {
                     return .active;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
-                fn nodeStatus(_: *anyopaque, _: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, _: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -34421,15 +34484,15 @@ fn implementationTests() type {
                     return .active;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
-                fn nodeStatus(_: *anyopaque, _: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, _: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -34745,16 +34808,16 @@ fn implementationTests() type {
                     return .active;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7) 2 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     if (group_id == 7 and node_id == 2) return .active;
                     return .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     if (node_id != 2) return null;
                     return try alloc.dupe(u8, "http://remote.test");
                 }
@@ -34889,15 +34952,15 @@ fn implementationTests() type {
                     return .active;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
-                fn nodeStatus(_: *anyopaque, _: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, _: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -35035,15 +35098,15 @@ fn implementationTests() type {
                     return .active;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
-                fn nodeStatus(_: *anyopaque, _: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, _: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -35173,16 +35236,16 @@ fn implementationTests() type {
                     return if (group_id == 7) .active else .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7) 1 else 2;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     if (group_id == 8 and node_id == 2) return .active;
                     return .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, alloc_inner: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, alloc_inner: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     if (node_id != 2) return null;
                     return try alloc_inner.dupe(u8, "http://remote.test");
                 }
@@ -35391,15 +35454,15 @@ fn implementationTests() type {
                     return .active;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
-                fn nodeStatus(_: *anyopaque, _: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, _: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -35639,15 +35702,15 @@ fn implementationTests() type {
                     return .active;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
-                fn nodeStatus(_: *anyopaque, _: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, _: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -37442,15 +37505,15 @@ fn implementationTests() type {
                     return .active;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
-                fn nodeStatus(_: *anyopaque, _: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, _: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -37708,15 +37771,15 @@ fn implementationTests() type {
                     return .active;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
-                fn nodeStatus(_: *anyopaque, _: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, _: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -38154,15 +38217,15 @@ fn implementationTests() type {
                     return .active;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
-                fn nodeStatus(_: *anyopaque, _: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, _: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -38478,15 +38541,15 @@ fn implementationTests() type {
                     return .active;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
-                fn nodeStatus(_: *anyopaque, _: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, _: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -38866,15 +38929,15 @@ fn implementationTests() type {
                     return .active;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
                     return 1;
                 }
 
-                fn nodeStatus(_: *anyopaque, _: u64, _: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, _: u64, _: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -39303,7 +39366,7 @@ test "SQL relation lifetime snapshot cohorts retain native routes Boot authority
         fn status(_: *anyopaque, _: u64) raft_mod.HostedReplicaStatus {
             @panic("native cohort must never ask Raft replica status");
         }
-        fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64) anyerror!?[]u8 {
+        fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) anyerror!?[]u8 {
             return error.UnexpectedNodeOnlyRoute;
         }
         fn router(fixture: *@This()) table_router.HostedGroupRouter {

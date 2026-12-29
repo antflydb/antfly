@@ -283,12 +283,12 @@ const Control = struct {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return if (node(ptr) == group or (self.colocated and group == 163)) .active else .absent;
         }
-        fn preferred(ptr: *anyopaque, group: u64) ?u64 {
+        fn preferred(ptr: *anyopaque, group: u64, _: antfly.public_api.table_router.RouteBudget) ?u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.colocated and group == 163) return self.group;
             return if (group == 162 or group == 163) group else null;
         }
-        fn base(ptr: *anyopaque, alloc: std.mem.Allocator, dest: u64) !?[]u8 {
+        fn base(ptr: *anyopaque, alloc: std.mem.Allocator, dest: u64, _: antfly.public_api.table_router.RouteBudget) !?[]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (dest == self.group and !self.colocated) return null;
             return if (self.endpoint) |uri| try alloc.dupe(u8, uri) else null;

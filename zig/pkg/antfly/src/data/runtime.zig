@@ -23664,7 +23664,6 @@ pub const DataServer = struct {
                 .group_leader_node_id = dataReadRouterGroupLeaderNodeId,
                 .node_status = dataReadRouterNodeStatus,
                 .node_base_uri = dataReadRouterNodeBaseUri,
-                .node_base_uri_controlled = dataReadRouterNodeBaseUriControlled,
                 .node_base_uri_for_group = dataReadRouterNodeBaseUriForGroup,
                 .group_node_ids = dataReadRouterGroupNodeIds,
                 .resolve_group_routes = dataReadRouterResolveGroupRoutes,
@@ -24676,7 +24675,7 @@ pub const DataServer = struct {
             const host = self.server.quepaxa_shards orelse return false;
             return host.route(group_id) == .mounted;
         }
-        fn leader(ptr: *anyopaque, group_id: u64) ?u64 {
+        fn leader(ptr: *anyopaque, group_id: u64, _: antfly.public_api.table_router.RouteBudget) ?u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.server.data_raft) |raft| {
                 if (raft.host.http_host.host.raftStatus(group_id) != null)
@@ -24688,11 +24687,11 @@ pub const DataServer = struct {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.peers.readingNodes(alloc, group_id);
         }
-        fn status(ptr: *anyopaque, node_id: u64, group_id: u64) antfly.raft.host.HostedReplicaStatus {
+        fn status(ptr: *anyopaque, node_id: u64, group_id: u64, _: antfly.public_api.table_router.RouteBudget) antfly.raft.host.HostedReplicaStatus {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return if (self.peers.readable(group_id, node_id)) .active else .absent;
         }
-        fn uri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+        fn uri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: antfly.public_api.table_router.RouteBudget) !?[]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.peers.nodeUri(alloc, node_id);
         }
@@ -24767,7 +24766,7 @@ pub const DataServer = struct {
             defer peers.release();
             return peers.readingNodes(alloc, group_id);
         }
-        var snapshot = try self.read_source.catalog.adminSnapshot();
+        var snapshot = try self.read_source.catalog.adminSnapshotWithBudget(antfly.public_api.table_router.catalogBudget(self.read_source.catalog, budget));
         defer self.read_source.catalog.freeAdminSnapshot(&snapshot);
         var nodes: std.ArrayListUnmanaged(u64) = .empty;
         errdefer nodes.deinit(alloc);
@@ -24795,7 +24794,7 @@ pub const DataServer = struct {
         return raft.host.http_host.host.status(group_id);
     }
 
-    fn dataReadRouterGroupLeaderNodeId(ptr: *anyopaque, group_id: u64) ?u64 {
+    fn dataReadRouterGroupLeaderNodeId(ptr: *anyopaque, group_id: u64, budget: antfly.public_api.table_router.RouteBudget) ?u64 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const raft = self.data_raft orelse return null;
         // A host that owns this group has the freshest leader observation.
@@ -24807,11 +24806,11 @@ pub const DataServer = struct {
             return raft.host.http_host.host.leaderId(group_id);
 
         if (self.remote_metadata) |metadata| {
-            const peers = metadata.acquireControlReadGeneration(.{}) catch return null;
+            const peers = metadata.acquireControlReadGeneration(budget) catch return null;
             defer peers.release();
             return (peers.groups.get(group_id) orelse return null).leader;
         }
-        var snapshot = self.read_source.catalog.adminSnapshot() catch return null;
+        var snapshot = self.read_source.catalog.adminSnapshotWithBudget(antfly.public_api.table_router.catalogBudget(self.read_source.catalog, budget)) catch return null;
         defer self.read_source.catalog.freeAdminSnapshot(&snapshot);
         const status = findMergedSnapshotGroupStatus(snapshot.merged_group_statuses, group_id) orelse return null;
         if (!status.leader_known or status.leader_store_id == 0) return null;
@@ -24820,23 +24819,19 @@ pub const DataServer = struct {
         return store.node_id;
     }
 
-    fn dataReadRouterNodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64) antfly.raft.host.HostedReplicaStatus {
+    fn dataReadRouterNodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, budget: antfly.public_api.table_router.RouteBudget) antfly.raft.host.HostedReplicaStatus {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (node_id == dataReadRouterLocalNodeId(ptr)) return dataReadRouterLocalStatus(ptr, group_id);
         if (self.remote_metadata) |metadata| {
-            const peers = metadata.acquireControlReadGeneration(.{}) catch return .absent;
+            const peers = metadata.acquireControlReadGeneration(budget) catch return .absent;
             defer peers.release();
             return if (peers.readable(group_id, node_id) and peers.nodes.contains(node_id)) .active else .absent;
         }
         var router = @import("../api/table_router.zig").CatalogBackedGroupRouter.init(self.read_source.catalog, dataReadRouterLocalNodeId(ptr));
-        return router.router().nodeStatus(node_id, group_id) orelse .absent;
+        return router.router().withBudget(budget).nodeStatus(node_id, group_id) orelse .absent;
     }
 
-    fn dataReadRouterNodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
-        return dataReadRouterNodeBaseUriControlled(ptr, alloc, node_id, .{});
-    }
-
-    fn dataReadRouterNodeBaseUriControlled(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, budget: antfly.public_api.table_router.RouteBudget) !?[]u8 {
+    fn dataReadRouterNodeBaseUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, budget: antfly.public_api.table_router.RouteBudget) !?[]u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.remote_metadata) |metadata| {
             const peers = try metadata.acquireControlReadGeneration(budget);
@@ -24850,9 +24845,7 @@ pub const DataServer = struct {
             return fresh.nodeUri(alloc, node_id);
         }
         const catalog = self.read_source.catalog;
-        var limits = catalog.budget(catalog.deadlineFrom(budget.clock));
-        limits.cancellation = budget.cancellation orelse budget.clock.cancellation;
-        var snapshot = try catalog.adminSnapshotWithBudget(limits);
+        var snapshot = try catalog.adminSnapshotWithBudget(antfly.public_api.table_router.catalogBudget(catalog, budget));
         defer self.read_source.catalog.freeAdminSnapshot(&snapshot);
         const store = findSnapshotStoreByNodeId(snapshot.stores, node_id) orelse return null;
         if (!store.live or !std.mem.eql(u8, store.health_class, "healthy") or store.api_url.len == 0)
@@ -24868,7 +24861,7 @@ pub const DataServer = struct {
             if (!peers.readable(group_id, node_id)) return null;
             return peers.nodeUri(alloc, node_id);
         }
-        var snapshot = try self.read_source.catalog.adminSnapshot();
+        var snapshot = try self.read_source.catalog.adminSnapshotWithBudget(antfly.public_api.table_router.catalogBudget(self.read_source.catalog, budget));
         defer self.read_source.catalog.freeAdminSnapshot(&snapshot);
         var readable_placement = false;
         for (snapshot.placement_intents) |intent| {
@@ -53022,20 +53015,28 @@ const RemoteMetadataSource = struct {
         return if (self.control_read_generation) |peers| peers.retain() else null;
     }
 
+    /// The HTTP request borrows the caller's cancellation until the
+    /// synchronous discovery completes. Use the metadata client's clock
+    /// for both the translated caller deadline and the local upper bound.
+    fn discoveryBudget(self: *RemoteMetadataSource, caller: antfly.public_api.table_router.RouteBudget, cancellation: *antfly.common.http.http_common.RequestCancellation) !antfly.metadata_http_client.RequestBudget {
+        try caller.check();
+        const source = caller.routing();
+        const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.io);
+        cancellation.* = .fromToken(source.cancellation);
+        return .{
+            .deadline_ns = @min(clock.deadlineFrom(source) orelse std.math.maxInt(u64), self.awakeNs() +| remote_metadata_snapshot_timeout_ns),
+            .io = self.io,
+            .cancellation = if (source.cancellation.ptr != null) cancellation else null,
+        };
+    }
+
     fn acquireControlReadGeneration(self: *RemoteMetadataSource, caller: antfly.public_api.table_router.RouteBudget) !*ControlReadGeneration {
         return self.acquireControlReadGenerationMode(caller, false);
     }
 
     fn acquireControlReadGenerationMode(self: *RemoteMetadataSource, caller: antfly.public_api.table_router.RouteBudget, strict_peers: bool) !*ControlReadGeneration {
-        try caller.check();
-        const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.io);
-        const deadline_ns = @min(clock.deadlineFrom(caller.clock) orelse std.math.maxInt(u64), self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
-        var cancellation = if (caller.cancellation) |token| antfly.common.http.http_common.RequestCancellation.fromToken(token) else antfly.common.http.http_common.RequestCancellation{};
-        const budget: antfly.metadata_http_client.RequestBudget = .{
-            .deadline_ns = deadline_ns,
-            .io = self.io,
-            .cancellation = if (caller.cancellation != null) &cancellation else null,
-        };
+        var cancellation: antfly.common.http.http_common.RequestCancellation = undefined;
+        const budget = try self.discoveryBudget(caller, &cancellation);
         if (try self.cachedControlReadGeneration(budget)) |peers| return peers;
         try self.lockWithBudget(&self.control_read_refresh_mutex, budget);
         defer self.control_read_refresh_mutex.unlock();
@@ -53051,15 +53052,8 @@ const RemoteMetadataSource = struct {
     }
 
     fn refreshControlReadGenerationAfterMissMode(self: *RemoteMetadataSource, observed: *ControlReadGeneration, caller: antfly.public_api.table_router.RouteBudget, strict_peers: bool) !*ControlReadGeneration {
-        try caller.check();
-        const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.io);
-        const deadline_ns = @min(clock.deadlineFrom(caller.clock) orelse std.math.maxInt(u64), self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
-        var cancellation = if (caller.cancellation) |token| antfly.common.http.http_common.RequestCancellation.fromToken(token) else antfly.common.http.http_common.RequestCancellation{};
-        const budget: antfly.metadata_http_client.RequestBudget = .{
-            .deadline_ns = deadline_ns,
-            .io = self.io,
-            .cancellation = if (caller.cancellation != null) &cancellation else null,
-        };
+        var cancellation: antfly.common.http.http_common.RequestCancellation = undefined;
+        const budget = try self.discoveryBudget(caller, &cancellation);
         try self.lockWithBudget(&self.control_read_refresh_mutex, budget);
         defer self.control_read_refresh_mutex.unlock();
         try self.lockWithBudget(&self.cache_mutex, budget);
@@ -53124,11 +53118,8 @@ const RemoteMetadataSource = struct {
 
     fn remoteAcquireJoinPlanning(ptr: *anyopaque, caller: antfly.public_api.table_router.RouteBudget) !?*antfly.public_api.join_planning.Generation {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        try caller.check();
-        const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.io);
-        const deadline_ns = @min(clock.deadlineFrom(caller.clock) orelse std.math.maxInt(u64), self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
-        var cancellation = if (caller.cancellation) |token| antfly.common.http.http_common.RequestCancellation.fromToken(token) else antfly.common.http.http_common.RequestCancellation{};
-        const budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = deadline_ns, .io = self.io, .cancellation = if (caller.cancellation != null) &cancellation else null };
+        var cancellation: antfly.common.http.http_common.RequestCancellation = undefined;
+        const budget = try self.discoveryBudget(caller, &cancellation);
         try self.lockWithBudget(&self.join_planning_refresh_mutex, budget);
         defer self.join_planning_refresh_mutex.unlock();
         while (true) {
@@ -53158,7 +53149,7 @@ const RemoteMetadataSource = struct {
                 break :reuse null;
             } else null;
             self.cache_mutex.unlock();
-            const next = reused orelse try antfly.public_api.join_planning.Generation.create(self.alloc, snapshot, .{ .clock = antfly.public_api.table_catalog.RoutingBudget.initIo(deadline_ns, self.io), .cancellation = caller.cancellation });
+            const next = reused orelse try antfly.public_api.join_planning.Generation.create(self.alloc, snapshot, .{ .clock = antfly.public_api.table_catalog.RoutingBudget.initIo(budget.deadline_ns, self.io), .cancellation = caller.routing().cancellation });
             errdefer next.release();
             try self.lockWithBudget(&self.cache_mutex, budget);
             const latest_routing = if (self.cached_routing_snapshot) |entry| antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(entry.snapshot) else null;
@@ -59248,7 +59239,7 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
             return self.statusAt(self.local_node_id, group_id);
         }
 
-        fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64) ?u64 {
+        fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64, _: antfly.public_api.table_router.RouteBudget) ?u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             for (self.servers, 0..) |*server, i| {
                 if (!self.isRunning(i)) continue;
@@ -59263,20 +59254,20 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
             return try candidate_alloc.dupe(u64, &.{ 1, 2, 3 });
         }
 
-        fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64) antfly.raft.HostedReplicaStatus {
+        fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, _: antfly.public_api.table_router.RouteBudget) antfly.raft.HostedReplicaStatus {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.statusAt(node_id, group_id);
         }
 
-        fn nodeBaseUri(ptr: *anyopaque, uri_alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+        fn nodeBaseUri(ptr: *anyopaque, uri_alloc: std.mem.Allocator, node_id: u64, _: antfly.public_api.table_router.RouteBudget) !?[]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (node_id == 0 or node_id > self.api_uris.len) return null;
             if (!self.isRunning(node_id - 1)) return null;
             return try uri_alloc.dupe(u8, self.api_uris[node_id - 1]);
         }
 
-        fn nodeBaseUriForGroup(ptr: *anyopaque, uri_alloc: std.mem.Allocator, _: u64, node_id: u64, _: antfly.public_api.table_router.RouteBudget) !?[]u8 {
-            return try nodeBaseUri(ptr, uri_alloc, node_id);
+        fn nodeBaseUriForGroup(ptr: *anyopaque, uri_alloc: std.mem.Allocator, _: u64, node_id: u64, budget: antfly.public_api.table_router.RouteBudget) !?[]u8 {
+            return try nodeBaseUri(ptr, uri_alloc, node_id, budget);
         }
 
         fn statusAt(self: *@This(), node_id: u64, group_id: u64) antfly.raft.HostedReplicaStatus {
@@ -73615,13 +73606,13 @@ fn consumerTests() type {
                             fn localStatus(_: *anyopaque, _: u64) antfly.raft.host.HostedReplicaStatus {
                                 return .absent;
                             }
-                            fn leader(_: *anyopaque, group: u64) ?u64 {
+                            fn leader(_: *anyopaque, group: u64, _: antfly.public_api.table_router.RouteBudget) ?u64 {
                                 return if (group == 601) 1 else null;
                             }
-                            fn status(_: *anyopaque, _: u64, _: u64) antfly.raft.host.HostedReplicaStatus {
+                            fn status(_: *anyopaque, _: u64, _: u64, _: antfly.public_api.table_router.RouteBudget) antfly.raft.host.HostedReplicaStatus {
                                 return .active;
                             }
-                            fn baseUri(ptr: *anyopaque, allocator: std.mem.Allocator, node: u64) !?[]u8 {
+                            fn baseUri(ptr: *anyopaque, allocator: std.mem.Allocator, node: u64, _: antfly.public_api.table_router.RouteBudget) !?[]u8 {
                                 if (node != 1) return null;
                                 return try allocator.dupe(u8, (@as(*@This(), @ptrCast(@alignCast(ptr)))).uri);
                             }
@@ -77765,6 +77756,14 @@ fn consumerTests() type {
                 .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&fake.canceled),
             }));
             try std.testing.expectEqual(@as(usize, 1), fake.calls);
+            fake.canceled.store(false, .release);
+            try std.testing.expectError(error.Cancelled, source.acquireControlReadGeneration(.{
+                .clock = .{
+                    .deadline_ns = platform_time.monotonicNs() + 250 * std.time.ns_per_ms,
+                    .cancellation = .fromAtomic(&fake.canceled),
+                },
+            }));
+            try std.testing.expectEqual(@as(usize, 2), fake.calls);
             try std.testing.expect(source.control_read_generation == null);
         }
 

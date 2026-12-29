@@ -35058,16 +35058,16 @@ const HostedStructuralReconcileTestRouter = struct {
         return if (self.active_group_id == group_id) .active else .absent;
     }
 
-    fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64) ?u64 {
+    fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
         return if (localStatus(ptr, group_id) == .active) 1 else null;
     }
 
-    fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+    fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
         if (node_id != 1) return .absent;
         return localStatus(ptr, group_id);
     }
 
-    fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+    fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
         return null;
     }
 };
@@ -41112,16 +41112,16 @@ fn consumerTests() type {
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 1 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     _ = node_id;
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -42633,15 +42633,15 @@ fn consumerTests() type {
                     return .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 2 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return if (node_id == 2 and group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, allocator: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, allocator: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     if (node_id != 2) return null;
                     return try allocator.dupe(u8, "http://data-node");
                 }
@@ -42871,15 +42871,15 @@ fn consumerTests() type {
                     return .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 2 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return if (node_id == 2 and group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, inner_alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, inner_alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     if (node_id != 2) return null;
                     return try inner_alloc.dupe(u8, "http://data-node.test");
                 }
@@ -65497,16 +65497,16 @@ fn implementationTests() type {
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 1 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     _ = node_id;
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -65719,17 +65719,17 @@ fn implementationTests() type {
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     if (scenario == .parked_documents) return 2;
                     return if (group_id == 7001) 1 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     if (scenario == .parked_documents) return if (node_id == 2) .active else .absent;
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, alloc_inner: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, alloc_inner: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     if (scenario == .parked_documents and node_id == 2) return try alloc_inner.dupe(u8, "http://remote");
                     return null;
                 }
@@ -66061,16 +66061,16 @@ fn implementationTests() type {
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 1 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     _ = node_id;
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };

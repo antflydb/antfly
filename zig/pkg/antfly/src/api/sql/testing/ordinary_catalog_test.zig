@@ -808,7 +808,7 @@ test "SQL catalog ordinary schema preparation refreshes an incomplete route cut 
         fn hosted(_: *anyopaque, _: u64) @import("../../../raft/host.zig").HostedReplicaStatus {
             return .absent;
         }
-        fn endpoint(_: *anyopaque, _: A, _: u64) !?[]u8 {
+        fn endpoint(_: *anyopaque, _: A, _: u64, _: local.api_routing_budget.RouteBudget) !?[]u8 {
             return error.UnexpectedScalarRoute;
         }
         // The first observation precedes a newly published owner's route
@@ -887,7 +887,7 @@ test "SQL catalog ordinary schema preparation waits for the complete route cut b
         fn status(_: *anyopaque, _: u64) @import("../../../raft/host.zig").HostedReplicaStatus {
             return .absent;
         }
-        fn endpoint(_: *anyopaque, _: A, _: u64) !?[]u8 {
+        fn endpoint(_: *anyopaque, _: A, _: u64, _: local.api_routing_budget.RouteBudget) !?[]u8 {
             return error.UnexpectedScalarRoute;
         }
         fn resolve(raw: *anyopaque, alloc: A, groups: []const u64, _: router.RoutePolicy, budget: router.RouteBudget) !?[]router.GroupRoute {

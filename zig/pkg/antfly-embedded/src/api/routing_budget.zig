@@ -123,6 +123,14 @@ pub const RouteBudget = struct {
         return .{ .clock = .{ .deadline_ns = if (timeout_ms) |ms| @import("antfly_platform").time.monotonicNs() +| @as(u64, ms) * std.time.ns_per_ms else null } };
     }
 
+    /// Retain the request cancellation when a local projection waits on
+    /// its own mutex using the caller's clock.
+    pub fn routing(self: RouteBudget) RoutingBudget {
+        var result = self.clock;
+        result.cancellation = self.cancellation orelse self.clock.cancellation;
+        return result;
+    }
+
     pub fn remainingTimeoutMs(self: RouteBudget) !?u32 {
         try self.check();
         const deadline = self.clock.deadline_ns orelse return null;
@@ -132,7 +140,7 @@ pub const RouteBudget = struct {
     }
 
     pub fn check(self: RouteBudget) !void {
-        if (self.cancellation) |token| if (token.isCancelled()) return error.Cancelled;
+        if (self.routing().cancellation.isCancelled()) return error.Cancelled;
         if (self.clock.deadline_ns) |deadline| if (self.clock.nowNs() >= deadline) return error.Timeout;
     }
 };

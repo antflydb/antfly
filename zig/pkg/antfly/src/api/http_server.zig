@@ -34704,10 +34704,10 @@ test "staged restore published metadata wins cancellation only after every owner
         fn localStatus(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
             return .active;
         }
-        fn leader(_: *anyopaque, _: u64) ?u64 {
+        fn leader(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
             return 1;
         }
-        fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+        fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
             return null;
         }
         fn execute(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, group: u64, request: owner_api.Request, context: api_operation.RequestContext) !owner_api.Response {
@@ -55835,7 +55835,7 @@ test "api http server enforces session adoption timeout when configured" {
             return .active;
         }
 
-        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
             return null;
         }
     };
@@ -56076,7 +56076,7 @@ test "api http server keeps session maintenance off public request paths" {
             return .active;
         }
 
-        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
             return null;
         }
     };
@@ -56172,7 +56172,7 @@ test "api http server can renew owned session leases via explicit maintenance ho
             return .active;
         }
 
-        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
             return null;
         }
     };
@@ -56317,7 +56317,7 @@ test "api http server keeps session maintenance off internal request paths" {
             return .active;
         }
 
-        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+        fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
             return null;
         }
     };
@@ -73869,10 +73869,10 @@ test "resolver curation HTTP remote owner calls retain deadlines and cancellatio
         fn localStatus(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
             return .absent;
         }
-        fn leader(_: *anyopaque, _: u64) ?u64 {
+        fn leader(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
             return 2;
         }
-        fn uri(_: *anyopaque, a: std.mem.Allocator, _: u64) !?[]u8 {
+        fn uri(_: *anyopaque, a: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
             return try a.dupe(u8, "http://owner:8080");
         }
         fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
@@ -74050,7 +74050,7 @@ test "resolver curation HTTP routing carries deadlines and in-flight cancellatio
         fn absent(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
             return .absent;
         }
-        fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+        fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
             return error.UnexpectedTransport;
         }
         fn routes(ptr: *anyopaque, _: std.mem.Allocator, _: []const u64, _: table_router.RoutePolicy, budget: table_router.RouteBudget) !?[]table_router.GroupRoute {
@@ -74996,7 +74996,7 @@ test "SQL pgwire native transaction proofs route to the original node after payl
         fn status(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
             return .absent;
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64) !?[]u8 {
+        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64, _: table_router.RouteBudget) !?[]u8 {
             try std.testing.expectEqual(@as(u64, 1), node);
             return try alloc.dupe(u8, "http://owner");
         }
@@ -75186,7 +75186,7 @@ test "SQL pgwire native session forwarding preserves completion admission at the
         fn status(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
             return .absent;
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64) !?[]u8 {
+        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64, _: table_router.RouteBudget) !?[]u8 {
             try std.testing.expectEqual(@as(u64, 1), node);
             return try alloc.dupe(u8, "http://owner");
         }
@@ -75808,7 +75808,7 @@ test "SQL pgwire native HTTP resources forward once with original authority and 
         fn local(_: *anyopaque) u64 {
             return 2;
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64) !?[]u8 {
+        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64, _: table_router.RouteBudget) !?[]u8 {
             if (node != 1) return null;
             return try alloc.dupe(u8, "http://issuer");
         }
@@ -76075,7 +76075,7 @@ test "SQL pgwire native shared resource routing checks persisted ownership" {
         fn local(_: *anyopaque) u64 {
             return 2;
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64) !?[]u8 {
+        fn uri(_: *anyopaque, alloc: std.mem.Allocator, node: u64, _: table_router.RouteBudget) !?[]u8 {
             try std.testing.expectEqual(@as(u64, 1), node);
             return try alloc.dupe(u8, "http://issuer");
         }
