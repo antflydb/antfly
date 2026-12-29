@@ -174,3 +174,29 @@ test "hints are short lived and scoped to file identity" {
     try std.testing.expect(hints.claim(2, 10, 2));
     try std.testing.expect(hints.claim(1, 10, 9 * std.time.ns_per_ms));
 }
+
+test "eight callers sharing a cold page emit one hint and retain all demand observations" {
+    const Group = struct {
+        hints: Hints = .{},
+        meter: Meter = .{},
+
+        fn issue(self: *@This()) void {
+            const elected = self.hints.claim(42, 17, std.time.ns_per_ms);
+            self.meter.add(.{ .blocks = 1, .hints = @intFromBool(elected), .hints_avoided = @intFromBool(!elected) });
+        }
+    };
+    var group: Group = .{};
+    {
+        var threads: [8]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads) |*thread| {
+            thread.* = try std.Thread.spawn(.{}, Group.issue, .{&group});
+            started += 1;
+        }
+    }
+    const sample = group.meter.take();
+    try std.testing.expectEqual(8, sample.blocks);
+    try std.testing.expectEqual(1, sample.hints);
+    try std.testing.expectEqual(7, sample.hints_avoided);
+}
