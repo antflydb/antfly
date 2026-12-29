@@ -10106,7 +10106,7 @@ __device__ __forceinline__ antfly_q4_0_centered_i8x4_pair antfly_pack_q4_0_low_h
     return packed;
 }
 
-// quant-kernel-codegen:begin Q4 Q8 packed-pair dot (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.q4_0_q8_1_pair_dot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 __device__ __forceinline__ float antfly_q4_0_q8_1_partial_mmvq2(
     const unsigned char* bp,
     float q8_d,
@@ -10128,7 +10128,7 @@ __device__ __forceinline__ float antfly_q4_0_q8_1_partial_mmvq2(
     sumi = __dp4a(packed1.high, q8_high1, sumi);
     return q4_d * q8_d * (float)sumi;
 }
-// quant-kernel-codegen:end Q4 Q8 packed-pair dot
+// tile-codegen:end quant_cuda.q4_0_q8_1_pair_dot family
 
 // tile-codegen:begin quant_cuda.quantize_q8_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 __device__ __forceinline__ void antfly_q8_1_store_block(unsigned char* bp, unsigned int lane, float x) {
