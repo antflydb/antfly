@@ -9725,7 +9725,14 @@ fn needsProjectionOwner(req: db_mod.types.SearchRequest) bool {
 // catalog fence and proves quorum and projection visibility on every read.
 fn preferProjectionOwner(router: table_router.HostedGroupRouter, alloc: std.mem.Allocator, group: u64, consistency: raft_mod.ReadConsistency, route: *table_router.GroupRoute) !void {
     if (consistency == .stale or route.* != .local) return;
-    if (try router.projectionWorkRoute(alloc, group)) |owner| route.* = owner;
+    // During schema reconciliation there may be no discoverable worker.
+    // Keep the selected replica and its normal read and visibility barriers.
+    // This is a read preference only. Publication still requires an owner.
+    const hint = router.projectionWorkRoute(alloc, group) catch |err| switch (err) {
+        error.GroupLeaderUnavailable => return router.budget.check(),
+        else => return err,
+    };
+    if (hint) |owner| route.* = owner;
 }
 
 fn resolveHostedShardRoutes(
@@ -20016,6 +20023,9 @@ fn consumerTests() type {
             try std.testing.expect(needsProjectionOwner(req));
             const Fixture = struct {
                 fn route(_: *anyopaque, alloc: std.mem.Allocator, group: u64, _: table_router.RouteBudget) !?table_router.GroupRoute {
+                    if (group == 9) return error.GroupLeaderUnavailable;
+                    if (group == 10) return error.Forbidden;
+                    if (group == 11) return error.Cancelled;
                     try std.testing.expectEqual(@as(u64, 7), group);
                     return .{ .remote = .{ .node_id = 2, .base_uri = try alloc.dupe(u8, "http://worker") } };
                 }
@@ -20028,6 +20038,15 @@ fn consumerTests() type {
             try preferProjectionOwner(router, alloc, 8, .stale, &route);
             try std.testing.expect(route == .local);
             try preferProjectionOwner(catalog.router(), alloc, 8, .read_index, &route);
+            try std.testing.expect(route == .local);
+            // A missing hint during owner re-enrollment does not invalidate
+            // the selected local replica. It must still prove visibility.
+            try preferProjectionOwner(router, alloc, 9, .read_index, &route);
+            try std.testing.expect(route == .local);
+            const expired = router.withBudget(.{ .clock = .init(0) });
+            try std.testing.expectError(error.Timeout, preferProjectionOwner(expired, alloc, 9, .read_index, &route));
+            try std.testing.expectError(error.Forbidden, preferProjectionOwner(router, alloc, 10, .read_index, &route));
+            try std.testing.expectError(error.Cancelled, preferProjectionOwner(router, alloc, 11, .read_index, &route));
             try std.testing.expect(route == .local);
             try preferProjectionOwner(router, alloc, 7, .read_index, &route);
             try preferProjectionOwner(router, alloc, 8, .read_index, &route);
