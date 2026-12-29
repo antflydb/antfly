@@ -242,7 +242,7 @@ fn canonical(a: A, value: V) !V {
     return switch (value) {
         .object => |object| object: {
             const names = try a.dupe([]const u8, object.keys());
-            std.mem.sort([]const u8, names, {}, struct {
+            std.mem.sortUnstable([]const u8, names, {}, struct {
                 fn lt(_: void, l: []const u8, r: []const u8) bool {
                     return std.mem.lessThan(u8, l, r);
                 }

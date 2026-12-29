@@ -146,7 +146,6 @@ pub const native_chat = @import("native_chat.zig");
 pub const native_compile = @import("native_compile.zig");
 pub const native_export = @import("native_export.zig");
 pub const native_quantize = @import("native_quantize.zig");
-pub const native_quant_kernel_codegen = @import("native_quant_kernel_codegen.zig");
 pub const kernel_jit_profile_output = @import("kernel_jit_profile_output.zig");
 pub const native_export_gguf = @import("native_export_gguf.zig");
 pub const gliner_boundary_export = @import("gliner_boundary_export.zig");
@@ -359,7 +358,7 @@ test {
     _ = native_export;
     _ = native_quantize;
     _ = kernel_jit_profile_output;
-    _ = native_quant_kernel_codegen;
+    _ = @import("native_quant_kernel_codegen.zig");
     // Evidence serialization and policy tests also run without a CUDA device.
     _ = cuda_microbench;
     _ = native_export_gguf;
