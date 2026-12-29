@@ -298,8 +298,17 @@ const VisibilityChunk = struct {
 
     /// Adds live ordinals created by `generation` and returns the number of live
     /// entries, whatever their generation.
-    fn addVisibleFromEncoded(raw: []const u8, chunk_id: u32, generation: ?u64, out: *roaring.RoaringBitmap) !u64 {
+    fn addVisibleFromEncoded(raw: []const u8, chunk_id: u32, next_ordinal: DocOrdinal, generation: ?u64, out: *roaring.RoaringBitmap) !u64 {
         const stats = try encodedStats(raw);
+        // encodedStats proves strict ordering. Verify the dense domain too:
+        // a shifted chunk can have the right live count but hide a real hit.
+        const first: u32 = if (chunk_id == 0) 1 else 0;
+        const end = @min(visibility_chunk_size, next_ordinal - chunk_id * visibility_chunk_size);
+        if (stats.entries != end - first or stats.entries == 0) return error.InvalidVisibilityChunk;
+        const entries = raw[visibility_chunk_header_len..];
+        if (std.mem.readInt(u16, entries[0..2], .big) != first or
+            std.mem.readInt(u16, entries[entries.len - visibility_chunk_entry_len ..][0..2], .big) != end - 1)
+            return error.InvalidVisibilityChunk;
         var pending: [256]DocOrdinal = undefined;
         var used: usize = 0;
         var pos: usize = visibility_chunk_header_len;
@@ -2009,10 +2018,12 @@ pub fn visibleDocSetFromVisibilityChunksAlloc(
     generation: ?u64,
     control: ExecutionControl,
 ) !?doc_set.ResolvedDocSet {
+    try control.check();
     var txn = try store.beginReadTxn();
     defer txn.abort();
     const summary = (try readVisibilitySummaryTxn(&txn)) orelse return null;
     const next_ordinal = try readNextOrdinalTxn(&txn);
+    if (summary.live_ordinals +| summary.tombstone_ordinals != next_ordinal - 1) return null;
 
     var visible = roaring.RoaringBitmap.init(alloc);
     errdefer visible.deinit();
@@ -2022,10 +2033,13 @@ pub fn visibleDocSetFromVisibilityChunksAlloc(
         const chunk_id: u32 = @intCast(chunk);
         const key = internal_keys.identityVisibilityChunkKey(chunk_id);
         const raw = txn.get(key[0..]) catch |err| switch (err) {
-            error.NotFound => continue,
+            error.NotFound => {
+                visible.deinit();
+                return null;
+            },
             else => return err,
         };
-        live += VisibilityChunk.addVisibleFromEncoded(raw, chunk_id, generation, &visible) catch |err| switch (err) {
+        live += VisibilityChunk.addVisibleFromEncoded(raw, chunk_id, next_ordinal, generation, &visible) catch |err| switch (err) {
             error.InvalidVisibilityChunk => {
                 visible.deinit();
                 return null;
@@ -2033,6 +2047,7 @@ pub fn visibleDocSetFromVisibilityChunksAlloc(
             else => return err,
         };
     };
+    try control.check();
     if (live != summary.live_ordinals) {
         visible.deinit();
         return null;
@@ -4352,6 +4367,21 @@ test "visible doc set from chunks matches the primary scan and rejects gaps" {
                 try std.testing.expectEqual(owned.containsOrdinal(ordinal), from_chunks.containsOrdinal(ordinal));
         } else try std.testing.expect(at < 14);
     }
+
+    try std.testing.expectError(error.Timeout, visibleDocSetFromVisibilityChunksAlloc(alloc, &store, null, .{ .deadline_ns = 0 }));
+    // Preserve the exact live/tombstone counts while shifting the final
+    // ordinal out of the allocated domain. Membership must fall back.
+    {
+        var damage = try store.beginWriteTxn();
+        errdefer damage.abort();
+        var shifted = (try readVisibilityChunkTxn(alloc, &damage, 0)).?;
+        defer shifted.deinit(alloc);
+        const last = shifted.entries.fetchRemove(visibilityChunkOffset(ordinal_d)).?;
+        try shifted.put(alloc, visibilityChunkOffset(ordinal_d + 1), last.value);
+        try writeVisibilityChunkTxn(alloc, &damage, 0, &shifted);
+        try damage.commit();
+    }
+    try std.testing.expect((try visibleDocSetFromVisibilityChunksAlloc(alloc, &store, null, .{})) == null);
 
     // A write after a lost chunk recreates it with only its own entry.
     {

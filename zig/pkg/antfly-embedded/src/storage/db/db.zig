@@ -99883,6 +99883,79 @@ test "db broad text search after deletions uses visibility chunks" {
     }
 }
 
+// Run with ANTFLY_SEARCH_FILTER_BENCH=1 and the antfly-query-capture-test
+// target, -Dtest-filter='search filter cost benchmark' -Doptimize=fast.
+test "search filter cost benchmark" {
+    if (platform.env.getenv("ANTFLY_SEARCH_FILTER_BENCH") == null) return error.SkipZigTest;
+    const a = std.heap.c_allocator;
+    var directory = try TestDirectory.init("search-filter-cost");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"body":{"type":"string","x-antfly-types":["text"]},"group_id":{"type":"number","x-antfly-types":["numeric"],"x-antfly-field":{"type":"numeric","sortable":true}}}}}}}
+    );
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    var rng = std.Random.DefaultPrng.init(1);
+    for (0..200) |batch_id| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var writes: [1000]types.BatchWrite = undefined;
+        for (&writes, 0..) |*write, i| {
+            const group = 1 + rng.random().uintLessThan(u32, 1600);
+            const word = if (rng.random().uintLessThan(u32, 20) == 0) "common" else if (rng.random().uintLessThan(u32, 1000) == 0) "rare" else "other";
+            write.* = .{
+                .key = try std.fmt.allocPrint(arena.allocator(), "doc:{d}", .{batch_id * writes.len + i}),
+                .value = try std.fmt.allocPrint(arena.allocator(), "{{\"body\":\"{s}\",\"group_id\":{d}}}", .{ word, group }),
+            };
+        }
+        try db.batch(.{ .writes = &writes, .sync_level = .full_index });
+    }
+    const bench = struct {
+        fn run(engine: *DB, word: []const u8, n: usize, rewrite: bool) !void {
+            const alloc = std.heap.c_allocator;
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(alloc);
+            try body.print(alloc, "{{\"limit\":10,\"full_text_search\":{{\"match\":\"{s}\",\"field\":\"body\"}}", .{word});
+            if (n > 0) {
+                try body.appendSlice(alloc, ",\"filter_query\":{\"disjuncts\":[");
+                for (1..n + 1) |id| {
+                    if (id != 1) try body.append(alloc, ',');
+                    try body.print(alloc, "{{\"field\":\"group_id\",\"min\":{d},\"max\":{d},\"inclusive_min\":true,\"inclusive_max\":true}}", .{ id, id });
+                }
+                try body.appendSlice(alloc, "]}");
+            }
+            try body.append(alloc, '}');
+            var samples: [5]u64 = undefined;
+            var hits: usize = 0;
+            for (0..samples.len + 1) |i| {
+                if (rewrite) try engine.batch(.{ .writes = &.{.{ .key = "doc:1", .value = if (i % 2 == 0) "{\"group_id\":1,\"body\":\"even\"}" else "{\"group_id\":1,\"body\":\"odd\"}" }}, .sync_level = .full_index });
+                const started = monotonicTimeNs();
+                var parsed = try @import("../../api/query_contract.zig").parsePublicQueryRequest(alloc, null, "items", body.items);
+                defer parsed.deinit(alloc);
+                var result = try engine.search(alloc, parsed.req);
+                defer result.deinit();
+                if (i != 0) samples[i - 1] = (monotonicTimeNs() - started) / std.time.ns_per_us;
+                hits = result.hits.len;
+                try std.testing.expect(hits > 0);
+            }
+            std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+            std.debug.print("FILTER_BENCH word={s} values={d} rewrite={} deleted={d} hits={d} median_us={d} sorted_us={any}\n", .{ word, n, rewrite, engine.core.identity_visibility.summary.?.tombstone_ordinals, hits, samples[2], samples });
+        }
+    };
+    for ([_]usize{ 1, 10, 40, 100 }) |n| try bench.run(&db, "common", n, false);
+    for (0..2) |i| {
+        if (i != 0) try db.batch(.{ .deletes = &.{"doc:5"}, .sync_level = .full_index });
+        try bench.run(&db, "common", 0, true);
+        try bench.run(&db, "rare", 0, true);
+    }
+    try bench.run(&db, "common", 40, false);
+}
+
 // Opt-in native benchmark: avoids rebuilding HTTP/runtime archives while
 // measuring the production visibility callback against real identity rows.
 // ANTFLY_TEXT_VISIBILITY_BENCH=1 zig build antfly-query-capture-test \
@@ -202570,22 +202643,40 @@ test "db text search filters by a list of numeric range values in one column sca
     , .{ if (i == 0) "{\"disjuncts\":[" else ",", group, group });
     try filter.appendSlice(scratch, "]}");
 
-    var scans: usize = 0;
-    query_filters.test_range_scans = &scans;
-    defer query_filters.test_range_scans = null;
-    var result = try db.search(a, .{
+    // Exercise the flat public disjunct syntax as well as storage-level
+    // numeric_range leaves. They must reach the same single column scan.
+    var public: std.ArrayList(u8) = .empty;
+    try public.appendSlice(scratch,
+        \\{"limit":200,"full_text_search":{"field":"body","match":"harbor"},"filter_query":{"disjuncts":[
+    );
+    for (groups, 0..) |group, i| {
+        if (i != 0) try public.append(scratch, ',');
+        try public.print(scratch,
+            \\{{"field":"group","min":{d},"max":{d},"inclusive_min":true,"inclusive_max":true}}
+        , .{ group, group });
+    }
+    try public.appendSlice(scratch, "]}}");
+    var parsed = try @import("../../api/query_contract.zig").parsePublicQueryRequest(a, null, "items", public.items);
+    defer parsed.deinit(a);
+    const internal: types.SearchRequest = .{
         .index_name = "ft",
         .limit = 200,
         .include_stored = false,
         .full_text = .{ .match = .{ .field = "body", .text = "harbor" } },
         .filter_query_json = filter.items,
-    });
-    defer result.deinit();
-    try std.testing.expectEqual(@as(usize, 1), scans);
-    try std.testing.expectEqual(@as(usize, 32), result.hits.len);
-    for (result.hits) |hit| {
-        const group = try std.fmt.parseInt(u32, hit.id["doc:".len..], 10) % 50;
-        try std.testing.expect(std.mem.indexOfScalar(u32, &groups, group) != null);
+    };
+    for ([_]types.SearchRequest{ internal, parsed.req }) |request| {
+        var scans: usize = 0;
+        query_filters.test_range_scans = &scans;
+        defer query_filters.test_range_scans = null;
+        var result = try db.search(a, request);
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), scans);
+        try std.testing.expectEqual(@as(usize, 32), result.hits.len);
+        for (result.hits) |hit| {
+            const group = try std.fmt.parseInt(u32, hit.id["doc:".len..], 10) % 50;
+            try std.testing.expect(std.mem.indexOfScalar(u32, &groups, group) != null);
+        }
     }
 }
 
