@@ -125,7 +125,9 @@ fn batchPool(node: *Node, transport: *Loopback, directory: []const u8, comptime 
         try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
         std.debug.print("production_metal_batch role={s} items={d} reverse={} pass={d} buffers={d} serial_buffers={d} parity=true leases_released=true\n", .{ @tagName(role), n, reverse, pass, work, serial_work });
     };
-    const limit = if (role == .decide) server.max_serial_family_batch_items else 8;
+    // Extraction requests above the 8-row physical cohort run as several
+    // cohorts; the request ceiling is the public parser's input limit.
+    const limit = if (role == .decide) server.max_serial_family_batch_items else (@import("../extractors/extraction_v2.zig").Limits{}).max_inputs;
     const oversized = try batch.batchBody(a, name, cases, limit + 1, false);
     defer a.free(oversized);
     try rejectBeforeDeviceWork(node, transport, oversized);

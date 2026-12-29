@@ -106,11 +106,19 @@ const Call = struct {
     request: []const u8,
     expected: []const u8,
     path: []const u8 = "/ai/v1/decisions",
+    /// Concurrent identical requests share a physical cohort, whose rows may
+    /// differ from the singleton's by reduction order within this tolerance.
+    tolerance: ?f64 = null,
 
     fn run(self: Call) anyerror!void {
         const actual = try responseAt(self.transport, self.path, self.request);
         defer std.testing.allocator.free(actual);
-        try std.testing.expectEqualStrings(self.expected, actual);
+        const tolerance = self.tolerance orelse return std.testing.expectEqualStrings(self.expected, actual);
+        var want = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, self.expected, .{});
+        defer want.deinit();
+        var got = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, actual, .{});
+        defer got.deinit();
+        try equalBatchValue(want.value, got.value, tolerance);
     }
 };
 
@@ -307,7 +315,7 @@ fn extractionSockets(directory: []const u8, schema_json: []const u8, text: []con
             future.await(io) catch {};
         };
         for (0..concurrency) |_| {
-            futures[started] = try io.concurrent(Call.run, .{Call{ .transport = transport, .request = body, .expected = expected, .path = "/ai/v1/extract" }});
+            futures[started] = try io.concurrent(Call.run, .{Call{ .transport = transport, .request = body, .expected = expected, .path = "/ai/v1/extract", .tolerance = 5e-4 }});
             started += 1;
         }
         var failure: ?anyerror = null;
@@ -481,7 +489,10 @@ fn batchPool(node: *Node, transport: *Loopback, directory: []const u8, cases: []
         }
     }
     // Explicit over-limit batches must fail before CUDA work and preserve leases.
-    const oversized = try batchBody(a, std.fs.path.basename(directory), cases, max_items + 1, false);
+    // Extraction requests above the 8-row physical cohort run as several
+    // cohorts; the request ceiling is the public parser's input limit.
+    const over_limit = if (decide) max_items + 1 else (@import("../extractors/extraction_v2.zig").Limits{}).max_inputs + 1;
+    const oversized = try batchBody(a, std.fs.path.basename(directory), cases, over_limit, false);
     defer a.free(oversized);
     const before = factory.getCudaRuntimeStats(handle.get().session).?;
     var rejected = try transport.request(.POST, "/ai/v1/extract", oversized);
