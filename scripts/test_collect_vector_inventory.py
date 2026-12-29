@@ -1423,6 +1423,10 @@ def test_leann_active_generation_is_authenticated(tmp_path, monkeypatch, replica
     monkeypatch.setattr(indexes, "_verify_index_file", overwrite_graph)
     with pytest.raises(ValueError, match="changed during verification"):
         active(poll=True)
+    with pytest.raises(ValueError, match="changed during verification"):
+        indexes.verify_leann_files(*args, replicated=replicated)
+    monkeypatch.setattr(indexes, "_verify_index_file", probe)
+    assert active() == graph
 
     def change_selection(*args):
         result = probe(*args)

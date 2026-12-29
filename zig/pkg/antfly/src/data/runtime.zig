@@ -12028,18 +12028,18 @@ pub const DataServer = struct {
         return observed.publication;
     }
 
-    // Only a verified admission supplies an expected namespace. An ordinary
+    // Only a verified admission supplies a retirement ticket. An ordinary
     // record lookup cannot certify that an absent publication is safe to retire.
     fn readColdInitialFkState(
         self: *DataServer,
         alloc: std.mem.Allocator,
         group_path: []const u8,
-        expected: ?@import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace,
+        ticket: ?@import("fk_retirement_worker.zig").Ticket,
     ) !?@import("antfly_local_sources").storage_db_relational_initial_child_publication.ColdRetirementState {
         if (comptime linked_storage) {
             const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-            if (expected) |namespace|
-                return try owner.inspectColdInitialChildRetirementAtPath(alloc, group_path, namespace);
+            if (ticket) |admitted|
+                return try owner.inspectColdInitialChildRetirementAtPath(alloc, group_path, admitted);
             const record = try owner.readColdInitialChildRetirementRecordAtPath(alloc, group_path) orelse return null;
             return .{ .publication = record };
         } else {
@@ -12047,22 +12047,19 @@ pub const DataServer = struct {
             const io = runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
             const path = try std.fs.path.join(alloc, &.{ group_path, "table-db" });
             defer alloc.free(path);
-            _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => return if (expected != null) .unprovisioned else null,
-                else => return err,
-            };
-            var db = try antfly.db.DB.open(alloc, path, .{
-                .backend_runtime = runtime,
-                .open_mode = .query_readonly,
-                .primary_only_readonly = true,
-                .start_index_workers = false,
-                .start_optional_runtimes = false,
-            });
+            const publication = @import("antfly_local_sources").storage_db_relational_initial_child_publication;
+            const TablePath = @import("../storage/replica_protection.zig").TablePath;
+            if (ticket) |admitted| try admitted.validate();
+            if (!try TablePath.coldDirectoryPresent(io, path, false))
+                return if (ticket != null) .unprovisioned else null;
+            var db = try antfly.db.DB.open(alloc, path, TablePath.coldOptions(antfly.db.OpenOptions, runtime, false));
             defer db.close();
-            if (expected) |namespace| {
+            if (ticket) |admitted| {
                 var txn = try db.core.store.beginReadTxn();
                 defer txn.abort();
-                return try @import("antfly_local_sources").storage_db_relational_initial_child_publication.inspectColdRetirement(&txn, namespace);
+                const observed = try publication.inspectColdRetirement(&txn, admitted.namespace());
+                if (observed == .publication) try admitted.requirePublication(observed.publication);
+                return observed;
             }
             const record = try db.readInitialChildPublicationRecord() orelse return null;
             return .{ .publication = record };
@@ -12078,11 +12075,9 @@ pub const DataServer = struct {
             const io = runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
             const path = try std.fs.path.join(alloc, &.{ group_path, "table-db" });
             defer alloc.free(path);
-            _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => return,
-                else => return err,
-            };
-            var db = try antfly.db.DB.open(alloc, path, .{ .backend_runtime = runtime, .open_mode = .writer, .start_index_workers = false, .start_optional_runtimes = false });
+            const TablePath = @import("../storage/replica_protection.zig").TablePath;
+            if (!try TablePath.coldDirectoryPresent(io, path, false)) return;
+            var db = try antfly.db.DB.open(alloc, path, TablePath.coldOptions(antfly.db.OpenOptions, runtime, true));
             defer db.close();
             try db.cancelColdInitialChildForRetirement(expected, cancel_revision);
         }
@@ -12140,11 +12135,7 @@ pub const DataServer = struct {
         // A voter can have durable admission but miss the provision entry.
         // Both engines require the same cold inspection of identity, schema,
         // rows and transaction state, repeated after the owner is quiesced.
-        const observed = try self.readColdInitialFkState(self.alloc, group_path, .{
-            .table_id = ticket.replica.child_table_id,
-            .shard_id = ticket.replica.group_id,
-            .range_id = ticket.replica.range_id,
-        }) orelse return error.InitialFkRetirementProofUnavailable;
+        const observed = try self.readColdInitialFkState(self.alloc, group_path, ticket) orelse return error.InitialFkRetirementProofUnavailable;
         return .{
             .replica = replica,
             .publication = if (observed == .publication) observed.publication else null,
@@ -12299,7 +12290,7 @@ pub const DataServer = struct {
                 return;
             };
             const table = visit.table orelse continue;
-            if (!self.mayScheduleGroupSource(visit.range.group_id)) continue;
+            if (!self.mayScheduleGroupSource(visit.range.group_id, .fromPersistence(table.sql_persistence))) continue;
             const job = try self.alloc.create(GroupSourceJob);
             errdefer self.alloc.destroy(job);
             const name = try self.alloc.dupe(u8, table.name);
@@ -12313,7 +12304,18 @@ pub const DataServer = struct {
         }
     }
 
-    fn mayScheduleGroupSource(self: *DataServer, group: u64) bool {
+    // This sweep has shard authority, never a SQL connection. Even discovering
+    // definitions on a TEMP table requires its session owner. An UNLOGGED
+    // table also has a native owner, but is not private to a connection.
+    fn groupSourceEligible(execution: @import("antfly_local_sources").metadata_catalog_route_contract.RouteExecution) bool {
+        return switch (execution) {
+            .replicated => true,
+            .native_local => |native| native.kind == .unlogged,
+        };
+    }
+
+    fn mayScheduleGroupSource(self: *DataServer, group: u64, execution: @import("antfly_local_sources").metadata_catalog_route_contract.RouteExecution) bool {
+        if (!groupSourceEligible(execution)) return false;
         if (self.quepaxa_shards) |host| switch (host.route(group)) {
             .mounted => return true,
             .unavailable => return false,
@@ -12425,6 +12427,9 @@ pub const DataServer = struct {
     }
 
     fn readGroupSource(job: *GroupSourceJob, a: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, key: []const u8, request: []const u8, consistency: antfly.raft.ReadConsistency) ![]const u8 {
+        // A fresh route can differ from the sweep's borrowed catalog. Check
+        // before choosing either a local read or an authenticated peer hop.
+        if (!groupSourceEligible(fence.route.execution)) return error.TopologyChanged;
         const server = job.server;
         const group_id = fence.route.group_id;
         const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&server.background_jobs_shutdown);
@@ -12481,6 +12486,7 @@ pub const DataServer = struct {
         const catalog = @import("../api/table_catalog.zig");
         const route = try catalog.routedGroupSnapshotUntil(a, job.server.write_source.catalog, job.table, logical, job.server.write_source.catalog.deadlineFrom(job.budget));
         const selected = route.route orelse return error.TopologyChanged;
+        if (!groupSourceEligible(selected.execution)) return error.TopologyChanged;
         var namespace: [24]u8 = undefined;
         std.mem.writeInt(u64, namespace[0..8], selected.identity_namespace.table_id, .big);
         std.mem.writeInt(u64, namespace[8..16], selected.identity_namespace.shard_id, .big);
@@ -13099,6 +13105,23 @@ pub const DataServer = struct {
             if (candidate.hidden) |hidden| {
                 try self.recoverHiddenNativeRelation(a, identity.metadata_group_id, boot, candidate, hidden, context);
                 continue;
+            }
+            if (entry.initialized) |before| {
+                if (boot.phase == .recovering and (entry.descriptor.kind == .temporary or boot.unclean_restart) and
+                    !std.mem.eql(u8, &before.binding.native_instance, &instance))
+                {
+                    const selection = try self.status_source.systemCatalog(a, .{ .setting_admin = true, .deadline_ns = context.deadline_ns, .deadline_io = context.deadline_io, .cancellation = context.cancellation }, .{ .sql_relation_boot_read = .{ .lost_native_work = .{ .entry = entry, .boot = boot } } });
+                    defer a.free(selection);
+                    var target = try std.json.parseFromSlice(@import("../metadata/sql/relation_lifecycle/boots.zig").LostNativeWork, a, selection, .{});
+                    defer target.deinit();
+                    if (target.value.settlement) |loss| {
+                        try loss.requireSubject(identity.metadata_group_id, boot, entry);
+                        _ = try self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = identity.metadata_group_id, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = instance, .command = .{ .settle_lost_native = loss } }, root, context);
+                        // Never advance the recovery cursor on a lost-work
+                        // archive. Namespace retirement or reset still owns it.
+                        return true;
+                    }
+                }
             }
             if (entry.descriptor.kind == .temporary) {
                 // Root's existing scoped namespace producer must irreversibly
@@ -14528,13 +14551,7 @@ pub const DataServer = struct {
             if (!raft.host.http_host.host.isLocalLeader(group) or status.hard.current_term != expected_term) return error.NotLeader;
             if (!dataRaftProtocolUsable(entry, expected_term, required)) {
                 if (preflight.activatable_version < required or preflight.conf_state_fingerprint != dataRaftConfStateFingerprint(status.conf_state)) return error.TableTopologyProtocolUpgradeRequired;
-                var accepted_barrier: ?u64 = null;
-                raft.host.http_host.proposeWithReceipt(group, barrier, &accepted_barrier) catch |err| {
-                    if (accepted_barrier == null) return err;
-                };
-                if (accepted_barrier == null) return error.RaftBatchWriteOutcomeUnknown;
-                entry.pending_version.store(required, .release);
-                entry.pending_term.store(expected_term, .release);
+                try proposeProtocolBarrierLocked(raft, group, entry, expected_term, required, barrier);
             }
             var accepted: ?u64 = null;
             raft.host.http_host.proposeWithReceipt(group, wire, &accepted) catch |err| {
@@ -14755,6 +14772,7 @@ pub const DataServer = struct {
         if (work) |authority| if (authority == .quepaxa) return error.NotLeader;
         if (self.data_raft == null) {
             if (work != null and work.? != .standalone) return error.NotLeader;
+            try self.requireArtifactJournalStandbys(req);
             const applied = try self.write_source.source().batchGroupLocal(alloc, group_id, table_name, req);
             if (applied == null) return error.StorageKernelOwnerUnavailable;
             return;
@@ -14833,6 +14851,55 @@ pub const DataServer = struct {
         return try self.durableDataRaftBatchProtocolVersion(group_id) >= protocol.batch_context_inherited_rows_protocol_version;
     }
 
+    fn contextStatementAudienceReady(ptr: *anyopaque, a: std.mem.Allocator, group_id: u64, owner: antfly.db.types.CancellationToken) anyerror!bool {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (comptime !linked_storage) return false;
+        const api = @import("../replication/hot_standby/replication_api.zig");
+        const protocol = @import("../common/data_raft_protocol.zig");
+        const format = api.context_statement_audience_reader;
+        try owner.check();
+        if (!self.artifactJournalStandbysSupport(format)) return false;
+        const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown, .borrowed_token = owner };
+        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => |mounted| return mounted.statementAudienceReady(group_id, cancellation.token()) catch |err| switch (err) {
+                error.ReadCapabilityUnavailable => false,
+                else => return err,
+            },
+            .unavailable => return false,
+            .raft => {},
+        };
+        const raft = self.data_raft orelse return self.standaloneContextReady(format);
+        const floor = protocol.batch_context_inherited_rows_protocol_version;
+        if (protocol.batch_protocol_version < floor or protocol.artifact_reader_protocol < protocol.statement_audience_protocol) return false;
+        // Unchanged subscriptions have no registration proposal to activate
+        // the batch floor. Check both decoders on this exact membership now.
+        // The intent proposal still has to establish its own durable barrier.
+        // Never wait on local apply from a storage callback.
+        const deadline = self.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s;
+        var term: u64 = undefined;
+        var plan = blk: {
+            if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+            defer self.data_raft_mutex.unlock();
+            const host = raft.host.http_host.host;
+            const status = host.raftStatus(group_id) orelse return error.GroupLeaderUnavailable;
+            if (!host.isLocalLeader(group_id)) return error.GroupLeaderUnavailable;
+            term = status.hard.current_term;
+            break :blk try self.dataRaftProtocolProbePlanLocked(a, raft, group_id, status.conf_state, host.cfg.local_node_id);
+        };
+        defer plan.deinit(a);
+        _ = self.probeArtifactReaders(a, plan, floor, protocol.statement_audience_protocol, deadline, &cancellation) catch |err| switch (err) {
+            error.TableTopologyProtocolUpgradeRequired => return false,
+            else => return err,
+        };
+        try cancellation.token().check();
+        if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+        defer self.data_raft_mutex.unlock();
+        const current = raft.host.http_host.host;
+        const status = current.raftStatus(group_id) orelse return error.GroupLeaderUnavailable;
+        try validateHistoryProposalAuthority(term, status.hard.current_term, plan.conf_state_fingerprint, dataRaftConfStateFingerprint(status.conf_state), current.isLocalLeader(group_id));
+        return true;
+    }
+
     fn contextGroups(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8) anyerror![]const u64 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const catalog = antfly.public_api.table_catalog;
@@ -14843,16 +14910,101 @@ pub const DataServer = struct {
         return a.dupe(u64, routes.group_ids);
     }
 
-    fn contextRouteForKey(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, key: []const u8) anyerror!antfly.metadata_api.CatalogRouteFence {
+    const ContextReadIdentity = struct {
+        owner_id: u64,
+        owner_epoch: u64,
+        table_id: u64,
+        table_epoch: u64,
+        table: []const u8,
+        metadata_group_id: u64,
+        incarnation: ?antfly.metadata_api.MetadataClusterIncarnation,
+
+        fn resolve(session: *const antfly.public_api.table_catalog.RoutingSession, request: anytype) !ContextReadIdentity {
+            const owner = (try session.groupFence(request.owner_group_id)) orelse return error.TopologyChanged;
+            const owner_index = session.table_indexes.get(request.owner_table) orelse return error.TopologyChanged;
+            const snapshot = session.snapshot.value;
+            if (snapshot.tables[owner_index].table_id != owner.table_id) return error.TopologyChanged;
+            const table_id = request.source_table_id orelse owner.table_id;
+            const index = session.table_id_indexes.get(table_id) orelse return error.ContextSourceTableUnavailable;
+            return .{
+                .owner_id = owner.table_id,
+                .owner_epoch = owner.topology_epoch,
+                .table_id = table_id,
+                .table_epoch = session.topology_epochs.get(table_id) orelse return error.TopologyChanged,
+                .table = snapshot.tables[index].name,
+                .metadata_group_id = snapshot.metadata_group_id,
+                .incarnation = snapshot.metadata_incarnation,
+            };
+        }
+
+        fn confirm(self: ContextReadIdentity, alloc: std.mem.Allocator, source: antfly.public_api.table_catalog.CatalogSource, request: anytype, budget: antfly.public_api.table_catalog.RoutingBudget) !void {
+            var current = try antfly.public_api.table_catalog.RoutingSession.initWithBudget(alloc, source, budget);
+            defer current.deinit();
+            const next = try resolve(&current, request);
+            // Unrelated catalog work can advance the global revision. Only
+            // the participating tables and their physical routes are pinned.
+            if (self.owner_id != next.owner_id or self.owner_epoch != next.owner_epoch or
+                self.table_id != next.table_id or self.table_epoch != next.table_epoch or
+                self.metadata_group_id != next.metadata_group_id or !std.meta.eql(self.incarnation, next.incarnation) or
+                !std.mem.eql(u8, self.table, next.table)) return error.TopologyChanged;
+            try budget.checkpoint();
+        }
+    };
+
+    fn contextGroupRead(ptr: *anyopaque, alloc: std.mem.Allocator, request: antfly.public_api.context_host.GroupRead) anyerror![]u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const signal: antfly.raft.transport.http_common.RequestCancellation = .{
+            .borrowed = &self.background_jobs_shutdown,
+            .borrowed_token = request.cancellation,
+        };
+        const source = self.read_source.catalog;
+        var budget = source.budget(null);
+        budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
+        budget.cancellation = signal.token();
+        try budget.checkpoint();
+        // Cluster startup installs the same coordinator for Raft and
+        // QuePaxa. Only a standalone worker may rely on local admission.
+        if ((self.data_raft != null or self.quepaxa_shards != null) and self.read_source.distributed_router == null)
+            return error.StorageReadTemporarilyUnavailable;
+        return readContextGroup(alloc, source, self.read_source.source(), request, budget);
+    }
+
+    fn readContextGroup(
+        alloc: std.mem.Allocator,
+        source: antfly.public_api.table_catalog.CatalogSource,
+        reads: antfly.public_api.TableReadSource,
+        request: antfly.public_api.context_host.GroupRead,
+        budget: antfly.public_api.table_catalog.RoutingBudget,
+    ) ![]u8 {
         const catalog = antfly.public_api.table_catalog;
-        const source = self.write_source.catalog;
-        const deadline = source.budget(null).nowNs() +| 5 * std.time.ns_per_s;
-        const route = try catalog.routedGroupSnapshotUntil(a, source, table_name, key, deadline);
-        var fence = route.fence() orelse return error.TopologyChanged;
-        fence.admission_deadline_ns = deadline;
-        fence.admission_deadline_io = source.io;
-        return fence;
+        var session = try catalog.RoutingSession.initWithBudget(alloc, source, budget);
+        defer session.deinit();
+        // Bind the worker and source by physical ID on one cut. The outer
+        // lookup key is empty, so only the captured route identifies the
+        // shard selected by the key inside the context control.
+        const identity = try ContextReadIdentity.resolve(&session, request);
+        const table_id = identity.table_id;
+        const table = identity.table;
+        const group = catalog.resolveGroupForKeyFromRanges(session.tableRanges(table_id), request.key) orelse return error.TopologyChanged;
+        var fence = (try session.groupFence(group)) orelse return error.TopologyChanged;
+        if (fence.table_id != table_id) return error.TopologyChanged;
+        fence.admission_deadline_ns = budget.deadline_ns;
+        fence.admission_deadline_io = budget.io;
+        fence.admission_cancellation = budget.cancellation;
+        try budget.checkpoint();
+        var response = (try reads.lookupCapturedGroup(alloc, fence, table, "", .{
+            .retry_remote_read_index = true,
+            .relational_topology_json = request.read_json,
+            .execution_deadline_ns = budget.deadline_ns,
+            .execution_io = budget.io,
+            .cancellation = budget.cancellation,
+        }, .read_index)) orelse return error.ContextSourceTableUnavailable;
+        defer response.deinit(alloc);
+        try budget.checkpoint();
+        try identity.confirm(alloc, source, request, budget);
+        const json = response.json;
+        response.json = &.{};
+        return json;
     }
 
     const ContextTableRead = struct {
@@ -14894,16 +15046,19 @@ pub const DataServer = struct {
         return self.context_host.?.anyContextSourcesFrom(self.alloc, self.backgroundMonotonicNs(), std.time.ns_per_s, source, ContextTableRead.read) catch true;
     }
 
-    fn contextQueryTable(ptr: *anyopaque, a: std.mem.Allocator, id: u64, filtered: bool) !antfly.public_api.context_host.TableInfo {
-        const self: *DataServer = @ptrCast(@alignCast(ptr));
-        var snapshot = try self.write_source.catalog.adminSnapshot();
-        defer self.write_source.catalog.freeAdminSnapshot(&snapshot);
-        for (snapshot.tables) |t| {
-            if (t.table_id != id) continue;
+    fn contextQueryTable(source: antfly.public_api.table_catalog.CatalogSource, budget: antfly.public_api.table_catalog.RoutingBudget, a: std.mem.Allocator, identity: ContextReadIdentity, filtered: bool) !antfly.public_api.context_host.TableInfo {
+        var snapshot = try source.adminSnapshotWithBudget(budget);
+        defer source.freeAdminSnapshot(&snapshot);
+        if (snapshot.status.metadata_group_id != identity.metadata_group_id or
+            !std.meta.eql(snapshot.status.metadata_incarnation, identity.incarnation)) return error.TopologyChanged;
+        for (snapshot.tables, 0..) |t, index| {
+            try budget.checkpointIndex(index);
+            if (t.table_id != identity.table_id) continue;
+            if (!std.mem.eql(u8, identity.table, t.name)) return error.TopologyChanged;
             const indexes = @import("antfly_local_sources").api_full_text_indexes;
             return .{
-                .table_id = id,
-                .name = try a.dupe(u8, t.name),
+                .table_id = identity.table_id,
+                .name = identity.table,
                 .indexes_json = try a.dupe(u8, t.indexes_json),
                 .primary_text_index = if (filtered) try indexes.selectPublishedFullTextIndexNameAlloc(a, t.schema_json, t.read_schema_json, t.indexes_json, t.full_text_read_index) else null,
             };
@@ -14911,9 +15066,68 @@ pub const DataServer = struct {
         return error.ContextSourceTableUnavailable;
     }
 
-    fn contextReads(ptr: *anyopaque) antfly.public_api.TableReadSource {
+    const ContextReadLease = struct {
+        alloc: std.mem.Allocator,
+        source: antfly.public_api.table_catalog.CatalogSource,
+        request: antfly.public_api.context_host.SourceRequest,
+        signal: antfly.raft.transport.http_common.RequestCancellation,
+        budget: antfly.public_api.table_catalog.RoutingBudget,
+        session: antfly.public_api.table_catalog.RoutingSession,
+        routed: antfly.public_api.ProvisionedTableReadSource,
+        identity: ContextReadIdentity,
+        table: antfly.public_api.context_host.TableInfo,
+
+        fn validate(raw: *anyopaque) !void {
+            const lease: *@This() = @ptrCast(@alignCast(raw));
+            if (lease.request.query_definition != .none) {
+                const current = try contextQueryTable(lease.source, lease.budget, lease.alloc, lease.identity, lease.request.query_definition == .filtered);
+                if (!std.mem.eql(u8, current.indexes_json, lease.table.indexes_json) or
+                    !std.mem.eql(u8, current.primary_text_index orelse "", lease.table.primary_text_index orelse "")) return error.TopologyChanged;
+            }
+            try lease.identity.confirm(lease.alloc, lease.source, lease.request, lease.budget);
+        }
+
+        fn close(raw: *anyopaque) void {
+            const lease: *@This() = @ptrCast(@alignCast(raw));
+            lease.session.deinit();
+            lease.alloc.destroy(lease);
+        }
+    };
+
+    fn openContextRead(ptr: *anyopaque, a: std.mem.Allocator, request: antfly.public_api.context_host.SourceRequest) !antfly.public_api.context_host.SourceRead {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        return self.read_source.source();
+        if ((self.data_raft != null or self.quepaxa_shards != null) and self.read_source.distributed_router == null)
+            return error.StorageReadTemporarilyUnavailable;
+        const lease = try a.create(ContextReadLease);
+        errdefer a.destroy(lease);
+        lease.alloc = a;
+        lease.source = self.read_source.catalog;
+        lease.request = request;
+        lease.signal = .{ .borrowed = &self.background_jobs_shutdown, .borrowed_token = request.cancellation };
+        const native: antfly.public_api.table_catalog.RoutingBudget = .{
+            .deadline_ns = platform_time.monotonicNs() +| 30 * std.time.ns_per_s,
+            .cancellation = lease.signal.token(),
+        };
+        lease.budget = lease.source.budget(lease.source.deadlineFrom(native));
+        lease.budget.cancellation = native.cancellation;
+        lease.session = try antfly.public_api.table_catalog.RoutingSession.initWithBudget(a, lease.source, lease.budget);
+        errdefer lease.session.deinit();
+        lease.identity = try ContextReadIdentity.resolve(&lease.session, request);
+        lease.routed = self.read_source;
+        lease.routed.catalog = lease.session.catalog();
+        lease.table = switch (request.query_definition) {
+            .none => .{ .table_id = lease.identity.table_id, .name = lease.identity.table, .indexes_json = "{}" },
+            .indexes, .filtered => try contextQueryTable(lease.source, lease.budget, a, lease.identity, request.query_definition == .filtered),
+        };
+        return .{
+            .ptr = lease,
+            .owner_table_id = lease.identity.owner_id,
+            .table = lease.table,
+            .reads = lease.routed.source(),
+            .budget = native,
+            .validate_fn = ContextReadLease.validate,
+            .close_fn = ContextReadLease.close,
+        };
     }
 
     fn contextCollect(a: std.mem.Allocator, indexes_json: []const u8) anyerror![]const antfly.db.types.EnrichmentConfig {
@@ -14925,7 +15139,7 @@ pub const DataServer = struct {
         a: std.mem.Allocator,
         request: @import("../api/context_statement_transport.zig").Request,
         cancellation: antfly.db.types.CancellationToken,
-    ) anyerror![]const []const u8 {
+    ) anyerror!@import("../api/context_statement_transport.zig").Page {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const transport = @import("../api/context_statement_transport.zig");
         if (try request.destination(a)) |authority| {
@@ -18072,7 +18286,7 @@ pub const DataServer = struct {
         api_server_cfg.relational_index_claims = self.relationalIndexClaimPort();
         api_server_cfg.relational_index_control = self.relationalIndexControlPort();
         api_server_cfg.schema_validation_preparation = self.schemaValidationPreparationPort();
-        api_server_cfg.native_relation_maintenance = .{ .ptr = self, .execute_fn = nativeRelationMaintenanceControl };
+        api_server_cfg.native_relation_maintenance = .{ .ptr = self, .execute_fn = nativeRelationMaintenanceControl, .retire_fn = nativeRetirementPageControl };
         api_server_cfg.row_policy_install = .{ .ptr = self, .execute_fn = installRowPolicyControl };
         // Distributed session/publication routes may resolve to another data
         // owner, including a hidden initial-FK child not yet publicly listed.
@@ -18267,13 +18481,13 @@ pub const DataServer = struct {
             .artifact_inputs_ready_fn = contextArtifactInputsReady,
             .row_evidence_ready_fn = contextRowEvidenceReady,
             .inherited_rows_ready_fn = contextInheritedRowsReady,
+            .statement_audience_ready_fn = contextStatementAudienceReady,
             .begin_work_fn = beginContextWork,
             .propose_work_fn = proposeContextWork,
             .groups_fn = contextGroups,
-            .route_for_key_fn = contextRouteForKey,
+            .group_read_fn = contextGroupRead,
             .tables_fn = contextTables,
-            .query_table_fn = contextQueryTable,
-            .reads_fn = contextReads,
+            .open_read_fn = openContextRead,
             .collect = .{ .collect_fn = contextCollect },
             .parse_query_fn = contextParseQuery,
             .statement_fn = contextStatement,
@@ -21113,6 +21327,8 @@ pub const DataServer = struct {
         const terminal_path = try std.fs.path.join(projection_alloc, &.{ building_root, @import("../storage/hot_standby/restore_terminal_ledger.zig").artifact_name });
         const terminal_artifact = try terminal_snapshot.exportFile(io, terminal_path);
         const topology_json = try std.json.Stringify.valueAlloc(alloc, HotStandbySeedSnapshotTopology{
+            .format_version = hot_standby_seed_snapshot_format_version,
+            .minimum_artifact_journal_reader = antfly.hot_standby.seed_topology.minimum_artifact_journal_reader,
             .generation = request.generation,
             .catalog = antfly.hot_standby.seed_topology.LogicalCatalog.fromExport(metadata_snapshot),
             .replicas = topology_replicas.items,
@@ -25112,7 +25328,7 @@ pub const DataServer = struct {
             error.ResidentDbRetryRequired => retry: {
                 // Staging owners are absent from the public topology. Resolve
                 // their private reservation before reacquiring a scoped lease.
-                captured = recoverRestoreDescriptorAtPlacement(self, alloc, group_id, table_name, input.scope.digest(), input.scope.plan_id, restoreOwnerDescriptorUse(input.action), context, &captured_progress, null, input.action) catch |failure| {
+                captured = recoverRestoreDescriptorAtPlacement(self, alloc, group_id, table_name, input.scope.digest(), input.scope.plan_id, restoreOwnerDescriptorUse(input.action), context, &captured_progress, .prime, input.action) catch |failure| {
                     reportRestoreOwnerFailure("private_reservation", group_id, input, if (captured_progress) |progress| progress.state else null, failure);
                     return failure;
                 };
@@ -25483,6 +25699,15 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const source = try self.ensureKernelOwnerSource();
         return source.advanceNativeTemporaryMaintenance(alloc, table_name, request, context);
+    }
+
+    fn nativeRetirementPageControl(ptr: *anyopaque, alloc: std.mem.Allocator, request: *const antfly.public_api.native_relation_maintenance.Retirement, context: antfly.public_api.operation.RequestContext) !?antfly.public_api.native_relation_maintenance.Replacement {
+        try antfly.public_api.native_relation_maintenance.requireAuthority(context);
+        try request.validate();
+        if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const source = try self.ensureKernelOwnerSource();
+        return source.advanceNativeRetirementPage(alloc, request, context);
     }
 
     fn tableRetirementPreparationControl(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, request: antfly.public_api.table_retirement_preparation.Request, context: antfly.public_api.operation.RequestContext) ![]u8 {
@@ -26601,7 +26826,7 @@ pub const DataServer = struct {
         // proposals. Never dispatch them through an unconfigured authority.
         const owners = try self.ensureKernelOwnerSource();
         var result = try antfly.public_api.relational_index_owner_execution.claimStep(alloc, owners, &self.status_source, table_name, request, context);
-        if (result.needsSigning()) self.signNativeIndexOwnerResult(alloc, request, &result);
+        if (result.needsSigning()) self.signNativeIndexOwnerResult(alloc, table_name, group_id, request, &result, context);
         return result;
     }
 
@@ -26786,7 +27011,7 @@ pub const DataServer = struct {
         var result = try antfly.public_api.relational_index_owner_execution.step(alloc, owners, &self.status_source, table_name, request, context);
         // The effect may already be committed. A missing/replaced signing key
         // must not turn that progress into an apparent failed mutation.
-        if (result.needsSigning()) self.signNativeIndexOwnerResult(alloc, request, &result);
+        if (result.needsSigning()) self.signNativeIndexOwnerResult(alloc, table_name, group_id, request, &result, context);
         return result;
     }
 
@@ -27358,7 +27583,16 @@ pub const DataServer = struct {
         return .{ .work = .{ .raft = work }, .facts = .{ .group_id = group_id, .namespace = namespace, .reporter = .{ .node_id = registration.node_id, .store_id = registration.store_id }, .reporter_incarnation = reporter, .replica_id = record.replica_id, .replica_catalog_revision = point.token.revision, .root_generation = root_generation, .leader_term = proof.term, .completed_index = proof.applied_index } };
     }
 
-    fn signNativeIndexOwnerResult(self: *DataServer, alloc: std.mem.Allocator, request: anytype, result: anytype) void {
+    fn signNativeIndexOwnerResult(self: *DataServer, alloc: std.mem.Allocator, table: []const u8, group: u64, request: anytype, result: anytype, context: antfly.public_api.operation.RequestContext) void {
+        // Scoped native images publish their own runtime cut. Report the
+        // committed position before returning a proof that depends on it.
+        // A failed observation leaves the effect pending for recovery.
+        if (result.nativeAckView()) |view| if (view.native_pin != null) {
+            self.publishNativeOwnerGroup(group, table, context) catch {
+                result.signingFailed(.identity_unavailable);
+                return;
+            };
+        };
         const registration = self.store_registration orelse {
             result.signingFailed(.identity_unavailable);
             return;
@@ -27613,14 +27847,30 @@ pub const DataServer = struct {
     }
 
     fn recoverRestoreDescriptorWithProgress(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, scope: [32]u8, plan_id: [16]u8, use: antfly.public_api.ProvisionedKernelOwnerSource.RestoreDescriptorUse, context: antfly.public_api.operation.RequestContext, progress: ?*?@import("../metadata/restore_staging.zig").Progress) !antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor {
-        return recoverRestoreDescriptorAtPlacement(ptr, alloc, group_id, table_name, scope, plan_id, use, context, progress, null, null);
+        return recoverRestoreDescriptorAtPlacement(ptr, alloc, group_id, table_name, scope, plan_id, use, context, progress, .inspect, null);
     }
 
     // A published voter can reopen after a split or merge. Bind its original
     // bootstrap to the current placement and recheck that placement against
     // the authoritative route. Restore controls still require the plan bounds.
-    fn recoverRestoreDescriptorAtPlacement(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, scope: [32]u8, plan_id: [16]u8, use: antfly.public_api.ProvisionedKernelOwnerSource.RestoreDescriptorUse, context: antfly.public_api.operation.RequestContext, progress: ?*?@import("../metadata/restore_staging.zig").Progress, placement_range: ?antfly.metadata.RangeRecord, prime_action: ?@FieldType(antfly.public_api.restore_owner.Request, "action")) !antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor {
+    // Native owner initialization re-enters descriptor inspection to check
+    // its admission. Only an explicit control request can prime an owner.
+    // Keep inspection independent of initialization's inferred error set.
+    fn recoverRestoreDescriptorAtPlacement(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        scope: [32]u8,
+        plan_id: [16]u8,
+        use: antfly.public_api.ProvisionedKernelOwnerSource.RestoreDescriptorUse,
+        context: antfly.public_api.operation.RequestContext,
+        progress: ?*?@import("../metadata/restore_staging.zig").Progress,
+        comptime mode: enum { inspect, prime },
+        input: if (mode == .prime) @FieldType(antfly.public_api.restore_owner.Request, "action") else ?antfly.metadata.RangeRecord,
+    ) !antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const placement_range: ?antfly.metadata.RangeRecord = if (mode == .inspect) input else null;
         try context.ensureActive();
         const stages = @import("../metadata/restore_staging.zig");
         var authority: ?stages.AuthorityResponse = null;
@@ -27671,8 +27921,8 @@ pub const DataServer = struct {
         const current = (if (authority) |capture| capture.progress else try self.status_source.getRestoreStagingProgress(alloc, plan_id, context)) orelse return error.RestoreStagingScopeChanged;
         if (current.state != job.value.state or current.revision != job.value.revision) return error.RestoreStagingProgressChanged;
         try context.ensureActive();
-        if (prime_action) |action| {
-            try requireRestoreOwnerControlPhase(action, current.state);
+        if (mode == .prime) {
+            try requireRestoreOwnerControlPhase(input, current.state);
             const target = for (job.value.plan.targets) |candidate| {
                 if (candidate.table.table_id == descriptor.descriptor.identity.table_id) break candidate;
             } else return error.RestoreStagingScopeChanged;
@@ -31518,6 +31768,18 @@ pub const DataServer = struct {
         return try store.raftBatchProtocolVersionForRequest(group_id);
     }
 
+    /// The activation and Raft owner locks cover admission and receipt publication.
+    /// Once assigned an index, delivery belongs to Raft even on a dispatch error.
+    fn proposeProtocolBarrierLocked(raft: *antfly.raft.ManagedHttpHostService, group: u64, entry: *DataRaftProtocolActivationEntry, term: u64, required: u16, barrier: []const u8) !void {
+        var accepted: ?u64 = null;
+        raft.host.http_host.proposeWithReceipt(group, barrier, &accepted) catch |err| {
+            if (accepted == null) return err;
+        };
+        if (accepted == null) return error.RaftBatchWriteOutcomeUnknown;
+        entry.pending_version.store(required, .release);
+        entry.pending_term.store(term, .release);
+    }
+
     fn dataRaftProtocolUsable(
         entry: *const DataRaftProtocolActivationEntry,
         leader_term: u64,
@@ -33305,7 +33567,7 @@ pub const DataServer = struct {
         }
     }
 
-    // Probe only on catalog installation. Do not infer support from a
+    // Probe on catalog installation and statement intent. Do not infer support from a
     // snapshot barrier or reuse a quorum after its membership has changed.
     fn requireArtifactReaders(
         self: *DataServer,
@@ -33366,6 +33628,8 @@ pub const DataServer = struct {
         const graph_begin = if (req.artifact_publication_transport) |upload| upload.graph_journal else false;
         const restored_artifact_page = if (req.restore_staging) |command| command.carriesArtifactJournalPage() else false;
         const restores_query_lineage = if (req.restore_staging) |command| command.restoresQueryLineage() else false;
+        if (antfly.db.types.carriesStatementAudiencePage(req)) return api.statement_audience_page_reader;
+        if (req.context_dependency) |command| if (command.carries_statement_audience) return api.context_statement_audience_reader;
         return if (antfly.db.types.requiresOrderedRepairReader(req))
             api.ordered_repair_reader
         else if (antfly.db.types.requiresModelRotationReader(req))
@@ -43015,7 +43279,7 @@ pub const DataServer = struct {
                 restore_binding = try mounted_table.RestoreBinding.fromScope(restored.scope);
                 if (!std.meta.eql(proof, restore_binding.?.reservation)) return error.WrongReplicaPlacement;
                 if (admission.successor == null) {
-                    restore_descriptor = recoverRestoreDescriptorAtPlacement(self, a, id.*, restored.table_name, restore_binding.?.scope_digest, proof.plan_id, if (restored.published) .published_control else .resolve, .{}, null, original_range, null) catch |err| switch (err) {
+                    restore_descriptor = recoverRestoreDescriptorAtPlacement(self, a, id.*, restored.table_name, restore_binding.?.scope_digest, proof.plan_id, if (restored.published) .published_control else .resolve, .{}, null, .inspect, original_range) catch |err| switch (err) {
                         error.RestoreStagingProgressChanged, error.RestoreStagingInProgress, error.RestoreStagingScopeChanged, error.RestoreStagingCanceled => continue,
                         else => return err,
                     };
@@ -48934,7 +49198,7 @@ pub const DataServer = struct {
         // exact per-placement completion before allowing the catalog intent
         // to clear. Suppress equivalent records to avoid a proposal/epoch
         // feedback loop on every reconciliation pass.
-        try self.reportLocalRestoreProgress(
+        const decoder_pending = try self.reportLocalRestoreProgress(
             head.metadata_group_id,
             registration.node_id,
             local_group_ids,
@@ -48942,6 +49206,12 @@ pub const DataServer = struct {
             provisioning_ranges,
             snapshot.restore_progresses,
         );
+        // A Raft apply can finish without advancing the metadata head. Recheck
+        // progress on the next bounded refresh, preserving the storage fingerprint.
+        defer if (decoder_pending) {
+            self.last_provision_metadata_epoch = null;
+            self.provisioned_root_refresh_dirty.store(true, .release);
+        };
 
         // The serving kernel resolves each descriptor through a bounded
         // catalog read. A synthetic split destination has no public route
@@ -49140,6 +49410,84 @@ pub const DataServer = struct {
         }
     }
 
+    /// Independent table imports bypass the staged owner's validated and
+    /// published batches. Install the same decoder barrier before a minority
+    /// can go offline. Only a durable observation from this replica can clear
+    /// its progress gate, including after a lost reply or leadership change.
+    fn restoreProtocolReady(self: *DataServer, group: u64, table: []const u8, required: u16, deadline: u64) !bool {
+        const raft = self.data_raft orelse return false;
+        const host = raft.host.http_host.host;
+        const captured = blk: {
+            if (!self.data_raft_mutex.tryLock()) return false;
+            defer self.data_raft_mutex.unlock();
+            const epoch = host.runtime_host.group_incarnations.get(group) orelse return false;
+            break :blk .{ .epoch = epoch, .entry = try self.dataRaftProtocolActivationEntry(group) };
+        };
+        const entry = captured.entry;
+        defer entry.release(self.alloc);
+        if (!entry.activation_mutex.tryLock()) return false;
+        defer entry.activation_mutex.unlock();
+
+        const durable = self.durableDataRaftBatchProtocolVersion(group) catch |err| switch (err) {
+            error.ApplyStoreGroupRetired,
+            error.SplitSourceProjectionNotReady,
+            error.ApplyStoreShuttingDown,
+            error.ApplyStoreOwnerCachePinned,
+            error.ResourceBudgetExceeded,
+            => return false,
+            else => return err,
+        };
+        const authority = blk: {
+            if (!self.data_raft_mutex.tryLock()) return false;
+            defer self.data_raft_mutex.unlock();
+            if (host.runtime_host.group_incarnations.get(group) != captured.epoch) return false;
+            entry.observeDurable(durable);
+            if (durable >= required) return true;
+            const owner = self.localRaftWorkLocked(group) orelse return false;
+            if (entry.pendingForLeader(owner.term) >= required or self.dataRaftMonotonicNs() >= deadline) return false;
+            const status = host.raftStatus(group) orelse return false;
+            break :blk .{ .owner = owner, .plan = try self.dataRaftProtocolProbePlanLocked(self.alloc, raft, group, status.conf_state, host.cfg.local_node_id) };
+        };
+        var plan = authority.plan;
+        defer plan.deinit(self.alloc);
+        var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(.fromAtomic(&self.background_jobs_shutdown));
+        const checked = self.dataRaftBatchProtocolPreflight(self.alloc, plan, required, deadline, &cancellation);
+        if (checked.activatable_version < required) return false;
+        const barrier = try data_raft_batch.encodeProtocolBarrier(self.alloc, table, required);
+        defer self.alloc.free(barrier);
+        if (!self.data_raft_mutex.tryLock()) return false;
+        defer self.data_raft_mutex.unlock();
+        if (!self.dataRaftProtocolProbeActive(deadline, &cancellation)) return false;
+        authority.owner.requireCurrent(self.localRaftWorkLocked(group)) catch return false;
+        const current = host.raftStatus(group) orelse return false;
+        if (checked.conf_state_fingerprint != dataRaftConfStateFingerprint(current.conf_state)) return false;
+        try proposeProtocolBarrierLocked(raft, group, entry, authority.owner.term, required, barrier);
+        return false;
+    }
+
+    fn gateRestoreProtocolProgress(self: *DataServer, local: []antfly.metadata.table_manager.RestoreProgressRecord, tables: []const antfly.metadata.table_manager.TableRecord) !bool {
+        if (local.len == 0 or !self.raft_directory_keys or self.data_raft == null) return false;
+        const protocol = @import("../common/data_raft_protocol.zig");
+        const required = if (self.raft_directory_transfer != null) protocol.raft_portable_native_snapshot_protocol_version else protocol.batch_nonhistory_producer_protocol_version;
+        // All ranges share one probe budget. Followers never probe peers,
+        // and no worker waits for a proposal to commit or apply.
+        const deadline = self.dataRaftMonotonicNs() +| std.time.ns_per_s;
+        var pending = false;
+        for (local) |*record| {
+            if (!record.primary_restored or !record.runtime_repair_complete) continue;
+            const table = findTableById(tables, record.table_id) orelse return error.TableNotFound;
+            if (try self.restoreProtocolReady(record.group_id, table.name, required, deadline)) continue;
+            // Keep primary_restored so the placement can boot from disk
+            // and participate in consensus while completion is pending.
+            const phase = try self.alloc.dupe(u8, "raft_protocol");
+            self.alloc.free(record.phase);
+            record.phase = phase;
+            record.runtime_repair_complete = false;
+            pending = true;
+        }
+        return pending;
+    }
+
     fn reportLocalRestoreProgress(
         self: *DataServer,
         metadata_group_id: u64,
@@ -49148,8 +49496,8 @@ pub const DataServer = struct {
         tables: []const antfly.metadata.table_manager.TableRecord,
         ranges: []const antfly.metadata.table_manager.RangeRecord,
         projected: []const antfly.metadata.table_manager.RestoreProgressRecord,
-    ) !void {
-        const remote_metadata = self.remote_metadata orelse return;
+    ) !bool {
+        const remote_metadata = self.remote_metadata orelse return false;
         const runtime = try self.ensureBackendRuntime();
         const local = try antfly.metadata.table_provisioner.collectLocalRestoreProgressWithOptions(
             self.alloc,
@@ -49169,6 +49517,7 @@ pub const DataServer = struct {
             self.alloc.free(local);
         }
 
+        const decoder_pending = try self.gateRestoreProtocolProgress(local, tables);
         var sync = try deriveRestoreProgressSync(
             self.alloc,
             local_node_id,
@@ -49197,6 +49546,7 @@ pub const DataServer = struct {
             upsert_offset += upsert_count;
             removal_offset += removal_count;
         }
+        return decoder_pending;
     }
 
     fn reportRuntimeSchemaProgress(
@@ -50053,6 +50403,35 @@ const activation_admission_tests = if (@import("builtin").is_test and implementa
         try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
         request.artifact_catalog.?.binding.effect_protocol = inventory.scalar_window_retirement_protocol;
         try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    }
+
+    test "grouped source sweep skips TEMP discovery and rejects a rerouted read" {
+        const persistence = @import("antfly_local_sources").common_topology_records.RelationPersistence;
+        var server: DataServer = undefined;
+        server.quepaxa_shards = null;
+        server.data_raft = null;
+        var native: persistence.Descriptor = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 2, .generation_instance = @splat(3), .data_generation = 1 };
+        try native.validate();
+        try std.testing.expect(server.mayScheduleGroupSource(7, .fromPersistence(null)));
+        try std.testing.expect(server.mayScheduleGroupSource(7, .fromPersistence(native)));
+        native.kind = .temporary;
+        native.owner = .{ .issuer_node_id = 1, .connection_id = @splat(4), .wire_epoch = @splat(5), .execution_instance = @splat(6), .connection_generation = 1, .principal_digest = @splat(7) };
+        try native.validate();
+        try std.testing.expect(!server.mayScheduleGroupSource(7, .fromPersistence(native)));
+
+        // No storage or remote routing is installed. A job queued before
+        // the catalog changed must stop before either dispatch path.
+        var job: DataServer.GroupSourceJob = .{ .server = &server, .table = "items", .group_id = 7, .route = "" };
+        const fence: antfly.metadata_api.CatalogRouteFence = .{
+            .metadata_group_id = 1,
+            .catalog_revision = 2,
+            .table_id = 3,
+            .topology_epoch = 4,
+            .route = .{ .group_id = 7, .range_id = 8, .identity_namespace = .{ .table_id = 3, .shard_id = 7, .range_id = 8 }, .execution = .fromPersistence(native) },
+        };
+        inline for (.{ .stale, .read_index }) |consistency| {
+            try std.testing.expectError(error.TopologyChanged, DataServer.readGroupSource(&job, std.testing.allocator, fence, "", "{\"action\":\"definitions\"}", consistency));
+        }
     }
 
     test "grouped source protocol negotiates coexisting graph envelope features" {
@@ -58061,6 +58440,8 @@ const TestHotStandbySeedSnapshotProvider = struct {
         }
 
         const topology_json = try std.json.Stringify.valueAlloc(alloc, HotStandbySeedSnapshotTopology{
+            .format_version = hot_standby_seed_snapshot_format_version,
+            .minimum_artifact_journal_reader = antfly.hot_standby.seed_topology.minimum_artifact_journal_reader,
             .generation = request.generation,
             .catalog = .{
                 .system_catalog = .{},
@@ -60275,8 +60656,10 @@ fn consumerTests() type {
             server.quepaxa_shards = null;
             try t.expect(try DataServer.contextRowEvidenceReady(&server, 1));
             try t.expect(try DataServer.contextInheritedRowsReady(&server, 1));
+            try t.expect(try DataServer.contextStatementAudienceReady(&server, a, 1, .none));
             server.api_server_cfg = .{};
             try t.expect(!try DataServer.contextRowEvidenceReady(&server, 1));
+            try t.expect(!try DataServer.contextStatementAudienceReady(&server, a, 1, .none));
 
             const register: antfly.db.types.BatchRequest = .{ .context_dependency = .{ .puts = &.{.{ .key = "01", .value = "a0" }} } };
             const target = server.registrationProtocolTarget(register, base, 0, 0, 100);
@@ -60331,6 +60714,71 @@ fn consumerTests() type {
             plan.routes_complete = false;
             try t.expectEqual(.unavailable, server.dataRaftBatchProtocolPreflightWithRegistration(a, plan, parent, locks, deadline, null).failure);
             try t.expectEqual(.unavailable, server.dataRaftBatchProtocolPreflightWithRegistration(a, plan, base, target, deadline, null).failure);
+        }
+
+        test "statement audience readiness after no-op registration preserves the proposal barrier" {
+            if (comptime !linked_storage) return;
+            const t = std.testing;
+            const a = t.allocator;
+            const protocol = @import("../common/data_raft_protocol.zig");
+            const dependencies = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
+            var memory: dependencies.MemoryStore = .{ .alloc = a };
+            defer memory.deinit();
+            var initial = dependencies.Plan.init(a);
+            defer initial.deinit();
+            _ = try dependencies.planRegister(a, memory.reader(), &initial, "doc", "summary", &.{}, @splat(1));
+            try memory.apply(&initial);
+            var unchanged = dependencies.Plan.init(a);
+            defer unchanged.deinit();
+            _ = try dependencies.planRegister(a, memory.reader(), &unchanged, "doc", "summary", &.{}, @splat(1));
+            try t.expect(unchanged.isEmpty());
+
+            const group = 17;
+            var log = raft_engine.core.MemoryStorage.init(a);
+            defer log.deinit();
+            var host = antfly.raft.host.Host.init(a, .{ .local_node_id = 1 }, .{ .io = std.testing.io });
+            defer host.deinit();
+            _ = try host.runtime_host.ensureReplica(.{
+                .group = .{ .group_id = group, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = group, .peers = &.{1}, .election_tick = 5, .heartbeat_tick = 1, .pre_vote = false }, .storage = log.storage() },
+                .bootstrap = .empty,
+            });
+            try host.campaignGroup(group);
+            _ = try host.runProgressRoundBounded(16, 16);
+            const before = host.raftStatus(group).?.last_index;
+            const NoPeers = struct {
+                fn execute(_: *anyopaque, _: std.mem.Allocator, _: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    return error.TestUnexpectedResult;
+                }
+            };
+            var http: antfly.raft.HttpHost = undefined;
+            http.host = &host;
+            http.deps.host.peer_resolver = null;
+            http.request_executor = .{ .ptr = &host, .vtable = &.{ .execute = NoPeers.execute } };
+            var managed: antfly.raft.ManagedHttpHostService = undefined;
+            managed.host.http_host = &http;
+            managed.host.owned_data_store = null;
+            var server: DataServer = undefined;
+            server.alloc = a;
+            server.api_server_cfg = .{};
+            server.backend_runtime = null;
+            server.data_raft = &managed;
+            server.data_raft_mutex = .unlocked;
+            server.background_jobs_shutdown = .init(false);
+            server.hot_standby_cfg = .{};
+            server.hot_standby_state_mutex = .unlocked;
+            server.quepaxa_shards = null;
+            try t.expect(try DataServer.contextStatementAudienceReady(&server, a, group, .none));
+            try t.expectEqual(before, host.raftStatus(group).?.last_index);
+            const intent: antfly.db.types.BatchRequest = .{ .context_dependency = .{
+                .puts = &.{.{ .key = "01", .value = "02" }},
+                .carries_statement_audience = true,
+            } };
+            const required = try DataServer.raftBatchRequirements(a, intent);
+            const floor = protocol.batch_context_inherited_rows_protocol_version;
+            try t.expectEqual(floor, required.version);
+            try t.expectEqual(protocol.statement_audience_protocol, @backingInt(required.artifact_reader.?));
+            try t.expectError(error.UnsupportedRaftBatchProtocolVersion, DataServer.raftBatchRequestForActiveProtocol(intent, floor - 1, 100));
+            _ = try DataServer.raftBatchRequestForActiveProtocol(intent, floor, 100);
         }
 
         test "raft proposal binds context artifact output only after the durable activation floor" {
@@ -60478,6 +60926,23 @@ fn consumerTests() type {
             var query_decoded = try data_raft_batch.decode(alloc, query_bytes);
             defer query_decoded.deinit(alloc);
             try std.testing.expect(query_decoded.batch.req.restore_staging.?.restoresQueryLineage());
+
+            // A prior audience page cannot qualify a new peer for this
+            // manifest. Re-evaluate both readers on the lineage page itself.
+            const store = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
+            const journal = @import("../replication/hot_standby/replication_api.zig");
+            const identity = try (store.StatementAudience{ .source_id = 9, .sql_table_id = 11 }).encode(alloc);
+            defer alloc.free(identity);
+            const manifest = try std.json.Stringify.valueAlloc(alloc, .{ .inherited_source_table_ids = &[_][]const u8{identity} }, .{});
+            defer alloc.free(manifest);
+            request.restore_staging.?.import_page.artifacts = &.{.{
+                .key = "archived lineage",
+                .value = manifest,
+                .source_context_declaration = "{}",
+            }};
+            const requirements = try DataServer.raftBatchRequirements(alloc, request);
+            try std.testing.expectEqual(protocol.statement_audience_protocol, @backingInt(requirements.artifact_reader.?));
+            try std.testing.expectEqual(journal.statement_audience_page_reader, DataServer.requiredArtifactJournalReader(request).?);
         }
 
         test "data runtime provisioned cache warmup defers the linked serving owner" {
@@ -64373,6 +64838,121 @@ fn consumerTests() type {
             try std.testing.expect(topology.initialVoters(704) == null);
         }
 
+        test "context group reads bind source identity and split boundary through owner admission" {
+            const alloc = std.testing.allocator;
+            const catalog = antfly.public_api.table_catalog;
+            const Probe = struct {
+                tables: [2]antfly.metadata.table_manager.TableRecord = .{
+                    .{ .table_id = 7, .name = "docs" },
+                    .{ .table_id = 9, .name = "profiles" },
+                },
+                ranges: [3]antfly.metadata.table_manager.RangeRecord = .{
+                    .{ .table_id = 7, .group_id = 71, .range_id = 701, .start_key = "", .end_key = "m" },
+                    .{ .table_id = 7, .group_id = 72, .range_id = 702, .start_key = "m" },
+                    .{ .table_id = 9, .group_id = 91, .range_id = 901, .start_key = "" },
+                },
+                captures: usize = 0,
+                dispatches: usize = 0,
+                deadline: ?u64 = null,
+                closing: std.atomic.Value(bool) = .init(false),
+                moved: bool = false,
+                replace_on_reply: bool = false,
+                replaced: bool = false,
+                close_on_reply: bool = false,
+
+                fn snapshot(raw: *anyopaque, deadline_ns: ?u64) !antfly.metadata_api.CatalogRoutingSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.captures += 1;
+                    self.deadline = deadline_ns;
+                    return .{ .metadata_group_id = 1, .metadata_incarnation = @splat(if (self.replaced) '2' else '1'), .catalog_revision = 11, .tables = &self.tables, .ranges = &self.ranges };
+                }
+                fn release(_: *anyopaque, _: *antfly.metadata_api.CatalogRoutingSnapshot) void {}
+                fn lookup(raw: *anyopaque, allocator: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, group: u64, table: []const u8, key: []const u8, opts: antfly.db.types.LookupOptions, consistency: antfly.raft.ReadConsistency) !?antfly.public_api.table_reads.LookupResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.dispatches += 1;
+                    const own = self.dispatches == 1;
+                    try std.testing.expectEqualStrings(if (own) "docs" else "profiles", table);
+                    try std.testing.expectEqual(@as(u64, if (own) 7 else 9), fence.table_id);
+                    try std.testing.expectEqual(@as(u64, if (own) 72 else 91), group);
+                    try std.testing.expectEqual(group, fence.route.group_id);
+                    try std.testing.expectEqual(@as(u64, if (own) 702 else 901), fence.route.range_id);
+                    try std.testing.expectEqual(11, fence.catalog_revision);
+                    try std.testing.expect(fence.topology_epoch != 0);
+                    try std.testing.expectEqual(.read_index, consistency);
+                    try std.testing.expect(@import("antfly_local_sources").api_table_read_source.PrivateLookup.isCapturedGroupRead(key, opts));
+                    try std.testing.expect(self.deadline != null);
+                    try std.testing.expectEqual(self.deadline, opts.execution_deadline_ns);
+                    try std.testing.expectEqual(self.deadline, fence.admission_deadline_ns);
+                    if (self.moved) return error.TopologyChanged;
+                    if (self.replace_on_reply) self.replaced = true;
+                    if (self.close_on_reply) {
+                        self.closing.store(true, .release);
+                        try std.testing.expect(opts.cancellation.?.isCancelled());
+                        try std.testing.expect(fence.admission_cancellation.isCancelled());
+                    }
+                    return .{ .version = 1, .json = try allocator.dupe(u8, "{}") };
+                }
+            };
+            var probe = Probe{};
+            const source: catalog.CatalogSource = .{ .ptr = &probe, .vtable = &.{
+                .admin_snapshot = undefined,
+                .free_admin_snapshot = undefined,
+                .routing_snapshot = Probe.snapshot,
+                .linearizable_routing_snapshot = Probe.snapshot,
+                .free_routing_snapshot = Probe.release,
+            } };
+            const reads: antfly.public_api.TableReadSource = .{ .ptr = &probe, .vtable = &.{
+                .lookup = undefined,
+                .scan = undefined,
+                .query = undefined,
+                .lookup_group_local_routed = Probe.lookup,
+            } };
+            var budget = source.budget(null);
+            budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
+            budget.cancellation = .fromAtomic(&probe.closing);
+            var request: antfly.public_api.context_host.GroupRead = .{
+                .owner_group_id = 71,
+                .owner_table = "docs",
+                .source_table_id = null,
+                .key = "m",
+                .read_json = "{\"mode\":\"context_read\",\"context\":{\"op\":\"artifacts\",\"key\":\"m\",\"names\":[\"tag\"]}}",
+                .cancellation = budget.cancellation,
+            };
+            for ([_]?u64{ null, 9 }) |source_id| {
+                request.source_table_id = source_id;
+                const result = try DataServer.readContextGroup(alloc, source, reads, request, budget);
+                defer alloc.free(result);
+                try std.testing.expectEqualStrings("{}", result);
+            }
+            try std.testing.expectEqual(4, probe.captures);
+            try std.testing.expectEqual(2, probe.dispatches);
+            // A dropped source and a reassigned worker must both fail
+            // before dispatch, even when their table names still exist.
+            probe.tables[1].table_id = 10;
+            probe.ranges[2].table_id = 10;
+            try std.testing.expectError(error.ContextSourceTableUnavailable, DataServer.readContextGroup(alloc, source, reads, request, budget));
+            probe.tables[1].table_id = 9;
+            probe.ranges[2].table_id = 9;
+            request.owner_group_id = 91;
+            try std.testing.expectError(error.TopologyChanged, DataServer.readContextGroup(alloc, source, reads, request, budget));
+            request.owner_group_id = 71;
+            try std.testing.expectEqual(2, probe.dispatches);
+            // A moved destination is never retried as an unfenced lookup.
+            probe.moved = true;
+            try std.testing.expectError(error.TopologyChanged, DataServer.readContextGroup(alloc, source, reads, request, budget));
+            probe.moved = false;
+            // Matching numeric table and range IDs do not authorize a
+            // completed result after the catalog has been replaced.
+            probe.replace_on_reply = true;
+            try std.testing.expectError(error.TopologyChanged, DataServer.readContextGroup(alloc, source, reads, request, budget));
+            probe.replace_on_reply = false;
+            probe.close_on_reply = true;
+            try std.testing.expectError(error.Canceled, DataServer.readContextGroup(alloc, source, reads, request, budget));
+            try std.testing.expectError(error.Canceled, DataServer.readContextGroup(alloc, source, reads, request, budget));
+            try std.testing.expectEqual(10, probe.captures);
+            try std.testing.expectEqual(5, probe.dispatches);
+        }
+
         test "context maintenance catalog capture shares the sweep deadline and never blocks on legacy readers" {
             const catalog = antfly.public_api.table_catalog;
             const Probe = struct {
@@ -64406,6 +64986,93 @@ fn consumerTests() type {
             reader.catalog = source;
             try std.testing.expectError(error.Timeout, reader.read(std.testing.allocator));
             try std.testing.expectEqual(deadline, probe.deadline.?);
+        }
+
+        test "protected Raft restore publishes only a durable decoder barrier without writing rows" {
+            const t = std.testing;
+            const a = t.allocator;
+            const protocol = @import("../common/data_raft_protocol.zig");
+            const Fixture = struct {
+                fn apply(ptr: *anyopaque, group: u64, _: ?raft_engine.core.types.Snapshot, entries: []const raft_engine.core.Entry, _: []const raft_engine.core.types.ReadState) !void {
+                    if (entries.len == 0) return;
+                    const store: *DataRaftApplyStore = @ptrCast(@alignCast(ptr));
+                    const encoded = try antfly.raft.state_machine.encodeCommittedEntries(a, entries);
+                    defer a.free(encoded);
+                    const index = entries[entries.len - 1].index;
+                    if (comptime linked_storage) {
+                        try store.applyBatch(group, index, encoded);
+                    } else {
+                        try store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = index, .entries_bytes = encoded });
+                    }
+                }
+
+                fn expectPending(server: *DataServer, pending: bool) !void {
+                    var local = [_]antfly.metadata.table_manager.RestoreProgressRecord{.{
+                        .table_id = 7,
+                        .node_id = 1,
+                        .group_id = 601,
+                        .backup_id = "daily",
+                        .primary_restored = true,
+                        .runtime_repair_complete = true,
+                        .phase = try a.dupe(u8, "complete"),
+                    }};
+                    defer a.free(local[0].phase);
+                    const waiting = try server.gateRestoreProtocolProgress(&local, &.{.{ .table_id = 7, .name = "docs" }});
+                    try t.expectEqual(pending, waiting);
+                    try t.expect(local[0].primary_restored);
+                    try t.expectEqual(!pending, local[0].runtime_repair_complete);
+                    try t.expectEqualStrings(if (pending) "raft_protocol" else "complete", local[0].phase);
+                }
+            };
+            var tmp = t.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/restore-activation", .{tmp.sub_path});
+            defer a.free(root);
+            var projection = try DataRaftApplyStore.init(a, .{ .root_dir = root, .native_source_delegate = true });
+            defer projection.deinit();
+            var log = raft_engine.core.MemoryStorage.init(a);
+            defer log.deinit();
+            var host = antfly.raft.host.Host.init(a, .{ .local_node_id = 1 }, .{ .io = t.io, .runtime_hooks = .{ .state_machine = .{ .ptr = &projection, .vtable = &.{ .apply_ready = Fixture.apply } } } });
+            defer host.deinit();
+            _ = try host.runtime_host.ensureReplica(.{ .group = .{ .group_id = 601, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 601, .peers = &.{1}, .election_tick = 5, .heartbeat_tick = 1, .pre_vote = false }, .storage = log.storage() }, .bootstrap = .empty });
+            var http: antfly.raft.HttpHost = undefined;
+            http.host = &host;
+            var managed: antfly.raft.ManagedHttpHostService = undefined;
+            managed.host.http_host = &http;
+            managed.host.owned_data_store = &projection;
+            var server: DataServer = undefined;
+            server.alloc = a;
+            server.data_raft = &managed;
+            server.backend_runtime = null;
+            server.data_raft_mutex = .unlocked;
+            server.background_jobs_shutdown = .init(false);
+            server.data_raft_protocol_activation_mutex = .unlocked;
+            server.data_raft_protocol_activations = .empty;
+            defer {
+                var it = server.data_raft_protocol_activations.valueIterator();
+                while (it.next()) |entry| entry.*.release(a);
+                server.data_raft_protocol_activations.deinit(a);
+            }
+            server.raft_directory_transfer = null;
+            server.raft_directory_keys = false;
+            try Fixture.expectPending(&server, false);
+            server.raft_directory_keys = true;
+            try Fixture.expectPending(&server, true);
+            try host.campaignGroup(601);
+            _ = try host.runProgressRoundBounded(64, 64);
+            try t.expect(host.isLocalLeader(601));
+            for ([_]u16{ protocol.batch_nonhistory_producer_protocol_version, protocol.raft_portable_native_snapshot_protocol_version }, 0..) |floor, i| {
+                if (i == 1) server.raft_directory_transfer = .{ .scope = @splat(1), .keyring_path = "unused" };
+                const before = host.raftStatus(601).?.last_index;
+                try Fixture.expectPending(&server, true);
+                try Fixture.expectPending(&server, true);
+                try t.expectEqual(before + 1, host.raftStatus(601).?.last_index);
+                try t.expect(try server.durableDataRaftBatchProtocolVersion(601) < floor);
+                _ = try host.runProgressRoundBounded(64, 64);
+                try t.expectEqual(floor, try server.durableDataRaftBatchProtocolVersion(601));
+                try Fixture.expectPending(&server, false);
+                try t.expectEqual(before + 1, host.raftStatus(601).?.last_index);
+            }
         }
 
         test "restore progress synchronization derives linear-time exact delta" {
@@ -73485,6 +74152,16 @@ fn consumerTests() type {
             try t.expectError(error.TableTopologyProtocolUpgradeRequired, mounted.requireProposalJournalReaders(req));
             primary.slots.observeArtifactJournalFormat("late", api.ordered_repair_reader);
             try mounted.requireProposalJournalReaders(req);
+            const covered: antfly.db.types.BatchRequest = .{ .context_dependency = .{
+                .puts = &.{.{ .key = "01", .value = "02" }},
+                .carries_statement_audience = true,
+            } };
+            try t.expectError(error.TableTopologyProtocolUpgradeRequired, server.requireArtifactJournalStandbys(covered));
+            primary.slots.observeArtifactJournalFormat("backup", api.context_statement_audience_reader);
+            try t.expectError(error.TableTopologyProtocolUpgradeRequired, mounted.requireProposalJournalReaders(covered));
+            primary.slots.observeArtifactJournalFormat("late", api.context_statement_audience_reader);
+            try server.requireArtifactJournalStandbys(covered);
+            try mounted.requireProposalJournalReaders(covered);
         }
 
         test "raft model protocol preflight checks the artifact reader independently of the batch floor" {
@@ -73492,6 +74169,8 @@ fn consumerTests() type {
             const Peer = struct {
                 upgraded: bool = false,
                 repair: bool = false,
+                statement: bool = false,
+                lower_batch: bool = false,
                 probes: usize = 0,
                 fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -73499,8 +74178,12 @@ fn consumerTests() type {
                     const old = !self.upgraded and std.mem.startsWith(u8, request.uri, "http://peer-3/");
                     const response = if (old)
                         \\{"data_raft_batch_protocol_version":122}
+                    else if (self.lower_batch and std.mem.startsWith(u8, request.uri, "http://peer-3/"))
+                        \\{"data_raft_batch_protocol_version":120,"artifact_effect_protocol":31}
+                    else if (self.statement)
+                        \\{"data_raft_batch_protocol_version":123,"artifact_effect_protocol":31}
                     else if (self.repair)
-                        \\{"data_raft_batch_protocol_version":37,"artifact_effect_protocol":30}
+                        \\{"data_raft_batch_protocol_version":125,"artifact_effect_protocol":30}
                     else
                         \\{"data_raft_batch_protocol_version":37,"artifact_effect_protocol":29}
                     ;
@@ -73539,6 +74222,24 @@ fn consumerTests() type {
             fake.repair = true;
             _ = try server.probeArtifactReaders(a, plan, 37, 30, deadline, null);
             try std.testing.expectEqual(@as(usize, 8), fake.probes);
+            // An opted-in snapshot decoder alone cannot receive a statement.
+            const protocol = @import("../common/data_raft_protocol.zig");
+            const statement = antfly.db.types.BatchRequest{ .context_dependency = .{
+                .puts = &.{.{ .key = "01", .value = "02" }},
+                .carries_statement_audience = true,
+            } };
+            const requirements = try DataServer.raftBatchRequirements(a, statement);
+            try std.testing.expectEqual(protocol.batch_context_inherited_rows_protocol_version, requirements.version);
+            const floor = @backingInt(requirements.artifact_reader.?);
+            try std.testing.expectEqual(protocol.statement_audience_protocol, floor);
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null));
+            fake.statement = true;
+            fake.lower_batch = true;
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null));
+            fake.lower_batch = false;
+            const admitted = try server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null);
+            try std.testing.expectEqual(plan.conf_state_fingerprint, admitted.conf_state_fingerprint);
+            try std.testing.expectEqual(@as(u16, 123), admitted.activatable_version);
         }
 
         test "raft cleanup protocol preflight rejects mixed decoders and rechecks upgraded peers" {
@@ -80895,8 +81596,35 @@ fn implementationTests() type {
             try server.prepareInitialFkRetirementOwner();
             try std.testing.expect(server.kernel_owner_source == null);
             try std.testing.expectEqualDeep(record, (try server.readColdInitialFkRecord(alloc, group_path)).?);
-            const admitted = (try server.readColdInitialFkState(alloc, group_path, record.namespace)).?;
+            const ticket: @import("fk_retirement_worker.zig").Ticket = .{
+                .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+                .cancel_revision = 19,
+                .replica = .{
+                    .plan_id = record.plan_id,
+                    .plan_digest = record.plan_digest,
+                    .child_table_id = record.namespace.table_id,
+                    .group_id = record.namespace.shard_id,
+                    .range_id = record.namespace.range_id,
+                    .node_id = 1,
+                    .store_id = 2,
+                    .store_incarnation = 3,
+                    .store_root_incarnation = 4,
+                    .replica_id = 5,
+                    .root_generation = 6,
+                    .canceled = true,
+                },
+            };
+            const admitted = (try server.readColdInitialFkState(alloc, group_path, ticket)).?;
             try std.testing.expectEqualDeep(record, admitted.publication);
+            // The physical-only binary has no table key mount. A protected
+            // enrollment cannot fall back to the plaintext owner on disk.
+            const marker = "retired-exact-root/table-directory-key.enrolled";
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = marker, .data = "" });
+            try std.testing.expectError(error.LsmDirectoryKeyRequired, server.readColdInitialFkRecord(alloc, group_path));
+            try std.testing.expectError(error.LsmDirectoryKeyRequired, server.readColdInitialFkState(alloc, group_path, ticket));
+            try std.testing.expectError(error.LsmDirectoryKeyRequired, server.cancelColdInitialFkRecord(alloc, group_path, record, 19));
+            try tmp.dir.deleteFile(std.testing.io, marker);
+            try std.testing.expectEqualDeep(record, (try server.readColdInitialFkRecord(alloc, group_path)).?);
             var stale = record;
             stale.plan_digest = @splat(9);
             try std.testing.expectError(error.InitialChildPublicationChanged, server.cancelColdInitialFkRecord(alloc, group_path, stale, 19));
@@ -80921,9 +81649,9 @@ fn implementationTests() type {
                 }
                 try std.testing.expect(try server.readColdInitialFkRecord(alloc, group_path) == null);
                 if (rows == 0) {
-                    try std.testing.expect((try server.readColdInitialFkState(alloc, group_path, record.namespace)).? == .unprovisioned);
+                    try std.testing.expect((try server.readColdInitialFkState(alloc, group_path, ticket)).? == .unprovisioned);
                 } else {
-                    try std.testing.expectError(error.InitialChildPublicationChanged, server.readColdInitialFkState(alloc, group_path, record.namespace));
+                    try std.testing.expectError(error.InitialChildPublicationChanged, server.readColdInitialFkState(alloc, group_path, ticket));
                 }
             }
             try std.testing.expect(server.kernel_owner_source == null);

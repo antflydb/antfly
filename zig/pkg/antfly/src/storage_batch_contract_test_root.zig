@@ -23,6 +23,9 @@ test {
     _ = @import("antfly_local_sources").api_internal_batch;
     _ = antfly_sources.physical_db;
     _ = @import("antfly_local_sources").storage_db_db;
+    _ = @import("antfly_local_sources").storage_db_context_host_wire;
+    _ = @import("antfly_local_sources").storage_db_context_host_json;
+    _ = @import("antfly_local_sources").storage_db_enrichment_context_sources;
     _ = @import("antfly_local_sources").storage_db_result_collectors;
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_runtime;
     _ = @import("antfly_local_sources").storage_db_artifact_chunk_vector_publication;

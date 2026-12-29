@@ -47,6 +47,8 @@ def test_streamed_fixture_matches_fresh_reader_probes(searches):
         {"load_error": "CapacityUnavailable"},
         {"index_repair_id": 3},
         {"text_active_segments": 0},
+        {"text_active_segments": True},
+        {"replay_target_sequence": None, "replay_applied_sequence": None},
     ],
 )
 def test_incomplete_reopen_cannot_report_query_timings(change):
@@ -74,6 +76,48 @@ def test_recovery_reader_requires_successor_only(tmp_path):
     (tmp_path / "writer.json").write_text("{}")
     with pytest.raises(ValueError, match="writer key still available"):
         bench.recovery_options(tmp_path)
+
+
+def test_reopen_times_reads_before_status_loads_the_catalog(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    import directory_primary_encryption as bench
+
+    calls = []
+    sdk = SimpleNamespace(
+        OpenMode=SimpleNamespace(READONLY=1),
+        open=lambda *a, **kw: nullcontext(object()),
+    )
+    monkeypatch.setitem(sys.modules, "antfly_embedded", sdk)
+    monkeypatch.setattr(bench, "verify_lookups", lambda *a: calls.append("lookup"))
+
+    def search(db, probes, latencies):
+        calls.append("search")
+        latencies.append(100)
+
+    def secondary(*args):
+        calls.append("secondary")
+        return {}
+
+    monkeypatch.setattr(bench, "verify_searches", search)
+    monkeypatch.setattr(bench, "measure_secondary", secondary)
+    monkeypatch.setattr(
+        bench, "verified_segments", lambda *a: calls.append("segments") or 1
+    )
+    monkeypatch.setattr(bench, "verify_secondary", lambda *a: calls.append("replay"))
+    metrics = bench.read(
+        "db", {}, [], 1, [(1, "row")], profile_rows=1, secondary_searches=1
+    )
+    assert calls == [
+        "lookup",
+        "lookup",
+        "search",
+        "search",
+        "secondary",
+        "segments",
+        "replay",
+    ]
+    assert metrics["reopened_segments"] == 1
 
 
 def test_rotation_preserves_index_coverage():
@@ -165,6 +209,34 @@ def test_successor_repeats_all_probes_after_rewrap(tmp_path, monkeypatch):
         and result["recovery_lookup_ms"] == 2
         and result["rewrap_ms"] == 3
     )
+
+
+@pytest.mark.parametrize(
+    "managed, binary", [(False, "cli"), (False, None), (True, None)]
+)
+def test_all_unisolated_controls_require_full_index_coverage(
+    tmp_path, monkeypatch, managed, binary
+):
+    import directory_primary_encryption as bench
+
+    monkeypatch.setattr(bench, "storage_options", lambda *a, **kw: {})
+    monkeypatch.setattr(bench, "build", lambda *a: {})
+
+    def read(*args, profile_rows):
+        assert profile_rows == 3
+        return {"reopened_segments": 2}
+
+    monkeypatch.setattr(bench, "read", read)
+    result = bench.trial(
+        tmp_path,
+        managed,
+        [{"a": {}, "b": {}}, {"c": {}}],
+        [],
+        binary,
+        0,
+        [("c", "term")],
+    )
+    assert result["reopened_segments"] == 2
 
 
 def test_secondary_fixture_reconstructs_both_vectors_and_cross_batch_edges():
@@ -366,7 +438,7 @@ def test_default_recall_rejects_invalid_hits(key):
         default_dense_self_hits(db, [0], 3, 8)
 
 
-@pytest.mark.parametrize("changed", [None, "library", "cli"])
+@pytest.mark.parametrize("changed", [None, "library", "cli", "invalid_peak"])
 def test_pairs_pin_library_and_rewrap_cli(tmp_path, monkeypatch, capsys, changed):
     import json
     import sys
@@ -393,13 +465,14 @@ def test_pairs_pin_library_and_rewrap_cli(tmp_path, monkeypatch, capsys, changed
         assert worker is bench.isolated_worker and args.binary == binary.resolve()
         assert bench.os.environ["ANTFLY_LIBRARY"] == str(library.resolve())
         calls.append((managed, phase))
-        if changed and phase == "recovery":
+        if changed in ("library", "cli") and phase == "recovery":
             # A same-content replacement must invalidate this generation too.
             original = tmp_path / changed
             replacement = tmp_path / "replacement"
             replacement.write_bytes(original.read_bytes())
             replacement.replace(original)
-        return SimpleNamespace(result=lambda: {f"{phase}_peak_rss_bytes": 10})
+        peak = 0 if changed == "invalid_peak" and phase == "recovery" else len(calls)
+        return SimpleNamespace(result=lambda: {f"{phase}_peak_rss_bytes": peak})
 
     monkeypatch.setattr(
         bench,
@@ -408,13 +481,17 @@ def test_pairs_pin_library_and_rewrap_cli(tmp_path, monkeypatch, capsys, changed
     )
     monkeypatch.setattr(bench, "rewrap", lambda root, cli: 3)
     if changed:
-        with pytest.raises(ValueError, match="changed during comparison"):
+        reason = "invalid benchmark" if changed == "invalid_peak" else "changed during"
+        with pytest.raises(ValueError, match=reason):
             bench.main()
         assert not capsys.readouterr().out
         return
     bench.main()
     reports = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [r["mode"] for r in reports] == ["plain", "managed"]
+    assert reports[0]["worst_peak_rss_bytes"] == {"build": 9, "read": 10}
+    assert reports[1]["worst_peak_rss_bytes"] == {"build": 6, "read": 7, "recovery": 8}
+    assert reports[1]["median"]["recovery_peak_rss_bytes"] == 6.5
     assert calls == [
         (managed, phase)
         for managed in (False, True, True, False)

@@ -1,6 +1,6 @@
 {
   "antfly-embedded/src/common/backup_files.zig": [
-    ["publishTemporaryFileNoReplace", "hardLink"]
+    ["linkTemporaryFile", "hardLink"]
   ],
   "antfly-embedded/src/storage/background_runtime.zig": [
     [null, "IoStorage"],
@@ -427,7 +427,6 @@
     ["persist", "createFile"],
     ["persistBytes", "createFilePortable", "writer"],
     ["loadGcFromDir", "openFile"],
-    ["loadFromDir", "openFile"],
     ["testWritePublication", "createFilePortable", "writer"]
   ],
   "antfly/src/data/managed_learner.zig": [
@@ -522,6 +521,9 @@
   ],
   "antfly/src/metadata/agent_placement.zig": [
     ["publishSeal", "createFile", "openFile"]
+  ],
+  "antfly/src/metadata/fk_initial_retirement_contract.zig": [
+    ["loadFromDir", "openFile"]
   ],
   "antfly/src/metadata/quepaxa_catalog_runtime.zig": [
     ["lockMetadataRoot", "createFile"]
@@ -640,6 +642,7 @@
     ["checkpointSize", "openFile"],
     ["writeCheckpoint", "openFile"],
     ["persistInstalledOriginForRecipient", "createFilePortable", "writer", "openFile"],
+    ["writeEnrolledControls", "createFilePortable", "writeStreamingAll"],
     ["extractCheckpoint", "createFilePortable", "writer"],
     ["keyring", "writeFile"]
   ],

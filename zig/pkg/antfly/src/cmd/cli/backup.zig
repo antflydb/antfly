@@ -17,7 +17,7 @@ const std = @import("std");
 const antfly = @import("../../cli_root.zig");
 const antfly_client = @import("antfly-client");
 const cli = @import("mod.zig");
-const platform_time = antfly.platform_time;
+const backup_wait = @import("antfly_local_sources").cmd_cli_backup_wait;
 
 const lite_restore_staging = @import("../../standalone/restore_staging_bridge.zig");
 const portable_backup = antfly.portable_backup;
@@ -29,43 +29,13 @@ const publishTemporaryFileNoReplace = encrypted.publishTemporaryFileNoReplace;
 const deleteFile = encrypted.deleteFile;
 
 const default_restore_wait_timeout_ms: u64 = 30 * 60 * 1000;
-const restore_poll_interval_ms: u64 = 1000;
-const restore_poll_ambiguous_grace_polls: u8 = 5;
+const restore_poll_ambiguous_grace_polls = backup_wait.restore_poll_ambiguous_grace_polls;
 const max_restore_tables: usize = 256;
 const default_backup_list_limit: usize = 100;
 const max_backup_list_limit: usize = 1000;
 
-const RestorePollDisposition = enum { use_data, retry, invalid };
-
-const RestorePollState = struct {
-    consecutive_ambiguous_polls: u8 = 0,
-
-    fn observe(self: *RestorePollState, status_code: u16, has_data: bool) RestorePollDisposition {
-        if (has_data) {
-            self.consecutive_ambiguous_polls = 0;
-            return .use_data;
-        }
-
-        return switch (status_code) {
-            // Explicitly transient responses reset the bounded ambiguity
-            // streak. The overall restore timeout still bounds retries.
-            408, 429, 502, 503, 504 => blk: {
-                self.consecutive_ambiguous_polls = 0;
-                break :blk .retry;
-            },
-            // A follower can briefly lack a newly committed job, and an
-            // upstream can emit a short 500 burst. Bound only consecutive
-            // ambiguous observations so a late blip does not terminate an
-            // otherwise healthy long-running restore.
-            404, 500 => blk: {
-                if (self.consecutive_ambiguous_polls >= restore_poll_ambiguous_grace_polls) break :blk .invalid;
-                self.consecutive_ambiguous_polls += 1;
-                break :blk .retry;
-            },
-            else => .invalid,
-        };
-    }
-};
+const RestorePollDisposition = backup_wait.RestorePollDisposition;
+const RestorePollState = backup_wait.RestorePollState;
 
 const BackupArgs = struct {
     help: bool = false,
@@ -709,12 +679,10 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
     if (opts.url) |value| try client.setBaseUrl(value);
 
     if (opts.job_id) |job_id| {
-        var response = try client.getRestoreJobResponse(job_id);
+        const budget = if (opts.wait) backup_wait.WaitBudget.start(opts.wait_timeout_ms) else null;
+        var response = if (budget) |wait| try wait.fetch(client, job_id) else try client.getRestoreJobResponse(job_id);
         defer response.deinit();
-        if (response.data) |data| {
-            if (!std.mem.eql(u8, data.value.job_id, job_id)) return error.InvalidRestoreResponse;
-        }
-        try writeRestoreResponse(allocator, io, client, &response, opts.wait, opts.wait_timeout_ms);
+        try writeRestoreResponse(allocator, io, client, &response, budget);
         return;
     }
 
@@ -728,7 +696,7 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
         defer plan.deinit(allocator);
         var resp = try client.restoreTableWithOptions(plan.tableName(), plan.request, .{ .idempotency_key = opts.idempotency_key });
         defer resp.deinit();
-        try writeRestoreResponse(allocator, io, client, &resp, opts.wait, opts.wait_timeout_ms);
+        try writeRestoreResponse(allocator, io, client, &resp, if (opts.wait) backup_wait.WaitBudget.start(opts.wait_timeout_ms) else null);
         return;
     }
 
@@ -748,7 +716,7 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
             return err;
         };
         defer resp.deinit();
-        try writeRestoreResponse(allocator, io, client, &resp, opts.wait, opts.wait_timeout_ms);
+        try writeRestoreResponse(allocator, io, client, &resp, if (opts.wait) backup_wait.WaitBudget.start(opts.wait_timeout_ms) else null);
         return;
     }
 
@@ -768,7 +736,7 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
         .restore_mode = opts.restore_mode,
     }, .{ .idempotency_key = opts.idempotency_key });
     defer resp.deinit();
-    try writeRestoreResponse(allocator, io, client, &resp, opts.wait, opts.wait_timeout_ms);
+    try writeRestoreResponse(allocator, io, client, &resp, if (opts.wait) backup_wait.WaitBudget.start(opts.wait_timeout_ms) else null);
 }
 
 fn writeRestoreResponse(
@@ -776,17 +744,16 @@ fn writeRestoreResponse(
     io: std.Io,
     client: *antfly_client.AntflyClient,
     accepted: *antfly_client.openapi.ApiResponse(antfly_client.types.RestoreJob),
-    wait: bool,
-    timeout_ms: u64,
+    budget: ?backup_wait.WaitBudget,
 ) !void {
     cli.expectHttpSuccess(accepted.*);
     const initial = if (accepted.data) |*data| data.value else return error.InvalidRestoreResponse;
-    if (!wait or isTerminalRestorePhase(initial.phase)) {
+    if (budget == null or isTerminalRestorePhase(initial.phase)) {
         try cli.writeJson(allocator, io, initial);
         return restorePhaseResult(initial.phase);
     }
 
-    var terminal = @import("antfly_local_sources").cmd_cli_backup_wait.waitForAcceptedRestore(client, io, initial, timeout_ms) catch |err| {
+    var terminal = backup_wait.waitForAcceptedRestore(client, io, initial, budget.?) catch |err| {
         try cli.writeJson(allocator, io, initial);
         return err;
     };
@@ -798,11 +765,11 @@ fn writeRestoreResponse(
     return restorePhaseResult(job.phase);
 }
 
-pub const waitForRestoreJob = @import("antfly_local_sources").cmd_cli_backup_wait.waitForRestoreJob;
+pub const waitForRestoreJob = backup_wait.waitForRestoreJob;
 
-pub const isTerminalRestorePhase = @import("antfly_local_sources").cmd_cli_backup_wait.isTerminalRestorePhase;
+pub const isTerminalRestorePhase = backup_wait.isTerminalRestorePhase;
 
-pub const restorePhaseResult = @import("antfly_local_sources").cmd_cli_backup_wait.restorePhaseResult;
+pub const restorePhaseResult = backup_wait.restorePhaseResult;
 
 pub fn prepareInputRestorePlan(
     allocator: std.mem.Allocator,
@@ -1287,6 +1254,18 @@ test "restore cli validation rejects unsupported input extension" {
     var iter = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
     const opts = try parseRestoreArgs(&iter);
     try std.testing.expectError(error.InvalidRestoreInputPath, validateRestoreArgs(opts));
+}
+
+test "restore wait shares a strict deadline across lookup and polling" {
+    const budget: backup_wait.WaitBudget = .{ .started_ns = 3, .timeout_ns = 100 };
+    try std.testing.expectEqual(100, try budget.remainingNsAt(3));
+    try std.testing.expectEqual(1, try budget.remainingNsAt(102));
+    try std.testing.expectError(error.RestoreWaitTimeout, budget.remainingNsAt(103));
+    try std.testing.expectError(error.RestoreWaitTimeout, budget.remainingNsAt(104));
+    const immediate = backup_wait.WaitBudget.start(0);
+    try std.testing.expectError(error.RestoreWaitTimeout, immediate.remainingNsAt(immediate.started_ns));
+    const saturated = backup_wait.WaitBudget.start(std.math.maxInt(u64));
+    try std.testing.expectEqual(std.math.maxInt(u64), try saturated.remainingNsAt(saturated.started_ns));
 }
 
 test "restore polling response classification retries transient statuses" {

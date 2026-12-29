@@ -536,7 +536,10 @@ def inventory(raw, *, key_descriptors=None, mount_pins=None, base=Path(), audit=
         ):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
         validate_authority_pin(copy)
-        if "managed_checkpoint_journal" in copy:
+        if (
+            "managed_checkpoint_journal" in copy
+            or "managed_checkpoint_verification" in copy
+        ):
             validate_checkpoint_journal(copy, key_descriptors=key_descriptors)
         if "quepaxa_generation" in copy:
             if (

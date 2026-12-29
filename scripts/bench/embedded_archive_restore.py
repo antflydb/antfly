@@ -27,6 +27,8 @@ The candidate limits apply independently through close (--max-peak-rss-bytes),
 through the integrity walk (--max-verification-rss-bytes), and to the separate
 reader (--cold-reopen --max-cold-reopen-rss-bytes). These are high-water marks
 within each process. The harness checks them after the workers finish.
+After timing and verifying the restored file, require two failed read-only
+opens, one without credentials and one with only the archive keyring.
 
 Compare computes rates for each trial before taking medians. Raw values
 count the random input before hex or base64 encoding.
@@ -66,7 +68,7 @@ from lite_backup_encryption import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from recovery.authority import open_pinned  # noqa: E402
-from recovery.evidence import file_generation, pin_inventory_file  # noqa: E402
+from recovery.evidence import file_generation, pin_inventory_file, unique_fields  # noqa: E402
 
 
 def document(index, size):
@@ -412,11 +414,39 @@ def verify_restored(path, recovery, info):
                     if table.lookup(str(i)) != document(i, info["value_bytes"]):
                         raise ValueError(f"restore mismatch at row {i}")
         # Keep the integrity walk out of the timed import and search passes.
-        if not db.check()["valid"]:
+        if db.check()["valid"] is not True:
             raise ValueError("restored Lite file failed integrity checks")
         verification["integrity_verified"] = True
     verification["peak_through_verification_bytes"] = peak_rss_bytes()
     return verification
+
+
+DESTINATION_DENIALS = {
+    "without_key": "LiteFileKeyRequired",
+    "archive_key": "InvalidLiteFileCredentials",
+}
+
+
+def verify_destination_keys(path, archive_key):
+    """A successful keyed read alone cannot prove independent file protection."""
+    import antfly_embedded as af
+
+    observed = {}
+    for label, keyring in (("without_key", None), ("archive_key", archive_key)):
+        try:
+            opened = af.open_readonly(path, file_keyring=keyring)
+        except af.errors.InvalidArgumentError as exc:
+            # The C ABI may prefix the native error name with diagnostic text.
+            name = exc.message.rsplit(": ", 1)[-1]
+            if name != DESTINATION_DENIALS[label]:
+                raise ValueError(
+                    f"unexpected destination key rejection: {label}"
+                ) from None
+            observed[label] = name
+        else:
+            opened.close()
+            raise ValueError(f"restored destination unexpectedly opened: {label}")
+    return observed
 
 
 @contextmanager
@@ -458,11 +488,14 @@ def restore(root, destination=None, file_keyring=None, *, source_sha256=None):
         peak = peak_rss_bytes()
         generation = file_generation(path.lstat())
         verification = verify_restored(path, recovery, info)
+        # Keep expected failures outside the timed work and first-search pass.
+        denials = verify_destination_keys(path, root / "archive-key.json")
         if file_generation(path.lstat()) != generation:
             raise ValueError("restored database changed during verification")
         return {
             **info,
             **verification,
+            "destination_denials": denials,
             "verified_source_sha256": source_sha256,
             "archive_bytes": archive.stat().st_size,
             "restore_seconds": closed - start,
@@ -507,7 +540,10 @@ def parse_profile(stderr):
         if not line.startswith("antfly_lite_restore "):
             print(line, file=sys.stderr)
             continue
-        fields = dict(item.split("=", 1) for item in line.split()[1:])
+        pairs = line.split()[1:]
+        fields = dict(item.split("=", 1) for item in pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate restore profile field")
         event = {"phase": fields["phase"]}
         if "low_memory" in fields:
             if fields["phase"] != "open_generation" or fields["low_memory"] not in (
@@ -523,6 +559,14 @@ def parse_profile(stderr):
             if not value.isdecimal():
                 raise ValueError(f"invalid restore profile counter {key}")
             event[key] = int(value)
+        # Native pressure snapshots return zero counters when unavailable.
+        # A process high-water mark spans every phase, including retries.
+        if (
+            not event["rss_bytes"]
+            or not event["peak_rss_bytes"]
+            or (events and event["peak_rss_bytes"] < events[-1]["peak_rss_bytes"])
+        ):
+            raise ValueError("missing or decreasing native restore RSS")
         # A snapshot belongs to the shared manager. Its high water marks
         # span phases and are independent of the resident process peak.
         if any(key in fields or key + "_peak" in fields for key in RESERVATIONS):
@@ -690,15 +734,18 @@ def profiled_restore(
                 env=env,
                 timeout=timeout,
             )
+            if result.returncode:
+                print(result.stderr, file=sys.stderr, end="")
+                result.check_returncode()
+            report = json.loads(result.stdout, object_pairs_hook=unique_fields)
             cold = None
-            if cold_reopen and not result.returncode:
+            if cold_reopen:
                 # Keep the encrypted copy on the destination volume. No
                 # sidecars, writer process or archive are part of the copy.
                 with tempfile.TemporaryDirectory(dir=destination) as directory:
                     isolated = Path(directory) / "copy.aflite"
                     source = destination / "target.aflite"
-                    receipt = json.loads(result.stdout)
-                    copy_for_cold_reader(source, isolated, receipt)
+                    copy_for_cold_reader(source, isolated, report)
                     copied = file_generation(isolated.lstat())
                     cold = subprocess.run(
                         [
@@ -720,17 +767,13 @@ def profiled_restore(
                     if not cold.returncode and (
                         file_generation(isolated.lstat()) != copied
                         or list(file_generation(source.lstat()))
-                        != receipt["restored_generation"]
+                        != report["restored_generation"]
                     ):
                         raise ValueError("database changed during cold reopen")
         except subprocess.TimeoutExpired as exc:
             if exc.stderr:
                 sys.stderr.buffer.write(exc.stderr[-4096:])
             raise TimeoutError(f"restore worker exceeded {timeout}s") from exc
-    if result.returncode:
-        print(result.stderr, file=sys.stderr, end="")
-        result.check_returncode()
-    report = json.loads(result.stdout)
     if report.get("verified_source_sha256") != source_sha256:
         raise ValueError("restore source digest missing or unexpected")
     phases = parse_profile(result.stderr)
@@ -760,7 +803,7 @@ def profiled_restore(
         if cold.stderr:
             print(cold.stderr, file=sys.stderr, end="")
         cold.check_returncode()
-        report["cold_reopen"] = json.loads(cold.stdout)
+        report["cold_reopen"] = json.loads(cold.stdout, object_pairs_hook=unique_fields)
         report["native_errors"].extend(native_errors(cold.stderr))
     report["worker_retry_warnings"] = result.stderr.count(
         "derived worker retrying recoverable failure"
@@ -890,6 +933,8 @@ class RestoreInputs:
             and report.get("cold_reopen", {}).get("integrity_verified") is not True
         ):
             raise ValueError("missing restore or reader integrity verification")
+        if report.get("destination_denials") != DESTINATION_DENIALS:
+            raise ValueError("missing or invalid destination key denials")
 
 
 def measure_profile(root, destination, file_keyring, **options):
@@ -1149,6 +1194,10 @@ def verified_peak(report, *, cold=False, indexed=False):
     if cold:
         phases.append("peak_rss_bytes")
     previous = 0
+    if not cold and report.get("restore_phases"):
+        # Both the native profiler and the Python worker read ru_maxrss for
+        # this process. Publication finished before import returned to Python.
+        previous = report["restore_phases"][-1]["peak_rss_bytes"]
     for phase in phases:
         value = report.get(phase)
         if type(value) is not int or value <= 0 or value < previous:

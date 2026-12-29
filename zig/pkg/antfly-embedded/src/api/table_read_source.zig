@@ -465,17 +465,6 @@ pub const TableReadSource = struct {
             opts: db_types.LookupOptions,
             consistency: read_gate.ReadConsistency,
         ) anyerror!?LookupResponse = null,
-        /// Coordinator-side lookup for a previously selected group. The
-        /// receiving RPC always uses lookup_group_local_routed instead.
-        lookup_captured_group: ?*const fn (
-            ptr: *anyopaque,
-            alloc: std.mem.Allocator,
-            fence: metadata_api.CatalogRouteFence,
-            table_name: []const u8,
-            key: []const u8,
-            opts: db_types.LookupOptions,
-            consistency: read_gate.ReadConsistency,
-        ) anyerror!?LookupResponse = null,
         scan_group_local: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -1365,12 +1354,13 @@ pub const TableReadSource = struct {
         fence.admission_deadline_ns = request.execution_deadline_ns;
         fence.admission_deadline_io = request.execution_io;
         fence.admission_cancellation = request.cancellation orelse .none;
-        if (self.vtable.lookup_captured_group) |dispatch| {
-            const fenced = try self.lookupOptions(alloc, table_name, key, request);
-            return BoundaryAbi.call("lookup_captured_group", self.boundary_dispatch, dispatch, .{ self.ptr, alloc, fence, table_name, key, fenced, consistency });
-        }
         var local = self;
-        if (local.vtable.lookup_group_local_routed != null) local.route_fence = fence;
+        if (local.vtable.lookup_group_local_routed != null) {
+            // Use the same authenticated path as other private controls.
+            // The serving replica receives a local read, never a route request.
+            local.route_fence = fence;
+            request.route_captured_group = true;
+        }
         return local.lookupGroupLocal(alloc, group, table_name, key, request, consistency);
     }
 

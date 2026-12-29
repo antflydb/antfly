@@ -775,14 +775,24 @@ uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --foc
 ```
 
 Twelve managed checkpoint cases exercise document and relational tables with
-the default file cipher and AES-GCM. They run with Raft on both services,
+default and explicit AES-256-GCM settings. They run with Raft on both services,
 a QuePaxa catalog with Raft data hosts, and QuePaxa on both services.
 The protected files use dedicated Raft voters in all three configurations.
 The relational cases keep each pgwire ticket through catch-up and verify
 the stored outcome after a cold restart. Only a confirmed unknown receipt
 permits resubmission of the same ticket. A failed receipt lookup permits
-another observation. Four more cases run with each catalog engine to check
-that the owner seals the surviving voter and the replacement reopens cold.
+another observation. Six more cases cover a protected Raft data cohort.
+For each metadata backend, the tests seal a surviving voter, reopen a
+replacement cold, and supersede a pinned publication after an election.
+The last case checks the journal across retries, requires new approvals,
+and compares the published and recovered revisions.
+
+Use `--focus encrypted-managed-rotation` for the two live rotation cases.
+For each metadata backend, the runner verifies the capture, both Raft
+generations, the selector and the key envelopes while each voter is stopped.
+It repeats the checks for all three voters after cold recovery. Inspect
+`local_managed_rotation` in the JSON report for the voter IDs and recovered
+prefix. This local inventory excludes copies held by external providers.
 
 To check prepared statements across managed SQL failover on encrypted
 APFS or LUKS2 storage, run the three Raft cases together.
@@ -793,14 +803,24 @@ uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
   > zig/zig-out/managed-sql.json
 ```
 
-The two column cases replace protected values, restart the data voters
-and revoke the shared or separate decrypt roles on the existing session.
+The two column cases import supplied OpenPGP values as a write-only user,
+check that a wrong password leaves the row intact and replay an earlier
+ticket over a newer value. They restart the data voters, revoke shared or
+separate decrypt roles on the existing session and scan every replica
+for plaintext import values and passwords.
 The range case adds 256 rows per input to a sparse join, stops the leader
 and checks protected and public results after revocation. The drill checks
 that the spill directory is empty and scans the cluster files for value
 markers. The JSON report records the server digest and each case's
 ordered checks and elapsed time under `managed_sql_grants`. Elapsed time
 includes setup and recovery and should only be used to diagnose the drill.
+
+Use `--focus statement-selector-grants` for the three cold checks of SQL
+and graph inputs to full-text search and native row-policy changes. Use
+`--focus encrypted-standby-recovery` for six promotion and recovery cases,
+including SQL and Cypher statement output. To rerun one case, add its
+pytest ID from `--list-cases` with `--case`. The runner labels selected
+results separately and checks the same remount and authorization evidence.
 
 To check grant changes during query embedding and reranking, use a
 packaged server and the local Go identity fixture.
@@ -848,6 +868,14 @@ document and relational rows to trigger compaction, recover a lagging voter
 and cold restart the cluster. Each focused report identifies its scope as
 `local-loopback/<focus>`. Only the combined check produces a `local-loopback`
 report.
+
+To exercise the released plaintext transfer paths, pass
+`--focus released-encrypted-transfer --released "$RELEASED_CLI" --released-sha256 "$RELEASED_CLI_SHA256"`.
+Supply the SHA-256 of the extracted executable. The 28 cases cover four
+transfers into QuePaxa, eight into keyed Raft and sixteen rolling upgrades
+with each service order. Use `--focus released-indexed-upgrade` with the
+same release arguments to check document and relational indexes after
+restore, voter loss and rejoin.
 
 The four native archive cases mount separate encrypted source and destination
 filesystems. Run on macOS with `hdiutil` or a Linux host with LUKS2 and mount
@@ -903,7 +931,7 @@ PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly pytho
 
 Both the full run and the signed native primary run require
 `ANTFLY_PQ_OPENSSL` and the absolute path of its matching OpenSSL 3.5+
-libcrypto. The full run checks 89 server cases and one embedded archive
+libcrypto. The full run checks 91 server cases and one embedded archive
 restore. It covers issuer and verifier history, managed checkpoints,
 signed backups, peer and proxy connections, standby, S3 and lake storage.
 
@@ -925,7 +953,7 @@ copies exercise reconciliation without contacting a cloud provider.
 
 The runner uses fresh local identities and rejects skipped, repeated,
 missing and unexpected cases. Accept the report only when the command
-exits successfully. The full report lists 90 passed cases, UTC timestamps,
+exits successfully. The full report lists 92 passed cases, UTC timestamps,
 issuer and relay measurements and tool digests. Under `signed_recovery`, the
 metadata coordinator reports four elapsed times from a monotonic clock.
 The runner rejects missing, repeated, nonpositive or inconsistent timings.
@@ -943,7 +971,7 @@ The full cutover includes intentional failure and recovery exercises.
 
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
 native library to require seventeen more SDK cases and record its digest.
-Expect 107 passes with the native library. The eighteen embedded
+Expect 109 passes with the native library. The eighteen embedded
 cases, including the CLI archive restore, exercise loopback KMS policies.
 The fixture compares every KMS request with the proxy's negotiated group
 after shutdown. Each downgrade control must reach ClientHello and send

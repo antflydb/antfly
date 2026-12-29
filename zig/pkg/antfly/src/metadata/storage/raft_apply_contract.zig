@@ -536,6 +536,9 @@ pub const CatalogProjectionRequest = union(enum) {
     catalog_resolve_table: system_catalog.Target,
     catalog_resolve_identity: system_catalog.Target,
     catalog_resolve_many: system_catalog.ResolveMany,
+    /// Private host projection. An older kernel must reject the new tag
+    /// before it can return identities without the requested policy status.
+    catalog_storage_policy_status: system_catalog.ResolveMany,
     catalog_query_definition: []const u8,
     catalog_write_validation: []const u8,
     catalog_write_validation_revision: void,

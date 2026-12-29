@@ -897,12 +897,14 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
                 defer server.managedFileClose(handle);
                 // The ordinary ticket is still pinned at birth. Neither a
                 // grant nor a different private path can override the fence.
-                try t.expect(server.managedFileOpenCheckpoint(&prepare, .fromSlice(path), .{}, &handle) != .ok);
+                try t.expectEqual(.invalid_protected_field_policy, server.managedFileOpenCheckpoint(&prepare, .fromSlice(path), .{}, &handle));
+                try t.expect(handle == null);
                 var request = prepare;
                 const wrong_pin = try authorization.encodeReopen(a, ticket);
                 defer a.free(wrong_pin);
                 request.ticket = .fromSlice(wrong_pin);
-                try t.expect(server.managedFileOpenCheckpoint(&request, .fromSlice(path), .{}, &handle) != .ok);
+                try t.expectEqual(.invalid_protected_field_policy, server.managedFileOpenCheckpoint(&request, .fromSlice(path), .{}, &handle));
+                try t.expect(handle == null);
                 const pinned = try kernel_authorization.encodeReopen(a, ticket);
                 defer a.free(pinned);
                 request.ticket = .fromSlice(pinned[0 .. bytes.len + 1]);
@@ -910,7 +912,8 @@ fn exerciseReplacement(mode: enum { canonical, selected, live }) !void {
                 request.ticket = .fromSlice(pinned);
                 try t.expectEqual(.invalid_argument, server.managedFileOpen(&request, &handle));
                 try t.expectEqual(.invalid_argument, server.managedFileOpenCheckpoint(&request, .fromSlice(path), .fromSlice(secret), &handle));
-                try t.expect(server.managedFileOpenCheckpoint(&request, .fromSlice(primary_path), .{}, &handle) != .ok);
+                try t.expectEqual(.invalid_replica_state, server.managedFileOpenCheckpoint(&request, .fromSlice(primary_path), .{}, &handle));
+                try t.expect(handle == null);
                 try t.expectEqual(.ok, server.managedFileOpenCheckpoint(&request, .fromSlice(path), .{}, &handle));
                 try t.expectEqual(.ok, server.managedFileRequireWrappingDigest(handle, &.{
                     .operator_secret = .fromSlice(secret),
@@ -1957,7 +1960,8 @@ const successor_fixture = if (@import("builtin").is_test) struct {
             // new reporter can authorize the first local checkpoint capture.
             try t.expectError(error.ReadUnavailable, server.ticket.entry.localCaptureIntent(a, capture_request, server.ticket.reporter));
             try server.update(a, .{ .acknowledge = .{ .plan = plan, .installed = renewed } });
-            const intent = try server.ticket.entry.localCaptureIntent(a, capture_request, server.ticket.reporter);
+            try t.expectError(error.ReadUnavailable, server.ticket.entry.localCaptureIntent(a, capture_request, first.root.reporter_incarnation));
+            const intent = try server.ticket.entry.localCaptureIntent(a, capture_request, renewed.root.reporter_incarnation);
             try t.expectEqual(renewed.rotationPredecessorDigest(), intent.predecessor_sha256);
             const rotation = capture: {
                 var resolved = try node.snapshot_registry.resolve(a, io, .{ .bytes = plan.primary_policy }, plan.group);

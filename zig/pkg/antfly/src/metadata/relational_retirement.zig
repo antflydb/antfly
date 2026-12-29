@@ -92,6 +92,8 @@ pub fn digest(bytes: []const u8) [32]u8 {
     return result;
 }
 
+pub const jobIdentity = native.jobIdentity;
+
 pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Job) {
     if (bytes.len == 0 or bytes.len > 2 * 1024 * 1024) return error.InvalidConstraintRetirement;
     var result = try std.json.parseFromSlice(Job, alloc, bytes, .{ .allocate = .alloc_always });
@@ -100,9 +102,18 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Job) 
     return result;
 }
 
-/// Reject a stale retry before it can consume a proposal slot. Job creation
-/// and removal have their own checks in the applying catalog transaction.
+/// TEMP retirement begins in the issuing command's SQL catalog journal.
+/// Once admitted, the durable job can advance and retry after disconnect.
+pub fn requiresTemporaryCommand(before: topology.TableRecord, after: topology.TableRecord) bool {
+    if (before.relational_retirement_json.len != 0 or after.relational_retirement_json.len == 0) return false;
+    return (before.sql_persistence != null and before.sql_persistence.?.kind == .temporary) or
+        (after.sql_persistence != null and after.sql_persistence.?.kind == .temporary);
+}
+
+/// Reject an unjournaled reservation or stale retry before a generic
+/// compare-and-replace can consume a proposal slot.
 pub fn validateProposal(alloc: std.mem.Allocator, before: topology.TableRecord, after: topology.TableRecord) !void {
+    if (requiresTemporaryCommand(before, after)) return error.InvalidTableDefinitionReplacement;
     if (before.relational_retirement_json.len == 0 or after.relational_retirement_json.len == 0 or
         std.mem.eql(u8, before.relational_retirement_json, after.relational_retirement_json)) return;
     if (!try transitionAllowed(alloc, before, after)) return error.InvalidTableDefinitionReplacement;
@@ -112,7 +123,18 @@ pub fn transitionAllowed(alloc: std.mem.Allocator, before: topology.TableRecord,
     return transitionAllowedForApply(alloc, before, after, .current);
 }
 
-pub const RetryFormat = enum { historical, current };
+pub const RetryFormat = enum {
+    historical,
+    retry_generation,
+    current,
+
+    pub fn activated(version: u16) RetryFormat {
+        const protocol = @import("topology_protocol.zig");
+        if (version >= protocol.index_command_fence_version) return .current;
+        if (version >= protocol.relational_retirement_retry_version) return .retry_generation;
+        return .historical;
+    }
+};
 
 /// Replay depends on the protocol activation in this transaction, never on
 /// which binary happens to be applying the log or which voters are online.
@@ -140,7 +162,7 @@ pub fn transitionAllowedForApply(alloc: std.mem.Allocator, before: topology.Tabl
     const retry = old.value.failure.len != 0 and next.value.failure.len == 0;
     if (retry) {
         // Replay pre-generation commands only for an unversioned job.
-        if (format == .current or next.value.retry_generation != 0 or old.value.retry_generation != 0) {
+        if (format != .historical or next.value.retry_generation != 0 or old.value.retry_generation != 0) {
             const successor = std.math.add(u64, old.value.retry_generation, 1) catch return false;
             if (next.value.retry_generation != successor) return false;
             next.value.retry_generation = old.value.retry_generation;
@@ -158,6 +180,11 @@ pub fn transitionAllowedForApply(alloc: std.mem.Allocator, before: topology.Tabl
         verified_owners == old.value.verified_owners + 1;
     const phase_advance = !failure_changed and old.value.failure.len == 0 and @backingInt(phase) == @backingInt(old.value.phase) + 1 and
         verified_owners == 0 and (old.value.phase == .ready or old.value.verified_owners + 1 == old.value.owners.len);
+    // At ready a whole-table DROP waits for its own topology operation.
+    // A constraint-only job must publish the exact prepared replacement.
+    // The old decoder also allowed an unchanged schema on this transition.
+    if (format == .current and phase_advance and phase == .published and
+        (old.value.drop or !std.mem.eql(u8, after.schema_json, old.value.target_schema_json))) return false;
     return std.mem.eql(u8, old_bytes, next_bytes) and
         (diagnostic or continuation or phase_advance) and
         ((old.value.phase == .ready and phase == .published and !old.value.drop and std.mem.eql(u8, after.schema_json, old.value.target_schema_json)) or
@@ -183,10 +210,14 @@ pub fn permitsMigrationCleanup(alloc: std.mem.Allocator, before: topology.TableR
 }
 
 pub fn permitsDrop(alloc: std.mem.Allocator, table: topology.TableRecord) !bool {
+    return permitsDropForApply(alloc, table, .current);
+}
+
+pub fn permitsDropForApply(alloc: std.mem.Allocator, table: topology.TableRecord, format: RetryFormat) !bool {
     if (table.relational_retirement_json.len == 0) return false;
     var job = try parse(alloc, table.relational_retirement_json);
     defer job.deinit();
-    return job.value.phase == .ready and job.value.drop;
+    return job.value.phase == .ready and job.value.drop and (format != .current or job.value.failure.len == 0);
 }
 
 /// Run again in the authoritative metadata transaction that installs the
@@ -230,6 +261,55 @@ pub fn phaseForOwner(phase: Phase) native.Phase {
         .ready => .ready,
         .published => .ready,
     };
+}
+
+test "relational index publication terminal drop respects failure retry and historical activation" {
+    const protocol = @import("topology_protocol.zig");
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const old = RetryFormat.activated(protocol.index_command_fence_version - 1);
+    try std.testing.expectEqual(RetryFormat.retry_generation, old);
+    try std.testing.expectEqual(RetryFormat.historical, RetryFormat.activated(protocol.relational_retirement_retry_version - 1));
+    try std.testing.expectEqual(RetryFormat.current, RetryFormat.activated(protocol.index_command_fence_version));
+    var job: Job = .{
+        .id = @splat(1),
+        .source_schema_digest = digest("{}"),
+        .target_schema_digest = @splat(2),
+        .generation_set = @splat(3),
+        .generations = &.{@splat(4)},
+        .target_schema_json = "{\"version\":2}",
+        .owners = &.{.{ .group_id = 1, .range_id = 1, .start = "", .end = "" }},
+        .phase = .ready,
+        .drop = true,
+        .failure = "Unavailable",
+    };
+    var table: topology.TableRecord = .{ .table_id = 1, .name = "rows", .schema_json = "{}" };
+    table.relational_retirement_json = try std.json.Stringify.valueAlloc(owned, job, .{});
+    try std.testing.expect(!try permitsDrop(a, table));
+    try std.testing.expect(try permitsDropForApply(a, table, old));
+    var next = table;
+    job.failure = "";
+    next.relational_retirement_json = try std.json.Stringify.valueAlloc(owned, job, .{});
+    try std.testing.expect(!try transitionAllowedForApply(a, table, next, old));
+    try std.testing.expect(!try transitionAllowed(a, table, next));
+    job.retry_generation = 1;
+    next.relational_retirement_json = try std.json.Stringify.valueAlloc(owned, job, .{});
+    try std.testing.expect(try transitionAllowed(a, table, next));
+    try std.testing.expect(try permitsDrop(a, next));
+    for ([_]bool{ true, false }) |drop| {
+        job.drop = drop;
+        job.phase = .ready;
+        table.relational_retirement_json = try std.json.Stringify.valueAlloc(owned, job, .{});
+        job.phase = .published;
+        next = table;
+        next.relational_retirement_json = try std.json.Stringify.valueAlloc(owned, job, .{});
+        try std.testing.expect(try transitionAllowedForApply(a, table, next, old));
+        try std.testing.expectError(error.InvalidTableDefinitionReplacement, validateProposal(a, table, next));
+        next.schema_json = job.target_schema_json;
+        try std.testing.expectEqual(!drop, try transitionAllowed(a, table, next));
+    }
 }
 
 test "distributed txn retirement barrier cursor is monotonic and preserved by failure retry" {

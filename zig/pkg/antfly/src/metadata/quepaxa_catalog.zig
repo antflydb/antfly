@@ -51,6 +51,25 @@ pub fn isRelationalIndexDelivery(command: storage.TransitionCommand) bool {
     };
 }
 
+/// Only a scoped admission, proof or retirement may use the higher decoder. Activation does
+/// not change the general SQL or restore command ceiling.
+pub fn indexCommandFenceDecoder(command: storage.TransitionCommand) ?u16 {
+    const wire = @import("schema_reader_wire.zig");
+    const scoped = switch (command) {
+        .begin_relational_index_publication => |bytes| wire.requiresScopedIndexAdmission(bytes),
+        .ack_relational_index_publication => |bytes| wire.indexOwnerAckDecoderVersion(bytes) == topology_protocol.index_command_fence_version,
+        .accept_relational_index_delivery, .complete_relational_index_source => |bytes| wire.indexDeliveryDecoderVersion(bytes) == topology_protocol.index_command_fence_version,
+        .apply_system_catalog => |bytes| wire.requiresIndexRetirement(bytes),
+        else => false,
+    };
+    return if (scoped) topology_protocol.index_command_fence_version else null;
+}
+
+pub fn lostNativeSettlement(command: storage.TransitionCommand) bool {
+    if (command != .apply_sql_relation_boot) return false;
+    return @import("schema_reader_wire.zig").sqlRelationBootDecoderVersion(command.apply_sql_relation_boot) == topology_protocol.lost_native_settlement_version;
+}
+
 pub fn isGuardedDocumentViewTable(table: @import("table_manager.zig").TableRecord) bool {
     const requirements = table.schema_reader_requirements orelse return false;
     return requirements.semantic_version >= @import("antfly_local_sources").common_schema_readers.sql_view_index_semantic_version;
@@ -92,12 +111,15 @@ pub fn preparedCatalogDecoder(a: std.mem.Allocator, command: storage.TransitionC
             .create => |create| if (isGuardedDocumentViewTable(create.table)) document_views else null,
             else => null,
         },
-        .upsert_table => |table| if (@import("schema_reader_wire.zig").requiresRetirementRetry(table.relational_retirement_json)) topology_protocol.relational_retirement_retry_version else null,
+        .upsert_table => |table| blk: {
+            const version = @import("schema_reader_wire.zig").retirementDecoderVersion(table);
+            break :blk if (version == 0) null else version;
+        },
         .compare_and_replace_table => |change| blk: {
             const wire = @import("schema_reader_wire.zig");
-            if (wire.requiresRetirementRetry(change.expected.relational_retirement_json) or wire.requiresRetirementRetry(change.replacement.relational_retirement_json))
-                break :blk topology_protocol.relational_retirement_retry_version;
-            break :blk if (isGuardedDocumentViewTable(change.expected) or isGuardedDocumentViewTable(change.replacement)) document_views else null;
+            var version = @max(wire.retirementDecoderVersion(change.expected), wire.retirementDecoderVersion(change.replacement));
+            if (isGuardedDocumentViewTable(change.expected) or isGuardedDocumentViewTable(change.replacement)) version = @max(version, document_views);
+            break :blk if (version == 0) null else version;
         },
         else => null,
     };
@@ -138,7 +160,7 @@ pub fn topologyActivationDecoder(version: u16) ?u16 {
     else if (version <= restore_topology_version)
         restore_activation_decoder_version
     else switch (version) {
-        topology_protocol.split_vector_bootstrap_version => version,
+        topology_protocol.split_vector_bootstrap_version, topology_protocol.index_command_fence_version, topology_protocol.lost_native_settlement_version => version,
         topology_protocol.graph_publication_journal_version, topology_protocol.relational_retirement_retry_version => version,
         graph_topology_version => topology_protocol.quepaxa_graph_registry_version,
         graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.fenced_initial_create_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version, topology_protocol.quepaxa_index_receipt_version, topology_protocol.quepaxa_index_delivery_version, topology_protocol.fenced_fk_generation_version, topology_protocol.store_root_replacement_version, topology_protocol.quepaxa_logical_publication_version, topology_protocol.replicated_subscription_version, topology_protocol.subscription_credential_issuer_version, topology_protocol.graph_history_completion_version => version,
@@ -190,6 +212,150 @@ pub fn splitVectorRegistration(command: storage.TransitionCommand) bool {
         .register_store, .upsert_store, .upsert_store_heartbeat => |record| record.artifact_sources_protocol_version == @import("table_manager.zig").split_vector_protocol_version,
         else => false,
     };
+}
+
+test "QuePaxa scoped index admission keeps lost native work above the signed boot floor" {
+    const version = topology_protocol.lost_native_settlement_version;
+    try std.testing.expectEqual(@as(?u16, version), catalogDecoderVersion(version));
+    try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(version));
+    try std.testing.expect(!isProofDecoder(version));
+    const settlement = "{\"command\":{\"settle_lost_native\":{}},\"boot_mldsa87\":{}}";
+    try std.testing.expect(lostNativeSettlement(.{ .apply_sql_relation_boot = settlement }));
+    try std.testing.expect(!lostNativeSettlement(.{ .apply_system_catalog = settlement }));
+    try std.testing.expect(!lostNativeSettlement(.{ .apply_sql_relation_boot = "{\"boot_mldsa87\":{}}" }));
+}
+
+test "QuePaxa scoped index admission binds the native lost-drop reset to its own reservation" {
+    const lifecycle = @import("catalog_lifecycle.zig");
+    const service = @import("service.zig");
+    const wire = @import("schema_reader_wire.zig");
+    const a = std.testing.allocator;
+    var region = std.heap.ArenaAllocator.init(a);
+    defer region.deinit();
+    const owned = region.allocator();
+    const version = topology_protocol.lost_native_settlement_version;
+    const target = .{
+        .native_drop_settlement = @as([32]u8, @splat(1)),
+        .native_reset = .{ .source_group_id = @as(u64, 7) },
+        .empty_generation = true,
+    };
+    const plan = .{ .targets = [_]@TypeOf(target){target} };
+    const encoded = try std.json.Stringify.valueAlloc(owned, plan, .{});
+    const job: storage.TransitionCommand = .{ .create_restore_job_with_staging = .{ .key = "job", .value = "{}", .plan_json = encoded } };
+    try std.testing.expectEqual(@as(?u16, version), try lifecycle.nativeRestoreJobDecoder(a, job));
+    try std.testing.expectEqual(@as(?u16, version), try preparedCatalogDecoder(a, job));
+    try std.testing.expectEqual(version, try service.transitionRequiredCoordinatedDecoderVersion(a, job));
+    for ([_][]const u8{ "reserve", "publish", "cancel_reservation" }, 0..) |action, i| {
+        const command: storage.TransitionCommand = .{ .apply_restore_staging = try std.json.Stringify.valueAlloc(owned, .{
+            .action = action,
+            .plan = plan,
+            .record_reservation_outcome = true,
+        }, .{}) };
+        try std.testing.expectEqual(i == 0, try lifecycle.hasNativeDropReservation(a, command));
+        try std.testing.expectEqual(version, try service.transitionRequiredCoordinatedDecoderVersion(a, command));
+    }
+    for ([_][]const u8{
+        "{\"plan\":{\"targets\":[{\"native_drop_\\u0073ettlement\":null}]}}",
+        "{\"native_drop_settlement\":true}",
+        "{",
+    }) |malformed| {
+        const command: storage.TransitionCommand = .{ .apply_restore_staging = malformed };
+        try std.testing.expect(wire.requiresNativeDropSettlement(malformed));
+        try std.testing.expect(!try lifecycle.hasNativeDropReservation(a, command));
+        try std.testing.expect((try service.transitionRequiredCoordinatedDecoderVersion(a, command)) >= version);
+    }
+    try std.testing.expect(!wire.requiresNativeDropSettlement("{\"schema_json\":\"native_drop_settlement\"}"));
+    try std.testing.expect(!try lifecycle.hasNativeDropReservation(a, .{ .apply_sql_relation_boot = encoded }));
+}
+
+test "QuePaxa scoped index admission joins the native retirement floor on either side of a compare" {
+    const a = std.testing.allocator;
+    const version = topology_protocol.index_command_fence_version;
+    var table: @import("table_manager.zig").TableRecord = .{
+        .table_id = 17,
+        .name = "parents",
+        .sql_persistence = .{
+            .kind = .unlogged,
+            .owner_node_id = 1,
+            .owner_store_id = 1,
+            .generation_instance = @splat(1),
+            .data_generation = 1,
+        },
+    };
+    const initial = table;
+    try std.testing.expectEqual(@as(?u16, null), try preparedCatalogDecoder(a, .{ .upsert_table = initial }));
+    for ([_][]const u8{ "{}", "{\"retry_generation\":1}" }) |bytes| {
+        table.relational_retirement_json = bytes;
+        for ([_]storage.TransitionCommand{
+            .{ .upsert_table = table },
+            .{ .compare_and_replace_table = .{ .expected = table, .replacement = initial } },
+            .{ .compare_and_replace_table = .{ .expected = initial, .replacement = table } },
+        }) |command| {
+            try std.testing.expectEqual(@as(?u16, version), try preparedCatalogDecoder(a, command));
+            try std.testing.expectEqual(version, try @import("service.zig").transitionRequiredCoordinatedDecoderVersion(a, command));
+        }
+    }
+    table.sql_persistence = null;
+    try std.testing.expectEqual(@as(?u16, topology_protocol.relational_retirement_retry_version), try preparedCatalogDecoder(a, .{ .upsert_table = table }));
+}
+
+test "QuePaxa scoped index admission has a dedicated catalog decoder" {
+    const version = topology_protocol.index_command_fence_version;
+    try std.testing.expectEqual(@as(?u16, version), catalogDecoderVersion(version));
+    try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(version));
+    try std.testing.expect(!isProofDecoder(version));
+    try std.testing.expect(version > table_topology_version);
+    const scoped = "{\"plan\":{\"format_version\":2,\"index_command_fence\":{}}}";
+    try std.testing.expectEqual(@as(?u16, version), indexCommandFenceDecoder(.{ .begin_relational_index_publication = scoped }));
+    const pinned = "{\"proof\":{\"native_pin\":{}},\"closure_mldsa87\":\"signed\"}";
+    for ([_]storage.TransitionCommand{
+        .{ .begin_relational_index_publication = "{\"plan\":{\"format_version\":1,\"before\":{\"sql_persistence\":{\"kind\":\"unlogged\"}}}}" },
+        .{ .ack_relational_index_publication = pinned },
+        .{ .accept_relational_index_delivery = pinned },
+        .{ .complete_relational_index_source = pinned },
+    }) |command| try std.testing.expectEqual(@as(?u16, version), indexCommandFenceDecoder(command));
+    try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .ack_relational_index_publication = "{\"proof\":{\"native_pin\":null}}" }));
+    try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .begin_relational_index_publication = "{\"plan\":{\"format_version\":1}}" }));
+    try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .apply_system_catalog = scoped }));
+    try std.testing.expectEqual(@as(?u16, version), indexCommandFenceDecoder(.{ .apply_system_catalog = "{\"sql_relation\":{\"change\":{\"sql_index_retirement\":{}}}}" }));
+    try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .apply_system_catalog = "{\"name\":\"sql_index_retirement\"}" }));
+}
+
+test "QuePaxa scoped index admission needs every decoder and the current voter set" {
+    const Peer = struct {
+        const Support = enum { supported, incompatible, unavailable };
+        const Log = struct {
+            config: struct {
+                members: [3]u64 = .{ 11, 12, 13 },
+                incarnation: ?[32]u8 = @splat('1'),
+            } = .{},
+        };
+        log: *Log,
+        support: Support = .incompatible,
+
+        fn decoderSupport(self: *@This(), required: u16) !Support {
+            try std.testing.expectEqual(topology_protocol.index_command_fence_version, required);
+            return self.support;
+        }
+    };
+    var log: Peer.Log = .{};
+    var peer: Peer = .{ .log = &log };
+    var group = Group(Peer){ .peer = &peer, .store = undefined };
+    const required = indexCommandFenceDecoder(.{ .begin_relational_index_publication = "{\"plan\":{\"format_version\":2,\"index_command_fence\":{}}}" }).?;
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, group.requireNewDecoder(required));
+    peer.support = .unavailable;
+    try std.testing.expectError(error.QuorumUnavailable, group.requireNewDecoder(required));
+    peer.support = .supported;
+    try group.requireNewDecoder(required);
+    const active = group.topologyActivation(required);
+    try std.testing.expect(!group.topologyActivation(required - 1).satisfies(active));
+    log.config.members = .{ 13, 11, 12 };
+    try std.testing.expect(active.satisfies(group.topologyActivation(required)));
+    log.config.members[0] = 14;
+    try std.testing.expect(!active.satisfies(group.topologyActivation(required)));
+    log.config.members = .{ 11, 12, 13 };
+    log.config.incarnation = @splat('2');
+    try std.testing.expect(!active.satisfies(group.topologyActivation(required)));
 }
 
 test "QuePaxa split vector registration has a dedicated catalog decoder" {
@@ -1429,6 +1595,11 @@ pub fn Group(comptime Peer: type) type {
                     try self.requireNewDecoder(decoder);
                 }
             }
+            if (lostNativeSettlement(command) or (command == .apply_restore_staging and try @import("catalog_lifecycle.zig").hasNativeDropReservation(self.peer.alloc, command))) {
+                if (prefix == null) return error.WrongCatalogCut;
+                const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
+                if (!active.satisfies(self.topologyActivation(topology_protocol.lost_native_settlement_version))) return error.ApplicationDecoderUnavailable;
+            }
             if (splitVectorRegistration(command)) {
                 if (prefix == null) return error.WrongCatalogCut;
                 const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
@@ -1441,6 +1612,7 @@ pub fn Group(comptime Peer: type) type {
             }
             const index_wire = @import("schema_reader_wire.zig");
             const index_decoder: u16 = switch (command) {
+                .begin_relational_index_publication, .apply_system_catalog => indexCommandFenceDecoder(command) orelse 0,
                 .complete_relational_index_source, .accept_relational_index_delivery => |bytes| index_wire.indexDeliveryDecoderVersion(bytes),
                 .ack_relational_index_publication => |bytes| if (index_wire.indexOwnerAckDecoderVersion(bytes) > table_topology_version) index_wire.indexOwnerAckDecoderVersion(bytes) else 0,
                 else => 0,

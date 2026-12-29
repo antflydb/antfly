@@ -645,7 +645,7 @@ test "internal capabilities advertise only the serving history apply profile" {
     try std.testing.expect(protocol.maximumForHistoryApply(false) < protocol.batch_history_control_protocol_version);
     const expected = if (@import("storage_source_options").control_only) protocol.batch_protocol_version else protocol.batch_history_control_protocol_version - 1;
     try std.testing.expectEqual(expected, parsed.value.data_raft_batch_protocol_version);
-    try std.testing.expectEqual(if (@import("storage_source_options").control_only) protocol.artifact_effect_protocol else @as(u16, 0), parsed.value.artifact_effect_protocol);
+    try std.testing.expectEqual(if (@import("storage_source_options").control_only) protocol.artifact_reader_protocol else @as(u16, 0), parsed.value.artifact_effect_protocol);
     try std.testing.expectEqual(metadata_api.catalog_route_fence_protocol_current, parsed.value.catalog_route_fence_protocol_version);
 }
 
@@ -6530,7 +6530,7 @@ pub const AntflyApiHandler = struct {
     fn internalCapabilities(_: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return ctx.json(.{
             .data_raft_batch_protocol_version = @import("../common/data_raft_protocol.zig").maximumForHistoryApply(@import("storage_source_options").control_only),
-            .artifact_effect_protocol = if (@import("storage_source_options").control_only) @import("../common/data_raft_protocol.zig").artifact_effect_protocol else @as(u16, 0),
+            .artifact_effect_protocol = if (@import("storage_source_options").control_only) @import("../common/data_raft_protocol.zig").artifact_reader_protocol else @as(u16, 0),
             .catalog_route_fence_protocol_version = metadata_api.catalog_route_fence_protocol_current,
         });
     }
@@ -11309,8 +11309,11 @@ pub const AntflyApiHandler = struct {
     /// sources) as `identity`, without a request: the same SQLJob as the
     /// `/sql` endpoint, run synchronously on the caller's thread, with that
     /// identity's table permissions and row policies and no write authority.
-    /// Returns the `/sql` response JSON (`{columns, rows, ...}`).
-    pub fn executeContextSqlRead(server: *ApiHttpServer, alloc: std.mem.Allocator, read: *ApiHttpServer.ProducerRead, statement: []const u8, parameters: []const std.json.Value, database: []const u8, namespace: []const u8, limit: usize) ![]u8 {
+    /// Returns the `/sql` response JSON (`{columns, rows, ...}`). Expose a
+    /// physical membership corpus only for a successfully delivered direct
+    /// primary read. The hydration table can be an entirely different table.
+    pub fn executeContextSqlRead(server: *ApiHttpServer, alloc: std.mem.Allocator, read: *ApiHttpServer.ProducerRead, statement: []const u8, parameters: []const std.json.Value, database: []const u8, namespace: []const u8, limit: usize, verified_corpus_id: *?u64) ![]u8 {
+        verified_corpus_id.* = null;
         {
             var compiled = sql_compiler.compile(alloc, statement, .{}) catch return error.InvalidContextSourcesConfig;
             defer compiled.deinit();
@@ -11320,11 +11323,12 @@ pub const AntflyApiHandler = struct {
         var preparation = server.sql_preparation_admission.tryAcquireLease() orelse return error.SqlWriteCapacityUnavailable;
         const identity = &read.identity;
         const context = read.context();
+        var corpus_id: ?u64 = null;
         var completion: @import("../pgwire/completion.zig").Completion = .{};
         defer completion.deinit(alloc);
         var job = SQLJob{
             .statement_start_ns = platform_time.monotonicNs(),
-            .adapter = .{ .durable_http_session = true, .read_requirements = .{}, .lake_visibility = .committed, .server = server, .identity = identity, .context = context, .database = database, .namespace = namespace, .session_id = null, .connection_id = null, .inherit_session_database = false, .inherit_session_namespace = false },
+            .adapter = .{ .durable_http_session = true, .read_requirements = .{}, .lake_visibility = .committed, .server = server, .identity = identity, .context = context, .database = database, .namespace = namespace, .session_id = null, .connection_id = null, .inherit_session_database = false, .inherit_session_namespace = false, .context_corpus_id = &corpus_id },
             .statement = statement,
             .prepared_mode = .statement,
             .prepared_id = null,
@@ -11347,12 +11351,17 @@ pub const AntflyApiHandler = struct {
         defer if (job.encoded_read) |encoded| job.prepared_response_budget.allocator().free(encoded);
         if (job.failure) |err| return err;
         if (job.is_write) return error.UnsupportedContextPredicate;
-        if (job.encoded_read) |encoded| return alloc.dupe(u8, encoded);
-        const output = (job.result orelse return error.InvalidContextSourcesConfig).output;
-        const names = try alloc.alloc([]const u8, output.columns.len);
-        defer alloc.free(names);
-        for (output.columns, names) |column, *name| name.* = column.name;
-        return std.json.Stringify.valueAlloc(alloc, .{ .columns = names, .rows = output.rows }, .{});
+        const response = if (job.encoded_read) |encoded| try alloc.dupe(u8, encoded) else blk: {
+            const output = (job.result orelse return error.InvalidContextSourcesConfig).output;
+            const names = try alloc.alloc([]const u8, output.columns.len);
+            defer alloc.free(names);
+            for (output.columns, names) |column, *name| name.* = column.name;
+            break :blk try std.json.Stringify.valueAlloc(alloc, .{ .columns = names, .rows = output.rows }, .{});
+        };
+        errdefer alloc.free(response);
+        try context.ensureActive();
+        verified_corpus_id.* = corpus_id;
+        return response;
     }
 
     fn executeSQLMode(self: *AntflyApiHandler, ctx: *httpx.Context, mode: SQLPreparedMode, resource_id: ?[]const u8) !httpx.Response {
@@ -15761,7 +15770,10 @@ pub const AntflyApiHandler = struct {
         // only callers who may see the source document itself get it.
         const request = tableReadContext(ctx, &authenticated_identity);
         if (try self.checkArtifactSourceRow(ctx, decoded_table_name, decoded_key, authenticated_identity, request)) |denied| return denied;
-        var resp = self.api_server.handlePublicArtifactDependencies(alloc, request, decoded_table_name, decoded_key, decoded_artifact_name, require_current, wait_timeout_ms) catch |err| return dependencyFailure(ctx, err);
+        var resp = self.api_server.handlePublicArtifactDependencies(alloc, request, decoded_table_name, decoded_key, decoded_artifact_name, require_current, wait_timeout_ms) catch |err| {
+            if (!require_current or wait_timeout_ms == 0) return dependencyFailure(ctx, err);
+            return self.dependencyWaitFailure(ctx, err, request, admission, authenticated_identity, decoded_table_name, decoded_key);
+        };
         return releaseArtifactRead(ctx, admission, &resp);
     }
 
@@ -15778,20 +15790,43 @@ pub const AntflyApiHandler = struct {
         return releaseArtifactRead(ctx, admission, &resp);
     }
 
-    fn dependencyFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+    fn explicitDependencyFailure(ctx: *httpx.Context, err: anyerror) !?httpx.Response {
         return switch (err) {
-            error.Forbidden => textResponse(ctx, 403, "forbidden"),
-            error.TableNotFound, error.NotFound => textResponse(ctx, 404, "not found"),
-            error.InvalidArgument => textResponse(ctx, 400, "invalid dependency request"),
-            error.CatalogGenerationChanged => textResponse(ctx, 409, "table generation changed; refresh and retry"),
-            error.DeadlineExceeded, error.Timeout => textResponse(ctx, 504, "request deadline exceeded"),
-            error.Canceled, error.Cancelled => textResponse(ctx, 408, "request canceled"),
-            error.OutOfMemory => err,
-            else => blk: {
-                std.log.warn("context dependency read failed err={s}", .{@errorName(err)});
-                break :blk textResponse(ctx, 503, "dependency state temporarily unavailable; retry");
-            },
+            error.Forbidden => try textResponse(ctx, 403, "forbidden"),
+            error.TableNotFound, error.NotFound => try textResponse(ctx, 404, "not found"),
+            error.InvalidArgument => try textResponse(ctx, 400, "invalid dependency request"),
+            error.CatalogGenerationChanged => try textResponse(ctx, 409, "table generation changed; refresh and retry"),
+            error.DeadlineExceeded, error.Timeout => try textResponse(ctx, 504, "request deadline exceeded"),
+            error.Canceled, error.Cancelled => try textResponse(ctx, 408, "request canceled"),
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
         };
+    }
+
+    fn dependencyFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        if (try explicitDependencyFailure(ctx, err)) |response| return response;
+        std.log.warn("context dependency read failed err={s}", .{@errorName(err)});
+        return textResponse(ctx, 503, "dependency state temporarily unavailable; retry");
+    }
+
+    // A failed poll bypasses both report release checks. Resolve a possible
+    // revocation only on the terminal unavailable path, never between polls.
+    fn dependencyWaitFailure(
+        self: *AntflyApiHandler,
+        ctx: *httpx.Context,
+        err: anyerror,
+        request: operation_contract.RequestContext,
+        admission: ?ApiHttpServer.ManagedReadFence,
+        identity: ?AuthenticatedIdentity,
+        table: []const u8,
+        key: []const u8,
+    ) !httpx.Response {
+        if (try explicitDependencyFailure(ctx, err)) |response| return response;
+        request.ensureActive() catch |failure| return dependencyFailure(ctx, failure);
+        if (admission) |live| live.checkAgent() catch return dependencyFailure(ctx, error.Forbidden);
+        const visible = self.api_server.sourceDocumentVisibleToIdentity(table, key, identity, request) catch |failure| return dependencyFailure(ctx, failure);
+        if (!visible) return dependencyFailure(ctx, error.NotFound);
+        return dependencyFailure(ctx, err);
     }
 
     pub fn listDocumentArtifactManifests(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, key: []const u8, params: metadata_server_openapi.server.ListDocumentArtifactManifestsParams) !httpx.Response {
@@ -28356,6 +28391,47 @@ test "httpx schema rewrite accepted job atomically stores draft and preserves id
     try std.testing.expectEqual(@as(u32, 0), writes.synchronous_update_calls.load(.monotonic));
 }
 
+test "httpx document and artifact release rechecks a moved row after a failed dependency wait" {
+    const Fixture = struct {
+        calls: usize = 0,
+        moved: bool = false,
+
+        fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, key: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqualStrings("item", key);
+            try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
+            try std.testing.expectEqual(std.math.maxInt(u64), opts.execution_deadline_ns.?);
+            const row = if (self.moved) "{\"tenant\":\"other\"}" else "{\"tenant\":\"original\"}";
+            return .{ .version = 1, .json = try alloc.dupe(u8, row) };
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture = Fixture{};
+    var status = AuthStatusSource{};
+    var server = ApiHttpServer.init(a, .{}, status.iface(), .{ .ptr = &fixture, .vtable = &.{ .lookup = Fixture.lookup, .scan = undefined, .query = undefined } }, null);
+    defer server.deinit();
+    var handler = AntflyApiHandler{ .api_server = &server };
+    var scope = [_]usermgr.RowFilterEntry{try usermgr.RowFilterEntry.initOwned(a, "docs", "{\"term\":{\"tenant\":\"original\"}}")};
+    defer scope[0].deinit(a);
+    const identity = AuthenticatedIdentity{ .username = @constCast("viewer"), .row_filter = &scope };
+    const request = operation_contract.RequestContext{ .deadline_ns = std.math.maxInt(u64) };
+    try std.testing.expect(try server.sourceDocumentVisibleToIdentity("docs", "item", identity, request));
+    fixture.moved = true;
+    for ([_]anyerror{ error.Canceled, error.DeadlineExceeded, error.InvalidArgument, error.StorageReadTemporarilyUnavailable }, [_]u16{ 408, 504, 400, 404 }) |err, expected| {
+        var req = try httpx.Request.init(a, .GET, "/");
+        defer req.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &req);
+        defer ctx.deinit();
+        var response = try handler.dependencyWaitFailure(&ctx, err, request, null, identity, "docs", "item");
+        defer response.deinit();
+        try std.testing.expectEqual(expected, response.status.code);
+        if (expected == 404) try std.testing.expectEqualStrings("not found", response.body.?);
+    }
+    try std.testing.expectEqual(2, fixture.calls);
+}
+
 test "httpx document and artifact release rejects stale admission after policy restoration" {
     const a = std.testing.allocator;
     var auth = try initTestAuthManager(a);
@@ -28376,6 +28452,20 @@ test "httpx document and artifact release rejects stale admission after policy r
     }).?;
     try admission.checkAgent();
     try auth.manager.setRowFilter("viewer", "docs", "{}");
+    {
+        var status = AuthStatusSource{};
+        var server = ApiHttpServer.init(a, .{}, status.iface(), null, null);
+        defer server.deinit();
+        var handler = AntflyApiHandler{ .api_server = &server };
+        var req = try httpx.Request.init(a, .GET, "/");
+        defer req.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &req);
+        defer ctx.deinit();
+        var failed = try handler.dependencyWaitFailure(&ctx, error.StorageReadTemporarilyUnavailable, .{}, admission, null, "docs", "item");
+        defer failed.deinit();
+        try std.testing.expectEqual(@as(u16, 403), failed.status.code);
+        try std.testing.expectEqualStrings("forbidden", failed.body.?);
+    }
     for ([_]u16{ 200, 409 }) |status| {
         if (status == 409) try auth.manager.removeRowFilter("viewer", "docs");
         var request = try httpx.Request.init(a, .GET, "/");

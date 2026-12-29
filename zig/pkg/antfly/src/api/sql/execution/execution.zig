@@ -67,6 +67,7 @@ fn diagnoseImplicitFailure(stage: ImplicitFailureStage, phase: []const u8, mutat
 
 test {
     _ = @import("memory_owner.zig");
+    _ = @import("context_corpus.zig");
 }
 
 /// Normalize only snapshot admission failures, before the adapter publishes
@@ -738,6 +739,9 @@ pub const Adapter = struct {
     read_requirements: @import("antfly_local_sources").sql_read_requirements.Requirements = .{},
     receipt_wait_budget: ReceiptWaitBudget = .{},
     shared_receipt_wait_budget: ?*ReceiptWaitBudget = null,
+    /// Optional output owned by one synchronous context source read. Only
+    /// the actual execution binding can identify its membership table.
+    context_corpus_id: ?*?u64 = null,
     /// A transport may consume borrowed result columns within the same policy,
     /// settings and snapshot scope as ordinary execution. Mutation and active
     /// transaction paths continue to own their acknowledgement result.
@@ -1331,6 +1335,11 @@ pub const Adapter = struct {
         statement_backend.transaction_start = statement_instant;
         statement_backend.decision_provider = self.decision_provider;
         if (compiled.uses_current_setting and statement_backend.setting_capture == null) statement_backend.setting_capture = self.settingCapture();
+        var corpus: @import("context_corpus.zig").Observer = undefined;
+        if (self.context_corpus_id) |id| {
+            if (self.session_id == null and self.connection_id == null and !self.server.tenantTraffic(self.identity.*))
+                corpus.install(&statement_backend, compiled, self.database, self.namespace, id);
+        }
         var statement_limits = limits;
         if (managed_point_mutation) statement_limits.spill_bytes = 0;
         return self.executeImplicit(alloc, compiled, parameters, statement_limits, statement_backend, &advisory_scope) catch |err| {

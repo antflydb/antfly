@@ -31,6 +31,7 @@ const table_file = @import("managed_table_file.zig");
 const hybrid = @import("hybrid_proof.zig");
 const activation = @import("../raft/transport/managed_checkpoint_activation.zig");
 const lineage = @import("../data/storage/managed_decoder_lineage.zig");
+const selection = @import("../data/cohort_selection.zig");
 const A = std.mem.Allocator;
 const Hash = std.crypto.hash.sha2.Sha256;
 pub const Digest = [32]u8;
@@ -206,17 +207,20 @@ fn absorb(hash: *Hash, bytes: []const u8) void {
     hash.update(bytes);
 }
 
+fn manifestIdentity(buf: *[160]u8, binding: [16]u8, seal: successor.Seal) secret.Identity {
+    const cut = seal.cut;
+    return .{
+        .scope = "antfly/data-raft/cohort-checkpoint/v1",
+        .key = std.fmt.bufPrint(buf, "{x}/group-{d}/index-{d}/term-{d}/donor-{d}", .{ &binding, cut.group, cut.index, cut.term, cut.donor }) catch unreachable,
+        .revision = 1,
+    };
+}
+
 pub fn requireManifest(scope: cohort.Scope, seal: successor.Seal, encrypted: []const u8) !void {
     if (encrypted.len == 0 or encrypted.len > max_manifest or !std.meta.eql(digest(encrypted), seal.manifest_sha256))
         return error.CheckpointActivationChanged;
-    const binding = try scope.range.scope(.{ .bytes = scope.primary_policy });
-    const cut = seal.cut;
     var buf: [160]u8 = undefined;
-    const expected: secret.Identity = .{
-        .scope = "antfly/data-raft/cohort-checkpoint/v1",
-        .key = try std.fmt.bufPrint(&buf, "{x}/group-{d}/index-{d}/term-{d}/donor-{d}", .{ &binding, cut.group, cut.index, cut.term, cut.donor }),
-        .revision = 1,
-    };
+    const expected = manifestIdentity(&buf, try scope.range.scope(.{ .bytes = scope.primary_policy }), seal);
     const envelope = try secret.decode(encrypted);
     if (envelope.cipher != .aes256_gcm or envelope.ciphertext.len == 0 or !expected.eql(envelope.identity))
         return error.InvalidCheckpointActivation;
@@ -710,9 +714,120 @@ pub const Terminal = struct {
     checksum: ?Digest = null,
 };
 
+/// The control client releases its JSON parser before returning. Keep the
+/// two authenticated wrapper names inline and serialize only their text.
+const Wrapper = struct {
+    bytes: [local.common_secret_contract.max_identity_bytes]u8 = @splat(0),
+
+    fn init(name: []const u8) !Wrapper {
+        try local.common_secret_contract.validateName(name);
+        var result: Wrapper = .{};
+        @memcpy(result.bytes[0..name.len], name);
+        return result;
+    }
+
+    fn nameBytes(self: *const Wrapper) []const u8 {
+        return std.mem.sliceTo(&self.bytes, 0);
+    }
+
+    pub fn jsonStringify(self: *const Wrapper, writer: anytype) !void {
+        try writer.write(self.nameBytes());
+    }
+
+    pub fn jsonParse(a: A, source: anytype, options: std.json.ParseOptions) !Wrapper {
+        const name = try std.json.innerParse([]const u8, a, source, options);
+        return init(name) catch return error.UnexpectedToken;
+    }
+};
+
+/// One authenticated transition per control reply, newest first. The
+/// genesis activation is the retained policy row at revision zero, never a
+/// caller-selected stopping point. A missing previous checksum is terminal
+/// only when this transition starts at that exact activation.
+pub const ManifestPage = struct {
+    published: policy.Activation,
+    checksum: Digest,
+    predecessor: policy.Activation,
+    previous_checksum: ?Digest,
+    origin: policy.Activation,
+    binding: [16]u8,
+    source: successor.Seal,
+    converted: successor.Seal,
+    wrappers: [2]Wrapper,
+
+    pub fn require(self: *const ManifestPage, selected: policy.Handoff) !void {
+        _ = try self.published.encode();
+        _ = try self.predecessor.encode();
+        _ = try self.origin.encode();
+        if (selected.operation != null or !std.meta.eql(self.published, selected.published) or
+            !std.meta.eql(self.checksum, selected.checksum) or std.mem.allEqual(u8, &self.checksum, 0) or
+            !std.meta.eql(self.published.scope, self.predecessor.scope) or !std.meta.eql(self.origin.scope, self.published.scope) or
+            self.predecessor.revision >= self.published.revision or self.origin.revision > self.predecessor.revision or
+            std.meta.eql(self.predecessor.cohort, self.published.cohort) or
+            self.converted.cut.index <= self.source.cut.index or self.converted.cut.term < self.source.cut.term or
+            (self.previous_checksum == null) != std.meta.eql(self.predecessor, self.origin))
+            return error.CheckpointActivationChanged;
+        if (self.previous_checksum) |parent| {
+            if (self.origin.revision >= self.predecessor.revision or std.mem.allEqual(u8, &parent, 0))
+                return error.CheckpointActivationChanged;
+        }
+        const cohorts = [_]Digest{ self.predecessor.cohort, self.published.cohort };
+        for ([_]successor.Seal{ self.source, self.converted }, cohorts, &self.wrappers) |seal, roster, *wrapper| {
+            try selection.validateSelection(self.published.scope.data_group, roster, .{
+                .cut = seal.cut,
+                .manifest_sha256 = seal.manifest_sha256,
+            });
+            try local.common_secret_contract.validateName(wrapper.nameBytes());
+        }
+    }
+
+    pub fn previous(self: *const ManifestPage) ?policy.Handoff {
+        return .{ .published = self.predecessor, .checksum = self.previous_checksum orelse return null };
+    }
+
+    const Manifest = struct {
+        manifest_sha256: Digest,
+        dependency: secret.KeyDependency.Descriptor,
+
+        pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+            try writer.beginObject();
+            try writer.objectField("manifest_sha256");
+            try writer.write(self.manifest_sha256);
+            try self.dependency.writeDependency(writer);
+            try writer.endObject();
+        }
+    };
+
+    fn manifest(self: *const ManifestPage, buf: *[160]u8, seal: successor.Seal, wrapper: *const Wrapper) Manifest {
+        // requireManifest checked this exact AFSE identity, revision and
+        // cipher against the signed ciphertext before constructing the page.
+        const dependency: secret.KeyDependency = .{
+            .identity = manifestIdentity(buf, self.binding, seal),
+            .key_id = wrapper.nameBytes(),
+            .cipher = .aes256_gcm,
+        };
+        return .{ .manifest_sha256 = seal.manifest_sha256, .dependency = dependency.describe(.raft_manifest) };
+    }
+
+    pub fn writeDependencies(self: *const ManifestPage, writer: anytype) !void {
+        var source: [160]u8 = undefined;
+        var converted: [160]u8 = undefined;
+        try writer.write(.{
+            .published = self.published,
+            .checksum = self.checksum,
+            .predecessor = self.predecessor,
+            .previous_checksum = self.previous_checksum,
+            .origin = self.origin,
+            .source = self.manifest(&source, self.source, &self.wrappers[0]),
+            .converted = self.manifest(&converted, self.converted, &self.wrappers[1]),
+        });
+    }
+};
+
 pub const Verified = struct {
     arena: std.heap.ArenaAllocator,
     archive: lineage.Archive,
+    origin: policy.Activation,
     plan: files.Plan,
     checksum: Digest,
     previous_checksum: Digest,
@@ -775,6 +890,45 @@ pub const Verified = struct {
             (try secret.decode(self.archive.source_manifest)).key_id,
             (try secret.decode(self.archive.converted_manifest)).key_id,
         };
+    }
+
+    fn manifestPage(self: *const Verified) !ManifestPage {
+        const scope = self.archive.anchors.next.scope;
+        const ids = try self.manifestKeyIds();
+        return .{
+            .published = self.archive.anchors.published,
+            .checksum = self.checksum,
+            .predecessor = self.decision.predecessor,
+            .previous_checksum = if (self.previous() != null) self.previous_checksum else null,
+            .origin = self.origin,
+            .binding = try scope.range.scope(.{ .bytes = scope.primary_policy }),
+            .source = self.decision.sealed,
+            .converted = self.decision.target.converted,
+            .wrappers = .{ try Wrapper.init(ids[0]), try Wrapper.init(ids[1]) },
+        };
+    }
+
+    /// A historical selector must follow the authenticated parent links
+    /// from the same live terminal, exactly as for a voter handoff.
+    pub fn inventory(self: *const Verified, a: A, reader: anytype, selected: policy.Handoff) !ManifestPage {
+        const anchors = self.archive.anchors;
+        const group = anchors.previous.scope.range.metadata_group_id;
+        // A valid historical proof can have a committed outgoing edge. It
+        // must never masquerade as the tip of a shorter inventory.
+        const tip = (try handoff(reader, group, anchors.published)) orelse return error.CheckpointActivationChanged;
+        if (!std.meta.eql(tip.checksum, self.checksum)) return error.CheckpointActivationChanged;
+        if (std.meta.eql(tip, selected)) return self.manifestPage();
+        try requireAncestor(reader, group, .{ .terminal = tip, .prior = selected });
+        var older = try read(a, reader, .{
+            .metadata_group = group,
+            .published = selected.published,
+            .roster = try handoffRoster(reader, group, selected),
+            .snapshot_index = anchors.snapshot_index,
+            .checksum = selected.checksum,
+        });
+        defer older.deinit(a);
+        if (!std.meta.eql(older.origin, self.origin)) return error.CheckpointActivationChanged;
+        return older.manifestPage();
     }
 
     /// For the terminal transition verify the independently selected live
@@ -968,6 +1122,7 @@ pub fn read(a: A, reader: anytype, terminal: Terminal) !Verified {
     return .{
         .arena = arena,
         .archive = .{ .record = record, .anchors = anchors, .source_manifest = source, .converted_manifest = converted },
+        .origin = first,
         .plan = plan,
         .checksum = index.checksum,
         .previous_checksum = index.previous,
@@ -1403,7 +1558,9 @@ pub const testing = if (@import("builtin").is_test) struct {
         try t.expect(verified.previous() == null);
         try t.expectEqualSlices(u8, commit.source_manifest, verified.archive.source_manifest);
         try t.expectEqualSlices(u8, commit.converted_manifest, verified.archive.converted_manifest);
-        for (try verified.manifestKeyIds()) |id| try t.expectEqualStrings("k", id);
+        const wrappers = try verified.manifestKeyIds();
+        try t.expectEqualStrings("k", wrappers[0]);
+        try t.expectEqualStrings("k-next", wrappers[1]);
         for (publication.plan.slots, verified.plan.slots, publication.plan.recipients, verified.plan.recipients) |expected, actual, recipient, replayed| {
             try t.expectEqualSlices(u8, expected.previous.key, actual.previous.key);
             try t.expectEqualSlices(u8, expected.previous.value, actual.previous.value);
@@ -1585,6 +1742,7 @@ pub const testing = if (@import("builtin").is_test) struct {
         const tip = (try handoff(txn, terminal.metadata_group, published)).?;
         try t.expectEqual(second.checksum, tip.checksum);
         var request: policy.HandoffRead = .{ .terminal = tip, .prior = .{ .published = earlier.published, .checksum = previous.checksum } };
+        try t.expectError(error.CheckpointActivationChanged, previous.inventory(a, txn, request.prior.?));
         try requireAncestor(txn, terminal.metadata_group, request);
         request.prior.?.checksum[0] ^= 1;
         try t.expectError(error.CheckpointActivationChanged, requireAncestor(txn, terminal.metadata_group, request));
@@ -1596,5 +1754,63 @@ pub const testing = if (@import("builtin").is_test) struct {
         try t.expectError(error.CheckpointActivationChanged, verifyChain(a, txn, earlier));
         const cold = try lineage.recover(a, authority, &.{ previous.archive, second.archive }, .{});
         try t.expectEqual(published, cold.published);
+
+        // Reopen through the operator's read-only, terminal-pinned protocol.
+        // The new active key wraps both current manifests. Retiring either
+        // earlier key still breaks recovery, even after all live files move.
+        const plan = @import("managed_checkpoint_plan.zig");
+        const client = @import("managed_checkpoint_client.zig");
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var owner: plan.testing.Owner(@TypeOf(txn)) = .{
+            .a = arena.allocator(),
+            .base = txn,
+            .current = current,
+            .revision = published.revision,
+            .publications = 1,
+        };
+        const data = published.scope.data_group;
+        try owner.put(try policy.key(&buf, terminal.metadata_group, data), &try published.encode());
+        try owner.put(try cohort.key(&buf, terminal.metadata_group, data), result.roster);
+        for (result.plan.slots) |slot| {
+            if (!std.mem.eql(u8, slot.previous.key, slot.next.key)) owner.removed = slot.previous.key;
+            try owner.put(slot.next.key, slot.next.value);
+        }
+        const context: local.api_operation.RequestContext = .{ .setting_admin = true };
+        const receipt = try client.submit(&owner, a, context, &.{ .publish = .{
+            .ref = (try plan.Controller.init(a, current)).binding().ref,
+            .decision = decision,
+            .observed_archive = .{ .revision = published.revision, .checksum = result.checksum },
+        } });
+        const entries = try client.ArchiveDependencies.collect(&owner, a, context, &receipt);
+        defer entries.deinit(a);
+        try t.expectEqual(@as(usize, 2), entries.pages.len);
+        const latest = entries.pages[0];
+        const oldest = entries.pages[1];
+        try t.expectEqual(published, latest.published);
+        try t.expectEqual(first.published, oldest.published);
+        try t.expectEqual(oldest.checksum, latest.previous_checksum.?);
+        try t.expectEqual(first.decision.predecessor, latest.origin);
+        try t.expectEqual(latest.origin, oldest.origin);
+        try t.expectEqual(oldest.origin, oldest.predecessor);
+        try t.expect(oldest.previous_checksum == null);
+        for (&latest.wrappers) |*wrapper| try t.expectEqualStrings("k-live", wrapper.nameBytes());
+        try t.expectEqualStrings("k", oldest.wrappers[0].nameBytes());
+        try t.expectEqualStrings("k-next", oldest.wrappers[1].nameBytes());
+        var shortened = latest;
+        shortened.previous_checksum = null;
+        try t.expectError(error.CheckpointActivationChanged, shortened.require(tip));
+        var unrelated = latest.previous().?;
+        unrelated.checksum[0] ^= 1;
+        try t.expectError(error.CheckpointActivationChanged, second.inventory(a, txn, unrelated));
+        // A valid live receipt and a complete latest transition cannot
+        // replace a missing historical manifest or its genesis record.
+        const removed = txn.removed;
+        defer txn.removed = removed;
+        txn.removed = try parent.at(&buf, source_part);
+        try t.expectError(error.NotFound, client.ArchiveDependencies.collect(&owner, a, context, &receipt));
+        txn.removed = try parent.prior(0).at(&buf, index_part);
+        try t.expectError(error.NotFound, client.ArchiveDependencies.collect(&owner, a, context, &receipt));
+        try t.expectEqual(1, owner.publications);
     }
 } else struct {};

@@ -74,6 +74,8 @@ def lite_report():
     return dict(
         status="verified",
         audit="kind-lite-recovery",
+        rekey_to_verified_archive_seconds=0.125,
+        rekey_to_verified_restore_seconds=0.5,
         binary_sha256="ab" * 32,
         file_protection=file,
         archive=archive,
@@ -90,12 +92,14 @@ def lite_report():
             "old_key_on_successor": "Unavailable",
             "new_key_on_original": "Unavailable",
             "wrong_rekey_pin": "BackupArtifactIntegrityMismatch",
+            "unsupported_rekey_cipher": "UnsupportedBackupEncryption",
             "stale_restore_pin": "SourceFileChanged",
             "torn_successor": "EndOfStream",
             "archive_key_on_destination": "Unavailable",
             "no_destination_key": "LiteFileKeyRequired",
         },
         archive_sha256=archive["sha256"],
+        restored_sha256=file["sha256"],
         document_sha256="e" * 64,
         lite_restore=dict(
             file_key_required=True,
@@ -111,11 +115,13 @@ def lite_report():
         (None, "audit", None),
         (None, "audit", "unknown"),
         (None, "archive_sha256", "1" * 64),
+        (None, "restored_sha256", "2" * 64),
         (None, "original_archive", {}),
         (None, "rejections", {}),
         ("rejections", "no_destination_key", "FileNotFound"),
         ("rejections", "torn_successor", "Unavailable"),
         ("rejections", "wrong_rekey_pin", "Unavailable"),
+        ("rejections", "unsupported_rekey_cipher", "Unavailable"),
         ("rejections", "stale_restore_pin", "Unavailable"),
         ("original_archive", "sha256", "b" * 64),
         ("original_archive", "key_dependency", {}),
@@ -161,8 +167,17 @@ def test_lite_rejects_out_of_scope_retained_evidence(section, field, value):
 def test_kind_lite_scan_cannot_be_an_archive(source):
     row = lite_report()
     digest = row[source]["sha256"]
+    row["restored_sha256"] = digest
     row["file_protection"]["sha256"] = digest
     row["lite_restore"]["file_protection"]["sha256"] = digest
+    with pytest.raises(ValueError, match="inconsistent kind Lite"):
+        qualify_report(row, None)
+
+
+def test_kind_lite_reader_and_scan_must_match_the_published_destination():
+    row = lite_report()
+    row["file_protection"]["sha256"] = "9" * 64
+    row["lite_restore"]["file_protection"]["sha256"] = "9" * 64
     with pytest.raises(ValueError, match="inconsistent kind Lite"):
         qualify_report(row, None)
 
@@ -175,6 +190,7 @@ def test_kind_lite_rejects_matching_empty_digest(section):
     if section == "archive":
         row["archive_sha256"] = digest
     if section == "file_protection":
+        row["restored_sha256"] = digest
         row["lite_restore"][section]["sha256"] = digest
     with pytest.raises(ValueError):
         qualify_report(row, None)
@@ -187,6 +203,37 @@ def test_kind_lite_rewrap_does_not_prove_rekey():
         "stream_id"
     ]
     with pytest.raises(ValueError, match="inconsistent kind Lite"):
+        qualify_report(row, None)
+
+
+@pytest.mark.parametrize(
+    "field", ["rekey_to_verified_archive_seconds", "rekey_to_verified_restore_seconds"]
+)
+@pytest.mark.parametrize(
+    "invalid", [None, "3", True, 0, -1, float("nan"), float("inf")]
+)
+def test_kind_lite_rekey_requires_positive_timing(field, invalid):
+    row = lite_report()
+    if invalid is None:
+        del row[field]
+    else:
+        row[field] = invalid
+    with pytest.raises(ValueError, match="rekey timings"):
+        qualify_report(row, None)
+
+
+@pytest.mark.parametrize("elapsed", [0.125, 0.1, 1, 2])
+def test_kind_lite_rekey_requires_ordered_intervals_within_drill(elapsed):
+    row = dict(
+        lite_report(),
+        environment="kind",
+        started_at="2026-12-18T10:20:00Z",
+        completed_at="2026-12-18T10:20:00Z",
+    )
+    # UTC reports carry whole seconds, but the timer is monotonic.
+    qualify_report(row, None)
+    row["rekey_to_verified_restore_seconds"] = elapsed
+    with pytest.raises(ValueError, match="rekey timings"):
         qualify_report(row, None)
 
 
@@ -620,6 +667,204 @@ def test_kind_lite_checks_the_candidate_before_export(monkeypatch):
     monkeypatch.setattr(lite.subprocess, "run", kubectl)
     with pytest.raises(RuntimeError, match="binary changed"):
         lite.drill("unused", "fixture", "fixture", expected_binary="b" * 64)
+
+
+@pytest.mark.parametrize(
+    "drift, error, clock_samples",
+    [
+        (None, None, 3),
+        ("archive", "archive digest or size mismatch", 2),
+        ("original", "original archive replaced", 2),
+        ("published", "destination replaced", 2),
+        ("scanned", "destination replaced", 2),
+        ("hardlink", "private nonempty mounted file", 2),
+        ("empty", "private nonempty mounted file", 2),
+        ("wrong_path", "unexpected checksum output", 2),
+        ("rotate_size", "rekey changed payload size", 1),
+        ("restore_size", "archive replaced", 2),
+        ("rotate_binary", "binary changed", 0),
+        ("restore_binary", "binary changed", 2),
+        ("reader_binary", "binary changed", 2),
+    ],
+)
+def test_kind_lite_times_first_verified_replacement(
+    monkeypatch, drift, error, clock_samples
+):
+    from types import SimpleNamespace
+    import kind_encrypted_recovery as lite
+
+    fixture = lite_report()
+    original = fixture["original_archive"]
+    replacement = fixture["archive"]
+    file = fixture["file_protection"]
+    digests = {
+        "/usr/local/bin/antfly": fixture["binary_sha256"],
+        "/vault/original.afe": original["sha256"],
+        "/vault/new.afe": replacement["sha256"],
+        "/recovered/database.aflite": file["sha256"],
+    }
+    events = []
+    denials = iter(
+        (
+            "wrong_rekey_pin",
+            "unsupported_rekey_cipher",
+            "old_key_on_successor",
+            "new_key_on_original",
+            "torn_successor",
+            "stale_restore_pin",
+            "archive_key_on_destination",
+            "no_destination_key",
+        )
+    )
+    observed = {}
+    active_keys = set()
+    expected_keys = {
+        "exporter": {"writer", "original"},
+        "rotate": {"original", "replacement"},
+        "restore": {"replacement", "destination"},
+        "reader": {"destination"},
+    }
+
+    def clock():
+        events.append("sample")
+        return len(events) / 4
+
+    def kubectl(command, **kwargs):
+        if "exec" not in command:
+            if command[-3:] == ["create", "-f", "-"]:
+                manifest = json.loads(kwargs["input"])
+                name = manifest["metadata"]["name"]
+                if manifest["kind"] == "Secret":
+                    ring = json.loads(manifest["stringData"]["ring"])
+                    assert ring["active"] == name
+                    assert [item["id"] for item in ring["keys"]] == [name]
+                    active_keys.add(name)
+                elif manifest["kind"] == "Pod":
+                    mounted = {
+                        volume["secret"]["secretName"]
+                        for volume in manifest["spec"]["volumes"]
+                        if "secret" in volume
+                    }
+                    assert mounted == expected_keys[name]
+                    assert mounted <= active_keys
+                    if name in ("restore", "reader"):
+                        assert mounted == active_keys
+            elif command[-3:-1] == ["delete", "secret"]:
+                active_keys.remove(command[-1])
+            return SimpleNamespace(stdout="")
+        role = command[command.index("--") - 1]
+        args = command[command.index("--") + 1 :]
+        output = ""
+        if "cat >batch.json" in args:
+            observed.update(json.loads(kwargs["input"])["inserts"])
+        elif args[0] == "sha256sum":
+            assert args[1] == "/usr/local/bin/antfly"
+            digest = "9" * 64 if drift == role + "_binary" else digests[args[1]]
+            output = f"{digest}  {args[1]}\n"
+        elif args[0] == "sh" and "sha256sum" in args[2]:
+            assert 'test -f "$1"; test ! -L "$1"' in args[2]
+            assert 'stat -c "%h %s" "$1"' in args[2]
+            path = args[-1]
+            digest = digests[path]
+            metadata = "1 100"
+            if path == "/vault/original.afe" and role == "restore":
+                if drift == "original":
+                    digest = "9" * 64
+            elif path in ("/vault/new.afe", "/recovered/database.aflite"):
+                if path == "/recovered/database.aflite" and (
+                    (drift == "published" and role == "restore")
+                    or (drift == "scanned" and "scan" in events)
+                ):
+                    digest = "9" * 64
+                if role == "reader":
+                    if drift == "hardlink":
+                        metadata = "2 100"
+                    elif drift == "empty":
+                        metadata = "1 0"
+                    elif drift == "wrong_path":
+                        path = "/recovered/another.aflite"
+                events.append(role + "-digest")
+            output = f"{metadata}\n{digest}  {path}\n"
+        elif args[0] == "sh" and kwargs.get("capture_output"):
+            control = next(denials)
+            events.append(control)
+            if control == "unsupported_rekey_cipher":
+                assert args[-4:] == [
+                    "--source-sha256",
+                    original["sha256"],
+                    "--cipher",
+                    "unsupported",
+                ]
+            name = "lite" if "lite" in args else "cli"
+            reason = fixture["rejections"][control]
+            return SimpleNamespace(
+                stdout=b"", stderr=f"antfly {name}: failed (error.{reason})".encode()
+            )
+        elif args[0] == "sh" and 'test ! -e "$1"' in args[2]:
+            assert 'test ! -L "$1"' in args[2]
+            if role == "rotate":
+                assert args[-1] == "/vault/new.afe"
+                events.append("unpublished")
+            else:
+                assert args[-1] == "/recovered/database.aflite"
+                events.append("unrestored")
+        elif "rekey" in args:
+            assert args[-2:] == ["--source-sha256", original["sha256"]]
+            events.append("rekey")
+        elif "verify" in args:
+            archive = original if role == "exporter" else replacement
+            row = dict(archive, format="afe", payload_bytes=1)
+            if drift == "archive" and role == "restore":
+                row["size_bytes"] += 1
+            if drift == role + "_size":
+                row["payload_bytes"] += 1
+            output = json.dumps(row)
+        elif "lookup" in args:
+            events.append("cold-read")
+            output = json.dumps(
+                dict(found=True, _id="record", _source=observed["record"])
+            )
+        elif "inspect" in args:
+            events.append("scan")
+            output = json.dumps(
+                dict(
+                    source=dict(
+                        format="lite", sha256=file["sha256"], file_protection=file
+                    ),
+                    inventory=dict(documents=1),
+                    completeness=dict(
+                        scan_complete=True,
+                        counts_complete=True,
+                        dependency_analysis_complete=True,
+                    ),
+                )
+            )
+        return SimpleNamespace(stdout=output, returncode=0)
+
+    monkeypatch.setattr(lite, "subprocess", SimpleNamespace(run=kubectl, PIPE=-1))
+    monkeypatch.setattr(lite, "time", SimpleNamespace(monotonic=clock))
+    if drift:
+        with pytest.raises(RuntimeError, match=error):
+            lite.drill("unused", "fixture", "fixture")
+        assert ("cold-read" in events) == (drift == "scanned")
+        assert events.count("sample") == clock_samples
+        return
+    result = lite.drill("unused", "fixture", "fixture")
+    qualify_report(result, fixture["binary_sha256"])
+    assert events.count("unpublished") == 2
+    assert events.count("unrestored") == 3
+    start, archive, end = [i for i, event in enumerate(events) if event == "sample"]
+    assert events[start - 2 : start + 2] == [
+        "unsupported_rekey_cipher",
+        "unpublished",
+        "sample",
+        "rekey",
+    ]
+    assert events[archive - 1] == "rotate-digest"
+    assert result["restored_sha256"] == file["sha256"]
+    assert events[end - 3 : end] == ["cold-read", "scan", "reader-digest"]
+    assert result["rekey_to_verified_archive_seconds"] == (archive - start) / 4
+    assert result["rekey_to_verified_restore_seconds"] == (end - start) / 4
 
 
 def test_data_rotation_binds_session_store_to_each_replica(monkeypatch):
@@ -1908,6 +2153,8 @@ def test_kind_replay_checks_cluster_and_oldest_observation(
     replay(args)
     result = json.loads(capsys.readouterr().out)
     assert result["cluster"] == "restore-fixture" and result["environment"] == "kind"
+    assert result["rekey_to_verified_archive_seconds"] == 0.125
+    assert result["rekey_to_verified_restore_seconds"] == 0.5
     for flags in (
         ["--cluster", "other"],
         ["--max-age-seconds", "299"],

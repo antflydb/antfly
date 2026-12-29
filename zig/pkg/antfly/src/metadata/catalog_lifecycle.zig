@@ -99,12 +99,49 @@ pub fn supportsDecoder(version: u16) bool {
     };
 }
 
+/// The marker raises the minimum decoder even on a malformed envelope.
+/// Only a reservation of an empty native successor may use this activation.
+/// The owning transaction verifies the signed archive and the full plan.
+pub fn hasNativeDropReservation(a: std.mem.Allocator, command: Command) error{OutOfMemory}!bool {
+    const wire = @import("schema_reader_wire.zig");
+    const Target = struct {
+        native_drop_settlement: ?[32]u8 = null,
+        native_reset: ?struct { source_group_id: u64 } = null,
+        empty_generation: bool = false,
+    };
+    const Plan = struct { targets: []const Target };
+    const Reservation = struct { plan: Plan, action: enum { reserve } };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const plan = switch (command) {
+        .create_restore_job_with_staging => |value| blk: {
+            if (!wire.requiresNativeDropSettlement(value.plan_json)) return false;
+            break :blk std.json.parseFromSliceLeaky(Plan, arena.allocator(), value.plan_json, opts) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        },
+        .apply_restore_staging => |bytes| blk: {
+            if (!wire.requiresNativeDropSettlement(bytes)) return false;
+            const reservation = std.json.parseFromSliceLeaky(Reservation, arena.allocator(), bytes, opts) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+            break :blk reservation.plan;
+        },
+        else => return false,
+    };
+    var found = false;
+    for (plan.targets) |target| if (target.native_drop_settlement) |digest| {
+        const guard = target.native_reset orelse return false;
+        if (!target.empty_generation or guard.source_group_id == 0 or std.mem.allEqual(u8, &digest, 0)) return false;
+        found = true;
+    };
+    return found;
+}
+
 /// All encrypted native operations require voters able to enforce
 /// the admitted repository identity through retries and restore cleanup.
 pub fn nativeRestoreJobDecoder(a: std.mem.Allocator, command: Command) error{OutOfMemory}!?u16 {
     const inputs = @import("../api/restore_job_inputs.zig");
     const record = switch (command) {
         .create_restore_job, .upsert_restore_job => |job| job,
+        .create_restore_job_with_staging => return if (try hasNativeDropReservation(a, command)) protocol.lost_native_settlement_version else null,
         else => return null,
     };
     if (!try inputs.requiresNativeBackupVersion(a, record.value)) return null;

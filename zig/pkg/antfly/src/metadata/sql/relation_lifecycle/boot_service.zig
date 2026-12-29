@@ -39,7 +39,10 @@ pub fn submit(svc: anytype, alloc: std.mem.Allocator, context: operation.Request
     var request = try wire.Request.parseSubmission(alloc, bytes);
     defer request.deinit();
     if (request.value.metadata_group_id != svc.metadata_group_id) return error.SqlRelationOwnerChanged;
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, schema_reader_wire.sqlRelationBootDecoderVersion(bytes));
+    const required = schema_reader_wire.sqlRelationBootDecoderVersion(bytes);
+    if (required == @import("../../topology_protocol.zig").lost_native_settlement_version)
+        try @import("../../service.zig").ensureDurableDecoderActivation(svc, context, required);
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     svc.lockCatalogMutation();
     var locked = true;
     defer if (locked) svc.unlockCatalogMutation();

@@ -160,12 +160,15 @@ fn unionSlot(ticket: files.TicketRequest, start: change.Start, previous: cohort.
     return departed orelse error.CheckpointActivationChanged;
 }
 
-pub fn inherited(a: A, reader: anytype, authority: birth.RangeAuthority, floor: policy.Activation, count: usize) ![]pins.Wrapping {
-    const initial: pins.Wrapping = if (authority.pending.definition.policy.initial_wrapping_keys) |key| .{
+pub fn initialWrapping(authority: birth.RangeAuthority) !pins.Wrapping {
+    return if (authority.pending.definition.policy.initial_wrapping_keys) |key| .{
         .digest = try files.Rotation.wrappingDigest(key.file, key.field),
         .refs = try files.RotationWrappingKeyRefs.init(key.file, key.field),
     } else .{};
-    return archive.inheritedWrapping(a, reader, authority.pending.group, floor, count, initial);
+}
+
+pub fn inherited(a: A, reader: anytype, authority: birth.RangeAuthority, floor: policy.Activation, count: usize) ![]pins.Wrapping {
+    return archive.inheritedWrapping(a, reader, authority.pending.group, floor, count, try initialWrapping(authority));
 }
 
 /// Available only after an exact, read-only inspection in a single fenced

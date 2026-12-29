@@ -404,28 +404,52 @@ pub const Session = struct {
         return result;
     }
 
-    fn sendStartupError(self: *Session, err: anyerror) !void {
-        // The settings read can fail directly, while native enrollment can
-        // supply the generic SQL diagnostic. Preserve specific diagnostics
-        // and receipts. A reconnect never authorizes replay of a statement.
-        const generic = if (self.diagnostic.code) |*code| std.mem.eql(u8, code, "XX000") and self.diagnostic.retryable == null else true;
-        if (self.identity != null and self.replication_mode == .normal and generic and self.diagnostic.transaction_id == null) {
-            switch (err) {
-                error.QuorumUnavailable, error.SessionWriteUnavailableBeforeProposal, error.SessionWriteNotLeaderBeforeProposal => {
-                    self.diagnostic.set("57P03", "The database is temporarily unavailable for new connections.", null, true);
-                },
-                error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown, error.SourceOutcomeUnresolved => {
-                    self.completion.unknown = true;
-                    self.diagnostic.set("40003", "The connection enrollment outcome is unknown.", null, false);
-                },
-                else => {},
+    var startup_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
+
+    fn classifyEnrollmentFailure(self: *Session, err: anyerror) void {
+        const errors = @import("antfly_local_sources").sql_errors;
+        const mapped = errors.commandAdmissionError(err);
+        // A worker may already have supplied a statement diagnostic. Its
+        // presence does not resolve a submitted connection or command write.
+        // Lease loss also uses 40003. A receipt or an explicit unknown
+        // outcome takes precedence over a more general transport error.
+        const has_unknown_receipt = self.diagnostic.transaction_id != null and self.diagnostic.code != null and
+            std.mem.eql(u8, &self.diagnostic.code.?, "40003");
+        if (has_unknown_receipt or errors.isUnknownOutcome(mapped) or mapped == error.SourceOutcomeUnresolved) {
+            self.completion_safe = false;
+            self.completion.unknown = true;
+            if (self.diagnostic.transaction_id) |*id| self.addCompletion(id, null);
+            if (has_unknown_receipt) {
+                self.diagnostic.retryable = false;
+            } else {
+                self.diagnostic.set("40003", "The connection enrollment outcome is unknown.", self.diagnostic.transaction_id, false);
             }
+            return;
         }
+
+        // A direct quorum refusal and a normalized catalog or admission
+        // refusal have distinct wire contracts. Never replace a receipt or
+        // turn a specific backend rejection into a retryable connection error.
+        const generic = if (self.diagnostic.code) |*code| std.mem.eql(u8, code, "XX000") and self.diagnostic.retryable == null else true;
+        if (!generic or self.diagnostic.transaction_id != null) return;
+        switch (mapped) {
+            error.QuorumUnavailable => self.diagnostic.set("57P03", "The database is temporarily unavailable for new connections.", null, true),
+            error.SqlCommandAdmissionUnavailable, error.SqlStatementReadUnavailable => {
+                const safe = errors.describe(mapped);
+                self.diagnostic.set(safe.code, safe.message, null, safe.retryable);
+            },
+            else => {},
+        }
+    }
+
+    fn sendStartupError(self: *Session, err: anyerror) !void {
+        if (self.identity != null and self.replication_mode == .normal) self.classifyEnrollmentFailure(err);
         const code: []const u8 = if (self.diagnostic.code) |*value| value else sqlstate(err);
         if (!@import("builtin").is_test and self.identity != null and std.mem.eql(u8, code, "XX000")) {
             switch (err) {
                 error.EndOfStream, error.ReadFailed, error.WriteFailed => {},
-                else => std.log.err("pgwire startup failed internally err={s}", .{@errorName(err)}),
+                else => if (startup_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                    std.log.err("pgwire startup failed internally err={s}", .{@errorName(err)}),
             }
         }
         if (self.diagnostic.code != null) return self.sendDiagnostic('E', self.diagnostic, null);
@@ -1452,18 +1476,12 @@ pub const Session = struct {
         return result;
     }
 
-    var startup_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
-
     fn startupFailure(self: *Session, err: anyerror) anyerror {
         // Before ReadyForQuery there may be no statement job to attach a
         // diagnostic. Preserve any more specific one supplied by the backend.
         if (self.diagnostic.code == null) {
             const safe = @import("antfly_local_sources").sql_errors.describe(err);
-            if (std.mem.eql(u8, safe.code, "XX000") and std.mem.eql(u8, sqlstate(err), "XX000") and
-                startup_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
-                std.log.warn("pgwire session startup failed internally err={s}", .{@errorName(err)});
-            if (safe.retryable != null or err == error.SqlMutationOutcomeUnknown)
-                self.diagnostic.set(safe.code, safe.message, null, safe.retryable);
+            if (safe.retryable != null) self.diagnostic.set(safe.code, safe.message, self.diagnostic.transaction_id, safe.retryable);
         }
         return err;
     }
@@ -3640,6 +3658,11 @@ test "pgwire typed parameter failures retain actionable PostgreSQL SQLSTATEs" {
     try std.testing.expectEqualStrings("40001", sqlstate(error.RowPolicyCatalogChanged));
 }
 
+test "pgwire replication spool admission reports temporary unavailability" {
+    try std.testing.expectEqualStrings("57P03", sqlstate(error.PgSpoolStorageUnsupported));
+    try std.testing.expectEqualStrings("The replication spool is unavailable.", sqlMessage(error.PgSpoolStorageUnsupported));
+}
+
 test "pgwire transaction pool bounds error delivery after a full queue" {
     const io = std.testing.io;
     var pool: Pool = .{ .capacity = 1, .max_waiters = 0, .wait_timeout_ms = std.math.maxInt(u32) };
@@ -3720,6 +3743,7 @@ fn sqlstate(err: anyerror) []const u8 {
         error.ChangefeedBackpressure, error.HistoryFull, error.HistoryConsumerLimit => "53300",
         error.HistoryTooLarge, error.PgoutputMessageTooLarge, error.PgSpoolMessageTooLarge => "54000",
         error.ChangefeedCapabilityUnsupported => "0A000",
+        error.PgSpoolStorageUnsupported => "57P03",
         error.ActiveSqlTransaction => "25001",
         error.PgReplicationSyntax => "42601",
         error.InvalidReplicationOption, error.DuplicateReplicationOption, error.InvalidReplicationSlotName => "22023",
@@ -3768,6 +3792,7 @@ fn sqlMessage(err: anyerror) []const u8 {
     switch (err) {
         error.ChangefeedResynchronizationRequired, error.HistoryResynchronizationRequired => return "The retained position is no longer available. Resume from a fresh snapshot.",
         error.ChangefeedLeaseExpired => return "The changefeed lease expired. Reopen the feed before resuming.",
+        error.PgSpoolStorageUnsupported => return "The replication spool is unavailable.",
         error.ChangefeedConflict, error.HistoryCheckpointConflict, error.HistoryConsumerConflict => return "The retained replication state changed. Reopen the feed and verify the acknowledged position.",
         error.HistoryAuthorityRequired => return "The retained history owner could not authorize this request.",
         error.HistoryPreparedTransactionsPresent => return "Prepared transactions still own history required by this replication operation.",

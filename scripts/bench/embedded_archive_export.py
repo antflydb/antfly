@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compare file exports from encrypted Lite. Creates synthetic plaintext on disk."""
+"""Compare file exports from encrypted Lite. Requires a protected scratch volume."""
 
 import argparse
 import json
@@ -33,7 +33,9 @@ from embedded_archive_restore import (
     document,
     peak_rss_bytes,
     seed_table,
+    verify_destination_keys,
 )
+from lite_backup_encryption import archive_operation_costs, generation_guard
 
 VERSIONS = {"aes256-gcm": 2}
 MODES = ("stream", "buffered", *VERSIONS)
@@ -63,13 +65,15 @@ def measure(root, archive, mode, operation):
         os.environ["ANTFLY_BACKUP_WRITE_CIPHER"] = mode
     import antfly_embedded as af
     from antfly_embedded import _ffi
-    from antfly_embedded._database import _write_file_atomically
+    from antfly_embedded._database import _write_new_archive
 
     lib = _ffi.get_lib()
     if not os.path.samefile(lib._name, os.environ["ANTFLY_LIBRARY"]):
         raise ValueError("unexpected native library")
     if not hasattr(lib, "antfly_db_backup_file"):
         raise ValueError("native streaming export unavailable")
+    if not hasattr(lib, "antfly_db_import_backup_file"):
+        raise ValueError("native streaming AFB import into encrypted Lite unavailable")
     key = root / "archive" if mode in VERSIONS else None
     target = archive.parent / "restored.aflite"
     started = time.monotonic()
@@ -78,16 +82,19 @@ def measure(root, archive, mode, operation):
             root / "source.aflite", file_keyring=root / "source"
         ) as db:
             if mode == "buffered":
-                # Exercise the previous SDK fallback without an extra Python copy.
+                # Exercise the buffered SDK fallback on a fresh destination.
                 with db._backup_view(None) as view:
-                    _write_file_atomically(str(archive), view)
+                    _write_new_archive(str(archive), view)
             else:
                 db.backup_to_file(archive, keyring=key)
-    elif key:
+    elif operation == "restore":
         with af.create(target, file_keyring=root / "destination") as db:
-            db.import_encrypted_file(archive, keyring=key)
+            if key is None:
+                db.import_backup_file(archive)
+            else:
+                db.import_encrypted_file(archive, keyring=key)
     else:
-        af.restore_file(target, archive)
+        raise ValueError("unknown archive operation")
     elapsed = time.monotonic() - started
     return {
         "seconds": elapsed,
@@ -96,16 +103,17 @@ def measure(root, archive, mode, operation):
     }
 
 
-def verify(root, directory, encrypted, rows, size):
+def verify(root, directory, rows, size):
     import antfly_embedded as af
 
-    key = root / "destination" if encrypted else None
-    with af.open_readonly(directory / "restored.aflite", file_keyring=key) as db:
+    target = directory / "restored.aflite"
+    with af.open_readonly(target, file_keyring=root / "destination") as db:
         for i in range(rows):
             if db.lookup(str(i)) != document(i, size):
                 raise ValueError(f"recovered row {i} differs")
-        if not db.check()["valid"]:
+        if db.check()["valid"] is not True:
             raise ValueError("recovered Lite file failed integrity checks")
+    return verify_destination_keys(target, root / "archive")
 
 
 def check_archive(path, mode, expected):
@@ -121,9 +129,17 @@ def check_archive(path, mode, expected):
 
 
 def compare(root, rows, size, rounds):
-    library = Path(os.environ["ANTFLY_LIBRARY"])
+    requested = Path(os.environ["ANTFLY_LIBRARY"])
+    library = requested.resolve(strict=True)
+    check_library = generation_guard([requested, library], "benchmark library")
     digest = _digest(library)
+    check_library()
     isolated(seed, root, rows, size)
+    check_library()
+    check_source = generation_guard(
+        [root / name for name in ("source.aflite", "source", "archive", "destination")],
+        "embedded source or keyring",
+    )
     samples = []
     expected = None
     for trial in range(rounds):
@@ -133,34 +149,66 @@ def compare(root, rows, size, rounds):
                 archive = directory / (
                     "backup.afe" if mode in VERSIONS else "backup.afb"
                 )
+                check_library()
+                check_source()
                 export = isolated(measure, root, archive, mode, "export")
+                check_library()
+                check_source()
+                check_input = generation_guard([archive], "exported archive")
                 expected = check_archive(archive, mode, expected)
+                # Read the entire export before every restore. Otherwise the
+                # AFB path warms filesystem pages while AFE only reads a header.
+                archive_digest = _digest(archive) if mode in VERSIONS else expected
+                check_input()
                 restore = isolated(measure, root, archive, mode, "restore")
-                restore["destination_bytes"] = (
-                    (directory / "restored.aflite").stat().st_size
-                )
+                check_input()
+                check_library()
+                check_source()
+                target = directory / "restored.aflite"
+                check_target = generation_guard([target], "restored Lite file")
+                restore["destination_bytes"] = target.stat().st_size
                 length = archive.stat().st_size
                 archive.unlink()
-                isolated(verify, root, directory, mode in VERSIONS, rows, size)
+                denials = isolated(verify, root, directory, rows, size)
+                check_target()
+                check_library()
+                check_source()
                 samples.append(
                     dict(
-                        mode=mode, archive_bytes=length, export=export, restore=restore
+                        trial=trial + 1,
+                        mode=mode,
+                        archive_bytes=length,
+                        archive_sha256=archive_digest,
+                        destination_key_denials=denials,
+                        export=export,
+                        restore=restore,
                     )
                 )
     if digest != _digest(library):
         raise ValueError("library changed during measurement")
+    check_library()
+    groups = {mode: [s for s in samples if s["mode"] == mode] for mode in MODES}
+    costs = archive_operation_costs(groups, rows, size)
     medians = {}
-    for mode in MODES:
-        group = [s for s in samples if s["mode"] == mode]
+    worst_peak_rss_bytes = {}
+    for mode, group in groups.items():
         medians[mode] = {
             op: {k: statistics.median(s[op][k] for s in group) for k in group[0][op]}
             for op in ("export", "restore")
+        }
+        worst_peak_rss_bytes[mode] = {
+            op: costs[mode][op]["peak_rss_bytes"] for op in ("export", "restore")
         }
     return dict(
         library_sha256=digest,
         afb_sha256=expected,
         rows=rows,
+        raw_value_bytes_per_row=size,
         hex_payload_bytes_per_row=size * 2,
+        verified_values_per_output=rows,
+        archive_operation_costs=costs,
+        encrypted_source_and_destination=True,
+        worst_peak_rss_bytes=worst_peak_rss_bytes,
         medians=medians,
         samples=samples,
     )

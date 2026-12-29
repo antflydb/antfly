@@ -431,13 +431,29 @@ fn defaultTextConsumer(entry: @import("index_metadata.zig").PhysicalIndexes.Entr
             if (kind != .string or !std.mem.eql(u8, kind.string, "full_text")) return false;
         } else if (@import("index_metadata.zig").looksLikeStoredAlgebraicIndexConfig(definition)) return false;
     }
-    const config = entry.config;
+    return usesDefaultTextSources(entry.config);
+}
+
+/// Call after resolving the physical index and checking its full-text kind.
+/// A named source replaces the implicit routes, even on the default index.
+pub fn usesDefaultTextSources(config: V) bool {
     if (config != .object) return true;
     for ([_][]const u8{ "artifact_name", "chunk_name" }) |field| {
         if (config.object.get(field)) |source| if (source != .null) return false;
     }
     if (config.object.get("sources")) |sources| if (sources == .array and sources.array.items.len != 0) return false;
     return true;
+}
+
+/// Use the same routing rules for query authorization and mutation fences.
+/// The query arena owns any synthesized names for embedding chunkers.
+pub fn addDefaultTextSources(a: A, catalog: V, names: *std.StringArrayHashMapUnmanaged(void)) !void {
+    if (catalog != .object) return error.InvalidTableIndexMetadata;
+    var active: DefaultTextRoutes = .{};
+    defer active.routes.deinit(a);
+    try active.visitCatalog(a, catalog, .collect);
+    var iter = active.routes.keyIterator();
+    while (iter.next()) |name| try names.put(a, name.*, {});
 }
 
 fn chunkerFeedsDefaultText(chunker: V) bool {

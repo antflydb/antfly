@@ -275,23 +275,7 @@ pub const Candidate = struct {
     }
 
     pub fn requireCatalogWithdrawal(a: A, before: integrity.Catalog, after: integrity.Catalog) !void {
-        if (!std.mem.eql(u8, &before.incarnation, &after.incarnation) or !eq(before.checks_digest, after.checks_digest) or
-            before.next_generation != after.next_generation or before.bindings.len != after.bindings.len) return error.InvalidSchemaValidationJob;
-        var allocations: std.AutoHashMapUnmanaged(u64, integrity.Binding) = .empty;
-        defer allocations.deinit(a);
-        try allocations.ensureTotalCapacity(a, @intCast(before.bindings.len));
-        for (before.bindings) |binding| {
-            const result = allocations.getOrPutAssumeCapacity(binding.allocation);
-            if (result.found_existing) return error.InvalidSchemaValidationJob;
-            result.value_ptr.* = binding;
-        }
-        for (after.bindings) |next| {
-            const previous = (allocations.fetchRemove(next.allocation) orelse return error.InvalidSchemaValidationJob).value;
-            if (!std.mem.eql(u8, &previous.generation, &next.generation) or previous.definition.kind != next.definition.kind or
-                !std.mem.eql(u8, previous.definition.name, next.definition.name) or !eq(previous.definition.fingerprint, next.definition.fingerprint) or
-                !std.mem.eql(u8, previous.definition.payload, next.definition.payload) or
-                (previous.retired and !next.retired) or (!previous.retired and next.retired and previous.definition.kind != .foreign_key)) return error.InvalidSchemaValidationJob;
-        }
+        if (!try integrity.matchesWithdrawal(a, before, after, .dependent_foreign_keys)) return error.InvalidSchemaValidationJob;
     }
 
     pub fn initObjectRename(a: A, table_id: u64, before_json: []const u8, after_json: []const u8, predecessor: []const u8, renames: []const @import("../../../../system_catalog/object_annotations.zig").Rename, control: projection.Control) !Candidate {

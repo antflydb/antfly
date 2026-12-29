@@ -553,6 +553,67 @@ pub const Opener = struct {
             return err;
         };
     }
+
+    /// Save the next frame boundary of a fixed, immutable input. A replay
+    /// borrows both the original opener's key and this ciphertext. It must
+    /// end before either is released. It cannot issue verification evidence
+    /// or advance the forward reader, even when it sees a valid terminator.
+    pub fn bufferedPosition(self: *const Opener) !BufferedPosition {
+        if (self.failure) |err| return err;
+        if (self.frame.ended) return error.InvalidEncryptedBackup;
+        return .{ .owner = self, .tail = self.input.buffered(), .frame = self.frame };
+    }
+
+    pub const BufferedPosition = struct {
+        owner: *const Opener,
+        tail: []const u8,
+        frame: FrameCursor,
+
+        pub fn replay(self: BufferedPosition, alloc: Allocator) !Replay {
+            if (self.owner.failure) |err| return err;
+            return .{
+                .owner = self.owner,
+                .input = .fixed(self.tail),
+                .frame = self.frame,
+                .buffer = try alloc.alloc(u8, chunk_bytes),
+            };
+        }
+    };
+
+    pub const Replay = struct {
+        owner: *const Opener,
+        input: std.Io.Reader,
+        frame: FrameCursor,
+        buffer: []u8,
+        epoch: GcmEpoch = .{},
+        failure: ?anyerror = null,
+
+        pub fn deinit(self: *Replay, alloc: Allocator) void {
+            self.epoch.clear();
+            std.crypto.secureZero(u8, self.buffer);
+            alloc.free(self.buffer);
+            self.* = undefined;
+        }
+
+        /// Reuse the frame buffer between passes. A failed read poisons the
+        /// cursor. Rewinding must never hide an authentication failure.
+        pub fn restart(self: *Replay, position: BufferedPosition) !void {
+            if (self.failure) |err| return err;
+            if (self.owner.failure) |err| return err;
+            if (self.owner != position.owner) return error.InvalidEncryptedBackup;
+            self.input = .fixed(position.tail);
+            self.frame = position.frame;
+        }
+
+        pub fn nextFrame(self: *Replay) !?[]const u8 {
+            if (self.failure) |err| return err;
+            if (self.owner.failure) |err| return err;
+            return self.frame.next(&self.owner.header, &self.epoch, &self.input, self.buffer, .verify) catch |err| {
+                self.failure = err;
+                return err;
+            };
+        }
+    };
 };
 
 pub const PayloadValidator = *const fn (Allocator, []const u8, *std.Io.Reader, usize) anyerror!void;
@@ -1167,4 +1228,38 @@ test "encrypted backup stream reads AES frames across epochs in either direction
         try std.testing.expectEqual(restored.len, try view.readAt(&restored, (index - 1) * payload.len));
         try std.testing.expectEqual(index, std.mem.readInt(u64, &restored, .little));
     }
+
+    // A receiver may preview a run footer past an epoch change, then
+    // restart at its projection controls without moving the live stream.
+    const wire = try tmp.dir.readFileAlloc(io, "archive.afe", a, .limited(wire_size + 1));
+    defer a.free(wire);
+    try std.testing.expectEqual(wire_size, wire.len);
+    var input: std.Io.Reader = .fixed(wire);
+    var forward = try Opener.init(a, ring.provider(), &input, wire_size);
+    defer forward.deinit(a);
+    const start = try forward.bufferedPosition();
+    var preview = try start.replay(a);
+    defer preview.deinit(a);
+    const first = (try forward.nextFrame()).?;
+    const second = try forward.bufferedPosition();
+    for (1..frames_per_gcm_key + 2) |index| {
+        const frame = (try preview.nextFrame()).?;
+        try std.testing.expectEqual(index, std.mem.readInt(u64, frame[0..8], .little));
+    }
+    try std.testing.expect(try preview.nextFrame() == null);
+    try std.testing.expect(!forward.frame.ended);
+    try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, first[0..8], .little));
+    try preview.restart(second);
+    try std.testing.expectEqualSlices(u8, (try forward.nextFrame()).?, (try preview.nextFrame()).?);
+    try preview.restart(start);
+    try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, (try preview.nextFrame()).?[0..8], .little));
+    try preview.restart(second);
+    // Simulate damage to the borrowed wire between reads. Even if the
+    // original bytes reappear the failed cursor cannot be restarted.
+    const tag = wire.len - second.tail.len + 4;
+    wire[tag] ^= 1;
+    try std.testing.expectError(error.InvalidEncryptedBackup, preview.nextFrame());
+    wire[tag] ^= 1;
+    try std.testing.expectError(error.InvalidEncryptedBackup, preview.restart(start));
+    try std.testing.expectError(error.InvalidEncryptedBackup, preview.nextFrame());
 }

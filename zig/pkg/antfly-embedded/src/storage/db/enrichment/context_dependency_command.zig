@@ -74,9 +74,10 @@ pub const Command = struct {
     carries_inherited_audience: bool = false,
     carries_row_digests: bool = false,
     carries_inherited_rows: bool = false,
+    carries_statement_audience: bool = false,
 
     pub fn requiresExactReplay(self: Command) bool {
-        return self.carries_inherited_audience or self.carries_row_digests;
+        return self.carries_inherited_audience or self.carries_row_digests or self.carries_statement_audience;
     }
 
     pub const Put = struct { key: []const u8, value: []const u8 };
@@ -94,7 +95,7 @@ pub const Command = struct {
     pub fn jsonStringify(self: Command, writer: *std.json.Stringify) std.json.Stringify.Error!void {
         try writer.beginObject();
         inline for (comptime std.meta.fieldNames(Command)) |name| {
-            const emit = if (comptime std.mem.eql(u8, name, "carries_inherited_audience") or std.mem.eql(u8, name, "carries_row_digests") or std.mem.eql(u8, name, "carries_inherited_rows")) @field(self, name) else true;
+            const emit = if (comptime std.mem.startsWith(u8, name, "carries_")) @field(self, name) else true;
             if (emit) {
                 try writer.objectField(name);
                 try writer.write(@field(self, name));
@@ -153,6 +154,7 @@ pub const Command = struct {
         if (self.carries_inherited_audience) field(&h, "inherited_audience");
         if (self.carries_row_digests) field(&h, "row_digests");
         if (self.carries_inherited_rows) field(&h, "inherited_rows");
+        if (self.carries_statement_audience) field(&h, "statement_audience");
         var out: Digest = undefined;
         h.final(&out);
         return out;
@@ -330,15 +332,24 @@ pub const Recorder = struct {
         const puts = try a.alloc(Command.Put, plan.puts.count());
         var evidence: store.IntentEvidence = .{};
         for (plan.puts.keys(), plan.puts.values(), puts) |key, value, *o| {
-            const current = try store.intentEvidence(a, key, value);
-            evidence.inherited_audience = evidence.inherited_audience or current.inherited_audience;
-            evidence.row_digests = evidence.row_digests or current.row_digests;
-            evidence.inherited_rows = evidence.inherited_rows or current.inherited_rows;
+            evidence.include(try effectEvidence(a, key, value));
             o.* = .{ .key = try hexAlloc(a, key), .value = try hexAlloc(a, value) };
         }
         const deletes = try a.alloc([]const u8, plan.deletes.count());
-        for (plan.deletes.keys(), deletes) |k, *o| o.* = try hexAlloc(a, k);
-        return .{ .puts = puts, .deletes = deletes, .reads = self.reads.items, .scans = self.scans.items, .carries_inherited_audience = evidence.inherited_audience, .carries_row_digests = evidence.row_digests, .carries_inherited_rows = evidence.inherited_rows };
+        for (plan.deletes.keys(), deletes) |key, *o| {
+            evidence.include(try effectEvidence(a, key, null));
+            o.* = try hexAlloc(a, key);
+        }
+        return .{
+            .puts = puts,
+            .deletes = deletes,
+            .reads = self.reads.items,
+            .scans = self.scans.items,
+            .carries_inherited_audience = evidence.inherited_audience,
+            .carries_row_digests = evidence.row_digests,
+            .carries_inherited_rows = evidence.inherited_rows,
+            .carries_statement_audience = evidence.statement_audience,
+        };
     }
 };
 
@@ -355,6 +366,32 @@ pub const Outcome = enum { applied, conflict };
 pub const CommittedEffect = struct {
     key: []const u8,
     value: ?[]const u8 = null,
+};
+
+fn effectEvidence(a: Allocator, key: []const u8, value: ?[]const u8) !store.IntentEvidence {
+    if (value) |bytes| if (std.mem.startsWith(u8, key, &store.familyPrefix(store.intent_family))) {
+        return store.intentEvidence(a, key, bytes);
+    };
+    const statement = store.statementPublicationEffect(a, key, value) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidContextDependencyCommand,
+    };
+    return .{ .statement_audience = statement };
+}
+
+/// Decode once and check the complete reader requirement before publishing
+/// any prefix of the plan, including deletions of cumulative audience keys.
+const DecodedEffect = struct {
+    key: []const u8,
+    value: ?[]const u8 = null,
+
+    fn apply(self: @This(), txn: anytype) !void {
+        if (self.value) |value| return txn.put(self.key, value);
+        txn.delete(self.key) catch |err| switch (@as(anyerror, err)) {
+            error.NotFound => {},
+            else => return err,
+        };
+    }
 };
 
 fn contextEffectKey(key: []const u8) bool {
@@ -422,21 +459,17 @@ pub fn applyCommittedEffects(alloc: Allocator, txn: anytype, effects: []const Co
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    for (effects) |effect| {
+    const decoded = try a.alloc(DecodedEffect, effects.len);
+    for (effects, decoded) |effect, *item| {
         const key = try unbase64Alloc(a, effect.key);
         if (!contextEffectKey(key)) return error.InvalidContextDependencyCommand;
-        if (effect.value) |value| {
-            const decoded = try unbase64Alloc(a, value);
-            const evidence = try store.intentEvidence(a, key, decoded);
-            if ((!allowed.row_digests and evidence.row_digests) or (!allowed.inherited_rows and evidence.inherited_rows)) return error.InvalidContextDependencyCommand;
-            try txn.put(key, decoded);
-        } else {
-            txn.delete(key) catch |err| switch (@as(anyerror, err)) {
-                error.NotFound => {},
-                else => return err,
-            };
-        }
+        item.* = .{ .key = key, .value = if (effect.value) |value| try unbase64Alloc(a, value) else null };
+        const evidence = try effectEvidence(a, key, item.value);
+        if ((!allowed.row_digests and evidence.row_digests) or
+            (!allowed.inherited_rows and evidence.inherited_rows) or
+            (!allowed.statement_audience and evidence.statement_audience)) return error.InvalidContextDependencyCommand;
     }
+    for (decoded) |item| try item.apply(txn);
 }
 
 /// Validate and apply a command inside a write transaction (`get`, `put`,
@@ -486,27 +519,21 @@ pub fn applyTxn(alloc: Allocator, txn: anytype, command: Command) !Outcome {
         h.final(&d);
         if (!std.mem.eql(u8, try hexAlloc(a, &d), s.digest)) return .conflict;
     }
-    const intent_prefix = std.fmt.bytesToHex(store.familyPrefix(store.intent_family), .lower);
+    const effects = try a.alloc(DecodedEffect, command.deletes.len + command.puts.len);
     var evidence: store.IntentEvidence = .{};
-    for (command.puts) |p| {
-        if (p.key.len < intent_prefix.len or !std.ascii.eqlIgnoreCase(p.key[0..intent_prefix.len], &intent_prefix)) continue;
-        const key = try unhexAlloc(a, p.key);
-        const value = try unhexAlloc(a, p.value);
-        const current = try store.intentEvidence(a, key, value);
-        evidence.inherited_audience = evidence.inherited_audience or current.inherited_audience;
-        evidence.row_digests = evidence.row_digests or current.row_digests;
-        evidence.inherited_rows = evidence.inherited_rows or current.inherited_rows;
+    for (command.deletes, effects[0..command.deletes.len]) |hex, *effect| {
+        effect.* = .{ .key = try unhexAlloc(a, hex) };
+        evidence.include(try effectEvidence(a, effect.key, null));
+    }
+    for (command.puts, effects[command.deletes.len..]) |p, *effect| {
+        effect.* = .{ .key = try unhexAlloc(a, p.key), .value = try unhexAlloc(a, p.value) };
+        evidence.include(try effectEvidence(a, effect.key, effect.value));
     }
     if (evidence.inherited_audience != command.carries_inherited_audience or
         evidence.row_digests != command.carries_row_digests or
-        evidence.inherited_rows != command.carries_inherited_rows) return error.InvalidContextDependencyCommand;
-    for (command.deletes) |hex| {
-        const key = try unhexAlloc(a, hex);
-        txn.delete(key) catch |err| {
-            if (@as(anyerror, err) != error.NotFound) return err;
-        };
-    }
-    for (command.puts) |p| try txn.put(try unhexAlloc(a, p.key), try unhexAlloc(a, p.value));
+        evidence.inherited_rows != command.carries_inherited_rows or
+        evidence.statement_audience != command.carries_statement_audience) return error.InvalidContextDependencyCommand;
+    for (effects) |effect| try effect.apply(txn);
     if (command.acks.len != 0) {
         // Each acknowledgement retires the earliest pending outbox entry with
         // its identity (replicas stage identical notices in the same order),
@@ -749,6 +776,155 @@ test "context dependency commands carry hex rebuilds on plans only" {
     // Inbox appends never journal; rebuilds must be hex.
     try std.testing.expectError(error.InvalidContextDependencyCommand, (Command{ .inbox = &.{"n"}, .rebuilds = rebuilds }).validate());
     try std.testing.expectError(error.InvalidContextDependencyCommand, (Command{ .deletes = &.{"aa"}, .rebuilds = &.{.{ .artifact = "zz", .doc_key = "00" }} }).validate());
+}
+
+test "statement audience and empty coverage intents require exact replay at the owner and standby" {
+    const alloc = testing.allocator;
+    const key = try store.intentKeyAlloc(alloc, "doc", "summary");
+    defer alloc.free(key);
+    try testing.expectError(error.InvalidContextIntent, store.intentEvidence(alloc, key, "{\"statement_coverage\":false}"));
+    const marker = try (store.StatementAudience{ .source_id = 10, .sql_table_id = 3 }).encode(alloc);
+    defer alloc.free(marker);
+    const membership = try std.json.Stringify.valueAlloc(alloc, .{ .inherited_source_table_ids = &[_][]const u8{marker} }, .{});
+    defer alloc.free(membership);
+    for ([_][]const u8{ "{\"statement_coverage\":true}", membership }, 0..) |intent, index| {
+        var replica = store.MemoryStore{ .alloc = alloc };
+        defer replica.deinit();
+        var recorder = Recorder.init(alloc, replica.reader());
+        defer recorder.deinit();
+        var plan = store.Plan.init(alloc);
+        defer plan.deinit();
+        try plan.put(key, intent);
+        const command = try recorder.commandAlloc(&plan);
+        try command.validate();
+        try testing.expect(command.requiresExactReplay() and command.carries_statement_audience);
+        try testing.expectEqual(index == 1, command.carries_inherited_audience);
+        var downgraded = command;
+        downgraded.carries_statement_audience = false;
+        try testing.expect(!std.mem.eql(u8, &command.digest(), &downgraded.digest()));
+        var txn: MemTxn = .{ .s = &replica };
+        try testing.expectError(error.InvalidContextDependencyCommand, applyTxn(alloc, &txn, downgraded));
+        try testing.expect(memGet(&replica, key) == null);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        var effects: std.ArrayListUnmanaged(CommittedEffect) = .empty;
+        try testing.expectEqual(Outcome.applied, try captureCommittedEffects(arena.allocator(), &txn, command, &effects));
+        var standby = store.MemoryStore{ .alloc = alloc };
+        defer standby.deinit();
+        var standby_txn: MemTxn = .{ .s = &standby };
+        try testing.expectError(error.InvalidContextDependencyCommand, applyCommittedEffects(alloc, &standby_txn, effects.items, .{ .row_digests = true, .inherited_rows = true }));
+        try testing.expect(memGet(&standby, key) == null);
+        try applyCommittedEffects(alloc, &standby_txn, effects.items, .{ .statement_audience = true });
+        try testing.expectEqualStrings(intent, memGet(&standby, key).?);
+    }
+}
+
+test "statement audience history and cumulative effects require exact replay at the owner and standby" {
+    const alloc = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const marker = try (store.StatementAudience{ .source_id = 10, .sql_table_id = 3 }).encode(a);
+    const prefix = store.publication_audience_prefix ++ "summary\x00\x00";
+    const membership = try std.mem.concat(a, u8, &.{ prefix, marker });
+    const covered = prefix ++ "covered:v1:srv:10";
+    const history = try store.historyKeyAlloc(a, "doc", "summary", 1);
+    const state = try store.stateKeyAlloc(a, "doc", "summary");
+    var manifest: store.Manifest = .{
+        .version = 1,
+        .generation = 1,
+        .input_fingerprint = @splat(1),
+        .config_digest = @splat(2),
+        .output_digest = @splat(3),
+        .frontier = "{\"srv:10\":\"\"}",
+    };
+    const ordinary = try store.encodeManifestAlloc(a, manifest);
+    manifest.inherited_source_table_ids = &.{ "srv:10", marker };
+    const selected = try store.encodeManifestAlloc(a, manifest);
+    for ([_]DecodedEffect{
+        .{ .key = history, .value = ordinary },
+        .{ .key = prefix ++ "srv:10", .value = "" },
+        .{ .key = history, .value = selected },
+        .{ .key = membership, .value = "" },
+        .{ .key = covered, .value = "" },
+        .{ .key = membership },
+        .{ .key = covered },
+    }, 0..) |item, index| {
+        const marked = index >= 2;
+        var primary = store.MemoryStore{ .alloc = alloc };
+        defer primary.deinit();
+        var standby = store.MemoryStore{ .alloc = alloc };
+        defer standby.deinit();
+        var txn = MemTxn{ .s = &primary };
+        var replay = MemTxn{ .s = &standby };
+        var recorder = Recorder.init(alloc, primary.reader());
+        defer recorder.deinit();
+        var plan = store.Plan.init(alloc);
+        defer plan.deinit();
+        try plan.put(state, "published");
+        if (item.value) |value| {
+            try plan.put(item.key, value);
+        } else {
+            try txn.put(item.key, "");
+            try replay.put(item.key, "");
+            try plan.delete(item.key);
+        }
+        const command = try recorder.commandAlloc(&plan);
+        try testing.expectEqual(marked, command.carries_statement_audience);
+        try testing.expectEqual(marked, command.requiresExactReplay());
+        if (marked) {
+            var unmarked = command;
+            unmarked.carries_statement_audience = false;
+            try testing.expectError(error.InvalidContextDependencyCommand, applyTxn(alloc, &txn, unmarked));
+            try testing.expect(memGet(&primary, state) == null);
+            try testing.expectEqual(item.value == null, memGet(&primary, item.key) != null);
+        }
+        var effects: std.ArrayListUnmanaged(CommittedEffect) = .empty;
+        try testing.expectEqual(Outcome.applied, try captureCommittedEffects(a, &txn, command, &effects));
+        if (marked) {
+            try testing.expectError(error.InvalidContextDependencyCommand, applyCommittedEffects(alloc, &replay, effects.items, .{}));
+            try testing.expect(memGet(&standby, state) == null);
+            try testing.expectEqual(item.value == null, memGet(&standby, item.key) != null);
+        }
+        try applyCommittedEffects(alloc, &replay, effects.items, .{ .statement_audience = marked });
+        try testing.expectEqualStrings("published", memGet(&standby, state).?);
+        try testing.expectEqualDeep(item.value, memGet(&standby, item.key));
+        try testing.expect(try wasApplied(alloc, standby.reader(), command));
+    }
+}
+
+test "statement audience replay rejects malformed history and cumulative identities even when marked" {
+    const alloc = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const history = try store.historyKeyAlloc(a, "doc", "summary", 1);
+    const prefix = store.publication_audience_prefix ++ "summary\x00\x00";
+    const marker = try (store.StatementAudience{ .source_id = 10, .sql_table_id = 3 }).encode(a);
+    const mixed = try std.json.Stringify.valueAlloc(a, .{
+        .format = 2,
+        .inherited_source_table_ids = &[_][]const u8{ "srv:10", marker },
+        .inherited_rows = &.{.{ .table_id = "srv:10", .key = "row", .row_digest = "sha256:1212121212121212121212121212121212121212121212121212121212121212" }},
+    }, .{});
+    var memory = store.MemoryStore{ .alloc = alloc };
+    defer memory.deinit();
+    var txn = MemTxn{ .s = &memory };
+    for ([_]DecodedEffect{
+        .{ .key = history, .value = "{\"format\":2,\"inherited_source_table_ids\":[\"statement:v1:bad\"]}" },
+        .{ .key = history, .value = mixed },
+        .{ .key = prefix ++ "statement:v1:bad", .value = "" },
+        .{ .key = prefix ++ "covered:v1:other", .value = "" },
+        .{ .key = prefix ++ "covered:v1:srv:10", .value = "invalid" },
+    }) |item| {
+        const command: Command = .{
+            .puts = &.{.{ .key = try hexAlloc(a, item.key), .value = try hexAlloc(a, item.value.?) }},
+            .carries_statement_audience = true,
+        };
+        try testing.expectError(error.InvalidContextDependencyCommand, applyTxn(alloc, &txn, command));
+        const effect: CommittedEffect = .{ .key = try base64Alloc(a, item.key), .value = try base64Alloc(a, item.value.?) };
+        try testing.expectError(error.InvalidContextDependencyCommand, applyCommittedEffects(alloc, &txn, &.{effect}, .{ .statement_audience = true }));
+        try testing.expect(memGet(&memory, item.key) == null);
+    }
 }
 
 test "context dependency commands fence inherited publication intent bytes" {

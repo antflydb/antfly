@@ -21,6 +21,7 @@
 const std = @import("std");
 const integrity = @import("integrity.zig");
 const catalog_mod = @import("catalog.zig");
+const retirement = @import("retirement_contract.zig");
 const rows = @import("read_session_backend").RelationalRows;
 const ranges = @import("../../range_state.zig");
 const transactions = @import("../../../transactions.zig");
@@ -109,6 +110,10 @@ pub fn stageSchema(alloc: Allocator, txn: anytype, catalog: catalog_mod.Catalog,
 /// coverage. Invalid coverage remains invalid until explicitly retried.
 fn carriedWithdrawalProgress(alloc: Allocator, before: catalog_mod.Catalog, after: catalog_mod.Catalog, owner: integrity.Digest, previous: ?[]const u8) !Progress {
     try @import("../schema_change/nullability_job.zig").Candidate.requireCatalogWithdrawal(alloc, before, after);
+    return rebindWithdrawal(before, after, owner, previous);
+}
+
+fn rebindWithdrawal(before: catalog_mod.Catalog, after: catalog_mod.Catalog, owner: integrity.Digest, previous: ?[]const u8) !Progress {
     var next: Progress = .{ .generation_set = generationSet(after), .owner = owner, .schema_version = after.schema_version, .phase = firstPhase(after) };
     if (previous) |bytes| {
         const old = try Progress.decode(bytes);
@@ -133,6 +138,31 @@ pub fn stageDependencyRetirement(alloc: Allocator, txn: anytype, predecessor: []
     const owner = try ownership(txn);
     if (!std.mem.eql(u8, &owner, &binding.owner)) return error.SchemaValidationJobChanged;
     const next = try carriedWithdrawalProgress(alloc, before, catalog, owner, try optional(txn, key));
+    try stageWithdrawal(alloc, txn, catalog, next);
+}
+
+/// A TEMP maintenance worker has no authority to rescan the session's rows.
+/// Only the owner's ready, strictly subtractive UNIQUE job can carry forward
+/// coverage in the transaction that installs its target and consumes the job.
+pub fn stageTemporaryRetirement(alloc: Allocator, txn: anytype, predecessor: []const u8, catalog: catalog_mod.Catalog, proof: retirement.Progress) !void {
+    var before = try catalog_mod.decode(alloc, predecessor);
+    defer before.deinit();
+    // The retirement generations borrow a point-read buffer. Consume them
+    // before looking up the namespace, range or preceding activation.
+    if (proof.phase != .ready or proof.schema_version != before.schema_version or
+        catalog.schema_version != (std.math.add(u32, before.schema_version, 1) catch return error.ConstraintRetirementChanged) or
+        !std.mem.eql(u8, &proof.generation_set, &generationSet(before)) or
+        !std.mem.eql(u8, &proof.target_schema_digest, &catalog.schema_digest) or
+        !std.mem.eql(u8, &proof.job_id, &retirement.jobIdentity(proof.generation_set, proof.target_schema_digest)) or
+        !try catalog_mod.matchesWithdrawal(alloc, before, catalog, .{ .temporary_unique = proof.generations }))
+        return error.ConstraintRetirementChanged;
+    const owner = try ownership(txn);
+    if (!std.mem.eql(u8, &proof.owner, &owner)) return error.ConstraintRetirementChanged;
+    const next = try rebindWithdrawal(before, catalog, owner, try optional(txn, key));
+    try stageWithdrawal(alloc, txn, catalog, next);
+}
+
+fn stageWithdrawal(alloc: Allocator, txn: anytype, catalog: catalog_mod.Catalog, next: Progress) !void {
     if (!hasActive(catalog)) {
         try txn.delete(key);
         return;
@@ -553,6 +583,170 @@ test "relational integrity activation coverage binds generation owner phase and 
     try std.testing.expect(!decoded.matches(catalog.catalog, @splat(6)));
     bytes[bytes.len - 1] ^= 1;
     try std.testing.expectError(error.InvalidConstraintActivation, Progress.decode(bytes));
+}
+
+test "relational integrity activation coverage for native TEMP UNIQUE retirement survives rollback and cold retry" {
+    const a = std.testing.allocator;
+    const incarnation = try catalog_mod.incarnationFromTableId(72);
+    const definitions = [_]catalog_mod.Definition{
+        .{ .kind = .unique, .name = "id", .fingerprint = @splat(1) },
+        .{ .kind = .unique, .name = "scoped_n", .fingerprint = @splat(2) },
+    };
+    // Dropping a recreated name reorders the two historical allocations.
+    var first = try catalog_mod.prepare(a, null, incarnation, 1, @splat(3), &definitions);
+    defer first.deinit();
+    var dropped = try catalog_mod.prepare(a, first.value, incarnation, 2, @splat(4), definitions[0..1]);
+    defer dropped.deinit();
+    var before = try catalog_mod.prepare(a, dropped.value, incarnation, 3, @splat(5), &definitions);
+    defer before.deinit();
+    var after = try catalog_mod.prepare(a, before.value, incarnation, 4, @splat(6), definitions[0..1]);
+    defer after.deinit();
+    const selected = before.catalog.find(.unique, "scoped_n").?.generation;
+    try std.testing.expect(!std.mem.eql(u8, &selected, &first.catalog.find(.unique, "scoped_n").?.generation));
+    const generations = generationSet(before.catalog);
+    var directory = try @import("../../../../common/test_directory.zig").TestDirectory.init("temp-unique-retirement");
+    defer directory.cleanup();
+    const lsm = @import("../../../lsm_backend.zig");
+    const DocStore = @import("../../../docstore.zig").DocStore;
+    for (0..3) |epoch| {
+        var backend = try lsm.Backend.open(a, directory.path(), .{});
+        defer backend.close();
+        var store = try DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+        defer store.close();
+        if (epoch == 0) {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            try @import("../../doc_identity.zig").writeNamespaceTxn(&txn, .{ .table_id = 72, .shard_id = 12, .range_id = 24 });
+            try txn.put(catalog_mod.key, before.value);
+            const owner = try ownership(&txn);
+            const old: Progress = .{ .generation_set = generations, .owner = owner, .schema_version = 3, .state = .enforced, .rows_scanned = 19 };
+            const coverage = try old.encode(a);
+            defer a.free(coverage);
+            try txn.put(key, coverage);
+            const job: retirement.Progress = .{
+                .job_id = retirement.jobIdentity(generations, after.catalog.schema_digest),
+                .generation_set = generations,
+                .owner = owner,
+                .target_schema_digest = after.catalog.schema_digest,
+                .schema_version = 3,
+                .phase = .ready,
+                .generations = &.{selected},
+            };
+            const bytes = try job.encode(a);
+            defer a.free(bytes);
+            try txn.put(retirement.key, bytes);
+            try txn.commit();
+        }
+        if (epoch < 2) {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            try requireReady(&txn, before.catalog);
+            const proof = try retirement.Progress.decode(try txn.get(retirement.key));
+            try stageTemporaryRetirement(a, &txn, before.value, after.catalog, proof);
+            try txn.delete(retirement.key);
+            try after.stage(&txn);
+            try requireReady(&txn, after.catalog);
+            if (epoch == 0) txn.abort() else try txn.commit();
+        } else {
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expectError(error.NotFound, read.get(retirement.key));
+            try std.testing.expectEqualSlices(u8, after.value, try read.get(catalog_mod.key));
+            const current = try status(&read, after.catalog);
+            try std.testing.expectEqual(State.enforced, current.state);
+            try std.testing.expectEqual(@as(u32, 4), current.schema_version);
+            try std.testing.expectEqual(@as(u64, 19), current.rows_scanned);
+            try std.testing.expectError(error.ConstraintActivationInProgress, requireReady(&read, before.catalog));
+        }
+    }
+}
+
+test "relational integrity activation coverage for native TEMP UNIQUE retirement rejects changed jobs and never upgrades stale evidence" {
+    const a = std.testing.allocator;
+    const incarnation = try catalog_mod.incarnationFromTableId(72);
+    const definitions = [_]catalog_mod.Definition{
+        .{ .kind = .unique, .name = "id", .fingerprint = @splat(1) },
+        .{ .kind = .unique, .name = "scoped_n", .fingerprint = @splat(2) },
+        .{ .kind = .foreign_key, .name = "parent", .fingerprint = @splat(3) },
+    };
+    var before = try catalog_mod.prepareWithChecks(a, null, incarnation, 1, @splat(4), &definitions, @splat(6));
+    defer before.deinit();
+    var after = try catalog_mod.prepareWithChecks(a, before.value, incarnation, 2, @splat(5), &.{ definitions[0], definitions[2] }, @splat(6));
+    defer after.deinit();
+    const selected = before.catalog.find(.unique, "scoped_n").?.generation;
+    const retained = before.catalog.find(.unique, "id").?.generation;
+    const generations = generationSet(before.catalog);
+    var directory = try @import("../../../../common/test_directory.zig").TestDirectory.init("temp-unique-negative");
+    defer directory.cleanup();
+    var backend = try @import("../../../lsm_backend.zig").Backend.open(a, directory.path(), .{});
+    defer backend.close();
+    var store = try @import("../../../docstore.zig").DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var txn = try store.beginWriteTxn();
+    defer txn.abort();
+    try @import("../../doc_identity.zig").writeNamespaceTxn(&txn, .{ .table_id = 72, .shard_id = 12, .range_id = 24 });
+    const owner = try ownership(&txn);
+    const ready: retirement.Progress = .{
+        .job_id = retirement.jobIdentity(generations, after.catalog.schema_digest),
+        .generation_set = generations,
+        .owner = owner,
+        .target_schema_digest = after.catalog.schema_digest,
+        .schema_version = 1,
+        .phase = .ready,
+        .generations = &.{selected},
+    };
+    const changed = try a.dupe(catalog_mod.Binding, after.catalog.bindings);
+    defer a.free(changed);
+    changed[0].definition.payload = "changed";
+    const wrong_selection = [_]integrity.Generation{ selected, retained };
+    const Failure = enum { phase, job, owner, version, generation_set, wrong_selection, extra_selection, schema, checks, definition };
+    for (std.enums.values(Failure)) |failure| {
+        var proof = ready;
+        var target = after.catalog;
+        switch (failure) {
+            .phase => proof.phase = .unique,
+            .job => proof.job_id[0] ^= 1,
+            .owner => proof.owner[0] ^= 1,
+            .version => proof.schema_version += 1,
+            .generation_set => proof.generation_set[0] ^= 1,
+            .wrong_selection => proof.generations = wrong_selection[1..],
+            .extra_selection => proof.generations = &wrong_selection,
+            .schema => target.schema_digest[0] ^= 1,
+            .checks => target.checks_digest[0] ^= 1,
+            .definition => target.bindings = changed,
+        }
+        try std.testing.expectError(error.ConstraintRetirementChanged, stageTemporaryRetirement(a, &txn, before.value, target, proof));
+        try std.testing.expectError(error.NotFound, txn.get(key));
+    }
+    const Evidence = enum { missing, owner, generation_set, version, partial, invalid };
+    for (std.enums.values(Evidence)) |evidence| {
+        var old = Progress{ .generation_set = generations, .owner = owner, .schema_version = 1, .state = .enforced, .rows_scanned = 19 };
+        switch (evidence) {
+            .missing => try txn.delete(key),
+            .owner => old.owner[0] ^= 1,
+            .generation_set => old.generation_set[0] ^= 1,
+            .version => old.schema_version += 1,
+            .partial => {
+                old.state = .validating;
+                old.cursor = "row19";
+            },
+            .invalid => {
+                old.state = .invalid;
+                old.failure = "ForeignKeyParentMissing";
+            },
+        }
+        if (evidence != .missing) {
+            const bytes = try old.encode(a);
+            defer a.free(bytes);
+            try txn.put(key, bytes);
+        }
+        try stageTemporaryRetirement(a, &txn, before.value, after.catalog, ready);
+        const current = try status(&txn, after.catalog);
+        try std.testing.expectEqual(if (evidence == .invalid) State.invalid else State.validating, current.state);
+        try std.testing.expectEqualStrings(old.failure, current.failure);
+        try std.testing.expectEqualStrings("", current.cursor);
+        try std.testing.expectEqual(@as(u64, 0), current.rows_scanned);
+    }
 }
 
 test "dependency retirement preserves proven coverage without promoting incomplete or stale owners" {

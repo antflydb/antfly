@@ -2932,6 +2932,9 @@ pub const MetadataHttpClient = struct {
                     error.EndOfStream,
                     error.Timeout,
                     => {},
+                    // A pooled connection can close while a topology reply
+                    // is in flight. Only repeat a read, with the same budget.
+                    error.UpstreamResponseTruncated => if (retry_policy != .replay_safe or req.method != .GET) return err,
                     error.ConnectionTimedOut => if (retry_policy == .replay_safe) return err,
                     else => return err,
                 }
@@ -5255,6 +5258,55 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 2), executor.attempts);
         }
 
+        test "metadata http client shares deadline and cancellation across retries on truncated reads only" {
+            const Reader = struct {
+                calls: usize = 0,
+                answer: bool = false,
+                cancel: ?*http_common.RequestCancellation = null,
+                remaining: u32 = std.math.maxInt(u32),
+
+                fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    if (request.delivery_tracker) |delivery| delivery.markMayHaveBeenSent();
+                    const remaining = request.timeout_ms orelse return error.MissingDeadline;
+                    try std.testing.expect(remaining > 0 and remaining <= self.remaining);
+                    self.remaining = remaining;
+                    if (self.cancel) |cancel| cancel.cancel();
+                    if (!self.answer or self.calls == 1) return error.UpstreamResponseTruncated;
+                    try std.testing.expectEqual(.GET, request.method);
+                    return .{
+                        .status = 200,
+                        .content_type = try a.dupe(u8, "application/json"),
+                        .body = try a.dupe(u8,
+                            \\{"metadata_group_id":91,"metadata_incarnation":"11111111111111111111111111111111","metadata_epoch":4}
+                        ),
+                    };
+                }
+            };
+            const uri = "http://127.0.0.1:9000";
+            var control = http_common.RequestCancellation{};
+            var reader: Reader = .{ .answer = true };
+            var client = MetadataHttpClient.init(std.testing.allocator, .{ .ptr = &reader, .vtable = &.{ .execute = Reader.execute } });
+            const budget = RequestBudget{ .deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s, .cancellation = &control };
+            const head = try client.fetchHeadWithBudget(uri, budget);
+            try std.testing.expectEqual(@as(u64, 91), head.metadata_group_id);
+            try std.testing.expectEqual(@as(usize, 2), reader.calls);
+
+            reader = .{};
+            try std.testing.expectError(error.UpstreamResponseTruncated, client.fetchMutationTopologyWithBudget(uri, budget));
+            try std.testing.expectEqual(max_transport_retries + 1, reader.calls);
+            reader = .{};
+            try std.testing.expectError(error.UpstreamResponseTruncated, client.executeWithRetryBudget(.{ .method = .POST, .uri = uri, .body = "{}", .timeout_ms = 1000 }, budget));
+            try std.testing.expectEqual(@as(usize, 1), reader.calls);
+            reader = .{};
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.createTableForwarded(uri, "docs", "{}"));
+            try std.testing.expectEqual(@as(usize, 1), reader.calls);
+            reader = .{ .cancel = &control };
+            try std.testing.expectError(error.Cancelled, client.fetchHeadWithBudget(uri, budget));
+            try std.testing.expectEqual(@as(usize, 1), reader.calls);
+        }
+
         test "metadata http client retries explicit metadata not leader response" {
             const NotLeaderExecutor = struct {
                 attempts: usize = 0,
@@ -7355,7 +7407,9 @@ test "SQL scope retirement HTTP submission preserves definite conflicts and neve
             self.calls += 1;
             try std.testing.expect(std.mem.endsWith(u8, request.uri, routes.Routes.internal_scope_retirement));
             try std.testing.expectEqualStrings("application/octet-stream", request.content_type orelse "");
-            try std.testing.expectEqualStrings("5000", request.header(routes.Routes.raft_mutation_remaining_ms_header).?);
+            // Keep the return path inside the five-second transport budget.
+            // An assertion inside the executor otherwise looks like lost delivery.
+            try std.testing.expectEqualStrings("4750", request.header(routes.Routes.raft_mutation_remaining_ms_header).?);
             try std.testing.expectEqual(@as(?u32, 5000), request.timeout_ms);
             const body = try alloc.dupe(u8, self.response_body);
             errdefer alloc.free(body);
