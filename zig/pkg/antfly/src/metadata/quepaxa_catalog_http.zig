@@ -1649,7 +1649,7 @@ fn AdapterFor(comptime Group: type) type {
         fn queueSplit(session: *CatalogMutation, a: std.mem.Allocator, name: []const u8, req: http.SplitRequest) !void {
             var admin_view = session.adminSnapshot() catch |err| return @import("authority.zig").beforeTopologyIntent(err);
             defer session.freeAdminSnapshot(&admin_view);
-            const intent = (try http.prepareSplitIntentWithPolicy(&admin_view, name, req, .per_attempt)) orelse return;
+            const intent = (try http.prepareSplitIntent(&admin_view, name, req)) orelse return;
             // An exact retry above may observe its durable reservation after
             // a policy change. Only new reservations need placement authority.
             if (session.group.initial_placement_backend != .quepaxa) return error.UnsupportedOperation;

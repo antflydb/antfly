@@ -57,6 +57,7 @@ if [[ "$stage" == release ]]; then
     release_checks+=(
         "db ordered timeline merge pages enforce byte and row bounds with exclusive binary cursors"
         "db ordered timeline merge verifies the complete frozen donor and publishes either retained slot atomically"
+        "db ordered timeline merge rejects physical row keys before cleanup or copy can change retained documents"
         "db ordered timeline merge cancellation releases only the matching unsealed copy"
         "db ordered timeline merge resumes only beyond the durable cursor and restarts cleanup on a new attempt"
         "db ordered timeline merge preserves the floor of a fully deleted donor at successor publication"
@@ -439,6 +440,7 @@ for required in \
     "metadata raft apply store statement frontier binds one native merge decision to both frozen images" \
     "metadata raft apply store statement frontier installs and recovers a two-parent native merge" \
     "metadata raft apply store statement frontier retains bounded reversible native merge lineage" \
+    "retained read client search cohort never replaces a snapshot token with live text readers" \
     "retained read client search cohort requires exact ranked mode and reply shape" \
     "retained read client search cohort disambiguates published pins from exported fences" \
     "retained read client search cohort binds exported ranked windows to the catalog lineage" \
@@ -516,6 +518,8 @@ for required in \
     "statement recovery rehydrates repeated split attempts without an empty projection round" \
     "statement recovery skips a departing serving replica before successor delivery" \
     "statement recovery verifies mounted voters in the entire durable cover" \
+    "metadata split admission keeps an active retry and rotates the destination after a merge" \
+    "metadata reconciler plans an automatic split from fresh group status" \
     "metadata split admission rejects a duplicate after rollback is latched" \
     "metadata split admission recaptures a lost CAS once and never replays an ambiguous outcome" \
     "transition service invalidates completed observations only on resubmit" \

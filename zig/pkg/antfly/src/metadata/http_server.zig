@@ -5066,10 +5066,6 @@ fn findActiveSplitForSource(
     return null;
 }
 
-pub fn prepareSplitIntent(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8, req: SplitRequest) !?metadata_table_manager.SplitIntent {
-    return prepareSplitIntentWithPolicy(snapshot, table_name, req, .stable);
-}
-
 fn splitDestinationSeed(snapshot: *const metadata_api.AdminSnapshot, table_id: u64, source: u64, active: ?metadata_transition_state.SplitTransitionRecord) !u64 {
     // Admission increments the source epoch. A retry during an active
     // attempt must derive the same destination even after that increment.
@@ -5077,7 +5073,7 @@ fn splitDestinationSeed(snapshot: *const metadata_api.AdminSnapshot, table_id: u
         if (range.group_id == source and range.table_id == table_id)
             break std.math.add(u64, range.split_attempt_epoch, 1) catch return error.SplitAttemptEpochExhausted;
     } else return error.RangeNotFound;
-    // A revoked genesis permanently reserves its group ID. Bind the
+    // Both a revoked genesis and a retired merge donor reserve their IDs. Bind the
     // allocation to the table and source as well as the attempt so that
     // dropping and recreating a table cannot resurrect its destination.
     var identity: [24]u8 = undefined;
@@ -5087,21 +5083,22 @@ fn splitDestinationSeed(snapshot: *const metadata_api.AdminSnapshot, table_id: u
     return std.hash.Wyhash.hash(0x53504c47, &identity);
 }
 
-pub fn prepareSplitIntentWithPolicy(
+pub fn prepareSplitIntent(
     snapshot: *const metadata_api.AdminSnapshot,
     table_name: []const u8,
     req: SplitRequest,
-    policy: enum { stable, per_attempt },
 ) !?metadata_table_manager.SplitIntent {
     const table = findTableByName(snapshot, table_name) orelse return error.TableNotFound;
     const source_group_id = req.source_group_id orelse findRangeForKey(snapshot.ranges, table.table_id, req.split_key) orelse return error.RangeNotFound;
     try group_ids.requireDataGroupId(source_group_id);
     try validateSplitDocIdentityCompatibility(snapshot, source_group_id);
     const active_split = findActiveSplitForSource(snapshot.split_transitions, source_group_id);
-    const destination_group_id = req.destination_group_id orelse deriveGroupId(table_name, req.split_key, switch (policy) {
-        .stable => 0x53504c47,
-        .per_attempt => try splitDestinationSeed(snapshot, table.table_id, source_group_id, active_split),
-    }, source_group_id);
+    const destination_group_id = req.destination_group_id orelse deriveGroupId(
+        table_name,
+        req.split_key,
+        try splitDestinationSeed(snapshot, table.table_id, source_group_id, active_split),
+        source_group_id,
+    );
     try group_ids.requireDataGroupId(destination_group_id);
     const transition_id = req.transition_id orelse deriveTransitionId(table_name, req.split_key, 0x53504c54);
     if (active_split) |active| {
@@ -8981,6 +8978,42 @@ test "metadata merge admission acknowledges only the exact durable nomination af
     try fake.post(409);
     fake.tables[0].statement_timeline = null;
     try fake.post(409);
+}
+
+test "metadata split admission keeps an active retry and rotates the destination after a merge" {
+    var tables = [_]metadata_table_manager.TableRecord{.{ .name = "docs", .table_id = 10 }};
+    var statuses = [_]metadata_reconciler.MergedGroupStatus{.{ .group_id = 101 }};
+    var ranges = [_]metadata_table_manager.RangeRecord{.{ .table_id = 10, .group_id = 101, .start_key = "" }};
+    var snapshot = metadata_api.AdminSnapshot{
+        .status = .{ .metadata_group_id = 1, .metadata_epoch = 2, .metrics = .{} },
+        .tables = &tables,
+        .ranges = &ranges,
+        .stores = &.{},
+        .placement_intents = &.{},
+        .split_transitions = &.{},
+        .merge_transitions = &.{},
+        .merged_group_statuses = &statuses,
+    };
+    const request = SplitRequest{ .source_group_id = 101, .split_key = "m" };
+    const child = (try prepareSplitIntent(&snapshot, "docs", request)).?;
+    var active = [_]metadata_transition_state.SplitTransitionRecord{.{
+        .transition_id = child.transition_id,
+        .attempt_epoch = 1,
+        .source_group_id = 101,
+        .destination_group_id = child.destination_group_id,
+        .split_key = "m",
+        .phase = .bootstrap_peer,
+        .table_contract = .{ .table_id = 10, .table_name = "docs" },
+    }};
+    ranges[0].split_attempt_epoch = 1;
+    snapshot.split_transitions = &active;
+    try std.testing.expect(try prepareSplitIntent(&snapshot, "docs", request) == null);
+    snapshot.split_transitions = &.{};
+    const next = (try prepareSplitIntent(&snapshot, "docs", request)).?;
+    try std.testing.expect(child.destination_group_id != next.destination_group_id);
+    try std.testing.expectEqualDeep(next, (try prepareSplitIntent(&snapshot, "docs", request)).?);
+    ranges[0].split_attempt_epoch = std.math.maxInt(u64);
+    try std.testing.expectError(error.SplitAttemptEpochExhausted, prepareSplitIntent(&snapshot, "docs", request));
 }
 
 test "metadata split admission rejects a duplicate after rollback is latched" {

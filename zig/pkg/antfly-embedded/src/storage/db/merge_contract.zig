@@ -139,6 +139,15 @@ pub const TimelineDocument = struct {
     value: []const u8,
     timestamp: ?TimelineTimestamp,
 
+    /// Transfer keys are logical document IDs. The mutation pipeline treats
+    /// the user namespace as already encoded, including physical primary keys
+    /// that are intentionally excluded from isControlRecordKey.
+    pub fn validKey(key: []const u8) bool {
+        const keys = @import("../internal_keys.zig");
+        return key.len != 0 and key.len <= max_cursor_bytes and !keys.isInternalUserKey(key) and
+            !keys.isMutationMetadataKey(key) and !keys.isControlRecordKey(key);
+    }
+
     pub fn size(key: []const u8, value: []const u8) usize {
         // Reserve the largest timestamp before consuming its physical record.
         return key.len +| value.len +| 25;
@@ -314,11 +323,17 @@ pub const TimelineCopy = struct {
         const donor = try copy.donorRange(active);
         if (req.deletes.len != 0) {
             if (copy.last_key != null) return error.MergeCopyFenced;
-            for (req.deletes) |document| if (!donor.contains(document)) return error.KeyOutOfRange;
+            for (req.deletes) |document| {
+                if (!TimelineDocument.validKey(document)) return error.InvalidMergePage;
+                if (!donor.contains(document)) return error.KeyOutOfRange;
+            }
             return null;
         }
         if (req.writes.len == 0) return error.InvalidBatchRequest;
-        for (req.writes) |row| if (!donor.contains(row.key)) return error.KeyOutOfRange;
+        for (req.writes) |row| {
+            if (!TimelineDocument.validKey(row.key)) return error.InvalidMergePage;
+            if (!donor.contains(row.key)) return error.KeyOutOfRange;
+        }
         if (copy.last_key) |last| if (!std.mem.lessThan(u8, last, req.writes[0].key)) return error.MergeCopyFenced;
         var next = copy;
         next.last_key = req.writes[req.writes.len - 1].key;

@@ -2221,8 +2221,8 @@ fn checkMergeCheckpoints(temp: std.mem.Allocator, target: Target, prior: visibil
             .copy_attempt = context.copy_attempt,
             .bootstrap_applied_index = if (kind == .bootstrap_complete) 55 else 0,
             .timeline_version_floor = 9007199254740995,
-            .page_source = .{ .namespace = namespace, .applied_index = 55, .pin_digest = @splat(8) },
-            .page_receiver_namespace = namespace,
+            .page_source = .{ .namespace = context.identity_namespace, .applied_index = 55, .pin_digest = @splat(8) },
+            .page_receiver_namespace = context.identity_namespace,
         };
         const control = try MergeCopy.encode(temp, target, prior, bounds, request);
         try std.testing.expect(isMergeCopy(control) and looksLikeEntry(control));

@@ -12237,6 +12237,15 @@ test "retained read client search cohort keeps derived release at the coordinato
     try std.testing.expectError(error.Forbidden, request.derived_release.?.revalidate());
 }
 
+test "retained read client search cohort never replaces a snapshot token with live text readers" {
+    const a = std.testing.allocator;
+    var req = db_mod.types.SearchRequest{ .full_text = .{ .match_all = {} }, .limit = 3, .read_mode = .published };
+    try std.testing.expect(try ownerRankedShardRequest(a, req) != null);
+    req.remote_snapshot = "explicit";
+    try std.testing.expect(try ownerRankedShardRequest(a, req) == null);
+    try std.testing.expect(try rankedShardRequest(a, req) == null);
+}
+
 test "retained read client search cohort orders exact text prefixes and rejects independent cursors" {
     const a = std.testing.allocator;
     for ([_][]const u8{
@@ -12802,8 +12811,8 @@ fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, 
     }
     const temporal = try temporalReduction(alloc, req);
     const ordered = !membership and local_query_contract.statementOrderedText(req);
-    if ((!queryNeedsDistributedTextStats(req) and !statement_fusion.vectorOnly(req) and !primaryReduction(req) and !temporal and !membership and !ordered) or req.native_query_cut != null or req.minimum_revision != null or
-        req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
+    if ((!queryNeedsDistributedTextStats(req) and !statement_fusion.vectorOnly(req) and !primaryReduction(req) and !temporal and !membership and !ordered) or
+        req.native_query_cut != null or req.remote_snapshot != null or req.minimum_revision != null or req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
         req.document_authority_mode != .none or (!membership and (req.count_only or req.limit == 0) and req.aggregations_json.len == 0) or
         (req.order_by.len != 0 and !membership and !ordered and !statement_fusion.supportsOrder(req)) or req.search_after.len != 0 or req.search_before.len != 0 or
         (req.hierarchy_group_level == .unit and (req.limit == 0 or req.full_text_queries.len > 1 or req.highlight != null or

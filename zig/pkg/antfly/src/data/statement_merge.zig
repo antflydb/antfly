@@ -65,8 +65,8 @@ fn checkPage(rows: []const TimelineDocument, range: types.ByteRange, after: ?[]c
     var total: usize = 0;
     var last = after;
     for (rows) |row| {
-        if (row.key.len == 0 or row.key.len > TimelineDocument.max_cursor_bytes or
-            !range.contains(row.key) or (last != null and !std.mem.lessThan(u8, last.?, row.key)))
+        if (!TimelineDocument.validKey(row.key) or !range.contains(row.key) or
+            (last != null and !std.mem.lessThan(u8, last.?, row.key)))
             return error.InvalidMergeCheckpoint;
         total +|= TimelineDocument.size(row.key, row.value);
         last = row.key;

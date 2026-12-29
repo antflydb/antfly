@@ -1904,7 +1904,7 @@ fn consumerTests() type {
                 .{ .operation = .ranked_pin, .mode = .published, .status = 409, .body = "PublishedOwnerDisplaced" },
                 .{ .operation = .ranked_pin, .mode = .fenced, .status = 503, .body = "PublishedOwnerDisplaced" },
                 .{ .operation = .ranked_fence, .status = 503, .body = "PublishedOwnerDisplaced" },
-                .{ .operation = .ranked_temporal, .sequence = published_pin, .status = 503, .body = "PublishedOwnerDisplaced" },
+                .{ .operation = .ranked_temporal, .mode = .published, .status = 503, .body = "PublishedOwnerDisplaced" },
                 .{ .operation = .ranked_fence, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
                 .{ .operation = .ranked_pin, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
                 .{ .operation = .ranked_pin, .status = 503, .body = "TopologyChanged", .ack = false },

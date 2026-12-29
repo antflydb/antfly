@@ -1390,7 +1390,7 @@ pub const Reconciler = struct {
                     &planning_index,
                     range.group_id,
                     owned_split_key,
-                    if (retain_completed_splits) range.split_attempt_epoch else 0,
+                    range.split_attempt_epoch,
                 );
                 if (destination_group_id == 0) {
                     if (require_conclusive_scan) planning_conclusive = false;
@@ -3927,8 +3927,8 @@ fn deriveAutomaticSplitDestinationId(
     split_key: []const u8,
     prior_split_epoch: u64,
 ) u64 {
-    // A rolled-back QuePaxa destination stays reserved. Rotate the bounded
-    // candidate set only when the source has durably advanced its epoch.
+    // A retired merge donor or rolled-back mounted group stays reserved.
+    // Rotate only when admission durably advances the source epoch.
     const seed = if (prior_split_epoch == 0) @as(u64, 0x5a1d_2026_d35a) else std.hash.Wyhash.hash(
         0x5a1d_2026_d35a,
         &std.mem.toBytes(std.mem.nativeToLittle(u64, prior_split_epoch)),
@@ -7536,6 +7536,29 @@ test "metadata reconciler plans an automatic split from fresh group status" {
     try std.testing.expectEqual(@as(u64, 4001), plan.split_admissions[0].record.source_group_id);
     try std.testing.expect(plan.split_admissions[0].record.destination_group_id != 0);
     try std.testing.expectEqualStrings("t/YmV0YQ/eA", plan.split_admissions[0].record.split_key.?);
+    {
+        // A merge can leave the same source and median with no active row
+        // for its old right child. Raft must allocate a fresh child.
+        const previous = plan.split_admissions[0].record;
+        var merged = ranges[0];
+        merged.split_attempt_epoch = previous.attempt_epoch;
+        var after = table_manager.TableManager.init(std.testing.allocator);
+        defer after.deinit();
+        try after.upsertTable(tables[0]);
+        try after.upsertRange(merged);
+        var repeated = try reconciler.computePlan(&after, &.{}, &.{}, .{
+            .tables = tables,
+            .ranges = &.{merged},
+            .placement_intents = &placements,
+            .stores = &stores,
+        });
+        defer repeated.deinit(std.testing.allocator);
+        try std.testing.expectEqual(1, repeated.split_admissions.len);
+        const next = repeated.split_admissions[0].record;
+        try std.testing.expectEqualStrings(previous.split_key.?, next.split_key.?);
+        try std.testing.expectEqual(previous.attempt_epoch + 1, next.attempt_epoch);
+        try std.testing.expect(next.destination_group_id != previous.destination_group_id);
+    }
     reconciler.config.tenant_isolation = .{ .tables = &.{.{ .table_id = 40, .tenant_keys = true, .policy_generation = 2, .catalog_epoch = 10 }} };
     // A pending automatic intent is durable and must keep its original key.
     // Compare a new plan with identical inputs and no prior intent.

@@ -29923,6 +29923,11 @@ pub const DB = struct {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
             try @import("artifact_reconcile_intent.zig").requireAbsent(&read);
+            // Once an ordered owner exists, only a successor can adopt new
+            // bounds. An unsequenced expansion could expose an unfinished
+            // copy or rows left inactive by a rolled-back attempt.
+            if (!byteRangesEqual(self.core.byteRange(), byte_range))
+                try apply_receipts.visibility.requireLegacyMutation(&read);
         }
         const start = try self.alloc.dupe(u8, byte_range.start);
         errdefer self.alloc.free(start);
@@ -86582,14 +86587,13 @@ fn scanTimelineMergeRows(
         // Reject orphan timestamps, assets, vectors, graph and group records.
         if (!internal_keys.isPrimaryDocumentKey(row.key)) return error.UnsupportedTimelineEffect;
         const document = (try internal_keys.decodeStoredDocumentRowKeyScratch(&scratch, alloc, row.key)) orelse return error.InvalidInternalUserKey;
+        if (!TimelineDocument.validKey(document)) return error.InvalidMergePage;
         if (!range.contains(document)) return error.KeyOutOfRange;
         const include = after_key == null or std.mem.lessThan(u8, after_key.?, document);
         if (include) switch (output) {
             .image => |image| {
                 if (monotonicTimeNs() >= image.deadline_ns) return error.DeadlineExceeded;
-                if (document.len == 0 or document.len > TimelineDocument.max_cursor_bytes or
-                    TimelineDocument.size(document, row.value) > TimelineDocument.max_row_bytes)
-                    return error.InvalidMergePage;
+                if (TimelineDocument.size(document, row.value) > TimelineDocument.max_row_bytes) return error.InvalidMergePage;
                 image.hasher.document(document, row.value);
             },
             .proof => |proof| {
@@ -86601,8 +86605,7 @@ fn scanTimelineMergeRows(
             .page => |rows| {
                 const size = TimelineDocument.size(document, row.value);
                 if (rows.items.len != 0 and bytes +| size > TimelineDocument.max_bytes) break;
-                if (document.len == 0 or document.len > TimelineDocument.max_cursor_bytes or size > TimelineDocument.max_row_bytes)
-                    return error.InvalidMergePage;
+                if (size > TimelineDocument.max_row_bytes) return error.InvalidMergePage;
                 const key = try alloc.dupe(u8, document);
                 errdefer alloc.free(key);
                 const value = try alloc.dupe(u8, row.value);
@@ -182323,6 +182326,55 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
     }
 }
 
+test "db ordered timeline merge rejects physical row keys before cleanup or copy can change retained documents" {
+    const F = TimelineMergeTest;
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("timeline-merge-logical-keys");
+    defer dir.cleanup();
+    const f = F.init(false);
+    const group = f.context.receiver_group_id;
+    const live = "x";
+    const encoded = try internal_keys.documentKeyAlloc(a, live);
+    defer a.free(encoded);
+    try std.testing.expect(f.donor.contains(encoded) and f.base.contains(live));
+    const original = blk: {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        try db.batch(.{ .timestamp_ns = 17, .document_version_scheme = .revision_v1, .writes = &.{.{ .key = live, .value = "{}" }} });
+        _ = try f.start(&db);
+        try F.apply(&db, 2, f.control(.begin_copy));
+        const ordinal = read: {
+            var txn = try db.core.store.beginReadTxn();
+            defer txn.abort();
+            break :read (try doc_identity.lookupOrdinalTxn(a, &txn, live)).?;
+        };
+        const cleanup: types.BatchRequest = .{ .sync_level = .write, .timestamp_ns = 1, .merge_replication = f.context, .deletes = &.{encoded} };
+        try std.testing.expectError(error.InvalidMergePage, F.apply(&db, 3, cleanup));
+        var page = cleanup;
+        page.deletes = &.{};
+        page.writes = &.{.{ .key = encoded, .value = F.payload }};
+        page.timeline_merge_timestamps = &.{F.stamp};
+        try std.testing.expectError(error.InvalidMergePage, F.apply(&db, 3, page));
+        var held = (try db.timelineMergeProgress(a, group)).?;
+        defer held.deinit(a);
+        try std.testing.expect(held.last_key == null);
+        try F.apply(&db, 3, f.control(.rollback));
+        break :blk ordinal;
+    };
+    var db = try DB.open(a, dir.path(), F.options);
+    defer db.close();
+    try std.testing.expect(try db.timelineMergeProgress(a, group) == null);
+    try std.testing.expectEqualDeep(f.base, db.getRange());
+    const value = (try db.get(a, live)) orelse return error.TestUnexpectedResult;
+    defer a.free(value);
+    try std.testing.expectEqualStrings("{}", value);
+    try std.testing.expectEqual(@as(u64, 17), (try ttl_mod.readTimestamp(db.core.store, a, live)).?);
+    var txn = try db.core.store.beginReadTxn();
+    defer txn.abort();
+    try std.testing.expectEqual(original, (try doc_identity.lookupOrdinalTxn(a, &txn, live)).?);
+    try std.testing.expect(try doc_identity.lookupOrdinalTxn(a, &txn, encoded) == null);
+}
+
 test "db ordered timeline merge cancellation releases only the matching unsealed copy" {
     const F = TimelineMergeTest;
     const a = std.testing.allocator;
@@ -182403,7 +182455,13 @@ test "db ordered timeline merge resumes only beyond the durable cursor and resta
     defer after.deinit(a);
     try std.testing.expectEqualStrings("n", after.last_key.?);
     try std.testing.expectEqualStrings("m\x00a", held.last_key.?);
+    const expanded: types.ByteRange = .{ .start = "", .end = "" };
+    try std.testing.expectError(error.MissingTimelineClock, db.updateRange(expanded));
+    try std.testing.expect(byteRangesEqual(f.base, db.getRange()));
     try F.apply(&db, 6, f.control(.rollback));
+    try std.testing.expectError(error.MissingTimelineClock, db.updateRange(expanded));
+    try std.testing.expect(byteRangesEqual(f.base, db.getRange()));
+    try std.testing.expect((try db.timelineMergeProgress(a, group)) == null);
     try std.testing.expectEqual(@as(u64, 0), try F.floor(&db));
     f.context.copy_attempt.sequence += 1;
     try F.apply(&db, 7, f.control(.begin_copy));
