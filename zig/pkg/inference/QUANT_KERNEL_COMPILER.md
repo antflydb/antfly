@@ -739,12 +739,16 @@ page-boundary, response-equivalence, and throughput gates pass.
 
 ### CUDA evidence command versions
 
-Current reproduction commands use `antfly inference bench-cuda`. Newly written
-CUDA benchmark receipts use the `antfly.quant_kernel_benchmark_evidence.v2` or
+`bench-cuda` is a development command: it ships only in
+`antfly-inference-dev`, never in the production `antfly` CLI. Current
+reproduction commands use `antfly-inference-dev bench-cuda`. Newly written CUDA
+benchmark receipts use the `antfly.quant_kernel_benchmark_evidence.v2` or
 `antfly.quant_kernel_q4_0_benchmark_evidence.v2` schema. The v2 command contract
-accepts the public CLI and the development command
-`zig-out/bin/antfly-inference-dev bench-cuda`; the remaining benchmark arguments
-must match exactly.
+accepts `antfly-inference-dev bench-cuda`,
+`zig-out/bin/antfly-inference-dev bench-cuda`, and, for receipts recorded before
+the command left the shipped CLI, `antfly inference bench-cuda`; the remaining
+benchmark arguments must match exactly. Declared catalog commands must use
+`antfly-inference-dev bench-cuda`.
 
 Frozen v1 receipts retain their original command and measurements. Their command
 identity is checked under the historical v1 contract when matching them to a

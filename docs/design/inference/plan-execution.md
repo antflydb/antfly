@@ -1367,6 +1367,8 @@ tools by their former commands:
 | `diffusiongemma-ops <dir> <prompt> ...` | `diffusion_gemma generate --model <dir> <prompt> ...` |
 | `a4b-pack <dir> ...` (also `antfly inference a4b-pack`) | `gpt pack --model <dir> ...` |
 | `extract` / `transcribe` / `generate` for one model | `gliner extract`, `whisper transcribe`, `parakeet transcribe`, `gpt generate` |
+| `antfly inference quant-kernel-codegen ...` | `antfly-inference-dev quant-kernel-codegen ...` or `zig build quant-kernel-codegen -- ...` (architecture independent, in every dev build) |
+| `antfly inference bench-cuda ...` | `antfly-inference-dev bench-cuda ...` (architecture independent, in every dev build) |
 
 ## Verification
 
