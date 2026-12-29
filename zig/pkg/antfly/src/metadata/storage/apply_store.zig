@@ -20385,6 +20385,40 @@ fn checkStatementColdOpen(marked: bool) !void {
                 const child_row = try post.getRange(a, group, 303) orelse return error.MissingActivatedRange;
                 defer metadata_table_manager.freeRange(a, child_row);
                 try std.testing.expectEqualStrings("s", child_row.start_key);
+
+                // A replica with just SSD2 may have missed both publication
+                // and DROP. Require the exact decision even at an empty fence.
+                const drop_fence = try post.getTableTransitionFence(group, 9);
+                try post.applyStandaloneCommand(group, .{ .apply_table_topology = .{ .drop = .{
+                    .table_id = 9,
+                    .expected_name = record.table_contract.table_name,
+                    .expected_transition_generation = drop_fence.generation,
+                    .range_contract = .{ .membership = drop_fence.membership(9) },
+                } } });
+                try std.testing.expect(try post.getTable(a, group, 9) == null);
+                var drop_arena = std.heap.ArenaAllocator.init(a);
+                defer drop_arena.deinit();
+                const scratch_drop = drop_arena.allocator();
+                const after_drop = try post.snapshotBuilder().buildSnapshot(scratch_drop, group);
+                const after_rows = try decodeMetadataSnapshotAlloc(scratch_drop, after_drop);
+                const decided_rows = try decodeMetadataSnapshotAlloc(scratch_drop, committed_snapshot);
+                var proof_buf: [128]u8 = undefined;
+                const proof_key = try droppedSplitKey(&proof_buf, group, 9, split.fence_generation);
+                const absent: SnapshotTimelines = .empty;
+                for (after_rows) |*entry| {
+                    if (!std.mem.eql(u8, entry.key, proof_key)) continue;
+                    try std.testing.expectEqualSlices(u8, &accepted_id, entry.value);
+                    entry.value[0] ^= 1;
+                    try std.testing.expectError(error.InvalidMetadataSnapshot, checkPreparedTimelines(a, group, decided_rows, after_rows, &absent));
+                    entry.value[0] ^= 1;
+                    break;
+                } else return error.MissingSplitReceipt;
+                var offline = try ApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(scratch_drop, ".zig-cache/tmp/{s}/offline-decision", .{tmp.sub_path}) });
+                defer offline.deinit();
+                try std.testing.expect(try offline.snapshotBuilder().installSnapshot(a, group, 11, committed_snapshot));
+                try std.testing.expect(try offline.snapshotBuilder().installSnapshot(a, group, 21, after_drop));
+                try std.testing.expect(try lagging.snapshotBuilder().installSnapshot(a, group, 22, after_drop));
+                try std.testing.expect(try offline.getTable(a, group, 9) == null);
             }
             {
                 var tx = try receiver.store.beginReadTxn();
@@ -46665,19 +46699,22 @@ pub const ApplyStore = struct {
     }
 
     fn dropStatementStateTxn(txn: *docstore.DocStore.Txn, group: u64, table: u64) !void {
-        try retireStatementReceiptTxn(txn, group, table);
         var buf: [192]u8 = undefined;
         const initial = try statementInitializationKey(&buf, group, table);
         if (try stagingGet(txn, initial) != null) try txn.delete(initial);
-    }
-
-    // PREPARE keeps initial work discoverable until a durable receipt
-    // replaces the intent. An outstanding intent cannot be retired.
-    fn retireStatementReceiptTxn(txn: *docstore.DocStore.Txn, group: u64, table: u64) !void {
-        var buf: [192]u8 = undefined;
         const activation = try statementActivationKey(&buf, group, table);
         if (try stagingGet(txn, activation)) |value| {
-            if (try StatementActivationReceipt.read(value) == null) return error.InvalidTableTransitionFence;
+            const receipt = try StatementActivationReceipt.readHistory(value) orelse return error.InvalidTableTransitionFence;
+            // A voter can miss every publication between a decision and
+            // DROP. Donor retirement already records each merge decision.
+            // Preserve just the split identities from the retiring receipt.
+            const Birth = StatementActivationReceipt.Birth;
+            var key: [128]u8 = undefined;
+            for (0..receipt.history.births.len / Birth.size) |i| {
+                const birth = Birth.at(receipt.history.births, i);
+                if (birth.kind != .split) continue;
+                try txn.put(try droppedSplitKey(&key, group, table, birth.fence), &birth.decision);
+            }
             try txn.delete(activation);
         }
     }
@@ -47551,10 +47588,7 @@ pub const ApplyStore = struct {
         if (pending == null and !try self.committedTopologyMutationAllowedTxn(txn, group, intent.table)) return;
         if (try tableHasSqlParticipants(self.alloc, txn, group, intent.table)) return;
         if (!activate) {
-            if (pending == null) {
-                try self.updateTableTransitionFenceTxn(txn, group, intent.table, false, true);
-                try retireStatementReceiptTxn(txn, group, intent.table);
-            }
+            if (pending == null) try self.updateTableTransitionFenceTxn(txn, group, intent.table, false, true);
             try txn.put(key, bytes);
             return;
         }
@@ -51806,6 +51840,7 @@ pub const ApplyStore = struct {
         statement_split_decision,
         quepaxa_merge_donor,
         retired_donor,
+        dropped_split,
         statement_initialization,
         managed_table_birth,
         managed_table_range,
@@ -51904,6 +51939,7 @@ pub const ApplyStore = struct {
         .{ .projection = .placement_version, .key = .{ .prefix = placementVersionPrefixForGroup } },
         .{ .projection = .quepaxa_merge_donor, .key = .{ .prefix = quepaxaMergeDonorPrefix } },
         .{ .projection = .retired_donor, .key = .{ .prefix = retiredDonorPrefix } },
+        .{ .projection = .dropped_split, .key = .{ .prefix = droppedSplitPrefix } },
         .{ .projection = .quepaxa_split_publication, .key = .{ .prefix = quepaxaSplitPublicationPrefix } },
         .{ .projection = .quepaxa_placement_genesis, .key = .{ .prefix = placementGenesisPrefixForGroup } },
         .{ .projection = .native_return_cutover, .key = .{ .prefix = nativeReturnCutoverPrefixForGroup } },
@@ -52193,7 +52229,8 @@ pub const ApplyStore = struct {
         };
         // Table publication and DROP update lifecycle roots in the same cut.
         const expanded = if ((mask & metadataSnapshotProjectionBit(.table)) != 0)
-            mask | metadataSnapshotProjectionBit(.statement_initialization) | metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.resolver_namespaces) | metadataSnapshotProjectionBit(.sql_column_identities) | metadataSnapshotProjectionBit(.sql_object_identities) | metadataSnapshotProjectionBit(.sql_object_annotations) | metadataSnapshotProjectionBit(.sql_sequence_counters) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.index_delivery_source) | metadataSnapshotProjectionBit(.index_delivery_target) |
+            mask | metadataSnapshotProjectionBit(.dropped_split) | metadataSnapshotProjectionBit(.statement_activation_intent) |
+                metadataSnapshotProjectionBit(.statement_initialization) | metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.resolver_namespaces) | metadataSnapshotProjectionBit(.sql_column_identities) | metadataSnapshotProjectionBit(.sql_object_identities) | metadataSnapshotProjectionBit(.sql_object_annotations) | metadataSnapshotProjectionBit(.sql_sequence_counters) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.index_delivery_source) | metadataSnapshotProjectionBit(.index_delivery_target) |
                 metadataSnapshotProjectionBit(.index_publication_proof) | metadataSnapshotProjectionBit(.index_publication_inputs) | metadataSnapshotProjectionBit(.index_publication_dispatch) | metadataSnapshotProjectionBit(.index_publication_owner_group) | metadataSnapshotProjectionBit(.index_publication_plan) | metadataSnapshotProjectionBit(.index_publication_head) | metadataSnapshotProjectionBit(.index_publication_active) | metadataSnapshotProjectionBit(.index_publication_owner) | metadataSnapshotProjectionBit(.lake_index_lifecycle) | metadataSnapshotProjectionBit(.relation_writer) | metadataSnapshotProjectionBit(.relation_names) |
                 metadataSnapshotProjectionBit(.relation_reconciliation) | metadataSnapshotProjectionBit(.relation_candidates) |
                 metadataSnapshotProjectionBit(.relation_retirements) | metadataSnapshotProjectionBit(.relation_root) | metadataSnapshotProjectionBit(.relation_live) | metadataSnapshotProjectionBit(.relation_source)
@@ -81033,6 +81070,8 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
     const prefix = try statementActivationPrefix(&buf, group);
     var retired_buf: [128]u8 = undefined;
     const retired = try retiredDonorPrefix(&retired_buf, group);
+    var dropped_buf: [128]u8 = undefined;
+    const dropped = try droppedSplitPrefix(&dropped_buf, group);
     var decision_buf: [192]u8 = undefined;
     var freeze_buf: [192]u8 = undefined;
     var split_buf: [192]u8 = undefined;
@@ -81059,7 +81098,7 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
     for (rows) |row| {
         if (std.mem.startsWith(u8, row.key, decisions) or std.mem.startsWith(u8, row.key, freezes)) {
             has_decision = true;
-        } else if (!std.mem.startsWith(u8, row.key, retired) and !std.mem.startsWith(u8, row.key, prefix) and !std.mem.startsWith(u8, row.key, fences) and
+        } else if (!std.mem.startsWith(u8, row.key, retired) and !std.mem.startsWith(u8, row.key, dropped) and !std.mem.startsWith(u8, row.key, prefix) and !std.mem.startsWith(u8, row.key, fences) and
             !std.mem.startsWith(u8, row.key, splits) and !std.mem.startsWith(u8, row.key, merges) and !std.mem.eql(u8, row.key, authority)) continue;
         try pending.put(alloc, row.key, row.value);
     }
@@ -81073,7 +81112,7 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
     var consumed: std.AutoHashMapUnmanaged(u64, Advance) = .empty;
     defer consumed.deinit(alloc);
     for (existing) |row| {
-        if (std.mem.startsWith(u8, row.key, retired)) {
+        if (std.mem.startsWith(u8, row.key, retired) or std.mem.startsWith(u8, row.key, dropped)) {
             const next = pending.get(row.key) orelse return error.InvalidMetadataSnapshot;
             if (!std.mem.eql(u8, row.value, next)) return error.InvalidMetadataSnapshot;
             continue;
@@ -81140,11 +81179,15 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const local = try statement_activation.Split.Decision.read(arena.allocator(), row.value);
-            if (local.split.kind == .merge and !incoming.contains(local.prior.table) and !pending.contains(row.key)) {
+            if (!incoming.contains(local.prior.table) and !pending.contains(row.key)) {
                 // The retirement record survives DROP and attests this exact
                 // decision. Never discard an irreversible seal on absence alone.
                 var key: [192]u8 = undefined;
-                const proof = pending.get(try retiredDonorKey(&key, group, local.split.source)) orelse return error.InvalidMetadataSnapshot;
+                const retired_key = switch (local.split.kind) {
+                    .merge => try retiredDonorKey(&key, group, local.split.source),
+                    .split => try droppedSplitKey(&key, group, local.prior.table, local.split.fence_generation),
+                };
+                const proof = pending.get(retired_key) orelse return error.InvalidMetadataSnapshot;
                 if (!std.mem.eql(u8, proof, &statement_activation.Split.Publication.identity(row.value)) or
                     pending.contains(try statementActivationKey(&key, group, local.prior.table))) return error.InvalidMetadataSnapshot;
                 try requireDroppedStatementTable(group, &pending, local.prior.table, local.prior.incarnation, local.split.fence_generation);
@@ -81198,7 +81241,17 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
         defer arena.deinit();
         const prepared = try StatementActivationReceipt.read(row.value) orelse StatementActivationReceipt.from(try statement_activation.decode(arena.allocator(), statement_activation.Intent, row.value));
         if (!incoming.contains(prepared.table)) {
-            try requireDroppedStatementTable(group, &pending, prepared.table, prepared.incarnation, prepared.generation);
+            var generation = prepared.generation;
+            const history = try StatementActivationReceipt.lineage(row.value);
+            for (0..history.len / Birth.size) |i| {
+                const birth = Birth.at(history, i);
+                generation = birth.fence;
+                if (birth.kind != .split) continue;
+                var key: [128]u8 = undefined;
+                const proof = pending.get(try droppedSplitKey(&key, group, prepared.table, generation)) orelse return error.InvalidMetadataSnapshot;
+                if (!std.mem.eql(u8, proof, &birth.decision)) return error.InvalidMetadataSnapshot;
+            }
+            try requireDroppedStatementTable(group, &pending, prepared.table, prepared.incarnation, generation);
             continue;
         }
         // A surviving activation always retains its exact receipt.
@@ -81550,6 +81603,9 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: any
     const initial_prefix = try statementInitializationPrefix(&initial_buf, group_id);
     var donor_buf: [128]u8 = undefined;
     const donor_prefix = try retiredDonorPrefix(&donor_buf, group_id);
+    var dropped_buf: [128]u8 = undefined;
+    const dropped_prefix = try droppedSplitPrefix(&dropped_buf, group_id);
+    var has_dropped_splits = false;
     var has_donors = false;
     var sql_buf: [96]u8 = undefined;
     const sql_prefix = try sql_binding_auth.proofPrefix(&sql_buf, group_id);
@@ -81557,6 +81613,10 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: any
     for (rows) |row| {
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
         if (!metadataSnapshotKeyBelongsToGroup(group_id, row.key)) return error.InvalidMetadataSnapshot;
+        if (std.mem.startsWith(u8, row.key, dropped_prefix)) {
+            if (row.value.len != 32 or std.mem.allEqual(u8, row.value, 0)) return error.InvalidMetadataSnapshot;
+            has_dropped_splits = true;
+        }
         if (std.mem.startsWith(u8, row.key, donor_prefix)) {
             const donor = std.fmt.parseUnsigned(u64, row.key[donor_prefix.len..], 10) catch return error.InvalidMetadataSnapshot;
             var key: [128]u8 = undefined;
@@ -81577,8 +81637,20 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: any
         decodeMetadataIncarnationRecord(bytes) catch return error.InvalidMetadataSnapshot
     else
         null;
-    if (has_donors and (authority orelse return error.InvalidMetadataSnapshot).statement_format != .native)
+    if ((has_donors or has_dropped_splits) and (authority orelse return error.InvalidMetadataSnapshot).statement_format != .native)
         return error.InvalidMetadataSnapshot;
+    if (has_dropped_splits) for (rows) |row| {
+        if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+        if (!std.mem.startsWith(u8, row.key, dropped_prefix)) continue;
+        var ids = std.mem.splitScalar(u8, row.key[dropped_prefix.len..], ':');
+        const table = std.fmt.parseUnsigned(u64, ids.first(), 10) catch return error.InvalidMetadataSnapshot;
+        const generation = std.fmt.parseUnsigned(u64, ids.next() orelse return error.InvalidMetadataSnapshot, 10) catch return error.InvalidMetadataSnapshot;
+        var key: [192]u8 = undefined;
+        if (table == 0 or generation == 0 or !std.mem.eql(u8, row.key, try droppedSplitKey(&key, group_id, table, generation)))
+            return error.InvalidMetadataSnapshot;
+        const fence = try decodeTableTransitionFence(seen.get(try tableTransitionFenceKeyForGroup(&key, group_id, table)) orelse return error.InvalidMetadataSnapshot);
+        if (fence.generation -| generation < 3) return error.InvalidMetadataSnapshot;
+    };
     var cut_arena = std.heap.ArenaAllocator.init(alloc);
     defer cut_arena.deinit();
     const cut_alloc = cut_arena.allocator();
@@ -87694,6 +87766,16 @@ fn splitTransitionKeyForGroup(buf: []u8, group_id: u64, transition_id: u64) ![]c
 
 fn mergeTransitionKeyForGroup(buf: []u8, group_id: u64, transition_id: u64) ![]const u8 {
     return try std.fmt.bufPrint(buf, "\x00\x00__metadata__:metadata_transition:merge:{d}:{d}", .{ group_id, transition_id });
+}
+
+fn droppedSplitPrefix(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:dropped_split:{d}:", .{group});
+}
+
+fn droppedSplitKey(buf: []u8, group: u64, table: u64, generation: u64) ![]const u8 {
+    const prefix = try droppedSplitPrefix(buf, group);
+    const suffix = try std.fmt.bufPrint(buf[prefix.len..], "{d}:{d}", .{ table, generation });
+    return buf[0 .. prefix.len + suffix.len];
 }
 
 fn retiredDonorPrefix(buf: []u8, group: u64) ![]const u8 {
