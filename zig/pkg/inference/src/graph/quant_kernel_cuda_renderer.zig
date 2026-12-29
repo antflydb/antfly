@@ -27,6 +27,7 @@ const kernel_math = @import("antfly_tile").native_math;
 const quant_recipe = @import("quant_recipe.zig");
 const quant_matmul = @import("quant_matmul.zig");
 const quant_kernel_op = @import("quant_kernel_op.zig");
+const q4_0_projection_rows = @import("antfly_tile").q4_0_projection_rows;
 
 pub const EpilogueKind = quant_kernel_op.Epilogue;
 
@@ -2629,38 +2630,9 @@ const helper_q4_0_word_u16 = SourceFragment{
 const helper_q4_0_q8_dot16 = SourceFragment{ .name = "antfly_q4_0_q8_dot16", .source = @import("antfly_tile").q4_0_q8_1_dot.source(.centered_words) };
 pub const helper_q4_0_ggml_q8_1_dot16 = SourceFragment{ .name = "antfly_q4_0_ggml_q8_1_dot16", .source = @import("antfly_tile").q4_0_q8_1_dot.source(.ggml_words) };
 
-const q8_legacy_policy = SourceFragment{
-    .name = "antfly_q8_legacy",
-    .source =
-    \\struct antfly_q8_legacy {
-    \\    static __device__ __forceinline__ float input_sum(const unsigned char* bp) { return 0.0f; }
-    \\    static __device__ __forceinline__ float output_sum(float x) { return 0.0f; }
-    \\    static __device__ __forceinline__ float dot(const unsigned char* bp, float d, float sum, unsigned iqs, int lo0, int hi0, int lo1, int hi1) { return antfly_q4_0_q8_dot16(bp, d, iqs, lo0, hi0, lo1, hi1); }
-    \\    static __device__ __forceinline__ void store_sum(unsigned char* bp, float sum) { bp[2] = 0u; bp[3] = 0u; }
-    \\};
-    ,
-};
-const q8_ggml_policy = SourceFragment{
-    .name = "antfly_q8_ggml",
-    .source =
-    \\struct antfly_q8_ggml {
-    \\    static __device__ __forceinline__ float input_sum(const unsigned char* bp) { return antfly_half_bits_to_float(((const unsigned short*)bp)[1]); }
-    \\    static __device__ __forceinline__ float output_sum(float x) { return antfly_warp_reduce_sum_f32(x); }
-    \\    static __device__ __forceinline__ float dot(const unsigned char* bp, float d, float sum, unsigned iqs, int lo0, int hi0, int lo1, int hi1) { return antfly_q4_0_ggml_q8_1_dot16(bp, d, sum, iqs, lo0, hi0, lo1, hi1); }
-    \\    static __device__ __forceinline__ void store_sum(unsigned char* bp, float sum) { const unsigned short bits = __half_as_ushort(__float2half(sum)); bp[2] = (unsigned char)(bits & 0xffu); bp[3] = (unsigned char)(bits >> 8); }
-    \\};
-    ,
-};
-const q4_q8_projection_native = SourceFragment{
-    .name = "antfly_q4_q8_projection_native",
-    .source = @embedFile("templates/cuda_q4_q8_projection.cuh"),
-};
-pub const q8_projection_runtime_owned_helpers = [_]SourceFragment{
-    helper_q4_0_ggml_q8_1_dot16,
-    q8_legacy_policy,
-    q8_ggml_policy,
-    q4_q8_projection_native,
-};
+const q8_legacy_policy = SourceFragment{ .name = "antfly_q8_legacy", .source = q4_0_projection_rows.legacy_policy };
+const q8_ggml_policy = SourceFragment{ .name = "antfly_q8_ggml", .source = q4_0_projection_rows.ggml_policy };
+const q4_q8_projection_native = SourceFragment{ .name = "antfly_q4_q8_projection_native", .source = q4_0_projection_rows.ffn_schedules };
 const q4_0_q8_helpers = [_]SourceFragment{
     helper_half_bits_to_float,
     helper_warp_reduce_sum_f32,
@@ -3067,231 +3039,17 @@ fn renderQ4ProjectionBody(
     lowering: Q4ProjectionLowering,
 ) !void {
     try lowering.validate();
-    const rows = lowering.row_tile;
-    const projections = lowering.projection_count;
-    const cols = lowering.columns_per_block;
-    const warps = lowering.warps_per_block;
-
     try appendFmt(allocator, out, "extern \"C\" __global__ void {s}(\n", .{kernel_id});
-    try out.appendSlice(allocator, "    const float *input,\n");
-    if (projections == 1) {
-        try out.appendSlice(allocator, "    const uint8_t *weight_q4_0,\n    float *output,\n");
-    } else {
-        try out.appendSlice(
-            allocator,
-            "    const uint8_t *weight_a_q4_0,\n" ++
-                "    const uint8_t *weight_b_q4_0,\n" ++
-                "    float *output_a,\n" ++
-                "    float *output_b,\n",
-        );
-    }
-    try out.appendSlice(allocator, "    int rows,\n    int in_dim,\n    int out_dim\n) {\n");
-    try appendFmt(allocator, out, "    const int col0 = blockIdx.x << {d};\n", .{@as(u8, 2)});
-    if (rows == 1) {
-        try out.appendSlice(allocator, "    if (rows != 1 || col0 >= out_dim) return;\n");
-    } else {
-        try appendFmt(
-            allocator,
-            out,
-            "    const int row0 = blockIdx.y << {d};\n" ++
-                "    if (rows < 9 || rows > 64) return;\n" ++
-                "    if (col0 >= out_dim || row0 >= rows) return;\n",
-            .{@as(u8, 3)},
-        );
-    }
-    try appendFmt(
-        allocator,
-        out,
-        "    if (blockDim.x != {d}) return;\n" ++
-            "    if ((in_dim & 31) != 0) return;\n\n" ++
-            "    const int row_blocks = in_dim >> 5;\n" ++
-            "    const int half_bytes = in_dim >> 1;\n",
-        .{@as(u16, warps) * 32},
-    );
-
-    if (rows == 1 and projections == 1) {
-        try appendFmt(allocator, out, "    float acc[{d}] = {{0.0f, 0.0f, 0.0f, 0.0f}};\n", .{cols});
-    } else if (rows == 1) {
-        try appendFmt(
-            allocator,
-            out,
-            "    float acc[{d}][{d}];\n" ++
-                "#pragma unroll\n" ++
-                "    for (int w = 0; w < {d}; ++w) {{\n" ++
-                "#pragma unroll\n" ++
-                "        for (int c = 0; c < {d}; ++c) acc[w][c] = 0.0f;\n" ++
-                "    }}\n",
-            .{ projections, cols, projections, cols },
-        );
-    } else {
-        try appendFmt(
-            allocator,
-            out,
-            "    float acc[{d}][{d}];\n" ++
-                "#pragma unroll\n" ++
-                "    for (int c = 0; c < {d}; ++c) {{\n" ++
-                "#pragma unroll\n" ++
-                "        for (int r = 0; r < {d}; ++r) acc[c][r] = 0.0f;\n" ++
-                "    }}\n",
-            .{ cols, rows, cols, rows },
-        );
-    }
-
-    if (rows != 1 or projections != 1) try out.append(allocator, '\n');
-    try appendFmt(
-        allocator,
-        out,
-        "    for (int byte_idx = threadIdx.x; byte_idx < half_bytes; byte_idx += {d}) {{\n" ++
-            "        const int block_idx = byte_idx >> 4;\n" ++
-            "        const int offset = byte_idx & 15;\n" ++
-            "        const int base = block_idx << 5;\n",
-        .{@as(u16, warps) * 32},
-    );
-    if (rows == 1) {
-        try out.appendSlice(
-            allocator,
-            "        const float x_lo = input[base + offset];\n" ++
-                "        const float x_hi = input[base + offset + 16];\n",
-        );
-    } else {
-        try appendFmt(
-            allocator,
-            out,
-            "        float x_lo[{d}];\n" ++
-                "        float x_hi[{d}];\n" ++
-                "#pragma unroll\n" ++
-                "        for (int r = 0; r < {d}; ++r) {{\n" ++
-                "            const int row = row0 + r;\n" ++
-                "            x_lo[r] = row < rows ? input[(size_t)row * in_dim + base + offset] : 0.0f;\n" ++
-                "            x_hi[r] = row < rows ? input[(size_t)row * in_dim + base + offset + 16] : 0.0f;\n" ++
-                "        }}\n",
-            .{ rows, rows, rows },
-        );
-    }
-    if (projections == 2) {
-        try appendFmt(
-            allocator,
-            out,
-            "#pragma unroll\n" ++
-                "        for (int w = 0; w < {d}; ++w) {{\n" ++
-                "            const uint8_t *weight = w == 0 ? weight_a_q4_0 : weight_b_q4_0;\n",
-            .{projections},
-        );
-    }
-    const projection_loop_indent = if (projections == 2) "            " else "        ";
-    const projection_body_indent = if (projections == 2) "                " else "            ";
-    try appendFmt(
-        allocator,
-        out,
-        "#pragma unroll\n" ++
-            "{s}for (int c = 0; c < {d}; ++c) {{\n" ++
-            "{s}if (col0 + c >= out_dim) continue;\n",
-        .{ projection_loop_indent, cols, projection_body_indent },
-    );
-    const weight_name = if (projections == 2) "weight" else "weight_q4_0";
-    try appendFmt(
-        allocator,
-        out,
-        "{s}const uint8_t *block = {s} + ((size_t)(col0 + c) * row_blocks + block_idx) * 18;\n" ++
-            "{s}const float d = antfly_half_le_to_float(block);\n" ++
-            "{s}const int packed = (int)block[2 + offset];\n",
-        .{ projection_body_indent, weight_name, projection_body_indent, projection_body_indent },
-    );
-    if (rows == 1) {
-        if (projections == 1) {
-            try out.appendSlice(allocator, "            acc[c] += d * (x_lo * (float)((packed & 15) - 8) + x_hi * (float)((packed >> 4) - 8));\n");
-        } else {
-            try out.appendSlice(allocator, "                acc[w][c] += d * (x_lo * (float)((packed & 15) - 8) + x_hi * (float)((packed >> 4) - 8));\n");
+    inline for (comptime std.enums.values(q4_0_projection_rows.Shape)) |shape| {
+        if (shape.rowTile() == lowering.row_tile and shape.projections() == lowering.projection_count) {
+            return out.appendSlice(allocator, comptime q4_0_projection_rows.projectionTail(shape, "uint8_t"));
         }
-    } else {
-        try out.appendSlice(
-            allocator,
-            "            const float w_lo = d * (float)((packed & 15) - 8);\n" ++
-                "            const float w_hi = d * (float)((packed >> 4) - 8);\n" ++
-                "#pragma unroll\n",
-        );
-        try appendFmt(allocator, out, "            for (int r = 0; r < {d}; ++r) acc[c][r] += w_lo * x_lo[r] + w_hi * x_hi[r];\n", .{rows});
     }
-    try out.appendSlice(allocator, if (projections == 2) "            }\n        }\n    }\n" else "        }\n    }\n");
+    return error.UnsupportedQ4ProjectionShape;
+}
 
-    if (rows == 1 and projections == 1) {
-        try appendFmt(allocator, out, "\n    __shared__ float partial[{d}][{d}];\n", .{ cols, warps });
-    } else if (rows == 1) {
-        try appendFmt(allocator, out, "\n    __shared__ float partial[{d}][{d}][{d}];\n", .{ projections, cols, warps });
-    } else {
-        try appendFmt(allocator, out, "\n    __shared__ float partial[{d}][{d}][{d}];\n", .{ cols, rows, warps });
-    }
-    try out.appendSlice(
-        allocator,
-        "    const int lane = threadIdx.x & 31;\n" ++
-            "    const int warp = threadIdx.x >> 5;\n",
-    );
-    if (projections == 2) {
-        try appendFmt(allocator, out, "#pragma unroll\n    for (int w = 0; w < {d}; ++w) {{\n", .{projections});
-    }
-    const reduction_loop_indent = if (projections == 2) "        " else "    ";
-    try appendFmt(allocator, out, "#pragma unroll\n{s}for (int c = 0; c < {d}; ++c) {{\n", .{ reduction_loop_indent, cols });
-    if (rows > 1) {
-        try appendFmt(allocator, out, "#pragma unroll\n        for (int r = 0; r < {d}; ++r) {{\n", .{rows});
-    }
-    const acc_expr = if (rows > 1) "acc[c][r]" else if (projections == 2) "acc[w][c]" else "acc[c]";
-    const partial_expr = if (rows > 1) "partial[c][r][warp]" else if (projections == 2) "partial[w][c][warp]" else "partial[c][warp]";
-    const indent = if (rows > 1) "            " else if (projections == 2) "            " else "        ";
-    try appendFmt(
-        allocator,
-        out,
-        "{s}const float total = antfly_warp_reduce_sum({s});\n" ++
-            "{s}if (lane == 0) {s} = total;\n",
-        .{ indent, acc_expr, indent, partial_expr },
-    );
-    if (rows > 1) try out.appendSlice(allocator, "        }\n");
-    try out.appendSlice(allocator, if (projections == 2) "        }\n" else "    }\n");
-    if (projections == 2) try out.appendSlice(allocator, "    }\n");
-    try out.appendSlice(allocator, "    __syncthreads();\n");
-
-    const final_threads: u16 = @as(u16, projections) * @as(u16, cols) * @as(u16, rows);
-    try appendFmt(allocator, out, "    if (threadIdx.x < {d}) {{\n", .{final_threads});
-    if (projections == 2) {
-        try appendFmt(
-            allocator,
-            out,
-            "        const int w = threadIdx.x >> 2;\n" ++
-                "        const int c = threadIdx.x & 3;\n" ++
-                "        float total = 0.0f;\n" ++
-                "#pragma unroll\n" ++
-                "        for (int i = 0; i < {d}; ++i) total += partial[w][c][i];\n" ++
-                "        if (col0 + c < out_dim) {{\n" ++
-                "            float *output = w == 0 ? output_a : output_b;\n" ++
-                "            output[col0 + c] = total;\n" ++
-                "        }}\n",
-            .{warps},
-        );
-    } else if (rows == 1) {
-        try appendFmt(
-            allocator,
-            out,
-            "        float total = 0.0f;\n" ++
-                "#pragma unroll\n" ++
-                "        for (int w = 0; w < {d}; ++w) total += partial[threadIdx.x][w];\n" ++
-                "        if (col0 + threadIdx.x < out_dim) output[col0 + threadIdx.x] = total;\n",
-            .{warps},
-        );
-    } else {
-        try appendFmt(
-            allocator,
-            out,
-            "        const int c = threadIdx.x >> 3;\n" ++
-                "        const int r = threadIdx.x & 7;\n" ++
-                "        float total = 0.0f;\n" ++
-                "#pragma unroll\n" ++
-                "        for (int w = 0; w < {d}; ++w) total += partial[c][r][w];\n" ++
-                "        const int col = col0 + c;\n" ++
-                "        const int row = row0 + r;\n" ++
-                "        if (col < out_dim && row < rows) output[(size_t)row * out_dim + col] = total;\n",
-            .{warps},
-        );
-    }
-    try out.appendSlice(allocator, "    }\n}\n");
+fn q8Decode(decode: QuantDecodePrimitive) q4_0_projection_rows.Decode {
+    return if (decode == .q4_0_q8_1_dp4a) .ggml else .legacy;
 }
 
 fn renderPairActivationQ8Body(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), plan: RenderPlan) !void {
@@ -3299,12 +3057,7 @@ fn renderPairActivationQ8Body(allocator: std.mem.Allocator, out: *std.ArrayListU
         .q4_0_pair_activation_q8_1 => |value| value,
         else => return error.InvalidPairActivationQ8Lowering,
     };
-    try appendFmt(allocator, out,
-        \\extern "C" __global__ void {s}(ANTFLY_Q4_Q8_PAIR_PARAMS) {{
-        \\    antfly_q4_q8_pair<{d}u, {s}>(ANTFLY_Q4_Q8_PAIR_ARGS);
-        \\}}
-        \\
-    , .{ plan.kernel_id, lowering.warps_per_projection_group, if (lowering.decode == .q4_0_q8_1_dp4a) "antfly_q8_ggml" else "antfly_q8_legacy" });
+    try appendFmt(allocator, out, q4_0_projection_rows.pair_shell_format, .{ plan.kernel_id, lowering.warps_per_projection_group, q8Decode(lowering.decode).policy() });
 }
 
 fn renderDownQ8Body(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), plan: RenderPlan) !void {
@@ -3312,12 +3065,7 @@ fn renderDownQ8Body(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u
         .q4_0_down_q8_1 => |value| value,
         else => return error.InvalidDownQ8Lowering,
     };
-    try appendFmt(allocator, out,
-        \\extern "C" __global__ void {s}(ANTFLY_Q4_Q8_DOWN_PARAMS) {{
-        \\    antfly_q4_q8_down<{d}u, {d}u, {s}>(ANTFLY_Q4_Q8_DOWN_ARGS);
-        \\}}
-        \\
-    , .{ plan.kernel_id, plan.launch.threads_per_block, lowering.columns_per_block, if (lowering.decode == .q4_0_q8_1_dp4a) "antfly_q8_ggml" else "antfly_q8_legacy" });
+    try appendFmt(allocator, out, q4_0_projection_rows.down_shell_format, .{ plan.kernel_id, plan.launch.threads_per_block, lowering.columns_per_block, q8Decode(lowering.decode).policy() });
 }
 
 // Exact input traversal; paired and ordinary accumulators remain native.

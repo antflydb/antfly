@@ -5323,36 +5323,6 @@ pub fn validateCudaRuntimeAttentionExternalHelpers(prefix: []const u8) !void {
     }
 }
 
-/// Promoted matmul bodies use the same renderer as their byte-qualified
-/// standalone artifacts. Only the runtime ABI's byte type aliases differ.
-pub fn renderCudaRuntimeProductionMatmulRegion(allocator: std.mem.Allocator) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(allocator);
-    // Define shared precision policies and native schedules before every
-    // production/dev instantiation that borrows them.
-    for (cuda_renderer.q8_projection_runtime_owned_helpers) |helper| {
-        try out.appendSlice(allocator, helper.source);
-        if (helper.source.len == 0 or helper.source[helper.source.len - 1] != '\n') try out.append(allocator, '\n');
-    }
-    var emitted: usize = 0;
-    for (first_generated_matmul_artifacts) |artifact| {
-        if (artifact.backend != .cuda or !artifact.production_enabled) continue;
-        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-        const plan_id = try cuda_renderer.planId(plan, allocator);
-        defer allocator.free(plan_id);
-        const body = try cuda_renderer.renderBodyAlloc(allocator, plan);
-        defer allocator.free(body);
-        const normalized = try normalizeCudaBundleTypes(allocator, body);
-        defer allocator.free(normalized);
-        try appendFmt(allocator, &out, "// Production generated CUDA matmul route from graph/quant_kernel_compiler.zig.\n// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
-        try out.appendSlice(allocator, normalized);
-        try out.append(allocator, '\n');
-        emitted += 1;
-    }
-    if (emitted == 0) return error.MissingCudaRenderPlan;
-    return out.toOwnedSlice(allocator);
-}
-
 /// Renders runtime-wired CUDA matmul candidates that remain dev-only. These
 /// bodies live in their own bundle region after the shared Antfly Q4/Q8 helper
 /// definitions, so renderer output can reference those helpers directly.
@@ -8120,6 +8090,29 @@ fn normalizeCudaBundleTypes(allocator: std.mem.Allocator, source: []const u8) ![
     const uint8_normalized = try std.mem.replaceOwned(u8, allocator, source, "uint8_t", "unsigned char");
     defer allocator.free(uint8_normalized);
     return std.mem.replaceOwned(u8, allocator, uint8_normalized, "uint16_t", "unsigned short");
+}
+
+test "quant kernel compiler promoted CUDA artifacts are the lib/tile promoted Q4_0 projections" {
+    const promoted = @import("antfly_tile").q4_0_projection_rows.promoted;
+    var index: usize = 0;
+    for (first_generated_matmul_artifacts) |artifact| {
+        if (artifact.backend != .cuda or !artifact.production_enabled) continue;
+        try std.testing.expect(index < promoted.len);
+        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
+        const plan_id = try cuda_renderer.planId(plan, std.testing.allocator);
+        defer std.testing.allocator.free(plan_id);
+        try std.testing.expectEqualStrings(promoted[index].kernel_id, plan.kernel_id);
+        try std.testing.expectEqualStrings(promoted[index].plan_id, plan_id);
+        const body = try cuda_renderer.renderBodyAlloc(std.testing.allocator, plan);
+        defer std.testing.allocator.free(body);
+        const normalized = try normalizeCudaBundleTypes(std.testing.allocator, body);
+        defer std.testing.allocator.free(normalized);
+        inline for (promoted) |entry| if (std.mem.eql(u8, entry.kernel_id, plan.kernel_id)) {
+            try std.testing.expectEqualStrings(comptime @import("antfly_tile").q4_0_projection_rows.kernelSource(entry.kernel_id, entry.kernel, "unsigned char"), normalized);
+        };
+        index += 1;
+    }
+    try std.testing.expectEqual(promoted.len, index);
 }
 
 test "quant kernel compiler promoted CUDA renderer fragments stay in sync with the production bundle" {

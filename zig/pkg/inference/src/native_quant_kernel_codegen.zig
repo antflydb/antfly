@@ -174,9 +174,6 @@ const cuda_runtime_source_path = "src/ops/cuda/artifacts/inference_cuda_kernels.
 const cuda_shared_helpers_begin = "// quant-kernel-codegen:begin shared CUDA helpers (do not edit; run: zig build quant-kernel-codegen -- --write)";
 const cuda_shared_helpers_end = "// quant-kernel-codegen:end shared CUDA helpers";
 
-const cuda_production_matmul_begin = "// quant-kernel-codegen:begin generated CUDA promoted matmul kernels (do not edit; run: zig build quant-kernel-codegen -- --write)";
-const cuda_production_matmul_end = "// quant-kernel-codegen:end generated CUDA promoted matmul kernels";
-
 const cpu_source_owner_types = cpu_renderer.owners ++
     .{ cpu_renderer.Q6ProjectionOwner, cpu_renderer.Q8KProjectionOwner } ++
     cpu_renderer.q4_triple_owners ++ cpu_schedule_renderer.owners ++
@@ -215,7 +212,6 @@ fn validateCudaDevMatmulHelpers(_: std.mem.Allocator, split: SourceRegion) !void
 }
 const cuda_runtime_source_owners = [_]NativeSourceOwner{
     nativeSourceOwner(cuda_shared_helpers_begin, cuda_shared_helpers_end, cuda_renderer.renderRuntimeSharedHelpers),
-    nativeSourceOwner(cuda_production_matmul_begin, cuda_production_matmul_end, quant_kernel_compiler.renderCudaRuntimeProductionMatmulRegion),
     .{ .begin = cuda_runtime_attention_region_begin_marker, .render = quant_kernel_compiler.renderCudaRuntimeAttentionRegion, .split = splitCudaRuntimeAttentionRegion, .validate = validateCudaAttentionHelpers },
     .{ .begin = cuda_runtime_dev_matmul_region_begin_marker, .render = quant_kernel_compiler.renderCudaRuntimeDevMatmulRegion, .split = splitCudaRuntimeDevMatmulRegion, .validate = validateCudaDevMatmulHelpers },
 };
@@ -1113,16 +1109,4 @@ test "quant kernel codegen shared CUDA helper region fails closed and owns each 
         defer std.testing.allocator.free(source);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, contents, source));
     }
-}
-
-test "quant kernel codegen owns the promoted CUDA matmul bodies without source drift" {
-    const contents = try readCudaRuntimeSource(std.testing.allocator, std.testing.io);
-    defer std.testing.allocator.free(contents);
-    const split = try splitSourceRegion(contents, cuda_production_matmul_begin, cuda_production_matmul_end);
-    const expected = try quant_kernel_compiler.renderCudaRuntimeProductionMatmulRegion(std.testing.allocator);
-    defer std.testing.allocator.free(expected);
-    try std.testing.expectEqualStrings(expected, split.region);
-    try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, split.region, "extern \"C\" __global__ void"));
-    try std.testing.expect(std.mem.indexOf(u8, split.region, "antfly_q4_0_mmv_f32_v1(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, split.region, "antfly_q4_0_down_q8_1_mmv_v1(") != null);
 }

@@ -17581,7 +17581,7 @@ extern "C" __global__ void antfly_bf16_to_f16_in_place(unsigned short* data, uns
 }
 // tile-codegen:end tensor.layout.direct.44 family
 
-// quant-kernel-codegen:begin generated CUDA promoted matmul kernels (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.q4_0_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // One of two 16-value contributions for a Q4_0/Q8_1 block. Keeping Q4
 // nibbles unsigned removes four packed-byte centering instructions; each
 // contribution applies half of the block-wide -8*sum correction.
@@ -17995,7 +17995,7 @@ extern "C" __global__ void antfly_q4_0_down_q8_1_mmv_v1(ANTFLY_Q4_Q8_DOWN_PARAMS
     antfly_q4_q8_down<256u, 4u, antfly_q8_legacy>(ANTFLY_Q4_Q8_DOWN_ARGS);
 }
 
-// quant-kernel-codegen:end generated CUDA promoted matmul kernels
+// tile-codegen:end quant_cuda.q4_0_projection_rows family
 
 // quant-kernel-codegen:begin generated CUDA runtime-wired dev matmul candidates (do not edit; run: zig build quant-kernel-codegen -- --write)
 // Runtime-owned llama.cpp CUDA block_q8_1 support; generated, never hand-edited.
