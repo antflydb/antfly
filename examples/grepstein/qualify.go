@@ -487,7 +487,7 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 	group, workerCtx := errgroup.WithContext(workCtx)
 	group.SetLimit(concurrency)
 	var counts sync.Mutex
-	collect := available && pipeline.units == correctedUnits
+	collect := pipeline.units == correctedUnits && !audit
 	var firstBlocked error
 	var scanErr error
 	seal := sha256.New()
@@ -611,7 +611,11 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 		return q, err
 	}
 	if queue == nil && firstBlocked != nil {
-		return q, fmt.Errorf("%d unresolved issues across %d pages and %d unverified records. Run qualify --coverage available --pipeline v3_preserved --compare-to v1 --review-queue <new-file> for details. First blocker: %w", q.ReviewIssues, q.queueCounts.Pages, q.Unverified, firstBlocked)
+		coverage := "complete"
+		if available {
+			coverage = "available"
+		}
+		return q, fmt.Errorf("%d unresolved issues across %d pages and %d unverified records. Run qualify --coverage %s --pipeline v3_preserved --compare-to v1 --review-queue <new-file> for details. First blocker: %w", q.ReviewIssues, q.queueCounts.Pages, q.Unverified, coverage, firstBlocked)
 	}
 	q.Complete = queue == nil && q.Unverified == 0 && q.IncompleteUnits == 0
 	return q, nil
