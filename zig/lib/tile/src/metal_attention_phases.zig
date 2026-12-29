@@ -17,12 +17,12 @@
 //! Emit before native compilation: original storage, operations and barriers
 //! remain byte-identical. Launch admission and K/V acquisition stay with callers.
 const std = @import("std");
-const gpu = @import("quant_kernel_gpu_operator_renderer.zig");
+const gpu = @import("boundary_operators.zig");
 
 pub const Owner = struct {
     pub const path = "src/backends/metal_kernels.m";
-    pub const begin = "// quant-kernel-codegen:begin Metal attention phase owners";
-    pub const end = "// quant-kernel-codegen:end Metal attention phase owners";
+    pub const indent = "";
+    pub const family = "attention.metal_phase_macros";
     pub fn render(allocator: std.mem.Allocator) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);

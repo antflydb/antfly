@@ -17,9 +17,6 @@ const std = @import("std");
 const quant_kernel_compiler = @import("graph/quant_kernel_compiler.zig");
 const cuda_renderer = @import("graph/quant_kernel_cuda_renderer.zig");
 const source_regions = @import("graph/quant_kernel_source_regions.zig");
-const gpu_training_renderer = @import("graph/quant_kernel_gpu_training_attention_renderer.zig");
-const gpu_operator_renderer = @import("graph/quant_kernel_gpu_operator_renderer.zig");
-const metal_attention_phases = @import("graph/quant_kernel_metal_attention_phases.zig");
 const metal_param_abi = @import("graph/quant_kernel_metal_param_abi.zig");
 const wgsl_renderer = @import("graph/quant_kernel_wgsl_renderer.zig");
 const quant_kernel_compiler_renderer = @import("graph/quant_kernel_metal_renderer.zig");
@@ -183,12 +180,10 @@ fn nativeSourceOwners(comptime owner_types: anytype) [owner_types.len]NativeSour
     for (owner_types, 0..) |Owner, index| result[index] = nativeSourceOwner(Owner.begin, Owner.end, Owner.render);
     return result;
 }
-const metal_source_owners = nativeSourceOwners(.{ gpu_operator_renderer.owners[0], metal_attention_phases.Owner } ++ gpu_training_renderer.metal_owners) ++ [_]NativeSourceOwner{
+const metal_source_owners = [_]NativeSourceOwner{
     .{ .begin = metal_runtime_region_begin_marker, .render = quant_kernel_compiler.renderMetalRuntimeQuantRegion, .split = splitMetalRuntimeRegion, .validate = checkMetalRuntimeExternalHelpers },
     nativeSourceOwner("           // quant-kernel-codegen:begin compatibility Metal attention (do not edit; run: zig build quant-kernel-codegen -- --write)", "           // quant-kernel-codegen:end compatibility Metal attention", quant_kernel_compiler.renderMetalRuntimeCompatibilityAttentionRegion),
 };
-const cuda_boundary_source_owners = nativeSourceOwners(.{gpu_operator_renderer.owners[1]});
-const cuda_training_source_owners = nativeSourceOwners(gpu_training_renderer.cuda_owners);
 fn validateCudaAttentionHelpers(_: std.mem.Allocator, split: SourceRegion) !void {
     try quant_kernel_compiler.validateCudaRuntimeAttentionExternalHelpers(split.prefix);
 }
@@ -203,8 +198,6 @@ const cuda_runtime_source_owners = [_]NativeSourceOwner{
 const native_source_files = [_]struct { path: []const u8, owners: []const NativeSourceOwner }{
     .{ .path = "src/ops/cuda/artifacts/inference_cuda_kernels.cu", .owners = &cuda_runtime_source_owners },
     .{ .path = "src/backends/metal_kernels.m", .owners = &metal_source_owners },
-    .{ .path = "src/ops/cuda/kernels/ragged_boundary_programs.cuh", .owners = &cuda_boundary_source_owners },
-    .{ .path = "src/ops/cuda/kernels/relative_attention_training.cuh", .owners = &cuda_training_source_owners },
 };
 fn nativeOwnedRegionCount() usize {
     var count: usize = 0;

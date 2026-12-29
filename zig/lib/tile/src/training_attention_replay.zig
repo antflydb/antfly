@@ -17,7 +17,7 @@
 //! The backend retains entry ABI, scratch allocation, execution width and FP
 //! compiler flags. Address spaces, atomics and barriers lower before compilation.
 const std = @import("std");
-const gpu = @import("quant_kernel_gpu_operator_renderer.zig");
+const gpu = @import("boundary_operators.zig");
 const Backend = gpu.Backend;
 const Phase = enum { helpers, validate_f32, validate_control, zero, forward, rows, dq, dkdv, relative };
 pub const metal_owners = Owners(.metal).values;
@@ -29,8 +29,9 @@ fn Owners(comptime backend: Backend) type {
 }
 fn Owner(comptime backend: Backend, comptime phase: Phase) type {
     return struct {
-        pub const begin = "    // quant-kernel-codegen:begin shared GPU training attention " ++ @tagName(phase);
-        pub const end = "    // quant-kernel-codegen:end shared GPU training attention " ++ @tagName(phase);
+        pub const path = if (backend == .metal) "src/backends/metal_kernels.m" else "src/ops/cuda/kernels/relative_attention_training.cuh";
+        pub const indent = "    ";
+        pub const family = "training_attention_replay." ++ @tagName(backend) ++ "." ++ @tagName(phase);
         pub fn render(allocator: std.mem.Allocator) ![]u8 {
             const source = switch (phase) {
                 .helpers => helpers,

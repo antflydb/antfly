@@ -73,6 +73,13 @@ pub const quant_format = @import("quant_format.zig");
 pub const quant_recipe = @import("quant_recipe.zig");
 pub const quant_metal_small_batch = @import("quant_metal_small_batch.zig");
 pub const quant_cpu = @import("quant_cpu.zig");
+pub const boundary_operators = @import("boundary_operators.zig");
+pub const training_attention_replay = @import("training_attention_replay.zig");
+pub const metal_attention_phases = @import("metal_attention_phases.zig");
+/// GPU source owners rendered at run time: each has `path`, `indent`,
+/// `family` and `render(allocator) ![]u8` (formerly quant-kernel-codegen).
+pub const gpu_rendered_owners = boundary_operators.owners ++ .{metal_attention_phases.Owner} ++
+    training_attention_replay.metal_owners ++ training_attention_replay.cuda_owners;
 pub const dense_bf16_projection = @import("dense_bf16_projection.zig");
 pub const dense_q4_0_i8_projection = @import("dense_q4_0_i8_projection.zig");
 pub const sequence_training = @import("sequence_training.zig");

@@ -83,9 +83,10 @@ test "native source descriptions preserve body bytes order and Metal boundaries"
     try std.testing.expectEqualStrings("  \"kernel void k() {}\\n\"\n", metal[0]);
 }
 
-/// These ABI shells surround generated regions: the quant generator's, and
-/// the tile generator's Q4_0 gated pair q8_1 bodies. A region has one owner. All other direct exports must be in a
-/// generated family; adding an exception requires changing this explicit policy.
+/// These ABI shells surround tile-generated regions (boundary operators,
+/// training attention replay, the Q4_0 gated pair q8_1 bodies). A region has
+/// one owner. All other direct exports must be in a generated family; adding
+/// an exception requires changing this explicit policy.
 const quant_shells = [_][]const u8{
     "antfly_gliner_boundary_f32",
     "dt_validate_f32",

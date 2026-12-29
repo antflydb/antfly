@@ -8420,7 +8420,7 @@ ANTFLY_METAL_ABI_DECLARE_TAGGED(conv2d_f32)
 #define ANTFLY_MSL_ABI_FLORENCE_WINDOW(Kernel) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device float *output [[buffer(1)]], constant antfly_metal_florence_window_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {"
 #define ANTFLY_MSL_ABI_COMPRESSED_KEY_ENCODING(Kernel) "kernel void " #Kernel "(device const float *k [[buffer(0)]], device uchar *encoded_key [[buffer(1)]], constant antfly_metal_encode_key_params &p [[buffer(2)]], constant uint *block_table [[buffer(3)]], constant uint2 &mapping [[buffer(4)]], uint gid [[thread_position_in_grid]]) {"
 
-// quant-kernel-codegen:begin Metal attention phase owners
+// tile-codegen:begin attention.metal_phase_macros family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #define ANTFLY_MSL_ATTENTION_STAGING \
     "    threadgroup half *sq = (threadgroup half *)shmem;\n" \
     "    threadgroup half *skv = sq + 8u * hd;\n" \
@@ -8460,7 +8460,7 @@ ANTFLY_METAL_ABI_DECLARE_TAGGED(conv2d_f32)
     "    for (uint dt = 0u; dt < d_tiles; ++dt) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, minv, mo[dt]); simdgroup_store(scaled, so + uint(sgitg) * (8u * (hd / 4u)) + dt * 8u, hd / 4u, 0, false); }\n" \
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
     "    for (uint i = uint(tid); i < 8u * hd; i += 128u) { uint j = i / hd; uint d = i - j * hd; uint qi = q0 + j; if (qi >= p.q_len) continue; uint sg_of_d = d / (hd / 4u); uint d_in = d - sg_of_d * (hd / 4u); output[qi * q_stride + h * hd + d] = so[sg_of_d * (8u * (hd / 4u)) + j * (hd / 4u) + d_in]; }\n"
-// quant-kernel-codegen:end Metal attention phase owners
+// tile-codegen:end attention.metal_phase_macros family
 
 // Independent optional library: unsupported pointer-table/PSO compilation must
 // leave the existing recurrent implementation available. F32 state, products,
@@ -21260,7 +21260,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    device const float *a8 [[buffer(8)]], device const float *a9 [[buffer(9)]],\n"
            "    device float *out [[buffer(10)]], constant antfly_metal_gliner_boundary_params &p [[buffer(11)]],\n"
            "    uint gid [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {\n"
-// quant-kernel-codegen:begin shared GPU boundary operators
+// tile-codegen:begin boundary_operators.metal family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "    uint B=p.dims[0], N=p.dims[1], C=p.dims[2], D=p.dims[3];\n"
            "    switch (p.kind) {\n"
            "    case 0u: { out[gid]=a0[gid]+a1[gid%N]; break; }\n"
@@ -21547,7 +21547,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    }\n"
            "    }\n"
            "}\n"
-// quant-kernel-codegen:end shared GPU boundary operators
+// tile-codegen:end boundary_operators.metal family
            // tile-codegen:begin sequence.transforms.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_gliner_word_embeddings_f32(device const float *hidden [[buffer(0)]], device const float *words_mask [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_gliner_word_embeddings_f32_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (p.seq_len == 0u || p.hidden_size == 0u) return;\n"
@@ -71944,7 +71944,7 @@ static NSString *antfly_metal_relative_attention_training_source(void) {
     "    ulong dropout_stream;\n"
     "};\n"
     "\n"
-    // quant-kernel-codegen:begin shared GPU training attention helpers
+    // tile-codegen:begin training_attention_replay.metal.helpers family (do not edit; run: zig build tile-kernel-codegen -- --write)
     "inline void dt_bad(device atomic_uint* status, uint code) {\n"
     "    atomic_fetch_or_explicit(status, code, memory_order_relaxed);\n"
     "}\n"
@@ -72026,19 +72026,19 @@ static NSString *antfly_metal_relative_attention_training_source(void) {
     "    dt_finite(probability, status);\n"
     "    return { ds, probability * keep };\n"
     "}\n"
-    // quant-kernel-codegen:end shared GPU training attention helpers
+    // tile-codegen:end training_attention_replay.metal.helpers family
     "\n"
     "kernel void dt_validate_f32(device const float* input [[buffer(0)]],\n"
     "                            device atomic_uint* status [[buffer(1)]],\n"
     "                            constant DTParams& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
-    // quant-kernel-codegen:begin shared GPU training attention validate_f32
+    // tile-codegen:begin training_attention_replay.metal.validate_f32 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     "    if (gid < p.count) dt_finite(input[p.begin + gid], status);\n"
-    // quant-kernel-codegen:end shared GPU training attention validate_f32
+    // tile-codegen:end training_attention_replay.metal.validate_f32 family
     "}\n"
     "kernel void dt_validate_control(device const int* input [[buffer(0)]],\n"
     "                                device atomic_uint* status [[buffer(1)]],\n"
     "                                constant DTParams& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
-    // quant-kernel-codegen:begin shared GPU training attention validate_control
+    // tile-codegen:begin training_attention_replay.metal.validate_control family (do not edit; run: zig build tile-kernel-codegen -- --write)
     "    if (gid >= p.count) return;\n"
     "    const uint i = p.begin + gid;\n"
     "    const int value = input[i];\n"
@@ -72046,13 +72046,13 @@ static NSString *antfly_metal_relative_attention_training_source(void) {
     "    if (i < 6u + p.batch * p.sequence) {\n"
     "        if (value != 0 && value != 1) dt_bad(status, 2u);\n"
     "    } else if (value < 0 || uint(value) >= p.relative_rows) dt_bad(status, 2u);\n"
-    // quant-kernel-codegen:end shared GPU training attention validate_control
+    // tile-codegen:end training_attention_replay.metal.validate_control family
     "}\n"
     "kernel void dt_zero(device float* output [[buffer(0)]], constant DTParams& p [[buffer(1)]],\n"
     "                    uint gid [[thread_position_in_grid]]) {\n"
-    // quant-kernel-codegen:begin shared GPU training attention zero
+    // tile-codegen:begin training_attention_replay.metal.zero family (do not edit; run: zig build tile-kernel-codegen -- --write)
     "    if (gid < p.count) output[p.begin + gid] = 0.0f;\n"
-    // quant-kernel-codegen:end shared GPU training attention zero
+    // tile-codegen:end training_attention_replay.metal.zero family
     "}\n"
     "\n"
     "kernel void dt_forward(device const float* qkv [[buffer(0)]], device const float* relative [[buffer(1)]],\n"
@@ -72060,7 +72060,7 @@ static NSString *antfly_metal_relative_attention_training_source(void) {
     "                       device atomic_uint* status [[buffer(4)]], constant DTParams& p [[buffer(5)]],\n"
     "                       threadgroup float* tile [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]],\n"
     "                       uint group [[threadgroup_position_in_grid]]) {\n"
-    // quant-kernel-codegen:begin shared GPU training attention forward
+    // tile-codegen:begin training_attention_replay.metal.forward family (do not edit; run: zig build tile-kernel-codegen -- --write)
     "    const uint row = p.begin + group;\n"
     "    const uint q = row % p.sequence, h = (row / p.sequence) % p.heads, b = row / (p.sequence * p.heads);\n"
     "    threadgroup float* score = tile;\n"
@@ -72103,7 +72103,7 @@ static NSString *antfly_metal_relative_attention_training_source(void) {
     "        dt_finite(value, status);\n"
     "        output[dt_data(p, b, h, q) + tid] = value;\n"
     "    }\n"
-    // quant-kernel-codegen:end shared GPU training attention forward
+    // tile-codegen:end training_attention_replay.metal.forward family
     "}\n"
     "\n"
     "kernel void dt_rows(device const float* qkv [[buffer(0)]], device const float* relative [[buffer(1)]],\n"
@@ -72111,7 +72111,7 @@ static NSString *antfly_metal_relative_attention_training_source(void) {
     "                    device float* rows [[buffer(4)]], device atomic_uint* status [[buffer(5)]],\n"
     "                    constant DTParams& p [[buffer(6)]], threadgroup float* tile [[threadgroup(0)]],\n"
     "                    uint tid [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
-    // quant-kernel-codegen:begin shared GPU training attention rows
+    // tile-codegen:begin training_attention_replay.metal.rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     "    const uint row = p.begin + group;\n"
     "    const uint q = row % p.sequence, h = (row / p.sequence) % p.heads, b = row / (p.sequence * p.heads);\n"
     "    threadgroup float* score = tile;\n"
@@ -72148,7 +72148,7 @@ static NSString *antfly_metal_relative_attention_training_source(void) {
     "        dt_finite(state[0], status); dt_finite(state[1], status); dt_finite(delta, status);\n"
     "        rows[3u * row] = state[0]; rows[3u * row + 1u] = state[1]; rows[3u * row + 2u] = delta;\n"
     "    }\n"
-    // quant-kernel-codegen:end shared GPU training attention rows
+    // tile-codegen:end training_attention_replay.metal.rows family
     "}\n"
     "\n"
     "kernel void dt_dq(device const float* qkv [[buffer(0)]], device const float* relative [[buffer(1)]],\n"
@@ -72157,7 +72157,7 @@ static NSString *antfly_metal_relative_attention_training_source(void) {
     "                  device atomic_uint* status [[buffer(6)]], constant DTParams& p [[buffer(7)]],\n"
     "                  threadgroup float* tile [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]],\n"
     "                  uint group [[threadgroup_position_in_grid]]) {\n"
-    // quant-kernel-codegen:begin shared GPU training attention dq
+    // tile-codegen:begin training_attention_replay.metal.dq family (do not edit; run: zig build tile-kernel-codegen -- --write)
     "    const uint row = p.begin + group;\n"
     "    const uint q = row % p.sequence, h = (row / p.sequence) % p.heads, b = row / (p.sequence * p.heads);\n"
     "    threadgroup float* ds = tile;\n"
@@ -72183,7 +72183,7 @@ static NSString *antfly_metal_relative_attention_training_source(void) {
     "        const float value = cc + rel;\n"
     "        dt_finite(value, status); output[dt_data(p, b, h, q) + tid] = value;\n"
     "    }\n"
-    // quant-kernel-codegen:end shared GPU training attention dq
+    // tile-codegen:end training_attention_replay.metal.dq family
     "}\n"
     "\n"
     "kernel void dt_dkdv(device const float* qkv [[buffer(0)]], device const float* relative [[buffer(1)]],\n"
@@ -72192,7 +72192,7 @@ static NSString *antfly_metal_relative_attention_training_source(void) {
     "                    device atomic_uint* status [[buffer(6)]], constant DTParams& p [[buffer(7)]],\n"
     "                    threadgroup float* tile [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]],\n"
     "                    uint group [[threadgroup_position_in_grid]]) {\n"
-    // quant-kernel-codegen:begin shared GPU training attention dkdv
+    // tile-codegen:begin training_attention_replay.metal.dkdv family (do not edit; run: zig build tile-kernel-codegen -- --write)
     "    const uint row = p.begin + group;\n"
     "    const uint k = row % p.sequence, h = (row / p.sequence) % p.heads, b = row / (p.sequence * p.heads);\n"
     "    threadgroup float* ds = tile;\n"
@@ -72223,7 +72223,7 @@ static NSString *antfly_metal_relative_attention_training_source(void) {
     "        output[dt_total(p) + index] = dk;\n"
     "        output[2u * dt_total(p) + index] = value;\n"
     "    }\n"
-    // quant-kernel-codegen:end shared GPU training attention dkdv
+    // tile-codegen:end training_attention_replay.metal.dkdv family
     "}\n"
     "\n"
     "kernel void dt_relative(device const float* qkv [[buffer(0)]], device const float* relative [[buffer(1)]],\n"
@@ -72233,7 +72233,7 @@ static NSString *antfly_metal_relative_attention_training_source(void) {
     "                        device const int* order [[buffer(8)]], device atomic_uint* status [[buffer(9)]],\n"
     "                        constant DTParams& p [[buffer(10)]], threadgroup float* tile [[threadgroup(0)]],\n"
     "                        uint tid [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
-    // quant-kernel-codegen:begin shared GPU training attention relative
+    // tile-codegen:begin training_attention_replay.metal.relative family (do not edit; run: zig build tile-kernel-codegen -- --write)
     "    const uint g = p.group_begin + group;\n"
     "    const uint bucket = uint(group_rows[g]), h = p.head_index, b = p.batch_index;\n"
     "    const uint offset = 3u * dt_total(p) + (bucket * p.heads + h) * p.dimension;\n"
@@ -72273,7 +72273,7 @@ static NSString *antfly_metal_relative_attention_training_source(void) {
     "        dt_finite(qr, status); dt_finite(kr, status);\n"
     "        output[offset + tid] = qr; output[offset + relsize + tid] = kr;\n"
     "    }\n"
-    // quant-kernel-codegen:end shared GPU training attention relative
+    // tile-codegen:end training_attention_replay.metal.relative family
     "}\n";
 }
 
