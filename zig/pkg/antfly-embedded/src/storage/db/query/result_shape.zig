@@ -341,7 +341,7 @@ fn dedupeSearchHits(alloc: Allocator, result: *types.SearchResult, comptime by: 
             const hit = &self.hits[i];
             return switch (by) {
                 .id => std.hash.Wyhash.hash(0, hit.id),
-                .member => member_identity.Context.hash(.{}, member_identity.Identity.fromHit(hit.*)),
+                .member => member_identity.HitContext.hash(.{}, hit),
                 .ordinal => std.hash.Wyhash.hash(0, std.mem.asBytes(&hit.doc_ordinal.?)),
             };
         }
@@ -350,7 +350,7 @@ fn dedupeSearchHits(alloc: Allocator, result: *types.SearchResult, comptime by: 
             const r = &self.hits[j];
             return switch (by) {
                 .id => std.mem.eql(u8, l.id, r.id),
-                .member => member_identity.Context.eql(.{}, member_identity.Identity.fromHit(l.*), member_identity.Identity.fromHit(r.*)),
+                .member => member_identity.HitContext.eql(.{}, l, r),
                 .ordinal => l.doc_ordinal.? == r.doc_ordinal.?,
             };
         }

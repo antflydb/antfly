@@ -23,7 +23,42 @@ pub const Identity = struct {
     artifact_ref: ?types.ArtifactRef,
 
     pub fn fromHit(hit: types.SearchHit) Identity {
-        return .{ .source_table = hit.source_table, .id = hit.id, .artifact_ref = hit.artifact_ref };
+        return .{ .source_table = hit.source_table, .id = hit.id, .artifact_ref = reportedArtifact(hit) };
+    }
+
+    // A vector posting retains its embedding reference for presence checks.
+    // When the returned key is the source chunk or page, it is that source
+    // which externalization reports. Match the text arm on the same member
+    // before ranking. Whole-document embeddings retain their own identity.
+    fn reportedArtifact(hit: types.SearchHit) ?types.ArtifactRef {
+        const ref = hit.artifact_ref orelse return null;
+        if (ref.kind != .embedding) return ref;
+        const source = ref.source orelse return ref;
+        const keys = @import("../../internal_keys.zig");
+        const reports_source = switch (source.kind) {
+            .chunk => keys.isChunkArtifactRecordKey(hit.id),
+            .asset => keys.isDocumentUnitArtifactRecordKey(hit.id) or keys.isAssetArtifactKey(hit.id),
+            .embedding => false,
+        };
+        if (!reports_source) return ref;
+        return .{
+            .kind = source.kind,
+            .document_id = ref.document_id,
+            .name = source.name,
+            .chunk_id = source.chunk_id,
+            .unit_id = source.unit_id,
+            .window_index = source.window_index,
+        };
+    }
+};
+
+/// References into stable, borrowed hit lists keep the identity map compact.
+pub const HitContext = struct {
+    pub fn hash(_: @This(), hit: *const types.SearchHit) u64 {
+        return Context.hash(.{}, Identity.fromHit(hit.*));
+    }
+    pub fn eql(_: @This(), a: *const types.SearchHit, b: *const types.SearchHit) bool {
+        return Context.eql(.{}, Identity.fromHit(a.*), Identity.fromHit(b.*));
     }
 };
 

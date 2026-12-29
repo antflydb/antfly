@@ -762,7 +762,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db document extraction chunks units through source artifact enrichment",
         "composed fusion preserves the coordinator reranker window",
         "composed vector component window matches component paging",
-        "fuseNamedSets applies offset after fusion and pruning",
+        "fuseNamedSets",
         "grouped candidate budget parses disabled and fallback values",
         "adaptive candidate window covers requested offset page and grows bounded",
         "grouped result page satisfaction treats nested match count as a maximum",
