@@ -138,9 +138,16 @@ fn requireProof(a: Allocator, proof: provenance.Proof, key: []const u8, value: [
     defer a.free(canonical);
     if (!std.mem.eql(u8, canonical, key)) return error.InvalidMergePage;
     const header = try codec.decodeHeader(value);
-    if (header.kind != .dense_embedding or !header.flags.has_source_hash or !header.flags.text_input or header.flags.authored or
-        header.flags.vector_elided or header.flags.seeded or header.flags.int8_payload or header.payload_len <= 4)
-        return error.InvalidMergePage;
+    if (!header.flags.has_source_hash or header.flags.authored or header.flags.vector_elided or
+        header.flags.seeded or header.flags.int8_payload) return error.InvalidMergePage;
+    // The sparse codec does not set the dense-only text_input flag. The
+    // installed document template proves text input for both representations.
+    // An empty sparse posting is a valid output, distinct from absence.
+    switch (header.kind) {
+        .dense_embedding => if (!header.flags.text_input or header.payload_len <= 4) return error.InvalidMergePage,
+        .sparse_embedding => if (header.flags.text_input) return error.InvalidMergePage,
+        else => return error.InvalidMergePage,
+    }
     try @import("online_vector_artifacts.zig").validatePayload(value);
     if (proof.origin == null) {
         // APF3 verifies inputDigest. Verify the original command digest too,
@@ -154,11 +161,15 @@ fn requireProof(a: Allocator, proof: provenance.Proof, key: []const u8, value: [
 const Target = struct {
     definition: Digest,
     generation: u64,
-    dims: u32,
+    // Fixed width for dense outputs. Sparse postings have no fixed width.
+    dims: ?u32,
     progressive: bool,
 
     fn check(self: Target, value: []const u8) !void {
-        if ((codec.decodeDenseEmbeddingDims(value) catch return error.InvalidMergePage) != self.dims)
+        if (self.dims) |dims| {
+            if ((codec.decodeDenseEmbeddingDims(value) catch return error.InvalidMergePage) != dims)
+                return error.InvalidMergePage;
+        } else if ((codec.decodeHeader(value) catch return error.InvalidMergePage).kind != .sparse_embedding)
             return error.InvalidMergePage;
     }
 };
@@ -182,6 +193,14 @@ pub const Catalog = struct {
         try @import("guarded_vector_merge.zig").requireCut(txn, authority, null);
     }
 
+    fn generatedConfig(a: Allocator, entry: anytype, name: []const u8) !types.IndexConfig {
+        if (entry.external or entry.managed_direct_field or entry.chunk_name != null or entry.embedding_names.len != 0 or
+            !std.mem.eql(u8, name, entry.config.name) or !std.mem.eql(u8, name, entry.embedding_name orelse return error.UnsupportedTimelineEffect) or
+            !try @import("catalog/index_manager.zig").onlineBaseGeneratedVectorConfig(a, entry.config, &.{}))
+            return error.UnsupportedTimelineEffect;
+        return entry.config;
+    }
+
     /// Snapshot only the immutable requirements already authorized for this
     /// owner. A source still draining producer debt cannot certify a cut.
     pub fn capture(a: Allocator, manager: anytype, txn: anytype, namespace: publication.Namespace, donor: ?VectorPublication) !Catalog {
@@ -193,10 +212,13 @@ pub const Catalog = struct {
             .dense_vector, .sparse_vector => return error.StorageOwnerAdmissionPending,
             else => {},
         };
-        const has_generated = for (manager.dense_indexes.items) |entry| {
-            if (!entry.external and !entry.managed_direct_field) break true;
-        } else false;
-        if (!has_generated) return .{};
+        var required: usize = 0;
+        inline for (.{ "dense_indexes", "sparse_indexes" }) |field| {
+            for (@field(manager.*, field).items) |*entry| {
+                if (!entry.external and !entry.managed_direct_field) required += 1;
+            }
+        }
+        if (required == 0) return .{};
         var pinned = try manager.acquireWritePlanSnapshot();
         defer pinned.release();
         const plan = pinned.plan();
@@ -214,34 +236,44 @@ pub const Catalog = struct {
         stage = .producers;
         var result = Catalog{ .namespace = namespace, .binding = binding };
         for (plan.generated_templates) |request| {
-            if (request.kind != .dense_embedding) continue;
             const name = requests.requestEmbeddingName(request);
-            const entry = manager.denseIndex(name) orelse return error.UnsupportedTimelineEffect;
-            if (entry.external or entry.managed_direct_field or entry.leann_transient or entry.chunk_name != null or
-                entry.embedding_names.len != 0 or !std.mem.eql(u8, name, request.index_name) or
-                !std.mem.eql(u8, name, entry.embedding_name orelse return error.UnsupportedTimelineEffect) or
-                request.reprocess_generation != 0 or @import("commit_requirements.zig").directEligibility(request) != .eligible or
-                !try @import("catalog/index_manager.zig").onlineBaseGeneratedVectorConfig(a, entry.config, &.{}))
+            const config = switch (request.kind) {
+                .dense_embedding => blk: {
+                    const entry = manager.denseIndex(name) orelse return error.UnsupportedTimelineEffect;
+                    if (entry.leann_transient or entry.dims == 0 or request.expected_dims != entry.dims)
+                        return error.UnsupportedTimelineEffect;
+                    break :blk try generatedConfig(a, entry, name);
+                },
+                .sparse_embedding => blk: {
+                    const entry = manager.sparseIndex(name) orelse return error.UnsupportedTimelineEffect;
+                    if (request.expected_dims != 0) return error.UnsupportedTimelineEffect;
+                    break :blk try generatedConfig(a, entry, name);
+                },
+                else => continue,
+            };
+            if (!std.mem.eql(u8, name, request.index_name) or request.reprocess_generation != 0 or
+                @import("commit_requirements.zig").directEligibility(request) != .eligible)
                 return error.UnsupportedTimelineEffect;
             const input = @import("artifact_producer_input.zig");
             const authorized = (input.authorizeDocument(a, txn, request, plan) catch |err| switch (err) {
                 error.OnlineMergeArtifactTailsUnsupported => return error.UnsupportedTimelineEffect,
                 else => return err,
             }) orelse return error.UnsupportedTimelineEffect;
-            if (!std.meta.eql(authorized.authority, authority) or authorized.generation != entry.config.coverage_generation or
-                authorized.effect_protocol != binding.effect_protocol or request.expected_dims != entry.dims)
+            if (!std.meta.eql(authorized.authority, authority) or authorized.generation != config.coverage_generation or
+                authorized.effect_protocol != binding.effect_protocol)
                 return error.UnsupportedTimelineEffect;
             const slot = try result.targets.getOrPut(a, try a.dupe(u8, name));
             if (slot.found_existing) return error.UnsupportedTimelineEffect;
             slot.value_ptr.* = .{
                 .definition = input.definitionDigest(request),
                 .generation = authorized.generation,
-                .dims = entry.dims,
-                .progressive = try types.indexPublicationPolicy(a, entry.config) == .progressive,
+                .dims = if (request.kind == .dense_embedding) request.expected_dims else null,
+                .progressive = try types.indexPublicationPolicy(a, config) == .progressive,
             };
         }
-        for (manager.dense_indexes.items) |entry| if (!entry.external and !entry.managed_direct_field and
-            !result.targets.contains(entry.config.name)) return error.UnsupportedTimelineEffect;
+        // Each distinct admitted template names its own active index. A
+        // missing template in either family must fail even on a vacant cut.
+        if (result.targets.count() != required) return error.UnsupportedTimelineEffect;
         if (donor) |mode| {
             stage = .obligations;
             try result.requireDonorCut(txn, authority, mode);
@@ -494,6 +526,14 @@ pub const Prepared = struct {
 };
 
 test "db ordered timeline merge reissues generated proofs at the local commit and rejects incomplete evidence" {
+    try exerciseGeneratedReissue(false);
+}
+
+test "db ordered timeline merge authenticates sparse generated outputs and the replacement receipt" {
+    try exerciseGeneratedReissue(true);
+}
+
+fn exerciseGeneratedReissue(sparse_model: bool) !void {
     const testing = std.testing;
     const contract = @import("merge_contract.zig");
     const Store = struct {
@@ -526,7 +566,10 @@ test "db ordered timeline merge reissues generated proofs at the local commit an
     const document = "doc";
     const json = "{\"body\":\"example\"}";
     const key = try keys.embeddingArtifactKeyForDocumentAlloc(a, document, "model");
-    const value = try codec.encodeProducedDenseEmbeddingAlloc(a, 123, true, &.{ 1, 2 });
+    const value = if (sparse_model)
+        try codec.encodeSparseEmbeddingAlloc(a, 123, &.{ 5, 23 }, &.{ 1, 2 })
+    else
+        try codec.encodeProducedDenseEmbeddingAlloc(a, 123, true, &.{ 1, 2 });
     var command = publication.Command{
         .namespace = @splat(1),
         .authority_epoch = 1,
@@ -585,7 +628,17 @@ test "db ordered timeline merge reissues generated proofs at the local commit an
         .sequence = 11,
         .cut = .{ .namespace = command.namespace, .pin = @splat(9) },
     };
-    try prepared.catalog.targets.put(a, "model", .{ .definition = witness.definition, .generation = 22, .dims = 2, .progressive = true });
+    // A valid frame cannot substitute a different physical representation
+    // even when its name and all producer identities match.
+    try prepared.catalog.targets.put(a, "model", .{
+        .definition = witness.definition,
+        .generation = 22,
+        .dims = if (sparse_model) 2 else null,
+        .progressive = true,
+    });
+    try testing.expectError(error.InvalidMergePage, prepared.add(a, row, row.vectors[0]));
+    try testing.expectEqual(@as(usize, 0), prepared.records.items.len);
+    prepared.catalog.targets.getPtr("model").?.dims = if (sparse_model) null else 2;
     {
         const obligations = @import("artifact_producer_obligations.zig");
         const validation = @import("artifact_producer_validation.zig");
@@ -652,6 +705,12 @@ test "db ordered timeline merge reissues generated proofs at the local commit an
     try testing.expectEqualDeep(witness.checksum, adopted.proof.origin.?.proof_checksum);
     const verified = (try inspect(a, &store, prepared.catalog, prepared.cut, key, value, document, digest(json), 7)).?;
     try testing.expectEqualDeep(witness, verified.witness);
+    var stale = prepared.catalog;
+    stale.binding.?.epoch += 1;
+    try testing.expectError(error.InvalidMergePage, inspect(a, &store, stale, prepared.cut, key, value, document, digest(json), 7));
+    prepared.catalog.targets.getPtr("model").?.generation += 1;
+    try testing.expectError(error.InvalidMergePage, inspect(a, &store, prepared.catalog, prepared.cut, key, value, document, digest(json), 7));
+    prepared.catalog.targets.getPtr("model").?.generation -= 1;
     // Both the source and receiver inspect an immutable prefix. The same
     // discrepancy during an in-flight apply is still an ordinary conflict.
     const moved_stamp = try (publication.Position{ .raft = .{ .term = 3, .index = 12 } }).encode();

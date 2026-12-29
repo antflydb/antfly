@@ -91,6 +91,7 @@ if [[ "$stage" == release ]]; then
         "db ordered timeline merge admission retains unresolved vote debt"
         "db ordered timeline merge successor credits only verified generated outputs"
         "db ordered timeline merge reissues generated proofs at the local commit and rejects incomplete evidence"
+        "db ordered timeline merge authenticates sparse generated outputs and the replacement receipt"
         "db ordered timeline merge blocks direct ingress until the generated catalog has ordered authority"
         "db ordered timeline merge seed replay waits for a voter plan behind ordered authority"
         "db ordered timeline merge rejects a different producer after a mixed page and recovers the retry proof cold"
@@ -906,6 +907,8 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         ANTFLY_E2E_QUEPAXA=1 run_case test_quepaxa_first_backup_requires_decoder_activation backup-decoder test_backup_restore 6
         ANTFLY_E2E_QUEPAXA=1 run_case test_three_by_three_automatically_admits_online_document_merge merge-admission test_backup_restore 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_published_restore_merges_online merge-restored test_backup_restore 2
+        ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_document_truncate truncate-rejoined test_system_catalog 2
+        ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sql_scope_retirement scope-retirement test_system_catalog 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sql_scope_retirement sql-retire test_system_catalog 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_document_truncate sql-truncate test_system_catalog 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_encrypted_five_voter_merge_recovers_full_text merge-five-voter test_backup_restore
@@ -921,6 +924,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
             run_case test_distributed_direct_enrichment_gate prepared-direct-commit test_commit_requirements 2
             run_case test_encrypted_direct_merge_cold_restart direct-vector-merge test_encrypted_direct_merge 2
             run_case test_encrypted_mixed_merge_rejoin generated-vector-merge test_encrypted_mixed_merge 5
+            run_case test_encrypted_generated_sparse_merge_restarts generated-sparse-merge test_encrypted_mixed_merge 2
             run_case test_encrypted_guarded_merge_adoption_restarts generated-vector-seal test_encrypted_mixed_merge
             ANTFLY_TEST_INELIGIBLE_MERGE_PAGE=1 run_case test_encrypted_mixed_merge_retries_after_generated_page_refusal generated-vector-rollback test_encrypted_mixed_merge 2
         )

@@ -20,6 +20,7 @@ import os
 import secrets
 import struct
 import time
+from pathlib import Path
 from urllib.parse import quote
 
 import pytest
@@ -421,6 +422,227 @@ def _merge_ranges(
     return result
 
 
+def _check_sealed_receiver(session, url, receiver, physical, vector):
+    response = session.post(
+        f"{url}/internal/v1/groups/{receiver}/tables/{physical}/query",
+        headers={"Authorization": None, **backups.internal_service_headers()},
+        json={
+            "embeddings": {"generated": vector},
+            "indexes": ["generated"],
+            "limit": 4,
+        },
+        timeout=10,
+        allow_redirects=False,
+    )
+    if response.status_code == 503:
+        # A sealed reader may refuse the read. No partial hits,
+        # document bytes or revision may accompany that refusal.
+        if response.content not in _POSTING_UNAVAILABLE:
+            pytest.fail("unexpected sealed receiver query refusal")
+        return
+    assert response.status_code == 200
+    (result,) = response.json()["responses"]
+    assert not result.get("error")
+    hits = result["hits"]["hits"]
+    assert [backups._source_id(hit) for hit in hits] == ["8:base"]
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    "backend, owner_link_fault",
+    [
+        pytest.param("raft", "statement_merge", id="raft"),
+        pytest.param(
+            "quepaxa-atomic",
+            "statement_merge",
+            id="quepaxa-atomic",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        ),
+    ],
+    indirect=["owner_link_fault"],
+)
+def test_encrypted_generated_sparse_merge_restarts(
+    protected_index_cluster,
+    slow_inference_embedder,
+    backend,
+    owner_link_fault,
+):
+    # A sparse generator alone must require a proof even without any dense
+    # consumers. Only the model's output determines the winning source.
+    provider = slow_inference_embedder
+    atomic = backend == "quepaxa-atomic"
+    with (
+        protected_index_cluster("quepaxa" if atomic else "raft") as cluster,
+        requests.Session() as session,
+    ):
+        cut = _merge_generated_sparse(
+            cluster, session, provider, atomic, owner_link_fault
+        )
+    assert provider.transient_embedding_requests == 0
+    assert len(provider.received_model_identities) == cut
+
+
+def _merge_generated_sparse(cluster, session, provider, atomic, fault):
+    model = "antfly-sparse-v1"
+    voters = (0, 1, 2)
+    table = f"encrypted_sparse_merge_{time.time_ns()}"
+    index = {
+        "type": "embeddings",
+        "field": "content",
+        "sparse": True,
+        "embedder": {"provider": "antfly", "model": model, "api_url": provider.url},
+        "publication_policy": "atomic" if atomic else "progressive",
+    }
+    backups._create_full_roster_table(
+        cluster, session, table, {"num_shards": 3, "indexes": {"generated": index}}
+    )
+    original = wait_until(
+        lambda: cluster.fully_replicated_topology(table), timeout_s=90
+    )
+    assert original, cluster.debug_logs()
+    before = _ranges(cluster, original)
+    markers = []
+    for weights in ((1.5, 0.5), (0.25, 1.0)):
+        markers.extend(vector_markers(struct.pack("<2I2f", 7, 42, *weights)))
+
+    def document(word):
+        row = {"content": f"{word} body {secrets.token_hex(24)}"}
+        markers.extend(backups._retained_row_markers(row))
+        return row
+
+    rows = {
+        "0:small": document("alpha"),
+        "8:base": document("beta"),
+        "z:untouched": document("gamma"),
+    }
+    # The fixture gives alpha a unique maximum weight for term 7. Probe
+    # with raw coordinates throughout, so a query cannot invoke the model.
+    query = {"indices": [7], "values": [1.0]}
+
+    def coverage(api, ranges):
+        _check_generated_coverage(
+            session,
+            api,
+            table,
+            0,
+            len(rows),
+            expected_by_shard={
+                str(group): {"produced": len(_owned(rows, bounds)), "skipped": 0}
+                for group, bounds in ranges.items()
+            },
+        )
+
+    def check(topology, winner, floor=None, previous=None):
+        ranges = _ranges(cluster, topology)
+        for api in cluster.data_api_urls:
+            coverage(api, ranges)
+        backups._check_vector_probes(
+            cluster, session, table, [("generated", query, winner)]
+        )
+        _check_local_postings(
+            cluster,
+            session,
+            topology,
+            ranges,
+            voters,
+            {"generated": (query, rows)},
+            set(),
+            time.monotonic() + 45,
+            phase="merge",
+        )
+        backups._assert_group_local_rows(cluster, topology, rows, voters=voters)
+        return backups._restored_split_statement(
+            session,
+            cluster.data_api_urls[0],
+            table,
+            topology[1],
+            rows,
+            floor=floor,
+            previous=previous,
+        )
+
+    backups._seed_online_merge_setup_docs(cluster, session, table, rows)
+    floor = check(original, "0:small")
+    assert provider.received_corpus_model_identities
+    provider.arm_transient_embedding_failures(model)
+    cut = len(provider.received_model_identities)
+
+    def quiet():
+        assert provider.transient_embedding_requests == 0
+        assert len(provider.received_model_identities) == cut
+
+    def stopped():
+        quiet()
+        for node in cluster.data_node_ids:
+            assert_voter_no_cleartext(cluster._data_volume(node), node, markers)
+
+    def staged(physical, receiver):
+        for api, url in zip(cluster.data_api_urls, cluster.data_urls, strict=True):
+            coverage(api, before)
+            _check_sealed_receiver(session, url, receiver, physical, query)
+        quiet()
+        return stopped
+
+    # Lose the receiver's signed seal. Its exact donor proof checksum and
+    # both parent decisions must survive a cold data and metadata restart.
+    merged = _merge_ranges(
+        cluster,
+        table,
+        original,
+        before,
+        rollback=False,
+        fault=fault,
+        interrupt=True,
+        staged=staged,
+    )
+    floor = check(merged, "0:small", floor)
+    quiet()
+
+    # Supersede the adopted receipt and move the winning posting. Only
+    # this explicit replacement, with fresh source bytes, may use the model.
+    corpus = len(provider.received_corpus_model_identities)
+    provider.release_transient_embedding_failures()
+    previous = dict(rows)
+    changes = {"0:small": document("beta"), "8:base": document("alpha")}
+    rows.update(changes)
+    backups._batch_cluster_docs_when_writable(
+        cluster, session, table, inserts=changes, sync_level="full_index", timeout_s=60
+    )
+    floor = check(merged, "8:base", floor, previous)
+    assert len(provider.received_corpus_model_identities) > corpus
+    provider.arm_transient_embedding_failures(model)
+    cut = len(provider.received_model_identities)
+
+    def audit():
+        stopped()
+        default_ring = Path(
+            cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+        )
+        for node in cluster.data_node_ids:
+            ring = cluster.voter_primary_keyrings.get(node, default_ring)
+            root = cluster._data_volume(node) / f"data-{node}-replicas"
+            identity = (root / "root_identity.checkpoint").read_bytes()
+            for group in merged[1]:
+                (primary, owner), _ = backups._table_directory_stores(
+                    root, group, identity, cluster.backend
+                )
+                backups.verify_index_lsm(
+                    cluster.cli_binary, primary, owner, ring, "generated", "sparse"
+                )
+
+    cluster.restart_cold_majority(metadata=False, voters=voters, inspect_stopped=audit)
+    restored = wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=2), timeout_s=90
+    )
+    assert restored == merged, cluster.debug_logs()
+    check(restored, "8:base", floor)
+    quiet()
+    return cut
+
+
 def _run_mixed_merge(
     monkeypatch,
     protected_index_cluster,
@@ -667,28 +889,7 @@ def _merge_and_rejoin(
         # Its generated index must still expose only its original source.
         for api, url in zip(cluster.data_api_urls, cluster.data_urls, strict=True):
             coverage(api, before)
-            response = session.post(
-                f"{url}/internal/v1/groups/{receiver}/tables/{physical}/query",
-                headers={"Authorization": None, **backups.internal_service_headers()},
-                json={
-                    "embeddings": {"generated": [1.0, 0.5, 0.25]},
-                    "indexes": ["generated"],
-                    "limit": 4,
-                },
-                timeout=10,
-                allow_redirects=False,
-            )
-            if response.status_code == 503:
-                # A sealed reader may refuse the read. No partial hits,
-                # document bytes or revision may accompany that refusal.
-                if response.content not in _POSTING_UNAVAILABLE:
-                    pytest.fail("unexpected sealed receiver query refusal")
-                continue
-            assert response.status_code == 200
-            (result,) = response.json()["responses"]
-            assert not result.get("error")
-            hits = result["hits"]["hits"]
-            assert [backups._source_id(hit) for hit in hits] == ["8:base"]
+            _check_sealed_receiver(session, url, receiver, physical, [1.0, 0.5, 0.25])
         assert provider.stats() == cut
         return inspect_stopped
 

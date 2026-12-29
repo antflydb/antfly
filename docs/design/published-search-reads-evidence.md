@@ -25,6 +25,35 @@ after the graph source was fenced or the plan was withdrawn. The
 subsequent multi-owner graph mutation and decision recovery need their
 own proof, independent of activation.
 
+## Main run 2127m76
+
+On df97e8d1cf the ranked, mounted QuePaxa and writer targets passed 167,
+71 and 28 cases respectively. Storage passed 273 of 274. A new rollback
+case returned IntegrityTopologyCutoverRequired because the rollback deleted
+the topology fence before validating the graph retirement intent against it.
+2fb40cff95 stages both checks under the actual mounted fence and reopens
+admission only after commit. Rerun cancellation, abort with a lost BEGIN,
+duplicate delivery, durable seal and late cancellation after remount.
+
+Both engines passed SQL scope retirement, direct-vector cold restart,
+generated dense page refusal and retry, mixed dense adoption, typed
+sort, first-page admission and grant revalidation. The QuePaxa coordinator
+loss test also passed. Both TRUNCATE jobs published fresh identities, read
+empty and accepted a replacement before the test asked the two intentionally
+stopped voters for a full-cluster topology. Read from the recovered majority
+before reopening those voters and checking all replicas. The Raft graph
+test passed initial source admission, then timed out on index status.
+The apply worker waited for the replay index whose own activation was
+queued at position six.
+
+The direct sparse fixture supplies coordinates. It cannot establish that
+a generated sparse artifact has a matching producer. Exercise sparse-only
+production separately with two different source values, a denied provider
+during both restarts, exact per-shard coverage and a changed winning posting
+after replacing the source. Reject a dense frame at a sparse destination
+and the reverse. Check generation, source digest, published authority
+and the reissued receipt on the receiving voter.
+
 ## Main run 2127m75
 
 The 45 public-simulation target tests passed, but the complete trace
@@ -34,6 +63,17 @@ commands. Raft refused the second driver. During split preparation
 ReadUnavailable crossed the transition RPC as an internal error.
 c8e0c2bf3a checks driver ownership before the first recovered action
 and fails public scenarios on any internal transition 500.
+
+The independent server run completed 54 of 55 cases successfully. Only
+DAG activation failed, as detailed above. The 12 range cases comprised
+four cold restarts, four interrupted copies, two incompatible-page rollbacks
+and two split receivers with lost installation receipts. Both direct and
+mixed direct/generated vectors survived rejoin, including sparse inputs.
+The generated-page refusal and recopy passed three times on Raft and once
+on QuePaxa. The restored table merged online on both engines. Raft also
+passed the hourly participant-loss and cross-table coordinator-loss cases.
+This is evidence for the earlier build only. Repeat with the final ordinal
+rule and with the internal transition error check enabled.
 
 Seven independent QuePaxa runs of the cross-table coordinator-loss
 case passed in 19.9 to 34.4 seconds. All six disjoint-owner cases
