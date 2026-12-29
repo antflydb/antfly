@@ -4,10 +4,10 @@
 #include "row_program.cuh"
 #include "rotary_program.cuh"
 
-// Gemma's spatial pairs occupy adjacent half-heads. Keep normalization,
+// Spatial pairs occupy adjacent half-heads. Keep normalization,
 // learned scale, rotary arithmetic and output in F32; avoid the generic
 // reshape/transpose/position-upload sequence for each Q and K projection.
-extern "C" __global__ __launch_bounds__(64) void antfly_gemma4_vision_norm_rope_f32(
+extern "C" __global__ __launch_bounds__(64) void antfly_head_rms_rope_two_axis_d64_f32(
     float* dst, const float* input, const float* weight,
     unsigned rows, unsigned grid_x, unsigned grid_y, float eps, float theta, float scale
 ) {

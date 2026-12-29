@@ -65946,7 +65946,7 @@ test "Gemma4 CUDA raw Q4 upload avoids mirrors and preserves prefill and decode"
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
-    if (compute.kernels.linear_gemma4_q4_0_bf16_raw == null) return error.SkipZigTest;
+    if (compute.kernels.linear_q4_0_raw_bf16_m64n32 == null) return error.SkipZigTest;
     const cb = compute.computeBackend();
     const dim = 256;
     const shape = [_]i64{ dim, dim };

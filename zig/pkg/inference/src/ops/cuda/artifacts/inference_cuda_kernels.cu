@@ -22108,8 +22108,8 @@ extern "C" __global__ void antfly_spatial_pool_gemm_f32_bf16_phases(
 }
 // tile-codegen:end pool.spatial.gemm.f32_bf16 family
 
-#include "../kernels/gemma4_q4_prefill.cuh"
-#include "../kernels/gemma4_vision_norm_rope.cuh"
+#include "../kernels/q4_0_raw_bf16_prefill.cuh"
+#include "../kernels/head_rms_rope_two_axis.cuh"
 
 // tile-codegen:begin tensor.layout.direct.45 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/source_scalar_programs.cuh"

@@ -2955,9 +2955,9 @@ pub const KernelModule = struct {
     linear_q4_0_f32_tc_hmma_bf16: driver_mod.CUfunction = null,
     linear_q4_0_bf16_staged: driver_mod.CUfunction = null,
     linear_q4_0_bf16_staged_64x64: driver_mod.CUfunction = null,
-    gemma4_vision_norm_rope_f32: driver_mod.CUfunction = null,
+    head_rms_rope_two_axis_d64_f32: driver_mod.CUfunction = null,
     spatial_rms_rope_f32_hd72: driver_mod.CUfunction = null,
-    linear_gemma4_q4_0_bf16_raw: driver_mod.CUfunction = null,
+    linear_q4_0_raw_bf16_m64n32: driver_mod.CUfunction = null,
     activation_multiply_fused_gate_up_f32: driver_mod.CUfunction = null,
     linear_q8_0_f32_tile4: driver_mod.CUfunction = null,
     linear_q8_0_gated_down_f32_tile4: driver_mod.CUfunction = null,
@@ -3132,9 +3132,9 @@ pub const KernelModule = struct {
             std.mem.eql(u8, field, "contiguous_score_f16_hd512_pair_vec8")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "paged_score_f16_hd256_warp_per_key") or std.mem.eql(u8, field, "paged_score_f16_hd512_warp_per_key")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "group_routes_u32_tile4096_pad16") or std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma16x8_f32") or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma16x8_f32")) return "antfly_" ++ field;
-        if (std.mem.eql(u8, field, "gemma4_vision_norm_rope_f32")) return "antfly_gemma4_vision_norm_rope_f32";
+        if (std.mem.eql(u8, field, "head_rms_rope_two_axis_d64_f32")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "spatial_rms_rope_f32_hd72")) return "antfly_spatial_rms_rope_f32_hd72";
-        if (std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return "antfly_linear_gemma4_q4_0_bf16_raw";
+        if (std.mem.eql(u8, field, "linear_q4_0_raw_bf16_m64n32")) return "antfly_" ++ field;
         if (std.mem.startsWith(u8, field, "sdpa_f32_hd72_")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "prefix_softmax_bf16_warp32") or std.mem.eql(u8, field, "prefix_softmax_bf16_block1024")) return "antfly_" ++ field;
         // Reuse the existing unmasked F32 row program's historical device ABI.
@@ -3294,7 +3294,7 @@ pub const KernelModule = struct {
             std.mem.eql(u8, field, "value_contiguous_f16_cols4_splitk_partial") or
             std.mem.eql(u8, field, "value_contiguous_f16_cols4_splitk_combine")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "attention_register_tiles_f16_d64")) return registerTileArtifactEligible(cuda_artifact.hasBf16WmmaCodeFor(major, minor), major, minor);
-        if (comptime std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
+        if (comptime std.mem.eql(u8, field, "linear_q4_0_raw_bf16_m64n32")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "e4b_down_prefetch_l2")) return major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "linear_q4_0_f32_tc_hmma_bf16")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "linear_q4_0_bf16_staged")) return major == 8 and minor == 9 and bundledQ4_0TcHmmaBf16Supported(major, minor);
@@ -8984,7 +8984,7 @@ pub const KernelModule = struct {
         if (head_dim == 72) {
             try launchBlocks(self.spatial_rms_rope_f32_hd72 orelse return error.CudaKernelUnavailable, ctx, chunks / 4, 128, &params);
         } else {
-            try launchBlocks(self.gemma4_vision_norm_rope_f32 orelse return error.CudaKernelUnavailable, ctx, chunks, 64, &params);
+            try launchBlocks(self.head_rms_rope_two_axis_d64_f32 orelse return error.CudaKernelUnavailable, ctx, chunks, 64, &params);
         }
     }
 
@@ -14126,7 +14126,7 @@ pub const KernelModule = struct {
         in_dim: usize,
         out_dim: usize,
     ) driver_mod.Error!void {
-        const function = self.linear_gemma4_q4_0_bf16_raw orelse return error.CudaSymbolMissing;
+        const function = self.linear_q4_0_raw_bf16_m64n32 orelse return error.CudaSymbolMissing;
         if (in_dim == 0 or in_dim % q4_0_values_per_block != 0) return error.InvalidCudaState;
         const row_blocks = in_dim / q4_0_values_per_block;
         const out_count = try checkedTensorElements(rows, out_dim);

@@ -23,7 +23,7 @@
 #include <random>
 #include <vector>
 #include <string>
-#include "../../src/ops/cuda/kernels/gemma4_q4_prefill.cuh"
+#include "../../src/ops/cuda/kernels/q4_0_raw_bf16_prefill.cuh"
 
 // Images built before the rename export termite_ entry points. Resolve the
 // spelling separately for each module.
@@ -45,7 +45,7 @@ template <class T> struct Device {
     std::vector<T> read(size_t n) { std::vector<T> v(n); check(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return v; }
 };
 template <unsigned K> __global__ void candidate(float* dst, const float* x, const unsigned char* w, unsigned m, unsigned k, unsigned n) {
-    antfly_gemma4_q4_0_bf16_raw<K>(dst, x, w, m, k, n);
+    antfly_q4_0_raw_bf16_tile_m64n32<K>(dst, x, w, m, k, n);
 }
 template <class F> static float time_ms(F launch, unsigned repeats) {
     for (unsigned i = 0; i < 3; ++i) launch();
@@ -154,7 +154,7 @@ int main(int argc, char** argv) {
     CUmodule candidate_module = nullptr; CUfunction packaged = nullptr;
     if (candidate_path) {
         check(cuModuleLoad(&candidate_module, candidate_path));
-        check(getFunction(&packaged, candidate_module, "antfly_linear_gemma4_q4_0_bf16_raw"));
+        check(getFunction(&packaged, candidate_module, "antfly_linear_q4_0_raw_bf16_m64n32"));
     }
     bool passed = true;
     // Output tails, K-stage tails, row/tile boundaries, E4B projection shapes.

@@ -260,7 +260,7 @@ pub const exact_source = blk: {
 /// Row softmax over materialized scores (between the vendor score and value
 /// GEMMs), F32 round-to-nearest subtract/add/divide, precise exponential,
 /// halving shuffles; one warp or 1,024 threads per row
-/// (`antfly_embedding_gemma2_training_softmax_f32` as the inference row
+/// (`antfly_attention_softmax_training_f32` as the inference row
 /// softmax).
 pub fn scoreSoftmax(comptime threads: u32) attention.ScoreSoftmax {
     return .{ .name = @import("std").fmt.comptimePrint("antfly_attention_score_softmax_f32_t{d}", .{threads}), .threads = threads };

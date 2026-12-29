@@ -199,36 +199,36 @@ required_symbols=(
   antfly_im2col_ntc_k3_s1_p1_f32
   antfly_im2col_nct_k3_s2_p1_f32
   antfly_im2col_ntc_k3_s2_p1_f32
-  antfly_gemma4_vision_norm_rope_f32
+  antfly_head_rms_rope_two_axis_d64_f32
   antfly_attention_register_tiles_f16_d64
-  antfly_linear_gemma4_q4_0_bf16_raw
+  antfly_linear_q4_0_raw_bf16_m64n32
   antfly_audio_logmel_f32
   antfly_audio_fft512_f32
   antfly_audio_conv_tiled_f32
   antfly_audio_conv_bf16_wmma
   antfly_audio_frontend_f32
-  antfly_embedding_gemma2_split_columns_bf16
-  antfly_embedding_gemma2_vision_rope_pack_bf16
+  antfly_split_packed_columns_bf16
+  antfly_rope_two_axis_scale_pack_bf16
   antfly_spatial_pool_gemm_f32_bf16_phases
-  antfly_embedding_gemma2_spatial_pool_f32
-  antfly_embedding_gemma2_packed_heads_bf16
-  antfly_embedding_gemma2_packed_gelu_bf16
-  antfly_embedding_gemma2_audio_segment_conv_f32
-  antfly_embedding_gemma2_native_vision_bf16
-  antfly_embedding_gemma2_norm_residual_bf16
-  antfly_embedding_gemma2_lookup_bf16
-  antfly_embedding_gemma2_pillow_horizontal_rgb8
-  antfly_embedding_gemma2_pillow_vertical_patches_f32
-  antfly_gemma4_audio_local_attention_f32
+  antfly_spatial_mean_pool_affine_f32
+  antfly_packed_qkv_head_rms_rope_bf16
+  antfly_packed_gelu_product_bf16
+  antfly_segment_depthwise_conv_f32
+  antfly_bidirectional_attention_d64_online_bf16
+  antfly_rms_norm_residual_row256_bf16
+  antfly_embedding_lookup_scaled_bf16
+  antfly_bicubic_resize_horizontal_rgb8
+  antfly_bicubic_resize_vertical_patches_f32
+  antfly_local_relative_attention_combined_f32
   antfly_local_relative_attention_independent_f32
   antfly_local_relative_source_pack_f32
   antfly_local_relative_source_softmax_f32
   antfly_local_relative_source_publish_bf16_values_f32
-  antfly_gemma4_audio_clamp_f32
-  antfly_gemma4_audio_glu_rows_f32
+  antfly_clamp_ordered_f32
+  antfly_glu_rows_f32
   antfly_causal_depthwise_f32
-  antfly_embedding_gemma2_rms_norm_bf16
-  antfly_embedding_gemma2_training_rms_norm_bf16
+  antfly_rms_norm_row256_bf16
+  antfly_rms_norm_vector_fold_training_bf16
   antfly_rms_contiguous_source_bf16
   antfly_rms_contiguous_source_bf16_values_f32
   antfly_round_bf16_f32
@@ -241,41 +241,41 @@ required_symbols=(
   antfly_rms_channel_source_finish_bf16_values_f32_kernel
   antfly_source_sinusoidal_bf16_values_f32_kernel
   antfly_source_clamp_bf16_values_f32_kernel
-  antfly_embedding_gemma2_training_rms_norm_input_vjp_f32
-  antfly_embedding_gemma2_training_pack_bhsd_bf16
-  antfly_embedding_gemma2_training_unpack_bhsd_bf16
-  antfly_embedding_gemma2_training_rope_bf16
-  antfly_embedding_gemma2_training_rope_vjp_f32
-  antfly_embedding_gemma2_attention_bf16
-  antfly_embedding_gemma2_attention_local_flash_bf16
+  antfly_rms_norm_input_vjp_training_f32
+  antfly_pack_bhsd_repeat_kv_training_bf16
+  antfly_unpack_bhsd_repeat_kv_training_bf16
+  antfly_rope_training_bf16
+  antfly_rope_vjp_training_f32
+  antfly_attention_warp_online_bf16
+  antfly_local_flash_attention_bf16
   antfly_attention_split_merge_bf16
   antfly_attention_efficient_bf16_hd256
-  antfly_embedding_gemma2_attention_softmax_bf16
+  antfly_attention_masked_softmax_bf16
   antfly_score_softmax_rows_keys_legacy_bf16_warp256
   antfly_score_softmax_prefix_bf16_warp256
-  antfly_embedding_gemma2_attention_normalized_softmax_bf16
-  antfly_embedding_gemma2_matmul_bf16
-  antfly_embedding_gemma2_gelu_mul_bf16
-  antfly_embedding_gemma2_gelu_mul_vjp_f32
-  antfly_embedding_gemma2_bf16_to_f32
-  antfly_embedding_gemma2_f32_to_bf16
-  antfly_embedding_gemma2_scale_bf16
-  antfly_embedding_gemma2_scale_device_bf16
-  antfly_embedding_gemma2_residual_bf16
-  antfly_embedding_gemma2_residual_vjp_f32
-  antfly_embedding_gemma2_training_contrastive_ce_f32
-  antfly_embedding_gemma2_training_softmax_f32
-  antfly_embedding_gemma2_training_softmax_vjp_f32
-  antfly_embedding_gemma2_mean_l2_f32
-  antfly_embedding_gemma2_training_mean_l2_f32
-  antfly_embedding_gemma2_mean_l2_vjp_f32
+  antfly_attention_normalized_softmax_bf16
+  antfly_matmul_rows_bf16
+  antfly_gelu_product_bf16
+  antfly_gelu_product_vjp_f32
+  antfly_widen_bf16_count_f32
+  antfly_narrow_f32_count_bf16
+  antfly_scale_bf16
+  antfly_scale_device_bf16
+  antfly_scaled_residual_bf16
+  antfly_scaled_residual_vjp_f32
+  antfly_contrastive_cross_entropy_training_f32
+  antfly_attention_softmax_training_f32
+  antfly_attention_softmax_vjp_training_f32
+  antfly_masked_mean_l2_f32
+  antfly_masked_mean_l2_training_f32
+  antfly_masked_mean_l2_vjp_f32
   antfly_prefix_l2_normalize_f32
   antfly_prefix_l2_accumulate_vjp_f32
-  antfly_embedding_gemma2_mrl_normalize_f32
-  antfly_embedding_gemma2_mrl_normalize_vjp_f32
-  antfly_embedding_gemma2_scale_device_f32_bf16
-  antfly_embedding_gemma2_accumulate_f32
-  antfly_embedding_gemma2_accumulate_bf16_boundary_f32
+  antfly_prefix_l2_normalize_d768_f32
+  antfly_prefix_l2_accumulate_vjp_d768_f32
+  antfly_scale_device_f32_bf16
+  antfly_accumulate_rows_f32
+  antfly_accumulate_bf16_boundary_f32
   antfly_attention_window_rows_f32
   antfly_gliner_qkv_rope_f32
   antfly_attention_window_tiles_f16_d64

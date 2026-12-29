@@ -860,7 +860,7 @@ pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !voi
     self.gemma4.temp_lru = self.gemma4.e4b_sm89_qualified and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_TEMP_LRU", true);
     try self.configureGemma4Projector(if (self.gemma4.e4b_sm89_qualified) .sm89 else .disabled);
     self.gemma4.raw_q4_prefill = qualified and cudaTensorCoreQuantRequested() and
-        self.kernels.linear_gemma4_q4_0_bf16_raw != null and
+        self.kernels.linear_q4_0_raw_bf16_m64n32 != null and
         platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_RAW_Q4_PREFILL", self.gemma4.e4b_sm89_qualified);
     // Model-scoped defaults: unrelated decoder/encoder profiles retain
     // their existing selection, as do explicit diagnostic overrides.
@@ -1875,7 +1875,7 @@ pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.
     const planned = sm121 and (if (self.gemma4.native_plan) |plan| plan.vision_f16 else false);
     if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_NORM_ROPE", true)) return null;
     const supported = switch (params.head_dim) {
-        64 => params.hidden == 768 and (self.gemma4.e4b_sm89_qualified or planned) and self.kernels.gemma4_vision_norm_rope_f32 != null,
+        64 => params.hidden == 768 and (self.gemma4.e4b_sm89_qualified or planned) and self.kernels.head_rms_rope_two_axis_d64_f32 != null,
         72 => params.hidden == 1152 and sm121 and self.kernels.spatial_rms_rope_f32_hd72 != null and
             platform.env.getenvBoolDefault(
                 "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72",
@@ -2548,7 +2548,7 @@ test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects ot
     defer compute.deinit();
     const gb10 = compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1;
     if (!gb10 and (compute.ctx.info.compute_major != 8 or compute.ctx.info.compute_minor != 9)) return error.SkipZigTest;
-    try std.testing.expect(compute.kernels.gemma4_vision_norm_rope_f32 != null);
+    try std.testing.expect(compute.kernels.head_rms_rope_two_axis_d64_f32 != null);
     try compute.configureGemma4Dense(true, true);
     if (gb10) compute.gemma4.native_plan = .{ .projection = .packed_q4, .geometry = .{ .donor_layers = 24 } };
     const cb = compute.computeBackend();
@@ -2604,10 +2604,10 @@ test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects ot
             other = params;
             other.stride = 1;
             try std.testing.expect((try cb.visionNormRope(tensor, weight, other)) == null);
-            const original_kernel = compute.kernels.gemma4_vision_norm_rope_f32;
-            compute.kernels.gemma4_vision_norm_rope_f32 = null;
+            const original_kernel = compute.kernels.head_rms_rope_two_axis_d64_f32;
+            compute.kernels.head_rms_rope_two_axis_d64_f32 = null;
             try std.testing.expect((try cb.visionNormRope(tensor, weight, params)) == null);
-            compute.kernels.gemma4_vision_norm_rope_f32 = original_kernel;
+            compute.kernels.head_rms_rope_two_axis_d64_f32 = original_kernel;
             const plan = compute.gemma4.native_plan;
             const legacy = compute.gemma4.e4b_sm89_qualified;
             compute.gemma4.native_plan = null;

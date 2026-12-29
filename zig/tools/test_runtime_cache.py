@@ -2029,8 +2029,8 @@ class RuntimeCacheTest(unittest.TestCase):
                 self.assert_compile(output, "cli", "cached")
                 if backend == "cuda":
                     for header in (
-                        "gemma4_q4_prefill.cuh",
-                        "gemma4_vision_norm_rope.cuh",
+                        "q4_0_raw_bf16_prefill.cuh",
+                        "head_rms_rope_two_axis.cuh",
                     ):
                         before_header = self.probe(output, label).split()
                         header_source = self.own(

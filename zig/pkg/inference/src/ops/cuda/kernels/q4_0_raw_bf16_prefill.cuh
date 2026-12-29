@@ -11,7 +11,7 @@
 // load weights along their contiguous K dimension. No persistent workspace.
 // Launch: 256 threads, ceil(out_dim/32) x ceil(rows/64), in_dim % 32 == 0.
 template <unsigned K = 32>
-__device__ void antfly_gemma4_q4_0_bf16_raw(
+__device__ void antfly_q4_0_raw_bf16_tile_m64n32(
     float* dst, const float* input, const unsigned char* packed,
     unsigned rows, unsigned in_dim, unsigned out_dim
 ) {
@@ -72,9 +72,9 @@ __device__ void antfly_gemma4_q4_0_bf16_raw(
 #endif
 }
 
-extern "C" __global__ void antfly_linear_gemma4_q4_0_bf16_raw(
+extern "C" __global__ void antfly_linear_q4_0_raw_bf16_m64n32(
     float* dst, const float* input, const unsigned char* packed,
     unsigned rows, unsigned in_dim, unsigned out_dim
 ) {
-    antfly_gemma4_q4_0_bf16_raw<>(dst, input, packed, rows, in_dim, out_dim);
+    antfly_q4_0_raw_bf16_tile_m64n32<>(dst, input, packed, rows, in_dim, out_dim);
 }
