@@ -1157,10 +1157,11 @@ const AgentQueryRunner = struct {
         try runner.request_context.check();
         var catalog_identity = try http_server_mod.cloneCatalogIdentity(runner.server.alloc, runner.authenticated_identity);
         defer if (catalog_identity) |*owned| owned.deinit(runner.server.alloc);
-        const table_name = try runner.server.resolveCatalogNameAlloc(a, .{
+        const request = @import("antfly_local_sources").api_operation.RequestContext{
             .deadline_ns = runner.request_context.deadline_ns,
             .cancellation = runner.request_context.cancellation orelse .none,
-        }, logical_name, &catalog_identity);
+        };
+        const table_name = try runner.server.resolveCatalogNameAlloc(a, request, logical_name, &catalog_identity);
         defer a.free(table_name);
         if (catalog_identity) |identity| {
             if (!http_server_mod.permissionsAllow(identity.permissions, .table, table_name, .read))
@@ -1175,6 +1176,7 @@ const AgentQueryRunner = struct {
             filter_query_json,
             exclusion_query_json,
             catalog_identity,
+            request,
         );
     }
 
@@ -1208,6 +1210,54 @@ const AgentQueryRunner = struct {
         );
     }
 };
+
+test "artifact graph expansion keeps the agent owner through the structural key scan" {
+    const Fixture = struct {
+        deadline: u64,
+        calls: usize = 0,
+        stopped: bool = false,
+
+        fn canceled(raw: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return self.stopped;
+        }
+
+        fn scan(raw: *anyopaque, a: std.mem.Allocator, table: []const u8, from: []const u8, _: []const u8, opts: db_mod.types.ScanOptions, consistency: raft_mod.ReadConsistency) !?table_reads.ScanResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqualStrings("a", from);
+            try std.testing.expectEqualStrings("{\"match_all\":{}}", opts.filter_query_json);
+            try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
+            try std.testing.expectEqual(self.deadline, opts.execution_deadline_ns.?);
+            try std.testing.expect(opts.cancellation.?.ptr == raw);
+            self.calls += 1;
+            if (self.calls == 2) self.stopped = true;
+            return .{ .ndjson = try a.dupe(u8, "{\"_id\":\"b\"}\n") };
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture = Fixture{ .deadline = platform_time.monotonicNs() +| 30 * std.time.ns_per_s };
+    var server = ApiHttpServer.init(a, .{}, .{ .ptr = &fixture, .vtable = &.{ .status = undefined } }, null, null);
+    defer server.deinit();
+    var permissions = [_]usermgr.Permission{try usermgr.Permission.initOwned(a, .table, "docs", .read)};
+    defer permissions[0].deinit(a);
+    const identity = AuthenticatedIdentity{ .username = @constCast("reader"), .permissions = &permissions };
+    var runner = AgentQueryRunner{
+        .server = &server,
+        .source = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = Fixture.scan, .query = undefined } },
+        .query_embedding_security_scope = ApiHttpServer.queryEmbeddingSecurityScope(identity),
+        .authenticated_identity = identity,
+        .request_context = .{ .io = std.testing.io, .deadline_ns = fixture.deadline, .cancellation = .{ .ptr = &fixture, .is_cancelled_fn = Fixture.canceled } },
+    };
+    const query = "{\"match_all\":{}}";
+    var page = try AgentQueryRunner.runScanKeyPage(&runner, a, "docs", "a", 2, query, null);
+    defer page.deinit(a);
+    try std.testing.expect(page.exhausted);
+    try std.testing.expectEqualStrings("b", page.keys[0]);
+    try std.testing.expectError(error.Canceled, AgentQueryRunner.runScanKeyPage(&runner, a, "docs", "a", 2, query, null));
+    try std.testing.expectError(error.Cancelled, AgentQueryRunner.runScanKeyPage(&runner, a, "docs", "a", 2, query, null));
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+}
 
 /// Request-scoped generation for native agents. Every model round is a
 /// cancellation and deadline boundary.

@@ -11950,6 +11950,7 @@ pub const ApiHttpServer = struct {
                 filter_query_json,
                 exclusion_query_json,
                 catalog_identity,
+                .{ .deadline_ns = runner.deadline_ns },
             );
         }
 
@@ -12279,6 +12280,7 @@ pub const ApiHttpServer = struct {
                     filter_query_json,
                     exclusion_query_json,
                     null,
+                    .{ .deadline_ns = runner.deadline_ns },
                 );
             }
 
@@ -13223,8 +13225,10 @@ pub const ApiHttpServer = struct {
         filter_query_json: ?[]const u8,
         exclusion_query_json: ?[]const u8,
         authenticated_identity: ?AuthenticatedIdentity,
+        request: api_operation.RequestContext,
     ) !retrieval_agent.QueryRunner.KeyPage {
         _ = self;
+        try request.ensureActive();
         if (limit == 0) return error.InvalidRetrievalAgentRequest;
         const row_filter_json = try resolveEffectiveRowFilterJson(
             alloc,
@@ -13249,10 +13253,18 @@ pub const ApiHttpServer = struct {
             .{
                 .limit = limit,
                 .filter_query_json = predicate.json,
+                .execution_deadline_ns = request.deadline_ns,
+                .cancellation = request.cancellation,
             },
             .read_index,
-        )) orelse return error.TableNotFound;
+        )) orelse {
+            try request.ensureActive();
+            return error.TableNotFound;
+        };
         defer scan.deinit(alloc);
+        // The scan may have completed while the requesting agent stopped.
+        // Do not consume a late page or publish a cursor for another probe.
+        try request.ensureActive();
 
         var keys = std.ArrayListUnmanaged([]const u8).empty;
         errdefer {
@@ -13268,6 +13280,7 @@ pub const ApiHttpServer = struct {
             try keys.append(alloc, key);
         }
         if (keys.items.len > @as(usize, limit)) return error.InvalidRetrievalAgentRequest;
+        try request.ensureActive();
         const exhausted = keys.items.len < @as(usize, limit);
         return .{
             .keys = try keys.toOwnedSlice(alloc),

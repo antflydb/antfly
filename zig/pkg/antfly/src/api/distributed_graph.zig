@@ -193,6 +193,16 @@ pub const Worker = struct {
         if (self.coordinator_release) |release| try release.revalidate();
     }
 
+    // Foreign authorization can resolve catalog identities and retained
+    // publications before a hydration RPC exists. A live grant check can
+    // itself wait, so check the owner again before entering the callback.
+    fn beforeTargetAuthorization(self: Worker) !void {
+        try self.ensureActive();
+        if (self.coordinator_release == null) return;
+        try self.revalidate();
+        try self.ensureActive();
+    }
+
     // The release callback borrows coordinator state. Check it on the
     // coordinator around each wave, never concurrently in dispatch fibers.
     fn forFanout(self: Worker) !Worker {
@@ -2975,12 +2985,15 @@ const GraphNodeAdmissionContext = struct {
             self.worker.reachLifecycle(.{
                 .phase = .target_authorization_started,
                 .table_name = table_name,
+                .cancellation = self.worker.cancellation,
             });
+            try self.worker.beforeTargetAuthorization();
             var authorization = if (self.source.table_authorizer) |authorizer|
                 try authorizer.authorize(self.alloc, table_name)
             else
                 db_mod.types.GraphTableReadAuthorization{ .allowed = true };
             defer authorization.deinit(self.alloc);
+            try self.worker.ensureActive();
             if (authorization.physical_table_name) |physical| {
                 self.alloc.free(owned_name);
                 owned_name = physical;
@@ -9925,7 +9938,11 @@ fn hydrateHitsForResultNodes(
             if (std.mem.eql(u8, name, admission.source_table)) continue;
             const state = try admission.ensureTable(name);
             if (!state.allowed) continue;
-            try audiences.put(alloc, name, try authorizer.authorizeProjection(state.table_name, fields));
+            // A cached table grant does not admit a new generated projection.
+            try admission.worker.beforeTargetAuthorization();
+            const audience = try authorizer.authorizeProjection(state.table_name, fields);
+            try admission.worker.ensureActive();
+            try audiences.put(alloc, name, audience);
         }
     }
 
@@ -14702,6 +14719,52 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
     try std.testing.expectEqual(@as(usize, 2), projected.len);
     try std.testing.expectEqual(@as(u32, 3), state.same_table_calls);
     try std.testing.expectEqual(@as(u32, 2), state.cross_table_calls);
+
+    if (bind_catalog) {
+        const Gate = struct {
+            fn stop(raw: *anyopaque, event: LifecycleEvent) void {
+                if (event.phase != .target_authorization_started) return;
+                const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+                flag.store(true, .release);
+            }
+
+            fn table(raw: ?*const anyopaque, a: std.mem.Allocator, _: []const u8) !db_mod.types.GraphTableReadAuthorization {
+                const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(@constCast(raw.?)));
+                if (flag.load(.acquire)) return error.UnexpectedTableAuthorization;
+                flag.store(true, .release);
+                return .{ .allowed = true, .physical_table_name = try a.dupe(u8, "table:entity-id") };
+            }
+
+            fn project(_: ?*const anyopaque, _: []const u8, _: []const []const u8) !db_mod.types.RecordedContextAudience {
+                return error.UnexpectedProjectionAuthorization;
+            }
+
+            fn deny(_: *anyopaque) !void {
+                return error.Forbidden;
+            }
+        };
+        var stopped = std.atomic.Value(bool).init(false);
+        admission.worker.cancellation = CancellationToken.fromAtomic(&stopped);
+        var predicate = admission.forPredicate(.{});
+        defer predicate.deinit();
+        predicate.source.table_authorizer = .{ .ctx = &stopped, .authorize_table = Gate.table };
+        predicate.worker.lifecycle_hook = .{ .ptr = &stopped, .reach_fn = Gate.stop };
+        // Cancellation before and during target resolution must leave no
+        // cached table or borrowed physical identity for a later traversal.
+        try std.testing.expectError(error.Cancelled, predicate.ensureTable("entities"));
+        predicate.worker.lifecycle_hook = null;
+        stopped.store(false, .release);
+        try std.testing.expectError(error.Cancelled, predicate.ensureTable("entities"));
+        try std.testing.expect(!predicate.tables.contains("entities"));
+
+        // The original traversal has a warm target. Neither a stopped owner
+        // nor a revoked root can request another publication on its behalf.
+        admission.source.table_authorizer.?.authorize_projection = Gate.project;
+        try std.testing.expectError(error.Cancelled, hydrateHitsForResultNodes(alloc, &admission, &nodes, query));
+        stopped.store(false, .release);
+        admission.worker.coordinator_release = db_mod.types.SearchRequest.DerivedRelease.init(&stopped, Gate.deny);
+        try std.testing.expectError(error.Forbidden, hydrateHitsForResultNodes(alloc, &admission, &nodes, query));
+    }
 }
 
 fn freeFrontier(alloc: std.mem.Allocator, items: []FrontierState) void {
