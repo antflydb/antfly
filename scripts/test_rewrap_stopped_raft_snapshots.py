@@ -375,6 +375,51 @@ def test_snapshot_retry_rechecks_approval_before_next_name(
     assert len(writes) == 1
 
 
+@pytest.mark.parametrize("change", ["contents", "relink"])
+def test_recheck_installed_snapshot_before_next_name(
+    stopped, monkeypatch, tmp_path, change
+):
+    root, args, writes = stopped
+    native = rotation.native_report
+    advance = [*args, "--advance", "--batch-size", "2"]
+    live = root / "snapshots/state-27-2.snap"
+    original = live.read_bytes()
+    expected = None
+
+    def disturb(command, timeout):
+        nonlocal expected
+        receipt = native(command, timeout)
+        if receipt["changed"] and len(writes) == 1:
+            target = writes[0]
+            expected = target.read_bytes()
+            # The installed path still has the expected size and frame header.
+            if change == "contents":
+                target.write_bytes(expected[:-1] + b"!")
+        return receipt
+
+    pin = rotation.pin_inventory_file
+
+    def relink(path, generation, cache):
+        result = pin(path, generation, cache)
+        if change == "relink" and path == writes[0]:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(expected)
+            replacement.replace(path)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rotation, "native_report", disturb)
+        patch.setattr(rotation, "pin_inventory_file", relink)
+        with pytest.raises(ValueError, match="changed during rotation"):
+            rotation.run(advance)
+    assert len(writes) == 1
+    assert live.read_bytes() == original
+    # Once the verified retained image is back, resume at the untouched name.
+    writes[0].write_bytes(expected)
+    assert rotation.run(advance)["pending"] == []
+    assert len(writes) == 2 and writes[1] == live
+
+
 def test_recheck_remaining_snapshot_between_batch_writes(stopped, monkeypatch):
     root, args, writes = stopped
     real = rotation.native_report
