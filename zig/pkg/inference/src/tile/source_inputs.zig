@@ -55,6 +55,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/kquant_q8_1_gemv.zig",
     "../../lib/tile/src/layout.zig",
     "../../lib/tile/src/logit_softcap.zig",
+    "../../lib/tile/src/merged_lora_q8.zig",
     "../../lib/tile/src/metal_attention_phases.zig",
     "../../lib/tile/src/metal_param_abi.zig",
     "../../lib/tile/src/mod.zig",
