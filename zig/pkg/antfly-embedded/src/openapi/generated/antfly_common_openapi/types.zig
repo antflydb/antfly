@@ -640,6 +640,13 @@ pub const ConnectionConfig = union(enum) {
     external_io_connection_variant: ExternalIoConnectionVariant,
     cdc_connection_variant: CdcConnectionVariant,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "inference", .inference_connection_variant },
+        .{ "web_search", .web_search_connection_variant },
+        .{ "external_io", .external_io_connection_variant },
+        .{ "cdc", .cdc_connection_variant },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -658,19 +665,12 @@ pub const ConnectionConfig = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "inference")) {
-            return .{ .inference_connection_variant = try std.json.parseFromSliceLeaky(InferenceConnectionVariant, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "web_search")) {
-            return .{ .web_search_connection_variant = try std.json.parseFromSliceLeaky(WebSearchConnectionVariant, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "external_io")) {
-            return .{ .external_io_connection_variant = try std.json.parseFromSliceLeaky(ExternalIoConnectionVariant, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "cdc")) {
-            return .{ .cdc_connection_variant = try std.json.parseFromSliceLeaky(CdcConnectionVariant, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .inference_connection_variant => .{ .inference_connection_variant = try std.json.parseFromSliceLeaky(InferenceConnectionVariant, allocator, input, options) },
+            .web_search_connection_variant => .{ .web_search_connection_variant = try std.json.parseFromSliceLeaky(WebSearchConnectionVariant, allocator, input, options) },
+            .external_io_connection_variant => .{ .external_io_connection_variant = try std.json.parseFromSliceLeaky(ExternalIoConnectionVariant, allocator, input, options) },
+            .cdc_connection_variant => .{ .cdc_connection_variant = try std.json.parseFromSliceLeaky(CdcConnectionVariant, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -687,19 +687,12 @@ pub const ConnectionConfig = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "inference")) {
-            return .{ .inference_connection_variant = try std.json.parseFromValueLeaky(InferenceConnectionVariant, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "web_search")) {
-            return .{ .web_search_connection_variant = try std.json.parseFromValueLeaky(WebSearchConnectionVariant, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "external_io")) {
-            return .{ .external_io_connection_variant = try std.json.parseFromValueLeaky(ExternalIoConnectionVariant, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "cdc")) {
-            return .{ .cdc_connection_variant = try std.json.parseFromValueLeaky(CdcConnectionVariant, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .inference_connection_variant => .{ .inference_connection_variant = try std.json.parseFromValueLeaky(InferenceConnectionVariant, allocator, source, options) },
+            .web_search_connection_variant => .{ .web_search_connection_variant = try std.json.parseFromValueLeaky(WebSearchConnectionVariant, allocator, source, options) },
+            .external_io_connection_variant => .{ .external_io_connection_variant = try std.json.parseFromValueLeaky(ExternalIoConnectionVariant, allocator, source, options) },
+            .cdc_connection_variant => .{ .cdc_connection_variant = try std.json.parseFromValueLeaky(CdcConnectionVariant, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -992,6 +985,14 @@ pub const ExternalIoConnectionConfig = union(enum) {
     filesystem_external_io_config: FilesystemExternalIoConfig,
     http_external_io_config: HttpExternalIoConfig,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "s3", .s3_external_io_config },
+        .{ "gcs", .gcs_external_io_config },
+        .{ "azure_blob", .azure_blob_external_io_config },
+        .{ "filesystem", .filesystem_external_io_config },
+        .{ "http", .http_external_io_config },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -1010,22 +1011,13 @@ pub const ExternalIoConnectionConfig = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "s3")) {
-            return .{ .s3_external_io_config = try std.json.parseFromSliceLeaky(S3ExternalIoConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "gcs")) {
-            return .{ .gcs_external_io_config = try std.json.parseFromSliceLeaky(GcsExternalIoConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "azure_blob")) {
-            return .{ .azure_blob_external_io_config = try std.json.parseFromSliceLeaky(AzureBlobExternalIoConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "filesystem")) {
-            return .{ .filesystem_external_io_config = try std.json.parseFromSliceLeaky(FilesystemExternalIoConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "http")) {
-            return .{ .http_external_io_config = try std.json.parseFromSliceLeaky(HttpExternalIoConfig, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .s3_external_io_config => .{ .s3_external_io_config = try std.json.parseFromSliceLeaky(S3ExternalIoConfig, allocator, input, options) },
+            .gcs_external_io_config => .{ .gcs_external_io_config = try std.json.parseFromSliceLeaky(GcsExternalIoConfig, allocator, input, options) },
+            .azure_blob_external_io_config => .{ .azure_blob_external_io_config = try std.json.parseFromSliceLeaky(AzureBlobExternalIoConfig, allocator, input, options) },
+            .filesystem_external_io_config => .{ .filesystem_external_io_config = try std.json.parseFromSliceLeaky(FilesystemExternalIoConfig, allocator, input, options) },
+            .http_external_io_config => .{ .http_external_io_config = try std.json.parseFromSliceLeaky(HttpExternalIoConfig, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1042,22 +1034,13 @@ pub const ExternalIoConnectionConfig = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "s3")) {
-            return .{ .s3_external_io_config = try std.json.parseFromValueLeaky(S3ExternalIoConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "gcs")) {
-            return .{ .gcs_external_io_config = try std.json.parseFromValueLeaky(GcsExternalIoConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "azure_blob")) {
-            return .{ .azure_blob_external_io_config = try std.json.parseFromValueLeaky(AzureBlobExternalIoConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "filesystem")) {
-            return .{ .filesystem_external_io_config = try std.json.parseFromValueLeaky(FilesystemExternalIoConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "http")) {
-            return .{ .http_external_io_config = try std.json.parseFromValueLeaky(HttpExternalIoConfig, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .s3_external_io_config => .{ .s3_external_io_config = try std.json.parseFromValueLeaky(S3ExternalIoConfig, allocator, source, options) },
+            .gcs_external_io_config => .{ .gcs_external_io_config = try std.json.parseFromValueLeaky(GcsExternalIoConfig, allocator, source, options) },
+            .azure_blob_external_io_config => .{ .azure_blob_external_io_config = try std.json.parseFromValueLeaky(AzureBlobExternalIoConfig, allocator, source, options) },
+            .filesystem_external_io_config => .{ .filesystem_external_io_config = try std.json.parseFromValueLeaky(FilesystemExternalIoConfig, allocator, source, options) },
+            .http_external_io_config => .{ .http_external_io_config = try std.json.parseFromValueLeaky(HttpExternalIoConfig, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -2404,7 +2387,7 @@ noinline fn openApiWriteFields(jw: *std.json.Stringify, record: [*]const u8, fie
     try jw.endObject();
 }
 
-fn openApiWriteObject(record: anytype, jw: anytype) !void {
+inline fn openApiWriteObject(record: anytype, jw: anytype) !void {
     const T = @TypeOf(record.*);
     const metadata = T.openApiFieldMetadata;
     if (@TypeOf(jw) == *std.json.Stringify) {

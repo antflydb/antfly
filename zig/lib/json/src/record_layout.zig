@@ -49,10 +49,14 @@ pub const Kind = enum(u8) {
     }
 };
 
+pub const Reader = *const fn (*Parser, ?[*]u8, bool) std.json.ParseError(std.json.Scanner)!void;
+
 pub const Field = struct {
     name: []const u8,
     offset: u32,
-    adapter: ?*const fn (*Parser, ?[*]u8, bool) std.json.ParseError(std.json.Scanner)!void,
+    // Keep the tag next to the offset to fit each descriptor in 32 bytes.
+    payload: union { nested: *const Layout, adapter: ?Reader },
+    nested: bool,
     kind: Kind,
     optional: bool,
     reject_null: bool,
@@ -62,6 +66,9 @@ pub const Layout = struct {
     fields: []const Field,
     slots: []const u8,
     required: u64,
+    size: usize,
+    // Let Zig establish the optional payload address and tag for each type.
+    set_optional: *const fn ([*]u8, bool) ?[*]u8,
 
     // A cheap initial bucket followed by exact matching and linear probing.
     // At least half of the slots are empty, including for colliding schemas.
@@ -116,7 +123,7 @@ fn eligible(comptime T: type, comptime primitive_only: bool) bool {
     if (@hasDecl(T, "openApiFieldMetadata")) {
         if (info.field_names.len != T.openApiFieldMetadata.len) return false;
     } else if (primitive_only or std.meta.hasFn(T, "jsonParse")) return false;
-    if (info.layout != .auto or info.is_tuple or info.field_names.len == 0 or info.field_names.len > 64 or @sizeOf(T) > std.math.maxInt(u32)) return false;
+    if (@sizeOf(T) == 0 or info.layout != .auto or info.is_tuple or info.field_names.len == 0 or info.field_names.len > 64 or @sizeOf(T) > std.math.maxInt(u32)) return false;
     inline for (info.field_names, info.field_types, info.field_attrs, metadata(T)) |name, F, attrs, meta| {
         if (attrs.@"comptime" or !std.mem.eql(u8, name, meta[1]) or @offsetOf(T, name) % @alignOf(F) != 0 or @alignOf(T) < @alignOf(F)) return false;
         if (!primitive_only) continue;
@@ -129,7 +136,7 @@ fn eligible(comptime T: type, comptime primitive_only: bool) bool {
     return true;
 }
 
-fn adapter(comptime F: type, comptime default: ?F) @FieldType(Field, "adapter") {
+fn adapter(comptime F: type, comptime default: ?F) Reader {
     return struct {
         fn read(parser: *Parser, address: ?[*]u8, missing: bool) std.json.ParseError(std.json.Scanner)!void {
             const value = if (missing) default orelse unreachable else try parser.readNested(F);
@@ -156,11 +163,17 @@ pub fn get(comptime T: type) *const Layout {
             const optional = @typeInfo(F) == .optional;
             const kind = Kind.of(if (optional) @typeInfo(F).optional.child else F);
             const custom_default = if (attrs.defaultValue(F)) |v| !optional or v != null else false;
+            const Child = if (optional) @typeInfo(F).optional.child else F;
+            const nested = !custom_default and supports(Child);
             fields[i] = .{
                 .name = meta[0],
                 .offset = @offsetOf(T, name),
                 .kind = kind orelse .boolean,
-                .adapter = if (kind == null or custom_default) adapter(F, attrs.defaultValue(F)) else null,
+                .nested = nested,
+                .payload = if (nested)
+                    .{ .nested = get(Child) }
+                else
+                    .{ .adapter = if (kind == null or custom_default) adapter(F, attrs.defaultValue(F)) else null },
                 .optional = optional,
                 .reject_null = meta[2],
             };
@@ -171,7 +184,17 @@ pub fn get(comptime T: type) *const Layout {
         }
         const table = slots;
         const values = fields;
-        const result = Layout{ .fields = &values, .slots = &table, .required = required };
+        const result = Layout{ .fields = &values, .slots = &table, .required = required, .size = @sizeOf(T), .set_optional = struct {
+            fn set(address: [*]u8, present: bool) ?[*]u8 {
+                const ptr: *?T = @ptrCast(@alignCast(address));
+                if (!present) {
+                    ptr.* = null;
+                    return null;
+                }
+                ptr.* = @as(T, undefined);
+                return @ptrCast(&ptr.*.?);
+            }
+        }.set };
         break :blk &result;
     };
 }

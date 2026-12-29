@@ -2145,6 +2145,12 @@ pub const BackupMetadataUnavailableError = union(enum) {
     metadata_leader_unavailable_error: MetadataLeaderUnavailableError,
     backup_decoder_unavailable_error: BackupDecoderUnavailableError,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "metadata_capability_unavailable", .metadata_capability_unavailable_error },
+        .{ "metadata_leader_unavailable", .metadata_leader_unavailable_error },
+        .{ "backup_decoder_unavailable", .backup_decoder_unavailable_error },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -2163,16 +2169,11 @@ pub const BackupMetadataUnavailableError = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "metadata_capability_unavailable")) {
-            return .{ .metadata_capability_unavailable_error = try std.json.parseFromSliceLeaky(MetadataCapabilityUnavailableError, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "metadata_leader_unavailable")) {
-            return .{ .metadata_leader_unavailable_error = try std.json.parseFromSliceLeaky(MetadataLeaderUnavailableError, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "backup_decoder_unavailable")) {
-            return .{ .backup_decoder_unavailable_error = try std.json.parseFromSliceLeaky(BackupDecoderUnavailableError, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .metadata_capability_unavailable_error => .{ .metadata_capability_unavailable_error = try std.json.parseFromSliceLeaky(MetadataCapabilityUnavailableError, allocator, input, options) },
+            .metadata_leader_unavailable_error => .{ .metadata_leader_unavailable_error = try std.json.parseFromSliceLeaky(MetadataLeaderUnavailableError, allocator, input, options) },
+            .backup_decoder_unavailable_error => .{ .backup_decoder_unavailable_error = try std.json.parseFromSliceLeaky(BackupDecoderUnavailableError, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -2189,16 +2190,11 @@ pub const BackupMetadataUnavailableError = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "metadata_capability_unavailable")) {
-            return .{ .metadata_capability_unavailable_error = try std.json.parseFromValueLeaky(MetadataCapabilityUnavailableError, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "metadata_leader_unavailable")) {
-            return .{ .metadata_leader_unavailable_error = try std.json.parseFromValueLeaky(MetadataLeaderUnavailableError, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "backup_decoder_unavailable")) {
-            return .{ .backup_decoder_unavailable_error = try std.json.parseFromValueLeaky(BackupDecoderUnavailableError, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .metadata_capability_unavailable_error => .{ .metadata_capability_unavailable_error = try std.json.parseFromValueLeaky(MetadataCapabilityUnavailableError, allocator, source, options) },
+            .metadata_leader_unavailable_error => .{ .metadata_leader_unavailable_error = try std.json.parseFromValueLeaky(MetadataLeaderUnavailableError, allocator, source, options) },
+            .backup_decoder_unavailable_error => .{ .backup_decoder_unavailable_error = try std.json.parseFromValueLeaky(BackupDecoderUnavailableError, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -6541,6 +6537,14 @@ pub const CreateIndexRequest = union(enum) {
     create_algebraic_index_request: CreateAlgebraicIndexRequest,
     create_relational_index_request: CreateRelationalIndexRequest,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "full_text", .create_full_text_index_request },
+        .{ "embeddings", .create_embeddings_index_request },
+        .{ "graph", .create_graph_index_request },
+        .{ "algebraic", .create_algebraic_index_request },
+        .{ "relational", .create_relational_index_request },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -6559,22 +6563,13 @@ pub const CreateIndexRequest = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "full_text")) {
-            return .{ .create_full_text_index_request = try std.json.parseFromSliceLeaky(CreateFullTextIndexRequest, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "embeddings")) {
-            return .{ .create_embeddings_index_request = try std.json.parseFromSliceLeaky(CreateEmbeddingsIndexRequest, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph")) {
-            return .{ .create_graph_index_request = try std.json.parseFromSliceLeaky(CreateGraphIndexRequest, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "algebraic")) {
-            return .{ .create_algebraic_index_request = try std.json.parseFromSliceLeaky(CreateAlgebraicIndexRequest, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "relational")) {
-            return .{ .create_relational_index_request = try std.json.parseFromSliceLeaky(CreateRelationalIndexRequest, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .create_full_text_index_request => .{ .create_full_text_index_request = try std.json.parseFromSliceLeaky(CreateFullTextIndexRequest, allocator, input, options) },
+            .create_embeddings_index_request => .{ .create_embeddings_index_request = try std.json.parseFromSliceLeaky(CreateEmbeddingsIndexRequest, allocator, input, options) },
+            .create_graph_index_request => .{ .create_graph_index_request = try std.json.parseFromSliceLeaky(CreateGraphIndexRequest, allocator, input, options) },
+            .create_algebraic_index_request => .{ .create_algebraic_index_request = try std.json.parseFromSliceLeaky(CreateAlgebraicIndexRequest, allocator, input, options) },
+            .create_relational_index_request => .{ .create_relational_index_request = try std.json.parseFromSliceLeaky(CreateRelationalIndexRequest, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -6591,22 +6586,13 @@ pub const CreateIndexRequest = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "full_text")) {
-            return .{ .create_full_text_index_request = try std.json.parseFromValueLeaky(CreateFullTextIndexRequest, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "embeddings")) {
-            return .{ .create_embeddings_index_request = try std.json.parseFromValueLeaky(CreateEmbeddingsIndexRequest, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph")) {
-            return .{ .create_graph_index_request = try std.json.parseFromValueLeaky(CreateGraphIndexRequest, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "algebraic")) {
-            return .{ .create_algebraic_index_request = try std.json.parseFromValueLeaky(CreateAlgebraicIndexRequest, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "relational")) {
-            return .{ .create_relational_index_request = try std.json.parseFromValueLeaky(CreateRelationalIndexRequest, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .create_full_text_index_request => .{ .create_full_text_index_request = try std.json.parseFromValueLeaky(CreateFullTextIndexRequest, allocator, source, options) },
+            .create_embeddings_index_request => .{ .create_embeddings_index_request = try std.json.parseFromValueLeaky(CreateEmbeddingsIndexRequest, allocator, source, options) },
+            .create_graph_index_request => .{ .create_graph_index_request = try std.json.parseFromValueLeaky(CreateGraphIndexRequest, allocator, source, options) },
+            .create_algebraic_index_request => .{ .create_algebraic_index_request = try std.json.parseFromValueLeaky(CreateAlgebraicIndexRequest, allocator, source, options) },
+            .create_relational_index_request => .{ .create_relational_index_request = try std.json.parseFromValueLeaky(CreateRelationalIndexRequest, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -7528,6 +7514,14 @@ pub const CreatedIndex = union(enum) {
     created_algebraic_index: CreatedAlgebraicIndex,
     created_relational_index: CreatedRelationalIndex,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "full_text", .created_full_text_index },
+        .{ "embeddings", .created_embeddings_index },
+        .{ "graph", .created_graph_index },
+        .{ "algebraic", .created_algebraic_index },
+        .{ "relational", .created_relational_index },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -7546,22 +7540,13 @@ pub const CreatedIndex = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "full_text")) {
-            return .{ .created_full_text_index = try std.json.parseFromSliceLeaky(CreatedFullTextIndex, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "embeddings")) {
-            return .{ .created_embeddings_index = try std.json.parseFromSliceLeaky(CreatedEmbeddingsIndex, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph")) {
-            return .{ .created_graph_index = try std.json.parseFromSliceLeaky(CreatedGraphIndex, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "algebraic")) {
-            return .{ .created_algebraic_index = try std.json.parseFromSliceLeaky(CreatedAlgebraicIndex, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "relational")) {
-            return .{ .created_relational_index = try std.json.parseFromSliceLeaky(CreatedRelationalIndex, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .created_full_text_index => .{ .created_full_text_index = try std.json.parseFromSliceLeaky(CreatedFullTextIndex, allocator, input, options) },
+            .created_embeddings_index => .{ .created_embeddings_index = try std.json.parseFromSliceLeaky(CreatedEmbeddingsIndex, allocator, input, options) },
+            .created_graph_index => .{ .created_graph_index = try std.json.parseFromSliceLeaky(CreatedGraphIndex, allocator, input, options) },
+            .created_algebraic_index => .{ .created_algebraic_index = try std.json.parseFromSliceLeaky(CreatedAlgebraicIndex, allocator, input, options) },
+            .created_relational_index => .{ .created_relational_index = try std.json.parseFromSliceLeaky(CreatedRelationalIndex, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -7578,22 +7563,13 @@ pub const CreatedIndex = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "full_text")) {
-            return .{ .created_full_text_index = try std.json.parseFromValueLeaky(CreatedFullTextIndex, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "embeddings")) {
-            return .{ .created_embeddings_index = try std.json.parseFromValueLeaky(CreatedEmbeddingsIndex, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph")) {
-            return .{ .created_graph_index = try std.json.parseFromValueLeaky(CreatedGraphIndex, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "algebraic")) {
-            return .{ .created_algebraic_index = try std.json.parseFromValueLeaky(CreatedAlgebraicIndex, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "relational")) {
-            return .{ .created_relational_index = try std.json.parseFromValueLeaky(CreatedRelationalIndex, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .created_full_text_index => .{ .created_full_text_index = try std.json.parseFromValueLeaky(CreatedFullTextIndex, allocator, source, options) },
+            .created_embeddings_index => .{ .created_embeddings_index = try std.json.parseFromValueLeaky(CreatedEmbeddingsIndex, allocator, source, options) },
+            .created_graph_index => .{ .created_graph_index = try std.json.parseFromValueLeaky(CreatedGraphIndex, allocator, source, options) },
+            .created_algebraic_index => .{ .created_algebraic_index = try std.json.parseFromValueLeaky(CreatedAlgebraicIndex, allocator, source, options) },
+            .created_relational_index => .{ .created_relational_index = try std.json.parseFromValueLeaky(CreatedRelationalIndex, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -21213,6 +21189,15 @@ pub const GraphQueryUnprocessableError = union(enum) {
     graph_query_unsupported_error: GraphQueryUnsupportedError,
     graph_match_operation_limit_exceeded_error: GraphMatchOperationLimitExceededError,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "graph_distinct_budget_exceeded", .graph_distinct_budget_exceeded_error },
+        .{ "graph_work_budget_exceeded", .graph_work_budget_exceeded_error },
+        .{ "graph_path_weight_domain_error", .graph_path_weight_domain_error },
+        .{ "graph_anchor_filter_requires_index", .graph_anchor_filter_requires_index_error },
+        .{ "graph_query_unsupported", .graph_query_unsupported_error },
+        .{ "graph_match_operation_limit_exceeded", .graph_match_operation_limit_exceeded_error },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -21231,25 +21216,14 @@ pub const GraphQueryUnprocessableError = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "graph_distinct_budget_exceeded")) {
-            return .{ .graph_distinct_budget_exceeded_error = try std.json.parseFromSliceLeaky(GraphDistinctBudgetExceededError, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph_work_budget_exceeded")) {
-            return .{ .graph_work_budget_exceeded_error = try std.json.parseFromSliceLeaky(GraphWorkBudgetExceededError, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph_path_weight_domain_error")) {
-            return .{ .graph_path_weight_domain_error = try std.json.parseFromSliceLeaky(GraphPathWeightDomainError, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph_anchor_filter_requires_index")) {
-            return .{ .graph_anchor_filter_requires_index_error = try std.json.parseFromSliceLeaky(GraphAnchorFilterRequiresIndexError, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph_query_unsupported")) {
-            return .{ .graph_query_unsupported_error = try std.json.parseFromSliceLeaky(GraphQueryUnsupportedError, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph_match_operation_limit_exceeded")) {
-            return .{ .graph_match_operation_limit_exceeded_error = try std.json.parseFromSliceLeaky(GraphMatchOperationLimitExceededError, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .graph_distinct_budget_exceeded_error => .{ .graph_distinct_budget_exceeded_error = try std.json.parseFromSliceLeaky(GraphDistinctBudgetExceededError, allocator, input, options) },
+            .graph_work_budget_exceeded_error => .{ .graph_work_budget_exceeded_error = try std.json.parseFromSliceLeaky(GraphWorkBudgetExceededError, allocator, input, options) },
+            .graph_path_weight_domain_error => .{ .graph_path_weight_domain_error = try std.json.parseFromSliceLeaky(GraphPathWeightDomainError, allocator, input, options) },
+            .graph_anchor_filter_requires_index_error => .{ .graph_anchor_filter_requires_index_error = try std.json.parseFromSliceLeaky(GraphAnchorFilterRequiresIndexError, allocator, input, options) },
+            .graph_query_unsupported_error => .{ .graph_query_unsupported_error = try std.json.parseFromSliceLeaky(GraphQueryUnsupportedError, allocator, input, options) },
+            .graph_match_operation_limit_exceeded_error => .{ .graph_match_operation_limit_exceeded_error = try std.json.parseFromSliceLeaky(GraphMatchOperationLimitExceededError, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -21266,25 +21240,14 @@ pub const GraphQueryUnprocessableError = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "graph_distinct_budget_exceeded")) {
-            return .{ .graph_distinct_budget_exceeded_error = try std.json.parseFromValueLeaky(GraphDistinctBudgetExceededError, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph_work_budget_exceeded")) {
-            return .{ .graph_work_budget_exceeded_error = try std.json.parseFromValueLeaky(GraphWorkBudgetExceededError, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph_path_weight_domain_error")) {
-            return .{ .graph_path_weight_domain_error = try std.json.parseFromValueLeaky(GraphPathWeightDomainError, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph_anchor_filter_requires_index")) {
-            return .{ .graph_anchor_filter_requires_index_error = try std.json.parseFromValueLeaky(GraphAnchorFilterRequiresIndexError, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph_query_unsupported")) {
-            return .{ .graph_query_unsupported_error = try std.json.parseFromValueLeaky(GraphQueryUnsupportedError, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph_match_operation_limit_exceeded")) {
-            return .{ .graph_match_operation_limit_exceeded_error = try std.json.parseFromValueLeaky(GraphMatchOperationLimitExceededError, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .graph_distinct_budget_exceeded_error => .{ .graph_distinct_budget_exceeded_error = try std.json.parseFromValueLeaky(GraphDistinctBudgetExceededError, allocator, source, options) },
+            .graph_work_budget_exceeded_error => .{ .graph_work_budget_exceeded_error = try std.json.parseFromValueLeaky(GraphWorkBudgetExceededError, allocator, source, options) },
+            .graph_path_weight_domain_error => .{ .graph_path_weight_domain_error = try std.json.parseFromValueLeaky(GraphPathWeightDomainError, allocator, source, options) },
+            .graph_anchor_filter_requires_index_error => .{ .graph_anchor_filter_requires_index_error = try std.json.parseFromValueLeaky(GraphAnchorFilterRequiresIndexError, allocator, source, options) },
+            .graph_query_unsupported_error => .{ .graph_query_unsupported_error = try std.json.parseFromValueLeaky(GraphQueryUnsupportedError, allocator, source, options) },
+            .graph_match_operation_limit_exceeded_error => .{ .graph_match_operation_limit_exceeded_error = try std.json.parseFromValueLeaky(GraphMatchOperationLimitExceededError, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -21624,6 +21587,13 @@ pub const GraphResult = union(enum) {
     graph_nodes_result: GraphNodesResult,
     graph_paths_result: GraphPathsResult,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "bindings", .graph_bindings_result },
+        .{ "aggregates", .graph_aggregates_result },
+        .{ "nodes", .graph_nodes_result },
+        .{ "paths", .graph_paths_result },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -21642,19 +21612,12 @@ pub const GraphResult = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "bindings")) {
-            return .{ .graph_bindings_result = try std.json.parseFromSliceLeaky(GraphBindingsResult, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "aggregates")) {
-            return .{ .graph_aggregates_result = try std.json.parseFromSliceLeaky(GraphAggregatesResult, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "nodes")) {
-            return .{ .graph_nodes_result = try std.json.parseFromSliceLeaky(GraphNodesResult, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "paths")) {
-            return .{ .graph_paths_result = try std.json.parseFromSliceLeaky(GraphPathsResult, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .graph_bindings_result => .{ .graph_bindings_result = try std.json.parseFromSliceLeaky(GraphBindingsResult, allocator, input, options) },
+            .graph_aggregates_result => .{ .graph_aggregates_result = try std.json.parseFromSliceLeaky(GraphAggregatesResult, allocator, input, options) },
+            .graph_nodes_result => .{ .graph_nodes_result = try std.json.parseFromSliceLeaky(GraphNodesResult, allocator, input, options) },
+            .graph_paths_result => .{ .graph_paths_result = try std.json.parseFromSliceLeaky(GraphPathsResult, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -21671,19 +21634,12 @@ pub const GraphResult = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "bindings")) {
-            return .{ .graph_bindings_result = try std.json.parseFromValueLeaky(GraphBindingsResult, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "aggregates")) {
-            return .{ .graph_aggregates_result = try std.json.parseFromValueLeaky(GraphAggregatesResult, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "nodes")) {
-            return .{ .graph_nodes_result = try std.json.parseFromValueLeaky(GraphNodesResult, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "paths")) {
-            return .{ .graph_paths_result = try std.json.parseFromValueLeaky(GraphPathsResult, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .graph_bindings_result => .{ .graph_bindings_result = try std.json.parseFromValueLeaky(GraphBindingsResult, allocator, source, options) },
+            .graph_aggregates_result => .{ .graph_aggregates_result = try std.json.parseFromValueLeaky(GraphAggregatesResult, allocator, source, options) },
+            .graph_nodes_result => .{ .graph_nodes_result = try std.json.parseFromValueLeaky(GraphNodesResult, allocator, source, options) },
+            .graph_paths_result => .{ .graph_paths_result = try std.json.parseFromValueLeaky(GraphPathsResult, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -23157,6 +23113,18 @@ pub const IndexEmbedderConfig = union(enum) {
     vertex_embedder_config: VertexEmbedderConfig,
     antfly_embedder_config: AntflyEmbedderConfig,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "cloudflare", .cloudflare_embedder_config },
+        .{ "ollama", .ollama_embedder_config },
+        .{ "openai", .open_ai_embedder_config },
+        .{ "openrouter", .open_router_embedder_config },
+        .{ "bedrock", .bedrock_embedder_config },
+        .{ "cohere", .cohere_embedder_config },
+        .{ "gemini", .google_embedder_config },
+        .{ "vertex", .vertex_embedder_config },
+        .{ "antfly", .antfly_embedder_config },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -23175,34 +23143,17 @@ pub const IndexEmbedderConfig = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "cloudflare")) {
-            return .{ .cloudflare_embedder_config = try std.json.parseFromSliceLeaky(CloudflareEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ollama")) {
-            return .{ .ollama_embedder_config = try std.json.parseFromSliceLeaky(OllamaEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "openai")) {
-            return .{ .open_ai_embedder_config = try std.json.parseFromSliceLeaky(OpenAIEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "openrouter")) {
-            return .{ .open_router_embedder_config = try std.json.parseFromSliceLeaky(OpenRouterEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "bedrock")) {
-            return .{ .bedrock_embedder_config = try std.json.parseFromSliceLeaky(BedrockEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "cohere")) {
-            return .{ .cohere_embedder_config = try std.json.parseFromSliceLeaky(CohereEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "gemini")) {
-            return .{ .google_embedder_config = try std.json.parseFromSliceLeaky(GoogleEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "vertex")) {
-            return .{ .vertex_embedder_config = try std.json.parseFromSliceLeaky(VertexEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "antfly")) {
-            return .{ .antfly_embedder_config = try std.json.parseFromSliceLeaky(AntflyEmbedderConfig, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .cloudflare_embedder_config => .{ .cloudflare_embedder_config = try std.json.parseFromSliceLeaky(CloudflareEmbedderConfig, allocator, input, options) },
+            .ollama_embedder_config => .{ .ollama_embedder_config = try std.json.parseFromSliceLeaky(OllamaEmbedderConfig, allocator, input, options) },
+            .open_ai_embedder_config => .{ .open_ai_embedder_config = try std.json.parseFromSliceLeaky(OpenAIEmbedderConfig, allocator, input, options) },
+            .open_router_embedder_config => .{ .open_router_embedder_config = try std.json.parseFromSliceLeaky(OpenRouterEmbedderConfig, allocator, input, options) },
+            .bedrock_embedder_config => .{ .bedrock_embedder_config = try std.json.parseFromSliceLeaky(BedrockEmbedderConfig, allocator, input, options) },
+            .cohere_embedder_config => .{ .cohere_embedder_config = try std.json.parseFromSliceLeaky(CohereEmbedderConfig, allocator, input, options) },
+            .google_embedder_config => .{ .google_embedder_config = try std.json.parseFromSliceLeaky(GoogleEmbedderConfig, allocator, input, options) },
+            .vertex_embedder_config => .{ .vertex_embedder_config = try std.json.parseFromSliceLeaky(VertexEmbedderConfig, allocator, input, options) },
+            .antfly_embedder_config => .{ .antfly_embedder_config = try std.json.parseFromSliceLeaky(AntflyEmbedderConfig, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -23219,34 +23170,17 @@ pub const IndexEmbedderConfig = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "cloudflare")) {
-            return .{ .cloudflare_embedder_config = try std.json.parseFromValueLeaky(CloudflareEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ollama")) {
-            return .{ .ollama_embedder_config = try std.json.parseFromValueLeaky(OllamaEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "openai")) {
-            return .{ .open_ai_embedder_config = try std.json.parseFromValueLeaky(OpenAIEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "openrouter")) {
-            return .{ .open_router_embedder_config = try std.json.parseFromValueLeaky(OpenRouterEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "bedrock")) {
-            return .{ .bedrock_embedder_config = try std.json.parseFromValueLeaky(BedrockEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "cohere")) {
-            return .{ .cohere_embedder_config = try std.json.parseFromValueLeaky(CohereEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "gemini")) {
-            return .{ .google_embedder_config = try std.json.parseFromValueLeaky(GoogleEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "vertex")) {
-            return .{ .vertex_embedder_config = try std.json.parseFromValueLeaky(VertexEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "antfly")) {
-            return .{ .antfly_embedder_config = try std.json.parseFromValueLeaky(AntflyEmbedderConfig, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .cloudflare_embedder_config => .{ .cloudflare_embedder_config = try std.json.parseFromValueLeaky(CloudflareEmbedderConfig, allocator, source, options) },
+            .ollama_embedder_config => .{ .ollama_embedder_config = try std.json.parseFromValueLeaky(OllamaEmbedderConfig, allocator, source, options) },
+            .open_ai_embedder_config => .{ .open_ai_embedder_config = try std.json.parseFromValueLeaky(OpenAIEmbedderConfig, allocator, source, options) },
+            .open_router_embedder_config => .{ .open_router_embedder_config = try std.json.parseFromValueLeaky(OpenRouterEmbedderConfig, allocator, source, options) },
+            .bedrock_embedder_config => .{ .bedrock_embedder_config = try std.json.parseFromValueLeaky(BedrockEmbedderConfig, allocator, source, options) },
+            .cohere_embedder_config => .{ .cohere_embedder_config = try std.json.parseFromValueLeaky(CohereEmbedderConfig, allocator, source, options) },
+            .google_embedder_config => .{ .google_embedder_config = try std.json.parseFromValueLeaky(GoogleEmbedderConfig, allocator, source, options) },
+            .vertex_embedder_config => .{ .vertex_embedder_config = try std.json.parseFromValueLeaky(VertexEmbedderConfig, allocator, source, options) },
+            .antfly_embedder_config => .{ .antfly_embedder_config = try std.json.parseFromValueLeaky(AntflyEmbedderConfig, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -23812,6 +23746,14 @@ pub const IndexStats = union(enum) {
     algebraic_index_stats: AlgebraicIndexStats,
     relational_index_stats: RelationalIndexStats,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "full_text", .full_text_index_stats },
+        .{ "embeddings", .embeddings_index_stats },
+        .{ "graph", .graph_index_stats },
+        .{ "algebraic", .algebraic_index_stats },
+        .{ "relational", .relational_index_stats },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -23830,22 +23772,13 @@ pub const IndexStats = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "full_text")) {
-            return .{ .full_text_index_stats = try std.json.parseFromSliceLeaky(FullTextIndexStats, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "embeddings")) {
-            return .{ .embeddings_index_stats = try std.json.parseFromSliceLeaky(EmbeddingsIndexStats, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph")) {
-            return .{ .graph_index_stats = try std.json.parseFromSliceLeaky(GraphIndexStats, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "algebraic")) {
-            return .{ .algebraic_index_stats = try std.json.parseFromSliceLeaky(AlgebraicIndexStats, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "relational")) {
-            return .{ .relational_index_stats = try std.json.parseFromSliceLeaky(RelationalIndexStats, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .full_text_index_stats => .{ .full_text_index_stats = try std.json.parseFromSliceLeaky(FullTextIndexStats, allocator, input, options) },
+            .embeddings_index_stats => .{ .embeddings_index_stats = try std.json.parseFromSliceLeaky(EmbeddingsIndexStats, allocator, input, options) },
+            .graph_index_stats => .{ .graph_index_stats = try std.json.parseFromSliceLeaky(GraphIndexStats, allocator, input, options) },
+            .algebraic_index_stats => .{ .algebraic_index_stats = try std.json.parseFromSliceLeaky(AlgebraicIndexStats, allocator, input, options) },
+            .relational_index_stats => .{ .relational_index_stats = try std.json.parseFromSliceLeaky(RelationalIndexStats, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -23862,22 +23795,13 @@ pub const IndexStats = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "full_text")) {
-            return .{ .full_text_index_stats = try std.json.parseFromValueLeaky(FullTextIndexStats, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "embeddings")) {
-            return .{ .embeddings_index_stats = try std.json.parseFromValueLeaky(EmbeddingsIndexStats, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "graph")) {
-            return .{ .graph_index_stats = try std.json.parseFromValueLeaky(GraphIndexStats, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "algebraic")) {
-            return .{ .algebraic_index_stats = try std.json.parseFromValueLeaky(AlgebraicIndexStats, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "relational")) {
-            return .{ .relational_index_stats = try std.json.parseFromValueLeaky(RelationalIndexStats, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .full_text_index_stats => .{ .full_text_index_stats = try std.json.parseFromValueLeaky(FullTextIndexStats, allocator, source, options) },
+            .embeddings_index_stats => .{ .embeddings_index_stats = try std.json.parseFromValueLeaky(EmbeddingsIndexStats, allocator, source, options) },
+            .graph_index_stats => .{ .graph_index_stats = try std.json.parseFromValueLeaky(GraphIndexStats, allocator, source, options) },
+            .algebraic_index_stats => .{ .algebraic_index_stats = try std.json.parseFromValueLeaky(AlgebraicIndexStats, allocator, source, options) },
+            .relational_index_stats => .{ .relational_index_stats = try std.json.parseFromValueLeaky(RelationalIndexStats, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -38773,6 +38697,13 @@ pub const QueryConflictError = union(enum) {
     topology_changed_error: TopologyChangedError,
     document_artifact_publication_failed_error: DocumentArtifactPublicationFailedError,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "hierarchy_cursor_stale", .hierarchy_cursor_stale_error },
+        .{ "retained_query_snapshot_unavailable", .retained_query_snapshot_unavailable_error },
+        .{ "topology_changed", .topology_changed_error },
+        .{ "document_artifact_publication_failed", .document_artifact_publication_failed_error },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -38791,19 +38722,12 @@ pub const QueryConflictError = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "hierarchy_cursor_stale")) {
-            return .{ .hierarchy_cursor_stale_error = try std.json.parseFromSliceLeaky(HierarchyCursorStaleError, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "retained_query_snapshot_unavailable")) {
-            return .{ .retained_query_snapshot_unavailable_error = try std.json.parseFromSliceLeaky(RetainedQuerySnapshotUnavailableError, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "topology_changed")) {
-            return .{ .topology_changed_error = try std.json.parseFromSliceLeaky(TopologyChangedError, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "document_artifact_publication_failed")) {
-            return .{ .document_artifact_publication_failed_error = try std.json.parseFromSliceLeaky(DocumentArtifactPublicationFailedError, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .hierarchy_cursor_stale_error => .{ .hierarchy_cursor_stale_error = try std.json.parseFromSliceLeaky(HierarchyCursorStaleError, allocator, input, options) },
+            .retained_query_snapshot_unavailable_error => .{ .retained_query_snapshot_unavailable_error = try std.json.parseFromSliceLeaky(RetainedQuerySnapshotUnavailableError, allocator, input, options) },
+            .topology_changed_error => .{ .topology_changed_error = try std.json.parseFromSliceLeaky(TopologyChangedError, allocator, input, options) },
+            .document_artifact_publication_failed_error => .{ .document_artifact_publication_failed_error = try std.json.parseFromSliceLeaky(DocumentArtifactPublicationFailedError, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -38820,19 +38744,12 @@ pub const QueryConflictError = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "hierarchy_cursor_stale")) {
-            return .{ .hierarchy_cursor_stale_error = try std.json.parseFromValueLeaky(HierarchyCursorStaleError, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "retained_query_snapshot_unavailable")) {
-            return .{ .retained_query_snapshot_unavailable_error = try std.json.parseFromValueLeaky(RetainedQuerySnapshotUnavailableError, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "topology_changed")) {
-            return .{ .topology_changed_error = try std.json.parseFromValueLeaky(TopologyChangedError, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "document_artifact_publication_failed")) {
-            return .{ .document_artifact_publication_failed_error = try std.json.parseFromValueLeaky(DocumentArtifactPublicationFailedError, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .hierarchy_cursor_stale_error => .{ .hierarchy_cursor_stale_error = try std.json.parseFromValueLeaky(HierarchyCursorStaleError, allocator, source, options) },
+            .retained_query_snapshot_unavailable_error => .{ .retained_query_snapshot_unavailable_error = try std.json.parseFromValueLeaky(RetainedQuerySnapshotUnavailableError, allocator, source, options) },
+            .topology_changed_error => .{ .topology_changed_error = try std.json.parseFromValueLeaky(TopologyChangedError, allocator, source, options) },
+            .document_artifact_publication_failed_error => .{ .document_artifact_publication_failed_error = try std.json.parseFromValueLeaky(DocumentArtifactPublicationFailedError, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -48453,6 +48370,12 @@ pub const TableBackupConflictError = union(enum) {
     table_catalog_changed_conflict: TableCatalogChangedConflict,
     backup_outcome_ambiguous_conflict: BackupOutcomeAmbiguousConflict,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "backup_already_exists", .backup_already_exists_conflict },
+        .{ "table_catalog_changed", .table_catalog_changed_conflict },
+        .{ "backup_outcome_ambiguous", .backup_outcome_ambiguous_conflict },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -48471,16 +48394,11 @@ pub const TableBackupConflictError = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "backup_already_exists")) {
-            return .{ .backup_already_exists_conflict = try std.json.parseFromSliceLeaky(BackupAlreadyExistsConflict, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "table_catalog_changed")) {
-            return .{ .table_catalog_changed_conflict = try std.json.parseFromSliceLeaky(TableCatalogChangedConflict, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "backup_outcome_ambiguous")) {
-            return .{ .backup_outcome_ambiguous_conflict = try std.json.parseFromSliceLeaky(BackupOutcomeAmbiguousConflict, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .backup_already_exists_conflict => .{ .backup_already_exists_conflict = try std.json.parseFromSliceLeaky(BackupAlreadyExistsConflict, allocator, input, options) },
+            .table_catalog_changed_conflict => .{ .table_catalog_changed_conflict = try std.json.parseFromSliceLeaky(TableCatalogChangedConflict, allocator, input, options) },
+            .backup_outcome_ambiguous_conflict => .{ .backup_outcome_ambiguous_conflict = try std.json.parseFromSliceLeaky(BackupOutcomeAmbiguousConflict, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -48497,16 +48415,11 @@ pub const TableBackupConflictError = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "backup_already_exists")) {
-            return .{ .backup_already_exists_conflict = try std.json.parseFromValueLeaky(BackupAlreadyExistsConflict, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "table_catalog_changed")) {
-            return .{ .table_catalog_changed_conflict = try std.json.parseFromValueLeaky(TableCatalogChangedConflict, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "backup_outcome_ambiguous")) {
-            return .{ .backup_outcome_ambiguous_conflict = try std.json.parseFromValueLeaky(BackupOutcomeAmbiguousConflict, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .backup_already_exists_conflict => .{ .backup_already_exists_conflict = try std.json.parseFromValueLeaky(BackupAlreadyExistsConflict, allocator, source, options) },
+            .table_catalog_changed_conflict => .{ .table_catalog_changed_conflict = try std.json.parseFromValueLeaky(TableCatalogChangedConflict, allocator, source, options) },
+            .backup_outcome_ambiguous_conflict => .{ .backup_outcome_ambiguous_conflict = try std.json.parseFromValueLeaky(BackupOutcomeAmbiguousConflict, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -52293,6 +52206,16 @@ pub const WebSearchProviderConfig = union(enum) {
     linkup_search_config: LinkupSearchConfig,
     vertex_search_config: VertexSearchConfig,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "exa", .exa_search_config },
+        .{ "serper", .serper_search_config },
+        .{ "tavily", .tavily_search_config },
+        .{ "brave", .brave_search_config },
+        .{ "you", .you_search_config },
+        .{ "linkup", .linkup_search_config },
+        .{ "vertex", .vertex_search_config },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -52311,28 +52234,15 @@ pub const WebSearchProviderConfig = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "exa")) {
-            return .{ .exa_search_config = try std.json.parseFromSliceLeaky(ExaSearchConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "serper")) {
-            return .{ .serper_search_config = try std.json.parseFromSliceLeaky(SerperSearchConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "tavily")) {
-            return .{ .tavily_search_config = try std.json.parseFromSliceLeaky(TavilySearchConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "brave")) {
-            return .{ .brave_search_config = try std.json.parseFromSliceLeaky(BraveSearchConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "you")) {
-            return .{ .you_search_config = try std.json.parseFromSliceLeaky(YouSearchConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "linkup")) {
-            return .{ .linkup_search_config = try std.json.parseFromSliceLeaky(LinkupSearchConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "vertex")) {
-            return .{ .vertex_search_config = try std.json.parseFromSliceLeaky(VertexSearchConfig, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .exa_search_config => .{ .exa_search_config = try std.json.parseFromSliceLeaky(ExaSearchConfig, allocator, input, options) },
+            .serper_search_config => .{ .serper_search_config = try std.json.parseFromSliceLeaky(SerperSearchConfig, allocator, input, options) },
+            .tavily_search_config => .{ .tavily_search_config = try std.json.parseFromSliceLeaky(TavilySearchConfig, allocator, input, options) },
+            .brave_search_config => .{ .brave_search_config = try std.json.parseFromSliceLeaky(BraveSearchConfig, allocator, input, options) },
+            .you_search_config => .{ .you_search_config = try std.json.parseFromSliceLeaky(YouSearchConfig, allocator, input, options) },
+            .linkup_search_config => .{ .linkup_search_config = try std.json.parseFromSliceLeaky(LinkupSearchConfig, allocator, input, options) },
+            .vertex_search_config => .{ .vertex_search_config = try std.json.parseFromSliceLeaky(VertexSearchConfig, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -52349,28 +52259,15 @@ pub const WebSearchProviderConfig = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "exa")) {
-            return .{ .exa_search_config = try std.json.parseFromValueLeaky(ExaSearchConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "serper")) {
-            return .{ .serper_search_config = try std.json.parseFromValueLeaky(SerperSearchConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "tavily")) {
-            return .{ .tavily_search_config = try std.json.parseFromValueLeaky(TavilySearchConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "brave")) {
-            return .{ .brave_search_config = try std.json.parseFromValueLeaky(BraveSearchConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "you")) {
-            return .{ .you_search_config = try std.json.parseFromValueLeaky(YouSearchConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "linkup")) {
-            return .{ .linkup_search_config = try std.json.parseFromValueLeaky(LinkupSearchConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "vertex")) {
-            return .{ .vertex_search_config = try std.json.parseFromValueLeaky(VertexSearchConfig, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .exa_search_config => .{ .exa_search_config = try std.json.parseFromValueLeaky(ExaSearchConfig, allocator, source, options) },
+            .serper_search_config => .{ .serper_search_config = try std.json.parseFromValueLeaky(SerperSearchConfig, allocator, source, options) },
+            .tavily_search_config => .{ .tavily_search_config = try std.json.parseFromValueLeaky(TavilySearchConfig, allocator, source, options) },
+            .brave_search_config => .{ .brave_search_config = try std.json.parseFromValueLeaky(BraveSearchConfig, allocator, source, options) },
+            .you_search_config => .{ .you_search_config = try std.json.parseFromValueLeaky(YouSearchConfig, allocator, source, options) },
+            .linkup_search_config => .{ .linkup_search_config = try std.json.parseFromValueLeaky(LinkupSearchConfig, allocator, source, options) },
+            .vertex_search_config => .{ .vertex_search_config = try std.json.parseFromValueLeaky(VertexSearchConfig, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -52810,7 +52707,7 @@ noinline fn openApiWriteFields(jw: *std.json.Stringify, record: [*]const u8, fie
     try jw.endObject();
 }
 
-fn openApiWriteObject(record: anytype, jw: anytype) !void {
+inline fn openApiWriteObject(record: anytype, jw: anytype) !void {
     const T = @TypeOf(record.*);
     const metadata = T.openApiFieldMetadata;
     if (@TypeOf(jw) == *std.json.Stringify) {

@@ -1098,6 +1098,16 @@ pub const WebSearchProviderConfig = union(enum) {
     linkup_search_config: LinkupSearchConfig,
     vertex_search_config: VertexSearchConfig,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "exa", .exa_search_config },
+        .{ "serper", .serper_search_config },
+        .{ "tavily", .tavily_search_config },
+        .{ "brave", .brave_search_config },
+        .{ "you", .you_search_config },
+        .{ "linkup", .linkup_search_config },
+        .{ "vertex", .vertex_search_config },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -1116,28 +1126,15 @@ pub const WebSearchProviderConfig = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "exa")) {
-            return .{ .exa_search_config = try std.json.parseFromSliceLeaky(ExaSearchConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "serper")) {
-            return .{ .serper_search_config = try std.json.parseFromSliceLeaky(SerperSearchConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "tavily")) {
-            return .{ .tavily_search_config = try std.json.parseFromSliceLeaky(TavilySearchConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "brave")) {
-            return .{ .brave_search_config = try std.json.parseFromSliceLeaky(BraveSearchConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "you")) {
-            return .{ .you_search_config = try std.json.parseFromSliceLeaky(YouSearchConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "linkup")) {
-            return .{ .linkup_search_config = try std.json.parseFromSliceLeaky(LinkupSearchConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "vertex")) {
-            return .{ .vertex_search_config = try std.json.parseFromSliceLeaky(VertexSearchConfig, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .exa_search_config => .{ .exa_search_config = try std.json.parseFromSliceLeaky(ExaSearchConfig, allocator, input, options) },
+            .serper_search_config => .{ .serper_search_config = try std.json.parseFromSliceLeaky(SerperSearchConfig, allocator, input, options) },
+            .tavily_search_config => .{ .tavily_search_config = try std.json.parseFromSliceLeaky(TavilySearchConfig, allocator, input, options) },
+            .brave_search_config => .{ .brave_search_config = try std.json.parseFromSliceLeaky(BraveSearchConfig, allocator, input, options) },
+            .you_search_config => .{ .you_search_config = try std.json.parseFromSliceLeaky(YouSearchConfig, allocator, input, options) },
+            .linkup_search_config => .{ .linkup_search_config = try std.json.parseFromSliceLeaky(LinkupSearchConfig, allocator, input, options) },
+            .vertex_search_config => .{ .vertex_search_config = try std.json.parseFromSliceLeaky(VertexSearchConfig, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1154,28 +1151,15 @@ pub const WebSearchProviderConfig = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "exa")) {
-            return .{ .exa_search_config = try std.json.parseFromValueLeaky(ExaSearchConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "serper")) {
-            return .{ .serper_search_config = try std.json.parseFromValueLeaky(SerperSearchConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "tavily")) {
-            return .{ .tavily_search_config = try std.json.parseFromValueLeaky(TavilySearchConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "brave")) {
-            return .{ .brave_search_config = try std.json.parseFromValueLeaky(BraveSearchConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "you")) {
-            return .{ .you_search_config = try std.json.parseFromValueLeaky(YouSearchConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "linkup")) {
-            return .{ .linkup_search_config = try std.json.parseFromValueLeaky(LinkupSearchConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "vertex")) {
-            return .{ .vertex_search_config = try std.json.parseFromValueLeaky(VertexSearchConfig, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .exa_search_config => .{ .exa_search_config = try std.json.parseFromValueLeaky(ExaSearchConfig, allocator, source, options) },
+            .serper_search_config => .{ .serper_search_config = try std.json.parseFromValueLeaky(SerperSearchConfig, allocator, source, options) },
+            .tavily_search_config => .{ .tavily_search_config = try std.json.parseFromValueLeaky(TavilySearchConfig, allocator, source, options) },
+            .brave_search_config => .{ .brave_search_config = try std.json.parseFromValueLeaky(BraveSearchConfig, allocator, source, options) },
+            .you_search_config => .{ .you_search_config = try std.json.parseFromValueLeaky(YouSearchConfig, allocator, source, options) },
+            .linkup_search_config => .{ .linkup_search_config = try std.json.parseFromValueLeaky(LinkupSearchConfig, allocator, source, options) },
+            .vertex_search_config => .{ .vertex_search_config = try std.json.parseFromValueLeaky(VertexSearchConfig, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -1421,7 +1405,7 @@ noinline fn openApiWriteFields(jw: *std.json.Stringify, record: [*]const u8, fie
     try jw.endObject();
 }
 
-fn openApiWriteObject(record: anytype, jw: anytype) !void {
+inline fn openApiWriteObject(record: anytype, jw: anytype) !void {
     const T = @TypeOf(record.*);
     const metadata = T.openApiFieldMetadata;
     if (@TypeOf(jw) == *std.json.Stringify) {

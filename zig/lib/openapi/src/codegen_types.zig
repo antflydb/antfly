@@ -1305,6 +1305,16 @@ pub const TypeGenerator = struct {
         if (variants.items.len == 0) {
             try self.generateEmptyUnionJsonStubs();
         } else {
+            // Both entry points must agree on the discriminator wire values.
+            try self.w.line("const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{{", .{});
+            self.w.indent();
+            for (variants.items) |v| {
+                try self.w.line(".{{ \"{f}\", .{s} }},", .{ std.zig.fmtString(v.disc_value), v.field });
+            }
+            self.w.dedent();
+            try self.w.line("}});", .{});
+            try self.w.blank();
+
             // Raw-subtree parsers can probe only the discriminator and then
             // parse the selected variant directly. This avoids retaining a
             // complete std.json.Value tree beside large typed response rows.
@@ -1329,14 +1339,13 @@ pub const TypeGenerator = struct {
             try self.w.line("}},", .{});
             self.w.dedent();
             try self.w.line("}};", .{});
+            try self.w.line("return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {{", .{});
+            self.w.indent();
             for (variants.items) |v| {
-                try self.w.line("if (std.mem.eql(u8, disc_str, \"{f}\")) {{", .{std.zig.fmtString(v.disc_value)});
-                self.w.indent();
-                try self.w.line("return .{{ .{s} = try std.json.parseFromSliceLeaky({s}, allocator, input, options) }};", .{ v.field, v.zig_type });
-                self.w.dedent();
-                try self.w.line("}}", .{});
+                try self.w.line(".{s} => .{{ .{s} = try std.json.parseFromSliceLeaky({s}, allocator, input, options) }},", .{ v.field, v.field, v.zig_type });
             }
-            try self.w.line("return error.UnexpectedToken;", .{});
+            self.w.dedent();
+            try self.w.line("}};", .{});
             self.w.dedent();
             try self.w.line("}}", .{});
 
@@ -1371,14 +1380,13 @@ pub const TypeGenerator = struct {
             try self.w.line("}};", .{});
 
             // Match discriminator value to variant
+            try self.w.line("return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {{", .{});
+            self.w.indent();
             for (variants.items) |v| {
-                try self.w.line("if (std.mem.eql(u8, disc_str, \"{s}\")) {{", .{v.disc_value});
-                self.w.indent();
-                try self.w.line("return .{{ .{s} = try std.json.parseFromValueLeaky({s}, allocator, source, options) }};", .{ v.field, v.zig_type });
-                self.w.dedent();
-                try self.w.line("}}", .{});
+                try self.w.line(".{s} => .{{ .{s} = try std.json.parseFromValueLeaky({s}, allocator, source, options) }},", .{ v.field, v.field, v.zig_type });
             }
-            try self.w.line("return error.UnexpectedToken;", .{});
+            self.w.dedent();
+            try self.w.line("}};", .{});
             self.w.dedent();
             try self.w.line("}}", .{});
 

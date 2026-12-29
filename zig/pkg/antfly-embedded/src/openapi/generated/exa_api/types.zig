@@ -274,6 +274,11 @@ pub const Entity = union(enum) {
     company_entity: CompanyEntity,
     person_entity: PersonEntity,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "company", .company_entity },
+        .{ "person", .person_entity },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -292,13 +297,10 @@ pub const Entity = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "company")) {
-            return .{ .company_entity = try std.json.parseFromSliceLeaky(CompanyEntity, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "person")) {
-            return .{ .person_entity = try std.json.parseFromSliceLeaky(PersonEntity, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .company_entity => .{ .company_entity = try std.json.parseFromSliceLeaky(CompanyEntity, allocator, input, options) },
+            .person_entity => .{ .person_entity = try std.json.parseFromSliceLeaky(PersonEntity, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -315,13 +317,10 @@ pub const Entity = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "company")) {
-            return .{ .company_entity = try std.json.parseFromValueLeaky(CompanyEntity, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "person")) {
-            return .{ .person_entity = try std.json.parseFromValueLeaky(PersonEntity, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .company_entity => .{ .company_entity = try std.json.parseFromValueLeaky(CompanyEntity, allocator, source, options) },
+            .person_entity => .{ .person_entity = try std.json.parseFromValueLeaky(PersonEntity, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -1391,7 +1390,7 @@ noinline fn openApiWriteFields(jw: *std.json.Stringify, record: [*]const u8, fie
     try jw.endObject();
 }
 
-fn openApiWriteObject(record: anytype, jw: anytype) !void {
+inline fn openApiWriteObject(record: anytype, jw: anytype) !void {
     const T = @TypeOf(record.*);
     const metadata = T.openApiFieldMetadata;
     if (@TypeOf(jw) == *std.json.Stringify) {

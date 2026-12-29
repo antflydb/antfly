@@ -63,6 +63,13 @@ pub const Annotation = union(enum) {
     container_file_citation_body: ContainerFileCitationBody,
     file_path: FilePath,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "FileCitationBody", .file_citation_body },
+        .{ "UrlCitationBody", .url_citation_body },
+        .{ "ContainerFileCitationBody", .container_file_citation_body },
+        .{ "FilePath", .file_path },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -81,19 +88,12 @@ pub const Annotation = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "FileCitationBody")) {
-            return .{ .file_citation_body = try std.json.parseFromSliceLeaky(FileCitationBody, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "UrlCitationBody")) {
-            return .{ .url_citation_body = try std.json.parseFromSliceLeaky(UrlCitationBody, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ContainerFileCitationBody")) {
-            return .{ .container_file_citation_body = try std.json.parseFromSliceLeaky(ContainerFileCitationBody, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FilePath")) {
-            return .{ .file_path = try std.json.parseFromSliceLeaky(FilePath, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .file_citation_body => .{ .file_citation_body = try std.json.parseFromSliceLeaky(FileCitationBody, allocator, input, options) },
+            .url_citation_body => .{ .url_citation_body = try std.json.parseFromSliceLeaky(UrlCitationBody, allocator, input, options) },
+            .container_file_citation_body => .{ .container_file_citation_body = try std.json.parseFromSliceLeaky(ContainerFileCitationBody, allocator, input, options) },
+            .file_path => .{ .file_path = try std.json.parseFromSliceLeaky(FilePath, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -110,19 +110,12 @@ pub const Annotation = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "FileCitationBody")) {
-            return .{ .file_citation_body = try std.json.parseFromValueLeaky(FileCitationBody, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "UrlCitationBody")) {
-            return .{ .url_citation_body = try std.json.parseFromValueLeaky(UrlCitationBody, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ContainerFileCitationBody")) {
-            return .{ .container_file_citation_body = try std.json.parseFromValueLeaky(ContainerFileCitationBody, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FilePath")) {
-            return .{ .file_path = try std.json.parseFromValueLeaky(FilePath, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .file_citation_body => .{ .file_citation_body = try std.json.parseFromValueLeaky(FileCitationBody, allocator, source, options) },
+            .url_citation_body => .{ .url_citation_body = try std.json.parseFromValueLeaky(UrlCitationBody, allocator, source, options) },
+            .container_file_citation_body => .{ .container_file_citation_body = try std.json.parseFromValueLeaky(ContainerFileCitationBody, allocator, source, options) },
+            .file_path => .{ .file_path = try std.json.parseFromValueLeaky(FilePath, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -142,6 +135,13 @@ pub const AnswerResource = union(enum) {
     answer_resource_score: AnswerResourceScore,
     answer_resource_refusal: AnswerResourceRefusal,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "predicate", .answer_resource_predicate },
+        .{ "choice", .answer_resource_choice },
+        .{ "score", .answer_resource_score },
+        .{ "refusal", .answer_resource_refusal },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -160,19 +160,12 @@ pub const AnswerResource = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "predicate")) {
-            return .{ .answer_resource_predicate = try std.json.parseFromSliceLeaky(AnswerResourcePredicate, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "choice")) {
-            return .{ .answer_resource_choice = try std.json.parseFromSliceLeaky(AnswerResourceChoice, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "score")) {
-            return .{ .answer_resource_score = try std.json.parseFromSliceLeaky(AnswerResourceScore, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "refusal")) {
-            return .{ .answer_resource_refusal = try std.json.parseFromSliceLeaky(AnswerResourceRefusal, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .answer_resource_predicate => .{ .answer_resource_predicate = try std.json.parseFromSliceLeaky(AnswerResourcePredicate, allocator, input, options) },
+            .answer_resource_choice => .{ .answer_resource_choice = try std.json.parseFromSliceLeaky(AnswerResourceChoice, allocator, input, options) },
+            .answer_resource_score => .{ .answer_resource_score = try std.json.parseFromSliceLeaky(AnswerResourceScore, allocator, input, options) },
+            .answer_resource_refusal => .{ .answer_resource_refusal = try std.json.parseFromSliceLeaky(AnswerResourceRefusal, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -189,19 +182,12 @@ pub const AnswerResource = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "predicate")) {
-            return .{ .answer_resource_predicate = try std.json.parseFromValueLeaky(AnswerResourcePredicate, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "choice")) {
-            return .{ .answer_resource_choice = try std.json.parseFromValueLeaky(AnswerResourceChoice, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "score")) {
-            return .{ .answer_resource_score = try std.json.parseFromValueLeaky(AnswerResourceScore, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "refusal")) {
-            return .{ .answer_resource_refusal = try std.json.parseFromValueLeaky(AnswerResourceRefusal, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .answer_resource_predicate => .{ .answer_resource_predicate = try std.json.parseFromValueLeaky(AnswerResourcePredicate, allocator, source, options) },
+            .answer_resource_choice => .{ .answer_resource_choice = try std.json.parseFromValueLeaky(AnswerResourceChoice, allocator, source, options) },
+            .answer_resource_score => .{ .answer_resource_score = try std.json.parseFromValueLeaky(AnswerResourceScore, allocator, source, options) },
+            .answer_resource_refusal => .{ .answer_resource_refusal = try std.json.parseFromValueLeaky(AnswerResourceRefusal, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -548,6 +534,12 @@ pub const ApplyPatchOperationParam = union(enum) {
     apply_patch_delete_file_operation_param: ApplyPatchDeleteFileOperationParam,
     apply_patch_update_file_operation_param: ApplyPatchUpdateFileOperationParam,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "ApplyPatchCreateFileOperationParam", .apply_patch_create_file_operation_param },
+        .{ "ApplyPatchDeleteFileOperationParam", .apply_patch_delete_file_operation_param },
+        .{ "ApplyPatchUpdateFileOperationParam", .apply_patch_update_file_operation_param },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -566,16 +558,11 @@ pub const ApplyPatchOperationParam = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "ApplyPatchCreateFileOperationParam")) {
-            return .{ .apply_patch_create_file_operation_param = try std.json.parseFromSliceLeaky(ApplyPatchCreateFileOperationParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchDeleteFileOperationParam")) {
-            return .{ .apply_patch_delete_file_operation_param = try std.json.parseFromSliceLeaky(ApplyPatchDeleteFileOperationParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchUpdateFileOperationParam")) {
-            return .{ .apply_patch_update_file_operation_param = try std.json.parseFromSliceLeaky(ApplyPatchUpdateFileOperationParam, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .apply_patch_create_file_operation_param => .{ .apply_patch_create_file_operation_param = try std.json.parseFromSliceLeaky(ApplyPatchCreateFileOperationParam, allocator, input, options) },
+            .apply_patch_delete_file_operation_param => .{ .apply_patch_delete_file_operation_param = try std.json.parseFromSliceLeaky(ApplyPatchDeleteFileOperationParam, allocator, input, options) },
+            .apply_patch_update_file_operation_param => .{ .apply_patch_update_file_operation_param = try std.json.parseFromSliceLeaky(ApplyPatchUpdateFileOperationParam, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -592,16 +579,11 @@ pub const ApplyPatchOperationParam = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "ApplyPatchCreateFileOperationParam")) {
-            return .{ .apply_patch_create_file_operation_param = try std.json.parseFromValueLeaky(ApplyPatchCreateFileOperationParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchDeleteFileOperationParam")) {
-            return .{ .apply_patch_delete_file_operation_param = try std.json.parseFromValueLeaky(ApplyPatchDeleteFileOperationParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchUpdateFileOperationParam")) {
-            return .{ .apply_patch_update_file_operation_param = try std.json.parseFromValueLeaky(ApplyPatchUpdateFileOperationParam, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .apply_patch_create_file_operation_param => .{ .apply_patch_create_file_operation_param = try std.json.parseFromValueLeaky(ApplyPatchCreateFileOperationParam, allocator, source, options) },
+            .apply_patch_delete_file_operation_param => .{ .apply_patch_delete_file_operation_param = try std.json.parseFromValueLeaky(ApplyPatchDeleteFileOperationParam, allocator, source, options) },
+            .apply_patch_update_file_operation_param => .{ .apply_patch_update_file_operation_param = try std.json.parseFromValueLeaky(ApplyPatchUpdateFileOperationParam, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -2345,6 +2327,11 @@ pub const ChatCompletionRequestAssistantMessageContentPart = union(enum) {
     chat_completion_request_message_content_part_text: ChatCompletionRequestMessageContentPartText,
     chat_completion_request_message_content_part_refusal: ChatCompletionRequestMessageContentPartRefusal,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "ChatCompletionRequestMessageContentPartText", .chat_completion_request_message_content_part_text },
+        .{ "ChatCompletionRequestMessageContentPartRefusal", .chat_completion_request_message_content_part_refusal },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -2363,13 +2350,10 @@ pub const ChatCompletionRequestAssistantMessageContentPart = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestMessageContentPartText")) {
-            return .{ .chat_completion_request_message_content_part_text = try std.json.parseFromSliceLeaky(ChatCompletionRequestMessageContentPartText, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestMessageContentPartRefusal")) {
-            return .{ .chat_completion_request_message_content_part_refusal = try std.json.parseFromSliceLeaky(ChatCompletionRequestMessageContentPartRefusal, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .chat_completion_request_message_content_part_text => .{ .chat_completion_request_message_content_part_text = try std.json.parseFromSliceLeaky(ChatCompletionRequestMessageContentPartText, allocator, input, options) },
+            .chat_completion_request_message_content_part_refusal => .{ .chat_completion_request_message_content_part_refusal = try std.json.parseFromSliceLeaky(ChatCompletionRequestMessageContentPartRefusal, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -2386,13 +2370,10 @@ pub const ChatCompletionRequestAssistantMessageContentPart = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestMessageContentPartText")) {
-            return .{ .chat_completion_request_message_content_part_text = try std.json.parseFromValueLeaky(ChatCompletionRequestMessageContentPartText, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestMessageContentPartRefusal")) {
-            return .{ .chat_completion_request_message_content_part_refusal = try std.json.parseFromValueLeaky(ChatCompletionRequestMessageContentPartRefusal, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .chat_completion_request_message_content_part_text => .{ .chat_completion_request_message_content_part_text = try std.json.parseFromValueLeaky(ChatCompletionRequestMessageContentPartText, allocator, source, options) },
+            .chat_completion_request_message_content_part_refusal => .{ .chat_completion_request_message_content_part_refusal = try std.json.parseFromValueLeaky(ChatCompletionRequestMessageContentPartRefusal, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -2448,6 +2429,15 @@ pub const ChatCompletionRequestMessage = union(enum) {
     chat_completion_request_tool_message: ChatCompletionRequestToolMessage,
     chat_completion_request_function_message: ChatCompletionRequestFunctionMessage,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "ChatCompletionRequestDeveloperMessage", .chat_completion_request_developer_message },
+        .{ "ChatCompletionRequestSystemMessage", .chat_completion_request_system_message },
+        .{ "ChatCompletionRequestUserMessage", .chat_completion_request_user_message },
+        .{ "ChatCompletionRequestAssistantMessage", .chat_completion_request_assistant_message },
+        .{ "ChatCompletionRequestToolMessage", .chat_completion_request_tool_message },
+        .{ "ChatCompletionRequestFunctionMessage", .chat_completion_request_function_message },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -2466,25 +2456,14 @@ pub const ChatCompletionRequestMessage = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestDeveloperMessage")) {
-            return .{ .chat_completion_request_developer_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestDeveloperMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestSystemMessage")) {
-            return .{ .chat_completion_request_system_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestSystemMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestUserMessage")) {
-            return .{ .chat_completion_request_user_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestUserMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestAssistantMessage")) {
-            return .{ .chat_completion_request_assistant_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestAssistantMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestToolMessage")) {
-            return .{ .chat_completion_request_tool_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestToolMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestFunctionMessage")) {
-            return .{ .chat_completion_request_function_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestFunctionMessage, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .chat_completion_request_developer_message => .{ .chat_completion_request_developer_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestDeveloperMessage, allocator, input, options) },
+            .chat_completion_request_system_message => .{ .chat_completion_request_system_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestSystemMessage, allocator, input, options) },
+            .chat_completion_request_user_message => .{ .chat_completion_request_user_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestUserMessage, allocator, input, options) },
+            .chat_completion_request_assistant_message => .{ .chat_completion_request_assistant_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestAssistantMessage, allocator, input, options) },
+            .chat_completion_request_tool_message => .{ .chat_completion_request_tool_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestToolMessage, allocator, input, options) },
+            .chat_completion_request_function_message => .{ .chat_completion_request_function_message = try std.json.parseFromSliceLeaky(ChatCompletionRequestFunctionMessage, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -2501,25 +2480,14 @@ pub const ChatCompletionRequestMessage = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestDeveloperMessage")) {
-            return .{ .chat_completion_request_developer_message = try std.json.parseFromValueLeaky(ChatCompletionRequestDeveloperMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestSystemMessage")) {
-            return .{ .chat_completion_request_system_message = try std.json.parseFromValueLeaky(ChatCompletionRequestSystemMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestUserMessage")) {
-            return .{ .chat_completion_request_user_message = try std.json.parseFromValueLeaky(ChatCompletionRequestUserMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestAssistantMessage")) {
-            return .{ .chat_completion_request_assistant_message = try std.json.parseFromValueLeaky(ChatCompletionRequestAssistantMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestToolMessage")) {
-            return .{ .chat_completion_request_tool_message = try std.json.parseFromValueLeaky(ChatCompletionRequestToolMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ChatCompletionRequestFunctionMessage")) {
-            return .{ .chat_completion_request_function_message = try std.json.parseFromValueLeaky(ChatCompletionRequestFunctionMessage, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .chat_completion_request_developer_message => .{ .chat_completion_request_developer_message = try std.json.parseFromValueLeaky(ChatCompletionRequestDeveloperMessage, allocator, source, options) },
+            .chat_completion_request_system_message => .{ .chat_completion_request_system_message = try std.json.parseFromValueLeaky(ChatCompletionRequestSystemMessage, allocator, source, options) },
+            .chat_completion_request_user_message => .{ .chat_completion_request_user_message = try std.json.parseFromValueLeaky(ChatCompletionRequestUserMessage, allocator, source, options) },
+            .chat_completion_request_assistant_message => .{ .chat_completion_request_assistant_message = try std.json.parseFromValueLeaky(ChatCompletionRequestAssistantMessage, allocator, source, options) },
+            .chat_completion_request_tool_message => .{ .chat_completion_request_tool_message = try std.json.parseFromValueLeaky(ChatCompletionRequestToolMessage, allocator, source, options) },
+            .chat_completion_request_function_message => .{ .chat_completion_request_function_message = try std.json.parseFromValueLeaky(ChatCompletionRequestFunctionMessage, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -3209,6 +3177,11 @@ pub const ChunkingStrategyRequestParam = union(enum) {
     auto_chunking_strategy_request_param: AutoChunkingStrategyRequestParam,
     static_chunking_strategy_request_param: StaticChunkingStrategyRequestParam,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "AutoChunkingStrategyRequestParam", .auto_chunking_strategy_request_param },
+        .{ "StaticChunkingStrategyRequestParam", .static_chunking_strategy_request_param },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -3227,13 +3200,10 @@ pub const ChunkingStrategyRequestParam = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "AutoChunkingStrategyRequestParam")) {
-            return .{ .auto_chunking_strategy_request_param = try std.json.parseFromSliceLeaky(AutoChunkingStrategyRequestParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "StaticChunkingStrategyRequestParam")) {
-            return .{ .static_chunking_strategy_request_param = try std.json.parseFromSliceLeaky(StaticChunkingStrategyRequestParam, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .auto_chunking_strategy_request_param => .{ .auto_chunking_strategy_request_param = try std.json.parseFromSliceLeaky(AutoChunkingStrategyRequestParam, allocator, input, options) },
+            .static_chunking_strategy_request_param => .{ .static_chunking_strategy_request_param = try std.json.parseFromSliceLeaky(StaticChunkingStrategyRequestParam, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -3250,13 +3220,10 @@ pub const ChunkingStrategyRequestParam = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "AutoChunkingStrategyRequestParam")) {
-            return .{ .auto_chunking_strategy_request_param = try std.json.parseFromValueLeaky(AutoChunkingStrategyRequestParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "StaticChunkingStrategyRequestParam")) {
-            return .{ .static_chunking_strategy_request_param = try std.json.parseFromValueLeaky(StaticChunkingStrategyRequestParam, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .auto_chunking_strategy_request_param => .{ .auto_chunking_strategy_request_param = try std.json.parseFromValueLeaky(AutoChunkingStrategyRequestParam, allocator, source, options) },
+            .static_chunking_strategy_request_param => .{ .static_chunking_strategy_request_param = try std.json.parseFromValueLeaky(StaticChunkingStrategyRequestParam, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -3649,6 +3616,18 @@ pub const ComputerAction = union(enum) {
     type_param: TypeParam,
     wait_param: WaitParam,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "ClickParam", .click_param },
+        .{ "DoubleClickAction", .double_click_action },
+        .{ "DragParam", .drag_param },
+        .{ "KeyPressAction", .key_press_action },
+        .{ "MoveParam", .move_param },
+        .{ "ScreenshotParam", .screenshot_param },
+        .{ "ScrollParam", .scroll_param },
+        .{ "TypeParam", .type_param },
+        .{ "WaitParam", .wait_param },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -3667,34 +3646,17 @@ pub const ComputerAction = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "ClickParam")) {
-            return .{ .click_param = try std.json.parseFromSliceLeaky(ClickParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "DoubleClickAction")) {
-            return .{ .double_click_action = try std.json.parseFromSliceLeaky(DoubleClickAction, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "DragParam")) {
-            return .{ .drag_param = try std.json.parseFromSliceLeaky(DragParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "KeyPressAction")) {
-            return .{ .key_press_action = try std.json.parseFromSliceLeaky(KeyPressAction, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MoveParam")) {
-            return .{ .move_param = try std.json.parseFromSliceLeaky(MoveParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ScreenshotParam")) {
-            return .{ .screenshot_param = try std.json.parseFromSliceLeaky(ScreenshotParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ScrollParam")) {
-            return .{ .scroll_param = try std.json.parseFromSliceLeaky(ScrollParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "TypeParam")) {
-            return .{ .type_param = try std.json.parseFromSliceLeaky(TypeParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WaitParam")) {
-            return .{ .wait_param = try std.json.parseFromSliceLeaky(WaitParam, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .click_param => .{ .click_param = try std.json.parseFromSliceLeaky(ClickParam, allocator, input, options) },
+            .double_click_action => .{ .double_click_action = try std.json.parseFromSliceLeaky(DoubleClickAction, allocator, input, options) },
+            .drag_param => .{ .drag_param = try std.json.parseFromSliceLeaky(DragParam, allocator, input, options) },
+            .key_press_action => .{ .key_press_action = try std.json.parseFromSliceLeaky(KeyPressAction, allocator, input, options) },
+            .move_param => .{ .move_param = try std.json.parseFromSliceLeaky(MoveParam, allocator, input, options) },
+            .screenshot_param => .{ .screenshot_param = try std.json.parseFromSliceLeaky(ScreenshotParam, allocator, input, options) },
+            .scroll_param => .{ .scroll_param = try std.json.parseFromSliceLeaky(ScrollParam, allocator, input, options) },
+            .type_param => .{ .type_param = try std.json.parseFromSliceLeaky(TypeParam, allocator, input, options) },
+            .wait_param => .{ .wait_param = try std.json.parseFromSliceLeaky(WaitParam, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -3711,34 +3673,17 @@ pub const ComputerAction = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "ClickParam")) {
-            return .{ .click_param = try std.json.parseFromValueLeaky(ClickParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "DoubleClickAction")) {
-            return .{ .double_click_action = try std.json.parseFromValueLeaky(DoubleClickAction, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "DragParam")) {
-            return .{ .drag_param = try std.json.parseFromValueLeaky(DragParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "KeyPressAction")) {
-            return .{ .key_press_action = try std.json.parseFromValueLeaky(KeyPressAction, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MoveParam")) {
-            return .{ .move_param = try std.json.parseFromValueLeaky(MoveParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ScreenshotParam")) {
-            return .{ .screenshot_param = try std.json.parseFromValueLeaky(ScreenshotParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ScrollParam")) {
-            return .{ .scroll_param = try std.json.parseFromValueLeaky(ScrollParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "TypeParam")) {
-            return .{ .type_param = try std.json.parseFromValueLeaky(TypeParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WaitParam")) {
-            return .{ .wait_param = try std.json.parseFromValueLeaky(WaitParam, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .click_param => .{ .click_param = try std.json.parseFromValueLeaky(ClickParam, allocator, source, options) },
+            .double_click_action => .{ .double_click_action = try std.json.parseFromValueLeaky(DoubleClickAction, allocator, source, options) },
+            .drag_param => .{ .drag_param = try std.json.parseFromValueLeaky(DragParam, allocator, source, options) },
+            .key_press_action => .{ .key_press_action = try std.json.parseFromValueLeaky(KeyPressAction, allocator, source, options) },
+            .move_param => .{ .move_param = try std.json.parseFromValueLeaky(MoveParam, allocator, source, options) },
+            .screenshot_param => .{ .screenshot_param = try std.json.parseFromValueLeaky(ScreenshotParam, allocator, source, options) },
+            .scroll_param => .{ .scroll_param = try std.json.parseFromValueLeaky(ScrollParam, allocator, source, options) },
+            .type_param => .{ .type_param = try std.json.parseFromValueLeaky(TypeParam, allocator, source, options) },
+            .wait_param => .{ .wait_param = try std.json.parseFromValueLeaky(WaitParam, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -4489,6 +4434,34 @@ pub const ConversationItem = union(enum) {
     custom_tool_call: CustomToolCall,
     custom_tool_call_output: CustomToolCallOutput,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "Message", .message },
+        .{ "FunctionToolCallResource", .function_tool_call_resource },
+        .{ "FunctionToolCallOutputResource", .function_tool_call_output_resource },
+        .{ "FileSearchToolCall", .file_search_tool_call },
+        .{ "WebSearchToolCall", .web_search_tool_call },
+        .{ "ImageGenToolCall", .image_gen_tool_call },
+        .{ "ComputerToolCall", .computer_tool_call },
+        .{ "ComputerToolCallOutputResource", .computer_tool_call_output_resource },
+        .{ "ToolSearchCall", .tool_search_call },
+        .{ "ToolSearchOutput", .tool_search_output },
+        .{ "ReasoningItem", .reasoning_item },
+        .{ "CompactionBody", .compaction_body },
+        .{ "CodeInterpreterToolCall", .code_interpreter_tool_call },
+        .{ "LocalShellToolCall", .local_shell_tool_call },
+        .{ "LocalShellToolCallOutput", .local_shell_tool_call_output },
+        .{ "FunctionShellCall", .function_shell_call },
+        .{ "FunctionShellCallOutput", .function_shell_call_output },
+        .{ "ApplyPatchToolCall", .apply_patch_tool_call },
+        .{ "ApplyPatchToolCallOutput", .apply_patch_tool_call_output },
+        .{ "MCPListTools", .mcp_list_tools },
+        .{ "MCPApprovalRequest", .mcp_approval_request },
+        .{ "MCPApprovalResponseResource", .mcp_approval_response_resource },
+        .{ "MCPToolCall", .mcp_tool_call },
+        .{ "CustomToolCall", .custom_tool_call },
+        .{ "CustomToolCallOutput", .custom_tool_call_output },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -4507,82 +4480,33 @@ pub const ConversationItem = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "Message")) {
-            return .{ .message = try std.json.parseFromSliceLeaky(Message, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallResource")) {
-            return .{ .function_tool_call_resource = try std.json.parseFromSliceLeaky(FunctionToolCallResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutputResource")) {
-            return .{ .function_tool_call_output_resource = try std.json.parseFromSliceLeaky(FunctionToolCallOutputResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutput")) {
-            return .{ .custom_tool_call_output = try std.json.parseFromSliceLeaky(CustomToolCallOutput, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .message => .{ .message = try std.json.parseFromSliceLeaky(Message, allocator, input, options) },
+            .function_tool_call_resource => .{ .function_tool_call_resource = try std.json.parseFromSliceLeaky(FunctionToolCallResource, allocator, input, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try std.json.parseFromSliceLeaky(FunctionToolCallOutputResource, allocator, input, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) },
+            .tool_search_call => .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) },
+            .tool_search_output => .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) },
+            .compaction_body => .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) },
+            .function_shell_call => .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) },
+            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try std.json.parseFromSliceLeaky(CustomToolCallOutput, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -4599,82 +4523,33 @@ pub const ConversationItem = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "Message")) {
-            return .{ .message = try std.json.parseFromValueLeaky(Message, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallResource")) {
-            return .{ .function_tool_call_resource = try std.json.parseFromValueLeaky(FunctionToolCallResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutputResource")) {
-            return .{ .function_tool_call_output_resource = try std.json.parseFromValueLeaky(FunctionToolCallOutputResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutput")) {
-            return .{ .custom_tool_call_output = try std.json.parseFromValueLeaky(CustomToolCallOutput, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .message => .{ .message = try std.json.parseFromValueLeaky(Message, allocator, source, options) },
+            .function_tool_call_resource => .{ .function_tool_call_resource = try std.json.parseFromValueLeaky(FunctionToolCallResource, allocator, source, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try std.json.parseFromValueLeaky(FunctionToolCallOutputResource, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) },
+            .tool_search_call => .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) },
+            .tool_search_output => .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) },
+            .compaction_body => .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call => .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) },
+            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try std.json.parseFromValueLeaky(CustomToolCallOutput, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -9802,6 +9677,12 @@ pub const FunctionAndCustomToolCallOutput = union(enum) {
     input_image_content: InputImageContent,
     input_file_content: InputFileContent,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "InputTextContent", .input_text_content },
+        .{ "InputImageContent", .input_image_content },
+        .{ "InputFileContent", .input_file_content },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -9820,16 +9701,11 @@ pub const FunctionAndCustomToolCallOutput = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "InputTextContent")) {
-            return .{ .input_text_content = try std.json.parseFromSliceLeaky(InputTextContent, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputImageContent")) {
-            return .{ .input_image_content = try std.json.parseFromSliceLeaky(InputImageContent, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputFileContent")) {
-            return .{ .input_file_content = try std.json.parseFromSliceLeaky(InputFileContent, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_text_content => .{ .input_text_content = try std.json.parseFromSliceLeaky(InputTextContent, allocator, input, options) },
+            .input_image_content => .{ .input_image_content = try std.json.parseFromSliceLeaky(InputImageContent, allocator, input, options) },
+            .input_file_content => .{ .input_file_content = try std.json.parseFromSliceLeaky(InputFileContent, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -9846,16 +9722,11 @@ pub const FunctionAndCustomToolCallOutput = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "InputTextContent")) {
-            return .{ .input_text_content = try std.json.parseFromValueLeaky(InputTextContent, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputImageContent")) {
-            return .{ .input_image_content = try std.json.parseFromValueLeaky(InputImageContent, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputFileContent")) {
-            return .{ .input_file_content = try std.json.parseFromValueLeaky(InputFileContent, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_text_content => .{ .input_text_content = try std.json.parseFromValueLeaky(InputTextContent, allocator, source, options) },
+            .input_image_content => .{ .input_image_content = try std.json.parseFromValueLeaky(InputImageContent, allocator, source, options) },
+            .input_file_content => .{ .input_file_content = try std.json.parseFromValueLeaky(InputFileContent, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -10308,6 +10179,11 @@ pub const FunctionShellCallOutputOutcomeParam = union(enum) {
     function_shell_call_output_timeout_outcome_param: FunctionShellCallOutputTimeoutOutcomeParam,
     function_shell_call_output_exit_outcome_param: FunctionShellCallOutputExitOutcomeParam,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "FunctionShellCallOutputTimeoutOutcomeParam", .function_shell_call_output_timeout_outcome_param },
+        .{ "FunctionShellCallOutputExitOutcomeParam", .function_shell_call_output_exit_outcome_param },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -10326,13 +10202,10 @@ pub const FunctionShellCallOutputOutcomeParam = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutputTimeoutOutcomeParam")) {
-            return .{ .function_shell_call_output_timeout_outcome_param = try std.json.parseFromSliceLeaky(FunctionShellCallOutputTimeoutOutcomeParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutputExitOutcomeParam")) {
-            return .{ .function_shell_call_output_exit_outcome_param = try std.json.parseFromSliceLeaky(FunctionShellCallOutputExitOutcomeParam, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .function_shell_call_output_timeout_outcome_param => .{ .function_shell_call_output_timeout_outcome_param = try std.json.parseFromSliceLeaky(FunctionShellCallOutputTimeoutOutcomeParam, allocator, input, options) },
+            .function_shell_call_output_exit_outcome_param => .{ .function_shell_call_output_exit_outcome_param = try std.json.parseFromSliceLeaky(FunctionShellCallOutputExitOutcomeParam, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -10349,13 +10222,10 @@ pub const FunctionShellCallOutputOutcomeParam = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutputTimeoutOutcomeParam")) {
-            return .{ .function_shell_call_output_timeout_outcome_param = try std.json.parseFromValueLeaky(FunctionShellCallOutputTimeoutOutcomeParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutputExitOutcomeParam")) {
-            return .{ .function_shell_call_output_exit_outcome_param = try std.json.parseFromValueLeaky(FunctionShellCallOutputExitOutcomeParam, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .function_shell_call_output_timeout_outcome_param => .{ .function_shell_call_output_timeout_outcome_param = try std.json.parseFromValueLeaky(FunctionShellCallOutputTimeoutOutcomeParam, allocator, source, options) },
+            .function_shell_call_output_exit_outcome_param => .{ .function_shell_call_output_exit_outcome_param = try std.json.parseFromValueLeaky(FunctionShellCallOutputExitOutcomeParam, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -11484,6 +11354,12 @@ pub const InputContent = union(enum) {
     input_image_content: InputImageContent,
     input_file_content: InputFileContent,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "InputTextContent", .input_text_content },
+        .{ "InputImageContent", .input_image_content },
+        .{ "InputFileContent", .input_file_content },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -11502,16 +11378,11 @@ pub const InputContent = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "InputTextContent")) {
-            return .{ .input_text_content = try std.json.parseFromSliceLeaky(InputTextContent, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputImageContent")) {
-            return .{ .input_image_content = try std.json.parseFromSliceLeaky(InputImageContent, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputFileContent")) {
-            return .{ .input_file_content = try std.json.parseFromSliceLeaky(InputFileContent, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_text_content => .{ .input_text_content = try std.json.parseFromSliceLeaky(InputTextContent, allocator, input, options) },
+            .input_image_content => .{ .input_image_content = try std.json.parseFromSliceLeaky(InputImageContent, allocator, input, options) },
+            .input_file_content => .{ .input_file_content = try std.json.parseFromSliceLeaky(InputFileContent, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -11528,16 +11399,11 @@ pub const InputContent = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "InputTextContent")) {
-            return .{ .input_text_content = try std.json.parseFromValueLeaky(InputTextContent, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputImageContent")) {
-            return .{ .input_image_content = try std.json.parseFromValueLeaky(InputImageContent, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "InputFileContent")) {
-            return .{ .input_file_content = try std.json.parseFromValueLeaky(InputFileContent, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_text_content => .{ .input_text_content = try std.json.parseFromValueLeaky(InputTextContent, allocator, source, options) },
+            .input_image_content => .{ .input_image_content = try std.json.parseFromValueLeaky(InputImageContent, allocator, source, options) },
+            .input_file_content => .{ .input_file_content = try std.json.parseFromValueLeaky(InputFileContent, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -11708,6 +11574,12 @@ pub const InputItem = union(enum) {
     item: Item,
     item_reference_param: ItemReferenceParam,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "EasyInputMessage", .easy_input_message },
+        .{ "Item", .item },
+        .{ "ItemReferenceParam", .item_reference_param },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -11726,16 +11598,11 @@ pub const InputItem = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "EasyInputMessage")) {
-            return .{ .easy_input_message = try std.json.parseFromSliceLeaky(EasyInputMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "Item")) {
-            return .{ .item = try std.json.parseFromSliceLeaky(Item, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ItemReferenceParam")) {
-            return .{ .item_reference_param = try std.json.parseFromSliceLeaky(ItemReferenceParam, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .easy_input_message => .{ .easy_input_message = try std.json.parseFromSliceLeaky(EasyInputMessage, allocator, input, options) },
+            .item => .{ .item = try std.json.parseFromSliceLeaky(Item, allocator, input, options) },
+            .item_reference_param => .{ .item_reference_param = try std.json.parseFromSliceLeaky(ItemReferenceParam, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -11752,16 +11619,11 @@ pub const InputItem = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "EasyInputMessage")) {
-            return .{ .easy_input_message = try std.json.parseFromValueLeaky(EasyInputMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "Item")) {
-            return .{ .item = try std.json.parseFromValueLeaky(Item, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ItemReferenceParam")) {
-            return .{ .item_reference_param = try std.json.parseFromValueLeaky(ItemReferenceParam, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .easy_input_message => .{ .easy_input_message = try std.json.parseFromValueLeaky(EasyInputMessage, allocator, source, options) },
+            .item => .{ .item = try std.json.parseFromValueLeaky(Item, allocator, source, options) },
+            .item_reference_param => .{ .item_reference_param = try std.json.parseFromValueLeaky(ItemReferenceParam, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -12029,6 +11891,35 @@ pub const Item = union(enum) {
     custom_tool_call_output: CustomToolCallOutput,
     custom_tool_call: CustomToolCall,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "InputMessage", .input_message },
+        .{ "OutputMessage", .output_message },
+        .{ "FileSearchToolCall", .file_search_tool_call },
+        .{ "ComputerToolCall", .computer_tool_call },
+        .{ "ComputerCallOutputItemParam", .computer_call_output_item_param },
+        .{ "WebSearchToolCall", .web_search_tool_call },
+        .{ "FunctionToolCall", .function_tool_call },
+        .{ "FunctionCallOutputItemParam", .function_call_output_item_param },
+        .{ "ToolSearchCallItemParam", .tool_search_call_item_param },
+        .{ "ToolSearchOutputItemParam", .tool_search_output_item_param },
+        .{ "ReasoningItem", .reasoning_item },
+        .{ "CompactionSummaryItemParam", .compaction_summary_item_param },
+        .{ "ImageGenToolCall", .image_gen_tool_call },
+        .{ "CodeInterpreterToolCall", .code_interpreter_tool_call },
+        .{ "LocalShellToolCall", .local_shell_tool_call },
+        .{ "LocalShellToolCallOutput", .local_shell_tool_call_output },
+        .{ "FunctionShellCallItemParam", .function_shell_call_item_param },
+        .{ "FunctionShellCallOutputItemParam", .function_shell_call_output_item_param },
+        .{ "ApplyPatchToolCallItemParam", .apply_patch_tool_call_item_param },
+        .{ "ApplyPatchToolCallOutputItemParam", .apply_patch_tool_call_output_item_param },
+        .{ "MCPListTools", .mcp_list_tools },
+        .{ "MCPApprovalRequest", .mcp_approval_request },
+        .{ "MCPApprovalResponse", .mcp_approval_response },
+        .{ "MCPToolCall", .mcp_tool_call },
+        .{ "CustomToolCallOutput", .custom_tool_call_output },
+        .{ "CustomToolCall", .custom_tool_call },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -12047,85 +11938,34 @@ pub const Item = union(enum) {
                 return .{ .input_message = try std.json.parseFromSliceLeaky(InputMessage, allocator, input, options) };
             },
         };
-        if (std.mem.eql(u8, disc_str, "InputMessage")) {
-            return .{ .input_message = try std.json.parseFromSliceLeaky(InputMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "OutputMessage")) {
-            return .{ .output_message = try std.json.parseFromSliceLeaky(OutputMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerCallOutputItemParam")) {
-            return .{ .computer_call_output_item_param = try std.json.parseFromSliceLeaky(ComputerCallOutputItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCall")) {
-            return .{ .function_tool_call = try std.json.parseFromSliceLeaky(FunctionToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionCallOutputItemParam")) {
-            return .{ .function_call_output_item_param = try std.json.parseFromSliceLeaky(FunctionCallOutputItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCallItemParam")) {
-            return .{ .tool_search_call_item_param = try std.json.parseFromSliceLeaky(ToolSearchCallItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutputItemParam")) {
-            return .{ .tool_search_output_item_param = try std.json.parseFromSliceLeaky(ToolSearchOutputItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionSummaryItemParam")) {
-            return .{ .compaction_summary_item_param = try std.json.parseFromSliceLeaky(CompactionSummaryItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallItemParam")) {
-            return .{ .function_shell_call_item_param = try std.json.parseFromSliceLeaky(FunctionShellCallItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutputItemParam")) {
-            return .{ .function_shell_call_output_item_param = try std.json.parseFromSliceLeaky(FunctionShellCallOutputItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallItemParam")) {
-            return .{ .apply_patch_tool_call_item_param = try std.json.parseFromSliceLeaky(ApplyPatchToolCallItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutputItemParam")) {
-            return .{ .apply_patch_tool_call_output_item_param = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutputItemParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponse")) {
-            return .{ .mcp_approval_response = try std.json.parseFromSliceLeaky(MCPApprovalResponse, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutput")) {
-            return .{ .custom_tool_call_output = try std.json.parseFromSliceLeaky(CustomToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_message => .{ .input_message = try std.json.parseFromSliceLeaky(InputMessage, allocator, input, options) },
+            .output_message => .{ .output_message = try std.json.parseFromSliceLeaky(OutputMessage, allocator, input, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) },
+            .computer_call_output_item_param => .{ .computer_call_output_item_param = try std.json.parseFromSliceLeaky(ComputerCallOutputItemParam, allocator, input, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) },
+            .function_tool_call => .{ .function_tool_call = try std.json.parseFromSliceLeaky(FunctionToolCall, allocator, input, options) },
+            .function_call_output_item_param => .{ .function_call_output_item_param = try std.json.parseFromSliceLeaky(FunctionCallOutputItemParam, allocator, input, options) },
+            .tool_search_call_item_param => .{ .tool_search_call_item_param = try std.json.parseFromSliceLeaky(ToolSearchCallItemParam, allocator, input, options) },
+            .tool_search_output_item_param => .{ .tool_search_output_item_param = try std.json.parseFromSliceLeaky(ToolSearchOutputItemParam, allocator, input, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) },
+            .compaction_summary_item_param => .{ .compaction_summary_item_param = try std.json.parseFromSliceLeaky(CompactionSummaryItemParam, allocator, input, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) },
+            .function_shell_call_item_param => .{ .function_shell_call_item_param = try std.json.parseFromSliceLeaky(FunctionShellCallItemParam, allocator, input, options) },
+            .function_shell_call_output_item_param => .{ .function_shell_call_output_item_param = try std.json.parseFromSliceLeaky(FunctionShellCallOutputItemParam, allocator, input, options) },
+            .apply_patch_tool_call_item_param => .{ .apply_patch_tool_call_item_param = try std.json.parseFromSliceLeaky(ApplyPatchToolCallItemParam, allocator, input, options) },
+            .apply_patch_tool_call_output_item_param => .{ .apply_patch_tool_call_output_item_param = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutputItemParam, allocator, input, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) },
+            .mcp_approval_response => .{ .mcp_approval_response = try std.json.parseFromSliceLeaky(MCPApprovalResponse, allocator, input, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try std.json.parseFromSliceLeaky(CustomToolCallOutput, allocator, input, options) },
+            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -12142,85 +11982,34 @@ pub const Item = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "InputMessage")) {
-            return .{ .input_message = try std.json.parseFromValueLeaky(InputMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "OutputMessage")) {
-            return .{ .output_message = try std.json.parseFromValueLeaky(OutputMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerCallOutputItemParam")) {
-            return .{ .computer_call_output_item_param = try std.json.parseFromValueLeaky(ComputerCallOutputItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCall")) {
-            return .{ .function_tool_call = try std.json.parseFromValueLeaky(FunctionToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionCallOutputItemParam")) {
-            return .{ .function_call_output_item_param = try std.json.parseFromValueLeaky(FunctionCallOutputItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCallItemParam")) {
-            return .{ .tool_search_call_item_param = try std.json.parseFromValueLeaky(ToolSearchCallItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutputItemParam")) {
-            return .{ .tool_search_output_item_param = try std.json.parseFromValueLeaky(ToolSearchOutputItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionSummaryItemParam")) {
-            return .{ .compaction_summary_item_param = try std.json.parseFromValueLeaky(CompactionSummaryItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallItemParam")) {
-            return .{ .function_shell_call_item_param = try std.json.parseFromValueLeaky(FunctionShellCallItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutputItemParam")) {
-            return .{ .function_shell_call_output_item_param = try std.json.parseFromValueLeaky(FunctionShellCallOutputItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallItemParam")) {
-            return .{ .apply_patch_tool_call_item_param = try std.json.parseFromValueLeaky(ApplyPatchToolCallItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutputItemParam")) {
-            return .{ .apply_patch_tool_call_output_item_param = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutputItemParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponse")) {
-            return .{ .mcp_approval_response = try std.json.parseFromValueLeaky(MCPApprovalResponse, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutput")) {
-            return .{ .custom_tool_call_output = try std.json.parseFromValueLeaky(CustomToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_message => .{ .input_message = try std.json.parseFromValueLeaky(InputMessage, allocator, source, options) },
+            .output_message => .{ .output_message = try std.json.parseFromValueLeaky(OutputMessage, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) },
+            .computer_call_output_item_param => .{ .computer_call_output_item_param = try std.json.parseFromValueLeaky(ComputerCallOutputItemParam, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) },
+            .function_tool_call => .{ .function_tool_call = try std.json.parseFromValueLeaky(FunctionToolCall, allocator, source, options) },
+            .function_call_output_item_param => .{ .function_call_output_item_param = try std.json.parseFromValueLeaky(FunctionCallOutputItemParam, allocator, source, options) },
+            .tool_search_call_item_param => .{ .tool_search_call_item_param = try std.json.parseFromValueLeaky(ToolSearchCallItemParam, allocator, source, options) },
+            .tool_search_output_item_param => .{ .tool_search_output_item_param = try std.json.parseFromValueLeaky(ToolSearchOutputItemParam, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) },
+            .compaction_summary_item_param => .{ .compaction_summary_item_param = try std.json.parseFromValueLeaky(CompactionSummaryItemParam, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call_item_param => .{ .function_shell_call_item_param = try std.json.parseFromValueLeaky(FunctionShellCallItemParam, allocator, source, options) },
+            .function_shell_call_output_item_param => .{ .function_shell_call_output_item_param = try std.json.parseFromValueLeaky(FunctionShellCallOutputItemParam, allocator, source, options) },
+            .apply_patch_tool_call_item_param => .{ .apply_patch_tool_call_item_param = try std.json.parseFromValueLeaky(ApplyPatchToolCallItemParam, allocator, source, options) },
+            .apply_patch_tool_call_output_item_param => .{ .apply_patch_tool_call_output_item_param = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutputItemParam, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response => .{ .mcp_approval_response = try std.json.parseFromValueLeaky(MCPApprovalResponse, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try std.json.parseFromValueLeaky(CustomToolCallOutput, allocator, source, options) },
+            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -12283,6 +12072,34 @@ pub const ItemField = union(enum) {
     custom_tool_call: CustomToolCall,
     custom_tool_call_output: CustomToolCallOutput,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "Message", .message },
+        .{ "FunctionToolCall", .function_tool_call },
+        .{ "ToolSearchCall", .tool_search_call },
+        .{ "ToolSearchOutput", .tool_search_output },
+        .{ "FunctionToolCallOutput", .function_tool_call_output },
+        .{ "FileSearchToolCall", .file_search_tool_call },
+        .{ "WebSearchToolCall", .web_search_tool_call },
+        .{ "ImageGenToolCall", .image_gen_tool_call },
+        .{ "ComputerToolCall", .computer_tool_call },
+        .{ "ComputerToolCallOutputResource", .computer_tool_call_output_resource },
+        .{ "ReasoningItem", .reasoning_item },
+        .{ "CompactionBody", .compaction_body },
+        .{ "CodeInterpreterToolCall", .code_interpreter_tool_call },
+        .{ "LocalShellToolCall", .local_shell_tool_call },
+        .{ "LocalShellToolCallOutput", .local_shell_tool_call_output },
+        .{ "FunctionShellCall", .function_shell_call },
+        .{ "FunctionShellCallOutput", .function_shell_call_output },
+        .{ "ApplyPatchToolCall", .apply_patch_tool_call },
+        .{ "ApplyPatchToolCallOutput", .apply_patch_tool_call_output },
+        .{ "MCPListTools", .mcp_list_tools },
+        .{ "MCPApprovalRequest", .mcp_approval_request },
+        .{ "MCPApprovalResponseResource", .mcp_approval_response_resource },
+        .{ "MCPToolCall", .mcp_tool_call },
+        .{ "CustomToolCall", .custom_tool_call },
+        .{ "CustomToolCallOutput", .custom_tool_call_output },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -12301,82 +12118,33 @@ pub const ItemField = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "Message")) {
-            return .{ .message = try std.json.parseFromSliceLeaky(Message, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCall")) {
-            return .{ .function_tool_call = try std.json.parseFromSliceLeaky(FunctionToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutput")) {
-            return .{ .function_tool_call_output = try std.json.parseFromSliceLeaky(FunctionToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutput")) {
-            return .{ .custom_tool_call_output = try std.json.parseFromSliceLeaky(CustomToolCallOutput, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .message => .{ .message = try std.json.parseFromSliceLeaky(Message, allocator, input, options) },
+            .function_tool_call => .{ .function_tool_call = try std.json.parseFromSliceLeaky(FunctionToolCall, allocator, input, options) },
+            .tool_search_call => .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) },
+            .tool_search_output => .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) },
+            .function_tool_call_output => .{ .function_tool_call_output = try std.json.parseFromSliceLeaky(FunctionToolCallOutput, allocator, input, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) },
+            .compaction_body => .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) },
+            .function_shell_call => .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) },
+            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try std.json.parseFromSliceLeaky(CustomToolCallOutput, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -12393,82 +12161,33 @@ pub const ItemField = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "Message")) {
-            return .{ .message = try std.json.parseFromValueLeaky(Message, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCall")) {
-            return .{ .function_tool_call = try std.json.parseFromValueLeaky(FunctionToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutput")) {
-            return .{ .function_tool_call_output = try std.json.parseFromValueLeaky(FunctionToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutput")) {
-            return .{ .custom_tool_call_output = try std.json.parseFromValueLeaky(CustomToolCallOutput, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .message => .{ .message = try std.json.parseFromValueLeaky(Message, allocator, source, options) },
+            .function_tool_call => .{ .function_tool_call = try std.json.parseFromValueLeaky(FunctionToolCall, allocator, source, options) },
+            .tool_search_call => .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) },
+            .tool_search_output => .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) },
+            .function_tool_call_output => .{ .function_tool_call_output = try std.json.parseFromValueLeaky(FunctionToolCallOutput, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) },
+            .compaction_body => .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call => .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) },
+            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try std.json.parseFromValueLeaky(CustomToolCallOutput, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -12563,6 +12282,35 @@ pub const ItemResource = union(enum) {
     custom_tool_call_resource: CustomToolCallResource,
     custom_tool_call_output_resource: CustomToolCallOutputResource,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "InputMessageResource", .input_message_resource },
+        .{ "OutputMessage", .output_message },
+        .{ "FileSearchToolCall", .file_search_tool_call },
+        .{ "ComputerToolCall", .computer_tool_call },
+        .{ "ComputerToolCallOutputResource", .computer_tool_call_output_resource },
+        .{ "WebSearchToolCall", .web_search_tool_call },
+        .{ "FunctionToolCallResource", .function_tool_call_resource },
+        .{ "FunctionToolCallOutputResource", .function_tool_call_output_resource },
+        .{ "ToolSearchCall", .tool_search_call },
+        .{ "ToolSearchOutput", .tool_search_output },
+        .{ "ReasoningItem", .reasoning_item },
+        .{ "CompactionBody", .compaction_body },
+        .{ "ImageGenToolCall", .image_gen_tool_call },
+        .{ "CodeInterpreterToolCall", .code_interpreter_tool_call },
+        .{ "LocalShellToolCall", .local_shell_tool_call },
+        .{ "LocalShellToolCallOutput", .local_shell_tool_call_output },
+        .{ "FunctionShellCall", .function_shell_call },
+        .{ "FunctionShellCallOutput", .function_shell_call_output },
+        .{ "ApplyPatchToolCall", .apply_patch_tool_call },
+        .{ "ApplyPatchToolCallOutput", .apply_patch_tool_call_output },
+        .{ "MCPListTools", .mcp_list_tools },
+        .{ "MCPApprovalRequest", .mcp_approval_request },
+        .{ "MCPApprovalResponseResource", .mcp_approval_response_resource },
+        .{ "MCPToolCall", .mcp_tool_call },
+        .{ "CustomToolCallResource", .custom_tool_call_resource },
+        .{ "CustomToolCallOutputResource", .custom_tool_call_output_resource },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -12581,85 +12329,34 @@ pub const ItemResource = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "InputMessageResource")) {
-            return .{ .input_message_resource = try std.json.parseFromSliceLeaky(InputMessageResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "OutputMessage")) {
-            return .{ .output_message = try std.json.parseFromSliceLeaky(OutputMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallResource")) {
-            return .{ .function_tool_call_resource = try std.json.parseFromSliceLeaky(FunctionToolCallResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutputResource")) {
-            return .{ .function_tool_call_output_resource = try std.json.parseFromSliceLeaky(FunctionToolCallOutputResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallResource")) {
-            return .{ .custom_tool_call_resource = try std.json.parseFromSliceLeaky(CustomToolCallResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutputResource")) {
-            return .{ .custom_tool_call_output_resource = try std.json.parseFromSliceLeaky(CustomToolCallOutputResource, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_message_resource => .{ .input_message_resource = try std.json.parseFromSliceLeaky(InputMessageResource, allocator, input, options) },
+            .output_message => .{ .output_message = try std.json.parseFromSliceLeaky(OutputMessage, allocator, input, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) },
+            .function_tool_call_resource => .{ .function_tool_call_resource = try std.json.parseFromSliceLeaky(FunctionToolCallResource, allocator, input, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try std.json.parseFromSliceLeaky(FunctionToolCallOutputResource, allocator, input, options) },
+            .tool_search_call => .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) },
+            .tool_search_output => .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) },
+            .compaction_body => .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) },
+            .function_shell_call => .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) },
+            .custom_tool_call_resource => .{ .custom_tool_call_resource = try std.json.parseFromSliceLeaky(CustomToolCallResource, allocator, input, options) },
+            .custom_tool_call_output_resource => .{ .custom_tool_call_output_resource = try std.json.parseFromSliceLeaky(CustomToolCallOutputResource, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -12676,85 +12373,34 @@ pub const ItemResource = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "InputMessageResource")) {
-            return .{ .input_message_resource = try std.json.parseFromValueLeaky(InputMessageResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "OutputMessage")) {
-            return .{ .output_message = try std.json.parseFromValueLeaky(OutputMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallResource")) {
-            return .{ .function_tool_call_resource = try std.json.parseFromValueLeaky(FunctionToolCallResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutputResource")) {
-            return .{ .function_tool_call_output_resource = try std.json.parseFromValueLeaky(FunctionToolCallOutputResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallResource")) {
-            return .{ .custom_tool_call_resource = try std.json.parseFromValueLeaky(CustomToolCallResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutputResource")) {
-            return .{ .custom_tool_call_output_resource = try std.json.parseFromValueLeaky(CustomToolCallOutputResource, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .input_message_resource => .{ .input_message_resource = try std.json.parseFromValueLeaky(InputMessageResource, allocator, source, options) },
+            .output_message => .{ .output_message = try std.json.parseFromValueLeaky(OutputMessage, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) },
+            .function_tool_call_resource => .{ .function_tool_call_resource = try std.json.parseFromValueLeaky(FunctionToolCallResource, allocator, source, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try std.json.parseFromValueLeaky(FunctionToolCallOutputResource, allocator, source, options) },
+            .tool_search_call => .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) },
+            .tool_search_output => .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) },
+            .compaction_body => .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call => .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) },
+            .custom_tool_call_resource => .{ .custom_tool_call_resource = try std.json.parseFromValueLeaky(CustomToolCallResource, allocator, source, options) },
+            .custom_tool_call_output_resource => .{ .custom_tool_call_output_resource = try std.json.parseFromValueLeaky(CustomToolCallOutputResource, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -14289,6 +13935,12 @@ pub const OutputContent = union(enum) {
     refusal_content: RefusalContent,
     reasoning_text_content: ReasoningTextContent,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "OutputTextContent", .output_text_content },
+        .{ "RefusalContent", .refusal_content },
+        .{ "ReasoningTextContent", .reasoning_text_content },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -14307,16 +13959,11 @@ pub const OutputContent = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "OutputTextContent")) {
-            return .{ .output_text_content = try std.json.parseFromSliceLeaky(OutputTextContent, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "RefusalContent")) {
-            return .{ .refusal_content = try std.json.parseFromSliceLeaky(RefusalContent, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningTextContent")) {
-            return .{ .reasoning_text_content = try std.json.parseFromSliceLeaky(ReasoningTextContent, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .output_text_content => .{ .output_text_content = try std.json.parseFromSliceLeaky(OutputTextContent, allocator, input, options) },
+            .refusal_content => .{ .refusal_content = try std.json.parseFromSliceLeaky(RefusalContent, allocator, input, options) },
+            .reasoning_text_content => .{ .reasoning_text_content = try std.json.parseFromSliceLeaky(ReasoningTextContent, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -14333,16 +13980,11 @@ pub const OutputContent = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "OutputTextContent")) {
-            return .{ .output_text_content = try std.json.parseFromValueLeaky(OutputTextContent, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "RefusalContent")) {
-            return .{ .refusal_content = try std.json.parseFromValueLeaky(RefusalContent, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningTextContent")) {
-            return .{ .reasoning_text_content = try std.json.parseFromValueLeaky(ReasoningTextContent, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .output_text_content => .{ .output_text_content = try std.json.parseFromValueLeaky(OutputTextContent, allocator, source, options) },
+            .refusal_content => .{ .refusal_content = try std.json.parseFromValueLeaky(RefusalContent, allocator, source, options) },
+            .reasoning_text_content => .{ .reasoning_text_content = try std.json.parseFromValueLeaky(ReasoningTextContent, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -14381,6 +14023,34 @@ pub const OutputItem = union(enum) {
     custom_tool_call: CustomToolCall,
     custom_tool_call_output_resource: CustomToolCallOutputResource,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "OutputMessage", .output_message },
+        .{ "FileSearchToolCall", .file_search_tool_call },
+        .{ "FunctionToolCall", .function_tool_call },
+        .{ "FunctionToolCallOutputResource", .function_tool_call_output_resource },
+        .{ "WebSearchToolCall", .web_search_tool_call },
+        .{ "ComputerToolCall", .computer_tool_call },
+        .{ "ComputerToolCallOutputResource", .computer_tool_call_output_resource },
+        .{ "ReasoningItem", .reasoning_item },
+        .{ "ToolSearchCall", .tool_search_call },
+        .{ "ToolSearchOutput", .tool_search_output },
+        .{ "CompactionBody", .compaction_body },
+        .{ "ImageGenToolCall", .image_gen_tool_call },
+        .{ "CodeInterpreterToolCall", .code_interpreter_tool_call },
+        .{ "LocalShellToolCall", .local_shell_tool_call },
+        .{ "LocalShellToolCallOutput", .local_shell_tool_call_output },
+        .{ "FunctionShellCall", .function_shell_call },
+        .{ "FunctionShellCallOutput", .function_shell_call_output },
+        .{ "ApplyPatchToolCall", .apply_patch_tool_call },
+        .{ "ApplyPatchToolCallOutput", .apply_patch_tool_call_output },
+        .{ "MCPToolCall", .mcp_tool_call },
+        .{ "MCPListTools", .mcp_list_tools },
+        .{ "MCPApprovalRequest", .mcp_approval_request },
+        .{ "MCPApprovalResponseResource", .mcp_approval_response_resource },
+        .{ "CustomToolCall", .custom_tool_call },
+        .{ "CustomToolCallOutputResource", .custom_tool_call_output_resource },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -14399,82 +14069,33 @@ pub const OutputItem = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "OutputMessage")) {
-            return .{ .output_message = try std.json.parseFromSliceLeaky(OutputMessage, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCall")) {
-            return .{ .function_tool_call = try std.json.parseFromSliceLeaky(FunctionToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutputResource")) {
-            return .{ .function_tool_call_output_resource = try std.json.parseFromSliceLeaky(FunctionToolCallOutputResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutputResource")) {
-            return .{ .custom_tool_call_output_resource = try std.json.parseFromSliceLeaky(CustomToolCallOutputResource, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .output_message => .{ .output_message = try std.json.parseFromSliceLeaky(OutputMessage, allocator, input, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromSliceLeaky(FileSearchToolCall, allocator, input, options) },
+            .function_tool_call => .{ .function_tool_call = try std.json.parseFromSliceLeaky(FunctionToolCall, allocator, input, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try std.json.parseFromSliceLeaky(FunctionToolCallOutputResource, allocator, input, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromSliceLeaky(WebSearchToolCall, allocator, input, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromSliceLeaky(ComputerToolCall, allocator, input, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromSliceLeaky(ComputerToolCallOutputResource, allocator, input, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromSliceLeaky(ReasoningItem, allocator, input, options) },
+            .tool_search_call => .{ .tool_search_call = try std.json.parseFromSliceLeaky(ToolSearchCall, allocator, input, options) },
+            .tool_search_output => .{ .tool_search_output = try std.json.parseFromSliceLeaky(ToolSearchOutput, allocator, input, options) },
+            .compaction_body => .{ .compaction_body = try std.json.parseFromSliceLeaky(CompactionBody, allocator, input, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromSliceLeaky(ImageGenToolCall, allocator, input, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromSliceLeaky(CodeInterpreterToolCall, allocator, input, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromSliceLeaky(LocalShellToolCall, allocator, input, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromSliceLeaky(LocalShellToolCallOutput, allocator, input, options) },
+            .function_shell_call => .{ .function_shell_call = try std.json.parseFromSliceLeaky(FunctionShellCall, allocator, input, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromSliceLeaky(FunctionShellCallOutput, allocator, input, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromSliceLeaky(ApplyPatchToolCall, allocator, input, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromSliceLeaky(ApplyPatchToolCallOutput, allocator, input, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromSliceLeaky(MCPToolCall, allocator, input, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromSliceLeaky(MCPListTools, allocator, input, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromSliceLeaky(MCPApprovalRequest, allocator, input, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromSliceLeaky(MCPApprovalResponseResource, allocator, input, options) },
+            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromSliceLeaky(CustomToolCall, allocator, input, options) },
+            .custom_tool_call_output_resource => .{ .custom_tool_call_output_resource = try std.json.parseFromSliceLeaky(CustomToolCallOutputResource, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -14491,82 +14112,33 @@ pub const OutputItem = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "OutputMessage")) {
-            return .{ .output_message = try std.json.parseFromValueLeaky(OutputMessage, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchToolCall")) {
-            return .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCall")) {
-            return .{ .function_tool_call = try std.json.parseFromValueLeaky(FunctionToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionToolCallOutputResource")) {
-            return .{ .function_tool_call_output_resource = try std.json.parseFromValueLeaky(FunctionToolCallOutputResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchToolCall")) {
-            return .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCall")) {
-            return .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerToolCallOutputResource")) {
-            return .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ReasoningItem")) {
-            return .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchCall")) {
-            return .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchOutput")) {
-            return .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CompactionBody")) {
-            return .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenToolCall")) {
-            return .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterToolCall")) {
-            return .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCall")) {
-            return .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolCallOutput")) {
-            return .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCall")) {
-            return .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellCallOutput")) {
-            return .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCall")) {
-            return .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolCallOutput")) {
-            return .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPToolCall")) {
-            return .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPListTools")) {
-            return .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalRequest")) {
-            return .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPApprovalResponseResource")) {
-            return .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCall")) {
-            return .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolCallOutputResource")) {
-            return .{ .custom_tool_call_output_resource = try std.json.parseFromValueLeaky(CustomToolCallOutputResource, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .output_message => .{ .output_message = try std.json.parseFromValueLeaky(OutputMessage, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) },
+            .function_tool_call => .{ .function_tool_call = try std.json.parseFromValueLeaky(FunctionToolCall, allocator, source, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try std.json.parseFromValueLeaky(FunctionToolCallOutputResource, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) },
+            .tool_search_call => .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) },
+            .tool_search_output => .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) },
+            .compaction_body => .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call => .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) },
+            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) },
+            .custom_tool_call_output_resource => .{ .custom_tool_call_output_resource = try std.json.parseFromValueLeaky(CustomToolCallOutputResource, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -14641,6 +14213,11 @@ pub const OutputMessageContent = union(enum) {
     output_text_content: OutputTextContent,
     refusal_content: RefusalContent,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "OutputTextContent", .output_text_content },
+        .{ "RefusalContent", .refusal_content },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -14659,13 +14236,10 @@ pub const OutputMessageContent = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "OutputTextContent")) {
-            return .{ .output_text_content = try std.json.parseFromSliceLeaky(OutputTextContent, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "RefusalContent")) {
-            return .{ .refusal_content = try std.json.parseFromSliceLeaky(RefusalContent, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .output_text_content => .{ .output_text_content = try std.json.parseFromSliceLeaky(OutputTextContent, allocator, input, options) },
+            .refusal_content => .{ .refusal_content = try std.json.parseFromSliceLeaky(RefusalContent, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -14682,13 +14256,10 @@ pub const OutputMessageContent = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "OutputTextContent")) {
-            return .{ .output_text_content = try std.json.parseFromValueLeaky(OutputTextContent, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "RefusalContent")) {
-            return .{ .refusal_content = try std.json.parseFromValueLeaky(RefusalContent, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .output_text_content => .{ .output_text_content = try std.json.parseFromValueLeaky(OutputTextContent, allocator, source, options) },
+            .refusal_content => .{ .refusal_content = try std.json.parseFromValueLeaky(RefusalContent, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -15144,6 +14715,12 @@ pub const QuestionParam = union(enum) {
     question_param_choice: QuestionParamChoice,
     question_param_score: QuestionParamScore,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "predicate", .question_param_predicate },
+        .{ "choice", .question_param_choice },
+        .{ "score", .question_param_score },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -15162,16 +14739,11 @@ pub const QuestionParam = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "predicate")) {
-            return .{ .question_param_predicate = try std.json.parseFromSliceLeaky(QuestionParamPredicate, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "choice")) {
-            return .{ .question_param_choice = try std.json.parseFromSliceLeaky(QuestionParamChoice, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "score")) {
-            return .{ .question_param_score = try std.json.parseFromSliceLeaky(QuestionParamScore, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .question_param_predicate => .{ .question_param_predicate = try std.json.parseFromSliceLeaky(QuestionParamPredicate, allocator, input, options) },
+            .question_param_choice => .{ .question_param_choice = try std.json.parseFromSliceLeaky(QuestionParamChoice, allocator, input, options) },
+            .question_param_score => .{ .question_param_score = try std.json.parseFromSliceLeaky(QuestionParamScore, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -15188,16 +14760,11 @@ pub const QuestionParam = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "predicate")) {
-            return .{ .question_param_predicate = try std.json.parseFromValueLeaky(QuestionParamPredicate, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "choice")) {
-            return .{ .question_param_choice = try std.json.parseFromValueLeaky(QuestionParamChoice, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "score")) {
-            return .{ .question_param_score = try std.json.parseFromValueLeaky(QuestionParamScore, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .question_param_predicate => .{ .question_param_predicate = try std.json.parseFromValueLeaky(QuestionParamPredicate, allocator, source, options) },
+            .question_param_choice => .{ .question_param_choice = try std.json.parseFromValueLeaky(QuestionParamChoice, allocator, source, options) },
+            .question_param_score => .{ .question_param_score = try std.json.parseFromValueLeaky(QuestionParamScore, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -21365,6 +20932,15 @@ pub const ThreadItem = union(enum) {
     task_item: TaskItem,
     task_group_item: TaskGroupItem,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "UserMessageItem", .user_message_item },
+        .{ "AssistantMessageItem", .assistant_message_item },
+        .{ "WidgetMessageItem", .widget_message_item },
+        .{ "ClientToolCallItem", .client_tool_call_item },
+        .{ "TaskItem", .task_item },
+        .{ "TaskGroupItem", .task_group_item },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -21383,25 +20959,14 @@ pub const ThreadItem = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "UserMessageItem")) {
-            return .{ .user_message_item = try std.json.parseFromSliceLeaky(UserMessageItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "AssistantMessageItem")) {
-            return .{ .assistant_message_item = try std.json.parseFromSliceLeaky(AssistantMessageItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WidgetMessageItem")) {
-            return .{ .widget_message_item = try std.json.parseFromSliceLeaky(WidgetMessageItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ClientToolCallItem")) {
-            return .{ .client_tool_call_item = try std.json.parseFromSliceLeaky(ClientToolCallItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "TaskItem")) {
-            return .{ .task_item = try std.json.parseFromSliceLeaky(TaskItem, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "TaskGroupItem")) {
-            return .{ .task_group_item = try std.json.parseFromSliceLeaky(TaskGroupItem, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .user_message_item => .{ .user_message_item = try std.json.parseFromSliceLeaky(UserMessageItem, allocator, input, options) },
+            .assistant_message_item => .{ .assistant_message_item = try std.json.parseFromSliceLeaky(AssistantMessageItem, allocator, input, options) },
+            .widget_message_item => .{ .widget_message_item = try std.json.parseFromSliceLeaky(WidgetMessageItem, allocator, input, options) },
+            .client_tool_call_item => .{ .client_tool_call_item = try std.json.parseFromSliceLeaky(ClientToolCallItem, allocator, input, options) },
+            .task_item => .{ .task_item = try std.json.parseFromSliceLeaky(TaskItem, allocator, input, options) },
+            .task_group_item => .{ .task_group_item = try std.json.parseFromSliceLeaky(TaskGroupItem, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -21418,25 +20983,14 @@ pub const ThreadItem = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "UserMessageItem")) {
-            return .{ .user_message_item = try std.json.parseFromValueLeaky(UserMessageItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "AssistantMessageItem")) {
-            return .{ .assistant_message_item = try std.json.parseFromValueLeaky(AssistantMessageItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WidgetMessageItem")) {
-            return .{ .widget_message_item = try std.json.parseFromValueLeaky(WidgetMessageItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ClientToolCallItem")) {
-            return .{ .client_tool_call_item = try std.json.parseFromValueLeaky(ClientToolCallItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "TaskItem")) {
-            return .{ .task_item = try std.json.parseFromValueLeaky(TaskItem, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "TaskGroupItem")) {
-            return .{ .task_group_item = try std.json.parseFromValueLeaky(TaskGroupItem, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .user_message_item => .{ .user_message_item = try std.json.parseFromValueLeaky(UserMessageItem, allocator, source, options) },
+            .assistant_message_item => .{ .assistant_message_item = try std.json.parseFromValueLeaky(AssistantMessageItem, allocator, source, options) },
+            .widget_message_item => .{ .widget_message_item = try std.json.parseFromValueLeaky(WidgetMessageItem, allocator, source, options) },
+            .client_tool_call_item => .{ .client_tool_call_item = try std.json.parseFromValueLeaky(ClientToolCallItem, allocator, source, options) },
+            .task_item => .{ .task_item = try std.json.parseFromValueLeaky(TaskItem, allocator, source, options) },
+            .task_group_item => .{ .task_group_item = try std.json.parseFromValueLeaky(TaskGroupItem, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -21573,6 +21127,24 @@ pub const Tool = union(enum) {
     web_search_preview_tool: WebSearchPreviewTool,
     apply_patch_tool_param: ApplyPatchToolParam,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "FunctionTool", .function_tool },
+        .{ "FileSearchTool", .file_search_tool },
+        .{ "ComputerTool", .computer_tool },
+        .{ "ComputerUsePreviewTool", .computer_use_preview_tool },
+        .{ "WebSearchTool", .web_search_tool },
+        .{ "MCPTool", .mcp_tool },
+        .{ "CodeInterpreterTool", .code_interpreter_tool },
+        .{ "ImageGenTool", .image_gen_tool },
+        .{ "LocalShellToolParam", .local_shell_tool_param },
+        .{ "FunctionShellToolParam", .function_shell_tool_param },
+        .{ "CustomToolParam", .custom_tool_param },
+        .{ "NamespaceToolParam", .namespace_tool_param },
+        .{ "ToolSearchToolParam", .tool_search_tool_param },
+        .{ "WebSearchPreviewTool", .web_search_preview_tool },
+        .{ "ApplyPatchToolParam", .apply_patch_tool_param },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -21591,52 +21163,23 @@ pub const Tool = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "FunctionTool")) {
-            return .{ .function_tool = try std.json.parseFromSliceLeaky(FunctionTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchTool")) {
-            return .{ .file_search_tool = try std.json.parseFromSliceLeaky(FileSearchTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerTool")) {
-            return .{ .computer_tool = try std.json.parseFromSliceLeaky(ComputerTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerUsePreviewTool")) {
-            return .{ .computer_use_preview_tool = try std.json.parseFromSliceLeaky(ComputerUsePreviewTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchTool")) {
-            return .{ .web_search_tool = try std.json.parseFromSliceLeaky(WebSearchTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPTool")) {
-            return .{ .mcp_tool = try std.json.parseFromSliceLeaky(MCPTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterTool")) {
-            return .{ .code_interpreter_tool = try std.json.parseFromSliceLeaky(CodeInterpreterTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenTool")) {
-            return .{ .image_gen_tool = try std.json.parseFromSliceLeaky(ImageGenTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolParam")) {
-            return .{ .local_shell_tool_param = try std.json.parseFromSliceLeaky(LocalShellToolParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellToolParam")) {
-            return .{ .function_shell_tool_param = try std.json.parseFromSliceLeaky(FunctionShellToolParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolParam")) {
-            return .{ .custom_tool_param = try std.json.parseFromSliceLeaky(CustomToolParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "NamespaceToolParam")) {
-            return .{ .namespace_tool_param = try std.json.parseFromSliceLeaky(NamespaceToolParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchToolParam")) {
-            return .{ .tool_search_tool_param = try std.json.parseFromSliceLeaky(ToolSearchToolParam, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchPreviewTool")) {
-            return .{ .web_search_preview_tool = try std.json.parseFromSliceLeaky(WebSearchPreviewTool, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolParam")) {
-            return .{ .apply_patch_tool_param = try std.json.parseFromSliceLeaky(ApplyPatchToolParam, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .function_tool => .{ .function_tool = try std.json.parseFromSliceLeaky(FunctionTool, allocator, input, options) },
+            .file_search_tool => .{ .file_search_tool = try std.json.parseFromSliceLeaky(FileSearchTool, allocator, input, options) },
+            .computer_tool => .{ .computer_tool = try std.json.parseFromSliceLeaky(ComputerTool, allocator, input, options) },
+            .computer_use_preview_tool => .{ .computer_use_preview_tool = try std.json.parseFromSliceLeaky(ComputerUsePreviewTool, allocator, input, options) },
+            .web_search_tool => .{ .web_search_tool = try std.json.parseFromSliceLeaky(WebSearchTool, allocator, input, options) },
+            .mcp_tool => .{ .mcp_tool = try std.json.parseFromSliceLeaky(MCPTool, allocator, input, options) },
+            .code_interpreter_tool => .{ .code_interpreter_tool = try std.json.parseFromSliceLeaky(CodeInterpreterTool, allocator, input, options) },
+            .image_gen_tool => .{ .image_gen_tool = try std.json.parseFromSliceLeaky(ImageGenTool, allocator, input, options) },
+            .local_shell_tool_param => .{ .local_shell_tool_param = try std.json.parseFromSliceLeaky(LocalShellToolParam, allocator, input, options) },
+            .function_shell_tool_param => .{ .function_shell_tool_param = try std.json.parseFromSliceLeaky(FunctionShellToolParam, allocator, input, options) },
+            .custom_tool_param => .{ .custom_tool_param = try std.json.parseFromSliceLeaky(CustomToolParam, allocator, input, options) },
+            .namespace_tool_param => .{ .namespace_tool_param = try std.json.parseFromSliceLeaky(NamespaceToolParam, allocator, input, options) },
+            .tool_search_tool_param => .{ .tool_search_tool_param = try std.json.parseFromSliceLeaky(ToolSearchToolParam, allocator, input, options) },
+            .web_search_preview_tool => .{ .web_search_preview_tool = try std.json.parseFromSliceLeaky(WebSearchPreviewTool, allocator, input, options) },
+            .apply_patch_tool_param => .{ .apply_patch_tool_param = try std.json.parseFromSliceLeaky(ApplyPatchToolParam, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -21653,52 +21196,23 @@ pub const Tool = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "FunctionTool")) {
-            return .{ .function_tool = try std.json.parseFromValueLeaky(FunctionTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FileSearchTool")) {
-            return .{ .file_search_tool = try std.json.parseFromValueLeaky(FileSearchTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerTool")) {
-            return .{ .computer_tool = try std.json.parseFromValueLeaky(ComputerTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ComputerUsePreviewTool")) {
-            return .{ .computer_use_preview_tool = try std.json.parseFromValueLeaky(ComputerUsePreviewTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchTool")) {
-            return .{ .web_search_tool = try std.json.parseFromValueLeaky(WebSearchTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "MCPTool")) {
-            return .{ .mcp_tool = try std.json.parseFromValueLeaky(MCPTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CodeInterpreterTool")) {
-            return .{ .code_interpreter_tool = try std.json.parseFromValueLeaky(CodeInterpreterTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ImageGenTool")) {
-            return .{ .image_gen_tool = try std.json.parseFromValueLeaky(ImageGenTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "LocalShellToolParam")) {
-            return .{ .local_shell_tool_param = try std.json.parseFromValueLeaky(LocalShellToolParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "FunctionShellToolParam")) {
-            return .{ .function_shell_tool_param = try std.json.parseFromValueLeaky(FunctionShellToolParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "CustomToolParam")) {
-            return .{ .custom_tool_param = try std.json.parseFromValueLeaky(CustomToolParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "NamespaceToolParam")) {
-            return .{ .namespace_tool_param = try std.json.parseFromValueLeaky(NamespaceToolParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ToolSearchToolParam")) {
-            return .{ .tool_search_tool_param = try std.json.parseFromValueLeaky(ToolSearchToolParam, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "WebSearchPreviewTool")) {
-            return .{ .web_search_preview_tool = try std.json.parseFromValueLeaky(WebSearchPreviewTool, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ApplyPatchToolParam")) {
-            return .{ .apply_patch_tool_param = try std.json.parseFromValueLeaky(ApplyPatchToolParam, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .function_tool => .{ .function_tool = try std.json.parseFromValueLeaky(FunctionTool, allocator, source, options) },
+            .file_search_tool => .{ .file_search_tool = try std.json.parseFromValueLeaky(FileSearchTool, allocator, source, options) },
+            .computer_tool => .{ .computer_tool = try std.json.parseFromValueLeaky(ComputerTool, allocator, source, options) },
+            .computer_use_preview_tool => .{ .computer_use_preview_tool = try std.json.parseFromValueLeaky(ComputerUsePreviewTool, allocator, source, options) },
+            .web_search_tool => .{ .web_search_tool = try std.json.parseFromValueLeaky(WebSearchTool, allocator, source, options) },
+            .mcp_tool => .{ .mcp_tool = try std.json.parseFromValueLeaky(MCPTool, allocator, source, options) },
+            .code_interpreter_tool => .{ .code_interpreter_tool = try std.json.parseFromValueLeaky(CodeInterpreterTool, allocator, source, options) },
+            .image_gen_tool => .{ .image_gen_tool = try std.json.parseFromValueLeaky(ImageGenTool, allocator, source, options) },
+            .local_shell_tool_param => .{ .local_shell_tool_param = try std.json.parseFromValueLeaky(LocalShellToolParam, allocator, source, options) },
+            .function_shell_tool_param => .{ .function_shell_tool_param = try std.json.parseFromValueLeaky(FunctionShellToolParam, allocator, source, options) },
+            .custom_tool_param => .{ .custom_tool_param = try std.json.parseFromValueLeaky(CustomToolParam, allocator, source, options) },
+            .namespace_tool_param => .{ .namespace_tool_param = try std.json.parseFromValueLeaky(NamespaceToolParam, allocator, source, options) },
+            .tool_search_tool_param => .{ .tool_search_tool_param = try std.json.parseFromValueLeaky(ToolSearchToolParam, allocator, source, options) },
+            .web_search_preview_tool => .{ .web_search_preview_tool = try std.json.parseFromValueLeaky(WebSearchPreviewTool, allocator, source, options) },
+            .apply_patch_tool_param => .{ .apply_patch_tool_param = try std.json.parseFromValueLeaky(ApplyPatchToolParam, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -24296,7 +23810,7 @@ noinline fn openApiWriteFields(jw: *std.json.Stringify, record: [*]const u8, fie
     try jw.endObject();
 }
 
-fn openApiWriteObject(record: anytype, jw: anytype) !void {
+inline fn openApiWriteObject(record: anytype, jw: anytype) !void {
     const T = @TypeOf(record.*);
     const metadata = T.openApiFieldMetadata;
     if (@TypeOf(jw) == *std.json.Stringify) {

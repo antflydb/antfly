@@ -15,7 +15,7 @@
 
 const std = @import("std");
 
-const Sample = enum { flat, client, server, mixed };
+const Sample = enum { flat, client, server, mixed, populated };
 const Reader = enum { standard, indexed, descriptor, check };
 
 pub fn build(b: *std.Build) void {
@@ -60,6 +60,7 @@ pub fn build(b: *std.Build) void {
         root.addImport("antfly-json", probe);
         root.addImport("client", api.client);
         root.addImport("server", api.public_server);
+        if (variant == .check and sample == .server) root.addImport("metadata", api.metadata);
     } else {
         if (!components) root.addImport("json", b.createModule(.{ .root_source_file = b.path(if (baseline and existing) ".zig-cache/json-wire-reference/src/mod.zig" else "lib/json/src/mod.zig") }));
         root.addImport("api", b.createModule(.{ .root_source_file = b.path(if (baseline) ".zig-cache/json-wire-reference/types.zig" else "pkg/antfly-server-api/src/openapi/generated/antfly_admin_openapi/types.zig") }));

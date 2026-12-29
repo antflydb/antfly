@@ -2244,11 +2244,11 @@ pub fn backupLocationErrorMessage(err: anyerror) ?[]const u8 {
 }
 
 pub fn parseBackupRequest(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(BackupRequest) {
-    return std.json.parseFromSlice(BackupRequest, alloc, body, .{});
+    return ant_json.openApi.parseFromSlice(BackupRequest, alloc, body, .{});
 }
 
 pub fn parseRestoreRequest(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(RestoreRequest) {
-    var parsed = try std.json.parseFromSlice(RestoreRequest, alloc, body, .{});
+    var parsed = try ant_json.openApi.parseFromSlice(RestoreRequest, alloc, body, .{});
     errdefer parsed.deinit();
     try @import("restore_routine_mapping.zig").validate(parsed.value.routine_mappings orelse &.{});
     return parsed;
@@ -2282,7 +2282,7 @@ test "backup API requests reject unknown operational fields" {
 }
 
 pub fn parseClusterBackupRequest(alloc: std.mem.Allocator, body: []const u8) !ClusterBackupRequest {
-    var parsed = try std.json.parseFromSlice(metadata_openapi.ClusterBackupRequest, alloc, body, .{});
+    var parsed = try ant_json.openApi.parseFromSlice(metadata_openapi.ClusterBackupRequest, alloc, body, .{});
     defer parsed.deinit();
     try validateBackupId(parsed.value.backup_id);
     const format = try parseBackupFormat(parsed.value.format);
@@ -2335,7 +2335,7 @@ test "cluster backup and restore reject duplicate table selectors" {
 }
 
 pub fn parseClusterRestoreRequest(alloc: std.mem.Allocator, body: []const u8) !ClusterRestoreRequest {
-    var parsed = try std.json.parseFromSlice(metadata_openapi.ClusterRestoreRequest, alloc, body, .{});
+    var parsed = try ant_json.openApi.parseFromSlice(metadata_openapi.ClusterRestoreRequest, alloc, body, .{});
     defer parsed.deinit();
     try validateBackupId(parsed.value.backup_id);
     const backup_id = try alloc.dupe(u8, parsed.value.backup_id);

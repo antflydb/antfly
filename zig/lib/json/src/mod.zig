@@ -149,7 +149,7 @@ pub const openApi = struct {
     pub const parseFromSliceLeaky = simd_typed.parseRecordLeaky;
 
     pub fn parseFromSlice(comptime T: type, allocator: Allocator, input: []const u8, options: ParseOptions) ParseError(Scanner)!Parsed(T) {
-        if (comptime !supportsRecord(T) and !@import("record_layout.zig").collection(T)) return std.json.parseFromSlice(T, allocator, input, options);
+        if (comptime !supportsRecord(T) and !simd_typed.record.collection(T) and simd_typed.Parser.mapValue(T) == null) return std.json.parseFromSlice(T, allocator, input, options);
         const arena = try allocator.create(std.heap.ArenaAllocator);
         errdefer allocator.destroy(arena);
         arena.* = std.heap.ArenaAllocator.init(allocator);
@@ -1022,4 +1022,65 @@ test "deeply recursive generated records stop at the nesting limit" {
     const Tree = struct { branches: []const @This() };
     const input = repeatBytesComptime("{\"branches\":[", 129) ++ repeatBytesComptime("]}", 129);
     try std.testing.expectError(error.SyntaxError, openApi.parseFromSlice(Tree, std.testing.allocator, &input, .{}));
+}
+
+test "record slices and maps validate ignored duplicates and keep independent inputs" {
+    const Leaf = struct { n: i64, text: []const u8 };
+    const T = struct { rows: []const Leaf, by_key: std.json.ArrayHashMap(Leaf), next: ?Leaf = null };
+    const a = std.testing.allocator;
+    var input =
+        "{\"rows\":[{\"n\":1,\"text\":\"one\"}],\"by_key\":{\"k\":{\"n\":2,\"text\":\"two\"},\"\\u006b\":{\"n\":3,\"text\":\"three\"}},\"next\":{\"n\":4,\"text\":\"four\"},\"next\":null}".*;
+    try std.testing.expectError(error.DuplicateField, openApi.parseFromSlice(T, a, &input, .{}));
+    const first = try openApi.parseFromSlice(T, a, &input, .{ .allocate = .alloc_always, .duplicate_field_behavior = .use_first });
+    defer first.deinit();
+    const last = try openApi.parseFromSlice(T, a, &input, .{ .allocate = .alloc_always, .duplicate_field_behavior = .use_last });
+    defer last.deinit();
+    @memset(&input, 0);
+    try std.testing.expectEqualStrings("one", first.value.rows[0].text);
+    try std.testing.expectEqualStrings("two", first.value.by_key.map.get("k").?.text);
+    try std.testing.expectEqualStrings("three", last.value.by_key.map.get("k").?.text);
+    try std.testing.expectEqualStrings("four", first.value.next.?.text);
+    try std.testing.expect(last.value.next == null);
+    try std.testing.expectError(error.MissingField, openApi.parseFromSlice(T, a, "{\"next\":{\"n\":4,\"text\":\"four\"},\"next\":{}}", .{ .duplicate_field_behavior = .use_first }));
+    try std.testing.expectError(error.MissingField, openApi.parseFromSlice(std.json.ArrayHashMap(Leaf), a, "{\"a\":{\"n\":1,\"text\":\"ok\"},\"a\":{}}", .{ .duplicate_field_behavior = .use_first }));
+}
+
+test "map value limits, numeric lexemes and raw canonicalization agree with scanner" {
+    const T = struct { stats: std.json.ArrayHashMap(std.json.Value), obj: RawObject, text: RawValue, values: []const RawValue };
+    const input =
+        \\{"stats":{"a":-0.0,"b":1.50e2,"c":false,"d":null,"e":"a\nb","f":[true]},"obj":{"a":3},"text":"\u0041","values":[ 1 , {"a": [true]}, "a b",null ]}
+    ;
+    const a = std.testing.allocator;
+    for ([_]ParseOptions{ .{}, .{ .parse_numbers = false }, .{ .allocate = .alloc_always } }) |opts| {
+        const expected = try std.json.parseFromSlice(T, a, input, opts);
+        defer expected.deinit();
+        const actual = try openApi.parseFromSlice(T, a, input, opts);
+        defer actual.deinit();
+        try std.testing.expectEqualDeep(expected.value.obj, actual.value.obj);
+        try std.testing.expectEqualDeep(expected.value.text, actual.value.text);
+        try std.testing.expectEqualDeep(expected.value.values, actual.value.values);
+        const left = try std.json.Stringify.valueAlloc(a, expected.value, .{});
+        defer a.free(left);
+        const right = try std.json.Stringify.valueAlloc(a, actual.value, .{});
+        defer a.free(right);
+        try std.testing.expectEqualStrings(left, right);
+    }
+    const Map = std.json.ArrayHashMap([]const u8);
+    const short = try openApi.parseFromSlice(Map, a, "{\"longer\":\"ab\"}", .{ .max_value_len = 2 });
+    defer short.deinit();
+    try std.testing.expectEqualStrings("ab", short.value.map.get("longer").?);
+    try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(Map, a, "{\"k\":\"abc\"}", .{ .max_value_len = 2 }));
+}
+
+test "record decoder frees partial collections and reused scanner stack on allocation failure" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            const Item = struct { value: std.json.Value, raw: RawObject };
+            const parsed = try openApi.parseFromSlice([]const Item, a,
+                \\[{"value":[{"nested":1}],"raw":{"a":1}},{"value":{"ok":true},"raw":{"b":"\u0041"}}]
+            , .{});
+            defer parsed.deinit();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }

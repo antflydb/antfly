@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ENDPOINTS = ("client", "server", "mixed")
+ENDPOINTS = ("client", "server", "mixed", "populated")
 TYPES = "zig/pkg/antfly-server-api/src/openapi/generated/antfly_admin_openapi/types.zig"
 
 
@@ -84,9 +84,19 @@ def measure(mode, op, baseline, rounds, cache, reader=None):
     exe = ROOT / "zig-out/bin/json-wire"
     samples = {}
     hashes = {}
+    memory = {}
     for _ in range(rounds):
         for row in run(exe).splitlines():
-            name, ns, checksum = row.split()
+            name, ns, checksum, *metrics = row.split()
+            if op == "populated":
+                calls, peak = map(int, metrics)
+                usage = {
+                    "allocations": calls,
+                    "peak_bytes": peak,
+                    "input_bytes": int(checksum),
+                }
+                if memory.setdefault(name, usage) != usage:
+                    raise RuntimeError(f"unstable allocation metrics for {name}")
             key = name.split(".")[-1]
             if hashes.setdefault(key, checksum) != checksum:
                 raise RuntimeError(f"unstable output for {key}")
@@ -100,6 +110,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None):
             "corpus": 1,
             "components": 7,
             **dict.fromkeys(ENDPOINTS, 1),
+            "populated": 5,
             "records": 1,
             "responses": 1,
         }[op]
@@ -110,6 +121,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None):
         "builds": builds,
         "ns_per_op": {k: statistics.median(v) for k, v in samples.items()},
         "hashes": hashes,
+        **({"memory": memory} if memory else {}),
     }
 
 
@@ -138,7 +150,52 @@ def summary(path, mode, op, before, after):
                 f"| {label} ns/op | {change(elapsed, after['ns_per_op'][label])} |",
                 file=report,
             )
+            if "memory" in before:
+                for metric in ("allocations", "peak_bytes"):
+                    print(
+                        f"| {label} {metric} | {change(before['memory'][label][metric], after['memory'][label][metric])} |",
+                        file=report,
+                    )
         print(file=report)
+
+
+def check_budget(mode, op, variants):
+    """Compare the same workload on the same host. Timing and RSS are noisy."""
+    reference, candidate = variants["standard"], variants["descriptor"]
+    hard = []
+
+    def check(label, a, b, ratio=1.2, *, advisory=False):
+        if b <= a * ratio:
+            return
+        message = f"{mode} {op} {label} {a} → {b} (limit {ratio:.2f}x)"
+        if advisory:
+            print(f"::warning::{message}", file=sys.stderr)
+        else:
+            hard.append(message)
+
+    # The two full inventories must retain meaningful size savings.
+    # Small programs have different fixed costs.
+    if op in ("server", "client"):
+        check("stripped bytes", reference["bytes"], candidate["bytes"], 0.95)
+    if op == "populated":
+        for name, stats in reference["memory"].items():
+            other = candidate["memory"][name]
+            for metric in ("allocations", "peak_bytes"):
+                check(f"{name} {metric}", stats[metric], other[metric])
+    for name, elapsed in reference["ns_per_op"].items():
+        check(f"{name} ns/op", elapsed, candidate["ns_per_op"][name], advisory=True)
+    a, b = reference["builds"][0], candidate["builds"][0]
+    if "peak" in a and "peak" in b:
+        check("build seconds", a["wall_s"], b["wall_s"], advisory=True)
+
+        def rss(raw):
+            match = re.fullmatch(r"([0-9.]+)([KMGT]?)", raw)
+            if not match:
+                raise ValueError(f"Unexpected Zig RSS {raw}")
+            return int(float(match[1]) * 1024 ** " KMGT".index(match[2] or " "))
+
+        check("compiler peak bytes", rss(a["peak"]), rss(b["peak"]), advisory=True)
+    return hard
 
 
 def main():
@@ -167,7 +224,13 @@ def main():
         action="store_true",
         help="Reuse the normal cache and skip the forced rebuild",
     )
+    parser.add_argument(
+        "--budgets",
+        action="store_true",
+        help="Check endpoint size and memory budgets and warn on timing and compiler RSS",
+    )
     args = parser.parse_args()
+    failures = []
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     ref = run(
@@ -242,6 +305,8 @@ def main():
                         result = measure(mode, op, False, args.rounds, local, reader)
                         del result["hashes"]
                         variants[reader] = result
+                if args.budgets and op in ENDPOINTS:
+                    failures.extend(check_budget(mode, op, variants))
                 if args.summary:
                     for name in references:
                         summary(
@@ -298,6 +363,8 @@ def main():
                 ),
                 flush=True,
             )
+    if failures:
+        sys.exit("\n".join(failures))
 
 
 if __name__ == "__main__":

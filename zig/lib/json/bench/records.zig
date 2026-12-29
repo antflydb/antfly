@@ -70,6 +70,11 @@ fn makeCase(comptime T: type, comptime raw: []const u8) Case {
                 if (reader == .check) {
                     const expected = try std.json.parseFromSliceLeaky(T, a, input, opts);
                     const actual = try probe.records.openApi.parseFromSliceLeaky(T, a, input, opts);
+                    if (sample == .populated) {
+                        const before = try std.json.Stringify.valueAlloc(a, expected, .{});
+                        const after = try std.json.Stringify.valueAlloc(a, actual, .{});
+                        return std.testing.expectEqualStrings(before, after);
+                    }
                     try std.testing.expectEqualDeep(expected, actual);
                     if (sample != .flat) return;
                     var idx = try probe.index(a, input);
@@ -191,6 +196,17 @@ const mixed = [_]Case{
 
 pub fn main() !void {
     @setEvalBranchQuota(12_000_000);
+    if (sample == .populated) {
+        const data = @import("populated.zig");
+        const populated = comptime [_]Case{
+            makeCase(client.QueryRequest, data.query),
+            makeCase(client.QueryResult, data.results),
+            makeCase(client.BatchRequest, data.batch),
+            makeCase(client.InferenceServerConfig, data.inference),
+            makeCase(client.ChatGPTOutcome, data.escapes),
+        };
+        return data.run(&populated, reader == .check, nowNs);
+    }
     const cases: []const Case = comptime if (sample == .mixed) &mixed else if (sample != .flat) endpoints() else blk: {
         // Fixed sample of the six eligible types returned directly by client
         // methods at 12b4ea2dec. Keep the small deployment case comparable
@@ -213,6 +229,17 @@ pub fn main() !void {
     };
     var storage: [128 * 1024]u8 = undefined;
     var arena = std.heap.FixedBufferAllocator.init(&storage);
+    if (reader == .check and sample == .server) {
+        const metadata = @import("metadata");
+        inline for (.{ metadata.BackupRequest, metadata.RestoreRequest, metadata.ClusterBackupRequest, metadata.ClusterRestoreRequest, metadata.AgentContextEvent }) |T| {
+            arena.reset();
+            const input = comptime minimal(T, 0);
+            const standard = try std.json.parseFromSliceLeaky(T, arena.allocator(), input, .{});
+            const parsed = try probe.openApi.parseFromSlice(T, arena.allocator(), input, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualDeep(standard, parsed.value);
+        }
+    }
     const repetitions = if (builtin.mode == .debug) 25 else 400;
     const n = if (reader == .check) 1 else repetitions * (if (responses or sample == .mixed) 40 else 1);
     const start = nowNs();

@@ -328,6 +328,11 @@ pub const OpenApiGetResearchResponse200 = union(enum) {
     research_task_completed: ResearchTaskCompleted,
     research_task_failed: ResearchTaskFailed,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "completed", .research_task_completed },
+        .{ "failed", .research_task_failed },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -346,13 +351,10 @@ pub const OpenApiGetResearchResponse200 = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "completed")) {
-            return .{ .research_task_completed = try std.json.parseFromSliceLeaky(ResearchTaskCompleted, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "failed")) {
-            return .{ .research_task_failed = try std.json.parseFromSliceLeaky(ResearchTaskFailed, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .research_task_completed => .{ .research_task_completed = try std.json.parseFromSliceLeaky(ResearchTaskCompleted, allocator, input, options) },
+            .research_task_failed => .{ .research_task_failed = try std.json.parseFromSliceLeaky(ResearchTaskFailed, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -369,13 +371,10 @@ pub const OpenApiGetResearchResponse200 = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "completed")) {
-            return .{ .research_task_completed = try std.json.parseFromValueLeaky(ResearchTaskCompleted, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "failed")) {
-            return .{ .research_task_failed = try std.json.parseFromValueLeaky(ResearchTaskFailed, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .research_task_completed => .{ .research_task_completed = try std.json.parseFromValueLeaky(ResearchTaskCompleted, allocator, source, options) },
+            .research_task_failed => .{ .research_task_failed = try std.json.parseFromValueLeaky(ResearchTaskFailed, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -429,7 +428,7 @@ noinline fn openApiWriteFields(jw: *std.json.Stringify, record: [*]const u8, fie
     try jw.endObject();
 }
 
-fn openApiWriteObject(record: anytype, jw: anytype) !void {
+inline fn openApiWriteObject(record: anytype, jw: anytype) !void {
     const T = @TypeOf(record.*);
     const metadata = T.openApiFieldMetadata;
     if (@TypeOf(jw) == *std.json.Stringify) {

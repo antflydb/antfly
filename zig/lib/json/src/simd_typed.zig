@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const raw_json = @import("raw.zig");
 const strings = @import("simd_string.zig");
 const simd_stage1 = @import("simd_stage1.zig");
 
@@ -133,8 +134,9 @@ pub fn parseFromSliceLeaky(
 pub const record = @import("record_layout.zig");
 
 pub fn parseRecordLeaky(comptime T: type, allocator: Allocator, input: []const u8, options: json.ParseOptions) json.ParseError(json.Scanner)!T {
-    if (comptime record.collection(T)) {
+    if (comptime record.collection(T) or Parser.mapValue(T) != null) {
         var parser = try recordParser(allocator, input, options);
+        defer parser.releaseScanner();
         parser.skipWhitespace();
         const value = try parser.readNested(T);
         parser.skipWhitespace();
@@ -149,6 +151,7 @@ pub fn parseRecordLeaky(comptime T: type, allocator: Allocator, input: []const u
 
 noinline fn decodeRecord(layout: *const record.Layout, dest: [*]u8, allocator: Allocator, input: []const u8, options: json.ParseOptions) json.ParseError(json.Scanner)!void {
     var parser = try recordParser(allocator, input, options);
+    defer parser.releaseScanner();
     try parser.readRecord(layout, dest);
     parser.skipWhitespace();
     if (!parser.atEnd()) return error.SyntaxError;
@@ -161,6 +164,8 @@ fn recordParser(allocator: Allocator, input: []const u8, options: json.ParseOpti
 
 pub const Parser = struct {
     record_depth: usize = 0,
+    scanner_stack: ?std.BitStack = null,
+
     allocator: Allocator,
     input: []const u8,
     pos: usize,
@@ -174,6 +179,10 @@ pub const Parser = struct {
     has_string_controls: bool,
     structural_offsets: []const u32,
     structural_index: simd_stage1.StructuralIndex,
+
+    fn releaseScanner(self: *Parser) void {
+        if (self.scanner_stack) |*stack| stack.deinit();
+    }
 
     fn init(
         allocator: Allocator,
@@ -270,7 +279,15 @@ pub const Parser = struct {
 
     // One implementation per primitive, independent of the enclosing record.
     fn readField(self: *Parser, field: *const record.Field, destination: ?[*]u8, missing: bool) json.ParseError(json.Scanner)!void {
-        if (field.adapter) |read| return read(self, if (destination) |p| p + field.offset else null, missing);
+        const address = if (destination) |p| p + field.offset else null;
+        if (field.nested) {
+            const child = field.payload.nested;
+            const present = !missing and !(field.optional and self.consumeNull());
+            const output = if (field.optional and address != null) child.set_optional(address.?, present) else address;
+            if (present) try self.readRecord(child, output);
+            return;
+        }
+        if (field.payload.adapter) |read| return read(self, address, missing);
         switch (field.kind) {
             inline else => |kind| {
                 const T = kind.Type();
@@ -297,7 +314,7 @@ pub const Parser = struct {
         return true;
     }
 
-    fn readRecord(self: *Parser, layout: *const record.Layout, dest: [*]u8) json.ParseError(json.Scanner)!void {
+    fn readRecord(self: *Parser, layout: *const record.Layout, dest: ?[*]u8) json.ParseError(json.Scanner)!void {
         // Slice fields can refer to their parent schema recursively.
         if (self.record_depth >= 128) return error.SyntaxError;
         self.record_depth += 1;
@@ -341,16 +358,108 @@ pub const Parser = struct {
     // generated discriminator rules and RawObject/RawValue canonicalization.
     fn customValue(self: *Parser, comptime T: type) json.ParseError(json.Scanner)!T {
         var scanner = json.Scanner.initCompleteInput(self.allocator, self.input[self.pos..]);
-        defer scanner.deinit();
+        // Each successful hook consumes one complete value. Reuse only the
+        // empty nesting stack, leaving cursor and lexical state independent.
+        if (self.scanner_stack) |stack| scanner.stack = stack;
+        defer self.scanner_stack = scanner.stack;
         var options = self.options;
         options.allocate = self.allocate_strings;
         options.max_value_len = self.max_value_len;
         const value = try json.innerParse(T, self.allocator, &scanner, options);
+        if (scanner.stackHeight() != 0 or scanner.cursor == 0) return error.SyntaxError;
         self.pos += scanner.cursor;
         return value;
     }
 
+    // Share array growth and parsing across every layout of the same alignment.
+    // Element offsets are multiples of the exact Zig stride, including padding.
+    fn recordSlice(self: *Parser, comptime alignment: std.mem.Alignment, layout: *const record.Layout) json.ParseError(json.Scanner)![]align(alignment.toByteUnits()) u8 {
+        if (!self.consume('[')) return error.UnexpectedToken;
+        self.skipWhitespace();
+        var list: std.array_list.Aligned(u8, alignment) = .empty;
+        errdefer list.deinit(self.allocator);
+        if (!self.consume(']')) {
+            while (true) {
+                const next = try list.addManyAsSlice(self.allocator, layout.size);
+                try self.readRecord(layout, next.ptr);
+                self.skipWhitespace();
+                if (self.consume(']')) break;
+                if (!self.consume(',')) return error.SyntaxError;
+                self.skipWhitespace();
+            }
+        }
+        return list.toOwnedSlice(self.allocator);
+    }
+
+    // Only specialize the exact standard map wrapper. Other types with a
+    // member called map may have different key ownership or custom hooks.
+    pub fn mapValue(comptime T: type) ?type {
+        if (@typeInfo(T) != .@"struct" or !@hasField(T, "map")) return null;
+        const Map = @FieldType(T, "map");
+        if (!std.meta.hasFn(Map, "values")) return null;
+        const Slice = @typeInfo(@TypeOf(Map.values)).@"fn".return_type orelse return null;
+        if (@typeInfo(Slice) != .pointer or @typeInfo(Slice).pointer.size != .slice) return null;
+        const V = @typeInfo(Slice).pointer.child;
+        return if (T == json.ArrayHashMap(V)) V else null;
+    }
+
+    fn readMap(self: *Parser, comptime V: type) json.ParseError(json.Scanner)!json.ArrayHashMap(V) {
+        if (!self.consume('{')) return error.UnexpectedToken;
+        self.skipWhitespace();
+        var result: json.ArrayHashMap(V) = .{};
+        errdefer result.deinit(self.allocator);
+        if (!self.consume('}')) {
+            while (true) {
+                // std.json.ArrayHashMap uses nextAlloc for keys, independently
+                // of the caller's explicit value limit.
+                const name = blk: {
+                    const saved = self.max_value_len;
+                    defer self.max_value_len = saved;
+                    self.max_value_len = json.default_max_value_len;
+                    break :blk try self.key();
+                };
+                const stored = if (name == .direct and self.allocate_strings == .alloc_always)
+                    try self.allocator.dupe(u8, name.slice())
+                else
+                    name.slice();
+                const entry = try result.map.getOrPut(self.allocator, stored);
+                if (entry.found_existing and self.options.duplicate_field_behavior == .@"error") return error.DuplicateField;
+                const value = try self.readNested(V);
+                if (!entry.found_existing or self.options.duplicate_field_behavior == .use_last) entry.value_ptr.* = value;
+                self.skipWhitespace();
+                if (self.consume('}')) break;
+                if (!self.consume(',')) return error.SyntaxError;
+                self.skipWhitespace();
+            }
+        }
+        return result;
+    }
+
+    fn dynamic(self: *Parser) json.ParseError(json.Scanner)!json.Value {
+        if (self.atEnd()) return error.UnexpectedEndOfInput;
+        switch (self.input[self.pos]) {
+            '"' => return .{ .string = try self.parseStringAlloc() },
+            't', 'f' => return .{ .bool = try self.parseBool() },
+            'n' => return if (self.consumeNull()) .null else error.UnexpectedToken,
+            '[', '{' => return self.customValue(json.Value),
+            else => {
+                const number = try self.parseNumberLikeSlice();
+                if (!self.options.parse_numbers) return .{ .number_string = try self.allocator.dupe(u8, number) };
+                var value = json.Value.parseFromNumberSlice(number);
+                if (value == .number_string) value.number_string = try self.allocator.dupe(u8, number);
+                return value;
+            },
+        }
+    }
+
     pub fn readNested(self: *Parser, comptime T: type) json.ParseError(json.Scanner)!T {
+        if (T == json.Value) return self.dynamic();
+        if (comptime mapValue(T)) |V| return self.readMap(V);
+        if (comptime @typeInfo(T) == .pointer and record.collection(T)) {
+            const Child = @typeInfo(T).pointer.child;
+            const bytes = try self.recordSlice(.of(Child), record.get(Child));
+            return @as([*]Child, @ptrCast(bytes.ptr))[0 .. bytes.len / @sizeOf(Child)];
+        }
         if (comptime record.supports(T)) {
             var value: T = undefined;
             try self.readRecord(record.get(T), @ptrCast(&value));
@@ -363,6 +472,20 @@ pub const Parser = struct {
             defer str.deinit(self.allocator);
             if (str == .allocated) return error.UnexpectedToken;
             return T.openApiEnumFromString(str.slice());
+        }
+        if (T == raw_json.RawValue or T == raw_json.RawObject) {
+            // Unescaped, whitespace-free values already match the compact
+            // representation emitted by Raw.jsonParse. Keep independent ownership.
+            const start = self.pos;
+            if (T == raw_json.RawObject and (self.atEnd() or self.input[start] != '{')) return error.UnexpectedToken;
+            if (self.options.max_value_len == null) {
+                try self.skipUnknown();
+                const bytes = self.input[start..self.pos];
+                if (bytes.len <= raw_json.max_raw_nesting * 2 and
+                    std.mem.indexOfAny(u8, bytes, " \t\r\n\\") == null)
+                    return .{ .bytes = try self.allocator.dupe(u8, bytes) };
+                self.pos = start;
+            }
         }
         if (comptime record.Kind.of(T) != null) return self.parseType(T);
         switch (@typeInfo(T)) {

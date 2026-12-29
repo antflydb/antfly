@@ -492,6 +492,18 @@ pub const IndexEmbedderConfig = union(enum) {
     vertex_embedder_config: VertexEmbedderConfig,
     antfly_embedder_config: AntflyEmbedderConfig,
 
+    const variant_tags = std.StaticStringMap(std.meta.Tag(@This())).initComptime(.{
+        .{ "cloudflare", .cloudflare_embedder_config },
+        .{ "ollama", .ollama_embedder_config },
+        .{ "openai", .open_ai_embedder_config },
+        .{ "openrouter", .open_router_embedder_config },
+        .{ "bedrock", .bedrock_embedder_config },
+        .{ "cohere", .cohere_embedder_config },
+        .{ "gemini", .google_embedder_config },
+        .{ "vertex", .vertex_embedder_config },
+        .{ "antfly", .antfly_embedder_config },
+    });
+
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
             missing,
@@ -510,34 +522,17 @@ pub const IndexEmbedderConfig = union(enum) {
                 return error.MissingField;
             },
         };
-        if (std.mem.eql(u8, disc_str, "cloudflare")) {
-            return .{ .cloudflare_embedder_config = try std.json.parseFromSliceLeaky(CloudflareEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ollama")) {
-            return .{ .ollama_embedder_config = try std.json.parseFromSliceLeaky(OllamaEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "openai")) {
-            return .{ .open_ai_embedder_config = try std.json.parseFromSliceLeaky(OpenAIEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "openrouter")) {
-            return .{ .open_router_embedder_config = try std.json.parseFromSliceLeaky(OpenRouterEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "bedrock")) {
-            return .{ .bedrock_embedder_config = try std.json.parseFromSliceLeaky(BedrockEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "cohere")) {
-            return .{ .cohere_embedder_config = try std.json.parseFromSliceLeaky(CohereEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "gemini")) {
-            return .{ .google_embedder_config = try std.json.parseFromSliceLeaky(GoogleEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "vertex")) {
-            return .{ .vertex_embedder_config = try std.json.parseFromSliceLeaky(VertexEmbedderConfig, allocator, input, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "antfly")) {
-            return .{ .antfly_embedder_config = try std.json.parseFromSliceLeaky(AntflyEmbedderConfig, allocator, input, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .cloudflare_embedder_config => .{ .cloudflare_embedder_config = try std.json.parseFromSliceLeaky(CloudflareEmbedderConfig, allocator, input, options) },
+            .ollama_embedder_config => .{ .ollama_embedder_config = try std.json.parseFromSliceLeaky(OllamaEmbedderConfig, allocator, input, options) },
+            .open_ai_embedder_config => .{ .open_ai_embedder_config = try std.json.parseFromSliceLeaky(OpenAIEmbedderConfig, allocator, input, options) },
+            .open_router_embedder_config => .{ .open_router_embedder_config = try std.json.parseFromSliceLeaky(OpenRouterEmbedderConfig, allocator, input, options) },
+            .bedrock_embedder_config => .{ .bedrock_embedder_config = try std.json.parseFromSliceLeaky(BedrockEmbedderConfig, allocator, input, options) },
+            .cohere_embedder_config => .{ .cohere_embedder_config = try std.json.parseFromSliceLeaky(CohereEmbedderConfig, allocator, input, options) },
+            .google_embedder_config => .{ .google_embedder_config = try std.json.parseFromSliceLeaky(GoogleEmbedderConfig, allocator, input, options) },
+            .vertex_embedder_config => .{ .vertex_embedder_config = try std.json.parseFromSliceLeaky(VertexEmbedderConfig, allocator, input, options) },
+            .antfly_embedder_config => .{ .antfly_embedder_config = try std.json.parseFromSliceLeaky(AntflyEmbedderConfig, allocator, input, options) },
+        };
     }
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -554,34 +549,17 @@ pub const IndexEmbedderConfig = union(enum) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
-        if (std.mem.eql(u8, disc_str, "cloudflare")) {
-            return .{ .cloudflare_embedder_config = try std.json.parseFromValueLeaky(CloudflareEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "ollama")) {
-            return .{ .ollama_embedder_config = try std.json.parseFromValueLeaky(OllamaEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "openai")) {
-            return .{ .open_ai_embedder_config = try std.json.parseFromValueLeaky(OpenAIEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "openrouter")) {
-            return .{ .open_router_embedder_config = try std.json.parseFromValueLeaky(OpenRouterEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "bedrock")) {
-            return .{ .bedrock_embedder_config = try std.json.parseFromValueLeaky(BedrockEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "cohere")) {
-            return .{ .cohere_embedder_config = try std.json.parseFromValueLeaky(CohereEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "gemini")) {
-            return .{ .google_embedder_config = try std.json.parseFromValueLeaky(GoogleEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "vertex")) {
-            return .{ .vertex_embedder_config = try std.json.parseFromValueLeaky(VertexEmbedderConfig, allocator, source, options) };
-        }
-        if (std.mem.eql(u8, disc_str, "antfly")) {
-            return .{ .antfly_embedder_config = try std.json.parseFromValueLeaky(AntflyEmbedderConfig, allocator, source, options) };
-        }
-        return error.UnexpectedToken;
+        return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
+            .cloudflare_embedder_config => .{ .cloudflare_embedder_config = try std.json.parseFromValueLeaky(CloudflareEmbedderConfig, allocator, source, options) },
+            .ollama_embedder_config => .{ .ollama_embedder_config = try std.json.parseFromValueLeaky(OllamaEmbedderConfig, allocator, source, options) },
+            .open_ai_embedder_config => .{ .open_ai_embedder_config = try std.json.parseFromValueLeaky(OpenAIEmbedderConfig, allocator, source, options) },
+            .open_router_embedder_config => .{ .open_router_embedder_config = try std.json.parseFromValueLeaky(OpenRouterEmbedderConfig, allocator, source, options) },
+            .bedrock_embedder_config => .{ .bedrock_embedder_config = try std.json.parseFromValueLeaky(BedrockEmbedderConfig, allocator, source, options) },
+            .cohere_embedder_config => .{ .cohere_embedder_config = try std.json.parseFromValueLeaky(CohereEmbedderConfig, allocator, source, options) },
+            .google_embedder_config => .{ .google_embedder_config = try std.json.parseFromValueLeaky(GoogleEmbedderConfig, allocator, source, options) },
+            .vertex_embedder_config => .{ .vertex_embedder_config = try std.json.parseFromValueLeaky(VertexEmbedderConfig, allocator, source, options) },
+            .antfly_embedder_config => .{ .antfly_embedder_config = try std.json.parseFromValueLeaky(AntflyEmbedderConfig, allocator, source, options) },
+        };
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -779,7 +757,7 @@ noinline fn openApiWriteFields(jw: *std.json.Stringify, record: [*]const u8, fie
     try jw.endObject();
 }
 
-fn openApiWriteObject(record: anytype, jw: anytype) !void {
+inline fn openApiWriteObject(record: anytype, jw: anytype) !void {
     const T = @TypeOf(record.*);
     const metadata = T.openApiFieldMetadata;
     if (@TypeOf(jw) == *std.json.Stringify) {
