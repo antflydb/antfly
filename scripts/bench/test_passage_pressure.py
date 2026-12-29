@@ -1,0 +1,200 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import copy
+import json
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import passage_pressure as bench
+
+
+class TestPressure(unittest.TestCase):
+    def setUp(self):
+        self.setup = {
+            "schedule": "controlled",
+            "route": "auto",
+            "rows": 65536,
+            "queries": 96,
+            "rate": 300,
+            "limit_mib": 1024,
+            "guard_exact": False,
+            "sha256": "a" * 64,
+        }
+        self.records = []
+
+        def emit(event, **record):
+            self.records.append(f"passage_{event} {json.dumps(record)}")
+
+        def io(phase, q):
+            emit(
+                "io",
+                phase=phase,
+                quarter=q,
+                refaults=800,
+                major_faults=20,
+                anon=500,
+                file=100,
+                device={"reads": 3000, "bytes": 16_000_000, "writes": 0, "written": 0},
+            )
+
+        times = {
+            "first_us": 300000,
+            "p50_us": 350000,
+            "p95_us": 800000,
+            "p99_us": 830000,
+            "max_us": 850000,
+        }
+        emit(
+            "config",
+            rows=65536,
+            active_rows=5120,
+            schedule="controlled",
+            route="auto",
+            dims=768,
+            k=100,
+            queries=96,
+        )
+        io("load", 0)
+        emit(
+            "load",
+            ack_us=1800000,
+            searchable_us=2000000,
+            completed=4,
+            skipped=0,
+            latency=times,
+        )
+        for phase in bench.PHASES:
+            if phase == "settled":
+                emit("maintenance", elapsed_us=10)
+                io("maintenance", 0)
+            if phase == "reopened":
+                emit("reopen", elapsed_us=10)
+            for quarter in range(1, 5):
+                io(phase, quarter)
+            emit(
+                "pass",
+                phase=phase,
+                latency=times,
+                ordered="b" * 64,
+                work={"hbc_leaves_explored": 40, "hbc_approx_vectors_scored": 9000},
+            )
+        for cutoff in (20, 100):
+            emit("truth", cutoff=cutoff, matches=80 * cutoff, total=96 * cutoff)
+        self.control = bench.summary(self.records, self.setup)
+        self.control.update(setup=self.setup, flags=[])
+
+    def test_pressure_applies_to_control_only(self):
+        candidate = copy.deepcopy(self.control)
+        candidate["flags"] = ["COMPACT_METADATA_READS"]
+        for part in candidate["io"]:
+            part["device"]["reads"] = part["refaults"] = 0
+        result = bench.compare(self.control, candidate)
+        self.assertTrue(result["ordered_equal"])
+        self.assertEqual(result["indexed_reads_ratio"], 0)
+        self.assertTrue(bench.pressure(candidate)["rejected_by"])
+
+    def test_historical_undersized_controls(self):
+        for counts, median, tail in [(1703, 6238, 286644), (1650, 5938, 295748)]:
+            for q, part in enumerate(self.control["io"][1:5]):
+                part["device"]["reads"] = counts // 4 + int(q < counts % 4)
+            self.control["phases"]["indexed"].update(p50_us=median, p95_us=tail)
+            reasons = bench.pressure(self.control)["rejected_by"]
+            self.assertIn("first_query_outliers", reasons)
+            self.assertIn("insufficient_device_reads", reasons)
+
+    def test_pressure_must_persist(self):
+        self.control["io"][1]["device"]["reads"] = 50000
+        self.control["io"][3]["refaults"] = 0
+        self.control["io"][4]["device"]["reads"] = 5
+        self.assertEqual(
+            bench.pressure(self.control)["rejected_by"],
+            ["no_sustained_pressure_q3", "no_sustained_pressure_q4"],
+        )
+        with self.assertRaises(ValueError):
+            bench.validate_control(self.control, self.setup)
+
+    def test_exhaustive_scan_or_missing_arrivals_cannot_pass(self):
+        for field, value in [("hbc_leaves_explored", 40), ("completed", 4)]:
+            lines = [
+                line.replace(
+                    f'"{field}": {value}',
+                    f'"{field}": 1' if field == "completed" else f'"{field}": 0',
+                )
+                for line in self.records
+            ]
+            with self.assertRaises(ValueError):
+                bench.summary(lines, self.setup)
+
+    def test_wrong_control(self):
+        for key, value in [
+            ("schedule", "live"),
+            ("limit_mib", 2048),
+            ("guard_exact", True),
+            ("route", "hbc"),
+            ("rate", 6000),
+            ("sha256", "d" * 64),
+            ("rows", 204800),
+        ]:
+            with self.assertRaises(ValueError):
+                bench.validate_control(self.control, {**self.setup, key: value})
+        self.control["flags"] = ["LSM_MERGE_READS"]
+        with self.assertRaises(ValueError):
+            bench.validate_control(self.control, self.setup)
+
+    def test_storage_comparison_keeps_load_and_search_separate(self):
+        candidate = copy.deepcopy(self.control)
+        candidate["io"][0]["device"]["reads"] = 90000
+        candidate["ordered"] = "f" * 64
+        comparison = bench.compare(self.control, candidate)
+        self.assertFalse(comparison["ordered_equal"])
+        self.assertTrue(comparison["truth_equal"])
+        self.assertEqual(comparison["indexed_reads_ratio"], 1)
+        self.assertEqual(bench.phase_totals(candidate, "indexed")["reads"], 12000)
+        self.assertEqual(bench.phase_totals(candidate, "load")["reads"], 90000)
+
+    def test_partial_evidence_and_reopen_drift_are_rejected(self):
+        for prefix in ("passage_load", "passage_truth", "passage_io", "passage_pass"):
+            with self.assertRaises(ValueError):
+                bench.summary(
+                    [line for line in self.records if not line.startswith(prefix)],
+                    self.setup,
+                )
+        changed = self.records.copy()
+        changed[-3] = changed[-3].replace("b" * 64, "c" * 64)
+        with self.assertRaises(ValueError):
+            bench.summary(changed, self.setup)
+
+    def test_no_launch_without_verified_control(self):
+        args = mock.Mock(
+            rows=65536,
+            queries=96,
+            rate=300,
+            limit_mib=1024,
+            enable=["RETAIN_POSTING_PAGES"],
+            guard_exact=False,
+            control=None,
+            binary=Path(__file__),
+        )
+        args.output.exists.return_value = False
+        args.output.suffix = ".json"
+        with (
+            mock.patch.object(bench, "docker", return_value=""),
+            mock.patch.object(bench.subprocess, "run") as launch,
+        ):
+            with self.assertRaises(ValueError):
+                bench.run(args)
+            launch.assert_not_called()
