@@ -1096,11 +1096,37 @@ def test_pdf_transcript_edit_republishes_without_reader(
         )
         assert published()["generation"] == generation and page() == old
         other_edit["text_sha256"] = saved_hash
-    committed = commit_edit("event")
-    assert committed.ok and committed.json()["status"] == "committed", committed.text[
-        :300
-    ]
-    assert stateful_api.get(f"/tables/{journal}/documents/event")["id"] == edit["event"]
+
+    def check_decision(response, decision, proposal):
+        # A 202 can be a durable decision awaiting propagation. Never replay
+        # the write. Require the exact journal event and, below, its page
+        # generation and both search projections. Repair-required is a failure.
+        pending = response.status_code == 202
+        if pending:
+            assert response.json()["status"] in {
+                "committed_visibility_pending",
+                "committed_recovery_pending",
+            }, response.text[:300]
+        else:
+            assert (
+                response.status_code == 200 and response.json()["status"] == "committed"
+            ), response.text[:300]
+
+        def visible():
+            row = stateful_api._request(
+                "GET", f"/tables/{journal}/documents/{decision}"
+            )
+            if pending and row.status_code in (404, 503):
+                return False
+            assert row.status_code == 200, row.text[:300]
+            assert row.json()["id"] == proposal["event"]
+            return True
+
+        assert wait_until(visible, timeout_s=40, interval_s=0.25), (
+            stateful_api.debug_logs()[-4000:]
+        )
+
+    check_decision(commit_edit("event"), "event", edit)
     transform["expected_version"] = version
     rejected()
     assert wait_until(
@@ -1278,18 +1304,15 @@ def test_pdf_transcript_edit_republishes_without_reader(
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(submit, ("c", "d")))
-    winners = [
-        (key, proposal)
-        for key, proposal, response in results
-        if response.ok and response.json().get("status") == "committed"
-    ]
+    winners = [r for r in results if r[2].status_code in (200, 202)]
     assert len(winners) == 1, [response.text[:300] for _, _, response in results]
-    winner, accepted = winners[0]
+    winner, accepted, reply = winners[0]
+    check_decision(reply, winner, accepted)
     for key, _, response in results:
-        decision = stateful_api._request("GET", f"/tables/{journal}/documents/{key}")
-        if key == winner:
-            assert decision.json()["id"] == accepted["event"]
-        else:
+        if key != winner:
+            decision = stateful_api._request(
+                "GET", f"/tables/{journal}/documents/{key}"
+            )
             assert decision.status_code == 404
             assert (
                 response.status_code == 409 and response.json()["status"] == "aborted"
