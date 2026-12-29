@@ -678,7 +678,7 @@ fn witnessDDLError(ctx: *httpx.Context, err: anyerror) !httpx.Response {
         error.ForeignKeyPartialSupportIndexRequired, error.RelationalIndexNotReady => jsonErrorResponse(ctx, 409, "foreign-key support changed or is still building; refresh the schema and retry"),
         error.ForeignKeyTargetNotUnique, error.ForeignKeyTypeMismatch, error.ForeignKeyParentTableNotFound => jsonErrorResponse(ctx, 400, "foreign key requires an existing parent with a matching ordered unique key and compatible scalar column types"),
         error.TableGenerationChanged, error.SchemaVersionChanged, error.TableTransitionActive, error.ConstraintRetirementInProgress => jsonErrorResponse(ctx, 409, "parent schema changed or has active maintenance; refresh and retry"),
-        error.MetadataUnavailable, error.NotLeader, error.ProposalDropped => jsonErrorResponse(ctx, 503, "foreign-key support metadata is unavailable; retry"),
+        error.MetadataUnavailable, error.NotLeader, error.ProposalDropped => jsonErrorResponse(ctx, 503, public_table_http.schema_authority_unavailable_message),
         error.SettingAuthorityUnavailable => jsonErrorResponse(ctx, 503, "metadata setting authority is not configured; contact an operator before retrying foreign-key publication"),
         error.InvalidSchemaUpdateRequest, error.InvalidCreateTableRequest => jsonErrorResponse(ctx, 400, "invalid relational schema definition"),
         error.UnsupportedRestoreSource => jsonErrorResponse(ctx, 409, "online schema rewrite requires row-derived indexes and completed source maintenance; independently authored artifacts are unsupported"),
@@ -28301,7 +28301,10 @@ test "httpx schema rewrite accepted job atomically stores draft and preserves id
         .delete = Fixture.delete,
         .delete_many = Fixture.deleteMany,
     }));
-    api_server.restore_dispatch_paused.store(true, .release);
+    // A paused owner may not even admit a rewrite. Hold only the
+    // dispatcher's nonblocking execution gate while testing admission.
+    try std.testing.expect(api_server.restore_dispatch_mutex.tryLock());
+    defer api_server.restore_dispatch_mutex.unlock();
     var server: HttpxE2eServer = undefined;
     try server.init(alloc, &api_server);
     defer server.deinit();
@@ -28314,6 +28317,16 @@ test "httpx schema rewrite accepted job atomically stores draft and preserves id
     const url = try std.fmt.allocPrint(alloc, "{s}/db/v1/tables/docs/schema?rewrite=true", .{base});
     defer alloc.free(url);
     const headers = [_][2][]const u8{ .{ "content-type", "application/merge-patch+json" }, .{ "if-match", "\"schema-1\"" }, .{ "idempotency-key", "rewrite-accepted" } };
+    {
+        api_server.restore_dispatch_paused.store(true, .release);
+        defer api_server.restore_dispatch_paused.store(false, .release);
+        var paused = try requestWithRetry(&client, io.io(), .PATCH, url, patch, &headers, 20);
+        defer paused.deinit();
+        try std.testing.expectEqual(@as(u16, 503), paused.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, paused.body.?, public_table_http.schema_authority_unavailable_message) != null);
+        try std.testing.expectEqual(@as(u32, 0), fixture.creates.load(.monotonic));
+        try std.testing.expectEqual(@as(u32, 0), fixture.admissions.load(.monotonic));
+    }
     var accepted = try requestWithRetry(&client, io.io(), .PATCH, url, patch, &headers, 20);
     defer accepted.deinit();
     if (accepted.status.code != 202) std.debug.print("schema rewrite admission response: {s}\n", .{accepted.body orelse ""});

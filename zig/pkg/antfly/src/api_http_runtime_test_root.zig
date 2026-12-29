@@ -129,6 +129,7 @@ test "storage artifact inspection carries the reprocess intent across the owner 
 pub const antfly_sources = @import("source_owner_physical.zig");
 
 test "system catalog routing and transport discovery" {
+    _ = @import("api/raft_catalog_forwarding.zig");
     _ = @import("api/table_reads.zig").consumer_tests;
     _ = @import("api/table_catalog.zig");
     _ = @import("api/distributed_candidate_source.zig");

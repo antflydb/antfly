@@ -42,6 +42,8 @@ const Source = struct {
     prepares: usize = 0,
     observations: usize = 0,
     unavailable_reads: usize = 0,
+    lost_reply_pending: bool = false,
+    journal_reads_after_loss: usize = 0,
     locked: bool = false,
     lose: enum { none, before, after, superseded } = .none,
     hide: bool = false,
@@ -60,7 +62,16 @@ const Source = struct {
         try self.apply(a, .{ .activate_topology_protocol = bytes });
         return self.index;
     }
-    pub fn ensureLinearizableReadWithContext(_: *@This(), _: Context) !void {}
+    pub fn ensureLinearizableReadWithContext(self: *@This(), _: Context) !void {
+        // The service can recover the exact journal entry before the SQL
+        // client observes the lost reply. Fail that barrier separately
+        // from the client's subsequent outcome RPCs, never the preflight.
+        if (!self.lost_reply_pending) return;
+        try std.testing.expect(!self.locked);
+        self.lost_reply_pending = false;
+        self.journal_reads_after_loss += 1;
+        if (self.hide or self.unavailable_reads != 0) return error.ReadUnavailable;
+    }
     pub fn lockCatalogMutation(self: *@This()) void {
         std.debug.assert(!self.locked);
         self.locked = true;
@@ -117,7 +128,10 @@ const Source = struct {
             allocator.fail_index = allocator.alloc_index;
             allocator.resize_fail_index = allocator.resize_index;
         }
-        if (loss == .after) return error.MetadataMutationOutcomeUnknown;
+        if (loss == .after) {
+            self.lost_reply_pending = true;
+            return error.MetadataMutationOutcomeUnknown;
+        }
         return self.index;
     }
     pub fn waitForTransitionAppliedWithContext(self: *@This(), _: u64, _: Context) !void {
@@ -125,6 +139,7 @@ const Source = struct {
     }
     fn call(raw: *anyopaque, alloc: A, context: Context, input: @import("../../../system_catalog/server_call.zig").Call) ![]u8 {
         const self: *@This() = @ptrCast(@alignCast(raw));
+        defer self.lost_reply_pending = false;
         return switch (input) {
             .sql_catalog_prepare => |request| blk: {
                 self.prepares += 1;
@@ -226,6 +241,7 @@ test "SQL catalog ordinary scoped evolution observes lost replies without replay
             // The namespace journal is also used by CREATE TEMP TABLE.
             const namespace = std.mem.startsWith(u8, sql, "CREATE SCHEMA");
             const reads = source.observations;
+            const barriers = source.journal_reads_after_loss;
             if (namespace) source.unavailable_reads = 1;
             const outcome = try executeSql(&server, alloc, .{ .sql_command_fence = &fence }, sql);
             const receipt = outcome.catalog_receipt orelse return error.MissingOrdinaryReceipt;
@@ -240,7 +256,8 @@ test "SQL catalog ordinary scoped evolution observes lost replies without replay
                 continue;
             }
             try std.testing.expectEqual(.committed, receipt.state);
-            if (namespace) try std.testing.expectEqual(reads + 2, source.observations);
+            try std.testing.expectEqual(barriers + 1, source.journal_reads_after_loss);
+            try std.testing.expectEqual(reads + @as(usize, if (namespace) 2 else 0), source.observations);
             const before = try store.systemCatalogMeta(alloc, group);
             const observed = try @import("../recovery/catalog_recovery.zig").recover(&server, null, .{}, alloc, receipt.recovery_token);
             try std.testing.expectEqualDeep(receipt.catalog_revision, observed.catalog_revision);
@@ -272,6 +289,7 @@ test "SQL catalog ordinary connectionless database creation returns a recoverabl
     const receipt = outcome.catalog_receipt orelse return error.MissingOrdinaryReceipt;
     try std.testing.expectEqual(.unknown, receipt.state);
     try std.testing.expectEqual(@as(usize, 1), source.applied);
+    try std.testing.expectEqual(@as(usize, 1), source.journal_reads_after_loss);
 
     // An unclassified error stops immediately. Persistent read failures
     // remain unknown after three attempts at the same receipt.

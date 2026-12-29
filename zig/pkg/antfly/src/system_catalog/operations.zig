@@ -800,6 +800,7 @@ test "system catalog sequence service uses actual outcomes and preserves proposa
         proposals: usize = 0,
         waits: usize = 0,
         wait_failure: bool = false,
+        recovery_unavailable: bool = false,
         cancel_on_validate: ?*std.atomic.Value(bool) = null,
         fail_reply: ?*t.FailingAllocator = null,
         pub fn ensureSqlSequenceDecoderReadyWithContext(_: *@This(), _: operation.RequestContext) !void {}
@@ -817,6 +818,7 @@ test "system catalog sequence service uses actual outcomes and preserves proposa
         }
         pub fn ensureLinearizableReadWithContext(self: *@This(), _: operation.RequestContext) !void {
             try t.expect(!self.locked);
+            if (self.waits > 0 and self.recovery_unavailable) return error.ReadUnavailable;
         }
         pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), _: operation.RequestContext, ready: bool) !void {
             try t.expect(ready and self.locked);
@@ -885,6 +887,17 @@ test "system catalog sequence service uses actual outcomes and preserves proposa
         try t.expectEqual(@as(usize, 1), svc.proposals);
     }
     svc = .{ .wait_failure = true };
+    {
+        const bytes = try mutateSqlSequence(&svc, t.allocator, context, request);
+        defer t.allocator.free(bytes);
+        var parsed = try std.json.parseFromSlice(sequence.Outcome, t.allocator, bytes, .{});
+        defer parsed.deinit();
+        try t.expectEqualDeep(svc.store.observed, parsed.value);
+        try t.expectEqual(@as(usize, 1), svc.proposals);
+        try t.expectEqual(@as(usize, 1), svc.waits);
+        try t.expectEqual(@as(usize, 1), svc.store.reads);
+    }
+    svc = .{ .wait_failure = true, .recovery_unavailable = true };
     try t.expectError(error.MetadataMutationOutcomeUnknown, mutateSqlSequence(&svc, t.allocator, context, request));
     try t.expectEqual(@as(usize, 1), svc.proposals);
     try t.expectEqual(@as(usize, 0), svc.store.reads);

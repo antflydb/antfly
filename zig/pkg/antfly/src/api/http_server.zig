@@ -35833,7 +35833,7 @@ fn contextualWitnessDDLError(alloc: std.mem.Allocator, err: anyerror) !contextua
         error.ForeignKeyPartialSupportIndexRequired, error.RelationalIndexNotReady => contextualJsonErrorResponse(alloc, 409, "foreign-key support changed or is still building; refresh the schema and retry"),
         error.ForeignKeyTargetNotUnique, error.ForeignKeyTypeMismatch, error.ForeignKeyParentTableNotFound => contextualJsonErrorResponse(alloc, 400, "foreign key requires an existing parent with a matching ordered unique key and compatible scalar column types"),
         error.TableGenerationChanged, error.SchemaVersionChanged, error.TableTransitionActive, error.ConstraintRetirementInProgress => contextualJsonErrorResponse(alloc, 409, "parent schema changed or has active maintenance; refresh and retry"),
-        error.MetadataUnavailable, error.NotLeader, error.ProposalDropped => contextualRetryableTextResponse(alloc, 503, "foreign-key support metadata is unavailable; retry"),
+        error.MetadataUnavailable, error.NotLeader, error.ProposalDropped => contextualRetryableTextResponse(alloc, 503, public_table_http.schema_authority_unavailable_message),
         error.InvalidSchemaUpdateRequest, error.InvalidCreateTableRequest => contextualJsonErrorResponse(alloc, 400, "invalid relational schema definition"),
         error.MetadataMutationOutcomeUnknown => contextualMutationOutcomeUnknownTextResponse(alloc, "foreign-key support mutation outcome is unknown; observe table state before retrying"),
         else => err,
@@ -71647,7 +71647,13 @@ test "system catalog identity failures remain unavailable across status adapters
         });
         defer response.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u16, 503), response.status);
-        try std.testing.expectEqualStrings("CatalogRoutingUnavailable", response.body);
+        const Failure = struct { code: []const u8, message: []const u8, retryable: bool, retry_after_ms: u32 };
+        const failure = try std.json.parseFromSlice(Failure, std.testing.allocator, response.body, .{});
+        defer failure.deinit();
+        try std.testing.expectEqualStrings("transaction_precommit_read_unavailable", failure.value.code);
+        try std.testing.expectEqualStrings("Table routing is unavailable. No mutation was admitted.", failure.value.message);
+        try std.testing.expect(failure.value.retryable);
+        try std.testing.expectEqual(@as(u32, 1000), failure.value.retry_after_ms);
     }
 }
 

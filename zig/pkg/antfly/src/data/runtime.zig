@@ -82663,6 +82663,7 @@ fn implementationTests() type {
                 dirty_on_report: ?*DataServer = null,
                 updates_supported: bool = true,
                 update_probes: usize = 0,
+                capability_reads: usize = 0,
                 fallback_reports: usize = 0,
                 stall_report: bool = false,
                 reject_update: bool = false,
@@ -82687,6 +82688,21 @@ fn implementationTests() type {
                     if (self.delayed_error) |err| {
                         self.vopr_io.monotonic_ns += 2 * std.time.ns_per_s;
                         return err;
+                    }
+                    // Successful reports refresh the peer's catalog protocol.
+                    // A failed probe is deliberately nonfatal to publication.
+                    if (std.mem.endsWith(u8, request.uri, antfly.metadata_http_routes.Routes.capabilities)) {
+                        try std.testing.expectEqual(antfly.common.http.Method.GET, request.method);
+                        const timeout = request.timeout_ms orelse return error.UnboundedCapabilityRead;
+                        try std.testing.expect(timeout > 0 and timeout <= 150);
+                        self.capability_reads += 1;
+                        return .{
+                            .status = 200,
+                            .body = try std.json.Stringify.valueAlloc(response_alloc, antfly.metadata_api.MetadataCapabilities{
+                                .catalog_routing_protocol_min = antfly.metadata_api.catalog_routing_protocol_current,
+                                .catalog_routing_protocol_max = antfly.metadata_api.catalog_routing_protocol_current,
+                            }, .{}),
+                        };
                     }
                     if (std.mem.endsWith(u8, request.uri, antfly.metadata_http_routes.Routes.head)) {
                         try std.testing.expectEqual(antfly.common.http.Method.GET, request.method);
@@ -83011,6 +83027,7 @@ fn implementationTests() type {
                 try std.testing.expectEqual(started_ns + std.time.ns_per_s, source.awakeNs());
                 try std.testing.expectEqual(delivered_before + 1, metadata_transport.fallback_reports);
             }
+            try std.testing.expect(metadata_transport.capability_reads > 0);
             try vopr_io.ensureNoCapabilityViolation();
         }
 

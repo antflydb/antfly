@@ -1153,6 +1153,8 @@ test "query dependency errors expose a stable JSON retry contract" {
     try std.testing.expect(parsed.value.retryable);
 }
 
+pub const schema_authority_unavailable_message = "The metadata service is temporarily unavailable. Retry the schema change.";
+
 /// Only for reads known to precede *every* mutation attempt. This code
 /// authorizes replay, including by callers without an idempotency key.
 pub fn precommitReadUnavailable(alloc: std.mem.Allocator, comptime read: enum { routing, integrity }) !OwnedResponse {
