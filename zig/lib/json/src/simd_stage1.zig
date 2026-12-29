@@ -61,6 +61,25 @@ pub fn buildStructuralIndexAlloc(allocator: Allocator, input: []const u8) Alloca
             has_non_ascii = true;
         }
 
+        // Unescaped quote parity marks the lanes inside strings. Escaped
+        // blocks retain the scalar state machine across block boundaries.
+        if (comptime @import("builtin").target.cpu.arch.endian() == .little) {
+            if (!escaped and maskFor(chunk, '\\') == 0) {
+                const quotes = maskFor(chunk, '"');
+                var inside = quotes;
+                inline for (.{ 1, 2, 4, 8 }) |shift| inside ^= inside << shift;
+                if (in_string) inside = ~inside;
+                in_string = (inside >> (lane_count - 1)) != 0;
+                const controls: Mask = @bitCast(chunk < @as(Vec, @splat(0x20)));
+                if (controls & inside != 0) has_string_controls = true;
+                const punctuation = maskFor(chunk, '{') | maskFor(chunk, '}') |
+                    maskFor(chunk, '[') | maskFor(chunk, ']') | maskFor(chunk, ':') | maskFor(chunk, ',');
+                try appendLanes(allocator, &quote_offsets, i, quotes);
+                try appendLanes(allocator, &offsets, i, punctuation & ~inside);
+                continue;
+            }
+        }
+
         for (input[i .. i + lane_count], 0..) |b, lane| {
             const offset: u32 = @intCast(i + lane);
             if (b == '\\') has_escapes = true;
@@ -128,13 +147,26 @@ pub fn buildStructuralIndexAlloc(allocator: Allocator, input: []const u8) Alloca
         }
     }
 
+    const owned_offsets = try offsets.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_offsets);
     return .{
-        .offsets = try offsets.toOwnedSlice(allocator),
+        .offsets = owned_offsets,
         .quote_offsets = try quote_offsets.toOwnedSlice(allocator),
         .has_escapes = has_escapes,
         .has_non_ascii = has_non_ascii,
         .has_string_controls = has_string_controls,
     };
+}
+
+inline fn maskFor(chunk: Vec, comptime byte: u8) Mask {
+    return @bitCast(chunk == @as(Vec, @splat(byte)));
+}
+
+inline fn appendLanes(allocator: Allocator, list: *std.ArrayListUnmanaged(u32), base: usize, lanes: Mask) !void {
+    var pending = lanes;
+    while (pending != 0) : (pending &= pending - 1) {
+        try list.append(allocator, @intCast(base + @ctz(pending)));
+    }
 }
 
 fn hasAnyNonAscii(chunk: Vec) bool {
@@ -188,8 +220,10 @@ fn buildStructuralIndexScalarAlloc(allocator: Allocator, input: []const u8) Allo
         }
     }
 
+    const owned_offsets = try offsets.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_offsets);
     return .{
-        .offsets = try offsets.toOwnedSlice(allocator),
+        .offsets = owned_offsets,
         .quote_offsets = try quote_offsets.toOwnedSlice(allocator),
         .has_escapes = has_escapes,
         .has_non_ascii = has_non_ascii,
@@ -259,4 +293,20 @@ test "stage1 structural masking excludes punctuation inside strings" {
 
     const expected_quotes = [_]u32{ 1, 5, 7, 19, 21, 26 };
     try std.testing.expectEqualDeep(expected_quotes[0..], idx.quote_offsets);
+}
+
+test "structural masks match scalar indexing at all escape and quote alignments" {
+    const a = std.testing.allocator;
+    var buffer: [97]u8 = undefined;
+    const bytes = "aa}{:\",[]\\\\\x01\né\"";
+    var rng = std.Random.DefaultPrng.init(7347);
+    for (0..512) |i| {
+        for (&buffer) |*byte| byte.* = bytes[rng.random().uintLessThan(usize, bytes.len)];
+        const input = buffer[0 .. buffer.len - i % lane_count];
+        var actual = try buildStructuralIndexAlloc(a, input);
+        defer actual.deinit(a);
+        var expected = try buildStructuralIndexScalarAlloc(a, input);
+        defer expected.deinit(a);
+        try std.testing.expectEqualDeep(expected, actual);
+    }
 }

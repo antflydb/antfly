@@ -793,7 +793,7 @@ fn replicationDestinationsAllowed(
     identity: ?AuthenticatedIdentity,
     replication_sources_json: []const u8,
 ) !bool {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, replication_sources_json, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, replication_sources_json, .{});
     defer parsed.deinit();
     const sources = switch (parsed.value) {
         .array => |array| array.items,
@@ -859,7 +859,7 @@ fn graphResolverDestinationsAllowed(
     indexes_json: []const u8,
     single_index: bool,
 ) !bool {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, indexes_json, .{});
     defer parsed.deinit();
     if (single_index) return try graphResolverDestinationsAllowedInConfig(alloc, identity, parsed.value);
     if (parsed.value != .object) return error.InvalidCreateTableRequest;
@@ -8262,12 +8262,12 @@ pub const AntflyApiHandler = struct {
                             return error.QueryDeliveryFailed;
                         }).bytes;
                         try self.chargeEncoded(bytes.len);
-                        break :value try std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), bytes, .{ .allocate = .alloc_if_needed });
+                        break :value try ant_json.parseFromSliceLeaky(ant_json.Value, scratch.allocator(), bytes, .{ .allocate = .alloc_if_needed });
                     } else null;
                     const values = if (!self.legacy and self.flat) computed.? else value: {
                         if (view.encoded_sources.len != 0) if (view.encoded_sources[hit_index]) |source| {
                             try self.chargeEncoded(source.bytes.len);
-                            break :value try std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), source.bytes, .{ .allocate = .alloc_if_needed });
+                            break :value try ant_json.parseFromSliceLeaky(ant_json.Value, scratch.allocator(), source.bytes, .{ .allocate = .alloc_if_needed });
                         };
                         const source = hit_._source orelse return error.InferenceSourceUnavailable;
                         break :value std.json.Value{ .object = source.map };
@@ -8383,11 +8383,11 @@ pub const AntflyApiHandler = struct {
                 };
                 if (flat) for (group.images.items, 0..) |field, i| {
                     const encoded = try std.json.Stringify.valueAlloc(a, .{ .call = "is_missing", .args = .{.{ .field = field }} }, .{});
-                    try selected.put(a, try std.fmt.allocPrint(a, "m{d}", .{i}), try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{}));
+                    try selected.put(a, try std.fmt.allocPrint(a, "m{d}", .{i}), try ant_json.parseFromSliceLeaky(ant_json.Value, a, encoded, .{}));
                 };
                 for (group.identity_images.items, 0..) |field, i| {
                     const encoded = try std.json.Stringify.valueAlloc(a, .{ .call = "value_identity", .args = .{.{ .field = field }} }, .{});
-                    try selected.put(a, try std.fmt.allocPrint(a, "i{d}", .{i}), try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{}));
+                    try selected.put(a, try std.fmt.allocPrint(a, "i{d}", .{i}), try ant_json.parseFromSliceLeaky(ant_json.Value, a, encoded, .{}));
                 }
                 const first = references[group.references.items[0]];
                 const query = try std.json.Stringify.valueAlloc(a, .{
@@ -8430,7 +8430,7 @@ pub const AntflyApiHandler = struct {
                 if (!collector.consumed) {
                     const bytes = if (collector.wire.items.len != 0) collector.wire.items else response.body;
                     if (bytes.len > 32 * 1024 * 1024) return error.InferenceRequestTooLarge;
-                    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+                    const parsed = try ant_json.parseFromSliceLeaky(ant_json.Value, a, bytes, .{});
                     const responses = at(parsed, "responses") orelse return error.InferenceUpstreamUnavailable;
                     if (responses != .array or responses.array.items.len != 1) return error.InferenceUpstreamUnavailable;
                     const result = responses.array.items[0];
@@ -12460,7 +12460,7 @@ pub const AntflyApiHandler = struct {
         const arena = arena_impl.allocator();
         const start = std.json.parseFromSliceLeaky(metadata_openapi.ResearchJobStartRequest, arena, body_data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
             return jsonErrorResponse(ctx, 400, "invalid research job request");
-        const raw = std.json.parseFromSliceLeaky(std.json.Value, arena, body_data, .{ .allocate = .alloc_always }) catch
+        const raw = ant_json.parseFromSliceLeaky(ant_json.Value, arena, body_data, .{ .allocate = .alloc_always }) catch
             return jsonErrorResponse(ctx, 400, "invalid research job request");
         const raw_request = raw.object.get("request") orelse return jsonErrorResponse(ctx, 400, "invalid research job request");
         research_jobs.validateRequest(arena, raw_request) catch |err| return researchJobErrorResponse(ctx, admission, err);
@@ -13555,7 +13555,7 @@ pub const AntflyApiHandler = struct {
         if (schema.storage_mode != .document or schema.external_base_source != null or schema.ttl_duration_ns != 0 or
             schema.hasDocumentSqlDeclarations())
             return jsonErrorResponse(ctx, 400, "encrypted primary creation supports local document schemas without SQL declarations or TTL");
-        const indexes = try std.json.parseFromSlice(std.json.Value, a, definition.indexes_json orelse "{}", .{});
+        const indexes = try ant_json.parseFromSlice(ant_json.Value, a, definition.indexes_json orelse "{}", .{});
         defer indexes.deinit();
         if (indexes.value != .object or indexes.value.object.count() != 0)
             return jsonErrorResponse(ctx, 400, "encrypted primary creation does not yet support indexes");
@@ -13658,7 +13658,7 @@ pub const AntflyApiHandler = struct {
             const id = try std.fmt.allocPrint(scratch, "{d}", .{range.group_id});
             try shards.map.put(scratch, id, .{ .byte_range = .{ range.start_key, range.end_key orelse "" } });
         }
-        const schema = try std.json.parseFromSliceLeaky(std.json.Value, scratch, table.schema_json, .{ .parse_numbers = false });
+        const schema = try ant_json.parseFromSliceLeaky(ant_json.Value, scratch, table.schema_json, .{ .parse_numbers = false });
         return std.json.Stringify.valueAlloc(a, .{
             .name = table.name,
             .table_id = try std.fmt.allocPrint(scratch, "{d}", .{table.table_id}),
@@ -14316,7 +14316,7 @@ pub const AntflyApiHandler = struct {
         const can_route_native = target.isDefault() and self.nativePointRoutingEnabled();
         const max_body: usize = if (can_route_native) @max(ops.max_write_request_bytes, point.max_write_request_bytes) else ops.max_write_request_bytes;
         if (body.len > max_body) return jsonErrorResponse(ctx, 413, "managed document batch exceeds byte limit");
-        var parsed = std.json.parseFromSlice(std.json.Value, a, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+        var parsed = ant_json.parseFromSlice(ant_json.Value, a, body, .{ .parse_numbers = false }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return jsonErrorResponse(ctx, 400, "invalid managed document batch"),
         };
@@ -15592,7 +15592,7 @@ pub const AntflyApiHandler = struct {
         else blk: {
             var scratch = @import("managed_point_operations.zig").sensitiveScratch(a);
             const temp = if (decrypt) scratch.allocator() else a;
-            var decoded = try std.json.parseFromSlice(std.json.Value, temp, owned.row.json, .{});
+            var decoded = try ant_json.parseFromSlice(ant_json.Value, temp, owned.row.json, .{});
             defer decoded.deinit();
             const document_query = @import("antfly_local_sources").storage_db_document_query;
             var projected = try document_query.projectLookupView(temp, decoded.value, options.opts);
@@ -15650,7 +15650,7 @@ pub const AntflyApiHandler = struct {
         }) orelse return releaseDocumentAbsence(ctx, admission);
         defer result.deinit();
 
-        var decoded = std.json.parseFromSlice(std.json.Value, a, result.row.json, .{ .parse_numbers = false }) catch |err| switch (err) {
+        var decoded = ant_json.parseFromSlice(ant_json.Value, a, result.row.json, .{ .parse_numbers = false }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 503, "native document read unavailable"),
         };
@@ -16251,7 +16251,7 @@ pub const AntflyApiHandler = struct {
         if (std.mem.startsWith(u8, name, "_privacy_")) return try jsonErrorResponse(ctx, 409, "privacy-managed artifacts must be changed through the table Privacy API");
         const record = (try self.api_server.loadOwnedTableRecord(ctx.allocator, table)) orelse return null;
         defer @import("../metadata/table_manager.zig").freeTable(ctx.allocator, record);
-        var root = try std.json.parseFromSlice(std.json.Value, ctx.allocator, record.indexes_json, .{});
+        var root = try ant_json.parseFromSlice(ant_json.Value, ctx.allocator, record.indexes_json, .{});
         defer root.deinit();
         var resource = (try @import("antfly_local_sources").privacy_catalog.current(ctx.allocator, root.value)) orelse return null;
         defer resource.deinit();
@@ -22538,7 +22538,7 @@ test "httpx SQL malformed catalog requests fail before publication" {
             var response = try h.executeSQL(&ctx);
             defer response.deinit();
             try std.testing.expectEqual(status, response.status.code);
-            const diagnostic = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+            const diagnostic = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
             defer diagnostic.deinit();
             try std.testing.expectEqualStrings(code, diagnostic.value.object.get("code").?.string);
             if (std.mem.indexOf(u8, sql, "DEFAULT (SELECT") != null)
@@ -23195,7 +23195,7 @@ test "httpx SQL catalog original multi column generated rows match PostgreSQL af
             try row.object.put(a, "status", if (input.status) |status| .{ .string = status } else .null);
             try row.object.put(a, "amount", .{ .string = input.amount });
             try row.object.put(a, "fee", .{ .string = input.fee });
-            try row.object.put(a, "metadata", try std.json.parseFromSliceLeaky(std.json.Value, a, input.metadata_json, .{ .parse_numbers = false }));
+            try row.object.put(a, "metadata", try ant_json.parseFromSliceLeaky(ant_json.Value, a, input.metadata_json, .{ .parse_numbers = false }));
             write.* = .{ .key = input.id, .value = try std.json.Stringify.valueAlloc(a, row, .{}) };
         }
         var seed_reads = table_reads.BoundTableReadSource.init("generated_expr_records", 8, &seed, raft_mod.read_gate.alreadyReadSafeBarrier());
@@ -23652,7 +23652,7 @@ test "httpx SQL joined source RETURNING preserves native array storage and Postg
         defer stored.deinit(a);
         try std.testing.expectEqual(@as(usize, if (std.mem.startsWith(u8, entry.sql, "DELETE")) 0 else 2), stored.documents.len);
         for (stored.documents) |document| {
-            const value = try std.json.parseFromSliceLeaky(std.json.Value, a, document.json, .{});
+            const value = try ant_json.parseFromSliceLeaky(ant_json.Value, a, document.json, .{});
             const unchanged = entry.duplicates and std.mem.eql(u8, document.id, "b");
             try std.testing.expectEqualStrings(if (unchanged) "old" else "new", value.object.get("cold").?.string);
             const array = try local.sql_array_wire.decodeLeaky(a, .int64, value.object.get("a").?, .{});
@@ -23669,7 +23669,7 @@ test "httpx SQL catalog expressions preserve nullable typed schemas through nati
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var schema = try std.json.parseFromSliceLeaky(std.json.Value, a,
+    var schema = try ant_json.parseFromSliceLeaky(ant_json.Value, a,
         \\{"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"n":{"type":["integer","null"],"x-antfly-sql-type":"int16"},"label":{"type":["keyword","null"]},"cold":{"type":["sql_array","null"],"x-antfly-sql-type":"int64"}},"additionalProperties":false}}}}
     , .{});
     for ([_][]const u8{
@@ -23687,7 +23687,7 @@ test "httpx SQL catalog expressions preserve nullable typed schemas through nati
     const native = try sources.schema_mod.deriveRuntimeTableSchema(alloc, validator.schema);
     defer sources.storage_schema.freeSchema(alloc, native);
     try std.testing.expectEqual(@as(usize, 3), native.relational_columns.len);
-    var valid = try std.json.parseFromSliceLeaky(std.json.Value, a,
+    var valid = try ant_json.parseFromSliceLeaky(ant_json.Value, a,
         \\{"label":"READY","cold":{"dimensions":[{"length":2,"lower_bound":-1}],"values":["9007199254740993",null],"sql_nulls":[false,true]}}
     , .{});
     try validator.prepareValue(a, alloc, &valid);
@@ -23697,10 +23697,10 @@ test "httpx SQL catalog expressions preserve nullable typed schemas through nati
     try std.testing.expectEqual(@as(i64, 9007199254740993), cold.elements[0].value.integer);
     try std.testing.expect(cold.elements[1].sql_null);
     for ([_][]const u8{ "{\"n\":-1,\"label\":\"READY\"}", "{\"n\":1,\"label\":\"wrong\"}" }) |document| {
-        var invalid = try std.json.parseFromSliceLeaky(std.json.Value, a, document, .{});
+        var invalid = try ant_json.parseFromSliceLeaky(ant_json.Value, a, document, .{});
         try std.testing.expectError(error.RelationalCheckViolation, validator.prepareValue(a, alloc, &invalid));
     }
-    var nullable = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"n\":null,\"label\":\"READY\"}", .{});
+    var nullable = try ant_json.parseFromSliceLeaky(ant_json.Value, a, "{\"n\":null,\"label\":\"READY\"}", .{});
     try validator.prepareValue(a, alloc, &nullable);
     try std.testing.expect(nullable.object.get("n").? == .null);
     // Numeric assignment casts are admitted durably; overflow occurs only
@@ -23710,9 +23710,9 @@ test "httpx SQL catalog expressions preserve nullable typed schemas through nati
     try std.testing.expect(try sources.sql_schema_ddl.apply(a, &schema, overflow.statement.catalog_ddl));
     var deferred = try sources.schema_mod.CompiledTableValidator.init(alloc, try std.json.Stringify.valueAlloc(a, schema, .{}));
     defer deferred.deinit(alloc);
-    var missing = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"label\":\"READY\"}", .{});
+    var missing = try ant_json.parseFromSliceLeaky(ant_json.Value, a, "{\"label\":\"READY\"}", .{});
     try std.testing.expectError(error.RelationalExpressionOverflow, deferred.prepareValue(a, alloc, &missing));
-    var explicit = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"n\":1,\"label\":\"READY\"}", .{});
+    var explicit = try ant_json.parseFromSliceLeaky(ant_json.Value, a, "{\"n\":1,\"label\":\"READY\"}", .{});
     try deferred.prepareValue(a, alloc, &explicit);
 }
 
@@ -23725,7 +23725,7 @@ test "httpx SQL numeric expression schemas preserve deferred defaults atomic wri
     var compiled = try sources.sql_compiler.compile(a, "CREATE TABLE items (n smallint DEFAULT 32768, f real DEFAULT 0.1, CONSTRAINT sum_positive CHECK (CASE WHEN n IS NULL THEN true WHEN n>0 THEN n+n>0 ELSE false END))", .{});
     defer compiled.deinit();
     const schema_bytes = try sources.sql_ddl_runtime.createSchemaAlloc(a, compiled.statement.create_table);
-    var schema_json = try std.json.parseFromSliceLeaky(std.json.Value, a, schema_bytes, .{});
+    var schema_json = try ant_json.parseFromSliceLeaky(ant_json.Value, a, schema_bytes, .{});
     var index = try sources.sql_compiler.compile(a, "CREATE INDEX conditional_n ON items ((CASE WHEN n IS NULL THEN 0 ELSE CAST(n AS integer) END))", .{});
     defer index.deinit();
     try std.testing.expect(try sources.sql_schema_ddl.apply(a, &schema_json, index.statement.catalog_ddl));
@@ -23758,7 +23758,7 @@ test "httpx SQL numeric expression schemas preserve deferred defaults atomic wri
         try std.testing.expectEqual(sources.storage_schema.storage_format_version, db.core.table_catalog.schema_format_version);
         const bytes = (try db.get(alloc, "kept")).?;
         defer alloc.free(bytes);
-        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+        const row = try ant_json.parseFromSliceLeaky(ant_json.Value, a, bytes, .{});
         try std.testing.expectEqual(@as(i64, 1), row.object.get("n").?.integer);
         try std.testing.expectEqual(@as(f64, @as(f32, 0.1)), row.object.get("f").?.float);
         try std.testing.expectError(error.RelationalExpressionOverflow, db.batch(.{ .writes = &.{.{ .key = "bad-default", .value = "{}" }} }));
@@ -23786,7 +23786,7 @@ test "httpx SQL expression DDL defaults generated mutations and restore" {
         defer db.close();
         try db.setSchemaJson(alloc, schema);
         try db.batch(.{ .writes = &.{ .{ .key = "original", .value = "{\"overflow\":1}" }, .{ .key = "null", .value = "{\"n\":null,\"overflow\":1}" } } });
-        var candidate = try std.json.parseFromSliceLeaky(std.json.Value, a, schema, .{});
+        var candidate = try ant_json.parseFromSliceLeaky(ant_json.Value, a, schema, .{});
         var altered = try sources.sql_compiler.compile(a, "ALTER TABLE exprs ALTER COLUMN n SET DEFAULT CASE WHEN true THEN 8 ELSE 9 END", .{});
         defer altered.deinit();
         try std.testing.expect(try sources.sql_schema_ddl.apply(a, &candidate, altered.statement.catalog_ddl));
@@ -23810,7 +23810,7 @@ test "httpx SQL expression DDL defaults generated mutations and restore" {
         for ([_][]const u8{ "original", "changed", "null" }, [_]?i64{ 5, 8, null }) |key, expected| {
             const bytes = (try db.get(alloc, key)).?;
             defer alloc.free(bytes);
-            const row = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+            const row = try ant_json.parseFromSliceLeaky(ant_json.Value, a, bytes, .{});
             try std.testing.expectEqualStrings("ready", row.object.get("label").?.string);
             try std.testing.expectEqualStrings("ready-ok", row.object.get("slug").?.string);
             try std.testing.expectEqual(if (expected) |n| n + 1 else @as(i64, 0), row.object.get("g").?.integer);
@@ -23825,7 +23825,7 @@ test "httpx SQL expression DDL defaults generated mutations and restore" {
         try db.batch(.{ .writes = &.{.{ .key = "after-recovery", .value = "{\"overflow\":1}" }} });
         const bytes = (try db.get(alloc, "after-recovery")).?;
         defer alloc.free(bytes);
-        const row = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+        const row = try ant_json.parseFromSliceLeaky(ant_json.Value, a, bytes, .{});
         try std.testing.expectEqual(@as(i64, 8), row.object.get("n").?.integer);
         try std.testing.expectEqual(@as(i64, 9), row.object.get("g").?.integer);
         try std.testing.expectError(error.RelationalExpressionOverflow, db.batch(.{ .writes = &.{.{ .key = "bad-default", .value = "{}" }} }));
@@ -24152,7 +24152,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
         var seed_arena = std.heap.ArenaAllocator.init(alloc);
         defer seed_arena.deinit();
         const seed_alloc = seed_arena.allocator();
-        const seeds = try std.json.parseFromSliceLeaky(std.json.Value, seed_alloc, @import("antfly_local_sources").sql_parity_fixtures.read_rows, .{});
+        const seeds = try ant_json.parseFromSliceLeaky(ant_json.Value, seed_alloc, @import("antfly_local_sources").sql_parity_fixtures.read_rows, .{});
         const rows = seeds.object.get("rows").?.array.items;
         const writes = try seed_alloc.alloc(db_mod.types.BatchWrite, rows.len);
         for (rows, writes) |row, *write| write.* = .{ .key = row.object.get("key").?.string, .value = try std.json.Stringify.valueAlloc(seed_alloc, row.object.get("value").?, .{}) };
@@ -24314,7 +24314,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
         // sql-0438 through sql-0449 execute pinned source text over native
         // rows, checking both projection aliases and complete set-operation
         // output. Mixed-case and absent status cells distinguish each filter.
-        const corpus = try std.json.parseFromSlice(std.json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
+        const corpus = try ant_json.parseFromSlice(ant_json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
         defer corpus.deinit();
         const cases = [_]struct { id: []const u8, ids: []const []const u8, alias: bool = false }{
             .{ .id = "sql-0438", .ids = &.{ "9007199254740993", "2", "3", "4", "5", "6", "7", "8", "9" }, .alias = true },
@@ -24365,7 +24365,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
         }
     }
     {
-        const corpus = try std.json.parseFromSlice(std.json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
+        const corpus = try ant_json.parseFromSlice(ant_json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
         defer corpus.deinit();
         const exact_sql = for (corpus.value.object.get("entries").?.array.items) |entry| {
             if (std.mem.eql(u8, entry.object.get("id").?.string, "sql-0019")) break entry.object.get("sql").?.string;
@@ -24388,7 +24388,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
         }
     }
     {
-        const corpus = try std.json.parseFromSlice(std.json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
+        const corpus = try ant_json.parseFromSlice(ant_json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
         defer corpus.deinit();
         for ([_][]const u8{ "sql-0020", "sql-1254", "sql-1255" }) |case_id| {
             const exact_sql = for (corpus.value.object.get("entries").?.array.items) |entry| {
@@ -24412,7 +24412,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
         }
     }
     {
-        const corpus = try std.json.parseFromSlice(std.json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
+        const corpus = try ant_json.parseFromSlice(ant_json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
         defer corpus.deinit();
         const cases = [_]struct { id: []const u8, rows: []const []const []const u8 }{
             .{ .id = "sql-1221", .rows = &.{ &.{"8"}, &.{"7"}, &.{"6"}, &.{"4"}, &.{"9007199254740993"} } },
@@ -24456,7 +24456,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
         // the latter reaches cardinality through correlated customer groups.
         // The neighboring text-key cases use a separate text-id fixture below;
         // this table's integer id correctly rejects their 'u1' literal.
-        const corpus = try std.json.parseFromSlice(std.json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
+        const corpus = try ant_json.parseFromSlice(ant_json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
         defer corpus.deinit();
         for ([_][]const u8{ "sql-1270", "sql-1307" }) |case_id| {
             const exact_sql = for (corpus.value.object.get("entries").?.array.items) |entry| {
@@ -24482,7 +24482,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
         // sql-1283 through sql-1297 and selected correlated cases exercise
         // existence, membership, quantified extrema, bounded pattern sets,
         // and OR-correlated witness summaries.
-        const corpus = try std.json.parseFromSlice(std.json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
+        const corpus = try ant_json.parseFromSlice(ant_json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
         defer corpus.deinit();
         const cases = [_]struct { id: []const u8, ids: []const []const u8 }{
             .{ .id = "sql-1273", .ids = &.{ "9007199254740993", "2", "3", "4", "5", "6", "7", "8", "9" } },
@@ -24702,7 +24702,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
         // sql-0064/sql-0065: exact original EXPLAIN reads through mounted
         // HTTP. Binding resolves catalog identity; the component test proves
         // plan rendering opens no native row page or mutation.
-        const corpus = try std.json.parseFromSlice(std.json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
+        const corpus = try ant_json.parseFromSlice(ant_json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
         defer corpus.deinit();
         source.calls = 0;
         for ([_][]const u8{ "sql-0064", "sql-0065" }) |case_id| {
@@ -24725,7 +24725,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
             try std.testing.expectEqual(@as(usize, 1), result.value.rows.len);
             const plan = result.value.rows[0][0].string;
             if (std.mem.eql(u8, case_id, "sql-0065")) {
-                const parsed = try std.json.parseFromSlice(std.json.Value, alloc, plan, .{});
+                const parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, plan, .{});
                 defer parsed.deinit();
                 try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("plan_version").?.integer);
             } else try std.testing.expect(std.mem.indexOf(u8, plan, "Select") != null);
@@ -24779,7 +24779,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
             .{ .key = "only-15", .value = "{\"id\":15,\"status\":\"ready\",\"created_at\":\"2026-02-15\"}" },
             .{ .key = "only-16", .value = "{\"id\":16,\"status\":\"closed\",\"created_at\":\"2026-02-16\"}" },
         }, .timestamp_ns = 43 });
-        const corpus = try std.json.parseFromSlice(std.json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
+        const corpus = try ant_json.parseFromSlice(ant_json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
         defer corpus.deinit();
         const exact_sql = for (corpus.value.object.get("entries").?.array.items) |entry| {
             if (std.mem.eql(u8, entry.object.get("id").?.string, "sql-0170")) break entry.object.get("sql").?.string;
@@ -24824,7 +24824,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
         var text_server = ApiHttpServer.init(alloc, .{ .backend_runtime = backend_runtime.ptr(), .session_store = &prepared_durable }, .{ .ptr = &text_source, .vtable = &.{ .status = Source.status, .system_catalog = Source.catalog, .admin_snapshot = Source.snapshot, .free_admin_snapshot = Source.freeSnapshot, .supports_query_definitions = true } }, text_reads.source(), text_writes.source());
         defer text_server.deinit();
         var text_handler = AntflyApiHandler{ .api_server = &text_server };
-        const corpus = try std.json.parseFromSlice(std.json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
+        const corpus = try ant_json.parseFromSlice(ant_json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
         defer corpus.deinit();
         {
             // sql-0066: the original INSERT explanation binds against the
@@ -24943,7 +24943,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
             // the joined UPDATE; its replacement image must stay sparse.
             var stored = (try text_db.lookup(alloc, "b", .{})).?;
             defer stored.deinit(alloc);
-            const raw = try std.json.parseFromSlice(std.json.Value, alloc, stored.json, .{});
+            const raw = try ant_json.parseFromSlice(ant_json.Value, alloc, stored.json, .{});
             defer raw.deinit();
             try std.testing.expect(!raw.value.object.contains("created_at_ns"));
             // Later exact source cases need the original u2 status/quantity.
@@ -25101,7 +25101,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
                 }
                 var stored = (try text_db.lookup(alloc, "b", .{})).?;
                 defer stored.deinit(alloc);
-                const raw = try std.json.parseFromSlice(std.json.Value, alloc, stored.json, .{});
+                const raw = try ant_json.parseFromSlice(ant_json.Value, alloc, stored.json, .{});
                 defer raw.deinit();
                 try std.testing.expectEqual(@as(i64, 4), raw.value.object.get("quantity").?.integer);
                 try std.testing.expectEqualStrings("reviewed", raw.value.object.get("status").?.string);
@@ -25624,7 +25624,7 @@ test "httpx SQL executes one relational page with exact integer parameters" {
         try input.writer.writeInt(u32, 196608, .big);
         try input.writer.writeAll(startup_body);
         try Wire.frame(&input.writer, 'p', "secret\x00");
-        const corpus = try std.json.parseFromSlice(std.json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
+        const corpus = try ant_json.parseFromSlice(ant_json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
         defer corpus.deinit();
         const prepare_sql = for (corpus.value.object.get("entries").?.array.items) |entry| {
             if (std.mem.eql(u8, entry.object.get("id").?.string, "sql-0002")) break entry.object.get("sql").?.string;
@@ -25844,7 +25844,7 @@ test "httpx SQL coordinated UNIQUE owner rejects duplicate batch and updates def
     var server = ApiHttpServer.init(alloc, .{ .backend_runtime = backend_runtime.ptr() }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.freeSnapshot, .supports_query_definitions = true } }, .{ .ptr = &fixture, .vtable = &.{ .lookup = Fixture.lookup, .open_relational_read = Fixture.openRead, .scan = undefined, .query = undefined } }, .{ .ptr = &fixture, .supports_transaction_producers = true, .vtable = &.{ .batch = Fixture.batch, .commit_batch = Fixture.commit } });
     defer server.deinit();
     var handler = AntflyApiHandler{ .api_server = &server };
-    const corpus = try std.json.parseFromSlice(std.json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
+    const corpus = try ant_json.parseFromSlice(ant_json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});
     defer corpus.deinit();
     const exact_sql = for (corpus.value.object.get("entries").?.array.items) |entry| {
         if (std.mem.eql(u8, entry.object.get("id").?.string, "sql-1484")) break entry.object.get("sql").?.string;
@@ -25912,7 +25912,7 @@ test "httpx SQL coordinated UNIQUE owner rejects duplicate batch and updates def
     try std.testing.expectEqual(@as(usize, 1), fixture.primary_apply_attempts);
     var committed = (try db.lookup(alloc, "seed-primary", .{})).?;
     defer committed.deinit(alloc);
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, committed.json, .{});
+    const parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, committed.json, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("reset", parsed.value.object.get("status").?.string);
     try std.testing.expectEqual(@as(i64, 9), parsed.value.object.get("amount").?.integer);
@@ -26043,7 +26043,7 @@ test "HTTP published native inventory follows normal public table permissions" {
         var response = try Fixture.request(&handler, reader_auth, point);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 200), response.status.code);
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+        const parsed = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
         defer parsed.deinit();
         const table = if (point) parsed.value else parsed.value.array.items[0];
         try std.testing.expectEqualStrings(Fixture.table.name, table.object.get("name").?.string);
@@ -26204,7 +26204,7 @@ test "HTTP public native encrypted CREATE resumes one reservation and waits for 
         var response = try Fixture.create(&handler, admin_auth, "public", Fixture.create_body);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 201), response.status.code);
-        const value = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+        const value = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
         defer value.deinit();
         try std.testing.expectEqualStrings("9007199254740993", value.value.object.get("table_id").?.string);
         try std.testing.expectEqual(@as(usize, 2), value.value.object.get("shards").?.object.count());
@@ -27349,7 +27349,7 @@ test "httpx schema validation pins authoritative SQL definitions over stale admi
         .supports_query_definitions = true,
     } }, null, null);
     defer api_server.deinit();
-    var next = try std.json.parseFromSlice(std.json.Value, alloc, schema, .{});
+    var next = try ant_json.parseFromSlice(ant_json.Value, alloc, schema, .{});
     defer next.deinit();
     _ = next.value.object.orderedRemove("version");
     try next.value.object.getPtr("checks").?.array.items[0].object.put(next.arena.allocator(), "not_valid", .{ .bool = false });
@@ -28601,7 +28601,7 @@ test "httpx document and artifact release fences buffered ranked, agent and grap
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 200), response.status.code);
         try std.testing.expect(std.mem.indexOf(u8, response.body.?, "private") == null);
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+        const parsed = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
         defer parsed.deinit();
         const result = parsed.value.object;
         try std.testing.expect(!result.get("complete").?.bool);
@@ -28926,7 +28926,7 @@ test "httpx query endpoints accept ndjson multiquery bodies" {
     var table_resp = try requestWithRetry(&client, client_io.io(), .POST, table_url, table_body, &headers, 20);
     defer table_resp.deinit();
     try std.testing.expectEqual(@as(u16, 200), table_resp.status.code);
-    var table_parsed = try std.json.parseFromSlice(std.json.Value, alloc, table_resp.body.?, .{ .ignore_unknown_fields = true });
+    var table_parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, table_resp.body.?, .{ .ignore_unknown_fields = true });
     defer table_parsed.deinit();
     try std.testing.expectEqual(@as(usize, 2), table_parsed.value.object.get("responses").?.array.items.len);
 
@@ -28937,7 +28937,7 @@ test "httpx query endpoints accept ndjson multiquery bodies" {
     var global_resp = try requestWithRetry(&client, client_io.io(), .POST, global_url, global_body, &headers, 20);
     defer global_resp.deinit();
     try std.testing.expectEqual(@as(u16, 200), global_resp.status.code);
-    var global_parsed = try std.json.parseFromSlice(std.json.Value, alloc, global_resp.body.?, .{ .ignore_unknown_fields = true });
+    var global_parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, global_resp.body.?, .{ .ignore_unknown_fields = true });
     defer global_parsed.deinit();
     try std.testing.expectEqual(@as(usize, 2), global_parsed.value.object.get("responses").?.array.items.len);
 }
@@ -29007,7 +29007,7 @@ test "httpx antfly ChatGPT connector policy rejects management before touching c
     defer a.free(url);
     var response = try requestWithRetry(&client, client_io.io(), .GET, url, null, null, 20);
     defer response.deinit();
-    var status = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+    var status = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
     defer status.deinit();
     const capability = status.value.object.get("connectors").?.object.get("chatgpt").?.object;
     try std.testing.expect(!capability.get("enabled").?.bool);
@@ -29137,7 +29137,7 @@ test "SQL catalog native document count uses metadata without crossing the scan 
             try std.testing.expectEqualStrings(if (index == 0) "2" else "1", cell.string);
             continue;
         }
-        const plan = try std.json.parseFromSlice(std.json.Value, alloc, cell.string, .{});
+        const plan = try ant_json.parseFromSlice(ant_json.Value, alloc, cell.string, .{});
         defer plan.deinit();
         const nodes = plan.value.object.get("runtime").?.object.get("nodes").?.array.items;
         for (nodes) |node| {
@@ -29393,7 +29393,7 @@ test "httpx agent generation output failures preserve terminal upstream status a
         try std.testing.expectEqual(@as(u16, 502), response.status.code);
         try std.testing.expectEqualStrings("application/json", response.header("content-type").?);
         try std.testing.expect(response.header("Retry-After") == null);
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+        const parsed = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
         defer parsed.deinit();
         try std.testing.expectEqualStrings("InferenceOutputIncomplete", parsed.value.object.get("error").?.string);
         try std.testing.expect(std.mem.indexOf(u8, parsed.value.object.get("message").?.string, "reasoning effort") != null);
@@ -29550,7 +29550,7 @@ test "httpx inference gateway remote-only named tasks reuse configured credentia
     const Check = struct {
         fn request(req: httpx.testing_mod.RequestInfo) !void {
             try std.testing.expectEqualStrings("Bearer gateway-test-key", req.header("Authorization").?);
-            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, req.body, .{});
+            var parsed = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, req.body, .{});
             defer parsed.deinit();
             try std.testing.expectEqualStrings("backend", parsed.value.object.get("model").?.string);
         }
@@ -29560,7 +29560,7 @@ test "httpx inference gateway remote-only named tasks reuse configured credentia
                 try std.testing.expectEqualStrings("true", req.header("TypeSafe-Danger-Zone-Images").?);
                 try std.testing.expect(std.mem.indexOf(u8, req.body, "Content-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n") != null);
             } else {
-                const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, req.body, .{});
+                const parsed = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, req.body, .{});
                 defer parsed.deinit();
                 if (parsed.value.object.get("input").? == .string) return;
                 const content = parsed.value.object.get("input").?.array.items[0].object.get("content").?.array.items;
@@ -29649,7 +29649,7 @@ test "httpx inference gateway remote-only named tasks reuse configured credentia
                 if (i >= 8) {
                     var typed = try std.json.parseFromSlice(@import("inference_api").DecideResponse, a, response.body.?, .{});
                     defer typed.deinit();
-                    const envelope = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+                    const envelope = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
                     defer envelope.deinit();
                     const data = envelope.value.object.get("data").?.array.items;
                     try std.testing.expectEqual(@as(usize, 2), data.len);
@@ -29772,7 +29772,7 @@ test "httpx inference gateway named local chat leaves admission with the runtime
             if (!self.gate.tryAcquire()) return inference_connection_abi.statusFromError(error.InvalidArgument);
             defer self.gate.release();
             const a = context.allocator.asStd();
-            const parsed = std.json.parseFromSlice(std.json.Value, a, context.body.slice(), .{}) catch return inference_connection_abi.statusFromError(error.InvalidArgument);
+            const parsed = ant_json.parseFromSlice(ant_json.Value, a, context.body.slice(), .{}) catch return inference_connection_abi.statusFromError(error.InvalidArgument);
             defer parsed.deinit();
             if (!std.mem.eql(u8, context.operation.slice(), "chat/completions") or !std.mem.eql(u8, parsed.value.object.get("model").?.string, "backend")) return inference_connection_abi.statusFromError(error.InvalidArgument);
             const body = a.dupe(u8, "{\"ok\":true}") catch return inference_connection_abi.statusFromError(error.OutOfMemory);
@@ -29947,7 +29947,7 @@ test "httpx inference gateway large source batch items bypass metadata limits an
     defer ctx.deinit();
     var response = try inference_gateway.batchWithSources(&server, &ctx, .{ .ptr = &media, .lookup = Media.lookup, .fetch = Media.fetch, .reset = Media.reset });
     defer response.deinit();
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+    const parsed = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("summary").?.object.get("succeeded").?.integer);
     try std.testing.expectEqual(@as(usize, 2), target.calls);
@@ -29988,7 +29988,7 @@ test "httpx inference gateway batches buffer in-process targets without a socket
     var response = try handler.gatewayBatch(&context);
     defer response.deinit();
     try std.testing.expectEqual(@as(u16, 200), response.status.code);
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.body.?, .{});
+    const parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, response.body.?, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("summary").?.object.get("succeeded").?.integer);
     try std.testing.expectEqual(@as(usize, 2), target.calls);
@@ -30083,7 +30083,7 @@ test "native memory HTTP validates route and space without loading a model" {
         defer busy.deinit();
         try std.testing.expectEqual(@as(u16, 503), busy.status.code);
         try std.testing.expectEqualStrings("1", busy.headers.get("Retry-After").?);
-        var payload = try std.json.parseFromSlice(std.json.Value, a, busy.body.?, .{});
+        var payload = try ant_json.parseFromSlice(ant_json.Value, a, busy.body.?, .{});
         defer payload.deinit();
         try std.testing.expect(payload.value.object.get("retryable").?.bool);
         try std.testing.expectEqualStrings(@errorName(failure), payload.value.object.get("code").?.string);
@@ -30119,7 +30119,7 @@ test "native memory HTTP names malformed JSON bodies and their position" {
         var response = try requestWithRetry(&client, threaded.io(), .POST, url, case.body, &headers, 20);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 400), response.status.code);
-        var payload = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+        var payload = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
         defer payload.deinit();
         try std.testing.expectEqualStrings(case.code, payload.value.object.get("code").?.string);
         try std.testing.expect(!payload.value.object.get("retryable").?.bool);
@@ -30339,7 +30339,7 @@ test "native memory HTTP and MCP share persistent storage and private provenance
             return true;
         }
     };
-    var foreign_parsed = try std.json.parseFromSlice(std.json.Value, a, foreign_body, .{});
+    var foreign_parsed = try ant_json.parseFromSlice(ant_json.Value, a, foreign_body, .{});
     defer foreign_parsed.deinit();
     var foreign_denied = try api.executeMemoryService("team", .{ .action = .explain, .body = foreign_parsed.value }, bob, .{ .table_read_authorization = .{ .ptr = &bob, .allows = native_authority.allowed } });
     defer foreign_denied.deinit(a);
@@ -30360,7 +30360,7 @@ test "native memory HTTP and MCP share persistent storage and private provenance
     const inspection = try std.json.parseFromSliceLeaky(@import("memory.zig").memory.types.Inspection, aa, inspected.body, .{});
     const config: @import("memory.zig").memory.types.Config = .{ .features = .{ .semantic_recall = true }, .models = .{ .embedder = .{ .provider = "external", .model = "new-space", .revision = "v2", .dimensions = 2 } } };
     const config_body = try std.json.Stringify.valueAlloc(aa, .{ .expected_revision = inspection.state.revision, .config = config }, .{});
-    var configuring = try api.executeMemoryService("team", .{ .action = .configure, .body = try std.json.parseFromSliceLeaky(std.json.Value, aa, config_body, .{}), .idempotency_key = "configure-external" }, null, .{});
+    var configuring = try api.executeMemoryService("team", .{ .action = .configure, .body = try ant_json.parseFromSliceLeaky(ant_json.Value, aa, config_body, .{}), .idempotency_key = "configure-external" }, null, .{});
     defer configuring.deinit(a);
     try std.testing.expectEqual(@as(u16, 200), configuring.status);
     const pending = try std.json.parseFromSliceLeaky(@import("memory.zig").memory.types.OperationStatus, aa, configuring.body, .{});
@@ -30378,7 +30378,7 @@ test "native memory HTTP and MCP share persistent storage and private provenance
     try std.testing.expect(!after.state.config.features.semantic_recall and after.state.pending_config != null);
     var forget_arena = std.heap.ArenaAllocator.init(a);
     defer forget_arena.deinit();
-    var forgotten = try api.executeMemoryService("team", .{ .action = .forget, .body = try std.json.parseFromSliceLeaky(std.json.Value, forget_arena.allocator(), "{\"evidence_ids\":[\"e1\"]}", .{}), .idempotency_key = "forget" }, null, .{});
+    var forgotten = try api.executeMemoryService("team", .{ .action = .forget, .body = try ant_json.parseFromSliceLeaky(ant_json.Value, forget_arena.allocator(), "{\"evidence_ids\":[\"e1\"]}", .{}), .idempotency_key = "forget" }, null, .{});
     defer forgotten.deinit(a);
     try std.testing.expectEqual(@as(u16, 200), forgotten.status);
     var hidden = try api.executeMemoryService("team", .{ .action = .get, .id = "a1" }, null, .{});
@@ -30592,11 +30592,11 @@ test "native memory agent idempotency keys are content addressed" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const body = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"id\":\"o1\"}", .{});
-    const ordered = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"id\":\"o1\",\"nested\":{\"a\":1,\"b\":2}}", .{});
-    const reordered = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"nested\":{\"b\":2,\"a\":1},\"id\":\"o1\"}", .{});
+    const body = try ant_json.parseFromSliceLeaky(ant_json.Value, a, "{\"id\":\"o1\"}", .{});
+    const ordered = try ant_json.parseFromSliceLeaky(ant_json.Value, a, "{\"id\":\"o1\",\"nested\":{\"a\":1,\"b\":2}}", .{});
+    const reordered = try ant_json.parseFromSliceLeaky(ant_json.Value, a, "{\"nested\":{\"b\":2,\"a\":1},\"id\":\"o1\"}", .{});
     try std.testing.expectEqualStrings(try adapters.memoryAgentIdempotencyKey(a, "outcome", "team", "", "", ordered), try adapters.memoryAgentIdempotencyKey(a, "outcome", "team", "", "", reordered));
-    const other = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"id\":\"o2\"}", .{});
+    const other = try ant_json.parseFromSliceLeaky(ant_json.Value, a, "{\"id\":\"o2\"}", .{});
     const first = try adapters.memoryAgentIdempotencyKey(a, "outcome", "team", "", "", body);
     try std.testing.expectEqualStrings(first, try adapters.memoryAgentIdempotencyKey(a, "outcome", "team", "", "", body));
     try std.testing.expect(!std.mem.eql(u8, first, try adapters.memoryAgentIdempotencyKey(a, "outcome", "team", "", "", other)));
@@ -30769,7 +30769,7 @@ test "httpx inference gateway batch isolates malformed successful responses and 
     var response = try handler.gatewayBatch(&context);
     defer response.deinit();
     try std.testing.expectEqual(@as(u16, 200), response.status.code);
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.body.?, .{});
+    const parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, response.body.?, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("summary").?.object.get("succeeded").?.integer);
     try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("summary").?.object.get("failed").?.integer);
@@ -30788,11 +30788,11 @@ test "resolver curation HTTP destination checks ignore opaque control metadata" 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const payload = try std.json.parseFromSliceLeaky(std.json.Value, a,
+    const payload = try ant_json.parseFromSliceLeaky(ant_json.Value, a,
         \\{"_curation_proposals":{"resolvers":"invalid evidence"},"_resolver_curation":{"resolvers":[{"table":"protected"}]},"_resolver_namespaces":{"resolvers":false}}
     , .{});
     try std.testing.expect(try graphResolverDestinationsAllowedInConfig(std.testing.allocator, null, payload));
-    const actual = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"graph\":{\"resolvers\":false}}", .{});
+    const actual = try ant_json.parseFromSliceLeaky(ant_json.Value, a, "{\"graph\":{\"resolvers\":false}}", .{});
     try std.testing.expectError(error.InvalidCreateTableRequest, graphResolverDestinationsAllowedInConfig(std.testing.allocator, null, actual));
 }
 
@@ -30864,7 +30864,7 @@ test "native memory dedicated MCP and HTTP authorize scoped credentials across c
     var discovered = try requestWithRetry(&client, io.io(), .POST, memory_url, list, &session_headers, 20);
     defer discovered.deinit();
     try std.testing.expectEqual(@as(u16, 200), discovered.status.code);
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, discovered.body.?, .{ .parse_numbers = false });
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, a, discovered.body.?, .{ .parse_numbers = false });
     defer parsed.deinit();
     const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
     try std.testing.expectEqual(@typeInfo(module.memory.Action).@"enum".field_names.len, tools.len);
@@ -31086,7 +31086,7 @@ test "httpx inference gateway deployment disable fences public routes but preser
     defer context.deinit();
     var response = try handler.gatewayModels(&context);
     defer response.deinit();
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
     defer parsed.deinit();
     try std.testing.expect(!parsed.value.object.get("public_inference_enabled").?.bool);
     try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("data").?.array.items.len);
@@ -31117,7 +31117,7 @@ test "httpx inference gateway preserves framed media through raw and named nativ
             try std.testing.expectEqual(@as(usize, 1), envelope.attachments.len);
             try std.testing.expectEqualStrings(self.expected_mime, envelope.attachments[0].mime_type);
             try std.testing.expectEqualStrings(self.expected_bytes, envelope.attachments[0].data);
-            const parsed = try std.json.parseFromSlice(std.json.Value, a, envelope.metadata, .{});
+            const parsed = try ant_json.parseFromSlice(ant_json.Value, a, envelope.metadata, .{});
             defer parsed.deinit();
             const model = if (self.chunk) parsed.value.object.get("config").?.object.get("model").? else parsed.value.object.get("model").?;
             try std.testing.expectEqualStrings(if (self.chunk) "fixed" else self.expected_model, model.string);
@@ -31214,7 +31214,7 @@ test "httpx inference gateway generated tasks route nested generator without add
             const self: *@This() = @ptrCast(@alignCast(context.target_context));
             self.calls += 1;
             const a = context.allocator.asStd();
-            const parsed = try std.json.parseFromSlice(std.json.Value, a, context.body.slice(), .{});
+            const parsed = try ant_json.parseFromSlice(ant_json.Value, a, context.body.slice(), .{});
             defer parsed.deinit();
             try std.testing.expect(!parsed.value.object.contains("model"));
             const generator = parsed.value.object.get("generator").?.object;
@@ -31253,7 +31253,7 @@ test "httpx inference gateway generated tasks route nested generator without add
                 defer a.free(body);
                 var request = try httpx.Request.init(a, .POST, if (extract) "http://localhost/ai/v1/extract" else "http://localhost/ai/v1/decisions");
                 defer request.deinit();
-                const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+                const parsed = try ant_json.parseFromSlice(ant_json.Value, a, body, .{});
                 defer parsed.deinit();
                 if (override) {
                     const generator = parsed.value.object.getPtr("generator").?;
@@ -31303,7 +31303,7 @@ test "httpx inference gateway framed batch rebases each item and rejects unused 
             defer envelope.deinit();
             try std.testing.expectEqual(@as(usize, 1), envelope.attachments.len);
             try std.testing.expectEqualStrings(if (self.calls == 0) "first" else "second", envelope.attachments[0].data);
-            const parsed = try std.json.parseFromSlice(std.json.Value, a, envelope.metadata, .{});
+            const parsed = try ant_json.parseFromSlice(ant_json.Value, a, envelope.metadata, .{});
             defer parsed.deinit();
             const content = parsed.value.object.get("messages").?.array.items[0].object.get("content").?.array.items;
             try std.testing.expectEqualStrings("attachment:0", content[0].object.get("data").?.string);
@@ -31339,7 +31339,7 @@ test "httpx inference gateway framed batch rebases each item and rejects unused 
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, if (unused) 400 else 200), response.status.code);
         if (!unused) {
-            const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+            const parsed = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
             defer parsed.deinit();
             try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("summary").?.object.get("succeeded").?.integer);
         }
@@ -31354,7 +31354,7 @@ test "httpx inference gateway remote generated and framed requests retain creden
     const Check = struct {
         fn generated(req: httpx.testing_mod.RequestInfo) !void {
             try std.testing.expectEqualStrings("Bearer generator-key", req.header("authorization").?);
-            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, req.body, .{});
+            const parsed = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, req.body, .{});
             defer parsed.deinit();
             try std.testing.expect(!parsed.value.object.contains("model"));
             try std.testing.expectEqualStrings("backend", parsed.value.object.get("generator").?.object.get("model").?.string);
@@ -31495,7 +31495,7 @@ test "httpx inference gateway named native embeddings preserve items groups pins
                 try std.testing.expectEqualStrings("image", envelope.?.attachments[0].data);
                 break :blk envelope.?.metadata;
             } else context.body.slice();
-            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, metadata, .{});
+            const parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, metadata, .{});
             defer parsed.deinit();
             try std.testing.expectEqualStrings("backend", parsed.value.object.get("model").?.string);
             try std.testing.expectEqualStrings(self.expected_pin, parsed.value.object.get("model_identity").?.string);
@@ -31546,7 +31546,7 @@ test "httpx inference gateway named native embeddings preserve items groups pins
         if (response.status.code != 200) std.debug.print("native embedding response: {s}\n", .{response.body orelse ""});
         try std.testing.expectEqual(@as(u16, 200), response.status.code);
         try std.testing.expect(response.headers.contains("x-request-id"));
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+        const parsed = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
         defer parsed.deinit();
         try std.testing.expectEqual(case.count, parsed.value.object.get("data").?.array.items.len);
         if (case.encoded) try std.testing.expectEqualStrings("AACAPwAAAEA=", parsed.value.object.get("data").?.array.items[0].object.get("embedding").?.string);
@@ -31608,7 +31608,7 @@ test "httpx inference gateway remote native embedding retains shared quota crede
     const Check = struct {
         fn request(req: httpx.testing_mod.RequestInfo) !void {
             try std.testing.expectEqualStrings("Bearer native-key", req.header("Authorization").?);
-            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, req.body, .{});
+            const parsed = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, req.body, .{});
             defer parsed.deinit();
             try std.testing.expectEqualStrings("backend", parsed.value.object.get("model").?.string);
             try std.testing.expectEqualStrings("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", parsed.value.object.get("model_identity").?.string);
@@ -31660,7 +31660,7 @@ test "httpx inference gateway remote native embedding retains shared quota crede
                 if (response.status.code != (if (index == 0) @as(u16, 200) else 504)) std.debug.print("native quota response: {s}\n", .{response.body orelse ""});
                 try std.testing.expectEqual(@as(u16, if (index == 0) 200 else 504), response.status.code);
                 if (index == 0) {
-                    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.body.?, .{});
+                    const parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, response.body.?, .{});
                     defer parsed.deinit();
                     try std.testing.expectEqualStrings("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", parsed.value.object.get("model_identity").?.string);
                     try std.testing.expectEqualStrings("embedders/native", parsed.value.object.get("model").?.string);
@@ -31685,7 +31685,7 @@ test "httpx inference gateway hosted legacy embedding parts produce one result p
     defer io_impl.deinit();
     const Check = struct {
         fn request(req: httpx.testing_mod.RequestInfo) !void {
-            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, req.body, .{});
+            const parsed = try ant_json.parseFromSlice(ant_json.Value, std.testing.allocator, req.body, .{});
             defer parsed.deinit();
             const input = parsed.value.object.get("input").?.array.items;
             try std.testing.expectEqual(@as(usize, 1), input.len);
@@ -31717,7 +31717,7 @@ test "httpx inference gateway hosted legacy embedding parts produce one result p
             defer response.deinit();
             if (response.status.code != 200) std.debug.print("hosted embedding response: {s}\n", .{response.body orelse ""});
             try std.testing.expectEqual(@as(u16, 200), response.status.code);
-            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.body.?, .{});
+            const parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, response.body.?, .{});
             defer parsed.deinit();
             const data = parsed.value.object.get("data").?.array.items;
             try std.testing.expectEqual(@as(usize, 2), data.len);
@@ -31885,7 +31885,7 @@ test "httpx inference gateway typed vendor failures preserve transient HTTP stat
             if (case.expected == 429 or case.expected == 503) {
                 try std.testing.expectEqualStrings("1", retry_after orelse return error.TestUnexpectedResult);
             } else try std.testing.expect(retry_after == null);
-            const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+            const parsed = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
             defer parsed.deinit();
             try std.testing.expectEqualStrings(case.code, parsed.value.object.get("error").?.object.get("code").?.string);
             try group.await(io);
@@ -32004,7 +32004,7 @@ test "httpx inference gateway generated image preflight reports client errors an
         defer ctx.deinit();
         var response = try handler.gatewayRequest(&ctx, .decide);
         defer response.deinit();
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+        const parsed = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
         defer parsed.deinit();
         if (case.batch) {
             const data = parsed.value.object.get("data").?.array.items;
@@ -32129,7 +32129,7 @@ test "public execution query routes distinguish ingress expiry from client cance
             }
             try std.testing.expectEqual(expected_status, response.status.code);
             if (!disconnected) {
-                var parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+                var parsed = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
                 defer parsed.deinit();
                 try std.testing.expectEqualStrings("query_timeout", parsed.value.object.get("code").?.string);
                 try std.testing.expect(parsed.value.object.get("retryable").?.bool);
@@ -32245,7 +32245,7 @@ test "httpx inference gateway configured readers preserve documents artifacts st
         fn invoke(context: *const inference_connection_abi.InvokeContext) callconv(.c) inference_connection_abi.Status {
             const self: *@This() = @ptrCast(@alignCast(context.target_context));
             const a = context.allocator.asStd();
-            const parsed = std.json.parseFromSlice(std.json.Value, a, context.body.slice(), .{}) catch return inference_connection_abi.statusFromError(error.InvalidArgument);
+            const parsed = ant_json.parseFromSlice(ant_json.Value, a, context.body.slice(), .{}) catch return inference_connection_abi.statusFromError(error.InvalidArgument);
             defer parsed.deinit();
             const root = parsed.value.object;
             if (!std.mem.eql(u8, context.operation.slice(), "read") or !std.mem.eql(u8, root.get("model").?.string, "backend") or !std.mem.eql(u8, root.get("prompt").?.string, "defaults") or root.get("max_tokens").?.integer != 99) return inference_connection_abi.statusFromError(error.InvalidArgument);
@@ -32409,7 +32409,7 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
         var response = try handler.documentReadCreate(&ctx);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 202), response.status.code);
-        var parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+        var parsed = try ant_json.parseFromSlice(ant_json.Value, a, response.body.?, .{});
         defer parsed.deinit();
         id = try a.dupe(u8, parsed.value.object.get("id").?.string);
         try std.testing.expectEqual(@as(usize, 0), target.calls.load(.acquire));
@@ -32423,7 +32423,7 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
     try std.testing.expectError(error.DocumentRunNotFound, store.load(work, id, "bob"));
     const queued_read = try store.load(work, id, "anonymous");
     const saved_read = try store.read(work, queued_read.inputs[0], 1024 * 1024);
-    const read_request = try std.json.parseFromSliceLeaky(std.json.Value, work, saved_read, .{});
+    const read_request = try ant_json.parseFromSliceLeaky(ant_json.Value, work, saved_read, .{});
     const document = read_request.object.get("documents").?.array.items[0].object;
     try std.testing.expectEqualStrings("application/pdf", document.get("media_type").?.string);
     try std.testing.expectEqualStrings("data:application/octet-stream;base64,JVBERi0xLjc=", document.get("url").?.string);
@@ -32462,7 +32462,7 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
     var submitted = try handler.documentExtractCreate(&extract_ctx);
     defer submitted.deinit();
     try std.testing.expectEqual(@as(u16, 202), submitted.status.code);
-    var submitted_json = try std.json.parseFromSlice(std.json.Value, a, submitted.body.?, .{});
+    var submitted_json = try ant_json.parseFromSlice(ant_json.Value, a, submitted.body.?, .{});
     defer submitted_json.deinit();
     try store.cancel(work, submitted_json.value.object.get("id").?.string, "anonymous");
 
@@ -32512,12 +32512,12 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
         var response = try handler.documentReadCreate(&ctx);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 202), response.status.code);
-        const status = try std.json.parseFromSliceLeaky(std.json.Value, work, response.body.?, .{});
+        const status = try ant_json.parseFromSliceLeaky(ant_json.Value, work, response.body.?, .{});
         const job_id = status.object.get("id").?.string;
         const queued = try store.load(work, job_id, "anonymous");
         try std.testing.expectEqualStrings(case.connection, queued.connection);
         const saved = try store.read(work, queued.inputs[0], 1024 * 1024);
-        const effective = try std.json.parseFromSliceLeaky(std.json.Value, work, saved, .{});
+        const effective = try ant_json.parseFromSliceLeaky(ant_json.Value, work, saved, .{});
         try std.testing.expectEqualStrings(case.backend, effective.object.get("model").?.string);
         const options = effective.object.get("audio_options").?.object;
         try std.testing.expect(!options.get("timestamps").?.bool);
@@ -32553,7 +32553,7 @@ test "httpx inference gateway typed consumers retain errors and legacy original 
     const groups = try source_media.groups(a, &references);
     var output: [1][]const u8 = undefined;
     const Consumer = AntflyApiHandler.GatewaySources.MediaResult;
-    const root = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"images\":[\"wrong\",\"correct\"],\"versions\":[\"wrong\",\"r1\"],\"policies\":[{\"public\":false},{\"public\":true}]}", .{});
+    const root = try ant_json.parseFromSliceLeaky(ant_json.Value, a, "{\"images\":[\"wrong\",\"correct\"],\"versions\":[\"wrong\",\"r1\"],\"policies\":[{\"public\":false},{\"public\":true}]}", .{});
     const hits = [_]@import("antfly_metadata_openapi").QueryHit{.{ ._id = "a", ._score = 0, ._source = .{ .map = root.object } }};
     const result: @import("antfly_metadata_openapi").QueryResult = .{ .status = 200, .took = 0, .hits = .{ .hits = &hits } };
     var consumer: Consumer = .{ .a = a, .references = &references, .group = groups[0], .output = &output, .wire = .empty };
@@ -32578,7 +32578,7 @@ test "httpx inference gateway typed consumers retain errors and legacy original 
     const object_groups = try source_media.groups(a, &object_references);
     try std.testing.expect(!object_groups[0].requiresFlatValues());
     try std.testing.expect(groups[0].requiresFlatValues());
-    const object_root = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"images\":{\"preview\":\"image\"},\"version\":\"r1\",\"policy\":{\"public\":true},\"i0\":\"pinned\"}", .{});
+    const object_root = try ant_json.parseFromSliceLeaky(ant_json.Value, a, "{\"images\":{\"preview\":\"image\"},\"version\":\"r1\",\"policy\":{\"public\":true},\"i0\":\"pinned\"}", .{});
     var object_hits = [_]@import("antfly_metadata_openapi").QueryHit{.{ ._id = "a", ._score = 0, ._source = .{ .map = object_root.object } }};
     const object_result: @import("antfly_metadata_openapi").QueryResult = .{ .status = 200, .took = 0, .hits = .{ .hits = &object_hits } };
     consumer = .{ .a = a, .references = &object_references, .group = object_groups[0], .output = &output, .wire = .empty, .flat = false };

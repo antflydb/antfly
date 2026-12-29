@@ -18,6 +18,7 @@ const server_coordinated_ttl = @import("../storage/server_coordinated_ttl.zig");
 const hot_standby_protocol = @import("../replication/hot_standby/mod.zig");
 const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.zig");
 const std = @import("std");
+const warnError = @import("../common/log.zig").warnError;
 const session_directory = @import("../storage/session_directory.zig");
 const snapshot_retention = @import("../replication/snapshot_retention.zig");
 const isRetryableDataApply = @import("../replication/application.zig").isRetryableDataApply;
@@ -17955,7 +17956,7 @@ pub const DataServer = struct {
         const managed_replica = @import("managed_replica.zig");
         ranges.flushCheckpointAck(node) catch |err| switch (err) {
             error.AsyncSendQueueFull => {},
-            else => std.log.warn("managed checkpoint acknowledgment deferred err={s}", .{@errorName(err)}),
+            else => warnError("managed checkpoint acknowledgment deferred", err),
         };
         const activation = ranges.takeCheckpointActivation() orelse return false;
         defer ranges.releaseCheckpointActivation(&activation);
@@ -18064,14 +18065,14 @@ pub const DataServer = struct {
             .callbacks = .{ .ptr = self, .acquire = acquireInitialFkRetirement, .release = releaseInitialFkRetirement, .observe = observeInitialFkRetirement, .cancel_hidden = cancelHiddenInitialFkRetirement, .quiesce = quiesceInitialFkRetirement, .quiesce_missing = quiesceMissingInitialFkRetirement, .remove_catalog_exact = removeInitialFkRetirementCatalog, .acknowledge = acknowledgeInitialFkRetirement },
         };
         _ = worker.recover(8) catch |err| blk: {
-            std.log.warn("initial FK retirement recovery deferred err={s}", .{@errorName(err)});
+            warnError("initial FK retirement recovery deferred", err);
             break :blk 0;
         };
         for (page.value.items) |ticket| worker.process(ticket) catch |err| {
             std.log.warn("initial FK retirement deferred group={d} err={s}", .{ ticket.replica.group_id, @errorName(err) });
         };
         _ = worker.collectTrash(.{}) catch |err| blk: {
-            std.log.warn("initial FK retirement trash collection deferred err={s}", .{@errorName(err)});
+            warnError("initial FK retirement trash collection deferred", err);
             break :blk @import("fk_retirement_worker.zig").Worker.GcResult{};
         };
         self.initial_fk_retirement_cursor_len = if (page.value.next_key) |next| next.len else 0;
@@ -21951,7 +21952,7 @@ pub const DataServer = struct {
         // the close. Custom providers own their own immutable source contract.
         if (self.hot_standby_cfg.seed_snapshot_provider == null)
             self.prepareDefaultHotStandbySeedSnapshotMaintenance() catch |err| {
-                std.log.warn("HA seed preparation failed err={s}", .{@errorName(err)});
+                warnError("HA seed preparation failed", err);
                 return err;
             };
 
@@ -22493,54 +22494,54 @@ pub const DataServer = struct {
             var routing: MaintenanceRouting = .{};
             defer routing.deinit();
             self.runGroupSourceRound(&routing) catch |err| {
-                std.log.warn("group source dispatch deferred err={s}", .{@errorName(err)});
+                warnError("group source dispatch deferred", err);
             };
             self.runGraphEndpointCleanupRound(&routing) catch |err| {
-                std.log.warn("graph endpoint cleanup deferred err={s}", .{@errorName(err)});
+                warnError("graph endpoint cleanup deferred", err);
             };
             self.runContextMaintenanceRound(&routing) catch |err| {
-                std.log.warn("context maintenance round deferred err={s}", .{@errorName(err)});
+                warnError("context maintenance round deferred", err);
             };
             self.runSchemaRecoveryRound() catch |err| {
-                if (err != error.Canceled and err != error.Cancelled) std.log.warn("schema recovery scheduling deferred err={s}", .{@errorName(err)});
+                if (err != error.Canceled and err != error.Cancelled) warnError("schema recovery scheduling deferred", err);
             };
             self.runLeannReplicationRound(&routing) catch |err| {
-                std.log.warn("leann replication deferred err={s}", .{@errorName(err)});
+                warnError("leann replication deferred", err);
             };
         }
         self.requestChangefeedMaintenance() catch |err| {
-            std.log.warn("changefeed maintenance dispatch deferred err={s}", .{@errorName(err)});
+            warnError("changefeed maintenance dispatch deferred", err);
         };
         self.runInitialFkRetirementRound() catch |err| {
-            std.log.warn("initial FK retirement maintenance deferred err={s}", .{@errorName(err)});
+            warnError("initial FK retirement maintenance deferred", err);
         };
         self.runNativePrimaryRound() catch |err| switch (err) {
             error.Canceled, error.Cancelled, error.UnsupportedOperation, error.ReadUnavailable, error.MetadataUnavailable, error.NotLeader => {},
-            else => std.log.warn("native primary discovery deferred err={s}", .{@errorName(err)}),
+            else => warnError("native primary discovery deferred", err),
         };
         self.runManagedFileRound() catch |err| switch (err) {
             error.Canceled, error.Cancelled, error.TableTopologyProtocolUpgradeRequired, error.StoreRootEnrollmentChanged => {},
-            else => std.log.warn("managed file work discovery deferred err={s}", .{@errorName(err)}),
+            else => warnError("managed file work discovery deferred", err),
         };
         self.runManagedCheckpointDonor() catch |err| switch (err) {
             error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.SourceFileChanged => {},
-            else => std.log.warn("managed checkpoint publication deferred err={s}", .{@errorName(err)}),
+            else => warnError("managed checkpoint publication deferred", err),
         };
         self.runManagedCheckpointRecipient() catch |err| switch (err) {
             error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.SnapshotAdmissionBackpressure => {},
-            else => std.log.warn("managed checkpoint preparation deferred err={s}", .{@errorName(err)}),
+            else => warnError("managed checkpoint preparation deferred", err),
         };
         self.runManagedCheckpointActivation() catch |err| switch (err) {
             error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable => {},
-            else => std.log.warn("managed checkpoint activation deferred err={s}", .{@errorName(err)}),
+            else => warnError("managed checkpoint activation deferred", err),
         };
         self.runManagedCheckpointProofRollout() catch |err| switch (err) {
             error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.CheckpointActivationChanged, error.CheckpointPolicyAlreadyActivated => {},
-            else => std.log.warn("managed checkpoint proof rollout deferred err={s}", .{@errorName(err)}),
+            else => warnError("managed checkpoint proof rollout deferred", err),
         };
         self.runManagedCheckpointCompaction() catch |err| switch (err) {
             error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.SourceFileChanged, error.ManagedSnapshotPeerRejected, error.SnapshotTransferProtocolUpgradeRequired, error.ReplicaPersistenceBusy => {},
-            else => std.log.warn("managed checkpoint compaction deferred err={s}", .{@errorName(err)}),
+            else => warnError("managed checkpoint compaction deferred", err),
         };
         self.maintainHotStandbyTerminalReclamation(now_ns);
         if (self.hotStandbyStandbyReplicationRetryDue(now_ns)) {
@@ -22596,7 +22597,7 @@ pub const DataServer = struct {
                                 // A failed optional v17 refresh cannot take
                                 // an already registered ordinary store down.
                                 // The exact hidden-owner gate remains closed.
-                                std.log.warn("store root registration refresh deferred err={s}", .{@errorName(err)});
+                                warnError("store root registration refresh deferred", err);
                                 break :blk true;
                             }
                             try self.recordMetadataBootstrapError(err);
@@ -22665,7 +22666,7 @@ pub const DataServer = struct {
                 // Session maintenance is periodic and retryable. A transient
                 // allocation, queue, or storage error must not terminate the
                 // data runtime's availability loop.
-                std.log.warn("failed to schedule session maintenance err={s}", .{@errorName(err)});
+                warnError("failed to schedule session maintenance", err);
             };
         }
     }
@@ -31971,7 +31972,7 @@ pub const DataServer = struct {
         retired.ensureTotalCapacity(self.alloc, retire_count) catch |err| {
             self.data_raft_protocol_activation_cleanup_needed.store(true, .release);
             self.data_raft_protocol_activation_mutex.unlock();
-            std.log.warn("data raft protocol activation cleanup skipped err={s}", .{@errorName(err)});
+            warnError("data raft protocol activation cleanup skipped", err);
             return;
         };
         var it = self.data_raft_protocol_activations.iterator();
@@ -32051,7 +32052,7 @@ pub const DataServer = struct {
             // This request has not entered transport. Report safe admission
             // failure through the existing leader-unavailable classification.
             error.RequestForwardCapacityUnavailable => blk: {
-                std.log.warn("data raft pre-admission failed phase=forward_capacity err={s}", .{@errorName(err)});
+                warnError("data raft pre-admission failed phase=forward_capacity", err);
                 break :blk error.LeaderUnavailable;
             },
             else => err,
@@ -43024,7 +43025,7 @@ pub const DataServer = struct {
         const source = self.provisioned_storage.resource_manager.capacitySource() orelse return fallback;
         const observed = source.current() catch |err| {
             _ = self.store_capacity_probe_failures.fetchAdd(1, .monotonic);
-            std.log.warn("store capacity observation failed; retaining last known value err={s}", .{@errorName(err)});
+            warnError("store capacity observation failed; retaining last known value", err);
             return fallback;
         };
         return storeCapacitySnapshot(observed, fallback);
@@ -45389,7 +45390,7 @@ pub const DataServer = struct {
                 batch.activity = current.update.activity[offset..end];
                 self.sendTelemetryBatch(batch) catch |err| {
                     self.embedding_activity_status_dirty.store(true, .release);
-                    std.log.warn("telemetry delivery deferred err={s}", .{@errorName(err)});
+                    warnError("telemetry delivery deferred", err);
                     break;
                 };
                 offset = end;
@@ -45485,7 +45486,7 @@ pub const DataServer = struct {
             self.store_report_failure.store(@intFromError(if (permanent) error.StoreReportInventoryRejected else if (err == error.StoreReportBaseMismatch) error.StoreReportRepairRequired else err), .release);
         self.markStoreStatusDirtyImmediate();
         if (err != error.StoreReportBaselinePending and !cancelled)
-            std.log.warn("store report worker deferred err={s}", .{@errorName(err)});
+            warnError("store report worker deferred", err);
     }
 
     fn runStoreReportWorkerTurn(self: *DataServer, remote: *RemoteMetadataSource) !void {
@@ -45645,7 +45646,7 @@ pub const DataServer = struct {
             self.store_report_publisher.commit(self.alloc, &prepared, cursor);
             self.enqueueTelemetry(report, activity, cursor) catch |err| {
                 self.embedding_activity_status_dirty.store(true, .release);
-                std.log.warn("telemetry enqueue deferred err={s}", .{@errorName(err)});
+                warnError("telemetry enqueue deferred", err);
             };
             remote.supports_runtime_reference.store(true, .release);
             return true;
@@ -47180,7 +47181,7 @@ pub const DataServer = struct {
 
         const deferred_groups = self.liveRuntimeWriteSource().snapshotDeferredStartupCatchUpGroups(self.alloc) catch |err| {
             _ = self.provisioned_startup_catch_up_failed.fetchAdd(1, .monotonic);
-            std.log.warn("provisioned startup catch-up deferred-group snapshot failed err={s}", .{@errorName(err)});
+            warnError("provisioned startup catch-up deferred-group snapshot failed", err);
             return stats;
         };
         defer self.alloc.free(deferred_groups);
@@ -47192,7 +47193,7 @@ pub const DataServer = struct {
         );
         const retained_deferred_groups = self.alloc.alloc(bool, deferred_groups.len) catch |err| {
             _ = self.provisioned_startup_catch_up_failed.fetchAdd(1, .monotonic);
-            std.log.warn("provisioned startup catch-up deferred-group retention allocation failed err={s}", .{@errorName(err)});
+            warnError("provisioned startup catch-up deferred-group retention allocation failed", err);
             return stats;
         };
         defer self.alloc.free(retained_deferred_groups);
@@ -47238,7 +47239,7 @@ pub const DataServer = struct {
         const filesystem_io = blk: {
             const backend_runtime = self.ensureBackendRuntime() catch |err| {
                 _ = self.provisioned_startup_catch_up_failed.fetchAdd(1, .monotonic);
-                std.log.warn("provisioned startup catch-up runtime unavailable err={s}", .{@errorName(err)});
+                warnError("provisioned startup catch-up runtime unavailable", err);
                 return stats;
             };
             break :blk backend_runtime.filesystemIo() orelse {
@@ -47250,7 +47251,7 @@ pub const DataServer = struct {
 
         const ready = catalogRefreshGroups(local_group_ids, snapshot.placement_intents, registration.node_id);
         const routes = self.collectStartupCatchUpRoutes(snapshot, ready, deferred_groups, &dirty_tables, full_scan, started_at_ms) catch |err| {
-            std.log.warn("startup routing failed err={s}", .{@errorName(err)});
+            warnError("startup routing failed", err);
             stats.debt_remaining = true;
             stats.unparked_debt_remaining = true;
             stats.full_scan_retry_required = true;
@@ -47627,7 +47628,7 @@ pub const DataServer = struct {
                     self.provisioned_index_repair_queue_mutex.unlock();
                     _ = self.provisioned_index_repair_failed.fetchAdd(1, .monotonic);
                     self.recordProvisionedIndexRepairSchedulerFailure(now_ms);
-                    std.log.warn("provisioned index repair route snapshot failed err={s}", .{@errorName(err)});
+                    warnError("provisioned index repair route snapshot failed", err);
                     return;
                 }
             else
@@ -47644,7 +47645,7 @@ pub const DataServer = struct {
                 self.provisioned_index_repair_queue_mutex.unlock();
                 _ = self.provisioned_index_repair_failed.fetchAdd(1, .monotonic);
                 self.recordProvisionedIndexRepairSchedulerFailure(now_ms);
-                std.log.warn("provisioned index repair queue snapshot failed err={s}", .{@errorName(err)});
+                warnError("provisioned index repair queue snapshot failed", err);
                 return;
             };
             queued_group_id = entry.next_group_id orelse self.provisioned_index_repair_queue_head;
@@ -47708,7 +47709,7 @@ pub const DataServer = struct {
             }) catch |err| {
                 _ = self.provisioned_index_repair_failed.fetchAdd(1, .monotonic);
                 self.recordProvisionedIndexRepairSchedulerFailure(now_ms);
-                std.log.warn("provisioned index repair candidate allocation failed err={s}", .{@errorName(err)});
+                warnError("provisioned index repair candidate allocation failed", err);
                 return;
             };
             if (queued.immediate_wake_pending) {
@@ -47738,7 +47739,7 @@ pub const DataServer = struct {
             self.refreshProvisionedIndexRepairRoutes() catch |err| {
                 _ = self.provisioned_index_repair_failed.fetchAdd(1, .monotonic);
                 self.recordProvisionedIndexRepairFallbackFailure(now_ms);
-                std.log.warn("provisioned index repair route refresh failed err={s}", .{@errorName(err)});
+                warnError("provisioned index repair route refresh failed", err);
                 fallback_due = false;
                 // Exact durable-intent notifications already carry their
                 // table/group route and do not depend on the fallback index.
@@ -47810,7 +47811,7 @@ pub const DataServer = struct {
                     _ = self.provisioned_index_repair_failed.fetchAdd(1, .monotonic);
                     self.recordProvisionedIndexRepairSchedulerFailure(now_ms);
                     self.retainProvisionedIndexRepairFallbackForRetry(now_ms);
-                    std.log.warn("provisioned index repair fallback allocation failed err={s}", .{@errorName(err)});
+                    warnError("provisioned index repair fallback allocation failed", err);
                     return;
                 };
             }
@@ -48388,7 +48389,7 @@ pub const DataServer = struct {
                 error.ReadUnavailable,
                 error.StorageReadTemporarilyUnavailable,
                 => {},
-                else => std.log.warn("changefeed owner maintenance deferred err={s}", .{@errorName(err)}),
+                else => warnError("changefeed owner maintenance deferred", err),
             };
         }
         self.changefeed_maintenance_after = page.next;
@@ -49445,7 +49446,7 @@ pub const DataServer = struct {
         self.last_provision_head_check_at_ms = self.backgroundMonotonicMs();
 
         const initial_head = remote_metadata.fetchHead() catch |err| {
-            if (@import("builtin").is_test) std.log.warn("provisioned root phase=head err={s}", .{@errorName(err)});
+            if (@import("builtin").is_test) warnError("provisioned root phase=head", err);
             return err;
         };
         if (!placement_changed and !self.private_provisioning_active and self.last_provision_metadata_epoch == initial_head.metadata_epoch and self.last_provision_fingerprint != null) {
@@ -49453,7 +49454,7 @@ pub const DataServer = struct {
             return;
         }
         var pair = remote_metadata.fetchProvisionedRootPair(registration.node_id) catch |err| {
-            if (@import("builtin").is_test) std.log.warn("provisioned root phase=paired_snapshot err={s}", .{@errorName(err)});
+            if (@import("builtin").is_test) warnError("provisioned root phase=paired_snapshot", err);
             return err;
         };
         defer pair.deinit(self.alloc);
@@ -57927,10 +57928,10 @@ pub fn runFromIterator(
             data_server.drainSqlConnectionsWithDeadline(supervisor.deadline());
             shutdown_control.stop();
             shutdown_control.checkFailure() catch |err| {
-                std.log.warn("data shutdown control progress failed err={s}", .{@errorName(err)});
+                warnError("data shutdown control progress failed", err);
             };
         } else |err| {
-            std.log.warn("data shutdown control progress unavailable err={s}", .{@errorName(err)});
+            warnError("data shutdown control progress unavailable", err);
         }
         shutdown_control.deinit();
     }
