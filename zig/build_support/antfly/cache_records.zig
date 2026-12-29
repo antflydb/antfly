@@ -259,7 +259,20 @@ fn identity(b: *std.Build, artifact: *Compile, memo: *Profiles) ?Profile {
 }
 
 pub fn add(b: *std.Build) void {
-    if (!(b.option(bool, "record-compiler-outputs", "Record completed compiler outputs for the bounded launcher") orelse false)) return;
+    automatic(b, null);
+}
+
+pub fn automatic(b: *std.Build, helper: ?[]const u8) void {
+    const explicit = b.option(bool, "record-compiler-outputs", "Record completed compiler outputs for the bounded launcher");
+    if (explicit == false) return;
+    const direct = explicit == null;
+    if (direct) {
+        if (helper == null or !b.isRoot()) return;
+        const host = b.graph.host.result.os.tag;
+        if (host != .linux and host != .macos) return;
+        const v = @import("builtin").zig_version;
+        if (v.major != 0 or v.minor != 17 or v.patch != 0 or v.pre != null) return;
+    }
     var memo = Profiles.init(b.allocator);
     var steps = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
     for (b.top_level_steps.values()) |root|
@@ -279,6 +292,28 @@ pub fn add(b: *std.Build) void {
         const slot = unique.getOrPut(profile) catch @panic("OOM");
         slot.value_ptr.* = if (slot.found_existing) null else artifact;
     }
+    // One barrier for every selected compiler, including multi-target builds.
+    // Maker has no process-exit step. Consume the preceding invocation's
+    // completed compilations before this invocation can start compiling.
+    if (direct and unique.count() != 0) {
+        const prepare = b.addSystemCommand(&.{
+            "/bin/sh",      "-c",
+            \\case "${ANTFLY_ZIG_CACHE_GC-1}" in 1|dry-run) ;; *) exit 0 ;; esac
+            \\test -f "$1" && command -v python3 >/dev/null || exit 0
+            \\exec python3 "$1" "$2" "$3" "$PPID"
+            ,
+            "antfly-cache",
+        });
+        prepare.addFileArg2(b.path(helper.?), .{ .make_absolute = true });
+        prepare.addDirectoryArg2(.cache_root, .{ .make_absolute = true });
+        prepare.addFileArg2(.zig_exe, .{ .make_absolute = true });
+        prepare.has_side_effects = true;
+        prepare.setName("maintain local Zig cache");
+        it = steps.keyIterator();
+        while (it.next()) |entry| {
+            if (entry.*.cast(Compile) != null) entry.*.dependOn(&prepare.step);
+        }
+    }
     var records = std.AutoHashMap(*std.Build.Step, *std.Build.Step).init(b.allocator);
     var profiles = unique.iterator();
     while (profiles.next()) |profile| {
@@ -287,13 +322,20 @@ pub fn add(b: *std.Build) void {
         // directory at execution time, never bake it into the cached graph.
         // A trailing empty field distinguishes a complete record from a
         // short write that stops at a path boundary.
-        const script =
+        const script = if (direct)
+            \\dir="$1/antfly-direct-v9-$PPID"
+            \\test -d "$dir" && test ! -L "$dir" || exit 0
+            \\shift
+            \\set -C
+            \\printf '%s\0' "$@" "" > "$dir/$0.tmp" && mv "$dir/$0.tmp" "$dir/$0" || :
+        else
             \\test -n "$ANTFLY_ZIG_BUILD_JOURNAL" || exit 0
             \\printf '%s\0' "$@" "" > "$ANTFLY_ZIG_BUILD_JOURNAL/$0" || :
         ;
         const record = b.addSystemCommand(&.{ "/bin/sh", "-c", script, b.fmt("{d}", .{records.count()}) });
         record.has_side_effects = true;
         record.setName(b.fmt("record {s}", .{artifact.name}));
+        if (direct) record.addDirectoryArg2(.cache_root, .{ .make_absolute = true });
         record.addArg(profile.key_ptr);
         record.addDirectoryArg2(artifact.getEmittedBinDirectory(), .{ .make_absolute = true });
         for (artifact.step.dependencies.items) |dep| {
