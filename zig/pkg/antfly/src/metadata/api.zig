@@ -626,7 +626,7 @@ pub const CatalogRoutePlan = struct {
     requires_statement_timeline: bool = false,
     statement_timeline: @FieldType(CatalogRouteFence, "statement_timeline") = null,
 
-    // Preserve the old wire shape for tables without an activation policy.
+    // Only distributed document routes carry timeline metadata.
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
         if (comptime std.mem.eql(u8, field, "requires_statement_timeline")) return !self.requires_statement_timeline;
         return (comptime std.mem.eql(u8, field, "statement_timeline")) and self.statement_timeline == null;

@@ -13478,7 +13478,7 @@ pub const DataServer = struct {
             if (self.remote_metadata == null) batch.clear(self.alloc);
         }
         // Budget actual close attempts separately from the in-memory scan.
-        // Unrelated legacy ranges must not consume every dispatch slot.
+        // Ranges outside the timeline must not consume dispatch slots.
         var retries: Schedule.Retries = .{};
         var progress = CloseProgress{};
         defer {

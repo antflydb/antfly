@@ -443,12 +443,15 @@ pub const Receipt = struct {
 
     pub fn lineage(bytes: []const u8) ![]const u8 {
         const parts = try historyParts(bytes);
+        try validateHistory(parts);
+        return parts.births;
+    }
+
+    fn validateHistory(parts: History) !void {
         var used: usize = 0;
-        var has_freeze = false;
         for (0..parts.births.len / Birth.size) |i| {
             const birth = Birth.at(parts.births, i);
-            const frozen = !std.mem.allEqual(u8, parts.freezes[i * 32 ..][0..32], 0);
-            if ((has_freeze and !frozen) or parts.births[i * Birth.size + 104] > 2 or
+            if (std.mem.allEqual(u8, parts.freezes[i * 32 ..][0..32], 0) or parts.births[i * Birth.size + 104] > 2 or
                 birth.source == 0 or birth.child == 0 or birth.source == birth.child or
                 birth.prior_epoch == 0 or birth.next_epoch == 0 or birth.prior_epoch == birth.next_epoch or
                 birth.fence == 0 or birth.fence == std.math.maxInt(u64) or std.mem.allEqual(u8, &birth.decision, 0))
@@ -457,19 +460,17 @@ pub const Receipt = struct {
                 const last = Birth.at(parts.births, i - 1);
                 if (last.next_epoch != birth.prior_epoch or birth.fence -| last.fence < 2) return error.InvalidTableTransitionFence;
             }
-            has_freeze = frozen;
             if (birth.kind == .split) {
                 if (birth.donor_physical != 0 or birth.donor_shard != 0 or birth.donor_range != 0 or
                     birth.boundary_offset != 0 or birth.boundary_len != 0) return error.InvalidTableTransitionFence;
             } else {
-                if (!frozen or birth.donor_physical == 0 or birth.donor_shard == 0 or birth.donor_range == 0 or
+                if (birth.donor_physical == 0 or birth.donor_shard == 0 or birth.donor_range == 0 or
                     birth.boundary_offset != used or birth.boundary_len == 0 or birth.boundary_len > parts.keys.len - used)
                     return error.InvalidTableTransitionFence;
                 used += birth.boundary_len;
             }
         }
         if (used != parts.keys.len) return error.InvalidTableTransitionFence;
-        return parts.births;
     }
 
     pub fn boundaries(raw: []const u8) ![]const u8 {
@@ -482,16 +483,6 @@ pub const Receipt = struct {
         if (birth.kind != .merge or birth.boundary_len == 0 or pos > keys.len or birth.boundary_len > keys.len - pos)
             return error.InvalidTableTransitionFence;
         return keys[pos..][0..birth.boundary_len];
-    }
-
-    pub fn successor(self: @This(), a: std.mem.Allocator, previous: []const u8, cut: Split, decision: [32]u8) ![]u8 {
-        return self.successorWithFreeze(a, previous, cut, decision, null);
-    }
-
-    pub fn freezeHistory(bytes: []const u8) ![]const u8 {
-        _ = try lineage(bytes);
-        const ids = (try historyParts(bytes)).freezes;
-        return if (std.mem.allEqual(u8, ids, 0)) &.{} else ids;
     }
 
     /// Check the lineage budget before sealing any parent. Publication
@@ -527,7 +518,7 @@ pub const Receipt = struct {
         return .{ .prior = prior, .history = old, .length = try successorLength(old, if (cut.kind == .merge) cut.boundary.len else 0) };
     }
 
-    pub fn successorWithFreeze(self: @This(), a: std.mem.Allocator, previous: []const u8, cut: Split, decision: [32]u8, freeze: ?[32]u8) ![]u8 {
+    pub fn successor(self: @This(), a: std.mem.Allocator, previous: []const u8, cut: Split, decision: [32]u8, freeze: [32]u8) ![]u8 {
         const space = try reserve(previous, cut);
         const prior = space.prior;
         const old = space.history;
@@ -536,9 +527,7 @@ pub const Receipt = struct {
         expected.digest = prior.digest;
         if (!std.meta.eql(expected, prior) or std.meta.eql(prior.digest, self.digest) or std.mem.allEqual(u8, &decision, 0))
             return error.InvalidTableTransitionFence;
-        if (freeze) |id| {
-            if (std.mem.allEqual(u8, &id, 0)) return error.InvalidTableTransitionFence;
-        } else if (cut.kind == .merge or !std.mem.allEqual(u8, old.freezes, 0)) return error.InvalidTableTransitionFence;
+        if (std.mem.allEqual(u8, &freeze, 0)) return error.InvalidTableTransitionFence;
         const divide = if (cut.kind == .merge) cut.boundary else "";
         const proofs = 124 + old.births.len + Birth.size;
         const keys = proofs + old.freezes.len + 32;
@@ -555,7 +544,7 @@ pub const Receipt = struct {
         std.mem.writeInt(u32, entry[129..133], if (cut.kind == .merge) @intCast(old.keys.len) else 0, .big);
         std.mem.writeInt(u32, entry[133..137], @intCast(divide.len), .big);
         @memcpy(result[proofs..][0..old.freezes.len], old.freezes);
-        result[keys - 32 ..][0..32].* = freeze orelse @splat(0);
+        result[keys - 32 ..][0..32].* = freeze;
         @memcpy(result[keys..][0..old.keys.len], old.keys);
         @memcpy(result[keys + old.keys.len ..][0..divide.len], divide);
         std.mem.writeInt(u32, result[result.len - 4 ..][0..4], @intCast(count + 1), .big);
@@ -563,9 +552,15 @@ pub const Receipt = struct {
     }
 
     pub fn read(raw: []const u8) !?@This() {
-        const history = try lineage(raw);
-        const bytes = if (history.len != 0) raw[0..124] else raw;
-        if (history.len == 0 and !std.mem.startsWith(u8, bytes, "SAC2")) return null;
+        return (try readHistory(raw) orelse return null).receipt;
+    }
+
+    /// Return the validated receipt and its parallel proof arrays together.
+    pub fn readHistory(raw: []const u8) !?struct { receipt: Receipt, history: History } {
+        const history = try historyParts(raw);
+        try validateHistory(history);
+        const bytes = if (history.births.len != 0) raw[0..124] else raw;
+        if (history.births.len == 0 and !std.mem.startsWith(u8, bytes, "SAC2")) return null;
         if (bytes.len != @sizeOf(Encoded)) return error.InvalidTableTransitionFence;
         const receipt = @This(){
             .table = std.mem.readInt(u64, bytes[4..12], .big),
@@ -576,7 +571,7 @@ pub const Receipt = struct {
             .baseline = std.mem.readInt(u64, bytes[116..124], .big),
         };
         if (receipt.baseline == 0 or receipt.generation == 0 or receipt.generation > std.math.maxInt(u64) - 2 or receipt.table == 0) return error.InvalidTableTransitionFence;
-        return receipt;
+        return .{ .receipt = receipt, .history = history };
     }
 };
 
@@ -2592,8 +2587,8 @@ test "metadata raft apply store statement frontier retains bounded reversible na
         const id = Split.Publication.identity(try f.decision().encode(a));
         const freeze = Split.Freeze.identity(try f.decision().freezeRequest().encode(a));
         try Receipt.checkSuccessor(&previous, f.cut);
-        try std.testing.expectError(error.InvalidTableTransitionFence, after.successor(a, &previous, f.cut, id));
-        const raw = try after.successorWithFreeze(a, &previous, f.cut, id, freeze);
+        try std.testing.expectError(error.InvalidTableTransitionFence, after.successor(a, &previous, f.cut, id, @splat(0)));
+        const raw = try after.successor(a, &previous, f.cut, id, freeze);
         const remaining = Split.Decision.limit - raw.len - Receipt.Birth.size - 32;
         try Receipt.checkSuccessorCapacity(raw, remaining);
         try std.testing.expectError(error.InvalidTableTransitionFence, Receipt.checkSuccessorCapacity(raw, remaining + 1));
@@ -2604,7 +2599,7 @@ test "metadata raft apply store statement frontier retains bounded reversible na
         try std.testing.expect(removed.donor_physical == f.cut.donor_physical and removed.donor_shard == f.cut.donor_shard and removed.donor_range == f.cut.donor_range);
         try std.testing.expect(removed.source == f.cut.source and removed.child == f.cut.destination.group);
         try std.testing.expectEqualDeep(id, removed.decision);
-        try std.testing.expectEqualSlices(u8, &freeze, try Receipt.freezeHistory(raw));
+        try std.testing.expectEqualSlices(u8, &freeze, (try Receipt.historyParts(raw)).freezes);
         try std.testing.expectEqualSlices(u8, f.cut.boundary, try Receipt.boundary(raw, removed));
 
         var child = f.cut.destination;
@@ -2624,9 +2619,9 @@ test "metadata raft apply store statement frontier retains bounded reversible na
             .end = f.cut.end,
         };
         const next = try split.prepare(a, after, f.plan.next);
-        const extended = try Receipt.from(next.next).successorWithFreeze(a, raw, split, @splat(42), @splat(23));
+        const extended = try Receipt.from(next.next).successor(a, raw, split, @splat(42), @splat(23));
         try std.testing.expect(std.mem.startsWith(u8, try Receipt.lineage(extended), lineage));
-        try std.testing.expect(std.mem.startsWith(u8, try Receipt.freezeHistory(extended), &freeze));
+        try std.testing.expect(std.mem.startsWith(u8, (try Receipt.historyParts(extended)).freezes, &freeze));
         try std.testing.expectEqualSlices(u8, f.cut.boundary, try Receipt.boundaries(extended));
         try std.testing.expect(Receipt.Birth.at(try Receipt.lineage(extended), 1).kind == .split);
         split.prior_epoch += 1;

@@ -19765,7 +19765,7 @@ fn checkStatementColdOpen(marked: bool) !void {
         {
             const ReceiptType = migration.Receipt;
             const initial_route = ReceiptType.from(activation_plan).encode();
-            const middle = try ReceiptType.from(plan.next).successor(a, &initial_route, split, @splat(1));
+            const middle = try ReceiptType.from(plan.next).successor(a, &initial_route, split, @splat(1), @splat(3));
             defer a.free(middle);
             var middle_left = right;
             middle_left.end_key = "x";
@@ -19782,9 +19782,13 @@ fn checkStatementColdOpen(marked: bool) !void {
             step.next_epoch = try SnapshotStatementRange.epoch(active_table, &final_routes);
             var last = ReceiptType.from(plan.next);
             last.digest = migration.Intent.cutDigest(last.incarnation, last.definition, group, last.table, last.generation, last.baseline, &final_routes);
-            const combined = try last.successor(a, middle, step, @splat(2));
+            const combined = try last.successor(a, middle, step, @splat(2), @splat(4));
             defer a.free(combined);
             _ = try ReceiptType.lineage(combined);
+            const ids = 124 + 2 * ReceiptType.Birth.size;
+            @memset(combined[ids..][0..32], 0);
+            try std.testing.expectError(error.InvalidTableTransitionFence, ReceiptType.read(combined));
+            @memset(combined[ids..][0..32], 3);
             const final_fence = TableTransitionFence{ .generation = step.fence_generation + 2 };
             const no_donors: std.StringHashMapUnmanaged([]const u8) = .empty;
             var check_routes = final_routes;
@@ -47432,7 +47436,7 @@ pub const ApplyStore = struct {
         const activation_key = try statementActivationKey(&activation_buf, group, plan.prior.table);
         const previous = try txn.get(activation_key);
         const freeze_id = statement_activation.Split.Freeze.identity(try cut.freezeRequest().encode(a));
-        const next = try StatementActivationReceipt.from(plan.next).successorWithFreeze(a, previous, cut.split, decision, freeze_id);
+        const next = try StatementActivationReceipt.from(plan.next).successor(a, previous, cut.split, decision, freeze_id);
         try txn.put(activation_key, next);
         try txn.delete(key);
     }
@@ -80987,7 +80991,7 @@ test "metadata raft apply store statement frontier replays a frozen merge and fe
     // A snapshot may skip directly to publication only before rollback starts.
     const plan = try cut.prepare(a, StatementActivationReceipt.from(prior), prior);
     var published = [_]docstore.OwnedKVPair{ existing[0], existing[1] };
-    published[0].value = try StatementActivationReceipt.from(plan.next).successorWithFreeze(a, &receipt, cut, @splat(3), id);
+    published[0].value = try StatementActivationReceipt.from(plan.next).successor(a, &receipt, cut, @splat(3), id);
     var done: [table_transition_fence_encoded_len]u8 = undefined;
     encodeTableTransitionFence(&done, .{ .generation = cut.fence_generation + 2 });
     published[1].value = &done;
@@ -81056,7 +81060,7 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
     // Active routes may advance only along the immutable successor lineage.
     // A decision consumed by a snapshot must be its very first new birth.
     const Birth = StatementActivationReceipt.Birth;
-    const Advance = struct { birth: Birth, successor: [32]u8, freeze: ?[32]u8 };
+    const Advance = struct { birth: Birth, successor: [32]u8, freeze: [32]u8 };
     var consumed: std.AutoHashMapUnmanaged(u64, Advance) = .empty;
     defer consumed.deinit(alloc);
     for (existing) |row| {
@@ -81068,22 +81072,21 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
         if (!std.mem.startsWith(u8, row.key, prefix)) continue;
         const next = pending.get(row.key) orelse continue;
         if (std.mem.eql(u8, row.value, next)) continue;
-        const prior = try StatementActivationReceipt.read(row.value) orelse continue;
-        var expected = try StatementActivationReceipt.read(next) orelse return error.InvalidMetadataSnapshot;
-        const history = try StatementActivationReceipt.lineage(next);
-        const old = try StatementActivationReceipt.lineage(row.value);
-        if (history.len <= old.len or !std.mem.startsWith(u8, history, old)) return error.InvalidMetadataSnapshot;
-        const birth = StatementActivationReceipt.Birth.at(history, old.len / StatementActivationReceipt.Birth.size);
+        const earlier = try StatementActivationReceipt.readHistory(row.value) orelse continue;
+        const later = try StatementActivationReceipt.readHistory(next) orelse return error.InvalidMetadataSnapshot;
+        const old = earlier.history;
+        const history = later.history;
+        if (history.births.len <= old.births.len or
+            !std.mem.startsWith(u8, history.births, old.births) or
+            !std.mem.startsWith(u8, history.freezes, old.freezes) or
+            !std.mem.startsWith(u8, history.keys, old.keys)) return error.InvalidMetadataSnapshot;
+        const index = old.births.len / Birth.size;
+        const birth = Birth.at(history.births, index);
+        var expected = later.receipt;
         expected.digest = birth.parent;
-        if (!std.meta.eql(expected, prior)) return error.InvalidMetadataSnapshot;
-        const offset = old.len + Birth.size;
-        const child_digest = if (offset == history.len) (try StatementActivationReceipt.read(next)).?.digest else Birth.at(history, offset / Birth.size).parent;
-        const old_ids = try StatementActivationReceipt.freezeHistory(row.value);
-        const ids = try StatementActivationReceipt.freezeHistory(next);
-        if (!std.mem.startsWith(u8, ids, old_ids) or
-            !std.mem.startsWith(u8, try StatementActivationReceipt.boundaries(next), try StatementActivationReceipt.boundaries(row.value))) return error.InvalidMetadataSnapshot;
-        const id = if (ids.len == 0) null else ids[old.len / Birth.size * 32 ..][0..32].*;
-        try consumed.put(alloc, prior.table, .{ .birth = birth, .successor = child_digest, .freeze = id });
+        if (!std.meta.eql(expected, earlier.receipt)) return error.InvalidMetadataSnapshot;
+        const child_digest = if (old.births.len + Birth.size == history.births.len) later.receipt.digest else Birth.at(history.births, index + 1).parent;
+        try consumed.put(alloc, earlier.receipt.table, .{ .birth = birth, .successor = child_digest, .freeze = history.freezes[old.freezes.len..][0..32].* });
     }
     for (existing) |row| {
         if (std.mem.startsWith(u8, row.key, freezes)) {
@@ -81115,7 +81118,7 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
                     (retiring and birth.fence == request.split.fence_generation)) return error.InvalidMetadataSnapshot;
                 if (birth.fence == request.split.fence_generation) {
                     const plan = try request.split.prepare(a, StatementActivationReceipt.from(request.prior), request.prior);
-                    if (!std.meta.eql(advance.freeze orelse return error.InvalidMetadataSnapshot, statement_activation.Split.Freeze.identity(row.value)) or
+                    if (!std.meta.eql(advance.freeze, statement_activation.Split.Freeze.identity(row.value)) or
                         birth.kind != plan.kind or birth.source != plan.source or birth.child != plan.destination or birth.prior_epoch != plan.prior_epoch or
                         birth.next_epoch != plan.next_epoch or !std.meta.eql(advance.successor, plan.next.logicalDigest())) return error.InvalidMetadataSnapshot;
                 }
@@ -81143,10 +81146,8 @@ fn checkPreparedTimelines(alloc: std.mem.Allocator, group: u64, existing: []cons
                 const split = local.split;
                 const active = StatementActivationReceipt.from(local.prior);
                 const plan = try split.prepare(arena.allocator(), active, local.prior);
-                if (advance.freeze) |id| {
-                    const expected = statement_activation.Split.Freeze.identity(try local.freezeRequest().encode(arena.allocator()));
-                    if (!std.meta.eql(id, expected)) return error.InvalidMetadataSnapshot;
-                }
+                const expected = statement_activation.Split.Freeze.identity(try local.freezeRequest().encode(arena.allocator()));
+                if (!std.meta.eql(advance.freeze, expected)) return error.InvalidMetadataSnapshot;
                 if (!std.meta.eql(birth.decision, statement_activation.Split.Publication.identity(row.value)) or
                     !std.meta.eql(birth.parent, active.digest) or !std.meta.eql(advance.successor, plan.next.logicalDigest()) or
                     birth.prior_epoch != split.prior_epoch or birth.next_epoch != split.next_epoch or birth.fence != split.fence_generation or
@@ -81649,7 +81650,6 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: any
                 if (saved_freeze) |saved| {
                     if (!std.mem.eql(u8, fence_bytes[table_transition_fence_encoded_len..], &statement_activation.Split.Freeze.identity(saved))) return error.InvalidMetadataSnapshot;
                 }
-                _ = try StatementActivationReceipt.freezeHistory(row.value);
                 try SnapshotStatementRange.verify(cover.items, group_id, receipt, fence);
                 try SnapshotStatementRange.verifyBirths(a, try decodeTableRecord(a, table_bytes), group_id, receipt, fence, row.value, cover.items, &seen, cancelled);
                 continue;

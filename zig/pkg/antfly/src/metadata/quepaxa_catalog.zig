@@ -1489,16 +1489,16 @@ pub fn Group(comptime Peer: type) type {
 
         fn encodeProposalAt(self: *Self, prefix: ?u64, command: storage.TransitionCommand) ![]u8 {
             if (command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
-            const successor = switch (command) {
+            const is_successor = switch (command) {
                 .advance_statement_split, .advance_statement_merge, .decide_statement_split, .publish_statement_split => true,
                 else => false,
             };
-            if (successor or command == .prepare_statement_timeline or command == .activate_statement_timeline or
+            if (is_successor or command == .prepare_statement_timeline or command == .activate_statement_timeline or
                 try command.reservesStatementTimeline(self.peer.alloc))
             {
                 const version = topology_protocol.statement_version;
                 if (prefix == null) return error.ApplicationDecoderUnavailable;
-                const ready = if (successor) try self.mountedSuccessorReady() else try self.decoderCapabilityReady(statement_decoder_key, version);
+                const ready = if (is_successor) try self.mountedSuccessorReady() else try self.decoderCapabilityReady(statement_decoder_key, version);
                 if (!ready) return error.ApplicationDecoderUnavailable;
                 try self.requireProofDecoders(version, .quorum);
             }

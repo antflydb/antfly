@@ -344,14 +344,10 @@ const State = struct {
     const seal_size = size + 112;
     const size = 148;
     const successor_size = size + @sizeOf(SuccessorRecord);
-    const position_size = 132;
-    const legacy_size = 124;
     fn recognizable(b: []const u8) bool {
         return (b.len == seal_size and (std.mem.eql(u8, b[0..4], "STF1") or std.mem.eql(u8, b[0..4], "STR1"))) or
             (b.len == successor_size and std.mem.eql(u8, b[0..4], "STL4")) or
-            (b.len == size and std.mem.eql(u8, b[0..4], "STL3")) or
-            (b.len == position_size and std.mem.eql(u8, b[0..4], "STL2")) or
-            (b.len == legacy_size and std.mem.eql(u8, b[0..4], "STL1"));
+            (b.len == size and std.mem.eql(u8, b[0..4], "STL3"));
     }
 
     fn encode(s: State) [size]u8 {
@@ -411,11 +407,9 @@ const State = struct {
                 .predecessor = 0,
             },
             .seal = if (b.len == seal_size and b[2] == 'F') .{ .plan = b[148..180].*, .bounds = b[180..212].*, .copy = b[212..244].* } else null,
-            // An older head cannot certify any earlier generation.
-            .row_position = if (b.len == legacy_size) std.mem.readInt(u64, b[44..52], .big) else std.mem.readInt(u64, b[116..124], .big),
+            .row_position = std.mem.readInt(u64, b[116..124], .big),
             .last = try decodeTime(b[52..68]),
-            // Neither older head distinguishes the last vote from a write.
-            .row_since = try decodeTime(if (b.len >= size) b[124..140] else b[52..68]),
+            .row_since = try decodeTime(b[124..140]),
             .closed = try decodeTime(b[68..84]),
             .close_position = std.mem.readInt(u64, b[84..92], .big),
             .debts = std.mem.readInt(u64, b[92..100], .big),
@@ -1364,7 +1358,7 @@ test "docstore statement timeline current primary verifies receipt once and reje
     try std.testing.expectError(error.CloseNotApplied, component(&snapshot, owner, cached.marker, &.{}));
 }
 
-test "docstore statement timeline head upgrade never certifies rows before its receipt" {
+test "docstore statement timeline rejects heads missing explicit row visibility even with a valid checksum" {
     const owner = Owner{ .lineage = @splat(1), .incarnation = @splat(2) };
     const state: State = .{
         .entry = .{ .owner = owner, .term = 4, .index = 11, .predecessor = 0 },
@@ -1382,30 +1376,26 @@ test "docstore statement timeline head upgrade never certifies rows before its r
     try std.testing.expectError(error.InvalidTimelineRecord, State.decode(installed[0..State.size], owner));
     installed[State.size] ^= 1;
     try std.testing.expectError(error.InvalidTimelineRecord, State.decode(&installed, owner));
-    var previous: [State.position_size]u8 = undefined;
+    var previous: [132]u8 = undefined;
     @memcpy(previous[0..124], encoded[0..124]);
     @memcpy(previous[0..4], "STL2");
     std.mem.writeInt(u64, previous[124..132], std.hash.XxHash64.hash(0, previous[0..124]), .big);
-    const upgraded = try State.decode(&previous, owner);
-    try std.testing.expectEqual(state.last, upgraded.row_since);
-    try std.testing.expectEqual(state.row_position, upgraded.row_position);
+    try std.testing.expectError(error.InvalidTimelineRecord, State.decode(&previous, owner));
     var future = state;
     future.row_since = Time.tick(5);
     try std.testing.expectError(error.InvalidTimelineRecord, State.decode(&future.encode(), owner));
-    var legacy: [State.legacy_size]u8 = undefined;
+    var legacy: [124]u8 = undefined;
     @memcpy(legacy[0..116], encoded[0..116]);
     @memcpy(legacy[0..4], "STL1");
     std.mem.writeInt(u64, legacy[116..124], std.hash.XxHash64.hash(0, legacy[0..116]), .big);
-    const conservative = try State.decode(&legacy, owner);
-    try std.testing.expectEqual(state.entry.index, conservative.row_position);
-    try std.testing.expectEqualDeep(conservative, try State.decode(&conservative.encode(), owner));
+    try std.testing.expectError(error.InvalidTimelineRecord, State.decode(&legacy, owner));
     var impossible = state;
     impossible.row_position += state.entry.index;
     try std.testing.expectError(error.InvalidTimelineRecord, State.decode(&impossible.encode(), owner));
     var tampered = encoded;
     tampered[123] ^= 1;
     try std.testing.expectError(error.InvalidTimelineRecord, State.decode(&tampered, owner));
-    try std.testing.expectError(error.InvalidTimelineRecord, State.decode(tampered[0..State.legacy_size], owner));
+    try std.testing.expectError(error.InvalidTimelineRecord, State.decode(tampered[0..legacy.len], owner));
 }
 
 test "docstore statement timeline skips retired votes and rejects a missing head" {

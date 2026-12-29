@@ -899,10 +899,9 @@ can resolve at its vote instant and install rows without appending to the
 ordinary replay journal. Store the last row-changing receipt in the owner
 head together with the greatest row instant (STL3) in the same primary commit. Baseline, row apply and committed
 resolution advance it. Prepare, abort, ACK and idle close preserve it.
-Treat a validated older STL1 head conservatively as possibly changing
-rows through its last receipt. STL1 and STL2 both use their greatest
-assignment as a conservative initial row instant. Enable writes of the new format only on
-compatible owners.
+A distributed head without an explicit row position and row instant is
+invalid. Reject STL1 and STL2 even when the checksum is valid. Lite owners
+without a distributed timeline continue to use their native transaction.
 
 A fresh statement can use a later close with an immutable cached reader
 when the admission transaction proves equal row position, replay sequence,
@@ -1848,14 +1847,16 @@ decision at their mounted positions. The applied metadata index alone
 cannot confirm success because a stale proposal can apply as a no-op.
 The leader reads back the decision identity from the installed receipt.
 
-SAC3 extends the current activation with one fixed 104-byte record per
-additional live range. It binds the decision digest, predecessor cut,
-transition fence, two group IDs and both physical topology epochs.
-On snapshot installation, walk daughter ranges back into adjacent
-parents and recompute the physical and logical cuts. Existing lineage
-must be an exact prefix. The first new record must consume any local
-decision. A cold replica validates the partition and the lineage from
-Raft state alone. The size is bounded by the 4096-range cover limit.
+SAC5 stores one 137-byte record and one 32-byte freeze digest per
+successful split or merge. Each record binds the predecessor, decision,
+transition fence, two group IDs and both physical topology epochs. A merge
+also records the donor identities and the location of its boundary bytes.
+On snapshot installation, reconstruct the prior ranges in reverse and
+recompute the physical and logical cuts. Existing lineage, freeze digests
+and boundary bytes must be exact prefixes. The first new record must
+consume any local decision. A cold replica validates the partition and
+lineage from replicated state. Limit each history to 4,095 successful
+changes and the 4 MiB record budget. Check both limits before freezing.
 A split records its parent and both children. A merge records both
 adjacent parents and the retained receiver. The next transition checks
 the bounded, reversible lineage before reserving space. No query or
@@ -2021,10 +2022,11 @@ leader reads the descriptor from Raft state even before a decision exists.
 
 Snapshot installation checks the descriptor against the fence, transition
 and physical cover. A rollback cannot return to cutover at the same fence.
-SAC4 appends one request digest per split birth so an install that skipped
-SSD1 can still verify which request produced the new range. SAC3 history
-is preserved with zero entries for earlier births. This cost scales with
-range creation, independently of writes and reads.
+Every successor requires a nonzero freeze digest, even if a voter missed
+the corresponding decision. A merge donor stays retired after the table
+is dropped. A follower that missed both merge publication and DROP must
+verify the exact decision through the retired donor record, the unchanged
+metadata incarnation and an empty inactive fence beyond both operations.
 
 Rollback must retire delayed freezes. Capture the data leader term,
 configuration, owner and applied prefix before checking the exact
