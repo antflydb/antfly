@@ -10247,8 +10247,12 @@ class StorageKeyPolicy(unittest.TestCase):
         receiver = (server / "raft/storage/native_snapshot_receiver.zig").read_text()
         self.assertEqual(
             list(operations(restore, methods)),
-            [("openSourceDecoder", "inspectTransportedPrimary")],
+            [("transportedDecoderOptions", "inspectTransportedPrimary")],
         )
+        for owner in ("openSourceDecoder", "testReleasedDecoderCuts"):
+            self.assertIn(
+                "transportedDecoderOptions(env,", function_flow(restore, owner)
+            )
         self.assertEqual(
             list(
                 operations(
@@ -10431,7 +10435,20 @@ class StorageKeyPolicy(unittest.TestCase):
             list(operations(restore, {"directoryKeyForRead"})),
             [("restoreSpoolKey", "directoryKeyForRead")],
         )
+        resident = function_flow(restore, "executeResident")
+        self.assertEqual(resident.count("restoreSpoolKey("), 1)
+        self.assertIn("ensureSource(alloc,env,target,input,protection,", resident)
+        self.assertIn(
+            "openSourceDecoder(target.alloc,env,target,input,protection,", resident
+        )
+        source = function_flow(restore, "ensureSource")
+        self.assertNotIn("restoreSpoolKey(", source)
+        self.assertEqual(source.count("requireDecoderEnrollment(env.io,protection,"), 2)
+        self.assertEqual(
+            source.count("openSourceDecoder(alloc,env,target,input,protection,"), 2
+        )
         decoder = function_flow(restore, "openSourceDecoder")
+        self.assertNotIn("restoreSpoolKey(", decoder)
         self.assertNotIn("lsmBackend()", decoder)
         self.assertIn(
             "protectionorelsereturnerror.NativeBackupRestoreKeyringUnavailable;",

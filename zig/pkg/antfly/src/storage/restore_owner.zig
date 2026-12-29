@@ -56,7 +56,9 @@ fn snapshotRecord(source: Source) backups.ShardSnapshot {
     };
 }
 
-fn restoreSpoolKey(target: *db.DB, scope: staging.Scope, owner: *[64]u8) ?@import("antfly_local_sources").common_directory_key.Managed {
+const DecoderProtection = ?@import("antfly_local_sources").common_directory_key.Managed;
+
+fn restoreSpoolKey(target: *db.DB, scope: staging.Scope, owner: *[64]u8) DecoderProtection {
     const mounted = target.core.primary_store_owner.storageMount().directoryKeyForRead() orelse return null;
     owner.* = @import("../api/restore_spool.zig").ownerForScope(scope.digest(), mounted.owner);
     return .{
@@ -78,13 +80,20 @@ fn restoreFilePresent(alloc: std.mem.Allocator, io: std.Io, path: []const u8, na
     return true;
 }
 
-fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB, input: Request, path: []const u8, directory_owner: *?[]u8) !db.DB {
+// A decoder reads a verified primary cut. It never owns the live journal.
+fn transportedDecoderOptions(env: Environment, scope: staging.Scope) db.OpenOptions {
+    var opts = db.OpenOptions.inspectTransportedPrimary();
+    opts.backend_runtime = env.runtime;
+    opts.identity_namespace = scope.source_namespace;
+    opts.prefer_existing_identity_namespace = false;
+    return opts;
+}
+
+fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB, input: Request, protection: DecoderProtection, path: []const u8, directory_owner: *?[]u8) !db.DB {
     const work_root = try std.fmt.allocPrint(alloc, "{s}.materializing", .{env.cache_path});
     defer alloc.free(work_root);
     const materialization = @import("../api/restore_materialization.zig");
     var artifact = input.source.?.artifact;
-    var scoped_owner: [64]u8 = undefined;
-    const protection = restoreSpoolKey(target, input.scope, &scoped_owner);
     const legacy_pin = if (artifact.format == .native and artifact.native_manifest_size_bytes == 0)
         try materialization.readLocalNativePin(alloc, env.io, work_root, input.scope, protection)
     else
@@ -106,13 +115,8 @@ fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB,
         alloc.free(owner);
         directory_owner.* = null;
     };
-    // A retained decoder reads the verified primary cut. It never owns a
-    // live change journal, including when the primary is directory-encrypted.
-    var opts = db.OpenOptions.inspectTransportedPrimary();
-    opts.backend_runtime = env.runtime;
+    var opts = transportedDecoderOptions(env, input.scope);
     opts.resource_manager = target.core.index_manager.resource_manager;
-    opts.identity_namespace = input.scope.source_namespace;
-    opts.prefer_existing_identity_namespace = false;
     const archived_primary = directory_owner.* != null;
     const vector_spool = @import("../api/restore_vector_spool.zig");
     const physical = if (manifest) |*loaded| protection != null and vector_spool.plaintextPrimary(loaded.value()) else false;
@@ -153,8 +157,8 @@ fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB,
 /// target may restart an unfinished download from its pinned source, but
 /// must not adopt a marked plaintext tree. The normal decoder open still
 /// authenticates the envelope and its exact owner before importing rows.
-fn requireDecoderEnrollment(io: std.Io, target: *db.DB, path: []const u8) !void {
-    if (target.core.primary_store_owner.storageMount().directoryKeyForRead() == null) return;
+fn requireDecoderEnrollment(io: std.Io, protection: DecoderProtection, path: []const u8) !void {
+    if (protection == null) return;
     if (!try @import("replica_protection.zig").TablePath.coldRestoreDirectoryPresent(io, path, true))
         return error.InvalidRestoreSourceCheckpoint;
 }
@@ -162,7 +166,7 @@ fn requireDecoderEnrollment(io: std.Io, target: *db.DB, path: []const u8) !void 
 /// Build a source decoder once per scope, using the existing generation
 /// staging/publish protocol. Replays open the same immutable decoder; they do
 /// not download or hash the corpus for each 128-row import page.
-fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, input: Request, owner_range: db.types.ByteRange, context: operation.RequestContext, source_next_offset: *u64, program: ?*const @import("antfly_local_sources").storage_db_relational_rewrite_program.ProgramSet) !bool {
+fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, input: Request, protection: DecoderProtection, owner_range: db.types.ByteRange, context: operation.RequestContext, source_next_offset: *u64, program: ?*const @import("antfly_local_sources").storage_db_relational_rewrite_program.ProgramSet) !bool {
     const source = input.source.?;
     source_next_offset.* = if (source.peer_descriptor) |descriptor| descriptor.total_bytes else 0;
     const marker = try std.fmt.allocPrint(alloc, "{s}/restore-source.scope", .{env.cache_path});
@@ -176,7 +180,7 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, inpu
     if (existing) |bytes| {
         defer alloc.free(bytes);
         if (!std.mem.eql(u8, bytes, &input.scope.digest())) return error.RestoreStagingScopeChanged;
-        try requireDecoderEnrollment(env.io, target, env.cache_path);
+        try requireDecoderEnrollment(env.io, protection, env.cache_path);
         // A previous receipt may have failed after rename. Reconcile the
         // publisher's durable marker before treating the decoder as available.
         try transition.completeDurableAdoption();
@@ -192,7 +196,7 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, inpu
     defer alloc.free(completed_files);
     const staged = try materialization.hasScope(alloc, env.io, durable_stage, input.scope);
     if (staged or try materialization.hasScope(alloc, env.io, completed_files, input.scope)) {
-        try requireDecoderEnrollment(env.io, target, if (staged) durable_stage else completed_files);
+        try requireDecoderEnrollment(env.io, protection, if (staged) durable_stage else completed_files);
         try materialization.installDurableTree(alloc, env.io, completed_work, durable_stage, input.scope);
         var candidate = try transition.adoptDurableStaging(durable_stage);
         defer candidate.deinit();
@@ -213,8 +217,6 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, inpu
     if (source.artifact.format == .portable and (source.artifact.cohort_seal != null or source.artifact.rewrite != null or source.artifact.repository_schema_digest != null)) {
         const work_path = try std.fmt.allocPrint(alloc, "{s}.materializing", .{env.cache_path});
         defer alloc.free(work_path);
-        var portable_owner: [64]u8 = undefined;
-        const protection = restoreSpoolKey(target, input.scope, &portable_owner);
         const complete = if (source.peer_descriptor != null) peer: {
             const result = try @import("../api/restore_peer_materialization.zig").step(alloc, env.io, source, input.scope, owner_range, work_path, input.source_chunk, protection, context.cancellation, env.source_byte_budget);
             source_next_offset.* = result.next_offset;
@@ -225,7 +227,7 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, inpu
         defer alloc.free(files);
         var directory_owner: ?[]u8 = null;
         defer if (directory_owner) |owner| alloc.free(owner);
-        var decoder = try openSourceDecoder(alloc, env, target, input, files, &directory_owner);
+        var decoder = try openSourceDecoder(alloc, env, target, input, protection, files, &directory_owner);
         {
             defer decoder.close();
             try requireRepositorySchema(alloc, &decoder, source.artifact);
@@ -249,8 +251,6 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, inpu
         return true;
     }
     const location = &optional_location.?;
-    var progress_owner: [64]u8 = undefined;
-    const protection = restoreSpoolKey(target, input.scope, &progress_owner);
     const legacy_pin = pin: {
         if (source.artifact.format != .native or source.artifact.native_manifest_size_bytes != 0 or
             std.mem.allEqual(u8, &input.scope.source_descriptor_digest, 0)) break :pin null;
@@ -274,7 +274,7 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, inpu
         if (!try materialization.hasScope(alloc, env.io, files, input.scope)) {
             var directory_owner: ?[]u8 = null;
             defer if (directory_owner) |owner| alloc.free(owner);
-            var decoder = try openSourceDecoder(alloc, env, target, input, files, &directory_owner);
+            var decoder = try openSourceDecoder(alloc, env, target, input, protection, files, &directory_owner);
             {
                 defer decoder.close();
                 try requireRepositorySchema(alloc, &decoder, source.artifact);
@@ -769,7 +769,11 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
                 cache.expireLocked(env.io);
                 if (cache.getLocked(cache_key) == null) {
                     cache.clearLocked();
-                    if (!try ensureSource(alloc, env, target, input, target.core.byteRange(), context, &source_next_offset, program)) return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .required_row_policy = before.value.required_row_policy, .restored_document_version = before.value.restored_document_version, .population = before.value.population, .rewrite = before.value.rewrite, .source_next_offset = source_next_offset };
+                    // Admit a single provider for enrollment, materialization and
+                    // decoder open. A cache hit needs no new mount lookup.
+                    var scoped_owner: [64]u8 = undefined;
+                    const protection = restoreSpoolKey(target, input.scope, &scoped_owner);
+                    if (!try ensureSource(alloc, env, target, input, protection, target.core.byteRange(), context, &source_next_offset, program)) return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .required_row_policy = before.value.required_row_policy, .restored_document_version = before.value.restored_document_version, .population = before.value.population, .rewrite = before.value.rewrite, .source_next_offset = source_next_offset };
                     // The owner cache outlives this request arena. Both the
                     // wrapper and its LSM allocations belong to the resident
                     // target allocator, including one-shot fallback cleanup.
@@ -782,7 +786,7 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
                         target.alloc.destroy(decoder);
                         if (directory_owner) |owner| target.alloc.free(owner);
                     };
-                    decoder.* = try openSourceDecoder(target.alloc, env, target, input, env.cache_path, &directory_owner);
+                    decoder.* = try openSourceDecoder(target.alloc, env, target, input, protection, env.cache_path, &directory_owner);
                     opened = true;
                     if (!try cache.installLocked(target.alloc, env.io, env.runtime, target.core.index_manager.resource_manager, cache_key, decoder, directory_owner, target.stable_address)) {
                         // No idle timer on this stable owner: preserve bounded
@@ -1777,11 +1781,7 @@ fn testReleasedDecoderCuts(alloc: std.mem.Allocator, env: Environment, target: *
         const extra = try std.fs.path.join(alloc, &.{ files, materialization.retained_native_manifest });
         defer alloc.free(extra);
         try std.Io.Dir.cwd().deleteFile(env.io, extra);
-        var options = db.OpenOptions.inspectTransportedPrimary();
-        options.backend_runtime = env.runtime;
-        options.identity_namespace = request.scope.source_namespace;
-        options.prefer_existing_identity_namespace = false;
-        var decoder = try db.DB.open(alloc, files, options);
+        var decoder = try db.DB.open(alloc, files, transportedDecoderOptions(env, request.scope));
         decoder.close();
         const marker = try std.fs.path.join(alloc, &.{ files, "restore-source.scope" });
         defer alloc.free(marker);
