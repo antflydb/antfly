@@ -6650,6 +6650,83 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             writer,
         )
 
+    def test_cohort_recovery_carries_its_owner_into_repository_cleanup(self):
+        root = ROOT / "antfly/src/api"
+        server = (root / "http_server.zig").read_text()
+        previous = function_flow(server, "reconcilePreviousRemoteBackup")
+        self.assertIn("readClusterBackupAttemptHeadWithCancellation(", previous)
+        reconcile = function_flow(server, "reconcileBackupCohortInContext")
+        self.assertLess(
+            reconcile.index("repository.needsRecovery("),
+            reconcile.index("session.resumeFencedCancellation("),
+        )
+        self.assertLess(
+            reconcile.index("session.resumeFencedCancellation("),
+            reconcile.index("readClusterManifestFromLocationWithCancellation("),
+        )
+        acquire = function_flow(server, "acquireClusterBackupMutationLease")
+        reclaim = acquire.split("reclaimExpiredClusterBackupAttemptAtLocation(", 1)[1]
+        self.assertIn("control.token()", reclaim.split("catch", 1)[0])
+        for name in ("fenceBeforeReplacement", "fenceUnpublishedCohortAttempt"):
+            call = reconcile.split(name + "(", 1)[1].split(";", 1)[0]
+            self.assertIn("checked.deadlineCancellation()", call, name)
+
+        foreground = function_flow(server, "executePublicClusterBackup")
+        for name, count in (
+            ("deleteClusterBackupAttemptMarker", 2),
+            ("commitClusterBackupAttemptHeadIfOwned", 1),
+            ("cleanupClusterReservationIfOwnedAtLocation", 1),
+        ):
+            calls = foreground.split(name + "(")[1:]
+            self.assertEqual(len(calls), count, name)
+            for call in calls:
+                self.assertIn("operation_control.token()", call.split("catch", 1)[0])
+
+        driver = (root / "backup_cohort_driver.zig").read_text()
+        self.assertIn("topologyLookup(", function_flow(driver, "admissionIdentity"))
+        self.assertIn("topologyLookup(", function_flow(driver, "prepareSlice"))
+        lookup = function_flow(driver, "topologyLookup")
+        for field in ("deadline_ns", "deadline_io", "cancellation"):
+            self.assertIn(f"=request.{field}", lookup)
+        self.assertLess(
+            lookup.index("read.lookup("), lookup.rindex("request.ensureActive(")
+        )
+        self.assertLess(
+            lookup.rindex("request.ensureActive("), lookup.index("returnresult;")
+        )
+
+        storage = (root / "backups.zig").read_text()
+        for name in (
+            "deleteClusterBackupAttemptMarker",
+            "commitClusterBackupAttemptHeadIfOwned",
+            "cleanupClusterReservationIfOwnedAtLocation",
+            "reclaimExpiredClusterBackupAttemptAtLocation",
+            "recoverClusterDecision",
+            "takeExpiredClusterReservationAtLocation",
+            "retireCommittedClusterAttempt",
+            "releaseCommittedClusterTableWriterStatesWithRoot",
+            "releaseTableBackupWriterStateWithRootBudget",
+            "retireTableBackupLeaseIfOwnedByAnyAtLocationWithRoot",
+            "readClusterWriterLeaseScanCursorWithRootBudget",
+            "writeClusterWriterLeaseScanCursorMonotonicWithRootBudget",
+            "transitionClusterBackupAttemptHeadIfOwnedWithRoot",
+            "deleteClusterBackupAttemptMarkerWithRoot",
+            "deleteClusterBackupAttemptMarkerFromBackupRoot",
+            "cleanupClusterBackupAttemptByIdAtLocation",
+            "cleanupClusterBackupAttemptAtLocation",
+            "fenceUnpublishedCohortAttempt",
+            "reclaimUnpublishedClusterAttempt",
+            "claimExpiredClusterReservationForCleanupWithRoot",
+            "resolveClusterReservationAttempt",
+            "changeClusterReservationWithRoot",
+            "claimExpiredClusterTableWriterLeasesWithRoot",
+            "cleanupClusterBackupAttemptIncrementallyWithRoot",
+            "cleanupClusterReservationIfOwnedAtLocationWithRoot",
+        ):
+            flow = function_flow(storage, name)
+            self.assertIn("cancellation:CancellationToken", flow, name)
+            self.assertNotIn(",.none", flow, name)
+
     def test_hosted_backup_does_not_require_scheduler_io(self):
         src = ROOT / "antfly-embedded/src/capi/database_backup.zig"
         flow = "".join(token.value for token in tokens(src.read_text()))
@@ -11720,6 +11797,75 @@ class ScratchPolicy(unittest.TestCase):
         ):
             positions = [body.index(step) for step in steps]
             self.assertEqual(positions, sorted(positions))
+
+    def test_remote_backup_metadata_uses_provider_revisions(self):
+        # Conditional metadata updates go through compareAndPut / compareAndDelete.
+        # A provider may require a generation even when its ETag has not changed.
+        raw = {
+            "putObject",
+            "putObjects",
+            "putFile",
+            "putFileWithIo",
+            "putSource",
+            "deleteObject",
+            "deleteObjectTracked",
+            "if_match_etag",
+            "if_none_match",
+        }
+        api = ROOT / "antfly/src/api"
+        clustered = (api / "backups.zig").read_text()
+        self.assertCountEqual(
+            operations(clustered, raw),
+            [
+                ("putBlobFromFile", "putFileWithIo"),
+                ("putBlobFromFile", "if_none_match"),
+            ],
+        )
+        self.assertIn(
+            ".if_none_match=true,", function_flow(clustered, "putBlobFromFile")
+        )
+        self.assertCountEqual(
+            operations((api / "backup_cohort_driver.zig").read_text(), raw), []
+        )
+        # Validate the exact attempt before touching its progress. A remote
+        # delete must use the provider revision obtained with that body.
+        for name in (
+            "deleteClusterBackupAttemptMarkerFromBackupRoot",
+            "deleteClusterBackupAttemptMarkerWithRoot",
+        ):
+            removal = function_flow(clustered, name)
+            self.assertIn("requireSameAttemptMarker(", removal, name)
+            if name.endswith("WithRoot"):
+                operations_in_order = (
+                    ".getObject(",
+                    "requireSameAttemptMarker(",
+                    "current.metadata.writeRevision()",
+                    "deleteClusterWriterLeaseScanCursorWithRoot(",
+                    ".compareAndDelete(store.bucket,key,revision,",
+                )
+                positions = [removal.index(item) for item in operations_in_order]
+                self.assertEqual(positions, sorted(positions))
+            else:
+                self.assertLess(
+                    removal.index("requireSameAttemptMarker("),
+                    removal.index("deleteFileDurablyFromBackupRoot("),
+                )
+        # Only shared unguarded I/O, streaming payloads and conditional *reads*
+        # use raw provider methods. Lease mutations must never use a read ETag.
+        embedded = (ROOT / "antfly-embedded/src/api/backups.zig").read_text()
+        self.assertCountEqual(
+            operations(embedded, raw),
+            [
+                ("writeBytesWithCancellation", "putObject"),
+                ("deleteSuffixWithCancellation", "deleteObject"),
+                ("run", "deleteObjectTracked"),
+                ("writeFile", "putFileWithIo"),
+                ("readKeyBytesAllocLimited", "if_match_etag"),
+                ("readKeyBytesAllocLimited", "if_match_etag"),
+                ("uploadSource", "putSource"),
+                ("run", "putFileWithIo"),
+            ],
+        )
 
     def test_filesystem_backup_publication_uses_private_staging(self):
         common = ROOT / "antfly-embedded/src/common/backup_files.zig"

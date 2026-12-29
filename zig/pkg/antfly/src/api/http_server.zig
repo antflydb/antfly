@@ -7793,16 +7793,27 @@ pub const ApiHttpServer = struct {
                     ),
                 },
                 .cluster => |cluster_attempt| {
+                    // The worker owns a copy of the target identity. An
+                    // interrupted rollback may have removed the marker.
+                    var authority: BackupAuthorityControl = .{ .server = self.server, .term = self.server.restore_leadership_term.load(.acquire) };
+                    var context = try self.server.backupCohortContext();
+                    context.cancellation = cancellation;
+                    const assigned = authority.bind(context);
+                    try assigned.ensureActive();
                     backups_api.cleanupClusterBackupAttemptByIdAtLocation(
                         self.server.owner_alloc,
                         repository_io,
                         &location,
                         cluster_attempt.attempt_id,
+                        assigned.deadlineCancellation(),
                     ) catch |err| switch (err) {
                         error.FileNotFound => {},
                         else => return err,
                     };
-                    try self.server.reconcileBackupCohortAttempt(repository_io, &location, cluster_attempt.attempt_id);
+                    try self.server.reconcileBackupCohortInContext(repository_io, &location, cluster_attempt.attempt_id, assigned, .{
+                        .location = self.location_uri,
+                        .connection = self.connection,
+                    });
                 },
             }
         }
@@ -15004,32 +15015,50 @@ pub const ApiHttpServer = struct {
         io: std.Io,
         location: *backups_api.BackupLocation,
         marker: *const backups_api.ClusterBackupAttemptMarker,
+        context: api_operation.RequestContext,
+        repository: PriorBackupRepository,
     ) !void {
+        try context.ensureActive();
         try backups_api.cleanupClusterBackupAttemptAtLocation(
             self.alloc,
             io,
             location,
             marker,
+            context.deadlineCancellation(),
         );
-        try self.reconcileBackupCohortAttempt(io, location, marker.attempt_id);
+        try self.reconcileBackupCohortInContext(io, location, marker.attempt_id, context, repository);
     }
 
     const BackupCohortSession = backup_cohort_driver.Session(StatusSource);
 
     const BackupAuthorityControl = struct {
         server: *ApiHttpServer,
-        upstream: ?api_operation.CancellationToken,
+        upstream: api_operation.CancellationToken = .none,
         term: u64,
-        fn canceled(ptr: *const anyopaque) bool {
-            const self: *const @This() = @ptrCast(@alignCast(ptr));
-            if (self.upstream) |token| if (token.isCancelled()) return true;
+
+        fn lostTerm(self: *const @This()) bool {
             if (!self.server.hotStandbyMutationPolicy().failover_safe_mutations_only) return false;
             const guard = self.server.cfg.restore_execution_guard orelse return true;
             return !self.server.restoreExecutionPermitted() or !guard.is_current(guard.ptr, self.term);
         }
-        fn bind(self: *const @This(), request: api_operation.RequestContext) api_operation.RequestContext {
+
+        fn canceled(ptr: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            // A transport probe may run on a different task. Only the
+            // request owner may perform a fallible lease checkpoint.
+            return (self.upstream.is_cancelled_fn != null and self.upstream.isCancelled()) or self.lostTerm();
+        }
+
+        fn check(ptr: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            try self.upstream.check();
+            if (self.lostTerm()) return error.Canceled;
+        }
+
+        fn bind(self: *@This(), request: api_operation.RequestContext) api_operation.RequestContext {
+            self.upstream = request.cancellation;
             var bound = request;
-            bound.cancellation = .{ .ptr = self, .is_cancelled_fn = canceled };
+            bound.cancellation = .{ .ptr = self, .is_cancelled_fn = canceled, .check_fn = check };
             return bound;
         }
     };
@@ -15059,6 +15088,7 @@ pub const ApiHttpServer = struct {
             }
             self.alloc.free(records);
         }
+        try context.ensureActive();
         if (records.len == 0) {
             self.backup_cohort_recovery_cursor_len = 0;
             return;
@@ -15071,19 +15101,13 @@ pub const ApiHttpServer = struct {
         defer parsed.deinit();
         if (parsed.value.terminal() or parsed.value.attempt_id.len == 0) return;
         const listed = try PriorBackupRepository.fromListed(self.alloc, parsed.value);
+        try context.ensureActive();
         var location = try backups_api.openBackupLocationWithOptions(self.alloc, listed.location, .{ .secret_store = self.cfg.secret_store, .node_config = self.cfg.node_config, .connection = listed.connection, .required_capability = "backup.write", .network_io = self.sharedApiNetworkIo(), .filesystem_io = self.sharedApiFilesystemIo() });
         defer location.deinit(self.alloc);
         try context.ensureActive();
         if (context.metadata_work != null and !try self.bindPublicationWork(&context)) return error.NotLeader;
-        var authority = BackupAuthorityControl{ .server = self, .upstream = context.cancellation, .term = self.restore_leadership_term.load(.acquire) };
+        var authority = BackupAuthorityControl{ .server = self, .term = self.restore_leadership_term.load(.acquire) };
         try self.reconcileBackupCohortInContext(self.backupLocationIo(&location) orelse return error.BackgroundRuntimeUnavailable, &location, parsed.value.attempt_id, authority.bind(context), listed);
-    }
-
-    fn reconcileBackupCohortAttempt(self: *ApiHttpServer, io: std.Io, location: *backups_api.BackupLocation, attempt_id: []const u8) !void {
-        if (self.source.vtable.get_backup_cohort == null) return;
-        var authority: BackupAuthorityControl = .{ .server = self, .upstream = null, .term = self.restore_leadership_term.load(.acquire) };
-        const context = authority.bind(try self.backupCohortContext());
-        try self.reconcileBackupCohortInContext(io, location, attempt_id, context, null);
     }
 
     const PriorBackupRepository = backup_cohort_driver.RecoverySource;
@@ -15091,7 +15115,10 @@ pub const ApiHttpServer = struct {
     fn reconcilePreviousRemoteBackup(self: *ApiHttpServer, io: std.Io, location: *backups_api.BackupLocation, context: api_operation.RequestContext, repository: PriorBackupRepository) !void {
         if (self.source.vtable.get_backup_cohort == null) return;
         try context.ensureActive();
-        const head = (try backups_api.readClusterBackupAttemptHead(self.alloc, io, location)) orelse return;
+        const head = (try backups_api.readClusterBackupAttemptHeadWithCancellation(self.alloc, io, location, context.deadlineCancellation())) orelse {
+            try context.ensureActive();
+            return;
+        };
         defer head.deinit();
         // Object cleanup can mark the head failed (or a publisher can mark
         // it committed) before the catalog releases the table locks. Keep
@@ -15101,30 +15128,22 @@ pub const ApiHttpServer = struct {
         try self.reconcileBackupCohortInContext(io, location, head.value.attempt_id, context, predecessor);
     }
 
-    fn reconcileBackupCohortInContext(self: *ApiHttpServer, io: std.Io, location: *backups_api.BackupLocation, attempt_id: []const u8, context: api_operation.RequestContext, previous: ?PriorBackupRepository) !void {
+    fn reconcileBackupCohortInContext(self: *ApiHttpServer, io: std.Io, location: *backups_api.BackupLocation, attempt_id: []const u8, context: api_operation.RequestContext, repository: PriorBackupRepository) !void {
+        if (self.source.vtable.get_backup_cohort == null) return;
         try context.ensureActive();
         var session = (try BackupCohortSession.load(self.alloc, self.source, self.table_reads orelse return error.UnsupportedOperation, self.table_writes orelse return error.UnsupportedOperation, context, backup_cohort_driver.idForAttempt(attempt_id))) orelse return;
         defer session.deinit();
-        if (session.parsed.value.terminal()) return;
-        if (!std.mem.eql(u8, session.parsed.value.attempt_id, attempt_id)) return error.BackupCohortChanged;
-        // An object supplied by a different repository cannot authorize
-        // progress on this cohort, even if it names an existing attempt.
-        if (previous) |repository| {
-            try repository.requireCurrent(session.parsed.value, session.plan_digest);
-            // After lock release, background recovery owns any remaining
-            // pin cleanup and no longer needs the repository head.
-            if (repository.head != null and !@import("antfly_local_sources").metadata_backup_cohort.locksTables(session.parsed.value.state.phase)) return;
-        }
-        var manifest = backups_api.readClusterManifestFromLocation(self.alloc, location, session.parsed.value.backup_id) catch |err| switch (err) {
+        if (!try repository.needsRecovery(attempt_id, session.parsed.value, session.plan_digest)) return;
+        if (try session.resumeFencedCancellation()) return;
+        var manifest = backups_api.readClusterManifestFromLocationWithCancellation(self.alloc, location, session.parsed.value.backup_id, context.deadlineCancellation()) catch |err| switch (err) {
             error.FileNotFound => {
                 try context.ensureActive();
                 var checked = context;
                 if (context.metadata_work != null and !try self.bindPublicationWork(&checked)) return error.NotLeader;
                 const now: u64 = @intCast(std.Io.Timestamp.now(io, .real).toNanoseconds());
-                const head = if (previous) |repository| repository.head else null;
-                if (head) |predecessor| {
-                    try predecessor.fenceBeforeReplacement(self.alloc, io, location, session.parsed.value.backup_id, now);
-                } else if (!try backups_api.fenceUnpublishedCohortAttempt(self.alloc, io, location, session.parsed.value.backup_id, attempt_id, now)) return;
+                if (repository.head) |predecessor| {
+                    try predecessor.fenceBeforeReplacement(self.alloc, io, location, session.parsed.value.backup_id, now, checked.deadlineCancellation());
+                } else if (!try backups_api.fenceUnpublishedCohortAttempt(self.alloc, io, location, session.parsed.value.backup_id, attempt_id, now, checked.deadlineCancellation())) return;
                 try session.canceledAfterPublicationFence();
                 return;
             },
@@ -15169,15 +15188,17 @@ pub const ApiHttpServer = struct {
             ) catch |err| switch (control.normalizeInterruption(err)) {
                 error.BackupAlreadyExists => {
                     const reclaimed = if (!reclaimed_expired)
-                        try backups_api.reclaimExpiredClusterBackupAttemptAtLocation(
+                        backups_api.reclaimExpiredClusterBackupAttemptAtLocation(
                             alloc,
                             io,
                             location,
                             backup_id,
                             now_unix_ns,
-                        )
+                            control.token(),
+                        ) catch |reclaim_err| return control.normalizeInterruption(reclaim_err)
                     else
                         false;
+                    try control.ensureActive();
                     if (reclaimed) {
                         reclaimed_expired = true;
                         continue;
@@ -25334,7 +25355,7 @@ pub const ApiHttpServer = struct {
             zig017_return_error = error.NotLeader;
             break :zig017_failure error.NotLeader;
         };
-        var authority: BackupAuthorityControl = .{ .server = self, .upstream = request.cancellation, .term = self.restore_leadership_term.load(.acquire) };
+        var authority: BackupAuthorityControl = .{ .server = self, .term = self.restore_leadership_term.load(.acquire) };
         const operation_request = authority.bind(try self.boundedBackupRequest(request));
         operation_request.ensureActive() catch |err| switch (err) {
             error.Canceled => return zig017_failure: {
@@ -25674,9 +25695,24 @@ pub const ApiHttpServer = struct {
                     backup_io,
                     location,
                     &attempt_marker,
-                ) catch |cleanup_err| return trace.internal(cleanup_err) catch |zig017_err| {
-                    zig017_return_error = zig017_err;
-                    return zig017_err;
+                    operation_control.token(),
+                ) catch |cleanup_err| {
+                    // The immutable journal is already durable. If the owner
+                    // has stopped, bounded maintenance will reclaim it.
+                    switch (operation_control.normalizeInterruption(cleanup_err)) {
+                        error.Canceled, error.Cancelled => return zig017_failure: {
+                            zig017_return_error = error.Canceled;
+                            break :zig017_failure error.Canceled;
+                        },
+                        error.Timeout, error.DeadlineExceeded => return zig017_failure: {
+                            zig017_return_error = error.DeadlineExceeded;
+                            break :zig017_failure error.DeadlineExceeded;
+                        },
+                        else => return trace.internal(cleanup_err) catch |zig017_err| {
+                            zig017_return_error = zig017_err;
+                            return zig017_err;
+                        },
+                    }
                 };
                 return zig017_failure: {
                     zig017_return_error = error.BackupRepositoryBusy;
@@ -25705,6 +25741,7 @@ pub const ApiHttpServer = struct {
                     backup_io,
                     location,
                     &attempt_marker,
+                    operation_control.token(),
                 ) catch |cleanup_err| {
                     std.log.warn("cluster backup duplicate marker cleanup deferred phase=admission class={s}", .{@errorName(cleanup_err)});
                 };
@@ -25740,6 +25777,7 @@ pub const ApiHttpServer = struct {
                 return zig017_err;
             },
         };
+        const repository_identity: PriorBackupRepository = .{ .location = req.location, .connection = connection };
         var cluster_committed = false;
         var cluster_cleanup_safe = true;
         var table_outcome_ambiguous = false;
@@ -25754,6 +25792,8 @@ pub const ApiHttpServer = struct {
                     backup_io,
                     location,
                     &attempt_marker,
+                    operation_request,
+                    repository_identity,
                 ) catch |cleanup_err| {
                     std.log.err("cluster backup cleanup failed phase=rollback class={s}", .{@errorName(cleanup_err)});
                     // Rollback may have removed the marker before timing out
@@ -25781,10 +25821,7 @@ pub const ApiHttpServer = struct {
         trace.enter(.attempt_head);
         // Reclaim can finish an authorized aggregate after a failed PUT.
         // Release its cohort before replacing the only direct pointer to it.
-        if (remote_repository) self.reconcilePreviousRemoteBackup(backup_io, location, operation_request, .{
-            .location = req.location,
-            .connection = connection,
-        }) catch |err| {
+        if (remote_repository) self.reconcilePreviousRemoteBackup(backup_io, location, operation_request, repository_identity) catch |err| {
             // No new head, admission, or artifact was submitted. A bounded
             // cleanup pass can safely leave the previous attempt discoverable.
             if (err == error.BackupRepositoryBusy) {
@@ -26198,6 +26235,7 @@ pub const ApiHttpServer = struct {
                 backup_io,
                 location,
                 attempt_id,
+                operation_control.token(),
             ) catch |err| blk: {
                 // The immutable aggregate above is the commit point. Named
                 // restores verify that aggregate and its artifacts directly.
@@ -26214,6 +26252,7 @@ pub const ApiHttpServer = struct {
                 location,
                 req.backup_id,
                 attempt_id,
+                operation_control.token(),
             ) catch |err| blk: {
                 std.log.warn("cluster backup committed lease release deferred class={s}", .{@errorName(err)});
                 break :blk false;
@@ -26249,7 +26288,7 @@ pub const ApiHttpServer = struct {
             lease_heartbeat.stop_event.set(backup_io);
             lease_future.await(backup_io);
             lease_future_running = false;
-            self.cleanupClusterBackupAttempt(backup_io, location, &attempt_marker) catch |err|
+            self.cleanupClusterBackupAttempt(backup_io, location, &attempt_marker, operation_request, repository_identity) catch |err|
                 return trace.internal(err) catch |zig017_err| {
                     zig017_return_error = zig017_err;
                     return zig017_err;
@@ -35864,6 +35903,55 @@ test "public portable foreign-key restore rejects a new job without losing an ex
     defer final.deinit();
     try std.testing.expectEqual(restore_jobs.Phase.failed, final.value.phase);
     try std.testing.expectEqualStrings("CoordinatedConstraintPortableBackupUnsupported", final.value.last_error orelse "");
+}
+
+test "backup cohort authority preserves assignment checks separately from transport cancellation" {
+    const Owner = struct {
+        calls: usize = 0,
+        fn checkpoint(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.calls += 1;
+            if (self.calls > 1) return error.DeadlineExceeded;
+        }
+        fn connected(_: *const anyopaque) bool {
+            return false;
+        }
+    };
+    var owner: Owner = .{};
+    var server = ApiHttpServer.init(std.testing.allocator, .{}, .{ .ptr = &owner, .vtable = &.{ .status = undefined } }, null, null);
+    defer server.deinit();
+    var authority: ApiHttpServer.BackupAuthorityControl = .{ .server = &server, .term = 1 };
+    const request = authority.bind(.{ .cancellation = .{
+        .ptr = &owner,
+        .is_cancelled_fn = Owner.connected,
+        .check_fn = Owner.checkpoint,
+    } });
+    try std.testing.expect(!request.cancellation.isCancelled());
+    try request.ensureActive();
+    try std.testing.expect(!request.cancellation.isCancelled());
+    try std.testing.expectError(error.DeadlineExceeded, request.ensureActive());
+    try std.testing.expectEqual(@as(usize, 2), owner.calls);
+
+    // Foreground reservation recovery uses the same owner on the path
+    // from the control down to cursor updates and conditional deletes.
+    owner.calls = 0;
+    const control: backups_api.BackupOperationControl = .{
+        .deadline_ns = std.math.maxInt(u64),
+        .cancellation = .{ .ptr = &owner, .check_fn = Owner.checkpoint },
+    };
+    const token = control.token();
+    try std.testing.expect(!token.isCancelled());
+    try token.check();
+    try std.testing.expect(!token.isCancelled());
+    try std.testing.expectError(error.DeadlineExceeded, token.check());
+    try std.testing.expectEqual(@as(usize, 2), owner.calls);
+
+    var standby: ApiHttpServer.BackupAuthorityControl = .{ .server = &server, .term = 1 };
+    const assigned = standby.bind(.{});
+    try assigned.ensureActive();
+    server.cfg.hot_standby_failover_safe_mutations_only = true;
+    try std.testing.expect(assigned.cancellation.isCancelled());
+    try std.testing.expectError(error.Canceled, assigned.ensureActive());
 }
 
 test "backup staging uses configured storage authority and exclusive generations" {

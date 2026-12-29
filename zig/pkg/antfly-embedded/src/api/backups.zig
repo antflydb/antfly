@@ -658,9 +658,9 @@ pub const RemoteBackupStore = struct {
         try self.ensureBucketWithCancellation(cancellation);
         const key = try self.keyAlloc(alloc, suffix);
         defer alloc.free(key);
-        var result = self.client.putObject(self.bucket, key, body, .{
+        try cancellation.check();
+        var result = self.client.compareAndPut(self.bucket, key, body, null, .{
             .content_type = content_type,
-            .if_none_match = true,
             .cancellation = objectCancellationToken(cancellation),
         }) catch |err| switch (err) {
             error.PreconditionFailed => return error.BackupAlreadyExists,
@@ -711,11 +711,11 @@ pub const RemoteBackupStore = struct {
         defer current.deinit(alloc);
         if (!std.mem.eql(u8, reservationOwner(current.body), expected_owner))
             return false;
-        const etag = current.metadata.etag orelse
+        const revision = current.metadata.writeRevision() orelse
             return error.BackupReservationIdentityUnavailable;
-        var result = self.client.putObject(self.bucket, key, body, .{
+        try cancellation.check();
+        var result = self.client.compareAndPut(self.bucket, key, body, revision, .{
             .content_type = content_type,
-            .if_match_etag = etag,
             .cancellation = objectCancellationToken(cancellation),
         }) catch |err| switch (err) {
             error.FileNotFound, error.PreconditionFailed => return false,
@@ -774,18 +774,30 @@ pub const RemoteBackupStore = struct {
     }
 
     /// Delete a small mutable object only when its current contents still name
-    /// the expected owner. The ETag condition closes the GET/delete race.
+    /// the expected owner. The provider revision closes the GET/delete race.
     pub fn deleteSuffixIfOwned(
         self: *RemoteBackupStore,
         alloc: std.mem.Allocator,
         suffix: []const u8,
         expected_owner: []const u8,
     ) !bool {
+        return self.deleteSuffixIfOwnedWithCancellation(alloc, suffix, expected_owner, .none);
+    }
+
+    pub fn deleteSuffixIfOwnedWithCancellation(
+        self: *RemoteBackupStore,
+        alloc: std.mem.Allocator,
+        suffix: []const u8,
+        expected_owner: []const u8,
+        cancellation: CancellationToken,
+    ) !bool {
+        try cancellation.check();
         const key = try self.keyAlloc(alloc, suffix);
         defer alloc.free(key);
         var result = self.client.getObject(self.bucket, key, .{
             .range = .{ .offset = 0, .length = @intCast(expected_owner.len + 3) },
             .skip_metadata_probe = true,
+            .cancellation = objectCancellationToken(cancellation),
             .max_response_bytes = expected_owner.len + 3,
         }) catch |err| switch (err) {
             error.FileNotFound => return false,
@@ -794,10 +806,11 @@ pub const RemoteBackupStore = struct {
         defer result.deinit(alloc);
         const actual_owner = reservationOwner(result.body);
         if (!std.mem.eql(u8, actual_owner, expected_owner)) return false;
-        const etag = result.metadata.etag orelse
+        const revision = result.metadata.writeRevision() orelse
             return error.BackupReservationIdentityUnavailable;
-        self.client.deleteObject(self.bucket, key, .{
-            .if_match_etag = etag,
+        try cancellation.check();
+        self.client.compareAndDelete(self.bucket, key, revision, .{
+            .cancellation = objectCancellationToken(cancellation),
         }) catch |err| switch (err) {
             error.FileNotFound, error.PreconditionFailed => return false,
             else => return err,
@@ -842,20 +855,23 @@ pub const RemoteBackupStore = struct {
         return std.mem.eql(u8, reservationOwner(result.body), expected_owner);
     }
 
-    /// Atomically remove an expired lease and return its owner. The ETag
-    /// protects a concurrent heartbeat or replacement from stale cleanup.
+    /// Atomically remove an expired lease and return its owner. The provider
+    /// revision protects a concurrent heartbeat or replacement from stale cleanup.
     pub fn takeExpiredReservation(
         self: *RemoteBackupStore,
         alloc: std.mem.Allocator,
         suffix: []const u8,
         now_unix_ns: u64,
         expected_owner: ?[]const u8,
+        cancellation: CancellationToken,
     ) !?[]u8 {
+        try cancellation.check();
         const key = try self.keyAlloc(alloc, suffix);
         defer alloc.free(key);
         var current = self.client.getObject(self.bucket, key, .{
             .range = .{ .offset = 0, .length = max_backup_attempt_lease_bytes },
             .skip_metadata_probe = true,
+            .cancellation = objectCancellationToken(cancellation),
             .max_response_bytes = max_backup_attempt_lease_bytes,
         }) catch |err| switch (err) {
             error.FileNotFound => return null,
@@ -872,12 +888,13 @@ pub const RemoteBackupStore = struct {
             now_unix_ns,
         ))
             return null;
-        const etag = current.metadata.etag orelse
+        const revision = current.metadata.writeRevision() orelse
             return error.BackupReservationIdentityUnavailable;
         const owned_attempt_id = try alloc.dupe(u8, lease.attempt_id);
         errdefer alloc.free(owned_attempt_id);
-        self.client.deleteObject(self.bucket, key, .{
-            .if_match_etag = etag,
+        try cancellation.check();
+        self.client.compareAndDelete(self.bucket, key, revision, .{
+            .cancellation = objectCancellationToken(cancellation),
         }) catch |err| switch (err) {
             error.FileNotFound, error.PreconditionFailed => {
                 alloc.free(owned_attempt_id);
@@ -934,9 +951,9 @@ pub const RemoteBackupStore = struct {
             .cancellation = objectCancellationToken(cancellation),
         }) catch |err| switch (err) {
             error.FileNotFound => {
-                var created = self.client.putObject(self.bucket, key, replacement, .{
+                try cancellation.check();
+                var created = self.client.compareAndPut(self.bucket, key, replacement, null, .{
                     .content_type = "text/plain",
-                    .if_none_match = true,
                     .cancellation = objectCancellationToken(cancellation),
                 }) catch |put_err| switch (put_err) {
                     error.PreconditionFailed => return .active,
@@ -948,32 +965,19 @@ pub const RemoteBackupStore = struct {
             else => return err,
         };
         defer current.deinit(alloc);
+        // The transport can probe disconnection. A conditional mutation
+        // also needs the caller's fallible ownership checkpoint after GET.
+        try cancellation.check();
         const lease = parseClusterBackupReservationLease(current.body) catch return .active;
         if (std.mem.eql(u8, lease.attempt_id, cleanup_owner)) return .claimed;
-        if (legacy_cleanup_owner) |legacy_owner| {
-            if (std.mem.eql(u8, lease.attempt_id, legacy_owner)) {
-                const etag = current.metadata.etag orelse
-                    return error.BackupReservationIdentityUnavailable;
-                var migrated = self.client.putObject(self.bucket, key, replacement, .{
-                    .content_type = "text/plain",
-                    .if_match_etag = etag,
-                    .cancellation = objectCancellationToken(cancellation),
-                }) catch |err| switch (err) {
-                    error.FileNotFound, error.PreconditionFailed => return .active,
-                    else => return err,
-                };
-                migrated.deinit(alloc);
-                return .claimed;
-            }
-        }
-        if (!std.mem.eql(u8, lease.attempt_id, expected_owner) or
-            !clusterBackupLeaseReclaimable(lease.expires_at_unix_ns, now_unix_ns))
+        const migrating = if (legacy_cleanup_owner) |legacy| std.mem.eql(u8, lease.attempt_id, legacy) else false;
+        if (!migrating and (!std.mem.eql(u8, lease.attempt_id, expected_owner) or
+            !clusterBackupLeaseReclaimable(lease.expires_at_unix_ns, now_unix_ns)))
             return .active;
-        const etag = current.metadata.etag orelse
+        const revision = current.metadata.writeRevision() orelse
             return error.BackupReservationIdentityUnavailable;
-        var replaced = self.client.putObject(self.bucket, key, replacement, .{
+        var replaced = self.client.compareAndPut(self.bucket, key, replacement, revision, .{
             .content_type = "text/plain",
-            .if_match_etag = etag,
             .cancellation = objectCancellationToken(cancellation),
         }) catch |err| switch (err) {
             error.FileNotFound, error.PreconditionFailed => return .active,
@@ -1023,6 +1027,9 @@ pub const RemoteBackupStore = struct {
                 .cancellation = objectCancellationToken(cancellation),
             });
             defer listed.deinit(alloc);
+            // Only the owner may run the lease checkpoint. Workers receive
+            // the independent transport probe for their bounded batch.
+            try cancellation.check();
             if (listed.entries.len == 0) return;
             for (listed.entries) |entry| if (!std.mem.startsWith(u8, entry.key, key_prefix))
                 return error.InvalidBackupArtifactPath;
@@ -1045,17 +1052,14 @@ pub const RemoteBackupStore = struct {
         attempted: std.atomic.Value(usize) = .init(0),
 
         pub fn run(self: *ObjectDeletion, index: usize, _: []u8, cancellation: ?object_storage.CancellationToken) !void {
-            if (cancellation) |token| try token.check();
-            self.store.client.deleteObject(self.store.bucket, self.entries[index].key, .{ .cancellation = cancellation }) catch |err| switch (err) {
-                error.FileNotFound => {},
-                // The request never started and will be attempted again.
-                error.ConcurrencyUnavailable => return err,
-                else => {
-                    _ = self.attempted.fetchAdd(1, .monotonic);
-                    return err;
-                },
+            var dispatched = false;
+            defer if (dispatched) {
+                _ = self.attempted.fetchAdd(1, .monotonic);
             };
-            _ = self.attempted.fetchAdd(1, .monotonic);
+            self.store.client.deleteObjectTracked(self.store.bucket, self.entries[index].key, .{ .cancellation = cancellation }, &dispatched) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
         }
     };
 

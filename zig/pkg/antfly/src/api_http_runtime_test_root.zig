@@ -274,6 +274,7 @@ test "external lake SQL schema cache discovery" {
 
 // Filtered roots must reach the mounted transport tests through a named anchor.
 test "api HTTP runtime discovery" {
+    _ = http_server;
     _ = httpx_handler;
     _ = @import("api/artifact_history_operations.zig");
     _ = @import("api/backup_cohort_driver.zig");

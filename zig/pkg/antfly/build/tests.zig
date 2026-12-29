@@ -407,6 +407,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "backup cohort ambiguous publication",
         "backup cohort recovery binds published owner seals",
         "backup cohort discovery pins",
+        "backup cohort authority preserves assignment checks",
         "catalog convergence checks fresh voter reports",
         "catalog convergence blocks restoring ranges",
     });
