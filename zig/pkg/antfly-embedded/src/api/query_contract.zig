@@ -795,8 +795,12 @@ pub const NativeDocIdConstraintEnvelope = struct {
     include_doc_ids: []const []const u8 = &.{},
     exclude_doc_ids: []const []const u8 = &.{},
 
+    /// Only for internal hierarchy expansion. Never interpret these as
+    /// document IDs or apply them to the source document's stored fields.
+    unit_keys: []const []const u8 = &.{},
+
     pub fn hasConstraints(self: @This()) bool {
-        return self.positive_filter or self.include_doc_ids.len > 0 or self.exclude_doc_ids.len > 0;
+        return self.positive_filter or self.include_doc_ids.len > 0 or self.exclude_doc_ids.len > 0 or self.unit_keys.len > 0;
     }
 };
 
@@ -806,6 +810,7 @@ pub const OwnedNativeDocIdConstraintEnvelope = struct {
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
         freeOwnedStringSlice(alloc, self.constraints.include_doc_ids);
         freeOwnedStringSlice(alloc, self.constraints.exclude_doc_ids);
+        freeOwnedStringSlice(alloc, self.constraints.unit_keys);
         self.* = undefined;
     }
 };
@@ -1184,6 +1189,7 @@ pub fn nativeDocIdConstraintEnvelopeFromSearchRequest(req: db_mod.types.SearchRe
         .positive_filter = req.filter_doc_ids_positive,
         .include_doc_ids = req.filter_doc_ids,
         .exclude_doc_ids = req.exclude_doc_ids,
+        .unit_keys = req.hierarchy_unit_keys,
     };
 }
 
@@ -2196,6 +2202,7 @@ pub fn applyNativeDocIdConstraintEnvelope(req: *db_mod.types.SearchRequest, cons
         req.filter_doc_ids = constraints.include_doc_ids;
     }
     if (constraints.exclude_doc_ids.len > 0) req.exclude_doc_ids = constraints.exclude_doc_ids;
+    if (constraints.unit_keys.len > 0) req.hierarchy_unit_keys = constraints.unit_keys;
 }
 
 /// Projects the owned internal vector-worker wire envelope into the
@@ -2291,12 +2298,18 @@ pub fn encodeNativeDocIdConstraintEnvelopeAlloc(
     alloc: std.mem.Allocator,
     constraints: NativeDocIdConstraintEnvelope,
 ) ![]u8 {
-    var include_doc_ids = try normalizedDocIdArrayAlloc(alloc, constraints.include_doc_ids);
-    defer freeOwnedStringSlice(alloc, include_doc_ids);
-    const exclude_doc_ids = try normalizedDocIdArrayAlloc(alloc, constraints.exclude_doc_ids);
-    defer freeOwnedStringSlice(alloc, exclude_doc_ids);
-    include_doc_ids = try subtractSortedOwnedStringsAlloc(alloc, include_doc_ids, exclude_doc_ids);
-    const positive_filter = constraints.positive_filter or include_doc_ids.len > 0;
+    // Borrow the strings throughout normalization. In particular, several
+    // selected units can all share one parent. Only the slice headers need
+    // to move, and the caller keeps its original group order.
+    const included = try alloc.dupe([]const u8, constraints.include_doc_ids);
+    defer alloc.free(included);
+    const excluded = try alloc.dupe([]const u8, constraints.exclude_doc_ids);
+    defer alloc.free(excluded);
+    const exclude_doc_ids = normalizeDocIds(excluded, &.{});
+    const include_doc_ids = normalizeDocIds(included, exclude_doc_ids);
+    // Subtraction can remove every ID. The result is still a positive
+    // filter, and must not admit every other document on the worker.
+    const positive_filter = constraints.positive_filter or included.len != 0;
     var out = std.ArrayListUnmanaged(u8).empty;
     defer out.deinit(alloc);
     var first = true;
@@ -2306,80 +2319,41 @@ pub fn encodeNativeDocIdConstraintEnvelopeAlloc(
     if (exclude_doc_ids.len > 0) {
         try appendJsonFieldStringArray(alloc, &out, &first, "exclude_doc_ids", exclude_doc_ids);
     }
+    if (constraints.unit_keys.len != 0) {
+        if (!positive_filter or constraints.unit_keys.len > db_mod.types.max_canonical_hierarchy_groups) return error.InvalidQueryRequest;
+        if (include_doc_ids.len != 0) {
+            // An escaped NUL in any component puts 0xff in a physical key.
+            // Encode directly into the wire buffer, without a copy per group.
+            const encoder = std.base64.url_safe_no_pad.Encoder;
+            try appendJsonFieldName(alloc, &out, &first, "unit_keys");
+            try out.append(alloc, '[');
+            for (constraints.unit_keys, 0..) |key, i| {
+                if (i != 0) try out.append(alloc, ',');
+                try out.append(alloc, '"');
+                _ = encoder.encode(try out.addManyAsSlice(alloc, encoder.calcSize(key.len)), key);
+                try out.append(alloc, '"');
+            }
+            try out.append(alloc, ']');
+        }
+    }
     try out.append(alloc, '}');
     return try out.toOwnedSlice(alloc);
 }
 
-fn normalizedDocIdArrayAlloc(
-    alloc: std.mem.Allocator,
-    values: []const []const u8,
-) ![][]const u8 {
-    if (values.len == 0) return &.{};
-    const out = try alloc.alloc([]const u8, values.len);
-    var initialized: usize = 0;
-    errdefer {
-        for (out[0..initialized]) |item| alloc.free(@constCast(item));
-        alloc.free(out);
-    }
-    for (values) |value| {
-        out[initialized] = try alloc.dupe(u8, value);
-        initialized += 1;
-    }
-    return try sortAndDedupeOwnedStringArrayAlloc(alloc, out);
-}
-
-fn sortAndDedupeOwnedStringArrayAlloc(
-    alloc: std.mem.Allocator,
-    values: [][]const u8,
-) ![][]const u8 {
-    if (values.len == 0) return &.{};
+/// Compact borrowed strings in place, subtracting a sorted exclusion
+/// set. Compare with the last retained ID even across long duplicate runs.
+fn normalizeDocIds(values: [][]const u8, excluded: []const []const u8) [][]const u8 {
     std.mem.sort([]const u8, values, {}, stringLessThan);
-
     var write: usize = 0;
-    for (values, 0..) |value, read| {
-        if (read > 0 and std.mem.eql(u8, value, values[read - 1])) {
-            alloc.free(@constCast(value));
-            continue;
-        }
-        values[write] = value;
-        write += 1;
-    }
-    if (write == values.len) return values;
-    const resized = alloc.realloc(values, write) catch |err| {
-        for (values[0..write]) |value| alloc.free(@constCast(value));
-        alloc.free(values);
-        return err;
-    };
-    return resized;
-}
-
-fn subtractSortedOwnedStringsAlloc(
-    alloc: std.mem.Allocator,
-    values: [][]const u8,
-    excluded: []const []const u8,
-) ![][]const u8 {
-    if (values.len == 0 or excluded.len == 0) return values;
-
-    var write: usize = 0;
-    var exclude_idx: usize = 0;
+    var skip: usize = 0;
     for (values) |value| {
-        while (exclude_idx < excluded.len and std.mem.lessThan(u8, excluded[exclude_idx], value)) {
-            exclude_idx += 1;
-        }
-        if (exclude_idx < excluded.len and std.mem.eql(u8, excluded[exclude_idx], value)) {
-            alloc.free(@constCast(value));
-            continue;
-        }
+        if (write != 0 and std.mem.eql(u8, values[write - 1], value)) continue;
+        while (skip < excluded.len and std.mem.lessThan(u8, excluded[skip], value)) skip += 1;
+        if (skip < excluded.len and std.mem.eql(u8, excluded[skip], value)) continue;
         values[write] = value;
         write += 1;
     }
-    if (write == values.len) return values;
-    const resized = alloc.realloc(values, write) catch |err| {
-        for (values[0..write]) |value| alloc.free(@constCast(value));
-        alloc.free(values);
-        return err;
-    };
-    return resized;
+    return values[0..write];
 }
 
 fn stringLessThan(_: void, left: []const u8, right: []const u8) bool {
@@ -2434,27 +2408,41 @@ fn parseNativeDocIdConstraintEnvelopeValueAlloc(
     var out = OwnedNativeDocIdConstraintEnvelope{ .constraints = .{} };
     errdefer out.deinit(alloc);
 
-    var include_doc_ids: [][]const u8 = &.{};
-    errdefer freeOwnedStringSlice(alloc, include_doc_ids);
-    var exclude_doc_ids: [][]const u8 = &.{};
-    errdefer freeOwnedStringSlice(alloc, exclude_doc_ids);
-
     if (value.object.get("positive_filter")) |positive| {
         if (positive != .bool) return error.InvalidQueryRequest;
         out.constraints.positive_filter = positive.bool;
     }
-    if (value.object.get("include_doc_ids")) |include| {
-        include_doc_ids = try parseInternalDocIdArrayAlloc(alloc, include);
-        if (include_doc_ids.len > 0) out.constraints.positive_filter = true;
-    }
     if (value.object.get("exclude_doc_ids")) |exclude| {
-        exclude_doc_ids = try parseInternalDocIdArrayAlloc(alloc, exclude);
+        out.constraints.exclude_doc_ids = try parseInternalDocIdArrayAlloc(alloc, exclude, &.{});
     }
-    include_doc_ids = try subtractSortedOwnedStringsAlloc(alloc, include_doc_ids, exclude_doc_ids);
-    out.constraints.include_doc_ids = include_doc_ids;
-    out.constraints.exclude_doc_ids = exclude_doc_ids;
-    include_doc_ids = &.{};
-    exclude_doc_ids = &.{};
+    if (value.object.get("include_doc_ids")) |include| {
+        out.constraints.include_doc_ids = try parseInternalDocIdArrayAlloc(alloc, include, out.constraints.exclude_doc_ids);
+        if (include.array.items.len != 0) out.constraints.positive_filter = true;
+    }
+    if (value.object.get("unit_keys")) |keys| {
+        if (keys != .array or keys.array.items.len == 0 or
+            keys.array.items.len > db_mod.types.max_canonical_hierarchy_groups or out.constraints.include_doc_ids.len == 0)
+            return error.InvalidQueryRequest;
+        const decoder = std.base64.url_safe_no_pad.Decoder;
+        const units = try alloc.alloc([]const u8, keys.array.items.len);
+        var owned: usize = 0;
+        errdefer {
+            freeOwnedStringItems(alloc, units[0..owned]);
+            alloc.free(units);
+        }
+        for (keys.array.items, units) |encoded, *slot| {
+            if (encoded != .string) return error.InvalidQueryRequest;
+            const len = decoder.calcSizeForSlice(encoded.string) catch return error.InvalidQueryRequest;
+            const key = try alloc.alloc(u8, len);
+            slot.* = key;
+            owned += 1;
+            decoder.decode(key, encoded.string) catch return error.InvalidQueryRequest;
+            if (!@import("../storage/internal_keys.zig").isDocumentUnitArtifactRecordKey(key)) return error.InvalidQueryRequest;
+        }
+        // The member lookup binary-searches storage keys, not their wire encoding.
+        std.mem.sort([]const u8, units, {}, stringLessThan);
+        out.constraints.unit_keys = units;
+    }
     return out;
 }
 
@@ -5384,7 +5372,7 @@ fn searchHitHierarchyJsonValue(alloc: std.mem.Allocator, req: db_mod.types.Searc
         try putJsonString(alloc, &obj, "parent_doc_key", hit.id);
     }
 
-    if (try hierarchyAncestorsJsonValue(alloc, req, if (grouped_parent) null else hit.artifact_ref, hit.id, hit.stored_data, hit.ancestor_source_data, hit.ancestor_unit_data)) |ancestors| {
+    if (try hierarchyAncestorsJsonValue(alloc, req, if (grouped_parent) null else hit.artifact_ref, hit.id, hit.stored_data, hit.ancestor_source_data, hit.ancestor_unit_data, hit.unit_metadata_json, hit.projected_ancestors)) |ancestors| {
         try obj.put(alloc, try alloc.dupe(u8, "ancestors"), ancestors);
     }
 
@@ -5480,7 +5468,7 @@ fn chunkHitJsonValue(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, 
     }
     if (hit.stored_data) |stored_data| {
         const match_projection_configured = !req.hierarchy_match_include_all_fields;
-        const source = if (req.defer_stored_projection or match_projection_configured)
+        const source = if (!hit.projected_match and (req.defer_stored_projection or match_projection_configured))
             try projectHierarchyMemberSource(alloc, stored_data, hit.artifact_ref, .{
                 .fields = if (match_projection_configured) req.hierarchy_match_fields else req.fields,
                 .include_all_fields = if (match_projection_configured) false else req.include_all_fields,
@@ -5498,7 +5486,7 @@ fn chunkHitJsonValue(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, 
             try putJsonString(alloc, &hierarchy, "parent_unit_id", unit_id);
         }
         try hierarchy.put(alloc, try alloc.dupe(u8, "artifact"), try artifactRefJsonValue(alloc, artifact_ref));
-        if (try hierarchyAncestorsJsonValue(alloc, req, hit.artifact_ref, hit.id, hit.stored_data, hit.ancestor_source_data, hit.ancestor_unit_data)) |ancestors| {
+        if (try hierarchyAncestorsJsonValue(alloc, req, hit.artifact_ref, hit.id, hit.stored_data, hit.ancestor_source_data, hit.ancestor_unit_data, hit.unit_metadata_json, hit.projected_ancestors)) |ancestors| {
             try hierarchy.put(alloc, try alloc.dupe(u8, "ancestors"), ancestors);
         }
         try obj.put(alloc, try alloc.dupe(u8, "hierarchy"), .{ .object = hierarchy });
@@ -5566,6 +5554,8 @@ fn hierarchyAncestorsJsonValue(
     stored_data: ?[]const u8,
     ancestor_source_data: ?[]const u8,
     ancestor_unit_data: ?[]const u8,
+    unit_metadata_json: []const u8,
+    projected: db_mod.types.ProjectedAncestors,
 ) !?std.json.Value {
     var ancestors = std.json.ObjectMap.empty;
     errdefer ancestors.deinit(alloc);
@@ -5579,7 +5569,7 @@ fn hierarchyAncestorsJsonValue(
             alloc,
             raw,
             req.hierarchy_source_fields,
-            req.hierarchy_source_include_all_fields,
+            req.hierarchy_source_include_all_fields or projected.source,
         ));
     } else if (artifact_ref_opt == null and
         (!req.hierarchy_omit_implicit_source_ancestor_document or req.hierarchy_include_source))
@@ -5599,7 +5589,7 @@ fn hierarchyAncestorsJsonValue(
         return .{ .object = ancestors };
     };
 
-    if (try hierarchyUnitAncestorJsonValue(alloc, req, artifact_ref, stored_data, ancestor_unit_data)) |unit| {
+    if (try hierarchyUnitAncestorJsonValue(alloc, req, artifact_ref, stored_data, ancestor_unit_data, unit_metadata_json, projected.unit)) |unit| {
         try ancestors.put(alloc, try alloc.dupe(u8, "unit"), unit);
     }
 
@@ -5612,12 +5602,17 @@ fn hierarchyUnitAncestorJsonValue(
     artifact_ref: db_mod.types.ArtifactRef,
     stored_data: ?[]const u8,
     ancestor_unit_data: ?[]const u8,
+    unit_metadata_json: []const u8,
+    projected: bool,
 ) !?std.json.Value {
     const unit_id = artifact_ref.unit_id orelse if (artifact_ref.source) |source| source.unit_id else null;
-    if (unit_id == null and stored_data == null) return null;
+    if (unit_id == null and stored_data == null and unit_metadata_json.len == 0) return null;
 
     var unit = std.json.ObjectMap.empty;
-    errdefer unit.deinit(alloc);
+    errdefer {
+        var partial = std.json.Value{ .object = unit };
+        db_mod.types.deinitJsonValue(alloc, &partial);
+    }
     if (unit_id) |id| try putJsonString(alloc, &unit, "id", id);
 
     if (ancestor_unit_data) |raw| {
@@ -5625,13 +5620,29 @@ fn hierarchyUnitAncestorJsonValue(
             alloc,
             raw,
             req.hierarchy_unit_fields,
-            req.hierarchy_unit_include_all_fields,
+            req.hierarchy_unit_include_all_fields or projected,
         ));
         if (artifact_ref.kind == .asset and artifact_ref.unit_id != null) {
             return .{ .object = unit };
         }
     }
 
+    if (unit_metadata_json.len != 0) {
+        var metadata = try parseStoredSourceValue(alloc, unit_metadata_json);
+        defer db_mod.types.deinitJsonValue(alloc, &metadata);
+        if (metadata != .object) return error.InvalidRemoteResponse;
+        inline for (.{ "key", "artifact_name", "source_field", "provenance" }) |field| {
+            if (metadata.object.fetchOrderedRemove(field)) |entry| {
+                errdefer {
+                    alloc.free(entry.key);
+                    var value = entry.value;
+                    db_mod.types.deinitJsonValue(alloc, &value);
+                }
+                try unit.put(alloc, entry.key, entry.value);
+            }
+        }
+        return .{ .object = unit };
+    }
     if (stored_data) |raw| {
         var stored = try parseStoredSourceValue(alloc, raw);
         if (artifact_ref.kind == .asset and artifact_ref.unit_id != null) {
@@ -12222,6 +12233,7 @@ fn freeSearchRequest(alloc: std.mem.Allocator, req: *db_mod.types.SearchRequest)
         alloc.free(@constCast(req.exclude_doc_ids));
     }
     freeOwnedStringSlice(alloc, req.hierarchy_match_fields);
+    freeOwnedStringSlice(alloc, req.hierarchy_unit_keys);
     freeOwnedStringSlice(alloc, req.hierarchy_source_fields);
     freeOwnedStringSlice(alloc, req.hierarchy_unit_fields);
     if (req.hierarchy_children) |children| {
@@ -14418,6 +14430,7 @@ fn parseInternalDocIdConstraintsAlloc(
         applyNativeDocIdConstraintEnvelope(req, envelope.constraints);
         envelope.constraints.include_doc_ids = &.{};
         envelope.constraints.exclude_doc_ids = &.{};
+        envelope.constraints.unit_keys = &.{};
         envelope.deinit(alloc);
     }
     if (parsed.value.object.get(db_mod.doc_filter_wire.field_name)) |value| {
@@ -14464,23 +14477,29 @@ fn parseInternalDocIdConstraintsAlloc(
     }
 }
 
-fn parseInternalDocIdArrayAlloc(alloc: std.mem.Allocator, value: std.json.Value) ![][]const u8 {
+fn parseInternalDocIdArrayAlloc(alloc: std.mem.Allocator, value: std.json.Value, excluded: []const []const u8) ![][]const u8 {
     if (value != .array) return error.InvalidQueryRequest;
     if (value.array.items.len == 0) return &.{};
 
-    const out = try alloc.alloc([]const u8, value.array.items.len);
-    var initialized: usize = 0;
+    // Normalize against the worker envelope's borrowed JSON first. Until
+    // the final size is known only the outer slice needs error cleanup.
+    var out = try alloc.alloc([]const u8, value.array.items.len);
+    var owned: usize = 0;
     errdefer {
-        for (out[0..initialized]) |item| alloc.free(@constCast(item));
+        for (out[0..owned]) |item| alloc.free(item);
         alloc.free(out);
     }
-
-    for (value.array.items, 0..) |item, i| {
+    for (value.array.items, out) |item, *slot| {
         if (item != .string) return error.InvalidQueryRequest;
-        out[i] = try alloc.dupe(u8, item.string);
-        initialized += 1;
+        slot.* = item.string;
     }
-    return try sortAndDedupeOwnedStringArrayAlloc(alloc, out);
+    const count = normalizeDocIds(out, excluded).len;
+    if (count != out.len) out = try alloc.realloc(out, count);
+    for (out) |*item| {
+        item.* = try alloc.dupe(u8, item.*);
+        owned += 1;
+    }
+    return out;
 }
 
 fn parseDistributedTextStatsAlloc(
@@ -19721,6 +19740,48 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 0), parsed.constraints.include_doc_ids.len);
             try std.testing.expectEqual(@as(usize, 1), parsed.constraints.exclude_doc_ids.len);
             try std.testing.expectEqualStrings("doc:c", parsed.constraints.exclude_doc_ids[0]);
+        }
+
+        test "api query contract preserves empty positive constraints and owns repeated unit parents once" {
+            const Harness = struct {
+                fn run(alloc: std.mem.Allocator) !void {
+                    const ids = [_][]const u8{ "doc:b", "doc:a", "doc:a", "doc:a", "doc:a", "doc:b" };
+                    const excluded = [_][]const u8{ "doc:b", "doc:b", "doc:b" };
+                    const unit = try @import("../storage/internal_keys.zig").documentUnitArtifactKeyAlloc(alloc, "doc:a", "book", "first\x00section");
+                    defer alloc.free(unit);
+                    const encoded = try encodeNativeDocIdConstraintEnvelopeAlloc(alloc, .{
+                        .include_doc_ids = &ids,
+                        .exclude_doc_ids = &excluded,
+                        .unit_keys = &.{unit},
+                    });
+                    defer alloc.free(encoded);
+                    var request = try parseNativeDocIdConstraintEnvelopeAlloc(alloc, encoded);
+                    defer request.deinit(alloc);
+                    try std.testing.expect(request.constraints.positive_filter);
+                    try std.testing.expectEqual(1, request.constraints.include_doc_ids.len);
+                    try std.testing.expectEqualStrings("doc:a", request.constraints.include_doc_ids[0]);
+                    try std.testing.expectEqual(1, request.constraints.unit_keys.len);
+                    try std.testing.expectEqualStrings(unit, request.constraints.unit_keys[0]);
+                    // Peers need not normalize arrays on the sending side.
+                    var raw = try parseNativeDocIdConstraintEnvelopeAlloc(alloc, "{\"include_doc_ids\":[\"b\",\"a\",\"a\",\"a\",\"b\"],\"exclude_doc_ids\":[\"a\",\"a\",\"a\"]}");
+                    defer raw.deinit(alloc);
+                    try std.testing.expectEqual(1, raw.constraints.include_doc_ids.len);
+                    try std.testing.expectEqualStrings("b", raw.constraints.include_doc_ids[0]);
+                }
+            };
+            const alloc = std.testing.allocator;
+            const empty = try encodeNativeDocIdConstraintEnvelopeAlloc(alloc, .{
+                .include_doc_ids = &.{"a"},
+                .exclude_doc_ids = &.{"a"},
+            });
+            defer alloc.free(empty);
+            var filter = try parseNativeDocIdConstraintEnvelopeAlloc(alloc, empty);
+            defer filter.deinit(alloc);
+            try std.testing.expect(filter.constraints.positive_filter);
+            try std.testing.expectEqual(0, filter.constraints.include_doc_ids.len);
+            try std.testing.expectError(error.InvalidQueryRequest, parseNativeDocIdConstraintEnvelopeAlloc(alloc, "{\"include_doc_ids\":[\"a\"],\"unit_keys\":[\"a\"]}"));
+            try std.testing.expectError(error.InvalidQueryRequest, parseNativeDocIdConstraintEnvelopeAlloc(alloc, "{\"include_doc_ids\":[\"a\"],\"unit_keys\":[\"YQ\"]}"));
+            try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Harness.run, .{});
         }
 
         test "api query contract normalizes native include doc ids to a positive envelope" {

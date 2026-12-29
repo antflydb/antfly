@@ -101,7 +101,11 @@ def test_distributed_member_sort_cursor_keeps_both_identities(
     ).raise_for_status()
     # The literal key is also the public ID of the generated body chunk.
     alias = "af1:chunk:ZG9j:Ym9keV9jaHVua3M:0"
-    docs = {"doc": {"body": "triangularkey"}, alias: {"title": "triangularkey"}}
+    tags = [{"name": "first"}, {"name": "second", "rank": 2}, {"name": "third"}]
+    docs = {
+        "doc": {"body": "triangularkey", "tags": tags},
+        alias: {"title": "triangularkey"},
+    }
     with requests.Session() as session:
         _batch_cluster_docs_when_writable(
             cluster, session, table, inserts=docs, sync_level="full_index", timeout_s=60
@@ -114,6 +118,57 @@ def test_distributed_member_sort_cursor_keeps_both_identities(
         "limit": 3,
     }
     assert wait_until(lambda: len(_hits(api, table, query)) == 3, timeout_s=30)
+    # An owner can reject the grouping locally or across the group RPC.
+    # Either route must preserve the typed capability error.
+    unsupported = {
+        **query,
+        "fields": [],
+        "hierarchy": {"group_by": {"level": "unit"}},
+    }
+    response = requests.post(url + "/query", json=unsupported, timeout=30)
+    assert response.status_code == 422, response.text
+    assert response.json()["error"] == "unsupported_hierarchy_grouping"
+
+    # The shard returns an already projected source. Applying either
+    # selector to that compacted array again would change its positions.
+    for fields, visible in (
+        (["tags.1.name"], [{"name": "second"}]),
+        (["tags", "-tags.0"], tags[1:]),
+    ):
+        projected = {
+            **query,
+            "fields": [],
+            "hierarchy": {"ancestors": {"source": {"fields": fields}}},
+        }
+        response = wait_until(lambda: _query(api, table, projected), timeout_s=30)
+        assert response is not None
+        (chunk,) = (
+            h["hierarchy"]
+            for h in response["hits"]["hits"]
+            if h.get("hierarchy", {}).get("parent_doc_key") == "doc"
+        )
+        assert chunk["ancestors"]["source"] == {
+            "id": "doc",
+            "document": {"tags": visible},
+        }
+
+        grouped = {
+            **query,
+            "full_text_search": {"field": "body", "match": "triangularkey"},
+            "fields": fields,
+            "hierarchy": {
+                "group_by": {
+                    "level": "source",
+                    "matches": {"limit": 1, "fields": ["body"]},
+                }
+            },
+        }
+        response = wait_until(lambda: _query(api, table, grouped), timeout_s=30)
+        assert response is not None
+        (parent,) = response["hits"]["hits"]
+        assert parent["_id"] == "doc"
+        assert parent["_source"] == {"tags": visible}
+
     ordered = {**query, "order_by": [{"field": "_id"}]}
     # Snapshot capture can report a retryable index_rebuilding while the
     # last replica catches up. Replay every page on the first ready snapshot.

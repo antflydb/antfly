@@ -145,6 +145,7 @@ fn fieldSource(comptime field: RequestField) Source {
         .max_chunks_per_parent,
         .hierarchy_include_source,
         .hierarchy_include_unit,
+        .hierarchy_unit_keys,
         .hierarchy_omit_implicit_source_ancestor_document,
         .hierarchy_match_fields,
         .hierarchy_match_include_all_fields,
@@ -254,6 +255,7 @@ test "artifact graph expansion never borrows stale parsed membership for row pol
         .primary_value_scan = true,
         .document_authority_group = 17,
         .hierarchy_parent_admitted = true,
+        .hierarchy_unit_keys = &.{"previous-unit"},
         .resolved_doc_filter_owned = true,
         .resolved_doc_filter = stale,
         .resolved_text_doc_filter = stale,
@@ -270,6 +272,7 @@ test "artifact graph expansion never borrows stale parsed membership for row pol
         try std.testing.expect(!child.resolved_doc_filter_owned and !child.primary_value_scan);
         try std.testing.expect(!child.hierarchy_parent_admitted and child.document_authority_group == 0);
         try std.testing.expect(child.value_search_candidate_keys.len == 0);
+        try std.testing.expectEqual(0, child.hierarchy_unit_keys.len);
         try std.testing.expect(child.resolved_doc_filter == null and child.resolved_text_doc_filter == null);
     }
     parent.filter_query_json = parent.authorization_filter_query_json;

@@ -749,6 +749,8 @@ pub fn fuseNamedSets(
                 .stored_data = stored_data,
                 .ancestor_source_data = ancestor_source_data,
                 .ancestor_unit_data = ancestor_unit_data,
+                .unit_metadata_json = if (ancestors) |a| try alloc.dupe(u8, a.unit_metadata_json) else "",
+                .projected_ancestors = if (ancestors) |a| a.projected else .{},
                 .artifact_ref = owned_artifact_ref,
             };
         };
@@ -838,6 +840,8 @@ const OrdinalFusionEntry = struct {
 /// from the source named_sets' hits; fuseNamedSets dupes them into the
 /// materialized fused hit rather than taking ownership here.
 const AncestorPayload = struct {
+    projected: types.ProjectedAncestors = .{},
+    unit_metadata_json: []const u8 = "",
     source: ?[]const u8 = null,
     unit: ?[]const u8 = null,
     // Borrowed from the source named_sets' hit, same lifetime guarantee as
@@ -860,12 +864,16 @@ fn recordAncestorPayload(
 ) !void {
     if (hit.ancestor_source_data == null and hit.ancestor_unit_data == null and hit.artifact_ref == null) return;
     const gop = try map.getOrPut(alloc, key);
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .{ .source = hit.ancestor_source_data, .unit = hit.ancestor_unit_data, .artifact_ref = hit.artifact_ref };
-        return;
+    if (!gop.found_existing) gop.value_ptr.* = .{};
+    if (gop.value_ptr.source == null) {
+        gop.value_ptr.source = hit.ancestor_source_data;
+        gop.value_ptr.projected.source = hit.projected_ancestors.source;
     }
-    if (gop.value_ptr.source == null) gop.value_ptr.source = hit.ancestor_source_data;
-    if (gop.value_ptr.unit == null) gop.value_ptr.unit = hit.ancestor_unit_data;
+    if (gop.value_ptr.unit == null) {
+        gop.value_ptr.unit = hit.ancestor_unit_data;
+        gop.value_ptr.projected.unit = hit.projected_ancestors.unit;
+    }
+    if (gop.value_ptr.unit_metadata_json.len == 0) gop.value_ptr.unit_metadata_json = hit.unit_metadata_json;
     if (gop.value_ptr.artifact_ref == null) gop.value_ptr.artifact_ref = hit.artifact_ref;
 }
 

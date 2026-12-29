@@ -18036,7 +18036,7 @@ fn searchTextQueryScoped(
             .graph_results = &.{},
         }, chunk_backed, false);
     }
-    const late_visibility_paginate = try searchTextNeedsLateVisibilityFilter(
+    const late_visibility_paginate = effective_req.hierarchy_unit_keys.len != 0 or try searchTextNeedsLateVisibilityFilter(
         executor,
         can_apply_live_all_docs,
         native_constraints.positive_filter,
@@ -20064,6 +20064,20 @@ const VectorPage = struct {
     grow_by_visibility: bool,
     full_window: bool,
 
+    fn init(req: types.SearchRequest, chunk_backed: bool, named_sources: bool, full: bool, hydrate: ?HydrateNativeMembers) @This() {
+        const direct = req.return_mode == .member or req.return_mode == .chunk;
+        // Named document embeddings also carry a typed hierarchy. Only
+        // ancestor requests need the full body on a document-only index.
+        return .{
+            .paging = componentPaging(req),
+            .grouped = shouldGroupChunkParents(req, chunk_backed),
+            .direct_members = direct and (chunk_backed or (named_sources and req.hierarchy_include_source)),
+            .hydrate = hydrate,
+            .grow_by_visibility = named_sources and direct,
+            .full_window = full,
+        };
+    }
+
     fn pageInShaper(self: *const @This()) bool {
         return self.grouped and self.hydrate != null;
     }
@@ -20270,7 +20284,7 @@ fn searchDenseInternalScoped(
         }
     };
     profile.constraint_ns = platform_time.monotonicNs() - constraint_start;
-    const unresolved_stored_filters =
+    const unresolved_stored_filters = req.hierarchy_unit_keys.len != 0 or
         (req.filter_query_json.len > 0 and !native_constraints.filter_query_json_resolved) or
         (req.exclusion_query_json.len > 0 and !native_constraints.exclusion_query_json_resolved);
     const hydration_req = requestWithoutResolvedStoredFilters(
@@ -20293,14 +20307,7 @@ fn searchDenseInternalScoped(
     }
     const expansive_postprocessing = group_chunk_parents or unresolved_stored_filters;
     const full_candidate_window = expansive_postprocessing or multi_source_members or executor.filter_candidate_presence;
-    const page = VectorPage{
-        .paging = paging,
-        .grouped = group_chunk_parents,
-        .direct_members = chunk_backed and raw_member_mode,
-        .hydrate = if (chunk_backed) executor.hydrate_native_members else null,
-        .grow_by_visibility = multi_source_members and raw_member_mode,
-        .full_window = full_candidate_window,
-    };
+    const page = VectorPage.init(req, chunk_backed, multi_source_members, full_candidate_window, executor.hydrate_native_members);
     const score_order_k = scoreOrderCandidateWindowK(dense.k, paging);
     const effort = resolvedSearchEffort(req.search_effort);
     const resolved_epsilon = resolveSearchEpsilon(effort);
@@ -22828,7 +22835,7 @@ pub fn searchSparse(
         }
     }
     try projectConstraintKeys(alloc, executor.ctx, executor.native_key, &native_constraints);
-    const unresolved_stored_filters =
+    const unresolved_stored_filters = req.hierarchy_unit_keys.len != 0 or
         (req.filter_query_json.len > 0 and !native_constraints.filter_query_json_resolved) or
         (req.exclusion_query_json.len > 0 and !native_constraints.exclusion_query_json_resolved);
     var postprocess_req = requestAfterNativeFilters(
@@ -22842,14 +22849,7 @@ pub fn searchSparse(
     }
     const expansive_postprocessing = group_chunk_parents or unresolved_stored_filters;
     const full_candidate_window = expansive_postprocessing or multi_source_members or executor.filter_candidate_presence;
-    const page = VectorPage{
-        .paging = paging,
-        .grouped = group_chunk_parents,
-        .direct_members = chunk_backed and raw_member_mode,
-        .hydrate = if (chunk_backed) executor.hydrate_native_members else null,
-        .grow_by_visibility = multi_source_members and raw_member_mode,
-        .full_window = full_candidate_window,
-    };
+    const page = VectorPage.init(req, chunk_backed, multi_source_members, full_candidate_window, executor.hydrate_native_members);
     const bounded_sparse_candidate_count: u64 = if (native_constraints.positive_filter)
         @as(u64, native_constraints.filter_doc_ids.len) +| @as(u64, native_constraints.filter_doc_nums.len)
     else
