@@ -32588,7 +32588,7 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
 /// row's outputs then equal a one-row projection's bit for bit (speculative
 /// verification), at the cost of reading the weight once per row.
 fn rowConsistentBf16Matmul(self: *CudaCompute, blas: anytype, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_width: usize, out_width: usize, f32_output: bool, schedule_width: usize) !void {
-    // One to eight rows take the row-count-invariant projection by default
+    // One to 24 rows take the row-count-invariant projection by default
     // (`ANTFLY_CUDA_BF16_ROWS_PROJECTION=0` keeps cuBLASLt), so a decode
     // step and a speculative verifier's row compute the same bits.
     const rows_projection = @import("bf16_rows_projection.zig");

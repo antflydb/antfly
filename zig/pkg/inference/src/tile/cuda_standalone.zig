@@ -418,6 +418,18 @@ pub const bf16_rows_projection_entries = .{
     .bf16_split8 = "antfly_bf16_rows_projection_bf16_split8",
     .bf16_split8_tiles4 = "antfly_bf16_rows_projection_bf16_split8_tiles4",
     .bf16_split32 = "antfly_bf16_rows_projection_bf16_split32",
+    .f32_split8_rows16 = "antfly_bf16_rows_projection_f32_split8_rows16",
+    .f32_split8_rows24 = "antfly_bf16_rows_projection_f32_split8_rows24",
+    .f32_split8_tiles4_rows16 = "antfly_bf16_rows_projection_f32_split8_tiles4_rows16",
+    .f32_split8_tiles4_rows24 = "antfly_bf16_rows_projection_f32_split8_tiles4_rows24",
+    .f32_split32_rows16 = "antfly_bf16_rows_projection_f32_split32_rows16",
+    .f32_split32_rows24 = "antfly_bf16_rows_projection_f32_split32_rows24",
+    .bf16_split8_rows16 = "antfly_bf16_rows_projection_bf16_split8_rows16",
+    .bf16_split8_rows24 = "antfly_bf16_rows_projection_bf16_split8_rows24",
+    .bf16_split8_tiles4_rows16 = "antfly_bf16_rows_projection_bf16_split8_tiles4_rows16",
+    .bf16_split8_tiles4_rows24 = "antfly_bf16_rows_projection_bf16_split8_tiles4_rows24",
+    .bf16_split32_rows16 = "antfly_bf16_rows_projection_bf16_split32_rows16",
+    .bf16_split32_rows24 = "antfly_bf16_rows_projection_bf16_split32_rows24",
 };
 pub const bf16_rows_projection = nativeProfile("bf16_rows_projection", "bf16_rows_projection.ptx", "bf16_rows_projection.cu", 80, bf16_rows_projection_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const block_decoder_bf16 = nativeProfile("block_decoder_bf16", "block_decoder_bf16.ptx", "block_decoder_bf16.cu", 80, block_decoder_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
