@@ -2773,9 +2773,20 @@ eight-shard process run upgraded the affected receiver with the package already
 staged, recovered the same authenticated claim, and strongly read the original
 document in every shard.
 
-The [WAL fault test](../../bench/consensus/wal_recovery_test.zig) runs the native
-LSM WAL against a modeled device in synchronous and explicitly synced
-asynchronous modes. It injects a failed sync, a full device, exhausted quota
+The [WAL fault tests](../../bench/consensus/wal_recovery_test.zig) run the
+native LSM WAL in synchronous and explicitly synced asynchronous modes.
+In one test, only the first majority hears two writes. The proposer
+acknowledges the first, then its decision sync fails after a majority has
+voted for the second. Each voter's modeled device loses all unsynced
+writes. Every possible cold majority in three- and five-voter groups has
+to recover the original commands in the face of competing proposals.
+After a second power loss, the ordinary and windowed receipts must still
+identify separate writes even though they share the same numeric ID.
+Reusing the windowed key with different bytes must fail. All 26 combinations
+of majority and sync mode passed. This models a device losing volatile
+state. Physical power interruption remains a deployment check.
+
+Other cases inject a failed sync, a full device, exhausted quota
 and a torn write separately during a grouped predecessor decision, payload
 and vote.
 Each fault suppresses the reply and fences the local replica for both
