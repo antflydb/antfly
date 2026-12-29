@@ -70,15 +70,20 @@ with open(sys.argv[1], "rb") as server:
         digest.update(block)
 if sys.argv[2]:
     with open(sys.argv[2]) as link_map:
-        if link_map.readline().strip() != "# sha256 " + digest.hexdigest():
-            sys.exit("server map does not match the staged executable")
         storage = False
-        for line in link_map:
+        for count, line in enumerate(link_map):
+            if line.startswith("#"):
+                expected = f"# sha256 {digest.hexdigest()} functions {count}"
+                if line.strip() != expected or link_map.readline():
+                    sys.exit("server map does not match the staged executable or function count")
+                break
             start, end, name = line.rstrip().split(" ", 2)
             if int(start, 16) >= int(end, 16):
                 sys.exit("invalid server map address range")
             if name.startswith((".Lstorage.", "l_storage.")):
                 storage = True
+        else:
+            sys.exit("incomplete server map")
         if not storage:
             sys.exit("server map lacks internal storage functions")
 print(digest.hexdigest(), " antfly")

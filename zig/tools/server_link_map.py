@@ -60,9 +60,12 @@ def save_map(binary, raw_map, output, functions):
         for block in iter(lambda: image.read(1024 * 1024), b""):
             digest.update(block)
     with open(raw_map, errors="replace") as lines, open(output, "w") as out:
-        print("# sha256", digest.hexdigest(), file=out)
+        count = 0
         for start, size, name in functions(lines):
             print(f"{start:x} {start + size:x} {name}", file=out)
+            count += 1
+        # A partial write must never look like a complete map.
+        print("# sha256", digest.hexdigest(), "functions", count, file=out)
 
 
 def lookup(lines, pc):

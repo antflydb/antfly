@@ -16,13 +16,25 @@
 
 """Link a stripped ELF server and its private map with the same LLD invocation."""
 
-import shlex
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from server_link_map import elf_functions, save_map
+if __package__:
+    from .server_link_map import elf_functions, save_map
+else:
+    from server_link_map import elf_functions, save_map
+
+
+def linker_args(line, paths):
+    # Zig 0.17 joins argv with literal spaces, without shell quoting.
+    # Preserve spaces in known paths with a marker impossible in argv.
+    for path in sorted(paths, key=len, reverse=True):
+        if " " in path:
+            line = line.replace(path, path.replace(" ", "\0"))
+    return [arg.replace("\0", " ") for arg in line.split(" ") if arg]
 
 
 def main(zig, target, optimize, output, link_map, *inputs):
@@ -49,8 +61,9 @@ def main(zig, target, optimize, output, link_map, *inputs):
         result = subprocess.run(command, check=False, stderr=subprocess.PIPE, text=True)
         if result.returncode:
             sys.exit(result.stderr)
+        paths = [tmp, *inputs, os.getenv("ZIG_GLOBAL_CACHE_DIR", str(Path.home()))]
         links = [
-            shlex.split(line)
+            linker_args(line, paths)
             for line in result.stderr.splitlines()
             if line.startswith("ld.lld ")
         ]

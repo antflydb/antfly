@@ -27,12 +27,20 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from zig.tools import server_link_map
+from zig.tools import linux_executable_link, server_link_map
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class ReleaseLicenseTests(unittest.TestCase):
+    def test_linux_linker_paths_are_not_shell_quoted(self):
+        cache = "/tmp/project cache"
+        obj = "/work/user's sources/provider.o"
+        args = ["ld.lld", "-o", cache + "/provisional", cache + "/crt.o", obj]
+        self.assertEqual(
+            linux_executable_link.linker_args(" ".join(args), [obj, cache]), args
+        )
+
     def test_mapped_server_staging(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -66,16 +74,18 @@ class ReleaseLicenseTests(unittest.TestCase):
             self.assertEqual(staged.read_bytes(), binary.read_bytes())
             self.assertFalse((symbols / "antfly").exists())
             lines = (symbols / "antfly.map").read_text().splitlines()
-            self.assertEqual(lines[1:], ["10 14 .Lstorage.db.open"])
+            self.assertEqual(lines[:-1], ["10 14 .Lstorage.db.open"])
             self.assertEqual(
                 server_link_map.lookup(lines, 0x13), ".Lstorage.db.open + 0x3"
             )
             self.assertIsNone(server_link_map.lookup(lines, 0x14))
             for bad in (
                 "",
-                "# sha256 stale\n" + lines[1],
-                lines[0] + "\n10 14 main",
-                lines[0] + "\n14 10 .Lstorage.db.open",
+                lines[0] + "\n",
+                lines[0] + "\n# sha256 stale functions 1",
+                lines[0] + "\n" + lines[1].replace("functions 1", "functions 2"),
+                "10 14 main\n" + lines[1],
+                "14 10 .Lstorage.db.open\n" + lines[1],
             ):
                 link_map.write_text(bad)
                 self.assertNotEqual(
@@ -276,7 +286,7 @@ class ReleaseLicenseTests(unittest.TestCase):
                 "if '-Dserver-link-map=true' in args:\n"
                 "    import hashlib\n"
                 "    digest = hashlib.sha256((prefix / 'bin/antfly').read_bytes()).hexdigest()\n"
-                "    (prefix / 'antfly.map').write_text(f'# sha256 {digest}\\n10 20 .Lstorage.db.open\\n')\n"
+                "    (prefix / 'antfly.map').write_text(f'10 20 .Lstorage.db.open\\n# sha256 {digest} functions 1\\n')\n"
             )
             probe_zig = os.environ.get("RELEASE_CACHE_PROBE_ZIG")
             if probe_zig:
