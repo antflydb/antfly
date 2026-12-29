@@ -897,7 +897,8 @@ pub const TableHost = struct {
     }
 
     /// Submit an owner control derived from an authenticated metadata decision.
-    pub fn applyGenerationControl(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: TopologyCommand, cancellation: types.CancellationToken) !void {
+    pub fn applyGenerationControl(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: TopologyCommand, initial_parent_loss: ?[32]u8, cancellation: types.CancellationToken) !void {
+        try local.storage_db_relational_integrity_topology_contract.requireReplicatedParentLossDecision(types.BatchRequest{ .relational_topology = command }, fence.route.group_id, initial_parent_loss);
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.GenerationAdmissionPending;
         defer self.release(entry);
         return entry.generation_control(entry.work.ptr, a, fence, table, command, cancellation) catch |err| switch (err) {
@@ -4983,6 +4984,8 @@ fn validateParentActivation(req: types.BatchRequest, control: TopologyCommand) !
 }
 
 fn validateGenerationControl(command: TopologyCommand) !void {
+    if (command.replicated_parent_loss)
+        return local.storage_db_relational_integrity_topology_contract.validateReplicatedParentLossBatch(types.BatchRequest{ .relational_topology = command });
     const role = command.fence.role;
     const source = role == .child_generation_source or role == .child_generation_dual;
     const parent = role == .child_generation_parent or role == .child_generation_dual;
@@ -5036,6 +5039,38 @@ fn validatePolicyControl(req: types.BatchRequest, fence: metadata.CatalogRouteFe
     const command = req.row_policy_publication orelse return error.InvalidBatchRequest;
     if (command.table_id != fence.table_id or command.owner_group_id != fence.route.group_id or
         fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.TopologyChanged;
+}
+
+test "QuePaxa accepts replicated initial parent loss only as a private generation control" {
+    const admission = local.storage_db_relational_integrity_generation_admission;
+    const transition: admission.Transition = .{
+        .child_table_id = 7,
+        .child_table_name = "private",
+        .constraint_name = "fk",
+        .expected_generation = null,
+        .next_generation = @splat(2),
+        .plan_id = @splat(1),
+        .decision_digest = @splat(3),
+    };
+    var command: TopologyCommand = .{
+        .action = .cancel,
+        .fence = .{
+            .role = .child_generation_parent,
+            .transition_id = std.mem.readInt(u64, transition.plan_id[0..8], .little),
+            .attempt = std.mem.readInt(u64, transition.plan_id[8..16], .little),
+            .owner_group_id = 11,
+            .peer_group_id = 11,
+            .namespace = .{ .table_id = 13, .shard_id = 14, .range_id = 15 },
+            .catalog_digest = @splat(4),
+        },
+        .child_generations = &.{transition},
+        .replicated_parent_loss = true,
+    };
+    try validateGenerationControl(command);
+    try std.testing.expect(!TableHost.routedTopology(.{ .relational_topology = command }));
+    try std.testing.expectError(error.InvalidBatchRequest, validateRetirementControl(.{ .relational_topology = command }));
+    command.sql_drop_control = true;
+    try std.testing.expectError(error.InvalidBatchRequest, validateGenerationControl(command));
 }
 
 test "QuePaxa policy installs reject ordinary ingress and mismatched or mixed controls" {

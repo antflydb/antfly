@@ -4533,6 +4533,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "store capabilities fit each released metadata decoder",
             "store-root readiness",
             "QuePaxa proof decoder advertisement",
+            "initial FK lost boot waits for every surviving parent range",
+            "initial FK live child retires surviving parents",
             "metadata raft apply store snapshot key registry covers every durable projection class",
             "managed checkpoint snapshot retention",
             "retained cohort snapshot authenticates",

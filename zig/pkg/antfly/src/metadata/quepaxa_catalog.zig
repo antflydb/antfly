@@ -172,6 +172,7 @@ pub fn isNativeRelationDecoder(version: u16) bool {
         topology_protocol.native_initial_fk_provision_recovery_version,
         topology_protocol.native_initial_fk_forward_recovery_version,
         topology_protocol.native_initial_fk_image_replacement_version,
+        topology_protocol.native_fk_lifetime_version,
         topology_protocol.native_fk_finalization_version,
         topology_protocol.relational_activation_commit_version,
         => true,
@@ -476,7 +477,7 @@ pub fn catalogDecoderVersion(version: u16) ?u16 {
 }
 
 test "QuePaxa native relation decoder activation covers finalization and prepared commits" {
-    for ([_]u16{ topology_protocol.native_fk_finalization_version, topology_protocol.relational_activation_commit_version }) |version| {
+    for ([_]u16{ topology_protocol.native_fk_finalization_version, topology_protocol.relational_activation_commit_version, topology_protocol.native_fk_lifetime_version }) |version| {
         try std.testing.expect(isNativeRelationDecoder(version));
         try std.testing.expectEqual(@as(?u16, version), catalogDecoderVersion(version));
         try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(version));

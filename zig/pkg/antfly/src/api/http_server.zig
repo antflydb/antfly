@@ -6579,7 +6579,14 @@ pub const ApiHttpServer = struct {
                 };
                 command.child_receipt = receipt;
             },
-            .parent => |parent| {
+            .parent => |parent| parent_step: {
+                if (value.parent_boot_loss) |loss| {
+                    if (loss.table_id != parent.table_id) return error.InvalidGenerationPublication;
+                    command.action = .cancel;
+                    command.track_native_lifetime = true;
+                    command.parent_boot_loss = loss;
+                    break :parent_step;
+                }
                 const request: control.Request = .{
                     .plan_id = value.plan_id,
                     .parent_table_id = parent.table_id,

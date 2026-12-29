@@ -3832,11 +3832,12 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         },
         .apply_fk_initial_create => |bytes| {
             const Parent = struct { support_after: ?struct { schema_json: []const u8 } = null };
-            const Header = struct { action: []const u8 = "", plan: ?struct {
+            const Header = struct { action: []const u8 = "", track_native_lifetime: bool = false, plan: ?struct {
                 expected_incarnation: ?[32]u8 = null,
                 command_fence: ?@import("../system_catalog/command_fence.zig").Fence = null,
                 support_schema_format: ?@import("../api/tables.zig").SchemaRecordFormat = null,
                 parents: []const Parent = &.{},
+                track_native_lifetime: bool = false,
                 child: ?struct { sql_persistence: ?struct {} = null } = null,
             } = null, child_receipt: ?struct { root_attestation: ?struct { mldsa87: ?[]const u8 = null } = null, native_attestation: ?struct { binding: ?struct { kind: []const u8 = "" } = null } = null } = null };
             var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -3844,6 +3845,8 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 else => return metadata_topology_protocol.current_version,
             };
             defer parsed.deinit();
+            if (parsed.value.track_native_lifetime)
+                required = @max(required, metadata_topology_protocol.native_fk_lifetime_version);
             if (std.mem.eql(u8, parsed.value.action, "cancel_native_unpublished") or std.mem.eql(u8, parsed.value.action, "cancel_native_lost"))
                 required = @max(required, metadata_topology_protocol.native_initial_fk_cancel_version);
             if (std.mem.eql(u8, parsed.value.action, "recover_native_child"))
@@ -3861,6 +3864,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 required = @max(required, if (adopted) metadata_topology_protocol.native_initial_fk_adoption_version else metadata_topology_protocol.native_initial_fk_receipt_version);
             };
             if (parsed.value.plan) |plan| {
+                if (plan.track_native_lifetime) required = @max(required, metadata_topology_protocol.native_fk_lifetime_version);
                 if (plan.child != null and plan.child.?.sql_persistence != null)
                     required = @max(required, if (plan.parents.len == 0)
                         metadata_topology_protocol.native_initial_fk_cancel_version
@@ -4912,6 +4916,33 @@ test "FK generation proof decoder binds loss only to a private cancellation" {
     const parent_encoded = try std.json.Stringify.valueAlloc(a, parent_loss, .{});
     defer a.free(parent_encoded);
     try std.testing.expectEqual(metadata_topology_protocol.parent_boot_loss_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = parent_encoded }));
+    parent_loss.track_native_lifetime = true;
+    try parent_loss.validateShape();
+    // Loss proposals from both catalogs bypass only the unpublished-image
+    // selector. An ordinary request still needs the current publication.
+    const Lookup = struct {
+        pub fn fkInitialCreateStatusJson(_: @This(), _: std.mem.Allocator, _: u64, _: u64) ![]u8 {
+            return error.UnexpectedPublicationLookup;
+        }
+    };
+    const select = @import("../system_catalog/operations.zig").selectNativeInitialFkCancel;
+    for ([_]fk.InitialCommand{ command, parent_loss }) |loss| {
+        const chosen = try select(Lookup{}, a, 1, loss);
+        try std.testing.expectEqual(.cancel, chosen.action);
+        try std.testing.expectEqual(loss.track_native_lifetime, chosen.track_native_lifetime);
+        try std.testing.expectEqual(loss.remote_parent_loss, chosen.remote_parent_loss);
+        try std.testing.expectEqualDeep(loss.lost_native_boot, chosen.lost_native_boot);
+        try std.testing.expectEqualDeep(loss.parent_boot_loss, chosen.parent_boot_loss);
+    }
+    var ordinary = parent_loss;
+    ordinary.track_native_lifetime = false;
+    ordinary.parent_boot_loss = null;
+    try std.testing.expectError(error.UnexpectedPublicationLookup, select(Lookup{}, a, 1, ordinary));
+    const live_parent = try std.json.Stringify.valueAlloc(a, parent_loss, .{});
+    defer a.free(live_parent);
+    try std.testing.expectEqual(metadata_topology_protocol.native_fk_lifetime_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = live_parent }));
+    parent_loss.parent_boot_loss = null;
+    try std.testing.expectError(error.InvalidGenerationPublication, parent_loss.validateShape());
     command.remote_parent_loss = false;
     command.action = .publish_child;
     try std.testing.expectError(error.InvalidGenerationPublication, command.validateShape());
@@ -4932,6 +4963,10 @@ test "FK generation proof decoder gates parent and source evidence across catalo
         \\{"child_receipt":{"native_positi\u006fn":{},"fk_generation_mldsa87":"signature"}}
     ;
     try std.testing.expectEqual(metadata_topology_protocol.native_initial_child_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = child }));
+    const lifetime =
+        \\{"action":"begin","plan":{"track_native_lifetime":true,"child":{"sql_persistence":{}},"parents":[{}]}}
+    ;
+    try std.testing.expectEqual(metadata_topology_protocol.native_fk_lifetime_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = lifetime }));
     const loss =
         \\{"action":"cancel","lost_native_bo\u006ft":{}}
     ;

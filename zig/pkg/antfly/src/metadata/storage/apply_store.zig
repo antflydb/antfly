@@ -28933,7 +28933,11 @@ pub const ApplyStore = struct {
         var incarnation_key_buf: [160]u8 = undefined;
         const incarnation_bytes = txn.get(try metadataIncarnationKeyForGroup(&incarnation_key_buf, group_id)) catch return error.InvalidMetadataIncarnation;
         const incarnation = (try decodeMetadataIncarnationRecord(incarnation_bytes)).incarnation;
+        if (publication.lost_native_boot != null or (publication.parent_retirement != null and publication.needsParentRetirement()))
+            return error.GenerationPublicationChanged;
         const decision: fk_generation_publication.InitialChildDecision = .{
+            .remote_parent_loss = publication.parent_retirement != null,
+            .track_native_lifetime = publication.plan.track_native_lifetime,
             .catalog_coverage = publication.plan.catalog_coverage,
             .plan_id = publication.plan.id,
             .plan_digest = publication.plan_digest,
@@ -29865,6 +29869,7 @@ pub const ApplyStore = struct {
         const scope = proof.creation_scope orelse return false;
         const table = proof.binding.table_id;
         const job = (try hiddenFkJobTxn(a, txn, group, table, scope)) orelse return false;
+        if (!job.plan.track_native_lifetime or job.effectiveNativeChildBinding() != null) return error.SqlRelationOwnerChanged;
         _ = try self.requireTopologyActivationTxn(txn, group, ProofPolicy.native_initial_child.version());
         const expected = try hidden_fk.validateJob(a, txn, group, table, scope, if (proof.kind == .initialized and job.native_initialized == null) .initialize else .recover, job.*);
         try expected.requireBinding(group, proof);
@@ -29905,7 +29910,7 @@ pub const ApplyStore = struct {
                 const initial = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, raw, .{ .allocate = .alloc_always });
                 if (std.mem.eql(u8, &initial.plan.id, &scope.plan_id)) {
                     if (std.meta.eql(scope, hidden_fk.scopeFor(initial.plan.id, initial.plan_digest))) {
-                        if (query.initial_fk_replacement != null or initial.native_initialized != null or initial.effectiveNativeChildBinding() != null) return null;
+                        if (!initial.plan.track_native_lifetime or query.initial_fk_replacement != null or initial.native_initialized != null or initial.effectiveNativeChildBinding() != null) return null;
                         _ = try self.requireTopologyActivationTxn(txn, group, ProofPolicy.native_initial_child.version());
                         const expected = try hidden_fk.validateJob(a, txn, group, table_id, scope, .initialize, initial);
                         const native = expected.table.sql_persistence.?;
@@ -29915,7 +29920,7 @@ pub const ApplyStore = struct {
                     }
                     if (!std.mem.eql(u8, &initial.plan_digest, &scope.plan_digest) or initial.plan.child.table_id != table_id)
                         return error.SqlRelationOwnerChanged;
-                    if (query.initial_fk_replacement == null and initial.native_initialized != null) return null;
+                    if (initial.plan.track_native_lifetime or initial.native_initialized != null) return null;
                     _ = try self.requireTopologyActivationTxn(txn, group, ProofPolicy.native_initial_child.version());
                     try requireNativeTableStorageShape(a, initial.plan.child);
                     const native = initial.plan.child.sql_persistence orelse return null;
@@ -35565,6 +35570,16 @@ pub const ApplyStore = struct {
             };
             work.target = .cancel_native_lost;
         }
+        if (work.target == .parent and publication.value.plan.track_native_lifetime and publication.value.lost_native_boot == null) {
+            var arena = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena.deinit();
+            work.parent_boot_loss = self.lostParentBootTxn(arena.allocator(), &txn, group_id, publication.value, work.target.parent.table_id) catch |err| switch (err) {
+                // No claim is issued while either boot is changing. A child
+                // boot loss is handled independently by its recovery sweep.
+                error.InitialChildRootReceiptChanged, error.SqlRelationOwnerChanged, error.GenerationPublicationChanged => null,
+                else => return err,
+            };
+        }
         if (publication.value.plan.retirement_scope == .hosted_store and work.target == .child and work.target.child.action != .cancel)
             work.request_mldsa87 = true;
         return std.json.Stringify.valueAlloc(alloc, work, .{});
@@ -35600,9 +35615,18 @@ pub const ApplyStore = struct {
         var incarnation_key_buf: [160]u8 = undefined;
         const incarnation_bytes = txn.get(try metadataIncarnationKeyForGroup(&incarnation_key_buf, group_id)) catch return error.InvalidMetadataIncarnation;
         const incarnation = (try decodeMetadataIncarnationRecord(incarnation_bytes)).incarnation;
-        if (publication.lost_native_boot != null and (!publication.remoteParent(parent.table) or publication.parentLost(parent.table.table_id))) return error.GenerationPublicationChanged;
+        const lost = publication.lost_native_boot != null or publication.parent_retirement != null;
+        if (lost and !publication.mustCancelParent(parent.table)) return error.GenerationPublicationChanged;
+        const replicated_loss = lost and parent.table.sql_persistence == null;
+        if (replicated_loss) {
+            if (request.action != .cancel) return error.GenerationPublicationChanged;
+            try publication.validateState(a);
+            _ = try self.requireTopologyActivationTxn(&txn, group_id, topology_protocol.native_fk_lifetime_version);
+            try self.requireInitialLossDecodersTxn(a, &txn, group_id, request.parent_group_id);
+        }
         const decision: fk_generation_publication.InitialParentDecision = .{
-            .remote_parent_loss = publication.lost_native_boot != null,
+            .remote_parent_loss = lost and !replicated_loss,
+            .replicated_parent_loss = replicated_loss,
             .phase = publication.phase,
             .metadata_group_id = group_id,
             .metadata_incarnation = incarnation,
@@ -35680,41 +35704,86 @@ pub const ApplyStore = struct {
         return self.groupFloorRequiredTxn(txn, group, .initial_child);
     }
 
-    fn requireLostParentBootTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, job: fk_generation_publication.InitialPublication, loss: fk_generation_publication.ParentBootLoss) !void {
-        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.parent_boot_loss_version);
-        const stale = error.StaleInitialFkCreateCommand;
-        const child_loss = job.lost_native_boot orelse return stale;
-        if (job.phase != .canceling) return stale;
-        const work = (try job.nextWork()) orelse return stale;
-        if (work.target != .parent or work.target.parent.table_id != loss.table_id) return stale;
+    // Work discovery and the apply transaction use the same authority. A
+    // timeout or unavailable owner can never substitute for a boot claim.
+    fn lostParentBootTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, job: fk_generation_publication.InitialPublication, table: u64) !?fk_generation_publication.ParentBootLoss {
+        if (!job.canLoseParent(table)) return null;
         const plan = job.plan;
-        const reservation = try hidden_fk.validateJob(a, txn, group, plan.child.table_id, hidden_fk.scopeFor(plan.id, job.plan_digest), .recover, job);
-        const before = job.native_initialized orelse return stale;
-        try reservation.requireBinding(group, before);
-        try before.verifyRetainedPq(txn, group);
-        if (child_loss.physical_root_incarnation != before.binding.physical_root_incarnation or !std.mem.eql(u8, &child_loss.child_digest, &try before.digest())) return stale;
+        const parent = for (plan.parents) |candidate| {
+            if (candidate.table.table_id == table) break candidate;
+        } else return null;
+        const descriptor = parent.table.sql_persistence orelse return null;
+        const boot = (try sql_relation_boots.read(a, txn, group, descriptor.owner_node_id)) orelse return null;
+        if (boot.phase != .recovering or !boot.unclean_restart) return null;
 
-        // A timeout cannot retire a parent. The same physical owner must have
-        // fenced the signed image by registering a newer, unclean boot.
-        for (plan.parents) |parent| {
-            if (parent.table.table_id != loss.table_id) continue;
-            const descriptor = parent.table.sql_persistence orelse return stale;
-            if (descriptor.kind != .unlogged or !job.remoteParent(parent.table)) return stale;
-            try self.validateFkGenerationTableTxn(txn, group, parent.table, parent.ranges);
-            const entry = (try sql_relation_lifetimes.read(a, txn, group, loss.table_id)) orelse return stale;
-            const image = entry.initialized orelse return stale;
-            if (!entry.descriptor.eql(descriptor) or !image.binding.descriptor.eql(descriptor) or image.binding.table_id != loss.table_id or
-                image.identity.node_id != descriptor.owner_node_id or image.identity.store_id != descriptor.owner_store_id or
-                !std.mem.eql(u8, &loss.image_digest, &try image.digest())) return stale;
-            try image.verifyRetainedPq(txn, group);
-            const boot = (try sql_relation_boots.read(a, txn, group, image.identity.node_id)) orelse return stale;
-            if (boot.phase != .recovering or !boot.unclean_restart or !std.meta.eql(image.identity, boot.identity) or
-                boot.generation <= image.boot_generation or boot.generation != loss.generation or
-                std.mem.eql(u8, &image.binding.native_instance, &boot.instance) or !std.mem.eql(u8, &loss.claim_digest, &boot.claim_digest)) return stale;
-            try self.requireSqlRelationRegistrationTxn(txn, group, .{ .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .instance = boot.instance });
-            return;
+        if (job.lost_native_boot) |child_loss| {
+            _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.parent_boot_loss_version);
+            const reservation = try hidden_fk.validateJob(a, txn, group, plan.child.table_id, hidden_fk.scopeFor(plan.id, job.plan_digest), .recover, job);
+            const before = job.native_initialized orelse return null;
+            try reservation.requireBinding(group, before);
+            try before.verifyRetainedPq(txn, group);
+            if (child_loss.physical_root_incarnation != before.binding.physical_root_incarnation or !std.mem.eql(u8, &child_loss.child_digest, &try before.digest())) return null;
+        } else {
+            _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_fk_lifetime_version);
+            _ = try self.requireHiddenFkBindingTxn(a, txn, group, job, .recover);
         }
-        return stale;
+
+        // The same physical owner must have fenced the signed public image
+        // with a newer registered unclean boot. Bind both sides of that cut.
+        try self.validateFkGenerationTableTxn(txn, group, parent.table, parent.ranges);
+        const entry = (try sql_relation_lifetimes.read(a, txn, group, table)) orelse return null;
+        const image = entry.initialized orelse return null;
+        if (!entry.descriptor.eql(descriptor) or !image.binding.descriptor.eql(descriptor) or image.binding.table_id != table or
+            image.identity.node_id != descriptor.owner_node_id or image.identity.store_id != descriptor.owner_store_id or
+            !std.meta.eql(image.identity, boot.identity) or boot.generation <= image.boot_generation or
+            std.mem.eql(u8, &image.binding.native_instance, &boot.instance)) return null;
+        try image.verifyRetainedPq(txn, group);
+        try self.requireSqlRelationRegistrationTxn(txn, group, .{ .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .instance = boot.instance });
+        return .{ .table_id = table, .generation = boot.generation, .claim_digest = boot.claim_digest, .image_digest = try image.digest() };
+    }
+
+    // Check the complete voting set before reserving mixed work and
+    // again before issuing an ordered parent retirement. Membership
+    // changes must settle first. Replay never consults live registrations.
+    fn requireInitialLossDecodersTxn(self: *ApplyStore, scratch: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, shard: u64) !void {
+        var arena = std.heap.ArenaAllocator.init(scratch);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const pending = error.GenerationAdmissionPending;
+        var key: [256]u8 = undefined;
+        var buf: [160]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&buf, "{s}{d}:", .{ try placementPrefixForGroup(&key, group), shard });
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var roster: []const u64 = &.{};
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var entry = try cursor.seekAtOrAfter(prefix);
+        while (entry) |row| : (entry = try cursor.next()) {
+            if (!std.mem.startsWith(u8, row.key, prefix)) break;
+            const placement = try decodePlacementIntent(a, row.value);
+            const record = placement.record;
+            if (record.group_id != shard or record.local_node_id == 0 or placement.store_id == 0 or
+                !std.mem.eql(u8, row.key, try placementKeyForGroup(&key, group, shard, record.local_node_id)))
+                return error.InvalidCatalogRecord;
+            if (placement.serving_state != .serving or placement.learner_node_ids.len != 0 or
+                placement.peer_node_ids.len == 0 or placement.peer_node_ids.len > fk_initial_retirement.max_replicas_per_group or
+                try self.loadPlacementVersionFenceTxn(txn, group, shard, record.local_node_id) != record.metadata_version)
+                return pending;
+            if (roster.len == 0) {
+                roster = placement.peer_node_ids;
+                for (roster) |node| {
+                    if (node == 0 or (try seen.getOrPut(a, node)).found_existing) return error.InvalidCatalogRecord;
+                }
+            }
+            if (!std.mem.eql(u64, roster, placement.peer_node_ids) or !seen.remove(record.local_node_id)) return pending;
+            const store = (try self.loadStoreHeaderTxn(txn, group, placement.store_id)) orelse return pending;
+            defer metadata_table_manager.freeStore(self.alloc, store);
+            if (store.node_id != record.local_node_id or store.store_id != placement.store_id or store.reporter_incarnation == 0 or
+                !metadata_table_manager.storeServesTableData(store.role)) return pending;
+            if (store.native_generation_restore_version < metadata_table_manager.native_fk_lifetime_protocol_version)
+                return error.TableTopologyProtocolUpgradeRequired;
+        }
+        if (roster.len == 0 or seen.count() != 0) return pending;
     }
 
     fn requireLostInitialFkTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, job: fk_generation_publication.InitialPublication, loss: fk_generation_publication.InitialLoss) !void {
@@ -35736,9 +35805,14 @@ pub const ApplyStore = struct {
         // Only participants on the lost boot can skip their cancel receipt.
         // Remote parents stay locked until their exact ranges attest retirement.
         for (plan.parents) |parent| {
-            const descriptor = parent.table.sql_persistence orelse return error.StaleInitialFkCreateCommand;
-            if (descriptor.kind != .unlogged) return error.StaleInitialFkCreateCommand;
             try self.validateFkGenerationTableTxn(txn, group, parent.table, parent.ranges);
+            const descriptor = parent.table.sql_persistence orelse {
+                if (!plan.track_native_lifetime) return error.StaleInitialFkCreateCommand;
+                // A replicated range can never be retired by an owner boot.
+                // Its ordered cancel receipt is checked independently.
+                continue;
+            };
+            if (descriptor.kind != .unlogged) return error.StaleInitialFkCreateCommand;
             const entry = (try sql_relation_lifetimes.read(a, txn, group, parent.table.table_id)) orelse return error.StaleInitialFkCreateCommand;
             const image = entry.initialized orelse return error.StaleInitialFkCreateCommand;
             if (!entry.descriptor.eql(descriptor) or !image.binding.descriptor.eql(descriptor) or image.binding.table_id != parent.table.table_id or
@@ -35857,7 +35931,16 @@ pub const ApplyStore = struct {
                 _ = try self.requireReadySqlRelationTxn(txn, group_id, native);
                 const registered = (try self.loadStoreHeaderTxn(txn, group_id, native.owner_store_id)) orelse return error.SqlRelationOwnerUnavailable;
                 defer metadata_table_manager.freeStore(self.alloc, registered);
-                if (registered.native_generation_restore_version < metadata_table_manager.native_initial_child_protocol_version) return error.TableTopologyProtocolUpgradeRequired;
+                if (plan.track_native_lifetime != plan.needsNativeLifetime()) return error.InvalidGenerationPublication;
+                const required = if (plan.track_native_lifetime) lifetime: {
+                    _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.native_fk_lifetime_version);
+                    for (plan.parents) |parent| {
+                        if (parent.table.sql_persistence != null) continue;
+                        for (parent.ranges) |range| try self.requireInitialLossDecodersTxn(a, txn, group_id, range.group_id);
+                    }
+                    break :lifetime metadata_table_manager.native_fk_lifetime_protocol_version;
+                } else metadata_table_manager.native_initial_child_protocol_version;
+                if (registered.native_generation_restore_version < required) return error.TableTopologyProtocolUpgradeRequired;
             };
             if (plan.command_fence) |fence| {
                 _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.fenced_initial_create_version);
@@ -36055,10 +36138,14 @@ pub const ApplyStore = struct {
             // only that stale command while preserving all other validation.
             if (command.expected_revision != previous.revision)
                 return error.StaleInitialFkCreateCommand;
-            if (command.parent_boot_loss) |loss| self.requireLostParentBootTxn(a, txn, group_id, previous, loss) catch |err| switch (err) {
-                error.SqlRelationOwnerChanged, error.GenerationPublicationChanged => return error.StaleInitialFkCreateCommand,
-                else => return err,
-            };
+            if (command.parent_boot_loss) |loss| {
+                if (command.track_native_lifetime != (previous.lost_native_boot == null)) return error.StaleInitialFkCreateCommand;
+                const observed = self.lostParentBootTxn(a, txn, group_id, previous, loss.table_id) catch |err| switch (err) {
+                    error.InitialChildRootReceiptChanged, error.SqlRelationOwnerChanged, error.GenerationPublicationChanged => return error.StaleInitialFkCreateCommand,
+                    else => return err,
+                };
+                if (!std.meta.eql(loss, observed orelse return error.StaleInitialFkCreateCommand)) return error.StaleInitialFkCreateCommand;
+            }
             if (command.lost_native_boot) |loss| self.requireLostInitialFkTxn(a, txn, group_id, previous, loss) catch |err| switch (err) {
                 // These checks precede every write. A concurrent registration
                 // or table fence change invalidates this proposal.
@@ -36090,6 +36177,13 @@ pub const ApplyStore = struct {
                     }
                 } else if (!previous.canAdoptNativeChild()) return error.InitialChildRootReceiptChanged;
                 try self.requireNativeInitialFkChildTxn(a, txn, group_id, previous, proof, forward);
+            }
+            if (previous.plan.track_native_lifetime) {
+                // A direct image or adoption cannot stand in for the binding
+                // entered in the boot directory. Check before the first write.
+                if (command.native_child_adoption != null) return error.InitialChildRootReceiptChanged;
+                if (command.child_receipt) |receipt| if (receipt.native_attestation != null)
+                    return error.InitialChildRootReceiptChanged;
             }
             if (command.action != .recover_native_child) if (command.child_receipt) |receipt| {
                 if (receipt.native_attestation) |native| {
@@ -106413,6 +106507,18 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     const range = plan.child_ranges[0];
     const scope: @import("../sql/relation_lifecycle/attestation.zig").CreationScope = .{ .plan_id = plan.id, .plan_digest = try plan.digest(a) };
     var query: sql_relation_boots.Query = .{ .node = boot.node_id, .binding_table = child.table_id, .creation_scope = scope };
+    // Self-only and replicated-parent reservations use the direct
+    // creation scope. A caller cannot opt into a second physical lifetime.
+    var hidden_query = query;
+    hidden_query.creation_scope = ApplyStore.hidden_fk.scopeFor(plan.id, scope.plan_digest);
+    {
+        var reader = try store.store.beginReadTxn();
+        defer reader.abort();
+        try std.testing.expect((try store.sqlRelationUninitializedAdmissionTxn(a, &reader, group, hidden_query, boot)) == null);
+    }
+    var wrong_lane = plan;
+    wrong_lane.track_native_lifetime = true;
+    try std.testing.expectError(error.InvalidGenerationPublication, wrong_lane.validate(a));
     const bytes = try store.sqlRelationBootJson(a, group, query);
     const observed = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, bytes, .{});
     try std.testing.expect(observed.registration_current);

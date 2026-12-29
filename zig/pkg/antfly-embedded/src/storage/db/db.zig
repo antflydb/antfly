@@ -40289,6 +40289,7 @@ pub const DB = struct {
         command: @import("relational/integrity/topology.zig").Command,
         ordered_receipt: ?OrderedApplyReceipt,
     ) !void {
+        if (command.replicated_parent_loss) return error.InvalidBatchRequest;
         if (comptime storage_engine.enabled) return storage_engine.call("applyRelationalTopologyControl", .{ self, command, ordered_receipt });
         return self.applyRelationalTopologyControlWithReplication(command, ordered_receipt, null, null, null, null);
     }
@@ -42701,6 +42702,14 @@ pub const DB = struct {
             req.merge_checkpoint != null or req.merge_replication != null or
             req.merge_source_transition != null or req.merge_artifacts.len != 0) return error.InvalidBatchRequest;
         if (req.relational_topology != null and req.split_transition != null) return error.InvalidBatchRequest;
+        if (req.relational_topology) |command| if (command.replicated_parent_loss) {
+            // Replicated owner retirement is admitted on the private leader
+            // route. Never accept a native or caller-supplied control clock.
+            if (self.sql_persistence != null or opts.ordered_apply_receipt == null or
+                opts.native_fk_generation_entry != null or opts.native_fk_generation_control)
+                return error.InvalidControlReceiptPosition;
+            try @import("relational/integrity/topology_contract.zig").validateReplicatedParentLossBatch(req);
+        };
         if (req.relational_topology) |command| if (command.fence.role == .document_retirement_source and !command.isSqlDropControl()) return error.InvalidBatchRequest;
         if (req.relational_topology) |command| if (command.document_schema_digest != null and command.fence.role != .document_retirement_source) return error.InvalidBatchRequest;
         if (req.relational_topology) |command| if (command.fence.role == .backup_snapshot and (command.action != .begin and command.action != .release and command.action != .cancel)) return error.InvalidBatchRequest;
@@ -42801,6 +42810,8 @@ pub const DB = struct {
             if (req.relational_topology) |command|
                 if (command.action == .seal_graph_retirement)
                     try replication_effects_mod.encodeGraphRetirementSealMutationRequestAlloc(self.alloc, req, opts.ordered_apply_receipt orelse return error.InvalidBatchRequest)
+                else if (command.replicated_parent_loss)
+                    try replication_effects_mod.encodeRaftBatchMutationRequestAlloc(self.alloc, req, opts.ordered_apply_receipt orelse return error.InvalidBatchRequest)
                 else
                     try replication_effects_mod.encodeBatchMutationRequestAlloc(self.alloc, req)
             else
@@ -43067,7 +43078,10 @@ pub const DB = struct {
                     const admission = @import("relational/integrity/generation_admission.zig");
                     const transitions = command.child_generations.?;
                     try admission.validateTransitions(transitions);
-                    if (command.remote_parent_loss) {
+                    if (command.replicated_parent_loss) {
+                        if (ordered_receipt == null or self.sql_persistence != null) return error.InvalidControlReceiptPosition;
+                        try admission.retireLostInitialParent(self.alloc, &txn, command.fence, transitions);
+                    } else if (command.remote_parent_loss) {
                         if (command.fence.role != .child_generation_parent or native_prepared == null or
                             self.sql_persistence == null or self.sql_persistence.?.kind != .unlogged or command.sql_drop_control)
                             return error.InvalidBatchRequest;

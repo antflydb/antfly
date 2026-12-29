@@ -70,6 +70,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime ordered artifact upload handoff",
         "data runtime schema reader",
         "data runtime schema recovery",
+        "data runtime initial FK retirement ACK",
+        "Raft rejects unapproved or forwarded replicated initial parent loss",
+        "QuePaxa accepts replicated initial parent loss",
         "data runtime hosted FK retirement",
         "pure context dependency control bypasses only ordinary dense repair writer preflight",
         "pure policy control bypasses only ordinary dense repair writer preflight",
@@ -404,7 +407,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const private_initial_owner_predicate_tests = b.addTest(.{
         .name = "data-private-initial-owner-predicate-tests",
         .root_module = options.data_implementation_module,
-        .filters = &.{ "ordinary unpublished placement does not require a private initial FK owner snapshot", "initial FK private owner" },
+        .filters = &.{ "ordinary unpublished placement does not require a private initial FK owner snapshot", "initial FK private owner", "Raft rejects unapproved or forwarded replicated initial parent loss" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-data-private-initial-owner-predicate-test", "Verify hidden initial-FK owner preflight excludes ordinary unpublished placements")

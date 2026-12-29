@@ -245,6 +245,9 @@ pub const Command = struct {
     generation_handoff_install: ?GenerationHandoffInstall = null,
     child_generation_reference_coverage_required: bool = false,
     remote_parent_loss: bool = false,
+    /// Only an ordered, metadata-approved retirement of a hidden initial
+    /// child may undo activation on a replicated parent.
+    replicated_parent_loss: bool = false,
     child_reference_coverage_ready: bool = false,
     /// Set only by the metadata-authenticated whole-table deletion adapter.
     /// This permits fencing and retire-only control under a stable row policy;
@@ -254,6 +257,7 @@ pub const Command = struct {
     document_schema_digest: ?[32]u8 = null,
 
     pub fn isSqlDropControl(self: Command) bool {
+        if (self.replicated_parent_loss) return false;
         if (self.fence.role == .document_retirement_source) return self.sql_drop_control and self.document_schema_digest != null and !self.child_generation_reference_coverage_required and !self.child_reference_coverage_ready and self.action == .begin and self.child_generations == null and self.transfer == null and self.parent_retirement == null and self.parent_activation == null and self.child_schema_install == null and self.initial_child_provision == null and self.initial_child_control == null and self.graph_retirement == null and self.generation_handoff == null and self.generation_handoff_seal == null and self.generation_handoff_install == null;
         if (self.document_schema_digest != null) return false;
         if (!self.sql_drop_control or (self.fence.role != .child_generation_source and self.fence.role != .child_generation_parent and self.fence.role != .child_generation_dual)) return false;
@@ -278,6 +282,7 @@ pub const Command = struct {
         if (comptime std.mem.eql(u8, name, "sql_drop_control")) return !self.sql_drop_control;
         if (comptime std.mem.eql(u8, name, "child_generation_reference_coverage_required")) return !self.child_generation_reference_coverage_required;
         if (comptime std.mem.eql(u8, name, "remote_parent_loss")) return !self.remote_parent_loss;
+        if (comptime std.mem.eql(u8, name, "replicated_parent_loss")) return !self.replicated_parent_loss;
         if (comptime std.mem.eql(u8, name, "child_reference_coverage_ready")) return !self.child_reference_coverage_ready;
         return false;
     }
@@ -285,6 +290,43 @@ pub const Command = struct {
         try @import("json.zig").write(self, jw);
     }
 };
+
+/// The process-local decision is the expected cancellation receipt from the
+/// metadata read. It is never supplied by a caller or forwarded with a batch.
+pub fn requireReplicatedParentLossDecision(request: anytype, group: u64, decision: ?integrity.Digest) !void {
+    const requested = if (request.relational_topology) |control| control.replicated_parent_loss else false;
+    if (!requested and decision == null) return;
+    const expected = decision orelse return error.InvalidBatchRequest;
+    const control = request.relational_topology orelse return error.InvalidBatchRequest;
+    if (group != control.fence.owner_group_id) return error.InvalidBatchRequest;
+    try validateReplicatedParentLossBatch(request);
+    const actual = try @import("generation_admission.zig").cancelReceipt(control.fence, control.child_generations);
+    if (!std.mem.eql(u8, &expected, &actual)) return error.InvalidBatchRequest;
+}
+
+/// Recheck the complete shape on replay, where no catalog read is allowed.
+/// Only initial CREATE introduces a previously absent child generation.
+pub fn validateReplicatedParentLossBatch(request: anytype) !void {
+    const control = request.relational_topology orelse return error.InvalidBatchRequest;
+    const fence = control.fence;
+    const transitions = control.child_generations orelse return error.InvalidBatchRequest;
+    if (request.sync_level != .write or fence.role != .child_generation_parent or
+        fence.owner_group_id != fence.peer_group_id or !std.meta.eql(control, Command{
+        .action = .cancel,
+        .fence = fence,
+        .child_generations = transitions,
+        .replicated_parent_loss = true,
+    })) return error.InvalidBatchRequest;
+    _ = fence.encode() catch return error.InvalidBatchRequest;
+    try @import("generation_admission.zig").validateTransitions(transitions);
+    const first = transitions[0];
+    if (first.child_table_id == fence.namespace.table_id or
+        std.mem.readInt(u64, first.plan_id[0..8], .little) != fence.transition_id or
+        std.mem.readInt(u64, first.plan_id[8..16], .little) != fence.attempt) return error.InvalidBatchRequest;
+    for (transitions) |transition| if (transition.expected_generation != null or transition.next_generation == null)
+        return error.InvalidBatchRequest;
+    try validateIsolatedControlBatch(request);
+}
 
 pub fn validateSqlDropBatch(request: anytype) !void {
     const command = request.relational_topology orelse return error.InvalidBatchRequest;
@@ -356,6 +398,80 @@ fn validateIsolatedControlBatch(request: anytype) !void {
             @import("../../../control_field_defaults.zig").isolatedFieldMatchesDefault(name, value, expected);
         if (!same) return error.InvalidBatchRequest;
     }
+}
+
+test "replicated initial parent loss pins the entire isolated retirement command" {
+    const Batch = @import("../../types.zig").BatchRequest;
+    const admission = @import("generation_admission.zig");
+    const fence: Fence = .{
+        .transition_id = 7,
+        .attempt = 9,
+        .owner_group_id = 11,
+        .peer_group_id = 11,
+        .role = .child_generation_parent,
+        .namespace = .{ .table_id = 13, .shard_id = 14, .range_id = 15 },
+        .catalog_digest = @splat(1),
+    };
+    var transition: admission.Transition = .{
+        .child_table_id = 17,
+        .child_table_name = "private",
+        .constraint_name = "fk",
+        .expected_generation = null,
+        .next_generation = @splat(2),
+        .plan_id = undefined,
+        .decision_digest = @splat(3),
+    };
+    std.mem.writeInt(u64, transition.plan_id[0..8], fence.transition_id, .little);
+    std.mem.writeInt(u64, transition.plan_id[8..16], fence.attempt, .little);
+    const owner = fence.owner_group_id;
+    const control: Command = .{ .action = .cancel, .fence = fence, .child_generations = &.{transition}, .replicated_parent_loss = true };
+    const expected = try admission.cancelReceipt(fence, control.child_generations);
+    const request: Batch = .{ .relational_topology = control };
+    try requireReplicatedParentLossDecision(request, owner, expected);
+    try std.testing.expectError(error.InvalidBatchRequest, requireReplicatedParentLossDecision(request, owner, null));
+    try std.testing.expectError(error.InvalidBatchRequest, requireReplicatedParentLossDecision(request, owner + 1, expected));
+    try std.testing.expectError(error.InvalidBatchRequest, requireReplicatedParentLossDecision(request, owner, @as([32]u8, @splat(7))));
+    try std.testing.expectError(error.InvalidBatchRequest, requireReplicatedParentLossDecision(Batch{}, owner, expected));
+
+    const a = std.testing.allocator;
+    const encoded = try std.json.Stringify.valueAlloc(a, control, .{});
+    defer a.free(encoded);
+    const decoded = try std.json.parseFromSlice(Command, a, encoded, .{});
+    defer decoded.deinit();
+    try requireReplicatedParentLossDecision(Batch{ .relational_topology = decoded.value }, owner, expected);
+    var ordinary = control;
+    ordinary.replicated_parent_loss = false;
+    const existing = try std.json.Stringify.valueAlloc(a, ordinary, .{});
+    defer a.free(existing);
+    try std.testing.expect(std.mem.indexOf(u8, existing, "replicated_parent_loss") == null);
+    try requireReplicatedParentLossDecision(Batch{ .relational_topology = ordinary }, owner, null);
+    try std.testing.expectError(error.InvalidBatchRequest, requireReplicatedParentLossDecision(Batch{ .relational_topology = ordinary }, owner, expected));
+
+    var changed = request;
+    changed.activate_range_tracking = true;
+    try std.testing.expectError(error.InvalidBatchRequest, validateReplicatedParentLossBatch(changed));
+    changed = request;
+    changed.sync_level = .propose;
+    try std.testing.expectError(error.InvalidBatchRequest, validateReplicatedParentLossBatch(changed));
+    changed = request;
+    changed.relational_topology.?.remote_parent_loss = true;
+    try std.testing.expectError(error.InvalidBatchRequest, validateReplicatedParentLossBatch(changed));
+    changed = request;
+    changed.relational_topology.?.fence.role = .child_generation_dual;
+    try std.testing.expectError(error.InvalidBatchRequest, validateReplicatedParentLossBatch(changed));
+    changed = request;
+    changed.relational_topology.?.fence.attempt += 1;
+    try std.testing.expectError(error.InvalidBatchRequest, validateReplicatedParentLossBatch(changed));
+    changed = request;
+    changed.relational_topology.?.action = .activate_child_generation;
+    try std.testing.expectError(error.InvalidBatchRequest, validateReplicatedParentLossBatch(changed));
+    changed = request;
+    transition.child_table_id += 1;
+    changed.relational_topology.?.child_generations = &.{transition};
+    try std.testing.expectError(error.InvalidBatchRequest, requireReplicatedParentLossDecision(changed, owner, expected));
+    transition.expected_generation = @splat(9);
+    changed.relational_topology.?.child_generations = &.{transition};
+    try std.testing.expectError(error.InvalidBatchRequest, validateReplicatedParentLossBatch(changed));
 }
 
 test "SQL predecessor controls isolate the exact source fence, intent and seal" {

@@ -542,6 +542,9 @@ const DataRaftBatchRoute = struct {
     restore_control_owner: ?*antfly.db.DB = null,
     /// Captured before local background work reads or plans an effect.
     required_local_work: ?RaftLocalWork = null,
+    /// Expected retirement receipt from an initial-parent metadata decision.
+    /// Local to this leader and never reconstructed from a forwarded command.
+    initial_parent_loss: ?[32]u8 = null,
     allow_remote_forward: bool = true,
     fail_on_remote_leader: bool = false,
     /// Borrowed only by local publication jobs. Once Raft assigns an index,
@@ -12272,12 +12275,19 @@ pub const DataServer = struct {
         _ = try raft.host.http_host.host.commitReplicaCatalog(point.token, &.{}, &.{ticket.replica.group_id});
     }
 
+    // Discovery, authenticated replay and the conditional ACK all share the
+    // same turn. The ACK may have to cross a Raft read barrier and wait for
+    // apply. A shorter per-attempt cap can orphan a committed receipt.
+    fn initialFkRetirementContext(self: *DataServer) antfly.public_api.operation.RequestContext {
+        return .{ .cancellation = .fromAtomic(&self.background_jobs_shutdown), .deadline_ns = self.initial_fk_retirement_deadline_ns };
+    }
+
     fn acknowledgeInitialFkRetirement(ptr: *anyopaque, signed: @import("../metadata/fk_initial_retirement_auth.zig").SignedReceipt) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const remote = self.remote_metadata orelse return error.MetadataUnavailable;
         const wire = @import("../metadata/fk_initial_retirement_wire.zig");
         const request: wire.AckRequest = .{ .signed = signed };
-        const bytes = try RemoteMetadataSource.remoteSystemCatalog(remote, self.alloc, .{ .cancellation = .fromAtomic(&self.background_jobs_shutdown), .deadline_ns = @min(self.initial_fk_retirement_deadline_ns, platform_time.monotonicNs() +| 100 * std.time.ns_per_ms) }, .{ .fk_initial_retirement_ack = request });
+        const bytes = try RemoteMetadataSource.remoteSystemCatalog(remote, self.alloc, self.initialFkRetirementContext(), .{ .fk_initial_retirement_ack = request });
         defer self.alloc.free(bytes);
         var response = try std.json.parseFromSlice(wire.AckResponse, self.alloc, bytes, .{});
         defer response.deinit();
@@ -13326,7 +13336,10 @@ pub const DataServer = struct {
                     .initial_fk_proof = .{ .child_table_id = hidden.table, .plan_id = job.plan.id, .plan_digest = job.plan_digest },
                 }});
                 defer prepared.deinit();
-                const result = try self.status_source.systemCatalog(a, authority, .{ .fk_initial_create_mutate = &command });
+                const result = self.status_source.systemCatalog(a, authority, .{ .fk_initial_create_mutate = &command }) catch |err| {
+                    self.liveRuntimeWriteSource().deferPreparedReplicaRetirements(&prepared);
+                    return err;
+                };
                 defer a.free(result);
                 try self.liveRuntimeWriteSource().completePreparedReplicaRetirements(&prepared);
                 // The next lifetime sweep observes the committed removal.
@@ -13677,10 +13690,20 @@ pub const DataServer = struct {
         if (server.hotStandbyWriteGate()) |gate| try gate.check();
         // Queue admission is provisional. The publishing path checks the
         // current Raft term or the committed QuePaxa assignment again.
-        if (!job.discovery and !server.mayScheduleSchemaRecovery(job.group)) {
-            job.continue_audit = false;
-            return;
-        }
+        if (!job.discovery) switch (server.schemaRecoveryScheduling(job.group)) {
+            .eligible => {},
+            .ineligible => {
+                job.continue_audit = false;
+                return;
+            },
+            .busy => {
+                // No leadership observation was possible. Keep this exact
+                // audit and any pending adoption at the tail of the FIFO.
+                job.continue_audit = true;
+                _ = server.schema_recovery_deferred.fetchAdd(1, .monotonic);
+                return;
+            },
+        };
         if (!job.discovery) _ = server.schema_recovery_attempts.fetchAdd(1, .monotonic);
         const result = if (job.discovery) server.discoverSchemaRecoveryWork() else server.recoverSchemaOwnerAtGroup(job);
         job.continue_audit = result catch |err| {
@@ -13797,13 +13820,18 @@ pub const DataServer = struct {
         return true;
     }
 
-    fn mayScheduleSchemaRecovery(self: *DataServer, group: u64) bool {
+    const SchemaRecoveryScheduling = enum { eligible, ineligible, busy };
+
+    fn schemaRecoveryScheduling(self: *DataServer, group: u64) SchemaRecoveryScheduling {
         if (self.quepaxa_shards) |host| switch (host.route(group)) {
-            .mounted => return true,
-            .unavailable => return false,
+            .mounted => return .eligible,
+            .unavailable => return .ineligible,
             .raft => {},
         };
-        return self.data_raft == null or self.localDataRaftLeaderReady(group);
+        const raft = self.data_raft orelse return .eligible;
+        if (!self.data_raft_mutex.tryLock()) return .busy;
+        defer self.data_raft_mutex.unlock();
+        return if (raft.host.http_host.host.isLocalLeader(group)) .eligible else .ineligible;
     }
 
     fn schemaQuePaxaHost(self: *DataServer, group: u64) !?*@import("quepaxa_table.zig").TableHost {
@@ -13886,7 +13914,16 @@ pub const DataServer = struct {
             const range_index = indexed.group_indexes.get(task.group_id) orelse continue;
             if (snapshot.ranges[range_index].table_id != physical_table) continue;
             const table_index = indexed.table_id_indexes.get(physical_table) orelse continue;
-            if (!self.mayScheduleSchemaRecovery(task.group_id)) continue;
+            switch (self.schemaRecoveryScheduling(task.group_id)) {
+                .eligible => {},
+                .ineligible => continue,
+                .busy => {
+                    // Keep scanning the rest of this bounded page. A busy
+                    // leader probe must not put discovery on the idle delay.
+                    self.schema_recovery_pass_had_local_work = true;
+                    continue;
+                },
+            }
             self.schema_recovery_pass_had_local_work = true;
             if (self.schema_recovery_queue.contains(task.group_id, physical_table)) continue;
             if (self.schema_recovery_queue.len == self.schema_recovery_queue.slots.len) {
@@ -17887,7 +17924,8 @@ pub const DataServer = struct {
         if (self.initial_fk_retirement_last_at_ms != 0 and now -| self.initial_fk_retirement_last_at_ms < 5000) return;
         self.initial_fk_retirement_last_at_ms = now;
         self.initial_fk_retirement_deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s;
-        var snapshot = (try RemoteMetadataSource.remoteLinearizableSnapshot(remote, .{ .cancellation = .fromAtomic(&self.background_jobs_shutdown), .deadline_ns = self.initial_fk_retirement_deadline_ns })) orelse return error.MetadataUnavailable;
+        const context = self.initialFkRetirementContext();
+        var snapshot = (try RemoteMetadataSource.remoteLinearizableSnapshot(remote, context)) orelse return error.MetadataUnavailable;
         defer freeAdminSnapshotOwned(self.alloc, &snapshot);
         const root_incarnation = self.confirmedHiddenInitialStoreRoot(&snapshot, registration);
         if (root_incarnation == 0) return;
@@ -17919,10 +17957,7 @@ pub const DataServer = struct {
         }, .reporter_incarnation = self.reporter_incarnation, .page = page_request, .root = &root };
         // Page authorization proves enrollment before any local destructive
         // action, including replay of a durable prepared journal.
-        var authorized = self.initial_fk_page_auth.fetch(self.alloc, io, self.write_source.replica_root_dir, snapshot.status.metadata_group_id, remote.statusSource(), .{
-            .cancellation = .fromAtomic(&self.background_jobs_shutdown),
-            .deadline_ns = self.initial_fk_retirement_deadline_ns,
-        }, discovery) catch |err| switch (err) {
+        var authorized = self.initial_fk_page_auth.fetch(self.alloc, io, self.write_source.replica_root_dir, snapshot.status.metadata_group_id, remote.statusSource(), context, discovery) catch |err| switch (err) {
             // Stores with no retired replicas may never have enrolled.
             error.StoreRootEnrollmentChanged, error.InitialFkRetirementSigningKeyUnavailable => if (self.initial_fk_page_auth.pin == null) return else return err,
             else => return err,
@@ -25643,6 +25678,13 @@ pub const DataServer = struct {
     }
 
     fn applyFkGenerationControl(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, target: FkGenerationControlTarget, context: antfly.public_api.operation.RequestContext) !void {
+        return self.applyFkGenerationDecision(a, group, table, req, target, context, null);
+    }
+
+    fn applyFkGenerationDecision(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, target: FkGenerationControlTarget, context: antfly.public_api.operation.RequestContext, initial_parent_loss: ?[32]u8) !void {
+        if (initial_parent_loss != null and (context.retirement_work_token != null or (target != .raft and target != .quepaxa)))
+            return error.InvalidBatchRequest;
+        if (initial_parent_loss != null and target == .quepaxa) try self.requireArtifactJournalStandbys(req);
         const WorkToken = @import("quepaxa_table.zig").WorkToken;
         const token = if (context.retirement_work_token) |bytes| decoded: {
             if (bytes.len != @sizeOf(WorkToken.Encoded)) return error.GenerationAdmissionPending;
@@ -25662,7 +25704,11 @@ pub const DataServer = struct {
             }
         } else null;
         switch (target) {
-            .raft => |work| return self.proposeRaftBatchGroup(a, group, table, req, try self.raftMaintenanceRoute(work, context)),
+            .raft => |work| {
+                var route = try self.raftMaintenanceRoute(work, context);
+                route.initial_parent_loss = initial_parent_loss;
+                return self.proposeRaftBatchGroup(a, group, table, req, route);
+            },
             .native => return (self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable).applyFkGenerationNative(a, group, table, req),
             .native_retirement => |retirement| return retirement.apply(a, req, context),
             .quepaxa => |mounted| {
@@ -25686,7 +25732,7 @@ pub const DataServer = struct {
                     return mounted.retireSqlDrop(a, fence, table, req, context.cancellation);
                 }
                 if (token != null) return error.GenerationAdmissionPending;
-                return mounted.applyGenerationControl(a, fence, table, command, context.cancellation);
+                return mounted.applyGenerationControl(a, fence, table, command, initial_parent_loss, context.cancellation);
             },
         }
     }
@@ -25775,8 +25821,12 @@ pub const DataServer = struct {
             .child_table_name = request.child_table_name,
             .action = request.action,
         };
+        var initial_decision = false;
         const decision_bytes = self.status_source.systemCatalog(scratch, authority_context, .{ .fk_generation_publication_decision = decision_request }) catch |err| switch (err) {
-            error.GenerationPublicationNotFound, error.CatalogNotFound => try self.status_source.systemCatalog(scratch, authority_context, .{ .fk_initial_parent_decision = decision_request }),
+            error.GenerationPublicationNotFound, error.CatalogNotFound => initial: {
+                initial_decision = true;
+                break :initial try self.status_source.systemCatalog(scratch, authority_context, .{ .fk_initial_parent_decision = decision_request });
+            },
             else => return err,
         };
         // Both metadata plans return the same exact owner cut and transition
@@ -25784,6 +25834,7 @@ pub const DataServer = struct {
         // authenticates the requested action against its durable phase.
         const ParentDecision = struct {
             remote_parent_loss: bool = false,
+            replicated_parent_loss: bool = false,
             sql_drop_control: bool = false,
             historical_reference_coverage: bool = false,
             reference_coverage_ready: bool = false,
@@ -25796,7 +25847,12 @@ pub const DataServer = struct {
         };
         const decision = try std.json.parseFromSliceLeaky(ParentDecision, scratch, decision_bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
         const native_lane = decision.parent_table.sql_persistence != null;
-        if (decision.remote_parent_loss and (!native_lane or request.action != .cancel or decision.fence.role != .child_generation_parent)) return error.GenerationPublicationChanged;
+        if (decision.remote_parent_loss or decision.replicated_parent_loss) {
+            if (!initial_decision or decision.remote_parent_loss == decision.replicated_parent_loss or
+                decision.remote_parent_loss != native_lane or request.action != .cancel or
+                decision.fence.role != .child_generation_parent or decision.sql_drop_control or
+                decision.reference_coverage_ready) return error.GenerationPublicationChanged;
+        }
         const target = try self.fkGenerationControlTarget(group_id, table_name, decision.parent_table.sql_persistence, null, context);
         if (decision.parent_table.table_id != request.parent_table_id or
             !std.mem.eql(u8, decision.parent_table.name, table_name) or
@@ -25816,6 +25872,9 @@ pub const DataServer = struct {
             .decision_digest = decision.plan_digest,
         };
         const transitions_digest = try admission.transitionsDigest(transitions);
+        if (decision.replicated_parent_loss and ((target != .raft and target != .quepaxa) or
+            transitions[0].child_table_id != request.child_table_id or
+            !std.mem.eql(u8, transitions[0].child_table_name, request.child_table_name))) return error.GenerationPublicationChanged;
         var identity_response = (try self.fkGenerationLookup(scratch, group_id, table_name, native_lane, .identity, context)) orelse return error.GenerationAdmissionPending;
         defer identity_response.deinit(scratch);
         const owner_identity = try std.json.parseFromSliceLeaky(@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity, scratch, identity_response.json, .{ .allocate = .alloc_always });
@@ -25880,15 +25939,16 @@ pub const DataServer = struct {
         // Once the metadata activating decision is observed, client
         // cancellation cannot abort the irreversible parent switch. A lost
         // response is recovered from this replicated owner receipt.
-        if (!already_completed or decision.reference_coverage_ready) try self.applyFkGenerationControl(alloc, group_id, table_name, .{ .relational_topology = .{
+        if (!already_completed or decision.reference_coverage_ready) try self.applyFkGenerationDecision(alloc, group_id, table_name, .{ .relational_topology = .{
             .action = action,
             .fence = decision.fence,
             .child_generations = transitions,
             .remote_parent_loss = decision.remote_parent_loss,
+            .replicated_parent_loss = decision.replicated_parent_loss,
             .child_generation_reference_coverage_required = request.action == .activate and decision.historical_reference_coverage,
             .child_reference_coverage_ready = decision.reference_coverage_ready,
             .sql_drop_control = decision.sql_drop_control,
-        } }, target, apply_context);
+        } }, target, apply_context, if (decision.replicated_parent_loss) expected else null);
         var status_response = (try self.fkGenerationLookup(scratch, group_id, table_name, native_lane, .publication, context)) orelse return error.GenerationAdmissionPending;
         defer status_response.deinit(scratch);
         const status = try std.json.parseFromSliceLeaky(admission.OwnerStatus, scratch, status_response.json, .{ .allocate = .alloc_always });
@@ -26437,9 +26497,34 @@ pub const DataServer = struct {
             .public_schema_json_digest = public_digest,
             .catalog_digest = catalog_digest,
         };
-        if (decision.child.sql_persistence != null)
+        if (decision.child.sql_persistence != null and !decision.track_native_lifetime)
             return self.nativeFkInitialChildControl(scratch, table_name, group_id, request, decision, private_bootstrap, context);
-        const quepaxa_host = self.quepaxa_shards;
+        if (decision.track_native_lifetime) {
+            const native = request.native_owner orelse return error.SqlRelationOwnerChanged;
+            const registration = self.store_registration orelse return error.StoreRegistrationUnavailable;
+            if (registration.node_id != native.owner_node_id or registration.store_id != native.owner_store_id)
+                return error.SqlRelationOwnerChanged;
+            const scope = @import("../metadata/sql/relation_lifecycle/initial_child.zig").scopeFor(request.plan_id, decision.plan_digest);
+            const observed = try self.write_source.catalog.sqlRelationBindingForRequest(scratch, .{
+                .node = native.owner_node_id,
+                .binding_table = request.child_table_id,
+                .creation_scope = scope,
+            }, context);
+            const boot = try nativeInitializationBoot(observed, false);
+            if (observed.initialized == null and request.action != .provision) return error.SqlRelationRecoveryIncomplete;
+            const descriptor = try self.nativeInitialFkDescriptor(scratch, decision.child, decision.range, private_bootstrap);
+            const path = try std.fmt.allocPrint(scratch, "{s}/group-{d}/table-db", .{ self.write_source.replica_root_dir, group_id });
+            try self.initializeNativeDescriptorFromObservation(scratch, decision.metadata_group_id, boot, group_id, table_name, path, descriptor, scope, observed, context);
+            // A crash here leaves a signed empty binding but no private stamp.
+            if (comptime @import("builtin").mode == .debug) {
+                if (request.action == .provision and @import("antfly_platform").env.getenvBool("ANTFLY_TEST_HOLD_FK_BEFORE_STAMP"))
+                    return error.SqlRelationRecoveryIncomplete;
+            }
+            try (try self.ensureKernelOwnerSource()).primeInitialChildOwner(group_id, table_name, descriptor);
+        }
+        // A lifetime-owned image has exactly one local native writer. It
+        // never enters a consensus group, including on a QuePaxa host.
+        const quepaxa_host = if (native_child) null else self.quepaxa_shards;
         const quepaxa = if (quepaxa_host) |host| switch (host.route(group_id)) {
             .raft => null,
             .unavailable => return error.GenerationAdmissionPending,
@@ -26449,7 +26534,7 @@ pub const DataServer = struct {
             quepaxa_host.?.localMountGeneration(group_id) orelse return error.GenerationAdmissionPending
         else
             0;
-        const local_work: ?RaftLocalWork = if (quepaxa != null) null else blk: {
+        const local_work: ?RaftLocalWork = if (native_child or quepaxa != null) null else blk: {
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
             if (self.data_raft == null) break :blk null;
@@ -26457,7 +26542,7 @@ pub const DataServer = struct {
         };
         if (local_work != null) {
             try self.waitDataReadSafeWithCancellation(group_id, "FK-initial-child", 30_000, context.cancellation);
-        } else if (quepaxa == null) {
+        } else if (!native_child and quepaxa == null) {
             if (comptime !control_only_storage_sources) return error.GroupLeaderUnavailable;
             if (self.api_server_cfg.deployment_mode != .standalone or
                 self.hot_standby_cfg.internal_primary != null or self.hot_standby_cfg.standby_owner != null or
@@ -26598,7 +26683,15 @@ pub const DataServer = struct {
             .applied_term = if (request.action == .provision) status.provision_term else status.phase_term,
             .applied_index = if (request.action == .provision) status.provision_index else status.phase_index,
         };
-        if (local_work != null or quepaxa != null) attest: {
+        if (native_child) {
+            const runtime = try self.ensureBackendRuntime();
+            const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+            const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+            var root = try signing.load(scratch, io, self.write_source.replica_root_dir);
+            defer std.crypto.secureZero(u8, &root.seed);
+            receipt = try (try self.ensureKernelOwnerSource()).attestNativeInitialChildReceipt(scratch, group_id, table_name, private_bootstrap, receipt, root, context);
+            try self.countersignFkGenerationReceipt(scratch, io, &receipt, context);
+        } else if (local_work != null or quepaxa != null) attest: {
             const registration = self.store_registration orelse return error.StoreRegistrationUnavailable;
             const replica_id, const root_generation = if (quepaxa_host != null and quepaxa != null) .{
                 try quepaxa_host.?.initialChildReplicaId(group_id, mount_generation),
@@ -26636,6 +26729,27 @@ pub const DataServer = struct {
             }).signHybrid(root, &pq, logical_digest);
         }
         try receipt.validate(request);
+        if (decision.remote_parent_loss) {
+            // Drain the signed private owner before binding the cold stamp.
+            // Persist the intent before handing the cancellation ACK to a
+            // supervisor. Cleanup waits for a terminal metadata decision,
+            // including across an unknown reply or a concurrent child loss.
+            const source = try self.ensureKernelOwnerSource();
+            var exclusion = try source.snapshotSource().beginPublication(.{
+                .group_id = group_id,
+                .table_name = table_name,
+                .io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable,
+                .cancellation = context.cancellation,
+            });
+            defer exclusion.deinit();
+            var prepared = try self.liveRuntimeWriteSource().prepareReplicaRetirements(scratch, &.{.{
+                .group_id = group_id,
+                .table_name = table_name,
+                .initial_fk_proof = .{ .child_table_id = request.child_table_id, .plan_id = request.plan_id, .plan_digest = decision.plan_digest },
+            }});
+            defer prepared.deinit();
+            try self.liveRuntimeWriteSource().completePreparedReplicaRetirements(&prepared);
+        }
         return receipt;
     }
 
@@ -33489,6 +33603,9 @@ pub const DataServer = struct {
         route: DataRaftBatchRoute,
         leader_wait_ns: u64,
     ) !void {
+        if (route.initial_parent_loss != null and (route.required_local_work == null or route.allow_remote_forward or route.received_forwarded_request))
+            return error.InvalidBatchRequest;
+        try @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.requireReplicatedParentLossDecision(incoming_req, group_id, route.initial_parent_loss);
         if (incoming_req.transaction) |txn| {
             if (txn == .prepare and txn.prepare.dag_publication_upload != null and route.required_local_work == null)
                 return error.NotLeader;
@@ -33609,6 +33726,7 @@ pub const DataServer = struct {
         const graph_begin = if (req.artifact_publication_transport) |upload| upload.graph_journal else false;
         const restored_artifact_page = if (req.restore_staging) |command| command.carriesArtifactJournalPage() else false;
         const restores_query_lineage = if (req.restore_staging) |command| command.restoresQueryLineage() else false;
+        if (req.relational_topology) |command| if (command.replicated_parent_loss) return api.replicated_parent_loss_reader;
         if (antfly.db.types.carriesStatementAudiencePage(req)) return api.statement_audience_page_reader;
         if (req.context_dependency) |command| if (command.carries_statement_audience) return api.context_statement_audience_reader;
         return if (antfly.db.types.requiresOrderedRepairReader(req))
@@ -45694,18 +45812,31 @@ pub const DataServer = struct {
                 return error.InitialChildPublicationChanged;
             break :blk before.binding.physical_root_incarnation;
         } else blk: {
-            const loss = job.lost_native_boot orelse return .retained;
+            // The caller may have lost the proposal reply before the cancel
+            // reached this catalog cut. A live signed reservation can still
+            // transition to cancellation, so keep its exact journal pending.
+            if (job.native_initialized != null and @import("../metadata/fk_generation_publication.zig").InitialLoss.eligible(job.phase))
+                return .retiring;
+            const incarnation = if (job.lost_native_boot) |loss|
+                loss.physical_root_incarnation
+            else if (job.parent_retirement) |origin|
+                origin.physical_root_incarnation
+            else
+                return .retained;
             // Keep the durable cleanup intent across remote cancellation and
             // owner restart. A retained classification would discard the journal.
             if (job.phase == .canceling) return .retiring;
             if (job.phase != .canceled or job.native_initialized != null) return error.InitialChildPublicationChanged;
             const current = try self.write_source.catalog.sqlRelationBinding(a, .{ .retired_group = group }, deadline);
             if (current.native_group_active) return .retained;
-            break :blk loss.physical_root_incarnation;
+            break :blk incarnation;
         };
         const source = try self.ensureKernelOwnerSource();
         const image = try source.inspectUnpublishedNativeImage(a, group, descriptor);
-        if (!image.root_present) return if (preparing) .retained else .retired;
+        if (!image.root_present) {
+            if (preparing and job.parent_retirement != null and job.lost_native_boot == null) return error.InitialChildPublicationChanged;
+            return if (preparing) .retained else .retired;
+        }
         const ns = image.namespace orelse return error.IdentityNamespaceMismatch;
         if (!image.primary_present or image.physical_root_incarnation != root or
             image.descriptor == null or !image.descriptor.?.eql(descriptor) or ns.table_id != proof.child_table_id or
@@ -49858,6 +49989,21 @@ pub const DataServer = struct {
     }
 };
 
+test "data runtime initial FK retirement ACK keeps the original round deadline and shutdown fence" {
+    const server = try std.testing.allocator.create(DataServer);
+    defer std.testing.allocator.destroy(server);
+    server.background_jobs_shutdown = .init(false);
+    server.initial_fk_retirement_deadline_ns = std.math.maxInt(u64);
+    const active = server.initialFkRetirementContext();
+    try std.testing.expectEqual(server.initial_fk_retirement_deadline_ns, active.deadline_ns.?);
+    try active.ensureActive();
+    server.background_jobs_shutdown.store(true, .release);
+    try std.testing.expectError(error.Canceled, active.ensureActive());
+    server.background_jobs_shutdown.store(false, .release);
+    server.initial_fk_retirement_deadline_ns = 0;
+    try std.testing.expectError(error.DeadlineExceeded, server.initialFkRetirementContext().ensureActive());
+}
+
 fn checkManagedSourceWorkerGrant() !void {
     const outbox = @import("../metadata/schema_validation/source_outbox.zig");
     const MetadataLedger = @import("../metadata/schema_validation/ledger.zig").ManagedSourceWorkerLedger;
@@ -50139,6 +50285,36 @@ const activation_admission_tests = if (@import("builtin").is_test and implementa
         try std.testing.expectError(error.InitialFkOwnerAuthorityUnavailable, DataServer.requireInitialOwnerAuthority(&snapshot, &.{hidden}, &.{}, &.{}));
         try std.testing.expect(isRetryableMetadataBootstrapError(error.InitialFkOwnerAuthorityUnavailable));
         try std.testing.expect(!isRetryableMetadataBootstrapError(error.InvalidGenerationPublication));
+    }
+
+    test "Raft rejects unapproved or forwarded replicated initial parent loss before dispatch" {
+        var fixture = RaftAdmissionFixture{};
+        var server = fixture.server();
+        defer server.deinit();
+        const req: antfly.db.types.BatchRequest = .{ .relational_topology = .{
+            .action = .cancel,
+            .replicated_parent_loss = true,
+            .fence = .{
+                .role = .child_generation_parent,
+                .transition_id = 1,
+                .attempt = 1,
+                .owner_group_id = 2,
+                .peer_group_id = 2,
+                .namespace = .{ .table_id = 4, .shard_id = 2, .range_id = 2 },
+                .catalog_digest = @splat(3),
+            },
+        } };
+        const journal = @import("../replication/hot_standby/replication_api.zig");
+        try std.testing.expectEqual(journal.replicated_parent_loss_reader, DataServer.requiredArtifactJournalReader(req).?);
+        var ordinary = req;
+        ordinary.relational_topology.?.replicated_parent_loss = false;
+        try std.testing.expectEqual(null, DataServer.requiredArtifactJournalReader(ordinary));
+        try std.testing.expectError(error.InvalidBatchRequest, server.proposeRaftBatchGroup(std.testing.allocator, 2, "parent", req, .{ .discovery = .cached }));
+        try std.testing.expectError(error.InvalidBatchRequest, server.proposeRaftBatchGroup(std.testing.allocator, 2, "parent", req, .{
+            .discovery = .cached,
+            .received_forwarded_request = true,
+            .initial_parent_loss = @splat(3),
+        }));
     }
 
     test "distributed online merge admission declines both owners and direct source proposals" {
@@ -55346,7 +55522,9 @@ fn storeCapabilitiesForMetadata(topology_version: u16) RegistrationCapabilities 
     const manager = antfly.metadata.table_manager;
     if (topology_version >= topology.privacy_version) return .{
         .relational = manager.relational_topology_protocol_version,
-        .native_restore = if (topology_version >= topology.native_initial_child_version)
+        .native_restore = if (topology_version >= topology.native_fk_lifetime_version)
+            manager.native_fk_lifetime_protocol_version
+        else if (topology_version >= topology.native_initial_child_version)
             manager.native_initial_child_protocol_version
         else if (topology_version >= topology.fk_generation_pq_version)
             manager.native_fk_generation_pq_version
@@ -65313,6 +65491,23 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), server.schema_recovery_queue.len);
             try std.testing.expect(server.schema_recovery_discovery_at_ns > server.backgroundMonotonicNs() +| std.time.ns_per_s);
             provider.no_tasks = false;
+            {
+                // An active page whose only leadership probe contends is
+                // retried promptly, without queueing an unverified owner.
+                var managed: antfly.raft.ManagedHttpHostService = undefined;
+                server.data_raft = &managed;
+                defer server.data_raft = null;
+                try std.testing.expect(server.data_raft_mutex.tryLock());
+                defer server.data_raft_mutex.unlock();
+                provider.group = 8888;
+                try std.testing.expect(!try server.discoverSchemaRecoveryWork());
+                try std.testing.expectEqualDeep(work.Cursor{ .scan = 7 }, server.schema_recovery_cursor);
+                try std.testing.expect(server.schema_recovery_pass_had_local_work);
+                try std.testing.expect(!server.schema_recovery_queue.contains(8888, 7));
+                try std.testing.expect(!try server.discoverSchemaRecoveryWork());
+                try std.testing.expect(server.schema_recovery_discovery_at_ns <= server.backgroundMonotonicNs() +| 100 * std.time.ns_per_ms);
+                try std.testing.expect(!server.schema_recovery_pass_had_local_work);
+            }
             for (1..32) |group| {
                 const job = try a.create(DataServer.SchemaRecoveryJob);
                 job.* = .{ .server = server, .group = group, .table_id = 7, .table = try a.dupe(u8, "facts") };
@@ -65350,6 +65545,51 @@ fn consumerTests() type {
             }
             try std.testing.expect(server.kernel_owner_source == null);
             try std.testing.expectEqual(@as(usize, 1), generation.refs.load(.acquire));
+        }
+
+        test "data runtime schema recovery retains work on contention and drops it on observed leadership loss" {
+            const a = std.testing.allocator;
+            var host = antfly.raft.host.Host.init(a, .{ .local_node_id = 1 }, .{ .io = std.testing.io });
+            defer host.deinit();
+            var http: antfly.raft.HttpHost = undefined;
+            http.host = &host;
+            var managed: antfly.raft.ManagedHttpHostService = undefined;
+            managed.host.http_host = &http;
+            const server = try a.create(DataServer);
+            defer a.destroy(server);
+            server.alloc = a;
+            server.data_raft = &managed;
+            server.data_raft_mutex = .unlocked;
+            server.quepaxa_shards = null;
+            server.hot_standby_cfg = .{};
+            server.background_jobs_shutdown = .init(false);
+            server.schema_recovery_queue = .{};
+            server.schema_recovery_running = .init(true);
+            server.schema_recovery_deferred = .init(0);
+            server.schema_recovery_attempts = .init(0);
+            defer server.schema_recovery_queue.deinit(a);
+            const job = try a.create(DataServer.SchemaRecoveryJob);
+            job.* = .{ .server = server, .group = 11, .table_id = 7, .table = try a.dupe(u8, "facts") };
+            {
+                defer DataServer.deinitSchemaRecoveryJob(job);
+                try std.testing.expect(server.data_raft_mutex.tryLock());
+                defer server.data_raft_mutex.unlock();
+                try DataServer.runSchemaRecoveryJob(job);
+                try std.testing.expect(job.continue_audit);
+            }
+            try std.testing.expectEqual(@as(u64, 1), server.schema_recovery_deferred.load(.acquire));
+            try std.testing.expect(!server.schema_recovery_running.swap(true, .acq_rel));
+            {
+                const retained = server.schema_recovery_queue.pop() orelse return error.TestUnexpectedResult;
+                defer DataServer.deinitSchemaRecoveryJob(retained);
+                try std.testing.expect(retained == job);
+                // This host has no group 11. The next probe can safely
+                // reject the work before any physical or metadata access.
+                try DataServer.runSchemaRecoveryJob(retained);
+                try std.testing.expect(!retained.continue_audit);
+            }
+            try std.testing.expectEqual(@as(usize, 0), server.schema_recovery_queue.len);
+            try std.testing.expectEqual(@as(u64, 0), server.schema_recovery_attempts.load(.acquire));
         }
 
         test "data runtime schema recovery proposal refuses old decoders expired calls and invalid roots before owner access" {
@@ -65473,6 +65713,8 @@ fn consumerTests() type {
                 .{ 89, 2, 1, 2 },
                 .{ 91, 2, 1, 4 },
                 .{ topology.split_vector_bootstrap_version, manager.relational_topology_protocol_version, manager.native_initial_child_protocol_version, manager.split_vector_protocol_version },
+                .{ topology.native_fk_lifetime_version - 1, manager.relational_topology_protocol_version, manager.native_initial_child_protocol_version, manager.split_vector_protocol_version },
+                .{ topology.native_fk_lifetime_version, manager.relational_topology_protocol_version, manager.native_fk_lifetime_protocol_version, manager.split_vector_protocol_version },
                 .{ 100, 2, 2, 4 },
                 .{
                     topology.restore_single_audience_binding_version,
@@ -73991,6 +74233,27 @@ fn consumerTests() type {
             primary.slots.observeArtifactJournalFormat("late", api.context_statement_audience_reader);
             try server.requireArtifactJournalStandbys(covered);
             try mounted.requireProposalJournalReaders(covered);
+
+            const retirement: antfly.db.types.BatchRequest = .{ .relational_topology = .{
+                .action = .cancel,
+                .replicated_parent_loss = true,
+                .fence = .{
+                    .role = .child_generation_parent,
+                    .transition_id = 1,
+                    .attempt = 1,
+                    .owner_group_id = 77,
+                    .peer_group_id = 77,
+                    .namespace = .{ .table_id = 7, .shard_id = 77, .range_id = 77 },
+                    .catalog_digest = @splat(3),
+                },
+            } };
+            primary.slots.observeArtifactJournalFormat("backup", api.replicated_parent_loss_reader);
+            primary.slots.observeArtifactJournalFormat("late", api.statement_audience_page_reader);
+            try t.expectError(error.TableTopologyProtocolUpgradeRequired, server.requireArtifactJournalStandbys(retirement));
+            try t.expectError(error.TableTopologyProtocolUpgradeRequired, mounted.requireProposalJournalReaders(retirement));
+            primary.slots.observeArtifactJournalFormat("late", api.replicated_parent_loss_reader);
+            try server.requireArtifactJournalStandbys(retirement);
+            try mounted.requireProposalJournalReaders(retirement);
         }
 
         test "raft model protocol preflight checks the artifact reader independently of the batch floor" {

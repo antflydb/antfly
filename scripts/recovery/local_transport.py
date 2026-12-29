@@ -421,6 +421,12 @@ OWNER_CASES = {
                 "both-lost",
                 "three-lost",
                 "mixed-parents",
+                "replicated-stage",
+                "replicated-activated",
+                "replicated-released",
+                "parent-only-stage",
+                "parent-only-activated",
+                "parent-only-released",
             )
         ),
     )

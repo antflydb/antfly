@@ -266,6 +266,14 @@ def parse_owner_control(body, path):
     return control
 
 
+_INITIAL_FK_BARRIERS = {
+    "initial_fk_child_receipt": "child_provisioned",
+    "initial_fk_parent_receipt": "parent_staged",
+    "initial_fk_activated": "parent_acknowledged",
+    "initial_fk_released": "publish_child",
+}
+
+
 class OwnerLinkFault:
     def __init__(self, window):
         self.window = window
@@ -637,12 +645,8 @@ class OwnerLinkFault:
             return body.get("_fault_path", "").endswith(
                 "/restore-parent-activation"
             ) and not body.get("acknowledge", False)
-        if self.window in ("initial_fk_parent_receipt", "initial_fk_child_receipt"):
-            action = (
-                "parent_staged"
-                if self.window == "initial_fk_parent_receipt"
-                else "child_provisioned"
-            )
+        if self.window in _INITIAL_FK_BARRIERS:
+            action = _INITIAL_FK_BARRIERS[self.window]
             return (
                 body.get("_fault_path", "").endswith("/system-catalog")
                 and body.get("fk_initial_create_mutate", {}).get("action") == action
@@ -1853,7 +1857,14 @@ def test_guarded_adoption_fault_is_scoped_to_certified_finish():
 
 @pytest.fixture
 def owner_link_fault(request, monkeypatch):
-    if request.param in (
+    yield from inject_owner_link_fault(
+        request.param, request.node.callspec.params, monkeypatch
+    )
+
+
+def inject_owner_link_fault(window, params, monkeypatch):
+    """Install the same transport gate for fixed and parameterized fault cases."""
+    if window in (
         "backup_shard_reply",
         "backup_pin_reply",
         "backup_release_reply",
@@ -1862,34 +1873,31 @@ def owner_link_fault(request, monkeypatch):
         "backup_freeze_crash",
     ):
         fault_type = BackupReplyFault
-    elif request.param in ("ocr_decoder", "ocr_stage"):
+    elif window in ("ocr_decoder", "ocr_stage"):
         fault_type = OcrPublicationFault
-    elif request.param.startswith("cdc_"):
+    elif window.startswith("cdc_"):
         fault_type = CdcUploadFault
-    elif request.param == "guarded_adoption":
+    elif window == "guarded_adoption":
         fault_type = GuardedAdoptionFault
-    elif request.param == "dag_activation_source_fences":
+    elif window == "dag_activation_source_fences":
         fault_type = DagActivationFenceProbe
     else:
         fault_type = OwnerLinkFault
-    fault = fault_type(request.param)
-    params = request.node.callspec.params
-    proxy_raft = params.get("crash") == "raft_quorum" or request.param in (
+    fault = fault_type(window)
+    proxy_raft = params.get("crash") == "raft_quorum" or window in (
         "initial_fk_child_provision",
         "ocr_decoder",
         "ocr_stage",
     )
-    proxy_catalog = request.param in (
-        "initial_fk_parent_receipt",
-        "initial_fk_child_provision",
-        "initial_fk_child_receipt",
+    proxy_catalog = (
+        window == "initial_fk_child_provision" or window in _INITIAL_FK_BARRIERS
     )
     options = params.get("three_by_three_backup_cluster")
     data_voters = options.get("data_voters", 3) if isinstance(options, dict) else 3
     control_endpoints = 3 if proxy_catalog else data_voters
     upstreams = [None] * (control_endpoints + (data_voters if proxy_raft else 0))
     previous = None
-    if request.param == "rolling-release":
+    if window == "rolling-release":
         previous = os.environ.get("ANTFLY_E2E_PREVIOUS_MERGE_DATA_BIN")
         if previous is None:
             pytest.skip(

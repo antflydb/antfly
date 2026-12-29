@@ -862,6 +862,34 @@ def collected_cases(module, *selectors):
     ]
 
 
+def test_owner_inventory_matches_pytest_collection():
+    module = "test_sql_boot_enrollment.py"
+    cases = collected_cases(
+        module,
+        "-k",
+        "test_encrypted_private_fk_owner_loss or "
+        "test_sql_boot_pin_survives_metadata_failover_and_owner_restart or "
+        "test_encrypted_fk_distinct_owners or "
+        "test_enrolled_owner_becomes_encrypted_replacement_voter",
+    )
+    # The plaintext controls and Debug-only fault injection point cannot
+    # qualify an encrypted packaged deployment.
+    excluded = {
+        f"{module}::{test}[{variant}{backend}]"
+        for backend in ("raft", "quepaxa")
+        for test, variant in (
+            ("test_sql_boot_pin_survives_metadata_failover_and_owner_restart", ""),
+            ("test_encrypted_private_fk_owner_loss", "before-stamp-"),
+        )
+    }
+    assert excluded <= set(cases)
+    packaged = [case for case in cases if case not in excluded]
+    assert len(packaged) == 28
+    assert packaged == sorted(
+        local.expected_cases({"test_sql_boot_enrollment": local.OWNER_CASES})
+    )
+
+
 def test_replica_inventory_matches_pytest_collection():
     matrix = local.FOCUSED[local.REPLICA_FOCUS]
     selectors = [
@@ -2053,7 +2081,7 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-quepaxa-restore", 4, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-session-continuity", 2, {"antfly"}),
-        ("encrypted-sql-owners", 21, {"antfly"}),
+        ("encrypted-sql-owners", 33, {"antfly"}),
         ("encrypted-tenant-sdk", 6, {"antfly", "tenant_sdk"}),
         ("mounted-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
         ("tenant-fleet-recovery", 3, {"antfly", "tenant_sdk"}),

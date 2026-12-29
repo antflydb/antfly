@@ -650,7 +650,10 @@ pub const lost_native_settlement_version: u16 = 394;
 /// New native returns require every voter to understand the protected cut
 /// and its retained receipt. Historical clear entries keep their decoder.
 pub const native_return_cutover_version: u16 = 395;
-pub const current_version: u16 = native_return_cutover_version;
+/// Private UNLOGGED foreign keys register the child's initial binding in
+/// the boot lifetime directory before acquiring parent generations.
+pub const native_fk_lifetime_version: u16 = 396;
+pub const current_version: u16 = native_fk_lifetime_version;
 
 pub fn indexPublicationBeginVersion(scoped: bool) u16 {
     return if (scoped) index_command_fence_version else index_publication_head_version;

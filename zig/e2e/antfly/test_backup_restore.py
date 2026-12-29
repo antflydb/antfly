@@ -11950,10 +11950,8 @@ def _rewrap_retained_store(binary, directory, copies, profiles, successor, old, 
             row["envelope_sha256"] = after["sha256"]
 
 
-def _verify_rotated_recovery(
-    cluster, plan, successor, voters, lost_scope, retained_primary, markers
-):
-    """Called only after cold restart, quorum progress and direct local reads."""
+def _verify_rotated_voters(cluster, plan, successor, voters):
+    """Verify live stores after cold restart, quorum progress and direct reads."""
     settings = json.loads(plan.read_bytes())
     (scope,) = settings["scopes"]
     inventory = json.loads((plan.parent / scope["inventory"]).read_bytes())
@@ -12069,6 +12067,19 @@ def _verify_rotated_recovery(
     assert "dependency_manifest" not in rejected
     assert "approved voter rotation" in rejected["fleet"]["voter_recovery"]["reason"]
 
+    return settings, verify, len(expected)
+
+
+def _verify_rotated_recovery(
+    cluster, plan, successor, voters, lost_scope, retained_primary, markers
+):
+    # Only the disk-loss fixture has additional scopes. Verify every live
+    # voter first, including its independently wrapped change journals.
+    settings, verify, store_count = _verify_rotated_voters(
+        cluster, plan, successor, voters
+    )
+    (scope,) = settings["scopes"]
+
     def verify_lost(prior=None):
         # Even a fully rewrapped table cannot attest to the rest of the lost disk.
         started, lost = lost_scope
@@ -12171,7 +12182,7 @@ def _verify_rotated_recovery(
         )
         recovery = retained["fleet"]["voter_recovery"]
         assert recovery["status"] == "verified"
-        assert recovery["store_count"] == len(expected)
+        assert recovery["store_count"] == store_count
         assert recovery["retained_directory_count"] == 2
         (archive,) = [
             item

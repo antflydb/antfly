@@ -2753,7 +2753,10 @@ pub fn prepareFkInitialCreate(svc: anytype, a: std.mem.Allocator, context: opera
 }
 
 pub fn selectNativeInitialFkCancel(store: anytype, alloc: std.mem.Allocator, metadata_group: u64, request: fk_publication.InitialCommand) !fk_publication.InitialCommand {
-    if (request.action != .cancel) return request;
+    // Only an ordinary user cancellation can be promoted to an unpublished
+    // cancel. Loss commands must reach the transactional boot and reservation
+    // checks intact, including when the child already has a signed image.
+    if (!request.isPlainCancel()) return request;
     const state = try store.fkInitialCreateStatusJson(alloc, metadata_group, request.child_table_id);
     defer alloc.free(state);
     const parsed = try std.json.parseFromSlice(fk_publication.InitialPublication, alloc, state, .{});
@@ -2793,8 +2796,12 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     else
         0;
     const cancel_minimum: u16 = if (command.action == .cancel_native_unpublished or command.action == .cancel_native_lost) protocol.native_initial_fk_cancel_version else 0;
-    const native_begin_minimum: u16 = if (command.plan) |plan|
-        if (plan.child.sql_persistence != null)
+    const native_begin_minimum: u16 = if (command.track_native_lifetime)
+        protocol.native_fk_lifetime_version
+    else if (command.plan) |plan|
+        if (plan.track_native_lifetime)
+            protocol.native_fk_lifetime_version
+        else if (plan.child.sql_persistence != null)
             (if (plan.parents.len == 0) protocol.native_initial_fk_cancel_version else protocol.store_root_replacement_version)
         else
             0
@@ -2811,7 +2818,8 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     const native_initial = command.requiresNativeChildActivation();
     const proof_minimum = @max(if (command.parent_boot_loss != null) protocol.parent_boot_loss_version else if (command.remote_parent_loss) protocol.remote_parent_loss_version else if (command.lost_native_boot != null) protocol.lost_initial_child_version else @as(u16, 0), if (native_initial) ProofPolicy.native_initial_child.version() else @as(u16, 0), if (command.hasHybridChildProof()) GroupFloor.initial_child.version() else @as(u16, 0), fkGenerationProofMinimum(null, command.parent_receipt));
     const minimum = @max(ordinary_minimum, owner_minimum, guarded_minimum, fence_minimum, proof_minimum, receipt_minimum, cancel_minimum, native_begin_minimum, adoption_minimum);
-    if (proof_minimum != 0) try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, proof_minimum);
+    const durable_minimum = if (native_begin_minimum == protocol.native_fk_lifetime_version) @max(proof_minimum, native_begin_minimum) else proof_minimum;
+    if (durable_minimum != 0) try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, durable_minimum);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, minimum);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();

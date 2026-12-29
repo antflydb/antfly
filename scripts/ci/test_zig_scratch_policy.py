@@ -4521,8 +4521,13 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn(
             "if(native_initial)ProofPolicy.native_initial_child.version()", submit
         )
+        self.assertIn(
+            "constdurable_minimum=if(native_begin_minimum==protocol.native_fk_lifetime_version)"
+            "@max(proof_minimum,native_begin_minimum)elseproof_minimum;",
+            submit,
+        )
         self.assertLess(
-            submit.index("ensureDurableDecoderActivation(svc,context,proof_minimum)"),
+            submit.index("ensureDurableDecoderActivation(svc,context,durable_minimum)"),
             submit.index("store.preflightFkInitialCreateCommand("),
         )
         store = (root / "metadata/storage/apply_store.zig").read_text()

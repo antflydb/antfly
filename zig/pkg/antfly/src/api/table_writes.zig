@@ -9639,6 +9639,21 @@ pub const ProvisionedTableWriteSource = struct {
         if (recovery_required and self.backend_runtime != null) self.scheduleDroppedTableRecovery();
     }
 
+    /// The catalog proposal may still commit. Leave its durable intent in
+    /// place, but release this holder so recovery and retries can make progress.
+    /// The ownership callback must return .retiring while the outcome is open.
+    pub fn deferPreparedReplicaRetirements(
+        self: *ProvisionedTableWriteSource,
+        prepared: *const PreparedReplicaRetirements,
+    ) void {
+        const path = prepared.batch_path orelse return; // Empty batch.
+        const journal_lock = self.replicaRetirementJournalLock(path);
+        lockAtomic(journal_lock);
+        const any_active = self.releaseActiveReplicaRetirementIntents(prepared.intents);
+        journal_lock.unlock();
+        if (!any_active) self.scheduleDroppedTableRecovery();
+    }
+
     pub fn completePreparedReplicaRetirements(
         self: *ProvisionedTableWriteSource,
         prepared: *const PreparedReplicaRetirements,
@@ -42004,8 +42019,17 @@ fn consumerTests() type {
             try std.Io.Dir.cwd().access(io_impl.io(), raft_path, .{});
             try std.Io.Dir.cwd().access(io_impl.io(), prepared.batch_path.?, .{});
 
+            // An unknown reply must neither discard the intent nor leave an
+            // active holder suppressing every subsequent recovery pass.
             ownership.state = .retiring;
-            try source.completePreparedReplicaRetirements(&prepared);
+            source.deferPreparedReplicaRetirements(&prepared);
+            try std.testing.expect(try source.recoverReplicaRetirementIntents(alloc));
+            try std.Io.Dir.cwd().access(io_impl.io(), db_path, .{});
+            try std.Io.Dir.cwd().access(io_impl.io(), prepared.batch_path.?, .{});
+            var retry = try source.prepareReplicaRetirements(alloc, &.{.{ .group_id = 7001, .table_name = "docs" }});
+            defer retry.deinit();
+            try std.testing.expect(!retry.batch_created);
+            try source.completePreparedReplicaRetirements(&retry);
             var committed_intent = try loadReplicaRetirementBatch(alloc, io_impl.io(), prepared.batch_path.?);
             defer committed_intent.deinit(alloc);
             try std.testing.expectEqual(ReplicaRetirementIntentPhase.committed, committed_intent.phase);
