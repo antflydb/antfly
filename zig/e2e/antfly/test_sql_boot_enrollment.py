@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 import requests
+from blake3 import blake3
 from conftest import (
     AUTH_BOOTSTRAP_PASSWORD,
     DEFAULT_ANTFLY_BIN,
@@ -39,7 +40,7 @@ from conftest import (
     resolve_binary_path,
     setting_authority_header,
 )
-from helpers import wait_until
+from helpers import ddl_publication_pending, ddl_topology_pending, wait_until
 from test_backup_restore import _quepaxa_backend
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 
@@ -127,23 +128,9 @@ def _sql(server, statement, *, api_url=None, recovery_probe=False):
         }
         # A new reporter can precede catalog publication. Require explicit
         # non-admission before repeating DDL and never replay writes.
-        rejected = (
-            statement.startswith(("CREATE TABLE ", "CREATE UNLOGGED TABLE "))
-            and result.get("code") == "53300"
-            and result.get("retryable") is True
-            and result.get("transaction_status") == "idle"
-            and result.get("ddl_receipt") is None
-            and result.get("catalog_receipt") is None
-            and result.get("mutation_outcome") is None
-            and result.get("message", "").startswith(
-                (
-                    "The relation catalog publication is not ready to authorize "
-                    "this DDL. No schema change was admitted.",
-                    "The metadata cluster is not yet ready for coordinated catalog "
-                    "publication. No schema change was admitted.",
-                )
-            )
-        )
+        rejected = statement.startswith(
+            ("CREATE TABLE ", "CREATE UNLOGGED TABLE ", "ALTER TABLE ", "DROP TABLE ")
+        ) and (ddl_publication_pending(result) or ddl_topology_pending(result))
         if (
             response.status_code == 503
             and (read or rejected)
@@ -169,10 +156,23 @@ def _sql(server, statement, *, api_url=None, recovery_probe=False):
         "catalog_receipt",
         "ddl_receipt",
         "mutation_outcome",
+        "admission_outcome",
+        "transaction_id",
+        "status",
+        "rows",
+        "rows_affected",
         pytest.param(None, id="ambiguous-read-without-receipt"),
     ],
 )
-def test_owner_setup_never_replays_a_ddl_receipt(monkeypatch, field):
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "CREATE UNLOGGED TABLE t (id BIGINT PRIMARY KEY)",
+        "ALTER TABLE t DROP CONSTRAINT fk",
+        "DROP TABLE t",
+    ],
+)
+def test_owner_setup_never_replays_a_ddl_receipt(monkeypatch, field, statement):
     class Server:
         api_url = "http://unused.invalid"
 
@@ -197,7 +197,8 @@ def test_owner_setup_never_replays_a_ddl_receipt(monkeypatch, field):
             else:
                 result["message"] = (
                     "The relation catalog publication is not ready to authorize "
-                    "this DDL. No schema change was admitted."
+                    "this DDL. No schema change was admitted. Wait for catalog publication, "
+                    "then retry the complete DDL."
                 )
                 result[field] = {"recovery_token": "private-token"}
             return result
@@ -211,9 +212,35 @@ def test_owner_setup_never_replays_a_ddl_receipt(monkeypatch, field):
 
     monkeypatch.setattr(requests, "post", send)
     with pytest.raises(AssertionError, match="HTTP 503") as failure:
-        _sql(Server(), "CREATE UNLOGGED TABLE t (id BIGINT PRIMARY KEY)")
+        _sql(Server(), statement)
     assert "private-token" not in str(failure.value)
     assert calls == [1]
+
+
+def test_owner_setup_binds_upgrade_refusal_to_the_exact_idle_diagnostic():
+    message = (
+        "The metadata cluster is not yet ready for coordinated catalog publication. "
+        "No schema change was admitted. Upgrade all metadata voters and learners, "
+        "then retry the complete DDL."
+    )
+    diagnostic = {
+        "message": message,
+        "code": "53300",
+        "retryable": True,
+        "transaction_status": "idle",
+    }
+    assert ddl_topology_pending(diagnostic)
+    for change in (
+        {"message": message + " Outcome unknown."},
+        {"transaction_status": "active"},
+        {"transaction_id": "present"},
+        {"admission_outcome": "pending"},
+        {"mutation_outcome": {}},
+        {"ddl_receipt": {}},
+        {"catalog_receipt": {}},
+        {"retryable": False},
+    ):
+        assert not ddl_topology_pending(diagnostic | change)
 
 
 def _proof(server, incarnation, node, action):
@@ -606,7 +633,21 @@ def _private_fk_checkpoint(server, child_id, phase, *, replicated_parent=False):
     assert image["kind"] == "initialized" and image["version"] == 2
     assert image["binding"]["table_id"] == child_id
     assert image["creation_scope"]["plan_id"] == job["plan"]["id"]
-    assert image["creation_scope"]["plan_digest"] == job["plan_digest"]
+    plan_id = bytes(job["plan"]["id"])
+    plan_digest = bytes(job["plan_digest"])
+    assert len(plan_id) == 16 and len(plan_digest) == 32
+    # Match each authority exactly. The replicated parent's generation
+    # publication signs the sealed plan. A tracked native lifetime uses
+    # initial_child.scopeFor to distinguish that plan from a restore.
+    if replicated_parent:
+        assert not job["plan"].get("track_native_lifetime", False)
+        expected = plan_digest
+    else:
+        assert job["plan"]["track_native_lifetime"]
+        expected = blake3(
+            b"antfly/sql-relation-initial-fk-child/v1\x00" + plan_id + plan_digest
+        ).digest()
+    assert bytes(image["creation_scope"]["plan_digest"]) == expected
     response = requests.get(
         server.api_url + "/tables/raft_child",
         auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
@@ -777,7 +818,9 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
             "parent_id BIGINT, CONSTRAINT fk_raft_parent FOREIGN KEY (parent_id) "
             "REFERENCES raft_image(id))"
         )
-        if creation.startswith("inline"):
+        inline = creation.startswith("inline")
+        if inline:
+            # Initial creation has a recoverable reservation on both images.
             added = _sql(server, inline_sql)
         else:
             _sql(
@@ -785,12 +828,14 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
                 "CREATE UNLOGGED TABLE raft_child (id BIGINT PRIMARY KEY, parent_id BIGINT)",
             )
             if creation.startswith("populated"):
-                inserted = _sql(server, "INSERT INTO raft_child VALUES (1, 7)")
+                inserted = _sql(server, "INSERT INTO raft_child VALUES (7, 7)")
                 assert inserted["rows_affected"] == 1
+            # ALTER can cancel a lost native publication only within one
+            # physical root. Cover that path on empty and populated data.
             added = _sql(
                 server,
                 "ALTER TABLE raft_child ADD CONSTRAINT fk_raft_parent "
-                "FOREIGN KEY (parent_id) REFERENCES raft_image(id)",
+                "FOREIGN KEY (parent_id) REFERENCES raft_child(id)",
             )
 
         def published():
@@ -939,13 +984,21 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
             assert (
                 _sql(server, "INSERT INTO raft_image VALUES (17)")["rows_affected"] == 1
             )
+            if not inline:
+                assert (
+                    _sql(server, "INSERT INTO raft_child VALUES (17, NULL)")[
+                        "rows_affected"
+                    ]
+                    == 1
+                )
             assert (
                 _sql(server, "INSERT INTO raft_child VALUES (2, 17)")["rows_affected"]
                 == 1
             )
+            parent = "raft_image" if inline else "raft_child"
             for stmt in (
                 "INSERT INTO raft_child VALUES (3, 7)",
-                "DELETE FROM raft_image WHERE id = 17",
+                f"DELETE FROM {parent} WHERE id = 17",
             ):
                 rejected = requests.post(
                     server.api_url + "/sql",
@@ -959,7 +1012,12 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
                     server.debug_logs(),
                 )
             assert _sql(server, "SELECT id FROM raft_image")["rows"] == [["17"]]
-            assert _sql(server, "SELECT parent_id FROM raft_child")["rows"] == [["17"]]
+            child_rows = _sql(
+                server, "SELECT id, parent_id FROM raft_child ORDER BY id"
+            )["rows"]
+            assert child_rows == (
+                [["2", "17"]] if inline else [["2", "17"], ["17", None]]
+            )
             if replay:
                 pending = _committed_private_retirement(server.replica_root, prior_job)
                 assert (old_group / "table-db").is_dir()
@@ -1014,12 +1072,16 @@ def test_raft_sql_boot_claim_and_clean_adoption_after_pq_enrollment(
                 response.status_code == 400 and response.json().get("code") == "42P01"
             )
 
+        # Exercise the durable retirement ledger for adopted images. A
+        # standalone FK generation plan cannot settle a lost native DROP.
         for name in ("raft_child", "raft_retire"):
-            dropped = _sql(server, f"DROP TABLE {name}")
+            dropped = _sql(server, f"DROP TABLE {name} CASCADE")
             assert wait_until(lambda name=name: retired(name), timeout_s=35), (
                 dropped,
                 server.debug_logs(),
             )
+        # Removing the child must leave the separately adopted parent live.
+        assert _sql(server, "SELECT id FROM raft_image")["rows"] == [["7"]]
         assert (
             adopted["binding"]["physical_root_incarnation"]
             == original["binding"]["physical_root_incarnation"]
