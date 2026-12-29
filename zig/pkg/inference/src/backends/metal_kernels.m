@@ -52580,6 +52580,85 @@ int antfly_metal_decode_runtime_greedy_quant_linear_scores_device(
     }
 }
 
+// One row through a prepared Q4_0 or Q4_K linear slot with the activation
+// and the multiply by `rhs` in the reduction's epilogue:
+// out = activation(x W^T) * rhs. F32 in and out. Encodes on the active frame
+// (a plan frame's planned encoder) or its own command buffer; -20 for any
+// other slot format.
+int antfly_metal_decode_runtime_quant_linear_activation_rhs_device(
+    antfly_metal_decode_runtime *runtime,
+    void *input_handle,
+    size_t input_offset,
+    size_t linear_slot,
+    size_t in_dim,
+    size_t out_dim,
+    void *rhs_handle,
+    size_t rhs_offset,
+    uint32_t activation_kind,
+    void *output_handle,
+    size_t output_offset
+) {
+    if (runtime == NULL || input_handle == NULL || rhs_handle == NULL || output_handle == NULL) return -1;
+    if (in_dim == 0 || out_dim == 0 || in_dim > UINT32_MAX || out_dim > UINT32_MAX) return -2;
+    if (linear_slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return -3;
+    antfly_metal_quant_linear_slot_view view;
+    uint32_t format = ANTFLY_METAL_QUANT_FORMAT_Q4_0;
+    if (antfly_metal_decode_runtime_require_quant_linear_slot(runtime, format, linear_slot, in_dim, out_dim, &view) != 0) {
+        format = ANTFLY_METAL_QUANT_FORMAT_Q4_K;
+        if (antfly_metal_decode_runtime_require_quant_linear_slot(runtime, format, linear_slot, in_dim, out_dim, &view) != 0) return -20;
+    }
+    id<MTLComputePipelineState> pipeline = format == ANTFLY_METAL_QUANT_FORMAT_Q4_0
+        ? runtime->q4_0_activation_rhs_reduce_pipeline
+        : runtime->q4_k_activation_rhs_reduce_pipeline;
+    if (pipeline == nil) return -20;
+    @autoreleasepool {
+        id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
+        id<MTLBuffer> rhs_buffer = (__bridge id<MTLBuffer>)rhs_handle;
+        id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
+        if (!antfly_metal_buffer_range_valid(input_buffer, input_offset, in_dim * sizeof(float)) ||
+            !antfly_metal_buffer_range_valid(rhs_buffer, rhs_offset, out_dim * sizeof(float)) ||
+            !antfly_metal_buffer_range_valid(output_buffer, output_offset, out_dim * sizeof(float))) return -4;
+        const bool frame_owned = runtime->active_frame_cb == nil;
+        id<MTLCommandBuffer> command_buffer = frame_owned
+            ? antfly_metal_new_command_buffer(runtime->queue, __func__)
+            : runtime->active_frame_cb;
+        if (command_buffer == nil) return -5;
+        const antfly_metal_quant_matmul_descriptor descriptor = {
+            .slot = linear_slot,
+            .format = format,
+            .activation_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+            .input_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+            .output_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+            .epilogue = ANTFLY_METAL_QUANT_MATMUL_EPILOGUE_ACTIVATION_RHS_MUL,
+            .fallback_pipeline = pipeline,
+            .input_buffer = input_buffer,
+            .input_offset = input_offset,
+            .weight_buffer = view.weight_buffer,
+            .weight_offset = view.weight_offset,
+            .rhs_buffer = rhs_buffer,
+            .rhs_offset = rhs_offset,
+            .output_buffer = output_buffer,
+            .output_offset = output_offset,
+            .rows = 1,
+            .in_dim = in_dim,
+            .out_dim = out_dim,
+            .values_per_block = view.values_per_block,
+            .bytes_per_block = view.bytes_per_block,
+            .activation_kind = activation_kind,
+            .failure_code = -6,
+        };
+        int rc = antfly_metal_encode_quant_matmul_descriptor(runtime, command_buffer, &descriptor);
+        if (frame_owned) {
+            if (rc == 0) {
+                antfly_metal_commit(command_buffer);
+                antfly_metal_wait(command_buffer);
+                rc = command_buffer.status == MTLCommandBufferStatusCompleted ? 0 : -7;
+            }
+        }
+        return rc;
+    }
+}
+
 // The lossy Q4_K head nominates eight tokens, then the checkpoint Q6_K head
 // exactly re-scores only those rows. Everything stays in one command encoder:
 // no token-dependent host readback and only ~8 Q6 rows are touched.

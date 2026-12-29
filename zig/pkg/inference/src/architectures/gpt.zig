@@ -8497,13 +8497,13 @@ fn decoderBlockImpl(
     var qk_already_roped = paged_heads != null or projected.prepared_rope;
     var fused_q_rope: ?CT = null;
     var fused_k_rope: ?CT = null;
-    // A Gemma 4 assistant's layers read their keys from the target's donor
-    // layers: only the queries take the fused norm, RoPE and scale. Without
-    // it each layer reshapes its normed queries through the host and scales
-    // them in a call of its own, two segment breaks a layer under a plan.
-    // Planned steps only (`plain_kv`), which read the donor rows and take
-    // no keys.
-    const fuse_queries_only = shares_kv and config.gemma4_mtp_assistant and
+    // A layer that reads its keys from a donor layer (Gemma 4's shared-KV
+    // layers, and an assistant's layers reading the target's) normalizes,
+    // rotates and scales only its queries, in the fused kernel. Without it
+    // each layer normalizes and rotates its queries and a zero key apart and
+    // scales the queries in a call of its own. Planned steps only
+    // (`plain_kv`), which read the donor rows and take no keys.
+    const fuse_queries_only = shares_kv and
         decode_context != null and decode_context.?.plain_kv != null;
     // A row-batched plain-KV step (a speculative verify, even of one row)
     // rotates each row at its own position (`plainKvBatchAttention`); the
