@@ -19,31 +19,32 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import socket
 import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
-from urllib.parse import parse_qs, urlencode, urlsplit, unquote
 from xml.etree import ElementTree as ET
-from pyiceberg.io.pyarrow import PyArrowFileIO, PyArrowFile
 
 import pyarrow as pa
 import pytest
 from pydantic import TypeAdapter
-from pyiceberg.schema import Schema
+from pyiceberg.exceptions import CommitFailedException, ValidationError
+from pyiceberg.io.pyarrow import PyArrowFile, PyArrowFileIO
 from pyiceberg.partitioning import PartitionSpec
+from pyiceberg.schema import Schema
+from pyiceberg.table.metadata import TableMetadataUtil, new_table_metadata
 from pyiceberg.table.sorting import SortOrder
-from pyiceberg.table.metadata import new_table_metadata, TableMetadataUtil
 from pyiceberg.table.update import TableRequirement, TableUpdate, update_table_metadata
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from native_catalog import NativeCatalog
 from lite_state import State
+from native_catalog import NativeCatalog
 
 
 def atomic_authority_operation(method):
@@ -319,7 +320,7 @@ class RestAuthority(BaseHTTPRequestHandler):
                 location.relative_to(self.server.root)
             )
             self.respond(200, self.result())
-        except Exception as error:
+        except (CommitFailedException, ValidationError, ValueError) as error:
             self.respond(
                 409,
                 {
@@ -1190,6 +1191,7 @@ def test_native_catalog_file_commit_read_and_restart(
                         "embeddings": {name: [1, 0]},
                         "indexes": [name],
                         "limit": 10,
+                        "hierarchy": {"group_by": {"level": "source"}},
                     }
                     chunk_requests.append(chunk_query)
                     parents = call(
@@ -1214,12 +1216,29 @@ def test_native_catalog_file_commit_read_and_restart(
                     members = call(
                         "POST",
                         "/tables/hn/query",
-                        dict(chunk_query, hierarchy={}, fields=["text"]),
+                        dict(chunk_query, hierarchy={}, fields=["text", "_id"]),
                     )["responses"][0]
                     assert len(members["hits"]["hits"]) >= 3, members
                     assert all(
-                        hit["_source"]["text"] for hit in members["hits"]["hits"]
+                        hit["_id"].startswith("af1:chunk:") and ":unit:" in hit["_id"]
+                        for hit in members["hits"]["hits"]
                     ), members
+                    assert all(
+                        hit["_source"]["text"] and hit["_source"]["_id"] == hit["_id"]
+                        for hit in members["hits"]["hits"]
+                    ), members
+                    # A source-only page identifies its winning unit even
+                    # when no descendant bodies were requested.
+                    for parent in parents["hits"]["hits"]:
+                        matched = parent["hierarchy"]["matched_artifact"]
+                        assert matched["unit_id"] and any(
+                            member["hierarchy"]["parent_doc_key"] == parent["_id"]
+                            and all(
+                                member["hierarchy"]["artifact"][key] == matched[key]
+                                for key in ("name", "chunk_id", "unit_id")
+                            )
+                            for member in members["hits"]["hits"]
+                        ), parent
                     revisions = {
                         hit["_id"]: (
                             hit["hierarchy"]["artifact"]["revision"],
@@ -1232,6 +1251,41 @@ def test_native_catalog_file_commit_read_and_restart(
                         for pair in revisions.values()
                         for value in pair
                     ), members
+                    # Ranking can discard the candidate bodies. Hydrate the
+                    # selected matches with their own mask and the same
+                    # producer revision as a direct member lookup.
+                    by_id = {
+                        hit["_id"]: hit["_source"] for hit in members["hits"]["hits"]
+                    }
+                    for level, field in (("source", "amount"), ("unit", "text")):
+                        grouped = call(
+                            "POST",
+                            "/tables/hn/query",
+                            dict(
+                                chunk_query,
+                                fields=[field],
+                                hierarchy={
+                                    "group_by": {
+                                        "level": level,
+                                        "matches": {
+                                            "limit": 2,
+                                            "fields": ["text", "_id"],
+                                        },
+                                    }
+                                },
+                            ),
+                        )["responses"][0]
+                        assert len(grouped["hits"]["hits"]) == 2, grouped
+                        for group in grouped["hits"]["hits"]:
+                            matches = group["hierarchy"]["matches"]
+                            assert len(matches) == 2, group
+                            for match in matches:
+                                assert match["_source"] == by_id[match["_id"]], match
+                                artifact = match["hierarchy"]["artifact"]
+                                assert revisions[match["_id"]] == (
+                                    artifact["revision"],
+                                    artifact["derivation_revision"],
+                                ), match
                     if first_chunk_revisions is None:
                         first_chunk_revisions = revisions
                     # Both accepted replacements and archived chunks must use
@@ -1265,13 +1319,59 @@ def test_native_catalog_file_commit_read_and_restart(
                         dict(
                             chunk_query,
                             hierarchy={"group_by": {"level": "unit"}},
-                            fields=["text"],
+                            fields=["text", "_id"],
                         ),
                     )["responses"][0]
                     assert len(units["hits"]["hits"]) == 2, units
                     assert all(
-                        hit["_source"]["text"] for hit in units["hits"]["hits"]
+                        hit["_id"].startswith("af1:asset:") and ":unit:" in hit["_id"]
+                        for hit in units["hits"]["hits"]
                     ), units
+                    assert all(
+                        hit["_source"]["text"] and hit["_source"]["_id"] == hit["_id"]
+                        for hit in units["hits"]["hits"]
+                    ), units
+                    # Check the second page after the native candidate window
+                    # and the archive/WAL merge have both selected their rows.
+                    for full, hierarchy, fields in (
+                        (members, {}, ["text", "_id"]),
+                        (parents, {"group_by": {"level": "source"}}, ["amount"]),
+                        (units, {"group_by": {"level": "unit"}}, ["text", "_id"]),
+                    ):
+                        page = call(
+                            "POST",
+                            "/tables/hn/query",
+                            dict(
+                                chunk_query,
+                                hierarchy=hierarchy,
+                                fields=fields,
+                                offset=1,
+                                limit=1,
+                            ),
+                        )["responses"][0]
+                        assert page["hits"]["hits"] == full["hits"]["hits"][1:2], page
+                    # Both the archive and the pending overlay must project
+                    # the parent independently of the unit's text fields.
+                    projected = call(
+                        "POST",
+                        "/tables/hn/query",
+                        dict(
+                            chunk_query,
+                            hierarchy={
+                                "group_by": {"level": "unit"},
+                                "ancestors": {"source": {"fields": ["amount"]}},
+                            },
+                            fields=["text"],
+                        ),
+                    )["responses"][0]
+                    documents = [
+                        hit["hierarchy"]["ancestors"]["source"]["document"]
+                        for hit in projected["hits"]["hits"]
+                    ]
+                    assert sorted(documents, key=lambda doc: doc["amount"]) == [
+                        {"amount": 1},
+                        {"amount": 3},
+                    ], documents
                 first_members = call(
                     "POST",
                     "/tables/hn/query",
@@ -1450,7 +1550,6 @@ def test_native_catalog_file_commit_read_and_restart(
             TableMetadataUtil.parse_obj(loaded["metadata"])
             # Arrow verifies actual native pages, null levels and Iceberg IDs.
             import pyarrow.parquet as pq
-
             from pyiceberg.manifest import DataFileContent
 
             refreshed = catalog.load_table("hackernews.items")

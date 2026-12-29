@@ -938,7 +938,17 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
     };
     defer result.deinit();
     const search_finished = @import("antfly_platform").time.monotonicNs();
+    if (has_vectors) try owner.hydrateGroupedMatches(a, effective, result.hits);
     if (!owner.typed_delivery) try owner.attachHighlights(a, effective, &result);
+    // Internal member keys are needed through ranking and hydration. Apply
+    // the same public identity boundary as the local DB to the selected page.
+    if (has_vectors) {
+        try shape.externalizeSearchResultArtifactIds(a, &result);
+        for (result.hits) |*hit| {
+            try publishChunkId(result.stored_data_allocator orelse result.alloc, hit);
+            for (hit.chunk_hits) |*match| try publishChunkId(result.alloc, match);
+        }
+    }
     try context.ensureActive();
     // Retain only immutable serving metadata and recent row images. The archive
     // files/indexes remain shared, protected by their durable reader protocols.
@@ -1070,9 +1080,9 @@ const Execution = struct {
     dense_entries: std.StringHashMapUnmanaged(*local.storage_db_catalog_index_manager.IndexManager.DenseIndex) = .empty,
     relocated_ties: std.ArrayList(*RelocatedTie) = .empty,
     runtimes: std.ArrayList(*@import("lake_index_native_runtime_cache.zig").Entry) = .empty,
-    // Small recipe digests captured while hydrating payloads. Never retain a
-    // runtime pin per winning parent merely to produce its revision later.
-    payload_recipes: std.StringHashMapUnmanaged([32]u8) = .empty,
+    // Declarations are immutable for the request lifetime. Cache one
+    // digest per index/run, independent of how many parent rows are ranked.
+    payload_recipes: std.AutoHashMapUnmanaged(*const local.serverless_segment_sidecar_manifest.DeclaredArtifact, [32]u8) = .empty,
     fn bindIndex(self: *Execution, name: []const u8) !void {
         self.index_resolver = try self.source.resolverForIndex(name);
     }
@@ -1539,15 +1549,21 @@ const Execution = struct {
         defer a.free(parent_key);
         return units.rebind(a, member_key, parent_key);
     }
+    fn nativeChunkKey(raw: ?*anyopaque, a: A, ref: types.ArtifactRef) ![]u8 {
+        const base = try nativeSourceKey(raw, a, ref.document_id);
+        defer a.free(base);
+        return @constCast(try @import("lake_enrichment_units.zig").identity(a, base, .{ .ordinal = ref.chunk_id orelse return error.InvalidChunkArtifact, .chunked = true }));
+    }
     fn nativeKey(raw: ?*anyopaque, a: A, member_key: []const u8) ![]u8 {
-        const units = @import("lake_enrichment_units.zig");
         if (local.storage_internal_keys.isChunkArtifactRecordKey(member_key)) {
             var ref = (try local.storage_db_artifact_ids.decodeArtifactRefAlloc(a, member_key)) orelse return error.InvalidChunkArtifact;
             defer ref.deinit(a);
-            const base = try nativeKey(raw, a, ref.document_id);
-            defer a.free(base);
-            return @constCast(try units.identity(a, base, .{ .ordinal = ref.chunk_id orelse return error.InvalidChunkArtifact, .chunked = true }));
+            return nativeChunkKey(raw, a, ref);
         }
+        return nativeSourceKey(raw, a, member_key);
+    }
+    fn nativeSourceKey(raw: ?*anyopaque, a: A, member_key: []const u8) ![]u8 {
+        const units = @import("lake_enrichment_units.zig");
         const key = try units.parent(member_key);
         const self = from(raw);
         if (!local.storage_rowsource_identity.isPublic(key)) return a.dupe(u8, member_key);
@@ -3982,18 +3998,27 @@ const Execution = struct {
         }
     }
     fn searchDense(raw: ?*anyopaque, a: A, req: types.SearchRequest, query: types.DenseKnnQuery) !types.SearchResult {
-        const self = from(raw);
-        if (self.recent_declarations.len == 0) return searchDensePart(raw, a, req, query);
+        return from(raw).searchVector(a, req, query, searchDensePart);
+    }
+    fn searchVector(self: *Execution, a: A, req: types.SearchRequest, query: anytype, comptime part: anytype) !types.SearchResult {
+        if (self.recent_declarations.len == 0) return part(self, a, req, query);
         var leaf = req;
         leaf.offset = 0;
         leaf.limit = std.math.add(u32, req.offset, req.limit) catch return error.QueryCandidateBudgetExceeded;
         var combined: types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
         defer combined.deinit();
-        try self.searchVectorParts(a, leaf, query, searchDensePart, &combined, local.sql_parallel_scheduler.global(), true);
-        return local.api_query.mergeSearchResults(a, req, &.{combined}, req.offset, req.limit);
+        try self.searchVectorParts(a, leaf, query, part, &combined, local.sql_parallel_scheduler.global(), true);
+        var result = try local.api_query.mergeSearchResults(a, req, &.{combined}, req.offset, req.limit);
+        errdefer result.deinit();
+        // A partition needs the complete member key to break score ties.
+        // Carry only that identity through the merge and read the bodies
+        // once for the surviving page, under the original pinned cut.
+        if (req.return_mode == .member or req.return_mode == .chunk)
+            try shape.hydrateDirectMemberPage(req, &result, self.memberLoader(null));
+        return result;
     }
     fn searchDensePart(raw: ?*anyopaque, a: A, req: types.SearchRequest, dense: types.DenseKnnQuery) !types.SearchResult {
-        return search.searchDense(a, from(raw).vectorRequest(req), dense, .{ .ctx = raw, .exact_doc_id_filters = true, .filter_candidate_presence = true, .text_index_entry = noLocal, .dense_index = denseIndex, .lookup_doc_key = lookupDocKey, .resolve_hit_key = densePublicKey, .lookup_vector_id = lookupVectorId, .load_projected_document = requireProjected, .load_projected_documents = loadProjected, .hbc_search = denseSearch, .hbc_search_profiled = denseSearchProfiled, .postprocess = postprocessVector });
+        return search.searchDense(a, from(raw).vectorRequest(req), dense, .{ .ctx = raw, .exact_doc_id_filters = true, .filter_candidate_presence = true, .text_index_entry = noLocal, .dense_index = denseIndex, .lookup_doc_key = lookupDocKey, .resolve_hit_key = densePublicKey, .lookup_vector_id = lookupVectorId, .load_projected_document = requireProjected, .load_projected_documents = loadProjected, .hbc_search = denseSearch, .hbc_search_profiled = denseSearchProfiled, .postprocess = postprocessVector, .hydrate_native_members = hydrateVectorPage });
     }
     fn sparseIndex(raw: ?*anyopaque, name: ?[]const u8) !?*local.storage_db_catalog_index_manager.IndexManager.SparseIndex {
         const self = from(raw);
@@ -4028,6 +4053,100 @@ const Execution = struct {
     fn requireProjected(raw: ?*anyopaque, a: A, req: types.SearchRequest, key: []const u8) ![]u8 {
         return (try loadProjectedOne(raw, a, req, key)) orelse error.StoredDocMissing;
     }
+    /// Chunk ordinals in the native vector index are global to the source.
+    /// Bind the producing unit only for members returned to the caller.
+    fn bindChunkUnit(self: *Execution, a: A, hit: anytype, unit: ?[]const u8) !void {
+        const ref = hit.artifact_ref orelse return error.InvalidChunkArtifact;
+        if (ref.kind != .chunk) return error.InvalidChunkArtifact;
+        const existing = if (hit.stored_data) |bytes| try lakeUnitId(a, bytes) else null;
+        const unit_id = existing orelse if (unit) |known| try a.dupe(u8, known) else try self.unitData(a, hit.id, .unit_id);
+        if (ref.unit_id) |previous| a.free(previous);
+        hit.artifact_ref.?.unit_id = unit_id;
+        const member = try local.storage_db_artifact_ids.internalKeyForArtifactRefAlloc(a, hit.artifact_ref.?);
+        a.free(hit.id);
+        hit.id = member;
+    }
+
+    fn bindMatchedArtifact(self: *Execution, a: A, group: *types.SearchHit) !void {
+        const ref = if (group.artifact_ref) |*ref| ref else return;
+        if (ref.kind != .chunk or ref.unit_id != null or !std.mem.eql(u8, ref.document_id, group.id)) return;
+        // A source hit names its best member even without a matches array.
+        // Reuse that member when it also made the bounded descendant page.
+        for (group.chunk_hits) |*hit| {
+            const member = hit.artifact_ref orelse continue;
+            const id = member.unit_id orelse continue;
+            if (member.kind == .chunk and ref.chunk_id == member.chunk_id and
+                std.mem.eql(u8, ref.name, member.name) and std.mem.eql(u8, ref.document_id, member.document_id))
+            {
+                ref.unit_id = try a.dupe(u8, id);
+                return;
+            }
+        }
+        const scratch = local.sql_memory_budget.reclaimingAllocator(a);
+        const key = try local.storage_db_artifact_ids.internalKeyForArtifactRefAlloc(scratch, ref.*);
+        defer scratch.free(key);
+        ref.unit_id = try self.unitData(a, key, .unit_id);
+    }
+
+    fn memberLoader(self: *Execution, worker_stop: ?*const std.atomic.Value(bool)) shape.DirectMemberLoader {
+        return .{
+            .ctx = self,
+            .worker_stop = worker_stop,
+            .load_stored = loadOne,
+            .load_many_stored = loadMany,
+            .project = project,
+            .artifact_derivation_digest = artifactDerivationDigest,
+        };
+    }
+
+    // Both native engines call this only after selecting the direct page.
+    // For a grouped query the same hook enables paging in the shaper,
+    // before it loads any unit or source fields.
+    fn hydrateVectorPage(raw: ?*anyopaque, req: types.SearchRequest, result: *types.SearchResult, worker_stop: ?*const std.atomic.Value(bool)) !void {
+        const self = from(raw);
+        for (result.hits) |*hit| {
+            if (!local.storage_internal_keys.isChunkArtifactRecordKey(hit.id)) continue;
+            try self.bindChunkUnit(result.alloc, hit, null);
+        }
+        // searchVector completes cross-partition pages after merging.
+        if (self.recent_declarations.len == 0)
+            try shape.hydrateDirectMemberPage(req, result, self.memberLoader(worker_stop));
+    }
+
+    fn hydrateGroupedMatches(self: *Execution, a: A, req: types.SearchRequest, groups: []types.SearchHit) !void {
+        const source = req.return_mode == .parent or req.return_mode == .parent_with_chunks;
+        if (!source and !req.hierarchy_grouped_matches) return;
+        var child = types.canonicalGroupedMatchDescendantRequest(req, &.{});
+        child.defer_stored_projection = false;
+        child.include_stored = child.include_all_fields or child.fields.len != 0;
+        const loader = self.memberLoader(null);
+        // Ranking already selected the children. Gather just their pointers,
+        // allowing the normal member loader to share ancestor reads without
+        // rerunning vector search for each group.
+        var window: [shape.member_batch_size]*types.ChunkHit = undefined;
+        var count: usize = 0;
+        for (groups) |*group| {
+            try self.context.ensureActive();
+            const unit = if (req.hierarchy_group_level == .unit and group.artifact_ref != null) group.artifact_ref.?.unit_id else null;
+            for (group.chunk_hits) |*hit| {
+                if (!local.storage_internal_keys.isChunkArtifactRecordKey(hit.id)) continue;
+                try self.bindChunkUnit(a, hit, unit);
+                if (!req.hierarchy_grouped_matches) continue;
+                // Component projections belong to the parent request. Only
+                // the independent match mask may reach the public child.
+                if (hit.stored_data) |value| a.free(value);
+                hit.stored_data = null;
+                window[count] = hit;
+                count += 1;
+                if (count == window.len) {
+                    try shape.hydrateGroupedMemberBatch(child, a, &window, loader);
+                    count = 0;
+                }
+            }
+            if (source) try self.bindMatchedArtifact(a, group);
+        }
+        if (count != 0) try shape.hydrateGroupedMemberBatch(child, a, window[0..count], loader);
+    }
     fn postprocessVector(raw: ?*anyopaque, a: A, req: types.SearchRequest, result: types.SearchResult, known_chunk_backed: bool) !types.SearchResult {
         var owned = result;
         var transferred = false;
@@ -4036,38 +4155,23 @@ const Execution = struct {
         for (owned.hits) |*hit| {
             if (!local.storage_internal_keys.isChunkArtifactRecordKey(hit.id)) continue;
             chunk_backed = true;
-            var ref = (try local.storage_db_artifact_ids.decodeArtifactRefAlloc(a, hit.id)) orelse return error.InvalidChunkArtifact;
-            errdefer ref.deinit(a);
-            const payload = try from(raw).unitPayload(a, hit.id);
-            defer a.free(payload);
-            var metadata = try std.json.parseFromSlice(std.json.Value, a, payload, .{});
-            defer metadata.deinit();
-            const unit_id = metadata.value.object.get("_parent_unit_id").?.string;
-            // Native chunk refs carry a unit_id directly. A source ref is
-            // reserved for embeddings and would make the chunk ref invalid.
-            if (ref.unit_id) |previous| a.free(previous);
-            ref.unit_id = null;
-            ref.unit_id = try a.dupe(u8, unit_id);
+            const ref = (try local.storage_db_artifact_ids.decodeArtifactRefAlloc(a, hit.id)) orelse return error.InvalidChunkArtifact;
             if (hit.artifact_ref) |*previous| previous.deinit(a);
             hit.artifact_ref = ref;
+            // Legacy indexes that do not advertise members never invoke
+            // the native page callback. Keep their inline binding path.
+            if (!known_chunk_backed and (req.return_mode == .member or req.return_mode == .chunk))
+                try from(raw).bindChunkUnit(a, hit, null);
         }
         // The shape function takes ownership, including its error paths.
         transferred = true;
-        return shape.postprocessVectorSearchResult(a, req, owned, chunk_backed, .{ .ctx = raw, .is_visible = visible, .resolve_parent_id = parent, .load_parent_stored = parentStored, .load_stored = loadOne, .load_many_stored = loadMany, .artifact_derivation_digest = artifactDerivationDigest, .load_projected_stored = loadProjectedOne, .load_many_projected_stored = loadProjected });
+        return shape.postprocessVectorSearchResult(a, req, owned, chunk_backed, .{ .ctx = raw, .is_visible = visible, .resolve_parent_id = parent, .resolve_unit_identity = unitIdentity, .load_parent_stored = parentStored, .load_many_parent_stored = parentsStored, .load_stored = loadOne, .load_many_stored = loadMany, .artifact_derivation_digest = artifactDerivationDigest, .load_projected_stored = loadProjectedOne, .load_many_projected_stored = loadProjected });
     }
     fn searchSparse(raw: ?*anyopaque, a: A, req: types.SearchRequest, query: types.SparseKnnQuery) !types.SearchResult {
-        const self = from(raw);
-        if (self.recent_declarations.len == 0) return searchSparsePart(raw, a, req, query);
-        var leaf = req;
-        leaf.offset = 0;
-        leaf.limit = std.math.add(u32, req.offset, req.limit) catch return error.QueryCandidateBudgetExceeded;
-        var combined: types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
-        defer combined.deinit();
-        try self.searchVectorParts(a, leaf, query, searchSparsePart, &combined, local.sql_parallel_scheduler.global(), true);
-        return local.api_query.mergeSearchResults(a, req, &.{combined}, req.offset, req.limit);
+        return from(raw).searchVector(a, req, query, searchSparsePart);
     }
     fn searchSparsePart(raw: ?*anyopaque, a: A, req: types.SearchRequest, sparse: types.SparseKnnQuery) !types.SearchResult {
-        return search.searchSparse(a, from(raw).vectorRequest(req), sparse, .{ .score_spill = .{ .io = from(raw).context.io.?, .directory = "/tmp" }, .ctx = raw, .exact_doc_id_filters = true, .project_key = publicKey, .native_key = nativeKey, .filter_candidate_presence = true, .text_index_entry = noLocal, .sparse_index = sparseIndex, .load_projected_document = requireProjected, .load_projected_documents = loadProjected, .postprocess = postprocessVector });
+        return search.searchSparse(a, from(raw).vectorRequest(req), sparse, .{ .score_spill = .{ .io = from(raw).context.io.?, .directory = "/tmp" }, .ctx = raw, .exact_doc_id_filters = true, .project_key = publicKey, .native_key = nativeKey, .filter_candidate_presence = true, .text_index_entry = noLocal, .sparse_index = sparseIndex, .load_projected_document = requireProjected, .load_projected_documents = loadProjected, .postprocess = postprocessVector, .hydrate_native_members = hydrateVectorPage });
     }
     fn cloneSet(_: ?*anyopaque, a: A, set: local.storage_db_query_graph_exec.NamedResultSet, stored: bool) !types.SearchResult {
         return local.storage_db_query_graph_exec.cloneNamedSetAsResult(a, set, stored);
@@ -4081,19 +4185,31 @@ const Execution = struct {
         return values[0];
     }
     fn attachGraph(_: ?*anyopaque, _: A, _: types.SearchRequest, _: *types.SearchResult, _: []const local.storage_db_query_graph_exec.NamedResultSet) !void {}
-    const PayloadRuntime = struct { entry: *@import("lake_index_native_runtime_cache.zig").Entry, owned: bool };
-    fn payloadRuntime(self: *Execution, name: []const u8, public_parent: []const u8) !PayloadRuntime {
-        try self.context.ensureActive();
+    const PayloadBinding = struct {
+        declaration: *const local.serverless_segment_sidecar_manifest.DeclaredArtifact,
+        recent: bool,
+        run: ?*const @import("lake_recent_vectors.zig").Run,
+    };
+    fn payloadBinding(self: *Execution, name: []const u8, public_parent: []const u8) !PayloadBinding {
         const recent = if (self.overlay) |overlay| overlay.row(public_parent) != null else false;
-        const run: ?@import("lake_recent_vectors.zig").Run = if (recent and self.recent_runs.len != 0) find_run: for (self.recent_runs) |candidate| {
+        const run: ?*const @import("lake_recent_vectors.zig").Run = if (recent and self.recent_runs.len != 0) find_run: for (self.recent_runs) |*candidate| {
             if (std.mem.startsWith(u8, public_parent, "wal1:") and public_parent.len > 5 and candidate.prefix == public_parent[5]) {
                 for (candidate.declarations) |declaration| if (std.mem.eql(u8, declaration.name, name)) break :find_run candidate;
             }
         } else return error.InvalidChunkArtifact else null;
         const declarations = if (run) |value| value.declarations else if (recent) self.recent_declarations else self.declarations;
-        const declaration = for (declarations) |candidate| {
-            if (std.mem.eql(u8, candidate.name, name) and (candidate.artifact.kind == .vector_segment or candidate.artifact.kind == .sparse_segment)) break candidate;
-        } else return error.InvalidChunkArtifact;
+        for (declarations) |*candidate| {
+            if (std.mem.eql(u8, candidate.name, name) and (candidate.artifact.kind == .vector_segment or candidate.artifact.kind == .sparse_segment))
+                return .{ .declaration = candidate, .recent = recent, .run = run };
+        }
+        return error.InvalidChunkArtifact;
+    }
+    const PayloadRuntime = struct { entry: *@import("lake_index_native_runtime_cache.zig").Entry, owned: bool };
+    fn payloadRuntime(self: *Execution, binding: PayloadBinding) !PayloadRuntime {
+        try self.context.ensureActive();
+        const declaration = binding.declaration.*;
+        const recent = binding.recent;
+        const run = binding.run;
         const dense_entries = if (recent) &self.recent_dense_entries else &self.dense_entries;
         const sparse_entries = if (recent) &self.recent_sparse_entries else &self.sparse_entries;
         const key = if (recent) declaration.artifact.artifact_id else declaration.name;
@@ -4117,13 +4233,39 @@ const Execution = struct {
         if (ref.kind != .chunk or !std.mem.endsWith(u8, ref.name, suffix)) return error.InvalidChunkArtifact;
         const self = from(raw);
         const index_name = ref.name[0 .. ref.name.len - suffix.len];
-        const key = try payloadRecipeKey(a, index_name, ref.document_id);
-        defer a.free(key);
-        const recipe = self.payload_recipes.get(key) orelse return error.InvalidChunkArtifact;
+        const binding = try self.payloadBinding(index_name, ref.document_id);
+        const recipe = self.payload_recipes.get(binding.declaration) orelse return error.InvalidChunkArtifact;
         return try lakeArtifactDerivationDigest(a, recipe, payload);
     }
     fn unitPayload(self: *Execution, a: A, key: []const u8) ![]u8 {
+        return self.unitData(a, key, .payload);
+    }
+    fn unitIdentity(raw: ?*anyopaque, a: A, key: []const u8) !shape.ChunkUnitIdentity {
+        return from(raw).unitData(a, key, .identity);
+    }
+    const UnitRead = enum { payload, unit_id, identity };
+    fn UnitValue(comptime mode: UnitRead) type {
+        return if (mode == .identity) shape.ChunkUnitIdentity else []u8;
+    }
+    // Both backends lend the record only until the transaction closes.
+    // Decode just the markers for identity reads and own the returned bytes.
+    fn readUnitMarkers(comptime mode: UnitRead, output: A, bytes: []const u8, public_parent: []const u8, entry_name: []const u8) !UnitValue(mode) {
+        if (mode == .unit_id) return (try lakeUnitId(output, bytes)) orelse error.InvalidChunkArtifact;
+        var arena = std.heap.ArenaAllocator.init(local.sql_memory_budget.reclaimingAllocator(output));
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const markers = try shape.chunkMarkers(scratch, bytes, &.{ "_parent_unit_id", "_artifact_unit_fingerprint" }, .reject);
+        const id = markers[0] orelse return error.InvalidChunkArtifact;
+        if (id.len == 0) return error.InvalidChunkArtifact;
+        if (markers[1]) |fp| if (fp.len == 0) return error.InvalidChunkArtifact;
+        const source = try std.fmt.allocPrint(scratch, "{s}_sources", .{entry_name});
+        const unit_key = try local.storage_internal_keys.documentUnitArtifactKeyAlloc(output, public_parent, source, id);
+        errdefer output.free(unit_key);
+        return .{ .key = unit_key, .fingerprint = if (markers[1]) |fp| try output.dupe(u8, fp) else null };
+    }
+    fn unitData(self: *Execution, output: A, key: []const u8, comptime mode: UnitRead) !UnitValue(mode) {
         try self.context.ensureActive();
+        const a = local.sql_memory_budget.reclaimingAllocator(output);
         const unit_key = local.storage_internal_keys.isDocumentUnitArtifactRecordKey(key);
         const chunk_key = local.storage_internal_keys.isChunkArtifactRecordKey(key);
         var artifact_ref = if (unit_key or chunk_key) (try local.storage_db_artifact_ids.decodeArtifactRefAlloc(a, key)) orelse return error.InvalidChunkArtifact else null;
@@ -4134,49 +4276,53 @@ const Execution = struct {
             if (!std.mem.endsWith(u8, ref.name, suffix)) return error.InvalidChunkArtifact;
             break :named ref.name[0 .. ref.name.len - suffix.len];
         } else if (self.unit_runtime) |runtime| if (runtime.dense_entry) |entry| entry.config.name else runtime.sparse_entry.?.config.name else return error.InvalidChunkArtifact;
-        const selected = try self.payloadRuntime(index_name, public_parent);
+        const binding = try self.payloadBinding(index_name, public_parent);
+        const selected = try self.payloadRuntime(binding);
         defer if (selected.owned) selected.entry.release();
         const runtime = selected.entry;
-        // Capture the recipe under this exact public parent/index while its
-        // authenticated runtime is pinned. Revision hydration reuses these
-        // 32 bytes instead of reopening remote runtimes for every member.
-        if (!unit_key) {
-            const recipe_key = try payloadRecipeKey(a, index_name, public_parent);
-            defer a.free(recipe_key);
-            if (!self.payload_recipes.contains(recipe_key)) {
-                const recipe = if (runtime.dense_metadata) |metadata| metadata.value.recipe else if (runtime.sparse_metadata) |metadata| metadata.value.recipe else return error.InvalidChunkArtifact;
-                try self.payload_recipes.put(self.arena, try self.arena.dupe(u8, recipe_key), recipe);
-            }
+        // Capture the authenticated recipe while its runtime is pinned.
+        // Revision hydration can then reuse it without retaining a pin or
+        // reopening the remote run for each member.
+        if (!unit_key and mode == .payload and !self.payload_recipes.contains(binding.declaration)) {
+            const recipe = if (runtime.dense_metadata) |metadata| metadata.value.recipe else if (runtime.sparse_metadata) |metadata| metadata.value.recipe else return error.InvalidChunkArtifact;
+            try self.payload_recipes.put(self.arena, binding.declaration, recipe);
         }
-        const entry_name = if (runtime.dense_entry) |entry| entry.config.name else runtime.sparse_entry.?.config.name;
-        const source_name = try std.fmt.allocPrint(a, "{s}_sources", .{entry_name});
-        defer a.free(source_name);
         const native = if (unit_key) source_key: {
             const ref = artifact_ref.?;
             const base = try nativeKey(self, a, ref.document_id);
             defer a.free(base);
             break :source_key try @import("lake_enrichment_units.zig").sourceKey(a, base, try std.fmt.parseUnsigned(u32, ref.unit_id orelse return error.InvalidChunkArtifact, 10));
-        } else try nativeKey(self, a, key);
+        } else if (chunk_key) try nativeChunkKey(self, a, artifact_ref.?) else try nativeKey(self, a, key);
         defer a.free(native);
+        const entry_name = if (runtime.dense_entry) |entry| entry.config.name else runtime.sparse_entry.?.config.name;
         const bytes = if (runtime.vectors) |vectors| dense_payload: {
             var txn = try vectors.beginRead();
             defer txn.abort();
-            break :dense_payload try a.dupe(u8, try txn.get(.{ .name = "lake_units" }, native));
+            const bytes = try txn.get(.{ .name = "lake_units" }, native);
+            if (mode != .payload) return readUnitMarkers(mode, output, bytes, public_parent, entry_name);
+            break :dense_payload try a.dupe(u8, bytes);
         } else sparse_payload: {
             var txn = try runtime.sparse_entry.?.index.beginReadTxn();
             defer txn.abort();
             const record_key = try std.fmt.allocPrint(a, "lake-unit:{s}", .{native});
             defer a.free(record_key);
-            break :sparse_payload try a.dupe(u8, try txn.get(record_key));
+            const bytes = try txn.get(record_key);
+            if (mode != .payload) return readUnitMarkers(mode, output, bytes, public_parent, entry_name);
+            break :sparse_payload try a.dupe(u8, bytes);
         };
         defer a.free(bytes);
+        const source_name = try std.fmt.allocPrint(a, "{s}_sources", .{entry_name});
+        defer a.free(source_name);
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const pa = arena.allocator();
         var value = try std.json.parseFromSliceLeaky(std.json.Value, pa, bytes, .{});
+        if (value != .object) return error.InvalidChunkArtifact;
         try value.object.put(pa, "_parent_doc_key", .{ .string = public_parent });
         if (!unit_key) {
-            const unit_id = value.object.get("_parent_unit_id").?.string;
+            const unit = value.object.get("_parent_unit_id") orelse return error.InvalidChunkArtifact;
+            if (unit != .string or unit.string.len == 0) return error.InvalidChunkArtifact;
+            const unit_id = unit.string;
             try value.object.put(pa, "_parent_unit_key", .{ .string = try local.storage_internal_keys.documentUnitArtifactKeyAlloc(pa, public_parent, source_name, unit_id) });
         }
         const field_name = if (runtime.dense_entry) |entry| entry.field_name else runtime.sparse_entry.?.field_name;
@@ -4184,9 +4330,12 @@ const Execution = struct {
         try value.object.put(pa, "_source_field", .{ .string = field_name });
         if (artifact_ref) |ref| try value.object.put(pa, "_artifact_name", .{ .string = ref.name });
         try value.object.put(pa, "_source_artifact_name", .{ .string = source_name });
-        try value.object.put(pa, "_id", .{ .string = key });
+        // Unit documents can also be delivered independently as ancestors.
+        // Chunk revisions still hash their original physical representation.
+        const id = if (unit_key) try local.storage_db_artifact_ids.artifactPublicIdAlloc(pa, artifact_ref.?) else key;
+        try value.object.put(pa, "_id", .{ .string = id });
         try value.object.put(pa, "_type", .{ .string = if (unit_key) "unit" else "chunk" });
-        return std.json.Stringify.valueAlloc(a, value, .{});
+        return std.json.Stringify.valueAlloc(output, value, .{});
     }
     fn loadOne(raw: ?*anyopaque, a: A, key: []const u8) !?[]u8 {
         const result = try loadMany(raw, a, &.{key});
@@ -4502,7 +4651,11 @@ const Execution = struct {
     fn loadProjected(raw: ?*anyopaque, a: A, req: types.SearchRequest, keys: []const []const u8) ![]?[]u8 {
         const self = from(raw);
         const fields = if (requiresEncodedSource(req)) null else self.hydration_fields;
+        return loadProjectedFields(raw, a, req, keys, fields);
+    }
+    fn loadProjectedFields(raw: ?*anyopaque, a: A, req: types.SearchRequest, keys: []const []const u8, fields: ?[]const []const u8) ![]?[]u8 {
         const result = try loadManySelected(raw, a, keys, fields);
+        if (req.defer_stored_projection or !local.storage_db_query_projection.shouldProjectSearchStored(req)) return result;
         errdefer {
             for (result) |bytes| if (bytes) |value| a.free(value);
             a.free(result);
@@ -4535,31 +4688,70 @@ const Execution = struct {
         }
         return a.dupe(u8, try @import("lake_enrichment_units.zig").parent(hit.id));
     }
-    fn parentStored(raw: ?*anyopaque, a: A, _: types.SearchRequest, key: []const u8) !?[]u8 {
-        return loadOne(raw, a, key);
+    fn parentStored(raw: ?*anyopaque, a: A, req: types.SearchRequest, key: []const u8) !?[]u8 {
+        const rows = try parentsStored(raw, a, req, &.{key});
+        defer a.free(rows);
+        return rows[0];
+    }
+    fn parentsStored(raw: ?*anyopaque, a: A, req: types.SearchRequest, keys: []const []const u8) ![]?[]u8 {
+        // Residual filters and deferred ranking require complete parent rows.
+        // A source ancestor has its own final mask, independent of the fields
+        // used to retrieve the unit. Select its columns once per read window.
+        if (req.defer_stored_projection or !local.storage_db_query_projection.shouldProjectSearchStored(req))
+            return loadMany(raw, a, keys);
+        var arena = std.heap.ArenaAllocator.init(local.sql_memory_budget.reclaimingAllocator(a));
+        defer arena.deinit();
+        const columns = try projectionColumns(arena.allocator(), from(raw).table, .{
+            .include_stored = true,
+            .fields = req.fields,
+            .include_all_fields = req.include_all_fields,
+        });
+        return loadProjectedFields(raw, a, req, keys, columns);
     }
     fn postprocess(raw: ?*anyopaque, a: A, req: types.SearchRequest, result: types.SearchResult, _: bool) !types.SearchResult {
-        return shape.postprocessTextSearchResult(a, req, result, false, .{ .ctx = raw, .is_visible = visible, .resolve_parent_id = parent, .load_parent_stored = parentStored, .load_stored = loadOne, .load_many_stored = loadMany, .artifact_derivation_digest = artifactDerivationDigest, .load_projected_stored = loadProjectedOne, .load_many_projected_stored = loadProjected });
+        return shape.postprocessTextSearchResult(a, req, result, false, .{ .ctx = raw, .is_visible = visible, .resolve_parent_id = parent, .load_parent_stored = parentStored, .load_many_parent_stored = parentsStored, .load_stored = loadOne, .load_many_stored = loadMany, .artifact_derivation_digest = artifactDerivationDigest, .load_projected_stored = loadProjectedOne, .load_many_projected_stored = loadProjected });
     }
 };
 
-fn payloadRecipeKey(a: A, name: []const u8, parent_id: []const u8) ![]u8 {
-    return std.fmt.allocPrint(a, "{d}:{s}{s}", .{ parent_id.len, parent_id, name });
+// Lake chunk bodies carry a virtual _id. After hashing, publish the same
+// ID as the hit without reserializing any of the other projected values.
+// The provider and projector have already validated this JSON.
+fn publishChunkId(a: A, hit: anytype) !void {
+    const ref = hit.artifact_ref orelse return;
+    if (ref.kind != .chunk or !local.storage_db_artifact_ids.isPublicArtifactId(hit.id)) return;
+    const raw = hit.stored_data orelse return;
+    if (std.mem.indexOf(u8, raw, "\"_id\"") == null) return;
+    const json = @import("antfly-json");
+    var spans: [1]?[]const u8 = undefined;
+    try json.objectFieldsFromValidated(local.sql_memory_budget.reclaimingAllocator(a), raw, &.{"_id"}, &spans);
+    const old = spans[0] orelse return;
+    const start = @intFromPtr(old.ptr) - @intFromPtr(raw.ptr);
+    const body = try std.fmt.allocPrint(a, "{s}{f}{s}", .{ raw[0..start], std.json.fmt(hit.id, .{}), raw[start + old.len ..] });
+    a.free(raw);
+    hit.stored_data = body;
 }
 
-/// Immutable producer recipe plus the actual materialized source-unit input.
+fn lakeUnitId(a: A, payload: []const u8) !?[]u8 {
+    var arena = std.heap.ArenaAllocator.init(local.sql_memory_budget.reclaimingAllocator(a));
+    defer arena.deinit();
+    const fields = try shape.chunkMarkers(arena.allocator(), payload, &.{"_parent_unit_id"}, .reject);
+    const id = fields[0] orelse return null;
+    if (id.len == 0) return error.InvalidChunkArtifact;
+    return try a.dupe(u8, id);
+}
+
 /// Do not include a publication/WAL generation: unrelated writes or storage
 /// compaction must not change an unchanged member's derivation revision.
 fn lakeArtifactDerivationDigest(a: A, recipe: [32]u8, payload: []const u8) ![32]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, payload, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidChunkArtifact;
-    const fingerprint = parsed.value.object.get("_artifact_unit_fingerprint") orelse return error.InvalidChunkArtifact;
-    if (fingerprint != .string or fingerprint.string.len != 64) return error.InvalidChunkArtifact;
+    var arena = std.heap.ArenaAllocator.init(local.sql_memory_budget.reclaimingAllocator(a));
+    defer arena.deinit();
+    const fields = try shape.chunkMarkers(arena.allocator(), payload, &.{"_artifact_unit_fingerprint"}, .reject);
+    const fingerprint = fields[0] orelse return error.InvalidChunkArtifact;
+    if (fingerprint.len != 64) return error.InvalidChunkArtifact;
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update("antfly-lake-artifact-derivation-v1");
     hash.update(&recipe);
-    hash.update(fingerprint.string);
+    hash.update(fingerprint);
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     return digest;
@@ -5899,16 +6091,29 @@ test "external lake bounded WAL unit hydration chooses exact recent partition" {
     const second_id = "wal1:daaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const first_source = try @import("lake_enrichment_units.zig").sourceKey(sa, first_id, 0);
     const second_source = try @import("lake_enrichment_units.zig").sourceKey(sa, second_id, 0);
+    const units = @import("lake_enrichment_units.zig");
+    const chunk = "{\"_parent_unit_id\":\"0\",\"text\":\"passage\",\"_artifact_unit_fingerprint\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"}";
+    const sibling_id = "wal1:7bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    var large: std.ArrayList(u8) = .empty;
+    try large.appendSlice(sa, chunk[0 .. chunk.len - 1]);
+    try large.appendSlice(sa, ",\"parts\":[");
+    for (0..2048) |_| try large.appendSlice(sa, "[0,1,2,3],");
+    try large.appendSlice(sa, "null]}");
+
     {
         var write = try first_backend.beginWrite();
         defer write.abort();
         try write.put(.{ .name = "lake_units" }, first_source, "{\"text\":\"first\"}");
+        try write.put(.{ .name = "lake_units" }, try units.identity(sa, first_id, .{ .ordinal = 0, .chunked = true }), chunk);
+        try write.put(.{ .name = "lake_units" }, try units.identity(sa, first_id, .{ .ordinal = 1, .chunked = true }), large.items);
+        try write.put(.{ .name = "lake_units" }, try units.identity(sa, sibling_id, .{ .ordinal = 0, .chunked = true }), chunk);
         try write.commit();
     }
     {
         var write = try second_backend.beginWrite();
         defer write.abort();
         try write.put(.{ .name = "lake_units" }, second_source, "{\"text\":\"second\"}");
+        try write.put(.{ .name = "lake_units" }, try units.identity(sa, second_id, .{ .ordinal = 0, .chunked = true }), chunk);
         try write.commit();
     }
     var first_dense: Manager.DenseIndex = undefined;
@@ -5925,9 +6130,16 @@ test "external lake bounded WAL unit hydration chooses exact recent partition" {
     second_runtime.dense_entry = &second_dense;
     second_runtime.sparse_entry = null;
     second_runtime.vectors = &second_backend;
+    var first_root: @import("lake_index_native_dense.zig").Root = undefined;
+    first_root.recipe = @splat(1);
+    var second_root: @import("lake_index_native_dense.zig").Root = undefined;
+    second_root.recipe = @splat(2);
+    first_runtime.dense_metadata = .{ .value = &first_root, .lease = undefined };
+    second_runtime.dense_metadata = .{ .value = &second_root, .lease = undefined };
     var overlay: overlay_api.Overlay = .{ .pending = .{ .lsn = 2, .key_fields = &.{"id"} }, .key_filter = "" };
     try overlay.rows.put(sa, first_id, .{ .object = .empty });
     try overlay.rows.put(sa, second_id, .{ .object = .empty });
+    try overlay.rows.put(sa, sibling_id, .{ .object = .empty });
     const scope: @import("../serverless/artifacts/store.zig").UploadScope = .{ .domain = @splat(1), .attempt = @splat(2) };
     const first_artifact = try scope.artifactId(&(@as([64]u8, @splat('a'))));
     const second_artifact = try scope.artifactId(&(@as([64]u8, @splat('b'))));
@@ -5949,6 +6161,7 @@ test "external lake bounded WAL unit hydration chooses exact recent partition" {
     execution.recent_run = null;
     execution.recent_runs = &runs;
     execution.unit_runtime = &first_runtime;
+    execution.payload_recipes = .empty;
     execution.recent_dense_entries = .empty;
     execution.recent_sparse_entries = .empty;
     execution.runtimes = .empty;
@@ -5962,6 +6175,95 @@ test "external lake bounded WAL unit hydration chooses exact recent partition" {
     const two = try execution.unitPayload(a, second_key);
     defer a.free(two);
     try std.testing.expect(std.mem.indexOf(u8, two, "second") != null);
+
+    // One recipe per immutable declaration, even when the winning parents
+    // interleave across runs with the same public index name.
+    var digests: [3][32]u8 = undefined;
+    for ([_][]const u8{ first_id, second_id, sibling_id }, &digests) |id, *digest| {
+        const key = try local.storage_internal_keys.documentUnitChunkArtifactKeyAlloc(sa, id, "vectors_chunks", "0", 0);
+        const ref = (try local.storage_db_artifact_ids.decodeArtifactRefAlloc(sa, key)).?;
+        const bytes = try execution.unitPayload(a, key);
+        defer a.free(bytes);
+        digest.* = (try Execution.artifactDerivationDigest(&execution, a, ref, bytes)).?;
+    }
+    try std.testing.expectEqualSlices(u8, &digests[0], &digests[2]);
+    try std.testing.expect(!std.mem.eql(u8, &digests[0], &digests[1]));
+    try std.testing.expectEqual(2, execution.payload_recipes.count());
+
+    // Unit grouping needs only the identity, even for a chunk with many
+    // coordinate tuples. The public parent key must survive the read lease.
+    var server: server_api.ApiHttpServer = undefined;
+    server.lake_query_metrics = .{};
+    execution.server = &server;
+    execution.hydration_ns = 0;
+    var budget: local.sql_memory_budget = .{ .backing = a, .limit = 64 * 1024 };
+    for ([_]bool{ true, false }) |by_unit| {
+        const bounded = budget.allocator();
+        const hits = try bounded.alloc(types.SearchHit, 1);
+        hits[0] = .{ .id = local.storage_internal_keys.chunkArtifactKeyAlloc(bounded, first_id, "vectors_chunks", 1) catch |err| {
+            bounded.free(hits);
+            return err;
+        } };
+        const req: types.SearchRequest = .{
+            .return_mode = if (by_unit) .unit else .parent,
+            .hierarchy_group_level = if (by_unit) .unit else .source,
+            .include_stored = false,
+            .limit = 1,
+        };
+        var grouped = try Execution.postprocessVector(&execution, bounded, req, .{ .alloc = bounded, .hits = hits, .total_hits = 1 }, true);
+        defer grouped.deinit();
+        // Even a parent-only group must identify which unit matched.
+        try execution.hydrateGroupedMatches(bounded, req, grouped.hits);
+        try std.testing.expectEqual(1, grouped.hits.len);
+        try std.testing.expectEqualStrings(if (by_unit) first_key else first_id, grouped.hits[0].id);
+        try std.testing.expectEqualStrings("0", grouped.hits[0].artifact_ref.?.unit_id orelse return error.MissingUnit);
+        try std.testing.expect(grouped.hits[0].stored_data == null);
+    }
+    // Page through an identity-only candidate window. The skipped member
+    // deliberately has no payload, so even an early marker read will fail.
+    {
+        const bounded = budget.allocator();
+        const hits = init: {
+            const items = try bounded.alloc(types.SearchHit, 2);
+            var ready: usize = 0;
+            errdefer {
+                for (items[0..ready]) |*hit| hit.deinit(bounded);
+                bounded.free(items);
+            }
+            for (items, [_]u32{ 42, 0 }) |*hit, ordinal| {
+                hit.* = .{
+                    .id = try local.storage_internal_keys.chunkArtifactKeyAlloc(bounded, first_id, "vectors_chunks", ordinal),
+                    .score = @floatFromInt(ordinal + 1),
+                };
+                ready += 1;
+            }
+            break :init items;
+        };
+        const candidates: types.SearchRequest = .{ .return_mode = .member, .include_stored = false, .limit = 2 };
+        var ranked = try Execution.postprocessVector(&execution, bounded, candidates, .{ .alloc = bounded, .hits = hits, .total_hits = 2 }, true);
+        defer ranked.deinit();
+        try std.testing.expectEqual(2, ranked.hits.len);
+        for (ranked.hits) |hit| try std.testing.expect(hit.artifact_ref.?.unit_id == null);
+        const page: types.SearchRequest = .{
+            .dense = .{ .vector = &.{ 1, 0 }, .k = 2 },
+            .return_mode = .member,
+            .include_stored = true,
+            .include_all_fields = false,
+            .fields = &.{"text"},
+            .offset = 1,
+            .limit = 1,
+        };
+        var selected = try local.api_query.mergeSearchResults(bounded, page, &.{ranked}, page.offset, page.limit);
+        defer selected.deinit();
+        execution.recent_declarations = &.{};
+        try Execution.hydrateVectorPage(&execution, page, &selected, null);
+        try std.testing.expectEqual(1, selected.hits.len);
+        const member = selected.hits[0];
+        try std.testing.expectEqualStrings("0", member.artifact_ref.?.unit_id.?);
+        try std.testing.expectEqualStrings("{\"text\":\"passage\"}", member.stored_data.?);
+    }
+    try std.testing.expect(!budget.exhausted);
+    try std.testing.expectEqual(0, budget.live);
 }
 
 test "external lake bounded WAL retained publication cancellation reaches cloud transports" {
@@ -6928,7 +7230,31 @@ test "external lake owned serving recovery admission skips unrelated tables and 
     try std.testing.expectEqual(@as(usize, 1), harness.captures);
 }
 
-test "lake artifact derivation uses pinned recipe and materialized unit input" {
+test "external lake bounded WAL unit hydration publishes only the selected chunk ID" {
+    const Scenario = struct {
+        fn run(a: A) !void {
+            const ref: types.ArtifactRef = .{ .kind = .chunk, .name = @constCast("chunks"), .document_id = @constCast("row"), .unit_id = @constCast("1"), .chunk_id = 2 };
+            const id = try local.storage_db_artifact_ids.artifactPublicIdAlloc(a, ref);
+            defer a.free(id);
+            const prefix = "{\"nested\":{\"_id\":\"user\"},\"n\":1.00000000000000001";
+            const raw = prefix ++ ",\"_id\":\"\\u0001row\\u0000chunk\",\"text\":\"tail\"}";
+            var hit: types.ChunkHit = .{ .id = id, .artifact_ref = ref, .stored_data = try a.dupe(u8, raw) };
+            defer a.free(hit.stored_data.?);
+            try publishChunkId(a, &hit);
+            const expected = try std.fmt.allocPrint(a, "{s},\"_id\":{f},\"text\":\"tail\"}}", .{ prefix, std.json.fmt(id, .{}) });
+            defer a.free(expected);
+            try std.testing.expectEqualStrings(expected, hit.stored_data.?);
+            var masked: types.SearchHit = .{ .id = id, .artifact_ref = ref, .stored_data = try a.dupe(u8, prefix ++ "}") };
+            defer a.free(masked.stored_data.?);
+            const original = masked.stored_data.?.ptr;
+            try publishChunkId(a, &masked);
+            try std.testing.expect(original == masked.stored_data.?.ptr);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
+}
+
+test "external lake bounded WAL unit hydration uses pinned recipe and materialized unit input" {
     const a = std.testing.allocator;
     const first = "{\"text\":\"chunk one\",\"_artifact_unit_fingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
     const second = "{\"text\":\"chunk two\",\"_artifact_unit_fingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
@@ -6938,6 +7264,22 @@ test "lake artifact derivation uses pinned recipe and materialized unit input" {
     try std.testing.expect(!std.mem.eql(u8, &digest, &(try lakeArtifactDerivationDigest(a, @splat(2), first))));
     try std.testing.expect(!std.mem.eql(u8, &digest, &(try lakeArtifactDerivationDigest(a, @splat(1), changed))));
     try std.testing.expectError(error.InvalidChunkArtifact, lakeArtifactDerivationDigest(a, @splat(1), "{}"));
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(a);
+    try body.appendSlice(a, "{\"_parent_unit_\\u0069d\":\"\\u0037\",\"parts\":[");
+    for (0..2048) |_| try body.appendSlice(a, "[0,1,2,3],");
+    try body.appendSlice(a, "null],\"_artifact_unit_fingerprint\":\"" ++ @as([64]u8, @splat('a')) ++ "\"}");
+    const raw = body.items;
+    var budget: local.sql_memory_budget = .{ .backing = a, .limit = 64 * 1024 };
+    const id = (try lakeUnitId(budget.allocator(), raw)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("7", id);
+    budget.allocator().free(id);
+    try std.testing.expectEqualSlices(u8, &digest, &(try lakeArtifactDerivationDigest(budget.allocator(), @splat(1), raw)));
+    try std.testing.expect(!budget.exhausted);
+    try std.testing.expectEqual(0, budget.live);
+    try std.testing.expectError(error.InvalidChunkArtifact, lakeUnitId(a, "{\"_parent_unit_id\":[49]}"));
+    try std.testing.expectError(error.InvalidChunkArtifact, lakeUnitId(a, "{\"_parent_unit_id\":\"\"}"));
+    try std.testing.expectError(error.DuplicateField, lakeUnitId(a, "{\"_parent_unit_id\":\"1\",\"_parent_unit_\\u0069d\":\"2\"}"));
 }
 
 test "external lake opening composed I/O profiles include refills once and preserve uncached work" {

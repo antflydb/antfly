@@ -18,7 +18,6 @@
 import time
 
 import pytest
-
 from conftest import finish_create_table
 from helpers import wait_until
 
@@ -129,11 +128,14 @@ def test_nested_indexed_bound_limits_original_value_reads(stateful_api, num_shar
         sync_level="full_index",
     )
     metadata = {"equals": "doc", "field": "kind"}
-    content = {"contains": "needle", "field": "text"}
     indexed = {"term": "selected", "field": "certificate"}
-    for nested in (False, True):
-        inner = {"conjuncts": [content, {"conjuncts": [indexed]}]}
-        for reverse in (False, True):
+    # Retained shards can reuse verified predicates across requests, even
+    # when their order or nesting changes. Use a fresh substring in each
+    # case so the profile must account for a real original-value read.
+    for nested, terms in ((False, ("needle", "need")), (True, ("eedle", "eedl"))):
+        for reverse, term in zip((False, True), terms, strict=True):
+            content = {"contains": term, "field": "text"}
+            inner = {"conjuncts": [content, {"conjuncts": [indexed]}]}
             parts = [metadata, inner] if nested else [metadata, content, indexed]
             request = {
                 "query": {"conjuncts": parts[::-1] if reverse else parts},
