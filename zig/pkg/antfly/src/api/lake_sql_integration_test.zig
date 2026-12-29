@@ -580,6 +580,11 @@ test "lake SQL API binds external catalog sources for aggregates joins public ro
         var server = server_mod.ApiHttpServer.init(alloc, .{ .backend_runtime = backend_runtime.ptr(), .node_config = &plain, .lake_cache_root = cache_root }, .{ .ptr = &fixture, .vtable = &.{ .status = undefined, .system_catalog = Fixture.catalog, .supports_query_definitions = true } }, .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .open_relational_statement = Fixture.openNative } }, null);
         var server_live = true;
         defer if (server_live) server.deinit();
+        // Cold reads may bypass disk during asynchronous startup. Measure
+        // persistence only after each server publishes its cache owner.
+        try server.prepareLakeCache();
+        try server.lake_read_cache.persistent_startup.await(server.lake_cache_io.?.io());
+        try std.testing.expect(server.lake_read_cache.persistentReady());
         // Exercise the shared creation hook before SQL sees the durable schema.
         _ = schema_json.value.object.swapRemove("document_schemas");
         _ = source.value.object.swapRemove("schema_fingerprint");
@@ -665,6 +670,9 @@ test "lake SQL API binds external catalog sources for aggregates joins public ro
         server_live = false;
         var restarted = server_mod.ApiHttpServer.init(alloc, cfg, status_source, table_reads, null);
         defer restarted.deinit();
+        try restarted.prepareLakeCache();
+        try restarted.lake_read_cache.persistent_startup.await(restarted.lake_cache_io.?.io());
+        try std.testing.expect(restarted.lake_read_cache.persistentReady());
         var restarted_adapter: Adapter = .{ .server = &restarted, .identity = &identity, .context = .{} };
         var restart_query = try @import("antfly_local_sources").sql_compiler.compile(alloc, "SELECT SUM(amount) FROM events", .{});
         defer restart_query.deinit();

@@ -420,6 +420,9 @@ pub const DenseSearchExecutor = struct {
     /// Native providers can page groups in the shaper and defer direct
     /// member bodies until the visible candidate window is final.
     hydrate_native_members: ?HydrateNativeMembers = null,
+    /// A partition supplies keys for tie breaking. The coordinator reads
+    /// the selected member payloads after it merges the partition pages.
+    merge_member_pages: bool = false,
     /// Request-local context shared by postprocessing and hydration.
     /// Other index callbacks retain the provider's original context.
     postprocess_ctx: ?*anyopaque = null,
@@ -556,6 +559,9 @@ pub const SparseSearchExecutor = struct {
     /// Native providers can page groups in the shaper and defer direct
     /// member bodies until the visible candidate window is final.
     hydrate_native_members: ?HydrateNativeMembers = null,
+    /// A partition supplies keys for tie breaking. The coordinator reads
+    /// the selected member payloads after it merges the partition pages.
+    merge_member_pages: bool = false,
     /// Request-local context shared by postprocessing and hydration.
     /// Other index callbacks retain the provider's original context.
     postprocess_ctx: ?*anyopaque = null,
@@ -17933,11 +17939,11 @@ fn searchTextQueryScoped(
         .live_filter_doc_set = executor.live_filter_doc_set,
         .nonvisible_doc_set = executor.nonvisible_doc_set,
         .project_ordinals_to_doc_ids = false,
-        .retain_legacy_union = !keys.active() and
+        .retain_legacy_union = keys.provider == null and
             (shared_legacy or constraint_req.filter_query_json.len != 0 or constraint_req.exclusion_query_json.len != 0) and
             (chunk_backed or try snapshot.hasDocOrdinalCoverage()),
         .text_snapshot_for_doc_num_projection = snapshot,
-        .text_project_parent_keys = chunk_backed and !keys.active(),
+        .text_project_parent_keys = chunk_backed and keys.provider == null,
         .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns },
         .apply_live_all_docs = apply_broad_live_all_docs,
     });
@@ -17968,7 +17974,7 @@ fn searchTextQueryScoped(
             .nonvisible_doc_set = executor.nonvisible_doc_set,
             .project_ordinals_to_doc_ids = false,
             .identity_read_generation = effective_req.identity_read_generation,
-            .text_project_parent_keys = chunk_backed and !keys.active(),
+            .text_project_parent_keys = chunk_backed and keys.provider == null,
             .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns },
         });
     }
@@ -18706,19 +18712,23 @@ const TextKeyProjection = struct {
     provider: ?*const fn (?*anyopaque, Allocator, []const u8) anyerror![]u8,
     artifacts: bool,
 
-    fn active(self: @This()) bool {
-        return self.provider != null or self.artifacts;
+    // Resolved filters and per-group expansion carry source identities.
+    // A literal source may have the same spelling as an unrelated member.
+    // Only the index provider can translate these keys.
+    fn nativeKeys(self: @This(), ids: []const []const u8) ![]const []const u8 {
+        const map = self.provider orelse return ids;
+        const mapped = try self.arena.alloc([]const u8, ids.len);
+        for (ids, mapped, 0..) |id, *key, i| {
+            if (i % 256 == 0) try self.control.check();
+            key.* = try map(self.ctx, self.arena, id);
+        }
+        return mapped;
     }
 
-    // Borrow literal IDs for the entire request. An "af1:" spelling can
-    // identify both a primary and an artifact, so add native member keys to
-    // the same doc_id clause without widening any other Boolean clause.
-    fn project(self: @This(), ids: []const []const u8) ![]const []const u8 {
-        if (self.provider) |map| {
-            const mapped = try self.arena.alloc([]const u8, ids.len);
-            for (ids, mapped) |id, *key| key.* = try map(self.ctx, self.arena, id);
-            return mapped;
-        }
+    // Only an exact doc_id scoring clause can address both a primary and
+    // an artifact by public ID. Borrow literals and add physical aliases
+    // to this clause only, including inside a Boolean expression.
+    fn exactKeys(self: @This(), ids: []const []const u8) ![]const []const u8 {
         if (!self.artifacts) return ids;
         var aliases: usize = 0;
         for (ids, 0..) |id, i| {
@@ -18741,7 +18751,7 @@ const TextKeyProjection = struct {
 
     fn exactMembership(self: @This(), ids: []const []const u8) !*const roaring.RoaringBitmap {
         const bitmap = try self.arena.create(roaring.RoaringBitmap);
-        bitmap.* = try textKeyMembershipAlloc(self.arena, self.scratch, self.snapshot, try self.project(ids), self.control, false);
+        bitmap.* = try textKeyMembershipAlloc(self.arena, self.scratch, self.snapshot, try self.exactKeys(ids), self.control, false);
         return bitmap;
     }
 
@@ -18753,7 +18763,7 @@ const TextKeyProjection = struct {
                     // This is an exact scoring clause, even inside a Boolean
                     // query. Keep the boost and the clause's own membership.
                     mapped = .{ .doc_num = .{ .ids = &.{}, .bitmap = try self.exactMembership(ids.ids), .boost = ids.boost } };
-                } else mapped.doc_id.ids = try self.project(ids.ids);
+                } else mapped.doc_id.ids = try self.nativeKeys(ids.ids);
             },
             .bool_query => |boolean| {
                 inline for (.{ "must", "should", "must_not" }) |field| {
@@ -18797,7 +18807,7 @@ fn convertNativeDocIdsToTextDocNumsAlloc(
     keys: TextKeyProjection,
 ) !void {
     if (constraints.filter_doc_ids.len > 0) {
-        var included = try textKeyMembershipAlloc(keys.scratch, keys.scratch, keys.snapshot, try keys.project(constraints.filter_doc_ids), keys.control, true);
+        var included = try textKeyMembershipAlloc(keys.scratch, keys.scratch, keys.snapshot, try keys.nativeKeys(constraints.filter_doc_ids), keys.control, true);
         defer included.deinit();
         try mergeTextMask(&constraints.text_include, &included, .intersect);
         if (constraints.filter_doc_ids_owned) freeDocIdSlice(alloc, constraints.filter_doc_ids);
@@ -18805,7 +18815,7 @@ fn convertNativeDocIdsToTextDocNumsAlloc(
         constraints.filter_doc_ids_owned = false;
     }
     if (constraints.exclude_doc_ids.len > 0) {
-        var excluded = try textKeyMembershipAlloc(keys.scratch, keys.scratch, keys.snapshot, try keys.project(constraints.exclude_doc_ids), keys.control, true);
+        var excluded = try textKeyMembershipAlloc(keys.scratch, keys.scratch, keys.snapshot, try keys.nativeKeys(constraints.exclude_doc_ids), keys.control, true);
         defer excluded.deinit();
         if (excluded.cardinality() != 0) try mergeTextMask(&constraints.text_exclude, &excluded, .unite);
         if (constraints.exclude_doc_ids_owned) freeDocIdSlice(alloc, constraints.exclude_doc_ids);
@@ -20095,12 +20105,14 @@ const VectorPage = struct {
         return self.direct_members and self.hydrate != null;
     }
 
+    fn identityOnly(req: *types.SearchRequest) void {
+        req.include_stored = false;
+        req.hierarchy_include_source = false;
+        req.hierarchy_include_unit = false;
+    }
+
     fn prepare(self: *const @This(), req: *types.SearchRequest, window: u32) void {
-        if (self.deferMembers()) {
-            req.include_stored = false;
-            req.hierarchy_include_source = false;
-            req.hierarchy_include_unit = false;
-        }
+        if (self.deferMembers()) identityOnly(req);
         if (self.pageInShaper()) {
             req.offset = self.paging.offset;
             req.limit = self.paging.limit;
@@ -20317,6 +20329,8 @@ fn searchDenseInternalScoped(
     const expansive_postprocessing = group_chunk_parents or unresolved_stored_filters;
     const full_candidate_window = expansive_postprocessing or multi_source_members or executor.filter_candidate_presence;
     const page = VectorPage.init(req, chunk_backed, multi_source_members, full_candidate_window, executor.hydrate_native_members);
+    if (chunk_backed and page.deferMembers() and executor.merge_member_pages)
+        VectorPage.identityOnly(&postprocess_req);
     const score_order_k = scoreOrderCandidateWindowK(dense.k, paging);
     const effort = resolvedSearchEffort(req.search_effort);
     const resolved_epsilon = resolveSearchEpsilon(effort);
@@ -22861,6 +22875,8 @@ pub fn searchSparse(
     const expansive_postprocessing = group_chunk_parents or unresolved_stored_filters;
     const full_candidate_window = expansive_postprocessing or multi_source_members or executor.filter_candidate_presence;
     const page = VectorPage.init(req, chunk_backed, multi_source_members, full_candidate_window, executor.hydrate_native_members);
+    if (chunk_backed and page.deferMembers() and executor.merge_member_pages)
+        VectorPage.identityOnly(&postprocess_req);
     const bounded_sparse_candidate_count: u64 = if (native_constraints.positive_filter)
         @as(u64, native_constraints.filter_doc_ids.len) +| @as(u64, native_constraints.filter_doc_nums.len)
     else
