@@ -24,6 +24,7 @@
 //! library: only antfly-inference-dev's main dispatches here.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const built = @import("../architectures/built.zig");
 const direct = @import("direct.zig");
 
@@ -107,10 +108,32 @@ fn usageError(message: []const u8) error{InvalidArguments} {
     return error.InvalidArguments;
 }
 
+/// A trap (`brk`, e.g. a pruned build reaching an excluded family's `noreturn`
+/// payload) prints where it happened, as a segfault does, instead of ending
+/// the process with no message.
+fn reportTraps() void {
+    const posix = std.posix;
+    if (comptime !std.debug.have_segfault_handling_support or builtin.os.tag == .windows) return;
+    const Handler = struct {
+        fn handle(_: posix.SIG, info: *const posix.siginfo_t, ctx_ptr: ?*anyopaque) callconv(.c) noreturn {
+            _ = info;
+            const context = std.debug.cpu_context.fromPosixSignalContext(ctx_ptr);
+            std.debug.defaultHandleSegfault(null, "Trap (a pruned build's excluded architecture payload, or @trap)", if (context) |*value| value else null);
+        }
+    };
+    const action: posix.Sigaction = .{
+        .handler = .{ .sigaction = Handler.handle },
+        .mask = posix.sigemptyset(),
+        .flags = posix.SA.SIGINFO | posix.SA.RESETHAND,
+    };
+    posix.sigaction(.TRAP, &action, null);
+}
+
 /// Runs `args` when it names an architecture family; false otherwise.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, usage_name: []const u8, args: []const []const u8) !bool {
     if (args.len == 0) return false;
     const family = std.meta.stringToEnum(Family, args[0]) orelse return false;
+    reportTraps();
     inline for (comptime std.enums.values(Family)) |known| {
         if (family == known) {
             if (comptime !built.has(known)) return built.notBuilt(known);
