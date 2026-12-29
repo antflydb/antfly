@@ -42,21 +42,45 @@ def capture_bytes(*args, **kwargs):
 
 
 @pytest.mark.parametrize(
-    "change", ["cluster", "voter", "pvc", "ciphertext", "truncate", "key"]
+    "change",
+    [
+        "cluster",
+        "voter",
+        "pvc",
+        "path",
+        "rotation",
+        "binary",
+        "placement",
+        "ciphertext",
+        "truncate",
+        "key",
+    ],
 )
 def test_reject_mismatched_physical_copy(tmp_path, change):
     path = tmp_path / "archive"
     cipher = AESGCM.generate_key(bit_length=256)
-    args = ["fixture", 4, "uid"]
+    from test_kind_recovery import fleet_report
+
+    report = fleet_report()
+    row = report["volumes"][3]
+    args = ["ab" * 16, report, row]
     original = b"physical volume data"
-    seal_bytes(cipher, path, original, volumes.binding(*args))
-    assert read_bytes(cipher, path, volumes.binding(*args)) == original
+    seal_bytes(cipher, path, original, volumes.volume_binding(*args))
+    assert read_bytes(cipher, path, volumes.volume_binding(*args)) == original
     if change == "cluster":
         args[0] = "other"
     if change == "voter":
-        args[1] = 5
+        row["voter"] = 5
     if change == "pvc":
-        args[2] = "replaced"
+        row["source_uid"] = "replaced"
+    if change == "path":
+        row["source_path_sha256"] = "ff" * 32
+    if change == "rotation":
+        report["rotation_restarts"][0]["rotation_receipts_sha256"] = "ca" * 32
+    if change == "binary":
+        report["binary_sha256"] = "de" * 32
+    if change == "placement":
+        report["placement_sha256"] = "ad" * 32
     if change == "ciphertext":
         blob = bytearray(path.read_bytes())
         blob[12] ^= 1
@@ -66,15 +90,39 @@ def test_reject_mismatched_physical_copy(tmp_path, change):
     if change == "key":
         cipher = AESGCM.generate_key(bit_length=256)
     with pytest.raises(InvalidTag):
-        read_bytes(cipher, path, volumes.binding(*args))
+        read_bytes(cipher, path, volumes.volume_binding(*args))
+
+
+def capture_sources(drill):
+    from test_kind_recovery import fleet_report
+
+    report = fleet_report("kind-data-rotation")
+    drill.incarnation = "ab" * 16
+    drill.binary = report["binary_sha256"]
+    drill.claims = {r["voter"]: r["pvc_uid"] for r in report["rotation_restarts"]}
+    bindings = {n: (uid, f"pv-{n}") for n, uid in drill.claims.items()}
+    for n, (uid, volume) in bindings.items():
+        drill.volume_history[volume] = volumes.VolumeIdentity(
+            n, uid, f"id-{n}", f"/disk/{n}"
+        )
+    return report, bindings
+
+
+def test_capture_rechecks_rotation_before_stopping_voters(tmp_path, monkeypatch):
+    drill = volumes.VolumeDrill("unused", "fixture", "fixture")
+    report, _ = capture_sources(drill)
+    monkeypatch.setattr(volumes, "run", lambda args: pytest.fail("changed fleet"))
+    drill.claims[4] = "another"
+    with pytest.raises(RuntimeError, match="sources differ"):
+        drill.replace_volumes(tmp_path, report)
 
 
 @pytest.mark.parametrize(
-    "fault", ["empty", "tampered", "truncate", "uid", "volume", "conflict"]
+    "fault", ["empty", "tampered", "truncate", "uid", "volume", "conflict", "cut"]
 )
 def test_keep_all_claims_if_last_copy_fails(tmp_path, monkeypatch, fault):
     drill = volumes.VolumeDrill("unused", "fixture", "fixture")
-    drill.claims = {node: str(node) for node in drill.diagnostic_nodes}
+    report, bindings = capture_sources(drill)
     commands = []
 
     def run(args):
@@ -85,7 +133,6 @@ def test_keep_all_claims_if_last_copy_fails(tmp_path, monkeypatch, fault):
         return ""
 
     monkeypatch.setattr(volumes, "run", run)
-    bindings = {n: (str(n), f"pv-{n}") for n in drill.diagnostic_nodes}
     deletions = []
 
     def archive(node):
@@ -98,9 +145,11 @@ def test_keep_all_claims_if_last_copy_fails(tmp_path, monkeypatch, fault):
                     b"x" * (path.stat().st_size if fault == "tampered" else 1)
                 )
             if fault == "volume":
-                bindings[1] = ("1", "another")
+                bindings[1] = ("pvc-1", "another")
             if fault == "uid":
                 bindings[1] = ("another", "pv-1")
+            if fault == "cut":
+                report["post_recovery_checkpoints"]["4"]["17"] = "different"
         yield b"copy"
 
     def reject_delete(runner, kube, kind, name, uid):
@@ -118,11 +167,12 @@ def test_keep_all_claims_if_last_copy_fails(tmp_path, monkeypatch, fault):
         "tampered": "archive changed",
         "truncate": "archive changed",
         "conflict": "conflict",
+        "cut": "archive binding changed",
     }.get(fault, "bindings changed")
     with pytest.raises((ValueError, RuntimeError), match=expected):
-        drill.replace_volumes(tmp_path)
+        drill.replace_volumes(tmp_path, report)
     assert deletions == (
-        [("persistentvolumeclaims", "voter-1", "1")] if fault == "conflict" else []
+        [("persistentvolumeclaims", "voter-1", "pvc-1")] if fault == "conflict" else []
     )
     assert not any(command[:2] == ["delete", "pvc"] for command in commands)
 
@@ -232,7 +282,7 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups)
         return result
 
     monkeypatch.setattr(volumes.DataDrill, "exercise", lambda self: {})
-    monkeypatch.setattr(drill, "replace_volumes", lambda path: evidence)
+    monkeypatch.setattr(drill, "replace_volumes", lambda path, report: evidence)
     monkeypatch.setattr(drill, "bound_volumes", bindings)
     monkeypatch.setattr(drill, "placement", lambda: groups)
     placement = {"groups": groups}
@@ -509,19 +559,19 @@ def test_physical_volume_bindings_survive_replacement(monkeypatch, fault):
             )
             for n in before
         ]
-        drill.record_backing_volumes(evidence)
-        assert "/local/" not in json.dumps(evidence)
         for item in evidence:
             for phase in ("source", "restored"):
+                drill.record_backing_volume(item, phase)
                 name = item[phase + "_volume"]
                 assert item[phase + "_volume_uid"] == "id-" + name
                 assert (
                     item[phase + "_path_sha256"]
                     == hashlib.sha256(("/local/" + name).encode()).hexdigest()
                 )
+        assert "/local/" not in json.dumps(evidence)
         evidence[0]["source_volume"] = evidence[1]["source_volume"]
         with pytest.raises(RuntimeError, match="differs from observed binding"):
-            drill.record_backing_volumes(evidence)
+            drill.record_backing_volume(evidence[0], "source")
         return
     with pytest.raises(RuntimeError):
         drill.bound_volumes()
@@ -538,7 +588,7 @@ def test_capture_verification_uses_only_a_streaming_digest(
 
     path = tmp_path / "archive"
     key = AESGCM.generate_key(bit_length=256)
-    identity = volumes.binding("cluster", 5, "claim")
+    identity = b"volume-5"
 
     def blocks():
         yield from (bytes([i]) * volumes.BLOCK for i in range(9))
@@ -555,7 +605,7 @@ def test_capture_verification_uses_only_a_streaming_digest(
             out.seek(0)
             digest = hashlib.file_digest(out, "sha256").hexdigest()
     if change == "identity":
-        identity = volumes.binding("cluster", 4, "claim")
+        identity = b"volume-4"
     if change == "source":
         original = bytes(32)
     if change == "digest":
@@ -578,8 +628,7 @@ def test_failed_capture_sync_keeps_all_source_volumes(tmp_path, monkeypatch):
     import errno
 
     drill = volumes.VolumeDrill("unused", "fixture", "fixture")
-    drill.claims = {node: str(node) for node in drill.diagnostic_nodes}
-    bindings = {n: (str(n), f"pv-{n}") for n in drill.diagnostic_nodes}
+    report, bindings = capture_sources(drill)
     syncs = []
 
     def sync(fd):
@@ -597,5 +646,5 @@ def test_failed_capture_sync_keeps_all_source_volumes(tmp_path, monkeypatch):
     monkeypatch.setattr(drill, "disconnect", lambda node: None)
     monkeypatch.setattr(drill, "archive", lambda node: (b"copy" for _ in range(1)))
     with pytest.raises(OSError, match="capture sync failed"):
-        drill.replace_volumes(tmp_path)
+        drill.replace_volumes(tmp_path, report)
     assert len(syncs) == len(bindings)

@@ -2349,6 +2349,38 @@ def multi_volume_report():
     return add_receipts(report)
 
 
+@pytest.mark.parametrize("fixture", [fleet_report, multi_volume_report])
+@pytest.mark.parametrize(
+    "fault", ["catalog", "data", "size", "source", "checkpoint", "missing"]
+)
+def test_volume_capture_matches_the_rotated_voter(fixture, fault):
+    report = fixture()
+    qualify_report(json.loads(json.dumps(report)), report["binary_sha256"])
+    volumes = report["volumes"]
+    if fault in ("catalog", "data"):
+        start = 0 if fault == "catalog" else 3
+        left, right = volumes[start : start + 2]
+        left["sha256"], right["sha256"] = right["sha256"], left["sha256"]
+    elif fault == "size":
+        volumes[0]["archive_bytes"] += 1
+    elif fault == "source":
+        volumes[3]["source_volume_uid"] = "different-source"
+    elif fault == "checkpoint":
+        # This valid later sample passed the last outage write and
+        # does not regress at restore, but it belongs to another capture.
+        group = str(report.get("group", 13))
+        report["post_recovery_checkpoints"]["4"][group] = data_cursor(
+            int(group), 17, 18
+        )
+        report["restored_checkpoints"]["4"][group] = data_cursor(int(group), 17, 18)
+        for row in report["post_restore_checkpoints"].values():
+            row[group] = data_cursor(int(group), 17, 19)
+    else:
+        volumes[0].pop("capture_sha256", None)
+    with pytest.raises(ValueError, match="volume capture"):
+        qualify_report(report, None)
+
+
 def test_multi_shard_kind_recovery_requires_owners_and_exact_range_order():
     report = multi_volume_report()
     qualify_report(report, report["binary_sha256"], shards=3)
@@ -3187,6 +3219,8 @@ def test_kind_independent_cold_reads_are_not_membership_changes():
     ):
         for row in report[field].values():
             row["25"] = data_cursor(25, 19, index)
+    # Capture this valid later cut after adjusting the independent cold reads.
+    add_receipts(report)
     qualify_report(report, None)
     first["data_checkpoints"]["5"] = first["data_checkpoints"]["4"]
     with pytest.raises(ValueError, match="isolated"):

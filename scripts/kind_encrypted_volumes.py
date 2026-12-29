@@ -34,11 +34,15 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from kind_encrypted_data import DATA, DataDrill
 from kind_encrypted_voters import NODES, run, voter_scheduling
 from recovery.spool import BLOCK, encrypted_spool
-from recovery.kind import VOLUME_LIMIT as LIMIT, VOLUME_OVERHEAD, delete_resource, main
-
-
-def binding(incarnation, node, uid):
-    return json.dumps(["kind-voter-v1", incarnation, node, uid]).encode()
+from recovery.kind import (
+    VOLUME_LIMIT as LIMIT,
+    VOLUME_OVERHEAD,
+    delete_resource,
+    main,
+    qualify_report,
+    volume_binding,
+    volume_capture_digest,
+)
 
 
 def seal(key, path, chunks, identity):
@@ -326,21 +330,19 @@ class VolumeDrill(DataDrill):
         if self.bound_volumes() != expected:
             raise RuntimeError(f"{phase} volume bindings changed")
 
-    def record_backing_volumes(self, evidence):
+    def record_backing_volume(self, item, phase):
         # Replay needs to distinguish a new PVC and PV name from a new
         # backing directory. Do not export host paths in the report.
-        for item in evidence:
-            for phase in ("source", "restored"):
-                identity = self.volume_history[item[phase + "_volume"]]
-                if (identity.voter, identity.claim_uid) != (
-                    item["voter"],
-                    item[phase + "_uid"],
-                ):
-                    raise RuntimeError("volume receipt differs from observed binding")
-                item[phase + "_volume_uid"] = identity.volume_uid
-                item[phase + "_path_sha256"] = hashlib.sha256(
-                    os.fsencode(identity.path)
-                ).hexdigest()
+        identity = self.volume_history[item[phase + "_volume"]]
+        if (identity.voter, identity.claim_uid) != (
+            item["voter"],
+            item[phase + "_uid"],
+        ):
+            raise RuntimeError("volume receipt differs from observed binding")
+        item[phase + "_volume_uid"] = identity.volume_uid
+        item[phase + "_path_sha256"] = hashlib.sha256(
+            os.fsencode(identity.path)
+        ).hexdigest()
 
     def archive(self, node):
         # Limit bytes on the producer as well as when opening a retained copy.
@@ -357,7 +359,13 @@ class VolumeDrill(DataDrill):
         ]
         return capture_archive(command)
 
-    def replace_volumes(self, directory):
+    def replace_volumes(self, directory, report):
+        # Verify every successor receipt before taking the fleet offline.
+        qualify_report(report, self.binary, shards=self.shards)
+        if report["audit"] != "kind-data-rotation" or self.claims != {
+            row["voter"]: row["pvc_uid"] for row in report["rotation_restarts"]
+        }:
+            raise RuntimeError("volume sources differ from rotation")
         key = secrets.token_bytes(32)
         nodes = self.diagnostic_nodes
         names = [f"voter-{node}" for node in nodes]
@@ -374,28 +382,25 @@ class VolumeDrill(DataDrill):
             uid, volume = sources[node]
             if uid != self.claims[node]:
                 raise RuntimeError("unexpected source PVC")
-            identity = binding(self.incarnation, node, uid)
+            item = dict(voter=node, source_uid=uid, source_volume=volume)
+            self.record_backing_volume(item, "source")
+            identity = volume_binding(self.incarnation, report, item)
             path = directory / str(node)
             with closing(self.archive(node)) as chunks:
                 size, digest, original = seal(key, path, chunks, identity)
-            verify_capture(
-                key, path, identity, dict(archive_bytes=size, sha256=digest), original
-            )
-            evidence.append(
-                dict(
-                    voter=node,
-                    source_uid=uid,
-                    source_volume=volume,
-                    archive_bytes=size,
-                    sha256=digest,
-                )
-            )
+            item.update(archive_bytes=size, sha256=digest)
+            verify_capture(key, path, identity, item, original)
+            item["capture_sha256"] = volume_capture_digest(identity, item)
+            evidence.append(item)
         run(self.kube + ["delete", "pod", *copies, "--wait=true"])
         # Only these six synthetic claims in the drill's own namespace.
         # Recheck the complete set after the last capture and before deleting
         # even one claim. The API also checks the UID on each deletion.
         for item in evidence:
             path = directory / str(item["voter"])
+            identity = volume_binding(self.incarnation, report, item)
+            if item["capture_sha256"] != volume_capture_digest(identity, item):
+                raise RuntimeError("physical archive binding changed")
             with path.open("rb") as source:
                 if (
                     path.stat().st_size != item["archive_bytes"]
@@ -438,10 +443,13 @@ class VolumeDrill(DataDrill):
             uid, volume = restored[node]
             item["restored_uid"] = uid
             item["restored_volume"] = volume
+            self.record_backing_volume(item, "restored")
+            if item["source_uid"] != self.claims[node]:
+                raise RuntimeError("unexpected source PVC")
             with unseal(
                 key,
                 directory / str(node),
-                binding(self.incarnation, node, self.claims[node]),
+                volume_binding(self.incarnation, report, item),
                 item,
             ) as verified:
                 for mode in ("-xzf", "-dzf"):
@@ -462,13 +470,12 @@ class VolumeDrill(DataDrill):
                     )
         run(self.kube + ["delete", "pod", *copies, "--wait=true"])
         self.check_bindings(evidence, "restored")
-        self.record_backing_volumes(evidence)
         return evidence
 
     def exercise(self):
         report = super().exercise()
         with tempfile.TemporaryDirectory() as directory:
-            volumes = self.replace_volumes(Path(directory))
+            volumes = self.replace_volumes(Path(directory), report)
         for node in NODES:
             self.launch(node, 2)
         verified = 0

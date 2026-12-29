@@ -74,7 +74,12 @@ def add_receipts(report):
                 f"{n:032x}",
             ),
         )
-    from recovery.kind import control_digest, rotation_receipt_digest
+    from recovery.kind import (
+        control_digest,
+        rotation_receipt_digest,
+        volume_binding,
+        volume_capture_digest,
+    )
 
     for restart in report.get("rotation_restarts", []):
         rows = report["rotations"] + report.get("catalog_rotations", [])
@@ -82,6 +87,9 @@ def add_receipts(report):
         restart["rotation_receipts_sha256"] = rotation_receipt_digest(
             rows, restart, report["binary_sha256"]
         )
+    for row in report.get("volumes", []):
+        binding = volume_binding(bytes.fromhex(incarnation).decode(), report, row)
+        row["capture_sha256"] = volume_capture_digest(binding, row)
     return report
 
 

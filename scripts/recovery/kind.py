@@ -518,7 +518,50 @@ def _verify_lite(report):
         raise ValueError("inconsistent kind Lite recovery")
 
 
-def _verify_volumes(report, claims, auth):
+def volume_binding(incarnation, report, source):
+    """Associated data for a sealed copy of this rotated voter."""
+    voter = source["voter"]
+    rotations = {
+        row["voter"]: row["rotation_receipts_sha256"]
+        for row in report["rotation_restarts"]
+    }
+    # The placement digest alone loses range order. The rotation receipt
+    # binds the voter's enrolled stores, keys, controls and local auth.
+    return bytes.fromhex(
+        canonical_json_sha256(
+            [
+                "antfly/kind-volume/v2",
+                incarnation,
+                report["binary_sha256"],
+                report["placement_sha256"],
+                list(data_groups(report)),
+                voter,
+                rotations[voter],
+                report["post_recovery_checkpoints"].get(str(voter)),
+                source["source_uid"],
+                source["source_volume"],
+                source["source_volume_uid"],
+                source["source_path_sha256"],
+            ]
+        )
+    )
+
+
+def volume_capture_digest(identity, row):
+    # Replay checks the commitment recorded at authenticated capture.
+    # Only the live worker has the ephemeral decryption key. Authenticate
+    # the saved report separately using its independently recorded digest.
+    return canonical_json_sha256(
+        [
+            "antfly/kind-volume-capture/v1",
+            identity.hex(),
+            row["archive_bytes"],
+            row["sha256"],
+        ]
+    )
+
+
+def _verify_volumes(report, claims, auth, incarnation):
     copies = report["volumes"]
     if not isinstance(copies, list) or len(copies) != len(claims):
         raise ValueError("incomplete volume recovery")
@@ -550,6 +593,9 @@ def _verify_volumes(report, claims, auth):
             <= VOLUME_LIMIT + VOLUME_OVERHEAD
         ):
             raise ValueError("incomplete sealed volume")
+        identity = volume_binding(incarnation, report, row)
+        if row.get("capture_sha256") != volume_capture_digest(identity, row):
+            raise ValueError("volume capture differs from rotated voter")
     _count(
         report,
         "restored_envelopes",
@@ -613,7 +659,7 @@ def _verify_fleet(report, audit):
     if volumes:
         progress.sample(report.get("restored_checkpoints"), (4, 5, 6))
         progress.after_write(report.get("post_restore_checkpoints"))
-        _verify_volumes(report, claims, auth)
+        _verify_volumes(report, claims, auth, incarnation)
 
 
 def _check_run(report, *, cluster=None, max_age=None):
