@@ -136,6 +136,14 @@ pub const OwnerReads = struct {
             try fence.validate();
             if (fence.group != cut.metadata_group_id) return error.CatalogGenerationChanged;
         }
+        // A TEMP reader can hold a live owner and a signer between commands.
+        // Only the issuing command may prepare a durable retirement.
+        if (cut.before.sql_persistence) |descriptor| if (descriptor.kind == .temporary) {
+            const fence = context.sql_command_fence orelse return error.SqlTemporaryRelationNotOwned;
+            const incarnation = cut.metadata_incarnation orelse return error.CatalogGenerationChanged;
+            if (!std.mem.eql(u8, &incarnation, &std.fmt.bytesToHex(fence.backend.incarnation, .lower)))
+                return error.CatalogGenerationChanged;
+        };
         var plan = try self.routes(scratch, cut, context);
         defer if (plan) |*captured| captured.deinit(scratch);
         return (try self.readCatalog(scratch, cut, plan, context, schema_version)).raw;
@@ -448,6 +456,17 @@ test "relational index publication plan builder preserves standalone native and 
 
     const retirement_cut: OwnerReads.Cut = .{ .metadata_group_id = cut.metadata_group_id, .metadata_incarnation = cut.metadata_incarnation, .before = cut.before, .ranges = cut.ranges };
     try std.testing.expectError(error.SqlTemporaryRelationNotOwned, reader.retirementCatalog(arena.allocator(), retirement_cut, denied, 1));
+    denied = context;
+    denied.sql_command_fence = null;
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, reader.retirementCatalog(arena.allocator(), retirement_cut, denied, 1));
+    var stale_cut = retirement_cut;
+    stale_cut.metadata_group_id += 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, reader.retirementCatalog(arena.allocator(), stale_cut, context, 1));
+    stale_cut = retirement_cut;
+    stale_cut.metadata_incarnation = null;
+    try std.testing.expectError(error.CatalogGenerationChanged, reader.retirementCatalog(arena.allocator(), stale_cut, context, 1));
+    stale_cut.metadata_incarnation = @splat('2');
+    try std.testing.expectError(error.CatalogGenerationChanged, reader.retirementCatalog(arena.allocator(), stale_cut, context, 1));
     try std.testing.expectEqual(0, fixture.calls);
     const catalog = try reader.retirementCatalog(arena.allocator(), retirement_cut, context, 1);
     var observed: publication.Digest = undefined;
@@ -463,6 +482,11 @@ test "relational index publication plan builder preserves standalone native and 
     fixture.descriptor.kind = .unlogged;
     fixture.descriptor.owner = null;
     cut.before.sql_persistence = fixture.descriptor;
+    var unlogged_cut = retirement_cut;
+    unlogged_cut.before = cut.before;
+    try std.testing.expectEqualSlices(u8, catalog, try reader.retirementCatalog(arena.allocator(), unlogged_cut, .{}, 1));
+    try std.testing.expectEqual(1, fixture.calls);
+    fixture.calls = 0;
     var unlogged = try build(reader, a, std.testing.io, context, cut, request, plan.after.schema_json);
     defer unlogged.deinit();
     try std.testing.expectEqual(2, fixture.calls);

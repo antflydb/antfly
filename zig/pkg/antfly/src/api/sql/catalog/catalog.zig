@@ -291,6 +291,21 @@ const RelationLookupPath = struct {
     }
 };
 
+/// REINDEX by name must resolve the first index in the same namespace order
+/// as DROP INDEX. A shadowing TEMP object cannot be skipped in favor of a
+/// permanent repair ticket just because native repair is unsupported.
+pub fn maintenanceIndexTargets(a: std.mem.Allocator, context: operation.RequestContext, database: []const u8, namespace: []const u8, name: ast.Name, path: ?*const SearchPath) ![]const domain.RelationTarget {
+    const unqualified = name.namespace == null and name.database == null;
+    const lookup = try RelationLookupPath.init(a, context, if (unqualified) path else null);
+    const targets = try a.alloc(domain.RelationTarget, if (unqualified) lookup.count() else 1);
+    for (targets, 0..) |*target, i| target.* = .{
+        .database = name.database orelse database,
+        .namespace = if (unqualified) lookup.at(i, namespace) else lookup.resolveAlias(name.namespace orelse namespace),
+        .name = name.table,
+    };
+    return targets;
+}
+
 test "DDL relation lookup respects implicit and explicit temporary namespace order" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -688,6 +703,11 @@ fn alterSchema(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authenti
         alloc.free(value.table);
         alloc.free(value.table_id);
     };
+    // Capture TEMP authority before admission. Polling a committed schema
+    // must use the issuing connection, including nonunique CONCURRENTLY
+    // builds. The private signer never enters the metadata command.
+    var activation_context = context;
+    if (receipt != null) activation_context.sql_relation_owner_minter = try @import("relation_lifetimes.zig").ownerMinterForRelation(server, context, table.sql_persistence);
     // SQL index DDL has no local shard owner for an external table. Reserve
     // its publication wakeup before consensus, then activate only after the
     // exact mutation succeeds; the inventory sweep remains crash recovery.
@@ -725,13 +745,13 @@ fn alterSchema(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authenti
     if (receipt) |*value| {
         value.schema_version = version;
         if (concurrent_index) |name| {
-            awaitIndexActivation(server, context, allocators.scratch, table.name, name, value, allocators.completion) catch {
+            awaitIndexActivation(server, activation_context, allocators.scratch, table.name, name, value, allocators.completion) catch {
                 value.state = .pending;
                 value.diagnostic = "The index declaration committed; its online build is still pending. Inspect this table ID and schema version through /indexes; do not replay the DDL.";
             };
             return .{ .mutation_outcome = if (value.state == .ready) .committed else if (value.state == .invalid) .committed_repair_required else .committed_pending, .receipt = value.*, .catalog_receipt = submission.catalog_receipt };
         }
-        awaitActivation(server, context, alloc, table.name, value, allocators.completion) catch {
+        awaitActivation(server, activation_context, allocators, table.name, value) catch {
             value.state = .pending;
             value.diagnostic = "The declaration committed; activation is still pending. Inspect the table constraint status before using the index; do not replay the DDL.";
         };
@@ -1168,6 +1188,9 @@ fn resolveIndex(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authent
     // Object-kind diagnostics must not expose another table's index or
     // constraint ownership before authorizing its logical table.
     try authorizeTable(identity, a, table_target);
+    // A qualified spelling of the physical TEMP namespace grants no access,
+    // including during Describe before the mutation owner is admitted.
+    try owner.table.requireRequestAccess(context.native_service, context.sql_relation_owner);
     return .{
         .admission = .{ .table = owner.table, .guard = .{ .target = owner_target, .logical_table = owner.logical_table, .owner = owner.owner, .incarnation = resolved.relation_epoch.?.incarnation } },
         .name_taken = creating and resolved.relations[selected + 1] != null,
@@ -1304,7 +1327,7 @@ pub fn publishCapturedSchema(server: *server_mod.ApiHttpServer, identity: ?serve
         receipt_transferred = true;
         return .{ .mutation_outcome = null, .catalog_receipt = reply.takeReceipt(), .receipt = receipt };
     }
-    awaitActivation(server, context, allocators.scratch, captured.table.name, &receipt, allocators.completion) catch {
+    awaitActivation(server, context, allocators, captured.table.name, &receipt) catch {
         receipt.state = .pending;
         receipt.diagnostic = "Schema declaration committed; the exact schema and policy pair is still activating. Observe this table ID and schema version; do not replay the DDL.";
     };
@@ -1925,8 +1948,9 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
         // Native first publication must complete under this command's real
         // owner grant. A later HTTP status request cannot impersonate the TEMP
         // connection to finish initialization, so retain its admitted deadline.
-        const completion: catalog.DdlAllocators.Completion = if (lifetime != null and lifetime.?.descriptor != null) .until_deadline else allocators.completion;
-        awaitActivation(server, mutation_context, alloc, request.physical_name.?, receipt, completion) catch |err| {
+        var activation = allocators;
+        if (lifetime != null and lifetime.?.descriptor != null) activation.completion = .until_deadline;
+        awaitActivation(server, mutation_context, activation, request.physical_name.?, receipt) catch |err| {
             std.log.warn("SQL table creation committed but activation observation failed table_id={s} err={s}", .{ receipt.table_id, @errorName(err) });
             receipt.state = .pending;
             receipt.diagnostic = "Table creation committed; constraint activation is not yet confirmed. Inspect table constraint status; do not replay the DDL.";
@@ -1985,8 +2009,15 @@ fn observeIndexActivation(server: *server_mod.ApiHttpServer, reader: @import("an
     return result.value.state;
 }
 
-fn awaitActivation(server: *server_mod.ApiHttpServer, context: operation.RequestContext, alloc: std.mem.Allocator, physical: []const u8, receipt: *catalog.DdlReceipt, completion: catalog.DdlAllocators.Completion) !void {
+fn awaitActivation(server: *server_mod.ApiHttpServer, context: operation.RequestContext, allocators: catalog.DdlAllocators, physical: []const u8, receipt: *catalog.DdlReceipt) !void {
     const reader = server.table_reads orelse return error.ConstraintActivationPending;
+    const expected_id = std.fmt.parseInt(u64, receipt.table_id, 10) catch return error.InvalidSqlBackendResponse;
+    if (expected_id == 0) return error.InvalidSqlBackendResponse;
+    // The receipt already lives in the statement result arena. Every poll
+    // must release its validator, owner reads and parsed response before the
+    // next attempt, even when a retirement takes the full statement budget.
+    const alloc = allocators.scratch;
+    const completion = allocators.completion;
     var bounded = context;
     // SQL DDL is synchronous within the admitted statement budget. A shorter
     // observation deadline also reaches owner admission and can abort a cold
@@ -2008,7 +2039,7 @@ fn awaitActivation(server: *server_mod.ApiHttpServer, context: operation.Request
     while (true) {
         try bounded.ensureActive();
         if (try activationNow(context) >= observation_deadline) return error.ConstraintActivationPending;
-        const bytes = @import("../../relational_constraint_status.zig").collect(alloc, server.source, reader, physical, bounded) catch |err| {
+        const bytes = @import("../../relational_constraint_status.zig").collectForTable(alloc, server.source, reader, physical, expected_id, bounded) catch |err| {
             if (err != error.ConstraintActivationPending and !ddl_read.retryable(err)) return err;
             try ddl_read.pause(server, bounded);
             continue;
@@ -2093,15 +2124,66 @@ test "SQL catalog DDL readiness preserves the statement deadline through owner a
         defer server.deinit();
         server.table_reads = .{ .ptr = &fixture, .vtable = &.{ .lookup = Fixture.lookup, .scan = undefined, .query = undefined } };
         var receipt: catalog.DdlReceipt = .{ .database = "default", .namespace = "public", .table = "new_table", .table_id = "7", .schema_version = 0, .state = .pending };
-        try std.testing.expectError(error.UnexpectedCall, awaitActivation(&server, .{ .deadline_ns = deadline }, alloc, "new_table", &receipt, .bounded));
+        try std.testing.expectError(error.UnexpectedCall, awaitActivation(&server, .{ .deadline_ns = deadline }, .{ .result = alloc, .scratch = alloc }, "new_table", &receipt));
         try std.testing.expectEqual(@as(usize, 1), fixture.calls);
         if (seconds != null) {
             fixture.expected_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io);
             fixture.expected_deadline = @intCast(std.Io.Clock.now(.awake, std.testing.io).nanoseconds + 10 * std.time.ns_per_s);
-            try std.testing.expectError(error.UnexpectedCall, awaitActivation(&server, .{ .deadline_ns = fixture.expected_deadline, .deadline_io = fixture.expected_io }, alloc, "new_table", &receipt, .until_deadline));
+            try std.testing.expectError(error.UnexpectedCall, awaitActivation(&server, .{ .deadline_ns = fixture.expected_deadline, .deadline_io = fixture.expected_io }, .{ .result = alloc, .scratch = alloc, .completion = .until_deadline }, "new_table", &receipt));
         }
         try std.testing.expectEqual(.pending, receipt.state);
     }
+}
+
+test "SQL catalog DDL readiness reclaims each pending observation before the next poll" {
+    const metadata_api = @import("../../../metadata/api.zig");
+    const Fixture = struct {
+        scratch: *std.testing.FailingAllocator,
+        calls: usize = 0,
+        records: [1]@import("../../../metadata/table_manager.zig").TableRecord = .{.{
+            .table_id = 7,
+            .name = "rows",
+            .schema_json =
+            \\{"version":2,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"keyword"}},"additionalProperties":false}}}}
+            ,
+            .read_schema_json = "{\"version\":1}",
+        }},
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+        fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(self.scratch.allocated_bytes, self.scratch.freed_bytes);
+            self.calls += 1;
+            if (self.calls == 4) self.records[0].read_schema_json = "";
+            return .{ .status = try status(ptr), .tables = &self.records, .ranges = &.{}, .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
+        }
+        fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+    };
+    const a = std.testing.allocator;
+    var scratch = std.testing.FailingAllocator.init(a, .{});
+    var no_more_results = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var fixture: Fixture = .{ .scratch = &scratch };
+    var server = server_mod.ApiHttpServer.init(a, .{}, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.free } }, null, null);
+    defer server.deinit();
+    server.table_reads = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined } };
+    var receipt: catalog.DdlReceipt = .{ .database = "default", .namespace = "public", .table = "rows", .table_id = "7", .schema_version = 2, .state = .pending };
+    const allocators: catalog.DdlAllocators = .{ .result = no_more_results.allocator(), .scratch = scratch.allocator(), .completion = .until_deadline };
+    try awaitActivation(&server, .{ .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io) }, allocators, "rows", &receipt);
+    try std.testing.expectEqual(.ready, receipt.state);
+    try std.testing.expectEqual(@as(usize, 4), fixture.calls);
+    try std.testing.expect(scratch.allocated_bytes != 0);
+    try std.testing.expectEqual(scratch.allocated_bytes, scratch.freed_bytes);
+
+    // A different table at the same name and version cannot complete the
+    // original receipt. Stop polling before opening a replacement owner.
+    receipt.state = .pending;
+    fixture.records[0].table_id = 8;
+    try std.testing.expectError(error.SchemaVersionChanged, awaitActivation(&server, .{}, allocators, "rows", &receipt));
+    try std.testing.expectEqual(.pending, receipt.state);
+    try std.testing.expectEqual(@as(usize, 5), fixture.calls);
+    try std.testing.expectEqual(scratch.allocated_bytes, scratch.freed_bytes);
 }
 
 test "SQL catalog DDL readiness retries transient observations without replaying the declaration" {
@@ -2135,7 +2217,9 @@ test "SQL catalog DDL readiness retries transient observations without replaying
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
     };
     const alloc = std.testing.allocator;
-    for ([_]anyerror{ error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerUnavailable, error.NotLeader, error.ReadIndexTimeout, error.MetadataSnapshotUnavailable }) |failure| {
+    // Retirement may publish between the owner's binding and catalog reads,
+    // or update its durable phase before the final topology comparison.
+    for ([_]anyerror{ error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerUnavailable, error.NotLeader, error.ReadIndexTimeout, error.MetadataSnapshotUnavailable, error.PreparedGenerationChanged, error.TopologyChanged }) |failure| {
         var fixture: Fixture = .{ .failure = failure };
         var server = server_mod.ApiHttpServer.init(alloc, .{}, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.free } }, null, null);
         defer server.deinit();
@@ -2150,16 +2234,17 @@ test "SQL catalog DDL readiness retries transient observations without replaying
         // No owner read is needed for a declaration without constraints.
         server.table_reads = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined } };
         var receipt: catalog.DdlReceipt = .{ .database = "default", .namespace = "public", .table = "new_table", .table_id = "7", .schema_version = 0, .state = .pending };
-        try awaitActivation(&server, .{ .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io) }, alloc, "new_table", &receipt, .bounded);
+        const allocators: catalog.DdlAllocators = .{ .result = alloc, .scratch = alloc };
+        try awaitActivation(&server, .{ .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io) }, allocators, "new_table", &receipt);
         try std.testing.expectEqual(.ready, receipt.state);
         try std.testing.expectEqual(@as(usize, 2), fixture.calls);
         // Invalid data remains a terminal observation error, not a retry.
         fixture.failure = error.InvalidIntegrityDefinition;
         fixture.calls = 0;
-        try std.testing.expectError(error.InvalidIntegrityDefinition, awaitActivation(&server, .{}, alloc, "new_table", &receipt, .bounded));
+        try std.testing.expectError(error.InvalidIntegrityDefinition, awaitActivation(&server, .{}, allocators, "new_table", &receipt));
         try std.testing.expectEqual(@as(usize, 1), fixture.calls);
         fixture.calls = 0;
-        try std.testing.expectError(error.DeadlineExceeded, awaitActivation(&server, .{ .deadline_ns = 0 }, alloc, "new_table", &receipt, .bounded));
+        try std.testing.expectError(error.DeadlineExceeded, awaitActivation(&server, .{ .deadline_ns = 0 }, allocators, "new_table", &receipt));
         try std.testing.expectEqual(@as(usize, 0), fixture.calls);
     }
 }
@@ -2225,6 +2310,7 @@ fn relationTestReply(a: std.mem.Allocator, command: @import("../../../metadata/s
 test "SQL catalog recovery resolves private table and index names in the same cut" {
     const Source = struct {
         temporary: []const u8,
+        descriptor: @import("relation_lifetimes.zig").Descriptor,
         calls: usize = 0,
 
         fn status(_: *anyopaque) !@import("../../../metadata/api.zig").MetadataStatus {
@@ -2249,7 +2335,7 @@ test "SQL catalog recovery resolves private table and index names in the same cu
                 if (private and index and !dropping) continue;
                 const id: u64 = if (private) 42 else 17;
                 answers[i] = .{
-                    .table = .{ .table_id = id, .name = if (private) "table:private" else "table:permanent" },
+                    .table = .{ .table_id = id, .name = if (private) "table:private" else "table:permanent", .sql_persistence = if (private) self.descriptor else null },
                     .logical_table = "items",
                     .owner = .{ .kind = if (index) .index else .table, .table_id = id, .schema_version = 7, .schema_digest = @splat(1) },
                 };
@@ -2274,7 +2360,10 @@ test "SQL catalog recovery resolves private table and index names in the same cu
         .principal_digest = @splat(4),
     } };
     var buffer: [72]u8 = undefined;
-    var source: Source = .{ .temporary = try context.sql_relation_owner.?.namespace(&buffer) };
+    var source: Source = .{
+        .temporary = try context.sql_relation_owner.?.namespace(&buffer),
+        .descriptor = (try @import("relation_lifetimes.zig").descriptor(.temporary, .preserve_rows, 7, 9, @splat(5), 1, context.sql_relation_owner)).?,
+    };
     var server = server_mod.ApiHttpServer.init(a, .{ .imported_runtime_io = .{ .api = std.testing.io } }, .{ .ptr = &source, .vtable = &.{ .status = Source.status, .system_catalog = Source.run, .supports_query_definitions = true } }, null, null);
     defer server.deinit();
     const compiler = @import("antfly_local_sources").sql_compiler;
@@ -2297,6 +2386,16 @@ test "SQL catalog recovery resolves private table and index names in the same cu
     try std.testing.expectEqual(@as(u64, 42), qualified.admission.?.guard.owner.table_id);
     try std.testing.expectEqualStrings(source.temporary, qualified.admission.?.guard.target.namespace);
     try std.testing.expectEqual(@as(usize, 3), source.calls);
+
+    var direct = drop.statement.catalog_ddl;
+    direct.name.namespace = source.temporary;
+    var peer = context;
+    peer.sql_relation_owner.?.connection_id[0] ^= 1;
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, resolveIndex(&server, null, peer, "default", "public", a, direct, &path, false));
+    var successor = context;
+    successor.sql_relation_owner.?.connection_generation += 1;
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, resolveIndex(&server, null, successor, "default", "public", a, direct, &path, false));
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, resolveIndex(&server, null, .{}, "default", "public", a, direct, &path, false));
 }
 
 test "SQL index DDL drops the exact qualified owner without a catalog snapshot" {

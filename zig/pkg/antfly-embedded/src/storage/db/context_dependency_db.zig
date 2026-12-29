@@ -401,9 +401,23 @@ const InputAudience = struct {
             if (position != .string) return error.InvalidDependencyState;
             try self.add(a, identity);
         }
+        var checked_declaration: ?ctx.Config = null;
+        defer if (checked_declaration) |*value| value.deinit();
+        if (try store.requiresUnqualifiedStatementRead(a, fields, null)) {
+            if (cfg.context_sources_json.len != 0) checked_declaration = try ctx.parseStoredJson(a, cfg.context_sources_json);
+            const current = if (checked_declaration) |*value| value else null;
+            if (try store.requiresUnqualifiedStatementRead(a, fields, current)) self.complete = false;
+        }
         const inherited = fields.get("inherited_source_table_ids");
         if (inherited) |ids| {
-            for (ids.array.items) |identity| try self.add(a, identity.string);
+            for (ids.array.items) |identity| {
+                const id = identity.string;
+                if (store.StatementAudience.matches(id)) {
+                    try store.StatementAudience.validateIdentity(id);
+                    self.rows_complete = false;
+                    if (!self.identities.contains(id)) try self.identities.put(a, try a.dupe(u8, id), {});
+                } else try self.add(a, id);
+            }
             if (!self.rows_complete or !fields.contains("inherited_rows")) {
                 self.rows_complete = false;
                 return;
@@ -418,8 +432,8 @@ const InputAudience = struct {
             self.rows_complete = false;
             return;
         }
-        var declaration = try ctx.parseStoredJson(a, cfg.context_sources_json);
-        defer declaration.deinit();
+        if (checked_declaration == null) checked_declaration = try ctx.parseStoredJson(a, cfg.context_sources_json);
+        const declaration = &checked_declaration.?;
         const digest = fields.get("config_digest") orelse return error.InvalidDependencyState;
         if (digest != .string) return error.InvalidDependencyState;
         const captured_digest = store.parseRevision(digest.string) orelse return error.InvalidDependencyState;
@@ -434,7 +448,7 @@ const InputAudience = struct {
                     (src.kind == .graph and src.graph.include_generated)) self.complete = false;
             }
         }
-        try self.addRows(a, fields, &declaration, sources.value.object);
+        try self.addRows(a, fields, declaration, sources.value.object);
     }
 };
 
@@ -550,6 +564,18 @@ test "artifact input capture qualifies the source audience of the exact bytes" {
     try changed_config.captureAsset(a, reader, "row", config, payload);
     try std.testing.expect(changed_config.complete);
     try std.testing.expect(changed_config.qualifiedRows() == null);
+
+    // A secondary capture retains statement membership authority, but
+    // rows proving another input cannot narrow its corpus.
+    const corpus = try (store.StatementAudience{ .source_id = 10, .sql_table_id = 9 }).encode(a);
+    manifest.inherited_source_table_ids = &.{ "srv:10", corpus };
+    manifest.inherited_rows = &.{};
+    try fixture.entries.put(a, try std.mem.concat(a, u8, &.{ prefix, corpus }), "");
+    try fixture.entries.put(a, history_key, try store.encodeManifestAlloc(a, manifest));
+    var statement: InputAudience = .{ .own_table_id = 20, .rows_complete = true };
+    try statement.captureAsset(a, reader, "row", chained_cfg, payload);
+    try std.testing.expect(statement.complete and statement.qualifiedRows() == null);
+    try std.testing.expect(statement.identities.contains(corpus) and statement.identities.contains("srv:10"));
 
     try fixture.entries.put(a, try std.mem.concat(a, u8, &.{ prefix, store.missing_restored_audience }), "");
     var restored: InputAudience = .{ .own_table_id = 20, .rows_complete = true };

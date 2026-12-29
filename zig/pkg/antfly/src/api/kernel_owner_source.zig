@@ -119,9 +119,9 @@ test "native index owner adapter rejects cancellation deadline and foreign group
         try std.testing.expectError(expected, source.applyNativeIndexOwnerClaimsAtRoot(std.testing.allocator, 7, "rows", undefined, context));
         try std.testing.expectError(expected, source.consumeNativeIndexSourceAtRoot(std.testing.allocator, 7, "rows", undefined, context));
         try std.testing.expectError(expected, source.stepNativeIndexOwnerInstallationAtRoot(std.testing.allocator, 7, "rows", undefined, 1, context));
-        try std.testing.expectError(expected, source.applyNativeIndexOwnerReleaseAtRoot(std.testing.allocator, 7, "rows", undefined, 1, 1, context));
+        try std.testing.expectError(expected, source.applyNativeIndexOwnerReleaseAtRoot(std.testing.allocator, 7, "rows", undefined, 1, 1, null, context));
         try std.testing.expectError(expected, source.completeNativeIndexOwnerCancellationAtRoot(std.testing.allocator, 7, "rows", identity, 1, context));
-        try std.testing.expectError(expected, source.applyNativeIndexOwnerCancellationReleaseAtRoot(std.testing.allocator, 7, "rows", undefined, 1, 1, context));
+        try std.testing.expectError(expected, source.applyNativeIndexOwnerCancellationReleaseAtRoot(std.testing.allocator, 7, "rows", undefined, 1, 1, null, context));
         try std.testing.expectError(expected, source.cancelNativeIndexOwnerIntent(std.testing.allocator, 7, "rows", undefined, context));
         try std.testing.expectError(expected, source.cleanupNativeIndexOwner(std.testing.allocator, 7, "rows", identity, context));
         try std.testing.expectError(expected, source.collectNativeIndexOwnerGarbage(std.testing.allocator, 7, "rows", identity, context));
@@ -10072,9 +10072,21 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
     };
 
+    /// A warm owner may predate the current permission read. Rejoin its
+    /// actual image and execution instance under the same lease that will
+    /// apply (or observe the durable retry of) the terminal release.
+    fn requireAdoptedIndexLease(alloc: std.mem.Allocator, lease: *Lease, expected: @import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding) !void {
+        const Pin = @import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin;
+        const native = lease.entry.sql_persistence orelse return error.IndexOwnerReceiptChanged;
+        if (native.kind != .unlogged or !native.eql(expected.descriptor)) return error.IndexOwnerReceiptChanged;
+        const current = try lease.owner().nativeRelationBinding(alloc, lease.entry.table_name);
+        if (!native.eql(current.descriptor) or !std.mem.eql(u8, &current.native_instance, &expected.native_instance) or
+            !(try Pin.fromBinding(current)).eql(try Pin.fromBinding(expected))) return error.IndexOwnerReceiptChanged;
+    }
+
     /// One applying lease binds both the terminal effect and its root evidence.
     /// Exact retries use the durable terminal record, not retired job state.
-    pub fn applyNativeIndexOwnerReleaseAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, intent: @FieldType(native_index_control.ReleaseOutcome, "intent"), expected_root_generation: u64, signing_root_incarnation: u128, context: request_operation.RequestContext) !RootedNativeIndexOwnerRelease {
+    pub fn applyNativeIndexOwnerReleaseAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, intent: @FieldType(native_index_control.ReleaseOutcome, "intent"), expected_root_generation: u64, signing_root_incarnation: u128, adopted: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding, context: request_operation.RequestContext) !RootedNativeIndexOwnerRelease {
         try context.ensureActive();
         try intent.validate();
         if (expected_root_generation == 0) return error.PrivateIndexRootRecoveryRequired;
@@ -10083,6 +10095,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var lease = try self.acquireIndexOwner(group_id, table_name, identity, context);
         defer lease.deinit();
         try requireAcceptedNativeRootGeneration(lease.entry.generation, expected_root_generation);
+        if (adopted) |expected| try requireAdoptedIndexLease(alloc, &lease, expected);
         const encoded = try std.json.Stringify.valueAlloc(alloc, intent, .{});
         defer alloc.free(encoded);
         if (encoded.len > 32 * 1024) return error.TransactionTooLarge;
@@ -10124,7 +10137,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// A fresh metadata grant selects the expected physical generation. Check
     /// it on the SAME applying lease before invoking the irreversible effect;
     /// a post-effect signing check cannot protect a replacement root's fence.
-    pub fn applyNativeIndexOwnerCancellationReleaseAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, intent: @FieldType(native_index_control.CancellationReleaseOutcome, "intent"), expected_root_generation: u64, signing_root_incarnation: u128, context: request_operation.RequestContext) !RootedNativeIndexOwnerCancellationRelease {
+    pub fn applyNativeIndexOwnerCancellationReleaseAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, intent: @FieldType(native_index_control.CancellationReleaseOutcome, "intent"), expected_root_generation: u64, signing_root_incarnation: u128, adopted: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding, context: request_operation.RequestContext) !RootedNativeIndexOwnerCancellationRelease {
         try context.ensureActive();
         try intent.validate();
         if (expected_root_generation == 0) return error.PrivateIndexRootRecoveryRequired;
@@ -10133,6 +10146,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var lease = try self.acquireIndexOwner(group_id, table_name, identity, context);
         defer lease.deinit();
         try requireAcceptedNativeRootGeneration(lease.entry.generation, expected_root_generation);
+        if (adopted) |expected| try requireAdoptedIndexLease(alloc, &lease, expected);
         const encoded = try std.json.Stringify.valueAlloc(alloc, intent, .{});
         defer alloc.free(encoded);
         if (encoded.len > 32 * 1024) return error.TransactionTooLarge;
@@ -17081,6 +17095,12 @@ fn qualifyVolatileFailedClose(abandon_at_deadline: bool) !void {
         defer first.deinit();
         try std.testing.expect(first.exclusive);
         try std.testing.expectEqual(initial_binding.physical_root_incarnation, (try first.owner().nativeRelationBinding(a, "rows")).physical_root_incarnation);
+        try ProvisionedKernelOwnerSource.requireAdoptedIndexLease(a, &first, adopted_binding);
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, ProvisionedKernelOwnerSource.requireAdoptedIndexLease(a, &first, initial_binding));
+        var another_image = adopted_binding;
+        another_image.physical_root_incarnation ^= 1;
+        if (another_image.physical_root_incarnation == 0) another_image.physical_root_incarnation = 2;
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, ProvisionedKernelOwnerSource.requireAdoptedIndexLease(a, &first, another_image));
         first.requestTransientRetirement();
     }
     try std.testing.expectEqual(@as(usize, 0), next_source.entries.items.len);
@@ -17327,8 +17347,10 @@ fn workerCallbackStatus(context_op: ?u32, err: anyerror) abi.Status {
     if (context_op) |raw| {
         const op = std.enums.fromInt(ContextOperation, raw) orelse return status;
         switch (op) {
-            .lookup, .query, .scan, .edges, .artifacts, .artifact_inputs, .artifact_input_row_evidence, .request, .topology => {
+            .lookup, .query, .scan, .edges, .artifacts, .artifact_inputs, .artifact_input_row_evidence, .statement_audience_ready, .request, .topology => {
                 const operational = @import("read_operational_errors.zig").normalizeDistributedQueryOperationalError(err);
+                if (op == .statement_audience_ready and (err == error.PreDispatchDecisionAdmissionUnavailable or err == error.ConfigurationSealed))
+                    return kernel_error_identity.statusFromError(error.StorageReadTemporarilyUnavailable);
                 if (operational == error.DistributedQueryUnavailable or err == error.CatalogRoutingUnavailable)
                     return kernel_error_identity.statusFromError(error.StorageReadTemporarilyUnavailable);
                 return status;
@@ -17438,6 +17460,10 @@ test "enrichment callback cancels owner waits and discards late artifact tokens"
 test "enrichment callback preserves work handoff across the storage owner ABI" {
     const begin = @backingInt(ContextOperation.begin_work);
     const lookup = @backingInt(ContextOperation.lookup);
+    const statements = @backingInt(ContextOperation.statement_audience_ready);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, kernel_error_identity.statusToError(workerCallbackStatus(statements, error.TableTopologyProtocolUpgradeRequired)));
+    for ([_]anyerror{ error.LeaderUnavailable, error.GroupLeaderUnavailable, error.PreDispatchDecisionAdmissionUnavailable, error.ConfigurationSealed }) |err|
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, kernel_error_identity.statusToError(workerCallbackStatus(statements, err)));
     for ([_]anyerror{
         error.ShardWorkChanged,         error.TableNotMounted,                         error.PrefixChanged,
         error.GroupLeaderUnavailable,   error.PreDispatchDecisionAdmissionUnavailable, error.QuorumUnavailable,

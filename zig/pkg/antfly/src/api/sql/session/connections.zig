@@ -32,6 +32,61 @@ const Directory = struct { entries: []const Entry = &.{} };
 
 pub const Owned = std.json.Parsed(record.Record);
 
+/// Describe and pull-based reads have no executing command ticket. Only the
+/// TEMP owner already enrolled by this socket may supply their private schema.
+/// Observe its journal entry and the live connection on the same read cut.
+pub const WireTemporaryRead = struct {
+    const producer = @import("command_producer.zig");
+    const Owner = producer.TemporaryOwner;
+
+    id: [32]u8,
+    principal: []const u8,
+    node: u64,
+    instance: [16]u8,
+    database: []const u8,
+    now_ms: u64,
+
+    pub fn capture(self: WireTemporaryRead, store: *transactions.DurableSessionStore, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext) !?Owner {
+        try context.ensureActive();
+        return switch (store.backend) {
+            .docstore => |backend| blk: {
+                var txn = try backend.beginReadTxn();
+                defer txn.abort();
+                break :blk try self.captureTxn(a, &txn);
+            },
+            .runtime => |backend| blk: {
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    var txn = try store.beginRoutingRead(backend, context);
+                    defer txn.abort();
+                    break :blk self.captureTxn(a, &txn) catch |err| {
+                        if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                        return err;
+                    };
+                }
+            },
+        };
+    }
+
+    fn captureTxn(self: WireTemporaryRead, a: std.mem.Allocator, txn: anytype) !?Owner {
+        var command = (try producer.readTxn(a, txn, self.id)) orelse return null;
+        defer command.deinit();
+        const retained = command.value.temporary_owner orelse return null;
+        // FINISH can still be in the outbox after a completed statement.
+        if (command.value.recovery or command.value.registration.lease.expires_at_ms <= self.now_ms or
+            (command.value.phase != .idle and command.value.phase != .finishing)) return error.SqlConnectionBusy;
+        var live = try loadTxn(txn, a, self.id, self.principal, self.node, self.now_ms);
+        defer live.deinit();
+        const connection = live.value;
+        if (connection.state == .beginning or connection.state == .uncertain) return error.SqlConnectionBusy;
+        if (connection.durable_http or !std.mem.eql(u8, connection.database, self.database) or
+            !std.meta.eql(connection.wire_epoch, @as(?[16]u8, self.instance))) return error.SqlTemporaryRelationNotOwned;
+        const owner = try @import("../catalog/relation_lifetimes.zig").ownerFromConnection(connection, self.instance, self.node);
+        if (!retained.eql(owner)) return error.SqlTemporaryRelationNotOwned;
+        return owner;
+    }
+};
+
 pub fn load(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, id: [32]u8, principal: []const u8, owner_node_id: u64, now_ms: u64) !Owned {
     return loadWithCommand(store, alloc, id, principal, owner_node_id, now_ms, null);
 }
@@ -1069,6 +1124,68 @@ test "HTTP connection directory preserves concurrent creates and closes" {
             };
         }
     }
+}
+
+test "HTTP connection keeps pgwire TEMP reads bound to the live socket and enrolled generation" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const authority = @import("../../../system_catalog/lock_authority.zig");
+    const producer = @import("command_producer.zig");
+    const Fixture = struct {
+        id: [32]u8,
+        command: []const u8,
+        connection: []const u8,
+
+        pub fn get(self: *const @This(), key: []const u8) anyerror![]const u8 {
+            if (!std.mem.endsWith(u8, key, &self.id)) return error.NotFound;
+            return if (std.mem.startsWith(u8, key, record.prefix)) self.connection else self.command;
+        }
+    };
+    const connection: record.Record = .{ .id = @splat('a'), .wire_epoch = @splat(1), .principal = "alice", .owner_node_id = 0, .expires_at_ms = 1000, .database = "main", .namespace = "public" };
+    const owner = try @import("../catalog/relation_lifetimes.zig").ownerFromConnection(connection, @splat(1), 0);
+    var command: producer.Record = .{
+        .principal = "alice",
+        .instance = @splat(1),
+        .actor = .{ .session_user = .bootstrap, .credential = "" },
+        .registration = .{ .connection = connection.id, .nonce = @splat(2), .standalone = true, .lease = .{ .backend = .{ .incarnation = @splat(3), .id = @splat(4), .fence = 1 }, .node = 0, .database = 1, .principal = try authority.principalDigest(a, .bootstrap), .expires_at_ms = 900 } },
+        .phase = .idle,
+        .temporary_owner = owner,
+    };
+    var txn: Fixture = .{ .id = connection.id, .command = try std.json.Stringify.valueAlloc(scratch, command, .{}), .connection = try std.json.Stringify.valueAlloc(scratch, connection, .{}) };
+    const current: WireTemporaryRead = .{ .id = connection.id, .principal = "alice", .node = 0, .instance = @splat(1), .database = "main", .now_ms = 100 };
+    try std.testing.expect((try current.captureTxn(a, &txn)).?.eql(owner));
+
+    var other = current;
+    other.id = @splat('b');
+    try std.testing.expect(try other.captureTxn(a, &txn) == null);
+    other = current;
+    other.principal = "mallory";
+    try std.testing.expectError(error.SqlConnectionNotFound, other.captureTxn(a, &txn));
+    other = current;
+    other.database = "foreign";
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, other.captureTxn(a, &txn));
+    other = current;
+    other.instance = @splat(2);
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, other.captureTxn(a, &txn));
+    other = current;
+    other.now_ms = 900;
+    try std.testing.expectError(error.SqlConnectionBusy, other.captureTxn(a, &txn));
+
+    command.recovery = true;
+    txn.command = try std.json.Stringify.valueAlloc(scratch, command, .{});
+    try std.testing.expectError(error.SqlConnectionBusy, current.captureTxn(a, &txn));
+    command.recovery = false;
+    txn.command = try std.json.Stringify.valueAlloc(scratch, command, .{});
+    var successor = connection;
+    successor.generation += 1;
+    txn.connection = try std.json.Stringify.valueAlloc(scratch, successor, .{});
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, current.captureTxn(a, &txn));
+    command.temporary_owner = null;
+    command.temporary_retirement = .{ .owner = owner };
+    txn.command = try std.json.Stringify.valueAlloc(scratch, command, .{});
+    try std.testing.expect(try current.captureTxn(a, &txn) == null);
 }
 
 test "pgwire notifications renew only the live socket epoch without changing SQL lifecycle revisions" {

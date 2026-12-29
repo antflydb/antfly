@@ -39252,8 +39252,25 @@ test "SQL relation lifetime snapshot cohorts retain native routes Boot authority
         deny_capture: bool = false,
         stale_boot: bool = false,
         wrong_descriptor: bool = false,
-        fn admin(_: *anyopaque) anyerror!metadata_api.AdminSnapshot {
-            return error.UnexpectedAdminRead;
+        stores: [2]metadata_table_manager.StoreRecord = .{
+            .{ .store_id = 1, .node_id = 7, .role = "metadata", .api_url = "http://issuer", .health_class = "healthy", .live = true },
+            .{ .store_id = 8, .node_id = 7, .role = "data", .api_url = "http://native-owner", .health_class = "healthy", .live = true },
+        },
+        fn admin(raw: *anyopaque) anyerror!metadata_api.AdminSnapshot {
+            const fixture: *@This() = @ptrCast(@alignCast(raw));
+            if (fixture.local_node == 7) return error.UnexpectedAdminRead;
+            // Only the remote hop may need the store registry. The compact
+            // route still supplies every table, range and owner binding.
+            return .{
+                .status = .{ .metadata_group_id = fixture.fence.metadata_group_id, .metrics = .{} },
+                .tables = &.{},
+                .ranges = &.{},
+                .stores = &fixture.stores,
+                .placement_intents = &.{},
+                .split_transitions = &.{},
+                .merge_transitions = &.{},
+                .merged_group_statuses = &.{},
+            };
         }
         fn freeAdmin(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
         fn route(raw: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: ?u64) anyerror!table_catalog.RouteResult {
@@ -39288,9 +39305,8 @@ test "SQL relation lifetime snapshot cohorts retain native routes Boot authority
         fn status(_: *anyopaque, _: u64) raft_mod.HostedReplicaStatus {
             @panic("native cohort must never ask Raft replica status");
         }
-        fn uri(_: *anyopaque, alloc: std.mem.Allocator, owner: u64) anyerror!?[]u8 {
-            if (owner != 7) return error.SqlRelationOwnerUnavailable;
-            return try alloc.dupe(u8, "http://native-owner");
+        fn uri(_: *anyopaque, _: std.mem.Allocator, _: u64) anyerror!?[]u8 {
+            return error.UnexpectedNodeOnlyRoute;
         }
         fn router(fixture: *@This()) table_router.HostedGroupRouter {
             return .{ .ptr = fixture, .vtable = &.{ .local_node_id = node, .local_status = status, .node_base_uri = uri } };
@@ -39342,6 +39358,7 @@ test "SQL relation lifetime snapshot cohorts retain native routes Boot authority
         fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) anyerror!http_common.HttpResponse {
             const fixture: *@This() = @ptrCast(@alignCast(raw));
             fixture.rpc_calls += 1;
+            try std.testing.expect(std.mem.startsWith(u8, request.uri, "http://native-owner/"));
             var route_value = try std.json.parseFromSlice(metadata_api.CatalogRouteFence, alloc, request.header(metadata_api.catalog_route_fence_header) orelse return error.Forbidden, .{});
             defer route_value.deinit();
             var captured = route_value.value;
@@ -39444,6 +39461,11 @@ test "SQL relation lifetime snapshot cohorts retain native routes Boot authority
     try std.testing.expectEqual(@as(usize, 0), fixture.barrier_calls);
     try std.testing.expectEqual(@as(usize, 2), fixture.captures);
     try std.testing.expect(fixture.rpc_calls > 0 and fixture.admitted > 0);
+    const delivered = fixture.rpc_calls;
+    fixture.stores[1].store_id = 9;
+    try std.testing.expectError(error.SqlRelationOwnerUnavailable, routed.source().openRelationalSnapshotCohort(a, &.{target}, .read_index, null, null));
+    try std.testing.expectEqual(delivered, fixture.rpc_calls);
+    fixture.stores[1].store_id = 8;
     fixture.local_node = 7;
     fixture.stale_boot = true;
     try std.testing.expectError(error.SqlRelationOwnerChanged, routed.source().openRelationalSnapshotCohort(a, &.{target}, .read_index, null, null));

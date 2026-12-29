@@ -92,12 +92,7 @@ pub fn digest(bytes: []const u8) [32]u8 {
     return result;
 }
 
-pub fn jobIdentity(generation_set: [32]u8, target_schema_digest: [32]u8) [16]u8 {
-    var identity: [64]u8 = undefined;
-    @memcpy(identity[0..32], &generation_set);
-    @memcpy(identity[32..64], &target_schema_digest);
-    return digest(&identity)[0..16].*;
-}
+pub const jobIdentity = native.jobIdentity;
 
 pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Job) {
     if (bytes.len == 0 or bytes.len > 2 * 1024 * 1024) return error.InvalidConstraintRetirement;
@@ -107,9 +102,18 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Job) 
     return result;
 }
 
-/// Reject a stale retry before it can consume a proposal slot. Job creation
-/// and removal have their own checks in the applying catalog transaction.
+/// TEMP retirement begins in the issuing command's SQL catalog journal.
+/// Once admitted, the durable job can advance and retry after disconnect.
+pub fn requiresTemporaryCommand(before: topology.TableRecord, after: topology.TableRecord) bool {
+    if (before.relational_retirement_json.len != 0 or after.relational_retirement_json.len == 0) return false;
+    return (before.sql_persistence != null and before.sql_persistence.?.kind == .temporary) or
+        (after.sql_persistence != null and after.sql_persistence.?.kind == .temporary);
+}
+
+/// Reject an unjournaled reservation or stale retry before a generic
+/// compare-and-replace can consume a proposal slot.
 pub fn validateProposal(alloc: std.mem.Allocator, before: topology.TableRecord, after: topology.TableRecord) !void {
+    if (requiresTemporaryCommand(before, after)) return error.InvalidTableDefinitionReplacement;
     if (before.relational_retirement_json.len == 0 or after.relational_retirement_json.len == 0 or
         std.mem.eql(u8, before.relational_retirement_json, after.relational_retirement_json)) return;
     if (!try transitionAllowed(alloc, before, after)) return error.InvalidTableDefinitionReplacement;

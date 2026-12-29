@@ -348,6 +348,7 @@ pub const Primitives = struct {
     artifact_inputs_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
     row_evidence_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
     inherited_rows_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
+    statement_audience_ready_fn: ?*const fn (*anyopaque, Allocator, u64, db_types.CancellationToken) anyerror!bool = null,
     begin_work_fn: ?*const fn (*anyopaque, Allocator, u64, db_types.CancellationToken) anyerror![]u8 = null,
     propose_work_fn: ?*const fn (*anyopaque, Allocator, u64, []const u8, []const u8, command_mod.Command, db_types.CancellationToken) anyerror!void = null,
     /// Every group of a table.
@@ -361,7 +362,7 @@ pub const Primitives = struct {
     /// Parses a public QueryRequest body for routed execution.
     parse_query_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8, body: []const u8) anyerror!db_types.SearchRequest,
     /// Resolve membership keys and row digests at the issuing authority.
-    statement_fn: ?*const fn (*anyopaque, Allocator, @import("context_statement_transport.zig").Request, db_types.CancellationToken) anyerror![]const @import("context_statement_transport.zig").Member = null,
+    statement_fn: ?*const fn (*anyopaque, Allocator, @import("context_statement_transport.zig").Request, db_types.CancellationToken) anyerror!@import("context_statement_transport.zig").Page = null,
 };
 
 pub const max_scan_rows: u32 = 100_000;
@@ -548,6 +549,12 @@ pub const Host = struct {
                 const ready = if (check) |f| try f(p.ptr, group_id) else false;
                 return alloc.dupe(u8, if (ready) "1" else "0");
             },
+            .statement_audience_ready => {
+                try cancellation.check();
+                const ready = if (p.statement_audience_ready_fn) |check| try check(p.ptr, alloc, group_id, cancellation) else false;
+                try cancellation.check();
+                return alloc.dupe(u8, if (ready) "1" else "0");
+            },
             .begin_work => {
                 const begin = p.begin_work_fn orelse return error.ContextDependencyNotOwner;
                 try cancellation.check();
@@ -638,7 +645,7 @@ pub const Host = struct {
                 if (shape != .object) return error.InvalidQueryRequest;
                 const filtered = shape.object.contains("full_text_index") and shape.object.contains("filter_query");
                 const statement = ctx.cypherRequestValue(shape.object) or ctx.sqlRequestValue(shape.object);
-                const read = try self.openRead(a, group_id, table_name, body.table, if (body.table.len == 0 or statement) .none else if (filtered) .filtered else .indexes, cancellation);
+                const read = try self.openRead(a, group_id, table_name, body.table, if (statement) .none else if (filtered) .filtered else .indexes, cancellation);
                 defer read.close();
                 const name = read.table.name;
                 // A Cypher source's members are the source table's nodes the
@@ -647,7 +654,7 @@ pub const Host = struct {
                 if (statement) {
                     const statement_fn = p.statement_fn orelse return error.ContextSearchUnavailable;
                     try read.budget.checkpoint();
-                    const members = try statement_fn(p.ptr, a, .{
+                    const page = try statement_fn(p.ptr, a, .{
                         .owner_table_id = read.owner_table_id,
                         .source_table_id = read.table.table_id,
                         .source_table = name,
@@ -655,18 +662,24 @@ pub const Host = struct {
                         .statement = body.request,
                     }, read.budget.cancellation);
                     try read.budget.checkpoint();
-                    if (members.len > body.k) return error.ContextBudgetExceeded;
-                    const rows = try hydrateMembers(read, alloc, a, members, body.statement_evidence);
-                    return read.release(alloc, try host_json.encodePageAlloc(alloc, rows, true));
+                    if (page.members.len > body.k) return error.ContextBudgetExceeded;
+                    host_json.checkStatementBinding(a, read.table.table_id, body.request, if (ctx.sqlRequestValue(shape.object)) .sql else .cypher, page.audience) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.StoredDestinationAuthorizationRevoked,
+                    };
+                    const rows = try hydrateMembers(read, alloc, a, page.members, body.statement_evidence);
+                    return read.release(alloc, try host_json.encodeStatementPageAlloc(alloc, rows, true, page.audience));
                 }
                 if (body.statement_evidence) return error.InvalidQueryRequest;
-                var req = try p.parse_query_fn(p.ptr, a, name, body.request);
+                var req = try p.parse_query_fn(p.ptr, a, name, try bindPrivateAliases(a, read.table, body.request));
                 req.include_stored = true;
                 req.include_all_fields = true;
-                const proof: RankedEvidence = if (body.table.len != 0) (try bindRankedText(a, read.table, shape, &req, p.collect)) orelse .{} else .{};
+                const admission = try admitPrivateSearch(a, p, read.table, shape, &req);
+                const proof: RankedEvidence = if (body.table.len != 0) admission else .{};
                 if (req.limit == 0 or req.limit > body.k) req.limit = body.k;
                 req.execution_deadline_ns = read.budget.deadline_ns;
                 req.cancellation = read.budget.cancellation;
+                try read.budget.checkpoint();
                 var response = (try read.reads.query(alloc, name, req, .read_index)) orelse return error.ContextSearchUnavailable;
                 defer response.deinit(alloc);
                 try read.budget.checkpoint();
@@ -934,6 +947,96 @@ const RankedProducer = struct {
     sources: []const u64,
 };
 
+/// Bind against the same catalog the read lease will recheck. The private
+/// parser has no public semantic resolver to turn aliases into physical names.
+fn bindPrivateAliases(a: Allocator, table: TableInfo, body: []const u8) ![]const u8 {
+    const aliases = local.api_index_metadata.aliases;
+    if (std.mem.indexOf(u8, table.indexes_json, aliases.key) == null and
+        std.mem.indexOfScalar(u8, table.indexes_json, '\\') == null) return body;
+    const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, table.indexes_json, .{});
+    if (catalog != .object) return error.InvalidTableIndexMetadata;
+    if (!catalog.object.contains(aliases.key)) return body;
+    const lowered = (try local.api_query_contract.lowerPublicQueryShapeAlloc(a, body)) orelse body;
+    const query = try aliases.parseBoundQuery(a, catalog, lowered);
+    const fences = query.object.get("_index_alias_fences") orelse return body;
+    for (fences.array.items) |*fence| {
+        if (fence.object.get("incarnation").?.integer != 0) continue;
+        const name = fence.object.get("name").?.string;
+        const config = catalog.object.get(name) orelse return error.InvalidTableIndexMetadata;
+        const identity = (try @import("indexes.zig").indexRuntimeIdentity(a, name, config)) orelse return error.InvalidTableIndexMetadata;
+        try fence.object.put(a, "incarnation", .{ .integer = @intCast(identity.incarnation) });
+    }
+    return std.json.Stringify.valueAlloc(a, query, .{});
+}
+
+fn requireTableSelectors(a: Allocator, sources: []const ctx.Source) !void {
+    for (sources) |source| {
+        if (source.kind != .search or source.search.request.len == 0) continue;
+        const request = try std.json.parseFromSliceLeaky(std.json.Value, a, source.search.request, .{});
+        if (request != .object or ctx.sqlRequestValue(request.object) or ctx.cypherRequestValue(request.object))
+            return error.Forbidden;
+    }
+}
+
+fn requirePrivateProducers(a: Allocator, collect: CollectEnrichments, table: TableInfo, artifacts: []const []const u8) !void {
+    for (try collect.collect_fn(a, table.indexes_json)) |cfg| {
+        if (cfg.context_sources_json.len == 0) continue;
+        for (artifacts) |artifact| {
+            if (std.mem.eql(u8, cfg.name, artifact)) break;
+        } else continue;
+        var declaration = try ctx.parseStoredJson(a, cfg.context_sources_json);
+        defer declaration.deinit();
+        try requireTableSelectors(a, declaration.sources);
+    }
+}
+
+/// The worker has no independent statement or administrator grant. Its
+/// table declarations can cover only table identities. Check the retained
+/// ledger under the index lease, including empty pages and replaced recipes.
+fn coveredSources(a: Allocator, owner: u64, ids: []const u64) ![]const []const u8 {
+    const store = local.storage_db_enrichment_context_dependency_store;
+    const own = std.mem.indexOfScalar(u64, ids, owner) != null;
+    const allowed = try a.alloc([]const u8, ids.len + @as(usize, @intFromBool(own)));
+    for (ids, 0..) |id, i| {
+        var buf: [store.max_server_table_identity_len]u8 = undefined;
+        allowed[i] = try store.coveredPublicationIdentityAlloc(a, store.formatServerTableIdentity(&buf, id));
+    }
+    if (own) allowed[ids.len] = try store.coveredPublicationIdentityAlloc(a, "");
+    std.mem.sort([]const u8, allowed, {}, @import("context_index_access.zig").lessThan);
+    return allowed;
+}
+
+/// An exact ranked proof already pins and guards all its inputs. Other
+/// shapes still need admission before any rows can reach the generator.
+/// They gain no new evidence for releasing a downstream publication.
+fn admitPrivateSearch(a: Allocator, p: Primitives, table: TableInfo, shape: std.json.Value, req: *db_types.SearchRequest) !RankedEvidence {
+    if (req.recorded_context_audience != null) return error.InvalidQueryRequest;
+    if (try bindRankedText(a, table, shape, req, p.collect)) |proof| return proof;
+    const access = @import("context_index_access.zig");
+    const selected = try access.selectAlloc(a, table.indexes_json, req.*);
+    if (selected.roots.len == 0 and !selected.all_artifacts) return .{};
+    try @import("distributed_graph.zig").requireArtifactGraphFilters(a, req.*);
+    const tables = try p.tables_fn(p.ptr, a);
+    const owner = findByName(tables, table.name) orelse return error.TopologyChanged;
+    if (owner.table_id != table.table_id or !std.mem.eql(u8, owner.indexes_json, table.indexes_json)) return error.TopologyChanged;
+    const producers = try access.producerScopeAlloc(a, tables, owner, selected.roots);
+    try requirePrivateProducers(a, p.collect, owner, producers.owner_artifacts);
+    for (producers.upstream) |upstream| try requirePrivateProducers(a, p.collect, upstream.table, upstream.artifacts);
+    const ids = try a.alloc(u64, producers.source_tables.len);
+    for (producers.source_tables, ids) |name, *id| {
+        const source = findByName(tables, name) orelse return error.TopologyChanged;
+        id.* = source.table_id;
+    }
+    if (selected.index_fences.len != 0)
+        req.index_alias_fences = try std.mem.concat(a, db_types.IndexAliasFence, &.{ req.index_alias_fences, selected.index_fences });
+    req.recorded_context_audience = .{
+        .all_artifacts = selected.all_artifacts,
+        .artifacts = if (selected.all_artifacts) &.{} else producers.owner_artifacts,
+        .allowed_source_ids = try coveredSources(a, owner.table_id, ids),
+    };
+    return .{};
+}
+
 /// Direct documents, live predicates and manual graph traversals read
 /// only the declared tables. Ranked requests and generated edges may
 /// depend on additional producers. Storage checks retained memberships
@@ -956,7 +1059,7 @@ fn rankedProducer(a: Allocator, table: TableInfo, catalog: std.json.Value, name:
     if (inputs != .array or inputs.array.items.len == 0) return null;
     const configs = try collect.collect_fn(a, table.indexes_json);
     var names: std.StringArrayHashMapUnmanaged(void) = .empty;
-    var ids: std.StringArrayHashMapUnmanaged(u64) = .empty;
+    var ids: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
     const store = local.storage_db_enrichment_context_dependency_store;
     for (inputs.array.items) |input| {
         if (input != .object or input.object.count() != 2) return null;
@@ -973,6 +1076,7 @@ fn rankedProducer(a: Allocator, table: TableInfo, catalog: std.json.Value, name:
         var declaration = try ctx.parseStoredJson(a, cfg.context_sources_json);
         defer declaration.deinit();
         if (declaration.sources.len == 0) return null;
+        try requireTableSelectors(a, declaration.sources);
         for (declaration.sources) |source| {
             if (source.artifact_names.len != 0) return null;
             switch (source.kind) {
@@ -981,15 +1085,13 @@ fn rankedProducer(a: Allocator, table: TableInfo, catalog: std.json.Value, name:
                 .search => return null,
             }
             const id = if (source.table_id.len == 0) table.table_id else store.parseServerTableIdentity(source.table_id) orelse return null;
-            if (!ids.contains(source.table_id)) try ids.put(a, try a.dupe(u8, source.table_id), id);
+            try ids.put(a, id, {});
         }
     }
-    const allowed = try a.dupe([]const u8, ids.keys());
-    std.mem.sort([]const u8, allowed, {}, @import("context_index_access.zig").lessThan);
     return .{
         .fence = .{ .name = name, .incarnation = incarnation },
-        .audience = .{ .artifacts = names.keys(), .allowed_source_ids = allowed },
-        .sources = ids.values(),
+        .audience = .{ .artifacts = names.keys(), .allowed_source_ids = try coveredSources(a, table.table_id, ids.keys()) },
+        .sources = ids.keys(),
     };
 }
 
@@ -1268,6 +1370,7 @@ test "context host withholds changed statement images and rechecks empty results
         changed: bool = false,
         empty: bool = false,
         artifacts: bool = false,
+        misbound: bool = false,
         const row = "{\"visible\":true}";
         const consistency_type = local.storage_read_consistency.ReadConsistency;
 
@@ -1315,17 +1418,19 @@ test "context host withholds changed statement images and rechecks empty results
                 \\{"responses":[{"hits":{"hits":[{"_id":"a","_source":{"visible":true}}]}}]}
             ) };
         }
-        fn members(ptr: *anyopaque, a: Allocator, request: transport.Request, _: db_types.CancellationToken) ![]const transport.Member {
+        fn members(ptr: *anyopaque, a: Allocator, request: transport.Request, _: db_types.CancellationToken) !transport.Page {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqual(7, request.owner_table_id);
             try std.testing.expectEqual(9, request.source_table_id);
             try std.testing.expectEqualStrings("people", request.source_table);
-            if (self.empty) return &.{};
-            return a.dupe(transport.Member, &.{.{
+            const Evidence = local.storage_db_enrichment_context_dependency_store.StatementAudience;
+            const audience = try (Evidence{ .source_id = if (self.misbound) 11 else 9, .sql_table_id = 13 }).encode(a);
+            if (self.empty) return .{ .members = &.{}, .audience = audience };
+            return .{ .audience = audience, .members = try a.dupe(transport.Member, &.{.{
                 .key = "a",
                 .source_digest = local.storage_db_enrichment_context_dependency_store.sourceRowDigest(row),
                 .statement_artifact_inputs_json = if (self.artifacts) "{\"approved\":true}" else null,
-            }});
+            }}) };
         }
     };
     const a = std.testing.allocator;
@@ -1354,12 +1459,15 @@ test "context host withholds changed statement images and rechecks empty results
     probe.changed = true;
     try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, host.call(a, op, 71, "docs", statement));
     probe.empty = true;
+    probe.misbound = true;
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, host.call(a, op, 71, "docs", statement));
+    probe.misbound = false;
     probe.invalid = true;
     try std.testing.expectError(error.TopologyChanged, host.call(a, op, 71, "docs", statement));
     try std.testing.expectError(error.TopologyChanged, host.call(a, @backingInt(host_json.Op.lookup), 71, "docs",
         \\{"table":"srv:9","key":"missing"}
     ));
-    try std.testing.expectEqual(7, probe.opens);
+    try std.testing.expectEqual(8, probe.opens);
     try std.testing.expectEqual(probe.opens, probe.closes);
     try std.testing.expectEqual(4, probe.verified);
 }
@@ -1997,6 +2105,196 @@ test "ranked primary and captured artifact audiences activate together and remai
     }
 }
 
+test "ranked private worker admits every selected producer before dispatch" {
+    const Probe = struct {
+        notes: TableInfo = .{ .table_id = 42, .name = "notes", .indexes_json = "{}" },
+        calls: usize = 0,
+
+        fn get(ptr: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ptr));
+        }
+        fn tables(ptr: *anyopaque, a: Allocator) ![]const TableInfo {
+            return a.dupe(TableInfo, &.{ get(ptr).notes, .{ .table_id = 17, .name = "inputs", .indexes_json = "{}" } });
+        }
+        fn open(ptr: *anyopaque, _: Allocator, request: SourceRequest) !SourceRead {
+            try std.testing.expect(request.query_definition == .indexes);
+            return .{
+                .ptr = ptr,
+                .table = get(ptr).notes,
+                .owner_table_id = if (request.source_table_id == null) 42 else 7,
+                .reads = .{ .ptr = ptr, .vtable = &.{ .lookup = undefined, .query = query, .scan = undefined } },
+                .budget = .{ .cancellation = request.cancellation },
+                .validate_fn = verify,
+                .close_fn = close,
+            };
+        }
+        fn verify(_: *anyopaque) !void {}
+        fn close(_: *anyopaque) void {}
+        fn parse(_: *anyopaque, a: Allocator, name: []const u8, body: []const u8) !db_types.SearchRequest {
+            return (try local.api_query_contract.parseQueryRequest(a, null, name, body)).req;
+        }
+        fn query(ptr: *anyopaque, a: Allocator, _: []const u8, req: db_types.SearchRequest, _: local.storage_read_consistency.ReadConsistency) !?local.api_query_response.QueryResponse {
+            get(ptr).calls += 1;
+            const name = req.full_text_queries[0].index_name;
+            if (std.mem.eql(u8, name, "ordinary")) {
+                try std.testing.expect(req.recorded_context_audience == null);
+            } else {
+                try std.testing.expectEqualStrings("notes_text", name);
+                try std.testing.expectEqual(1, req.index_alias_fences.len);
+                try std.testing.expectEqualStrings(name, req.index_alias_fences[0].name);
+                try std.testing.expectEqual(21, req.index_alias_fences[0].incarnation);
+                const audience = req.recorded_context_audience orelse return error.TestUnexpectedResult;
+                try audience.validate();
+                try std.testing.expectEqualDeep(@as([]const []const u8, &.{"note"}), audience.artifacts);
+                try std.testing.expectEqualDeep(@as([]const []const u8, &.{"covered:v1:srv:17"}), audience.allowed_source_ids);
+            }
+            return .{ .json = try a.dupe(u8, "{}") };
+        }
+        fn search(host: *Host, a: Allocator, index: []const u8, own: bool, broad: bool) !void {
+            const request = try std.json.Stringify.valueAlloc(a, .{
+                .full_text_index = index,
+                .full_text_search = .{ .field = "statement", .match = "moon" },
+                .limit = 1,
+                .offset = if (broad) @as(?u32, 1) else null,
+            }, .{ .emit_null_optional_fields = false });
+            const table: []const u8 = if (own) "" else "srv:42";
+            const input = try std.json.Stringify.valueAlloc(a, .{ .table = table, .request = request, .k = 1 }, .{});
+            const page = try host.call(std.testing.allocator, @backingInt(host_json.Op.request), 71, if (own) "notes" else "outputs", input);
+            defer std.testing.allocator.free(page);
+            const result = try std.json.parseFromSliceLeaky(host_json.WirePage, a, page, .{});
+            if (broad or own or std.mem.eql(u8, index, "live")) {
+                try std.testing.expect(result.ranked_primary_table_id == null and result.ranked_producer_audience == null);
+            } else if (std.mem.eql(u8, index, "ordinary")) {
+                try std.testing.expectEqual(42, result.ranked_primary_table_id.?);
+            } else {
+                const proof = result.ranked_producer_audience orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(42, proof.corpus);
+                try std.testing.expectEqualSlices(u64, &.{17}, proof.sources);
+            }
+        }
+        fn configure(self: *@This(), a: Allocator, source: []const u8) !void {
+            const config = try admitAlloc(a, try tables(self, a), .{ .collect_fn = testCollect }, "notes", "note", try std.json.parseFromSliceLeaky(std.json.Value, a, source, .{}), null, null);
+            const note = .{ .artifact = "note", .field = "statement" };
+            self.notes.indexes_json = try std.json.Stringify.valueAlloc(a, .{
+                ._index_aliases = .{ .live = .{ .index = "notes_text" } },
+                .notes_text = .{ .type = "full_text", ._index_incarnation = 21, .sources = &.{note} },
+                .ordinary = .{ .type = "full_text", ._index_incarnation = 22, .field = "statement" },
+                .both = .{ .type = "full_text", ._index_incarnation = 23, .sources = .{ .{ .artifact = "other", .field = "statement" }, note } },
+                .derived = .{ .type = "full_text", ._index_incarnation = 24, .artifact_name = "child" },
+                .enrichments = .{
+                    .{ .name = "other", .kind = "asset", .field = "body" },
+                    .{ .name = "note", .kind = "asset", .field = "body", .context_sources_json = config },
+                    .{ .name = "child", .kind = "asset", .field = "body", .source_artifact_name = "note" },
+                },
+            }, .{});
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var probe: Probe = .{};
+    var host = Host{ .primitives = undefined };
+    host.primitives.ptr = &probe;
+    host.primitives.open_read_fn = Probe.open;
+    host.primitives.parse_query_fn = Probe.parse;
+    host.primitives.tables_fn = Probe.tables;
+    host.primitives.collect = .{ .collect_fn = testCollect };
+    for ([_][]const u8{
+        \\{"s":{"query":{"table":"inputs","sql":{"statement":"SELECT _id FROM inputs"}},"fields":["title"]}}
+        ,
+        \\{"s":{"query":{"table":"inputs","cypher":{"graph":"social","query":"MATCH (n) RETURN n"}},"fields":["title"]}}
+        ,
+    }) |statement| {
+        try probe.configure(a, statement);
+        for ([_][]const u8{ "live", "both", "derived" }) |index|
+            try std.testing.expectError(error.Forbidden, Probe.search(&host, a, index, false, false));
+        try std.testing.expectError(error.Forbidden, Probe.search(&host, a, "notes_text", true, false));
+        try std.testing.expectError(error.Forbidden, Probe.search(&host, a, "notes_text", false, true));
+    }
+    try std.testing.expectEqual(0, probe.calls);
+    try Probe.search(&host, a, "ordinary", false, false);
+    try probe.configure(a,
+        \\{"s":{"document":{"table":"inputs","key_from":"/id"},"fields":["title"]}}
+    );
+    try Probe.search(&host, a, "live", false, false);
+    try Probe.search(&host, a, "notes_text", false, true);
+    try Probe.search(&host, a, "notes_text", true, false);
+    try Probe.search(&host, a, "notes_text", false, false);
+    try std.testing.expectEqual(5, probe.calls);
+}
+
+test "ranked generated source requires covered graph history and independent statement permission" {
+    const store = local.storage_db_enrichment_context_dependency_store;
+    const Fixture = struct {
+        fn bind(a: Allocator, declaration: []const u8, expected_source: u64) !db_types.RecordedContextAudience {
+            const collect = CollectEnrichments{ .collect_fn = testCollect };
+            const tables = [_]TableInfo{
+                .{ .table_id = 42, .name = "notes", .indexes_json = "{}" },
+                .{ .table_id = 17, .name = "inputs", .indexes_json = "{}" },
+            };
+            const sources = try admitAlloc(a, &tables, collect, "notes", "note", try std.json.parseFromSliceLeaky(std.json.Value, a, declaration, .{}), null, null);
+            var table = tables[0];
+            table.indexes_json = try std.json.Stringify.valueAlloc(a, .{
+                .lookup = .{ .type = "full_text", ._index_incarnation = 21, .sources = &.{.{ .artifact = "note", .field = "statement" }} },
+                .enrichments = &.{.{ .name = "note", .context_sources_json = sources }},
+            }, .{});
+            const query = try std.json.parseFromSliceLeaky(std.json.Value, a,
+                \\{"full_text_index":"lookup","full_text_search":{"field":"statement","match":"moon"},"limit":1}
+            , .{});
+            var req: db_types.SearchRequest = .{ .full_text_queries = &.{.{ .name = "search", .index_name = "lookup", .query = .match_all }} };
+            const proof = (try bindRankedText(a, table, query, &req, collect)) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(u64, 42), proof.producer.?.corpus);
+            try std.testing.expectEqualSlices(u64, &.{expected_source}, proof.producer.?.sources);
+            return req.recorded_context_audience.?;
+        }
+
+        fn check(a: Allocator, scope: db_types.RecordedContextAudience, recorded: []const []const u8) !void {
+            var db = store.MemoryStore{ .alloc = a };
+            defer db.deinit();
+            var plan = store.Plan.init(a);
+            defer plan.deinit();
+            const prefix = try store.publicationAudiencePrefixAlloc(a, "note");
+            for (recorded) |id| try plan.put(try std.mem.concat(a, u8, &.{ prefix, id }), "");
+            try db.apply(&plan);
+            try store.requirePublicationAudience(a, db.reader(), scope.artifacts, scope.allowed_source_ids);
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const scope = try Fixture.bind(a,
+        \\{"walk":{"query":{"table":"inputs","graph_queries":{"walk":{"index":"links","traverse":{"start":{"keys":[{"$source":"/start"}]},"edge_types":["cites"],"max_depth":2}}}},"fields":["title"]}}
+    , 17);
+    try scope.validate();
+    const covered = try store.coveredPublicationIdentityAlloc(a, "srv:17");
+    try Fixture.check(a, scope, &.{covered});
+    try std.testing.expectError(error.Forbidden, Fixture.check(a, scope, &.{"srv:17"}));
+    const sql = try (store.StatementAudience{ .source_id = 17, .sql_table_id = 17 }).encode(a);
+    const graph = try (store.StatementAudience{ .source_id = 17, .graph = .{
+        .name = "social",
+        .graph_id = 1,
+        .graph_revision = 2,
+        .binding_digest = @splat(3),
+        .sources = &.{17},
+    } }).encode(a);
+    for ([_][]const u8{ "srv:17", "covered:v1:srv:9", sql, graph }) |extra|
+        try std.testing.expectError(error.Forbidden, Fixture.check(a, scope, &.{ covered, extra }));
+    for ([_][]const u8{
+        \\{"s":{"query":{"table":"inputs","sql":{"statement":"SELECT _id FROM inputs"}},"fields":["title"]}}
+        ,
+        \\{"s":{"query":{"table":"inputs","cypher":{"graph":"social","query":"MATCH (n) RETURN n"}},"fields":["title"]}}
+        ,
+    }) |declaration| try std.testing.expectError(error.Forbidden, Fixture.bind(a, declaration, 17));
+    const own = try Fixture.bind(a,
+        \\{"local":{"document":{"key_from":"/start"},"fields":["title"]}}
+    , 42);
+    try own.validate();
+    try Fixture.check(a, own, &.{ "covered:v1:", "covered:v1:srv:42" });
+    try std.testing.expectError(error.Forbidden, Fixture.check(a, own, &.{""}));
+    try std.testing.expectError(error.Forbidden, Fixture.check(a, own, &.{covered}));
+    try std.testing.expectError(error.Forbidden, Fixture.check(a, scope, &.{"covered:v1:"}));
+}
+
 test "ranked generated source pins every producer and ignores response claims" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2038,7 +2336,7 @@ test "ranked generated source pins every producer and ignores response claims" {
         const scope = req.recorded_context_audience.?;
         try scope.validate();
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{"note"}), scope.artifacts);
-        try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "srv:17", "srv:9" }), scope.allowed_source_ids);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "covered:v1:srv:17", "covered:v1:srv:9" }), scope.allowed_source_ids);
         const encoded = try hitsPageAlloc(a, a,
             \\{"responses":[{"hits":{"hits":[]}}],"ranked_producer_audience":{"corpus":99,"sources":[80]}}
         , proof.?);

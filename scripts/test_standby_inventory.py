@@ -437,6 +437,45 @@ def activated_seed(root, generation, **kwargs):
     return raw / seed.name
 
 
+@pytest.mark.parametrize("activation", [False, True])
+@pytest.mark.parametrize(
+    "version,fields,accepted",
+    [
+        (4, {}, True),
+        (4, {"minimum_artifact_journal_reader": 65}, False),
+        (5, {}, False),
+        (5, {"minimum_artifact_journal_reader": None}, False),
+        (5, {"minimum_artifact_journal_reader": 64}, False),
+        (5, {"minimum_artifact_journal_reader": 65.0}, False),
+        (5, {"minimum_artifact_journal_reader": 65}, True),
+        (5, {"minimum_artifact_journal_reader": 66}, False),
+        (6, {"minimum_artifact_journal_reader": 65}, False),
+    ],
+)
+def test_standby_inventory_binds_seed_reader_to_topology(
+    tmp_path, activation, version, fields, accepted
+):
+    root = tmp_path.resolve() / "standby"
+    if activation:
+        seed = activated_seed(root, "current", auth=False)
+        stopped_store(root / "live-generations/current")
+    else:
+        seed = capture_metadata(root, "current", auth=False)
+    topology = seed.parent / "TOPOLOGY.json"
+    doc = json.loads(topology.read_bytes())
+    doc.update(format_version=version, **fields)
+    topology.write_text(json.dumps(doc))
+    if accepted:
+        (copy,) = discover(root, {}, activation=activation)
+        digest = hashlib.sha256(topology.read_bytes()).hexdigest()
+        assert copy["topology_sha256"] == digest
+    else:
+        with pytest.raises(
+            ValueError, match="standby (artifact journal reader|capture topology)"
+        ):
+            discover(root, {}, activation=activation)
+
+
 @pytest.mark.parametrize("include_source", [True, False])
 def test_activation_inventory_replays_all_stopped_copies(
     tmp_path, include_source, capsys

@@ -103,6 +103,10 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
     var context = systemCatalogRequestContext(ctx, forwarding.remaining_ms);
     context.setting_admin = admin_grant;
     input.bindVerifiedAuthority(&context);
+    // Reject malformed private lookups before reading the catalog identity
+    // or asking the metadata owner to establish a quorum cut.
+    if (input == .resolve_many) input.authorizeDelegation(context) catch |err|
+        return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err));
     const callback = self.source.vtable.system_catalog orelse return ctx.status(426).text("catalog upgrade required");
     // Existing data servers read the catalog identity headers on resolver
     // mutations. Keep those headers during rolling data-server upgrades.

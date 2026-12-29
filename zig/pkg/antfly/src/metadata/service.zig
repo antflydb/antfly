@@ -3786,7 +3786,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         .begin_relational_index_publication => |bytes| {
             // Plan fields and table-reader requirements compose. A lower
             // table feature must never hide a scoped admission on raw replay.
-            required = @max(required, metadata_topology_protocol.indexPublicationBeginVersion(wire.requiresIndexCommandFence(bytes)));
+            required = @max(required, metadata_topology_protocol.indexPublicationBeginVersion(wire.requiresScopedIndexAdmission(bytes)));
         },
         .apply_system_catalog => |bytes| {
             const Mutation = struct {
@@ -3953,14 +3953,22 @@ test "scoped index admission requires its decoder independently of table feature
     try std.testing.expectEqual(protocol.sql_catalog_journal_version, try transitionRequiredCoordinatedDecoderVersion(a, annotation));
     for ([_][]const u8{
         "{\"plan\":{\"format_version\":1}}",
+        "{\"plan\":{\"before\":{\"sql_persistence\":null},\"schema_json\":\"sql_persistence\"}}",
         "{\"plan\":{\"schema_json\":\"index_command_fence\"}}",
         "{\"plan\":{\"schema_json\":\"{\\\"index_command_fence\\\":{}}\"}}",
     }) |bytes| try std.testing.expectEqual(protocol.index_publication_head_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .begin_relational_index_publication = bytes }));
     for ([_][]const u8{
         "{\"plan\":{\"format_version\":2,\"index_command_fence\":{}}}",
+        "{\"plan\":{\"format_version\":1,\"before\":{\"sql_\\u0070ersistence\":{\"kind\":\"unlogged\"}}}}",
         "{\"plan\":{\"index_command_\\u0066ence\":{},\"before\":{\"sql_persistence\":{}}}}",
         "{\"plan\":{\"table\":{\"schema_reader_requirements\":{\"semantic_version\":34,\"encoding_version\":34}},\"index_command_fence\":{}}}",
     }) |bytes| try std.testing.expectEqual(protocol.index_command_fence_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .begin_relational_index_publication = bytes }));
+    const pinned = "{\"signed\":{\"proof\":{\"native_\\u0070in\":{}},\"mldsa87\":{}},\"closure_mldsa87\":\"proof\"}";
+    for ([_]metadata_storage.TransitionCommand{
+        .{ .ack_relational_index_publication = pinned },
+        .{ .accept_relational_index_delivery = pinned },
+        .{ .complete_relational_index_source = pinned },
+    }) |command| try std.testing.expectEqual(protocol.index_command_fence_version, try transitionRequiredCoordinatedDecoderVersion(a, command));
 }
 
 test "SELinux approvals and authority updates require the ML-DSA-87 decoder" {
@@ -5001,11 +5009,13 @@ test "relational index publication admission requires its own coordinated decode
         "{\"cancellation\":{\"predecessor_pq\":null}}",
         "{\"cancellation\":{\"predecessor_pq\":{}}}",
         "{\"signed\":{\"mldsa\\u00387\":{}}}",
-        "{\"signed\":",
     }) |bytes| {
         const hybrid: metadata_storage.TransitionCommand = .{ .ack_relational_index_publication = bytes };
         try std.testing.expectEqual(metadata_topology_protocol.index_ack_pq_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, hybrid));
     }
+    // An incomplete frame cannot prove the absence of a native pin.
+    const malformed: metadata_storage.TransitionCommand = .{ .ack_relational_index_publication = "{\"signed\":" };
+    try std.testing.expectEqual(metadata_topology_protocol.index_command_fence_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, malformed));
     const delivery: metadata_storage.TransitionCommand = .{ .accept_relational_index_delivery = "{}" };
     try std.testing.expectEqual(metadata_topology_protocol.index_delivery_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, delivery)));
     const hybrid_delivery: metadata_storage.TransitionCommand = .{ .accept_relational_index_delivery = "{\"parts\":[{\"target\":{\"claim_mldsa87\":\"proof\"}}]}" };
@@ -5193,6 +5203,9 @@ test "system catalog schema reader publication durable activation guards ordinar
     const scoped: metadata_storage.TransitionCommand = .{ .begin_relational_index_publication =
         \\{"plan":{"format_version":2,"index_command_fence":{},"after":{"schema_reader_requirements":{"semantic_version":30,"encoding_version":31}}}}
     };
+    const unlogged: metadata_storage.TransitionCommand = .{ .begin_relational_index_publication =
+        \\{"plan":{"format_version":1,"before":{"sql_persistence":{"kind":"unlogged"}}}}
+    };
     const invalid: metadata_storage.TransitionCommand = .{ .begin_relational_index_publication =
         \\{"plan":{"format_version":2,"index_command_fence":{},"after":{"schema_reader_requirements":{"semantic_version":30,"encoding_version":0}}}}
     };
@@ -5201,10 +5214,13 @@ test "system catalog schema reader publication durable activation guards ordinar
     service.members = &.{ scoped_version, scoped_version - 1, scoped_version };
     try std.testing.expectError(error.InvalidSchemaReaderRequirements, prepareCoordinatedDecoderAdmission(&service, &.{invalid}));
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, ensureCoordinatedDecoderWithContext(&service, scoped, .{}));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, ensureCoordinatedDecoderWithContext(&service, unlogged, .{}));
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, prepareCoordinatedDecoderAdmission(&service, &.{ unscoped, scoped }));
     service.members = &.{ scoped_version, scoped_version, scoped_version };
     const batch = try prepareCoordinatedDecoderAdmission(&service, &.{ scoped, unscoped });
     try std.testing.expectEqual(scoped_version, batch.readiness.?.required_version);
+    const native_batch = try prepareCoordinatedDecoderAdmission(&service, &.{ unscoped, unlogged });
+    try std.testing.expectEqual(scoped_version, native_batch.readiness.?.required_version);
     service.source.activation.?.version = scoped_version;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, validateRelationSourceDecoderFloor(&service, old_plan));
     try validateRelationSourceDecoderFloor(&service, batch);

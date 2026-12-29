@@ -90,11 +90,13 @@ pub fn requiresHybridIndexDelivery(bytes: []const u8) bool {
 
 pub fn indexDeliveryDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("topology_protocol.zig");
+    if (requiresMarker(bytes, "native_pin")) return protocol.index_command_fence_version;
     return if (requiresHybridIndexDelivery(bytes)) @import("hybrid_proof.zig").Policy.index_publication.version() else if (requiresQuePaxaIndexDelivery(bytes)) protocol.quepaxa_index_delivery_version else protocol.index_delivery_version;
 }
 
 pub fn indexOwnerAckDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("topology_protocol.zig");
+    if (requiresMarker(bytes, "native_pin")) return protocol.index_command_fence_version;
     return if (requiresMarker(bytes, "@index-owner-ack")) @import("hybrid_proof.zig").Policy.index_publication.version() else if (requiresQuePaxaPrefix(bytes)) protocol.quepaxa_index_receipt_version else protocol.index_publication_head_version;
 }
 
@@ -388,6 +390,12 @@ pub fn requiresSchemaCommandFence(bytes: []const u8) bool {
 /// stored as an opaque string must not change the decoder requirement.
 pub fn requiresIndexCommandFence(bytes: []const u8) bool {
     return requiresMarker(bytes, "index_command_fence");
+}
+
+/// Unscoped UNLOGGED plans also need voters that accept the table's
+/// initialized image as owner. Existing v1 reservations remain readable.
+pub fn requiresScopedIndexAdmission(bytes: []const u8) bool {
+    return requiresIndexCommandFence(bytes) or requiresMarker(bytes, "sql_persistence");
 }
 
 pub fn requiresIndexRetirement(bytes: []const u8) bool {

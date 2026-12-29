@@ -545,6 +545,13 @@ pub fn producerScopeAlloc(
                 try source_tables.put(a, target.name, {});
                 if (!is_root) try upstream_source_tables.put(a, target.name, {});
                 for (source.artifact_names) |artifact| try walk.push(target_id, try a.dupe(u8, artifact));
+                if (source.kind == .search and source.search.request.len != 0) {
+                    // Stored SQL and Cypher requests are exclusive selectors.
+                    // They hydrate only the declared fields above. Release
+                    // separately checks the executed selector's audience.
+                    const shape = try ctx.boundRequestShape(a, source.search.request);
+                    if (shape.sql or shape.cypher) continue;
+                }
                 if (source.kind == .search or (source.kind == .graph and source.graph.include_generated)) {
                     if (source.kind == .graph)
                         try walk.pushGraph(target, source.graph.graph_index)
@@ -700,6 +707,53 @@ test "auth row filter search scopes retain historical producer names on upstream
     try std.testing.expectEqual(@as(usize, 1), producers.upstream.len);
     try std.testing.expectEqual(@as(u64, 20), producers.upstream[0].table.table_id);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "legacy-summary", "upstream-summary" }), producers.upstream[0].artifacts);
+}
+
+test "auth row filter search scopes keep only explicit statement projections on the hydration table" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const peer: context_host.TableInfo = .{
+        .table_id = 20,
+        .name = "orgs",
+        .indexes_json =
+        \\{"terms":{"type":"full_text","artifact_name":"unrelated"},
+        \\ "enrichments":[{"name":"unrelated","kind":"asset","field":"body"},
+        \\                {"name":"summary","kind":"asset","field":"body","source_artifact_name":"prior"}]}
+        ,
+    };
+    const sql =
+        \\{"table":"orgs","sql":{"statement":"SELECT _id FROM orgs ORDER BY _id"}}
+    ;
+    const cypher =
+        \\{"table":"orgs","cypher":{"graph":"org_graph","query":"MATCH (o:Org) RETURN o"}}
+    ;
+    const ranked =
+        \\{"table":"orgs","full_text_search":{"match":{"$source":"/text"}},"limit":4}
+    ;
+    const Case = struct { query: []const u8, field: []const u8 = "title", expected: []const []const u8 = &.{} };
+    for ([_]Case{
+        .{ .query = sql },
+        .{ .query = cypher },
+        .{ .query = sql, .field = "_artifacts.summary.statement", .expected = &.{ "prior", "summary" } },
+        .{ .query = cypher, .field = "_artifacts.summary.statement", .expected = &.{ "prior", "summary" } },
+        .{ .query = ranked, .expected = &.{ "prior", "summary", "unrelated" } },
+    }) |case| {
+        const raw = try std.fmt.allocPrint(a, "{{\"org\":{{\"query\":{s},\"fields\":[{f}]}}}}", .{ case.query, std.json.fmt(case.field, .{}) });
+        var declaration = try ctx.parsePublicJson(a, raw, "");
+        defer declaration.deinit();
+        @constCast(&declaration.sources[0]).table_id = "srv:20";
+        const stored = try declaration.canonicalJsonAlloc(a);
+        const owner: context_host.TableInfo = .{
+            .table_id = 10,
+            .name = "people",
+            .indexes_json = try std.fmt.allocPrint(a, "{{\"enrichments\":[{{\"name\":\"brief\",\"kind\":\"asset\",\"field\":\"body\",\"context_sources_json\":{f}}}]}}", .{std.json.fmt(stored, .{})}),
+        };
+        const scope = try producerScopeAlloc(a, &.{ owner, peer }, owner, &.{"brief"});
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"orgs"}), scope.source_tables);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.expected.len != 0)), scope.upstream.len);
+        if (case.expected.len != 0) try std.testing.expectEqualDeep(case.expected, scope.upstream[0].artifacts);
+    }
 }
 
 test "auth row filter search scopes retain remote index producers after declaration removal" {

@@ -60,6 +60,8 @@ pub const Op = enum(u32) {
     artifact_input_row_evidence = 16,
     /// Response: "1" when the publication owner can commit inherited rows.
     inherited_rows_ready = 17,
+    /// Response: "1" when each publication replica and standby can read statement evidence.
+    statement_audience_ready = 18,
 };
 
 /// A group-local context read (lookup mode `context_read`), routed by key
@@ -151,8 +153,11 @@ pub const CapturedArtifactRowEvidence = struct {
         var result = self.capture.resolved();
         const ids = result.inherited_source_table_ids;
         for (ids, 0..) |id, i| {
-            if (dependencies.parseServerTableIdentity(id) == null or
-                (i != 0 and !std.mem.lessThan(u8, ids[i - 1], id))) return error.InvalidDependencyState;
+            if (i != 0 and !std.mem.lessThan(u8, ids[i - 1], id)) return error.InvalidDependencyState;
+            if (dependencies.StatementAudience.matches(id)) {
+                try dependencies.StatementAudience.validateIdentity(id);
+                if (self.rows != null) return error.InvalidDependencyState;
+            } else if (dependencies.parseServerTableIdentity(id) == null) return error.InvalidDependencyState;
         }
         if (self.rows) |rows| result.inherited_rows = try dependencies.decodeInheritedRows(a, rows, ids);
         return result;
@@ -261,7 +266,51 @@ pub const WirePage = struct {
     exhausted: bool = true,
     ranked_primary_table_id: ?u64 = null,
     ranked_producer_audience: ?resolution.RankedProducerAudience = null,
+    statement_audience: ?[]const u8 = null,
 };
+
+/// A statement page is bound to its request and hydration table, even when
+/// the statement produced no members. Older pages lacking the identity
+/// remain readable but carry no authority for public output.
+pub fn checkStatementPage(a: Allocator, table_id: []const u8, request: []const u8, k: u32, page: anytype) !bool {
+    if (request.len == 0) {
+        if (page.statement_audience != null) return error.InvalidDependencyState;
+        return false;
+    }
+    const shape = try sources.boundRequestShape(a, request);
+    if (!shape.sql and !shape.cypher) {
+        if (page.statement_audience != null) return error.InvalidDependencyState;
+        return false;
+    }
+    if ((shape.sql and shape.cypher) or k == 0 or k > sources.max_search_k or !page.exhausted or page.rows.len > k or
+        page.ranked_primary_table_id != null or page.ranked_producer_audience != null) return error.InvalidDependencyState;
+    const id = page.statement_audience orelse return true;
+    const source = dependencies.parseServerTableIdentity(table_id) orelse return error.InvalidDependencyState;
+    try checkStatementBinding(a, source, request, if (shape.sql) .sql else .cypher, id);
+    for (page.rows) |row| try checkStatementMember(row);
+    return true;
+}
+
+/// Both ends of the host boundary enforce the same binding, including
+/// linked execution where there is no wire frame to validate.
+pub fn checkStatementBinding(a: Allocator, source_id: u64, request: []const u8, kind: enum { sql, cypher }, id: []const u8) !void {
+    var parsed = try dependencies.StatementAudience.decode(a, id);
+    defer parsed.deinit();
+    const audience = parsed.value;
+    if (source_id != audience.source_id or
+        (kind == .sql and audience.graph != null) or (kind == .cypher and audience.sql_table_id != null)) return error.InvalidDependencyState;
+    if (audience.graph) |graph| {
+        const Spec = struct { cypher: struct { graph: []const u8 } };
+        var requested = try std.json.parseFromSlice(Spec, a, request, .{ .ignore_unknown_fields = true });
+        defer requested.deinit();
+        if (!std.mem.eql(u8, graph.name, requested.value.cypher.graph)) return error.InvalidDependencyState;
+    }
+}
+
+fn checkStatementMember(row: anytype) !void {
+    if (!row.primary_image or row.value.len == 0 or row.key.len == 0 or row.key.len > dependencies.max_inherited_row_key_bytes or
+        !std.unicode.utf8ValidateSlice(row.key)) return error.InvalidDependencyState;
+}
 
 /// Enforce the same row contract for native callbacks and wire pages.
 pub fn checkStatementRow(row: anytype, required: bool, total: *usize) !void {
@@ -281,6 +330,17 @@ pub fn encodePageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted
 /// Only the routed query host can attest to a fenced ranking index.
 /// A complete table audience never implies complete ranked row evidence.
 pub fn encodeRankedPageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted: bool, primary_table_id: ?u64, producer: ?resolution.RankedProducerAudience) ![]u8 {
+    return encodeCheckedPageAlloc(alloc, rows, exhausted, primary_table_id, producer, null);
+}
+
+pub fn encodeStatementPageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted: bool, audience: []const u8) ![]u8 {
+    try dependencies.StatementAudience.validateIdentity(audience);
+    if (!exhausted or rows.len > sources.max_search_k) return error.InvalidDependencyState;
+    for (rows) |row| try checkStatementMember(row);
+    return encodeCheckedPageAlloc(alloc, rows, exhausted, null, null, audience);
+}
+
+fn encodeCheckedPageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted: bool, primary_table_id: ?u64, producer: ?resolution.RankedProducerAudience, audience: ?[]const u8) ![]u8 {
     if (primary_table_id != null and producer != null) return error.InvalidDependencyState;
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
@@ -301,6 +361,7 @@ pub fn encodeRankedPageAlloc(alloc: Allocator, rows: []const resolution.Row, exh
     try out.print(alloc, "],\"exhausted\":{}", .{exhausted});
     if (producer) |proof| try out.print(alloc, ",\"ranked_producer_audience\":{f}", .{std.json.fmt(proof, .{})});
     if (primary_table_id) |id| try out.print(alloc, ",\"ranked_primary_table_id\":{d}", .{id});
+    if (audience) |id| try out.print(alloc, ",\"statement_audience\":{f}", .{std.json.fmt(id, .{})});
     try out.append(alloc, '}');
     return out.toOwnedSlice(alloc);
 }

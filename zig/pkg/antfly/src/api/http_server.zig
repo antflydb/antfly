@@ -5840,6 +5840,9 @@ pub const ApiHttpServer = struct {
         const table = for (snapshot.tables) |entry| {
             if (entry.table_id == owner_range.table_id) break entry;
         } else return;
+        // TEMP and UNLOGGED relations belong to their SQL lifetime. A memory
+        // worker has no session authority, even for a matching control key.
+        if (table.sql_persistence != null) return;
         var deadline: MemoryWorkDeadline = .{
             .server = self,
             .group_id = owner_range.group_id,
@@ -19174,6 +19177,108 @@ pub const ApiHttpServer = struct {
     /// Producer names and identity borrow the query arena until synchronous
     /// delivery. Retain the exact sources that contributed to scoring, counts,
     /// snippets and projections, including historical publications.
+    /// A statement can consult a different table from the one whose rows
+    /// it returns. Check those inputs at admission and again at release.
+    /// The buffered path owns its copy across individual query arenas.
+    const StatementReads = struct {
+        const Evidence = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store.StatementAudience;
+
+        tables: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
+        graphs: std.StringHashMapUnmanaged(void) = .empty,
+        needs_admin: bool = false,
+
+        fn empty(self: *const StatementReads) bool {
+            return !self.needs_admin and self.tables.count() == 0;
+        }
+
+        fn remember(self: *StatementReads, a: std.mem.Allocator, id: u64, physical: []const u8) !void {
+            if (self.tables.get(id)) |prior| {
+                if (!std.mem.eql(u8, prior, physical)) return error.CatalogGenerationChanged;
+                return;
+            }
+            try self.tables.put(a, id, try a.dupe(u8, physical));
+        }
+
+        fn merge(self: *StatementReads, a: std.mem.Allocator, other: *const StatementReads) !void {
+            self.needs_admin = self.needs_admin or other.needs_admin;
+            var tables = other.tables.iterator();
+            while (tables.next()) |entry| try self.remember(a, entry.key_ptr.*, entry.value_ptr.*);
+            var graphs = other.graphs.keyIterator();
+            while (graphs.next()) |id| {
+                if (!self.graphs.contains(id.*)) try self.graphs.put(a, try a.dupe(u8, id.*), {});
+            }
+        }
+
+        fn checkAdmin(release: *const ReadRelease) !void {
+            const caller = release.identity orelse return error.Forbidden;
+            // A scoped credential cannot establish access to an unknown
+            // set of inputs, even if the hydration table is unrestricted.
+            if (caller.row_filter.len != 0 or caller.gateway_policy != null or caller.tenant_session.len != 0 or
+                caller.is_internal_service or !try resourcePermissionCurrentlyAllowed(caller, .@"*", "*", .admin))
+                return error.Forbidden;
+            if (release.snapshot) |current| {
+                if (current.row_filter.len != 0 or !permissionsAllow(current.permissions, .@"*", "*", .admin))
+                    return error.Forbidden;
+            } else if (caller.live_user_manager != null) return error.Forbidden;
+        }
+
+        fn check(self: *const StatementReads, a: std.mem.Allocator, server: *ApiHttpServer, release: *const ReadRelease, request: api_operation.RequestContext, point: ?*PointStatementReads) !void {
+            if (self.empty()) return;
+            try request.ensureActive();
+            if (self.needs_admin) try checkAdmin(release);
+            if (point) |batch| {
+                var tables = self.tables.iterator();
+                while (tables.next()) |entry| {
+                    const source = batch.sources.get(entry.value_ptr.*) orelse return error.CatalogGenerationChanged;
+                    if (source.table_id != entry.key_ptr.*) return error.CatalogGenerationChanged;
+                    if (!source.policy_inactive) return error.Forbidden;
+                }
+            } else if (self.tables.count() != 0) {
+                var snapshot = (try server.source.linearizableSnapshot(request)) orelse
+                    (try server.source.adminSnapshot()) orelse return error.MetadataUnavailable;
+                defer server.source.freeAdminSnapshot(&snapshot);
+                try request.checkMetadataIncarnation(snapshot.status.metadata_incarnation);
+                var found: usize = 0;
+                for (snapshot.tables) |table| {
+                    const physical = self.tables.get(table.table_id) orelse continue;
+                    if (!std.mem.eql(u8, physical, table.name)) return error.CatalogGenerationChanged;
+                    found += 1;
+                }
+                if (found != self.tables.count()) return error.CatalogGenerationChanged;
+            }
+            var caller = release.identity;
+            if (caller) |*identity| identity.catalog_aliases = &.{};
+            var graphs = self.graphs.keyIterator();
+            while (graphs.next()) |id| {
+                if (point) |batch| if (batch.verified_graphs.contains(id.*)) continue;
+                const decoded = try Evidence.decode(a, id.*);
+                defer decoded.deinit();
+                const graph = decoded.value.graph orelse return error.InvalidDependencyState;
+                try @import("graph_execution.zig").verifyContextFootprintAt(a, server, &caller, request, graph.name, .{
+                    .graph_id = graph.graph_id,
+                    .graph_revision = graph.graph_revision,
+                    .sources = graph.sources,
+                    .binding_digest = graph.binding_digest,
+                }, if (point) |batch| &batch.graph_definitions else null);
+                if (point) |batch| try batch.verified_graphs.put(a, id.*, {});
+            }
+            // A selector discloses membership, even for an empty result.
+            // The producer's native row-policy proof cannot authorize a
+            // different reader or a later policy on the same physical table.
+            // Point projections already checked each policy in the same
+            // metadata read that resolved its physical identity. Buffered
+            // releases have to re-observe serving state on every delivery.
+            if (point == null) {
+                var ids = self.tables.keyIterator();
+                while (ids.next()) |id| {
+                    try request.ensureActive();
+                    if (!try server.nativeRowPolicyInactive(id.*, request)) return error.Forbidden;
+                }
+            }
+            try request.ensureActive();
+        }
+    };
+
     const ArtifactRead = struct {
         server: *ApiHttpServer,
         alloc: std.mem.Allocator,
@@ -19182,8 +19287,10 @@ pub const ApiHttpServer = struct {
         physical: []const []const u8,
         logical: []const []const u8,
 
+        statements: StatementReads = .{},
+
         fn checkGrants(self: *const ArtifactRead, shared: ?*const ReadRelease) !void {
-            if (self.logical.len == 0) return;
+            if (self.logical.len == 0 and self.statements.empty()) return;
             if (shared) |release| return self.checkProducers(release);
             var release = try ReadRelease.init(self.caller);
             defer release.deinit();
@@ -19194,6 +19301,7 @@ pub const ApiHttpServer = struct {
         fn checkProducers(self: *const ArtifactRead, release: *const ReadRelease) !void {
             // Corpus scores and counts require unrestricted row admission.
             for (self.logical) |name| try release.check(self.alloc, name, self.request, .producer);
+            try self.statements.check(self.alloc, self.server, release, self.request, null);
         }
 
         pub fn revalidate(self: *const ArtifactRead) !void {
@@ -19270,24 +19378,32 @@ pub const ApiHttpServer = struct {
         // Lineage only grows. A retained publication can introduce more
         // producers, in which case resolve the full set at one catalog
         // revision. Never retain a slice into a map across its growth.
+        read.statements = try lineage.statementReads(a);
         if (lineage.sources.count() != read.physical.len) {
             read.physical = lineage.sources.keys();
             read.logical = try self.logicalTableNamesInArena(a, request, read.physical);
             try read.checkGrants(resolver.read_release);
-        } else if (resolver.read_release == null) {
-            // Standalone calls have no enclosing credential revision fence.
-            try read.checkGrants(null);
+        } else if (resolver.read_release == null or !read.statements.empty()) {
+            // An unchanged set of physical tables may still need a graph grant.
+            try read.checkGrants(resolver.read_release);
         }
         if (resolver.buffered_reads) |batch| try batch.recordArtifact(read);
         // Current declarations already have admission, even if a shard has
         // yet to publish their first historical membership.
+        // Only admit new, covered contributions in advance. An earlier
+        // unqualified key must pass its own check, even on the same table.
+        const ledger = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
         for (tables) |source_table| {
-            if (lineage.sources.contains(source_table.name))
-                try allowed.put(a, try host.identityAlloc(a, source_table.table_id), {});
+            if (!lineage.sources.contains(source_table.name)) continue;
+            var buf: [ledger.max_server_table_identity_len]u8 = undefined;
+            try allowed.put(a, try ledger.coveredPublicationIdentityAlloc(a, ledger.formatServerTableIdentity(&buf, source_table.table_id)), {});
         }
         // An empty recorded ID is relative to the specific producer's
         // table. Only this owner uses the empty ID in the query wire scope.
-        if (lineage.sources.contains(owner.name)) try allowed.put(a, "", {});
+        if (lineage.sources.contains(owner.name)) {
+            try allowed.put(a, try ledger.coveredPublicationIdentityAlloc(a, ""), {});
+            if (lineage.statements.needs_admin) try allowed.put(a, "", {});
+        }
         std.mem.sort([]const u8, allowed.keys(), {}, scope.lessThan);
         query.recorded_context_audience = .{
             .all_artifacts = selected.all_artifacts,
@@ -19398,14 +19514,20 @@ pub const ApiHttpServer = struct {
                 for (slots) |slot| {
                     const ids = try std.json.parseFromSliceLeaky([]const []const u8, a, slot.json.?, .{ .allocate = .alloc_always });
                     for (ids) |id| {
-                        if (@import("antfly_local_sources").storage_db_enrichment_context_dependency_store.isUnqualifiedRestoredAudience(id))
-                            return error.Forbidden;
-                        if (id.len == 0) {
+                        const ledger = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
+                        if (ledger.isUnqualifiedRestoredAudience(id)) return error.Forbidden;
+                        const raw = try ledger.publicationTableIdentity(id);
+                        // Old cumulative sets cannot tell whether an earlier
+                        // query consulted additional tables or a graph. Track
+                        // this independently of newer, fully covered entries.
+                        if (!ledger.isCoveredPublicationIdentity(id) and !ledger.StatementAudience.matches(id))
+                            lineage.statements.needs_admin = true;
+                        if (raw.len == 0) {
                             try lineage.addUnscoped(a, owner.name);
                             continue;
                         }
                         if (allowed.contains(id)) continue;
-                        lineage.add(a, id, "", null) catch |err| switch (err) {
+                        lineage.addAudience(a, raw) catch |err| switch (err) {
                             error.NotFound => return error.Forbidden,
                             else => return err,
                         };
@@ -19523,6 +19645,7 @@ pub const ApiHttpServer = struct {
         logical: std.StringHashMapUnmanaged(void) = .empty,
         objects: std.AutoHashMapUnmanaged(u64, void) = .empty,
         producers: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+        statements: StatementReads = .{},
         foreign: @import("query_authorization.zig").ForeignReads,
 
         fn init(arena: std.mem.Allocator) @This() {
@@ -19530,6 +19653,7 @@ pub const ApiHttpServer = struct {
         }
 
         fn recordArtifact(self: *@This(), read: ArtifactRead) !void {
+            try self.statements.merge(self.arena, &read.statements);
             for (read.physical, read.logical) |physical, logical| {
                 if (self.producers.get(physical)) |prior| {
                     if (!std.mem.eql(u8, prior, logical)) return error.CatalogGenerationChanged;
@@ -19564,13 +19688,13 @@ pub const ApiHttpServer = struct {
             try request.ensureActive();
             var ids = self.objects.keyIterator();
             while (ids.next()) |id| {
-                if (!try server.objectTablePolicyAllowed(id.*, request)) return error.Forbidden;
+                if (!try server.nativeRowPolicyInactive(id.*, request)) return error.Forbidden;
             }
             // Names were resolved once against their own line's binding.
             // A logical name may itself look like another storage ID.
             var original = identity;
             if (original) |*caller| caller.catalog_aliases = &.{};
-            if (self.producers.count() != 0) {
+            if (self.producers.count() != 0 or !self.statements.empty()) {
                 const read = ArtifactRead{
                     .server = server,
                     .alloc = self.arena,
@@ -19578,6 +19702,7 @@ pub const ApiHttpServer = struct {
                     .caller = original orelse return error.Forbidden,
                     .physical = self.producers.keys(),
                     .logical = self.producers.values(),
+                    .statements = self.statements,
                 };
                 try read.revalidateAt(release);
             }
@@ -22851,6 +22976,7 @@ pub const ApiHttpServer = struct {
             logical: []const u8,
             indexes: []const u8,
             revision: ?u64,
+            metadata_incarnation: ?[32]u8 = null,
             tables: []const @import("context_host.zig").TableInfo,
 
             fn byId(_: void, left: @import("context_host.zig").TableInfo, right: @import("context_host.zig").TableInfo) bool {
@@ -22858,7 +22984,8 @@ pub const ApiHttpServer = struct {
             }
 
             fn confirm(self: Cut, current: Cut) !void {
-                if (self.revision != current.revision or !std.mem.eql(u8, self.logical, current.logical) or
+                if (!std.meta.eql(self.metadata_incarnation, current.metadata_incarnation) or
+                    self.revision != current.revision or !std.mem.eql(u8, self.logical, current.logical) or
                     !std.mem.eql(u8, self.indexes, current.indexes) or self.tables.len != current.tables.len)
                     return error.CatalogGenerationChanged;
                 // An upstream declaration may have changed during a remote
@@ -22875,6 +23002,7 @@ pub const ApiHttpServer = struct {
             var snapshot = (try server.source.linearizableSnapshot(request)) orelse
                 (try server.source.adminSnapshot()) orelse return error.MetadataUnavailable;
             defer server.source.freeAdminSnapshot(&snapshot);
+            try request.checkMetadataIncarnation(snapshot.status.metadata_incarnation);
             const Table = @import("context_host.zig").TableInfo;
             const tables: []Table = if (self.projection != null) try a.alloc(Table, snapshot.tables.len) else &.{};
             var indexes: ?[]const u8 = null;
@@ -22893,7 +23021,7 @@ pub const ApiHttpServer = struct {
             std.mem.sort(Table, tables, {}, Cut.byId);
             var revision: ?u64 = null;
             const logical = (try server.logicalTableNamesAtRevision(a, request, &.{self.table}, &revision))[0];
-            return .{ .logical = logical, .indexes = try a.dupe(u8, indexes.?), .revision = revision, .tables = tables };
+            return .{ .logical = logical, .indexes = try a.dupe(u8, indexes.?), .revision = revision, .metadata_incarnation = snapshot.status.metadata_incarnation, .tables = tables };
         }
 
         /// The original grant covers the dependent ID and statement. The
@@ -23071,8 +23199,9 @@ pub const ApiHttpServer = struct {
             return try std.json.Stringify.valueAlloc(a, sidecar, .{});
         }
 
-        fn authorizeArtifacts(self: StatementSource, a: std.mem.Allocator, scratch: std.mem.Allocator, server: *ApiHttpServer, context: api_operation.RequestContext, admitted: Cut, members: []kernel_abi.ContextStatementMember) !void {
-            var size: usize = transport.frame_overhead;
+        fn authorizeArtifacts(self: StatementSource, a: std.mem.Allocator, scratch: std.mem.Allocator, server: *ApiHttpServer, context: api_operation.RequestContext, admitted: Cut, members: []kernel_abi.ContextStatementMember, audience_len: usize) !void {
+            var size: usize = transport.frame_overhead +| audience_len;
+            if (size > transport.max_reply_bytes) return error.ContextBudgetExceeded;
             for (members) |member| {
                 size +|= transport.member_overhead +| member.key.len;
                 if (size > transport.max_reply_bytes) return error.ContextBudgetExceeded;
@@ -23123,7 +23252,7 @@ pub const ApiHttpServer = struct {
     /// A statement can select keys from relations other than the documents
     /// it hydrates. Keep query results inside the issuer until that separate
     /// physical source and each primary image have passed authorization.
-    pub fn executeContextStatement(self: *ApiHttpServer, alloc: std.mem.Allocator, owner_table_id: u64, source_table_id: u64, source_table: []const u8, limit: u32, request_json: []const u8) ![]const kernel_abi.ContextStatementMember {
+    pub fn executeContextStatement(self: *ApiHttpServer, alloc: std.mem.Allocator, owner_table_id: u64, source_table_id: u64, source_table: []const u8, limit: u32, request_json: []const u8) !kernel_abi.ContextStatementPage {
         const sources = @import("antfly_local_sources").storage_db_enrichment_context_sources;
         if (owner_table_id == 0 or source_table_id == 0 or source_table.len == 0 or limit == 0 or limit > sources.max_search_k)
             return error.InvalidContextSourcesConfig;
@@ -23160,7 +23289,6 @@ pub const ApiHttpServer = struct {
         try parts.requireReadOnly(a);
         var read = try ProducerRead.init(self.alloc, manager, revision, principal.string);
         defer read.deinit(self.alloc);
-        const context = read.context();
         const source: StatementSource = .{
             .owner_id = owner_table_id,
             .table_id = source_table_id,
@@ -23168,18 +23296,36 @@ pub const ApiHttpServer = struct {
             .limit = limit,
             .projection = parts.projection,
         };
-        const admitted = try source.capture(a, self, context);
+        const admitted = try source.capture(a, self, read.context());
+        if (admitted.metadata_incarnation) |hex| {
+            var epoch: [16]u8 = undefined;
+            _ = std.fmt.hexToBytes(&epoch, &hex) catch return error.CatalogGenerationChanged;
+            read.incarnation = epoch;
+        }
+        const context = read.context();
+        const Evidence = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store.StatementAudience;
+        var audience = Evidence{ .source_id = source_table_id };
         const filter = try self.authorizedReadFilter(a, context, admitted.logical);
         try source.requireDeclaration(a, admitted.indexes, kind, principal.string, signature.string, payload);
         const result = switch (kind) {
             .cypher => blk: {
                 const body = try std.json.Stringify.valueAlloc(a, .{ .query = parts.statement, .parameters = parts.parameters }, .{});
                 var diagnostic: @import("cypher").compiler.Diagnostic = .{};
-                var outcome: @import("graph_execution.zig").WriteOutcome = .not_started;
-                break :blk try @import("graph_execution.zig").execute(scratch, self, &read.identity, context, parts.scope, body, &diagnostic, &outcome);
+                const execution = try @import("graph_execution.zig").executeForContext(a, scratch, self, &read.identity, context, parts.scope, body, .{
+                    .source_id = source_table_id,
+                    .source_name = source_table,
+                }, &diagnostic);
+                if (execution.footprint) |footprint| audience.graph = .{
+                    .name = parts.scope,
+                    .graph_id = footprint.graph_id,
+                    .graph_revision = footprint.graph_revision,
+                    .sources = footprint.sources,
+                    .binding_digest = footprint.binding_digest,
+                };
+                break :blk execution.body;
             },
             // The row limit is an admission bound. Never truncate the source set.
-            .sql => try @import("httpx_handler.zig").AntflyApiHandler.executeContextSqlRead(self, scratch, &read, parts.statement, parts.parameters.array.items, parts.database, parts.namespace, 4096),
+            .sql => try @import("httpx_handler.zig").AntflyApiHandler.executeContextSqlRead(self, scratch, &read, parts.statement, parts.parameters.array.items, parts.database, parts.namespace, 4096, &audience.sql_table_id),
         };
         defer {
             std.crypto.secureZero(u8, result);
@@ -23193,10 +23339,14 @@ pub const ApiHttpServer = struct {
         };
         if (candidates.len > sources.max_max_candidates) return error.ContextBudgetExceeded;
         const members = try source.authorizeMembers(a, scratch, self.table_reads, context, filter, candidates);
-        try source.authorizeArtifacts(a, scratch, self, context, admitted, members);
+        // Membership itself is sensitive, including the absence of results.
+        // Carry the executed selector once, independently of the member list.
+        const encoded = try audience.encode(alloc);
+        errdefer alloc.free(encoded);
+        try source.authorizeArtifacts(a, scratch, self, context, admitted, members, encoded.len);
         try admitted.confirm(try source.capture(a, self, context));
         try read.confirm();
-        return try StatementSource.copyMembers(alloc, members);
+        return .{ .members = try StatementSource.copyMembers(alloc, members), .audience = encoded };
     }
 
     /// SQL and Cypher use one authorization snapshot and a common release
@@ -23208,6 +23358,7 @@ pub const ApiHttpServer = struct {
         manager: ?*usermgr.UserManager = null,
         revision: u64 = 0,
         deadline_ns: u64,
+        incarnation: ?[16]u8 = null,
 
         fn init(alloc: std.mem.Allocator, manager: ?*usermgr.UserManager, revision: u64, principal: []const u8) !ProducerRead {
             var read: ProducerRead = .{ .deadline_ns = platform_time.monotonicNs() +| context_statement_timeout_ns };
@@ -23232,6 +23383,7 @@ pub const ApiHttpServer = struct {
         pub fn context(self: *ProducerRead) api_operation.RequestContext {
             return .{
                 .deadline_ns = self.deadline_ns,
+                .bound_catalog_incarnation = self.incarnation,
                 .row_policy_credential = &self.identity,
                 .forbid_managed_field_decryption = true,
                 .table_read_authorization = .{ .ptr = &self.identity, .allows = allowsRead },
@@ -23406,13 +23558,25 @@ pub const ApiHttpServer = struct {
 
         tables: Tables = .empty,
         sources: Sources = .empty,
+        statements: StatementReads = .{},
         incomplete_reasons: bool = false,
         manifests: std.ArrayListUnmanaged(Manifest) = .empty,
         inherited_tables: std.StringHashMapUnmanaged(void) = .empty,
 
         fn init(a: std.mem.Allocator, tables: []const @import("context_host.zig").TableInfo, sources: []const []const u8) !ArtifactLineage {
-            var lineage: ArtifactLineage = .{};
-            for (tables) |table| try lineage.tables.put(a, table.table_id, table.name);
+            return withTables(a, try tableNames(a, tables), sources);
+        }
+
+        fn tableNames(a: std.mem.Allocator, tables: []const @import("context_host.zig").TableInfo) !Tables {
+            var names: Tables = .empty;
+            for (tables) |table| try names.put(a, table.table_id, table.name);
+            return names;
+        }
+
+        /// The table map is immutable and arena-owned. Each manifest keeps
+        /// its own source rows, permissions and inherited evidence.
+        fn withTables(a: std.mem.Allocator, names: Tables, sources: []const []const u8) !ArtifactLineage {
+            var lineage: ArtifactLineage = .{ .tables = names };
             for (sources) |source| try lineage.sources.put(a, source, .{});
             return lineage;
         }
@@ -23436,6 +23600,52 @@ pub const ApiHttpServer = struct {
                     }
                 }
             }
+        }
+
+        fn addStatementTable(self: *ArtifactLineage, a: std.mem.Allocator, id: u64) !void {
+            const physical = self.tables.get(id) orelse return error.NotFound;
+            try self.statements.remember(a, id, physical);
+            try self.addUnscoped(a, physical);
+        }
+
+        /// A statement publication can also use ordinary documents. Keep
+        /// their exact row evidence intact, but bind the native policy check
+        /// to every physical input at admission and at buffered delivery.
+        fn statementReads(self: *const ArtifactLineage, a: std.mem.Allocator) !StatementReads {
+            const bound = self.statements.tables.count();
+            if (bound == 0 or bound == self.sources.count()) return self.statements;
+            var reads = self.statements;
+            reads.tables = .empty;
+            const seen = try a.alloc(bool, self.sources.count());
+            defer a.free(seen);
+            @memset(seen, false);
+            var tables = self.tables.iterator();
+            while (tables.next()) |entry| {
+                const index = self.sources.getIndex(entry.value_ptr.*) orelse continue;
+                if (seen[index]) return error.CatalogGenerationChanged;
+                seen[index] = true;
+                try reads.tables.put(a, entry.key_ptr.*, entry.value_ptr.*);
+            }
+            if (reads.tables.count() != self.sources.count()) return error.CatalogGenerationChanged;
+            return reads;
+        }
+
+        /// Only inherited and cumulative audience sets can carry selector
+        /// evidence. It can never stand in for a row, key or frontier.
+        fn addAudience(self: *ArtifactLineage, a: std.mem.Allocator, identity: []const u8) !void {
+            const Evidence = StatementReads.Evidence;
+            if (!Evidence.matches(identity)) return self.add(a, identity, "", null);
+            if (self.statements.graphs.contains(identity)) return;
+            const decoded = try Evidence.decode(a, identity);
+            defer decoded.deinit();
+            const value = decoded.value;
+            try self.addStatementTable(a, value.source_id);
+            if (value.sql_table_id) |selector| {
+                try self.addStatementTable(a, selector);
+            } else if (value.graph) |graph| {
+                for (graph.sources) |id| try self.addStatementTable(a, id);
+                try self.statements.graphs.put(a, try a.dupe(u8, identity), {});
+            } else self.statements.needs_admin = true;
         }
 
         fn addUnscoped(self: *ArtifactLineage, a: std.mem.Allocator, physical: []const u8) !void {
@@ -23497,7 +23707,7 @@ pub const ApiHttpServer = struct {
                 if (version.object.get("inherited_source_table_ids")) |identities| {
                     for (identities.array.items) |identity| {
                         if (store.isUnqualifiedRestoredAudience(identity.string)) return error.NotFound;
-                        try self.add(a, identity.string, "", null);
+                        try self.addAudience(a, identity.string);
                     }
                 }
             }
@@ -23551,7 +23761,10 @@ pub const ApiHttpServer = struct {
                     declaration = try exactProducerDeclaration(a, owner, artifact);
                     loaded = true;
                 }
-                const exact = if (declaration) |*config|
+                const declared = if (declaration) |*config| config else null;
+                if (try lineage_store.requiresUnqualifiedStatementRead(a, manifest.object, declared))
+                    self.statements.needs_admin = true;
+                const exact = if (declared) |config|
                     try hasExactProducerRows(a, manifest.object, config, owner.table_id)
                 else
                     false;
@@ -23605,6 +23818,16 @@ pub const ApiHttpServer = struct {
         request: api_operation.RequestContext,
         lineage: *const ArtifactLineage,
     ) !void {
+        return self.requireLineageSourceReadsAt(a, request, lineage, null);
+    }
+
+    fn requireLineageSourceReadsAt(
+        self: *ApiHttpServer,
+        a: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        lineage: *const ArtifactLineage,
+        point: ?*PointStatementReads,
+    ) !void {
         const authority = request.table_read_authorization orelse return error.Forbidden;
         const admitted: *const ?AuthenticatedIdentity = @ptrCast(@alignCast(request.row_policy_credential orelse return error.Forbidden));
         var caller = admitted.* orelse return error.Forbidden;
@@ -23612,8 +23835,11 @@ pub const ApiHttpServer = struct {
         // destination's storage alias to one of them a second time.
         caller.catalog_aliases = &.{};
         const names = lineage.sources.keys();
-        const logical = try self.logicalTableNamesInArena(a, request, names);
+        const logical = if (point) |batch| try batch.logicalNames(a, lineage) else try self.logicalTableNamesInArena(a, request, names);
         for (logical) |name| if (!authority.allows(authority.ptr, name)) return error.Forbidden;
+        var owned: ?ReadRelease = if (point == null and !lineage.statements.empty()) try ReadRelease.init(caller) else null;
+        defer if (owned) |*current| current.deinit();
+        const release: ?*const ReadRelease = if (point) |batch| &batch.release else if (owned) |*current| current else null;
         for (names, logical, lineage.sources.values()) |physical, name, source| {
             try request.ensureActive();
             const filter = (try resolveEffectiveRowFilterJson(a, caller, name)) orelse continue;
@@ -23627,7 +23853,134 @@ pub const ApiHttpServer = struct {
                 if (!try self.docMatchesPreparedRowFilter(reads, physical, row.key_ptr.*, &prepared, row.value_ptr.*, request)) return error.NotFound;
             }
         }
+        if (release) |current| {
+            for (logical, lineage.sources.values()) |name, source| {
+                if (source.has_unscoped_reason) try current.check(a, name, request, .producer);
+            }
+            const statements = if (point == null) try lineage.statementReads(a) else lineage.statements;
+            try statements.check(a, self, current, request, point);
+            if (point == null) try current.confirm(request);
+        }
     }
+
+    /// One document, one release. Resolve the union of physical sources in
+    /// a revision-fenced catalog read. Grants and row evidence stay separate
+    /// for each artifact. No observation survives delivery of this document.
+    const PointStatementReads = struct {
+        const GraphDefinitions = @import("graph_execution.zig").ContextDefinitions;
+        const Source = struct {
+            logical: ?[]const u8 = null,
+            table_id: ?u64 = null,
+            policy_inactive: bool = false,
+        };
+        const Candidate = struct { name: []const u8, lineage: ArtifactLineage };
+
+        sources: std.StringArrayHashMapUnmanaged(Source) = .empty,
+        verified_graphs: std.StringHashMapUnmanaged(void) = .empty,
+        graph_definitions: GraphDefinitions = .{},
+        release: ReadRelease,
+
+        fn capture(a: std.mem.Allocator, server: *ApiHttpServer, request: api_operation.RequestContext, candidates: []const Candidate) !PointStatementReads {
+            const admitted: *const ?AuthenticatedIdentity = @ptrCast(@alignCast(request.row_policy_credential orelse return error.Forbidden));
+            var caller = admitted.* orelse return error.Forbidden;
+            caller.catalog_aliases = &.{};
+            var batch: PointStatementReads = .{ .release = try ReadRelease.init(caller) };
+            errdefer batch.release.deinit();
+            for (candidates) |*candidate| {
+                for (candidate.lineage.sources.keys()) |name| try batch.sources.put(a, name, .{});
+                // Only a graph footprint needs schemas and index aliases.
+                // Do not expand SQL-only or ordinary source projections.
+                const statements = &candidate.lineage.statements;
+                var graphs = statements.graphs.keyIterator();
+                while (graphs.next()) |marker| {
+                    try request.ensureActive();
+                    const decoded = try StatementReads.Evidence.decode(a, marker.*);
+                    defer decoded.deinit();
+                    const graph = decoded.value.graph orelse return error.InvalidDependencyState;
+                    for (graph.sources) |id| {
+                        const physical = statements.tables.get(id) orelse return error.InvalidDependencyState;
+                        try batch.graph_definitions.select(a, physical, id);
+                    }
+                }
+            }
+            var revision: ?u64 = null;
+            var epoch: @FieldType(system_catalog.ResolvedMany, "source_epoch") = null;
+            var offset: usize = 0;
+            var width: usize = 256;
+            while (offset < batch.sources.count()) {
+                try request.ensureActive();
+                const end = @min(offset + width, batch.sources.count());
+                const names = batch.sources.keys()[offset..end];
+                var graph_ids: [GraphDefinitions.max_tables]u64 = undefined;
+                const lookup: system_catalog.ResolveMany = .{
+                    .storage_names = names,
+                    .storage_definition_ids = batch.graph_definitions.ids(names, &graph_ids),
+                    .expected_revision = revision,
+                    .include_storage_bindings = true,
+                    .include_storage_policy_status = true,
+                    .include_source_epoch = true,
+                };
+                // StatusSource enforces service and TEMP ownership for every
+                // returned binding. Isolate a denial without dropping an
+                // unrelated sibling or accepting an unchecked alias.
+                var policy_context = request;
+                policy_context.row_policy_install_authority = true;
+                const bytes = server.source.systemCatalog(a, policy_context, .{ .resolve_many = lookup }) catch |err| switch (err) {
+                    error.Forbidden, error.SqlTemporaryRelationNotOwned => {
+                        if (names.len == 1) {
+                            offset = end;
+                        } else {
+                            width = names.len / 2;
+                        }
+                        continue;
+                    },
+                    else => return err,
+                };
+                const resolved = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, a, bytes, .{});
+                try resolved.validateAuthority(a, lookup);
+                try request.checkCatalogIncarnation(resolved.source_epoch);
+                if (revision) |expected| {
+                    // Logical aliases and physical table identity advance
+                    // independently. Never join two untracked observations.
+                    const first = epoch orelse return error.CatalogGenerationChanged;
+                    if (expected != resolved.revision or !first.eql(resolved.source_epoch orelse return error.CatalogGenerationChanged))
+                        return error.CatalogGenerationChanged;
+                }
+                if (resolved.logical_names.len != names.len) return error.InvalidSqlBackendResponse;
+                // A page without graph definitions still establishes the
+                // policy cut for graphs that require a forward lookup.
+                try batch.graph_definitions.observe(names, resolved);
+                revision = resolved.revision;
+                epoch = resolved.source_epoch;
+                for (names, resolved.logical_names, resolved.storage_tables, resolved.storage_policy_status, batch.sources.values()[offset..end]) |physical, logical, binding, policy, *source| {
+                    const table = binding orelse continue;
+                    source.logical = logical orelse if (std.mem.startsWith(u8, physical, "table:")) null else physical;
+                    source.table_id = table.table_id;
+                    source.policy_inactive = (policy orelse return error.InvalidSqlBackendResponse).inactive;
+                }
+                offset = end;
+                width = @min(256, width * 2);
+            }
+            return batch;
+        }
+
+        fn logicalNames(self: *const PointStatementReads, a: std.mem.Allocator, lineage: *const ArtifactLineage) ![]const []const u8 {
+            const names = lineage.sources.keys();
+            const logical = try a.alloc([]const u8, names.len);
+            for (names, logical) |physical, *entry| {
+                const source = self.sources.get(physical) orelse return error.CatalogGenerationChanged;
+                const current = source.table_id orelse return error.CatalogGenerationChanged;
+                const original = lineage.tables.get(current) orelse return error.CatalogGenerationChanged;
+                if (!std.mem.eql(u8, original, physical)) return error.CatalogGenerationChanged;
+                // A materialized statement can include ordinary document
+                // inputs outside its selector. Check the current native
+                // policy even when the row digest is exact.
+                if (lineage.statements.tables.count() != 0 and !source.policy_inactive) return error.Forbidden;
+                entry.* = source.logical orelse return error.CatalogGenerationChanged;
+            }
+            return logical;
+        }
+    };
 
     const ProjectionCatalog = struct {
         tables: []const @import("context_host.zig").TableInfo,
@@ -23681,6 +24034,8 @@ pub const ApiHttpServer = struct {
         const fence = route.fence() orelse return error.TopologyChanged;
         const wire = local.storage_db_context_host_wire;
         var catalog: ?ProjectionCatalog = null;
+        var statements: std.ArrayListUnmanaged(PointStatementReads.Candidate) = .empty;
+        var table_names: ?ArtifactLineage.Tables = null;
         var removed = false;
         var batches = std.mem.window([]const u8, names, wire.max_artifact_projection_evidence, wire.max_artifact_projection_evidence);
         while (batches.next()) |batch| {
@@ -23719,7 +24074,15 @@ pub const ApiHttpServer = struct {
                     .bound => |bound| {
                         if (std.crypto.timing_safe.eql([32]u8, bound.projection_digest, try wire.artifactProjectionDigest(a, value))) {
                             if (catalog == null) catalog = try ProjectionCatalog.capture(self, a, bounded, table, fence.table_id);
-                            if (try self.canReadProjectedArtifact(a, bounded, catalog.?.tables, table, name, bound.manifest)) continue;
+                            const manifest = try std.json.parseFromSliceLeaky(std.json.Value, a, bound.manifest, .{});
+                            if (table_names == null) table_names = try ArtifactLineage.tableNames(a, catalog.?.tables);
+                            if (try self.artifactManifestLineage(a, bounded, catalog.?.tables, table_names.?, table, name, manifest)) |lineage| {
+                                if (!lineage.statements.empty() and self.source.vtable.system_catalog != null) {
+                                    try statements.append(a, .{ .name = name, .lineage = lineage });
+                                    continue;
+                                }
+                                if (try self.canReadLineage(a, bounded, &lineage, null)) continue;
+                            }
                         }
                     },
                 }
@@ -23732,6 +24095,9 @@ pub const ApiHttpServer = struct {
             // Check common audiences once. If only some producers are
             // withheld, split the batch to preserve unrelated public values.
             removed = try self.filterDerivedProjections(alloc, bounded, reads, catalog.?.tables, catalog.?.owner, derived.keys(), &doc.object) or removed;
+        }
+        if (statements.items.len != 0) {
+            removed = try self.filterPointStatements(a, bounded, statements.items, &artifacts.object) or removed;
         }
         try bounded.ensureActive();
         if (!removed) return null;
@@ -23837,17 +24203,29 @@ pub const ApiHttpServer = struct {
         try self.requireLineageSourceReads(a, request, &lineage);
     }
 
-    fn canReadProjectedArtifact(
+    fn filterPointStatements(
         self: *ApiHttpServer,
         a: std.mem.Allocator,
         request: api_operation.RequestContext,
-        tables: []const @import("context_host.zig").TableInfo,
-        table: []const u8,
-        artifact: []const u8,
-        manifest_json: []const u8,
+        candidates: []const PointStatementReads.Candidate,
+        artifacts: *std.json.ObjectMap,
     ) !bool {
-        const manifest = try std.json.parseFromSliceLeaky(std.json.Value, a, manifest_json, .{});
-        return self.canReadArtifactManifest(a, request, tables, table, artifact, manifest);
+        var batch = PointStatementReads.capture(a, self, request, candidates) catch |err| switch (err) {
+            error.Forbidden, error.CatalogGenerationChanged => {
+                for (candidates) |item| _ = artifacts.orderedRemove(item.name);
+                return true;
+            },
+            else => return err,
+        };
+        defer batch.release.deinit();
+        var removed = false;
+        for (candidates) |*item| {
+            if (try self.canReadLineage(a, request, &item.lineage, &batch)) continue;
+            _ = artifacts.orderedRemove(item.name);
+            removed = true;
+        }
+        try batch.release.confirm(request);
+        return removed;
     }
 
     fn canReadArtifactManifest(
@@ -23859,22 +24237,40 @@ pub const ApiHttpServer = struct {
         artifact: []const u8,
         manifest: std.json.Value,
     ) !bool {
+        const lineage = (try self.artifactManifestLineage(a, request, tables, null, table, artifact, manifest)) orelse return false;
+        return self.canReadLineage(a, request, &lineage, null);
+    }
+
+    fn artifactManifestLineage(
+        self: *ApiHttpServer,
+        a: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        tables: []const @import("context_host.zig").TableInfo,
+        table_names: ?ArtifactLineage.Tables,
+        table: []const u8,
+        artifact: []const u8,
+        manifest: std.json.Value,
+    ) !?ArtifactLineage {
         const host = @import("context_host.zig");
         const sources = host.sourceTablesAlloc(a, tables, .{ .collect_fn = collectContextEnrichments }, table, artifact) catch |err| switch (err) {
-            error.NotFound, error.ContextSourceTableUnavailable => return false,
+            error.NotFound, error.ContextSourceTableUnavailable => return null,
             else => return err,
         };
-        var lineage = try ArtifactLineage.init(a, tables, sources);
+        var lineage = try ArtifactLineage.withTables(a, table_names orelse try ArtifactLineage.tableNames(a, tables), sources);
         lineage.addManifest(a, manifest) catch |err| switch (err) {
-            error.NotFound => return false,
+            error.NotFound => return null,
             else => return err,
         };
         self.addArtifactProducerAudience(a, request, tables, table, artifact, &lineage) catch |err| switch (err) {
-            error.Forbidden, error.NotFound, error.ContextSourceTableUnavailable, error.StorageReadTemporarilyUnavailable, error.CatalogGenerationChanged, error.TopologyChanged => return false,
+            error.Forbidden, error.NotFound, error.ContextSourceTableUnavailable, error.StorageReadTemporarilyUnavailable, error.CatalogGenerationChanged, error.TopologyChanged => return null,
             else => return err,
         };
-        self.requireLineageSourceReads(a, request, &lineage) catch |err| switch (err) {
-            error.Forbidden, error.NotFound => return false,
+        return lineage;
+    }
+
+    fn canReadLineage(self: *ApiHttpServer, a: std.mem.Allocator, request: api_operation.RequestContext, lineage: *const ArtifactLineage, point: ?*PointStatementReads) !bool {
+        self.requireLineageSourceReadsAt(a, request, lineage, point) catch |err| switch (err) {
+            error.Forbidden, error.NotFound, error.CatalogGenerationChanged => return false,
             else => return err,
         };
         return true;
@@ -24071,7 +24467,7 @@ pub const ApiHttpServer = struct {
             };
         }
         self.requireLineageSourceReads(a, request, &lineage) catch |err| switch (err) {
-            error.Forbidden, error.NotFound => return false,
+            error.Forbidden, error.NotFound, error.CatalogGenerationChanged => return false,
             else => return err,
         };
         return true;
@@ -30262,21 +30658,17 @@ pub const ApiHttpServer = struct {
         return self.tryObjectTableRequestWithOptions(table_name, method, suffix, body, identity, context, .{});
     }
 
-    fn objectTablePolicyAllowed(self: *ApiHttpServer, table_id: u64, context: api_operation.RequestContext) !bool {
-        // Policy enforcement belongs to native storage owners. Check the
-        // durable publication before bypassing those owners for object data.
+    // Object data and materialized statement membership are read outside
+    // the native policy owner. Only an absent or disabled publication
+    // permits unfiltered reads. A missing catalog is not evidence of either.
+    fn nativeRowPolicyInactive(self: *ApiHttpServer, table_id: u64, context: api_operation.RequestContext) !bool {
         var policy_context = context;
         policy_context.row_policy_install_authority = true;
         const policy_bytes = try self.source.systemCatalog(self.alloc, policy_context, .{ .policy_publication_status = table_id });
         defer self.alloc.free(policy_bytes);
         var publication = try std.json.parseFromSlice(?@import("antfly_local_sources").system_catalog_policies.PublicationStamp, self.alloc, policy_bytes, .{ .ignore_unknown_fields = true });
         defer publication.deinit();
-        if (publication.value) |stamp| {
-            try stamp.validateShape();
-            if (stamp.table_id != table_id) return error.RowPolicyCatalogChanged;
-            if ((try stamp.servingAuthority()) != null) return false;
-        }
-        return true;
+        return (try system_catalog.StoragePolicyStatus.observe(table_id, publication.value)).inactive;
     }
 
     fn tryObjectTableRequestWithOptions(self: *ApiHttpServer, table_name: []const u8, method: @import("../serverless/api/http_routes.zig").HttpMethod, suffix: []const u8, body: []const u8, identity: ?AuthenticatedIdentity, context: api_operation.RequestContext, options: ObjectTableRequestOptions) !?contextual_operations.OwnedResponse {
@@ -30313,7 +30705,7 @@ pub const ApiHttpServer = struct {
         const reading = !(method == .post and std.mem.eql(u8, suffix, "batch"));
         const root = if (reading) LiveRootRead.init(&identity, table_name, context) else null;
         if (root) |grant| try grant.revalidate(self.alloc);
-        if (!try self.objectTablePolicyAllowed(table.table_id, context)) return try contextual_operations.textAlloc(self.alloc, 409, "object document tables do not support native row policies");
+        if (!try self.nativeRowPolicyInactive(table.table_id, context)) return try contextual_operations.textAlloc(self.alloc, 409, "object document tables do not support native row policies");
         try context.ensureActive();
         var bound = table.*;
         if (std.mem.allEqual(u8, &bound.object_storage_identity, 0)) {
@@ -30363,7 +30755,7 @@ pub const ApiHttpServer = struct {
         defer response.deinit(self.owner_alloc);
         if (reading) {
             try context.ensureActive();
-            if (!try self.objectTablePolicyAllowed(bound.table_id, context)) return try contextual_operations.textAlloc(self.alloc, 409, "object document tables do not support native row policies");
+            if (!try self.nativeRowPolicyInactive(bound.table_id, context)) return try contextual_operations.textAlloc(self.alloc, 409, "object document tables do not support native row policies");
             if (options.resolver) |resolver| {
                 if (resolver.buffered_reads) |reads| try reads.objects.put(reads.arena, bound.table_id, {});
             }
@@ -37829,7 +38221,7 @@ pub fn resourcePermissionsCurrentlyAllowed(alloc: std.mem.Allocator, authenticat
     if (!identity.oauthCurrent()) return false;
     for (checks) |check| if (!permissionsAllow(identity.permissions, check.resource_type, check.resource, check.permission_type)) return false;
     const manager = identity.live_user_manager orelse return true;
-    if (identity.catalog_aliases.len == 0) return manager.permissionsCurrentlyAllowed(identity.username, identity.credential_principal, checks);
+    if (identity.catalog_aliases.len == 0) return manager.permissionsCurrentlyAllowedWithUserInstance(identity.username, identity.credential_principal, checks, identity.user_instance_id);
     const logical = try alloc.dupe(usermgr.UserManager.PermissionCheck, checks);
     defer alloc.free(logical);
     for (logical) |*check| if (check.resource_type == .table) {
@@ -60355,30 +60747,375 @@ test "status source rejects every partial routing capability" {
     try std.testing.expect(complete.routingSource() != null);
 }
 
+const StatementReadFixture = struct {
+    binding_reads: usize = 0,
+    policy_reads: usize = 0,
+    denied_binding: ?[]const u8 = null,
+    change_epoch: bool = false,
+    omit_bindings: bool = false,
+    policy_reply: enum { complete, omitted, swapped, missing } = .complete,
+    policy: ?@import("antfly_local_sources").system_catalog_policies.PublicationStamp = null,
+    tables: [3]metadata_table_manager.TableRecord = .{
+        .{ .table_id = 7, .name = "people", .indexes_json = "{}" },
+        .{ .table_id = 9, .name = "orgs" },
+        .{ .table_id = 11, .name = "memberships" },
+    },
+    fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+        return .{ .metadata_group_id = 1, .metrics = .{} };
+    }
+    fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        return .{
+            .status = try status(ptr),
+            .tables = &self.tables,
+            .ranges = &.{},
+            .stores = &.{},
+            .placement_intents = &.{},
+            .split_transitions = &.{},
+            .merge_transitions = &.{},
+        };
+    }
+    fn release(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+
+    fn catalog(ptr: *anyopaque, a: std.mem.Allocator, context: api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        switch (call) {
+            .resolve_many => |input| {
+                const names = try a.alloc(?[]const u8, input.storage_names.len);
+                defer a.free(names);
+                for (names, input.storage_names) |*logical, physical| logical.* = physical;
+                const bindings = try a.alloc(?system_catalog.ResolvedTable, if (input.include_storage_bindings and !self.omit_bindings) names.len else 0);
+                defer a.free(bindings);
+                if (input.include_storage_bindings) {
+                    self.binding_reads += 1;
+                    try std.testing.expect(input.include_source_epoch);
+                    if (self.denied_binding) |denied| {
+                        for (input.storage_names) |physical| if (std.mem.eql(u8, physical, denied)) return error.SqlTemporaryRelationNotOwned;
+                    }
+                }
+                for (bindings, 0..) |*binding, index| {
+                    binding.* = null;
+                    for (self.tables) |table| {
+                        if (std.mem.eql(u8, table.name, input.storage_names[index])) {
+                            binding.* = .{ .name = table.name, .table_id = table.table_id };
+                            break;
+                        }
+                    }
+                }
+                const statuses = try a.alloc(?system_catalog.StoragePolicyStatus, if (input.include_storage_policy_status and self.policy_reply != .omitted) bindings.len else 0);
+                defer a.free(statuses);
+                if (input.include_storage_policy_status) {
+                    try std.testing.expect(context.row_policy_install_authority);
+                    try input.validateStoragePolicyRequest();
+                    for (statuses, 0..) |*slot, index| {
+                        slot.* = null;
+                        const table = bindings[index] orelse continue;
+                        if (index == 0 and self.policy_reply == .missing) continue;
+                        self.policy_reads += 1;
+                        const policy = if (self.policy) |stamp| if (stamp.table_id == table.table_id) self.policy else null else null;
+                        slot.* = try system_catalog.StoragePolicyStatus.observe(table.table_id, policy);
+                    }
+                    if (self.policy_reply == .swapped) std.mem.swap(?system_catalog.StoragePolicyStatus, &statuses[0], &statuses[1]);
+                }
+                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{
+                    .revision = 1,
+                    .tables = &.{},
+                    .logical_names = names,
+                    .storage_tables = bindings,
+                    .storage_policy_status = statuses,
+                    .source_epoch = if (input.include_source_epoch) .{ .incarnation = @splat(1), .revision = if (self.change_epoch) self.binding_reads else 1 } else null,
+                }, .{});
+            },
+            .policy_publication_status => |id| {
+                self.policy_reads += 1;
+                try std.testing.expect(context.row_policy_install_authority);
+                try std.testing.expect(id == 7 or id == 9 or id == 11);
+                if (self.policy) |stamp| {
+                    if (stamp.table_id == id) return std.json.Stringify.valueAlloc(a, stamp, .{});
+                }
+                return a.dupe(u8, "null");
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+};
+
+test "context statement issuer point projection checks common sources once and isolates withheld siblings" {
+    const t = std.testing;
+    var fixture: StatementReadFixture = .{};
+    var server = ApiHttpServer.init(t.allocator, .{ .auth_enabled = true }, .{
+        .ptr = &fixture,
+        .vtable = &.{ .status = StatementReadFixture.status, .admin_snapshot = StatementReadFixture.snapshot, .free_admin_snapshot = StatementReadFixture.release, .system_catalog = StatementReadFixture.catalog },
+    }, null, null);
+    defer server.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var permissions = [_]usermgr.Permission{
+        try usermgr.Permission.initOwned(a, .table, "orgs", .read),
+        try usermgr.Permission.initOwned(a, .table, "memberships", .read),
+        try usermgr.Permission.initOwned(a, .table, "people", .read),
+    };
+    var producer: ApiHttpServer.ProducerRead = .{
+        .deadline_ns = std.math.maxInt(u64),
+        .identity = .{ .username = @constCast("reader"), .permissions = &permissions },
+    };
+    const context = producer.context();
+    const Evidence = ApiHttpServer.StatementReads.Evidence;
+    const marker = try (Evidence{ .source_id = 9, .sql_table_id = 11 }).encode(a);
+    var lineage = try ApiHttpServer.ArtifactLineage.init(a, &.{
+        .{ .table_id = 9, .name = "orgs", .indexes_json = "{}" },
+        .{ .table_id = 11, .name = "memberships", .indexes_json = "{}" },
+    }, &.{});
+    try lineage.addAudience(a, marker);
+    var hydration = try ApiHttpServer.ArtifactLineage.init(a, &.{
+        .{ .table_id = 9, .name = "orgs", .indexes_json = "{}" },
+    }, &.{});
+    try hydration.addAudience(a, try (Evidence{ .source_id = 9, .sql_table_id = 9 }).encode(a));
+    const fields = [_]ApiHttpServer.PointStatementReads.Candidate{
+        .{ .name = "direct", .lineage = hydration },
+        .{ .name = "selected", .lineage = lineage },
+    };
+    var artifacts: std.json.ObjectMap = .empty;
+    for (fields) |item| try artifacts.put(a, item.name, .null);
+    try t.expect(!try server.filterPointStatements(a, context, &fields, &artifacts));
+    try t.expectEqual(1, fixture.binding_reads);
+    try t.expectEqual(2, fixture.policy_reads);
+    try t.expectEqual(2, artifacts.count());
+
+    // Each document gets a fresh release. Changing the reader or one
+    // source can withhold that field without hiding the other one.
+    producer.identity.?.permissions = permissions[0..1];
+    try t.expect(try server.filterPointStatements(a, context, &fields, &artifacts));
+    try t.expect(artifacts.contains("direct") and !artifacts.contains("selected"));
+    producer.identity.?.permissions = &permissions;
+    const Phase = @import("antfly_local_sources").system_catalog_policies.Publication.Phase;
+    for ([_]Phase{ .pending_install, .serving_install, .active, .pending_disable, .serving_disable }) |phase| {
+        const disabling = phase == .pending_disable or phase == .serving_disable;
+        fixture.policy = .{
+            .table_id = 11,
+            .schema_version = 1,
+            .generation = 2,
+            .catalog_epoch = 3,
+            .phase = phase,
+            .serving_generation = if (disabling) 1 else null,
+            .serving_catalog_epoch = if (disabling) 2 else null,
+        };
+        try artifacts.put(a, "selected", .null);
+        try t.expect(try server.filterPointStatements(a, context, &fields, &artifacts));
+        try t.expect(artifacts.contains("direct") and !artifacts.contains("selected"));
+    }
+    // Malformed serving evidence is not a normal transitional denial.
+    try artifacts.put(a, "selected", .null);
+    fixture.policy.?.serving_catalog_epoch = null;
+    try t.expectError(error.InvalidRowPolicyPublication, server.filterPointStatements(a, context, &fields, &artifacts));
+    fixture.policy.?.serving_generation = null;
+    try t.expectError(error.RowPolicyCatalogChanged, server.filterPointStatements(a, context, &fields, &artifacts));
+    fixture.policy.?.phase = .disabled;
+    try t.expect(!try server.filterPointStatements(a, context, &fields, &artifacts));
+    try t.expect(artifacts.contains("direct") and artifacts.contains("selected"));
+    fixture.policy = null;
+    fixture.tables[2].table_id += 1;
+    try t.expect(try server.filterPointStatements(a, context, &fields, &artifacts));
+    try t.expect(artifacts.contains("direct") and !artifacts.contains("selected"));
+    fixture.tables[2].table_id -= 1;
+    fixture.denied_binding = "memberships";
+    try artifacts.put(a, "selected", .null);
+    try t.expect(try server.filterPointStatements(a, context, &fields, &artifacts));
+    try t.expect(artifacts.contains("direct") and !artifacts.contains("selected"));
+    fixture.denied_binding = null;
+
+    // Only the composite artifact also consumed a document on "people".
+    // Its exact row and membership grants cannot substitute for that
+    // source's current native policy. Unrelated artifacts stay visible.
+    var composite = try ApiHttpServer.ArtifactLineage.init(a, &.{
+        .{ .table_id = 7, .name = "people", .indexes_json = "{}" },
+        .{ .table_id = 9, .name = "orgs", .indexes_json = "{}" },
+        .{ .table_id = 11, .name = "memberships", .indexes_json = "{}" },
+    }, &.{});
+    try composite.addAudience(a, marker);
+    try composite.add(a, "srv:7", "person", @as([32]u8, @splat(1)));
+    const combined = fields ++ [_]ApiHttpServer.PointStatementReads.Candidate{.{ .name = "composite", .lineage = composite }};
+    for (combined) |item| try artifacts.put(a, item.name, .null);
+    try t.expect(!try server.filterPointStatements(a, context, &combined, &artifacts));
+    fixture.policy = .{ .table_id = 7, .schema_version = 1, .generation = 1, .catalog_epoch = 3, .phase = .pending_install };
+    fixture.policy_reads = 0;
+    try t.expect(try server.filterPointStatements(a, context, &combined, &artifacts));
+    try t.expectEqual(3, fixture.policy_reads);
+    try t.expect(artifacts.contains("direct") and artifacts.contains("selected") and !artifacts.contains("composite"));
+    fixture.policy.?.phase = .active;
+    try artifacts.put(a, "composite", .null);
+    try t.expect(try server.filterPointStatements(a, context, &combined, &artifacts));
+    try t.expect(artifacts.contains("direct") and artifacts.contains("selected") and !artifacts.contains("composite"));
+    fixture.policy = null;
+
+    // Multiple denied artifacts share the same negative policy result.
+    const repeated = fields ++ [_]ApiHttpServer.PointStatementReads.Candidate{.{ .name = "also_selected", .lineage = lineage }};
+    for (repeated) |item| try artifacts.put(a, item.name, .null);
+    fixture.policy_reads = 0;
+    fixture.policy = .{ .table_id = 11, .schema_version = 1, .generation = 2, .catalog_epoch = 3, .phase = .active };
+    try t.expect(try server.filterPointStatements(a, context, &repeated, &artifacts));
+    try t.expectEqual(2, fixture.policy_reads);
+    try t.expectEqual(1, artifacts.count());
+    try t.expect(artifacts.contains("direct"));
+    fixture.policy = null;
+
+    // A missing ordinary dependency must not be treated as a public
+    // logical alias merely because both statement sources still exist.
+    var mixed = try ApiHttpServer.ArtifactLineage.init(a, &.{}, &.{"missing"});
+    mixed.tables = lineage.tables;
+    try mixed.addAudience(a, marker);
+    const missing = [_]ApiHttpServer.PointStatementReads.Candidate{ fields[0], .{ .name = "selected", .lineage = mixed } };
+    try artifacts.put(a, "selected", .null);
+    try t.expect(try server.filterPointStatements(a, context, &missing, &artifacts));
+    try t.expect(artifacts.contains("direct") and !artifacts.contains("selected"));
+
+    // A second catalog page must observe the same source generation
+    // even when the logical catalog revision has not moved.
+    for (0..256) |i| try mixed.addUnscoped(a, try std.fmt.allocPrint(a, "t{d}", .{i}));
+    const wide = [_]ApiHttpServer.PointStatementReads.Candidate{.{ .name = "wide", .lineage = mixed }};
+    var cut = try ApiHttpServer.PointStatementReads.capture(a, &server, context, &wide);
+    cut.release.deinit();
+    fixture.change_epoch = true;
+    try t.expectError(error.CatalogGenerationChanged, ApiHttpServer.PointStatementReads.capture(a, &server, context, &wide));
+    fixture.change_epoch = false;
+    for ([_]@FieldType(StatementReadFixture, "policy_reply"){ .omitted, .swapped, .missing }) |malformed| {
+        fixture.policy_reply = malformed;
+        try t.expectError(error.InvalidSqlBackendResponse, server.filterPointStatements(a, context, &fields, &artifacts));
+    }
+    fixture.policy_reply = .complete;
+    fixture.omit_bindings = true;
+    try t.expectError(error.InvalidSqlBackendResponse, server.filterPointStatements(a, context, &fields, &artifacts));
+}
+
+test "context statement issuer rechecks selector and hydration grants at buffered delivery" {
+    const t = std.testing;
+    var fixture: StatementReadFixture = .{};
+    var server = ApiHttpServer.init(t.allocator, .{ .auth_enabled = true }, .{
+        .ptr = &fixture,
+        .vtable = &.{ .status = StatementReadFixture.status, .admin_snapshot = StatementReadFixture.snapshot, .free_admin_snapshot = StatementReadFixture.release, .system_catalog = StatementReadFixture.catalog },
+    }, null, null);
+    defer server.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var permissions = [_]usermgr.Permission{
+        try usermgr.Permission.initOwned(a, .table, "orgs", .read),
+        try usermgr.Permission.initOwned(a, .table, "memberships", .read),
+        try usermgr.Permission.initOwned(a, .table, "people", .read),
+    };
+    var producer: ApiHttpServer.ProducerRead = .{
+        .deadline_ns = std.math.maxInt(u64),
+        .identity = .{ .username = @constCast("reader"), .permissions = &permissions },
+    };
+    const context = producer.context();
+    const Evidence = ApiHttpServer.StatementReads.Evidence;
+    const marker = try (Evidence{ .source_id = 9, .sql_table_id = 11 }).encode(a);
+    var lineage = try ApiHttpServer.ArtifactLineage.init(a, &.{
+        .{ .table_id = 9, .name = "orgs", .indexes_json = "{}" },
+        .{ .table_id = 11, .name = "memberships", .indexes_json = "{}" },
+    }, &.{});
+    try t.expectError(error.InvalidDependencyState, lineage.add(a, marker, "key", null));
+    try lineage.addAudience(a, marker);
+    try t.expectEqual(2, lineage.sources.count());
+    try server.requireLineageSourceReads(a, context, &lineage);
+    var batch = ApiHttpServer.BufferedQueryReads.init(a);
+    try batch.recordArtifact(.{
+        .alloc = a,
+        .server = &server,
+        .request = context,
+        .caller = producer.identity.?,
+        .physical = lineage.sources.keys(),
+        .logical = lineage.sources.keys(),
+        .statements = try lineage.statementReads(a),
+    });
+    try batch.revalidate(&server, producer.identity, context, null);
+    producer.identity.?.permissions = permissions[0..1];
+    try t.expectError(error.Forbidden, server.requireLineageSourceReads(a, context, &lineage));
+    try t.expectError(error.Forbidden, batch.revalidate(&server, producer.identity, context, null));
+    producer.identity.?.permissions = permissions[1..];
+    try t.expectError(error.Forbidden, batch.revalidate(&server, producer.identity, context, null));
+    producer.identity.?.permissions = &permissions;
+    var filters = [_]usermgr.RowFilterEntry{try usermgr.RowFilterEntry.initOwned(a, "memberships", "{\"term\":{\"active\":true}}")};
+    producer.identity.?.row_filter = &filters;
+    try t.expectError(error.NotFound, server.requireLineageSourceReads(a, context, &lineage));
+    try t.expectError(error.Forbidden, batch.revalidate(&server, producer.identity, context, null));
+    producer.identity.?.row_filter = &.{};
+    fixture.tables[2].table_id += 1;
+    try t.expectError(error.CatalogGenerationChanged, batch.revalidate(&server, producer.identity, context, null));
+    fixture.tables[2].table_id -= 1;
+    try batch.revalidate(&server, producer.identity, context, null);
+    // Native policies can be installed after admission without changing
+    // the user's grants, the physical IDs or the graph definition.
+    for ([_]u64{ 9, 11 }) |id| {
+        fixture.policy = .{ .table_id = id, .schema_version = 1, .generation = 2, .catalog_epoch = 3, .phase = .active };
+        try t.expectError(error.Forbidden, server.requireLineageSourceReads(a, context, &lineage));
+        try t.expectError(error.Forbidden, batch.revalidate(&server, producer.identity, context, null));
+        fixture.policy.?.phase = .pending_disable;
+        try t.expectError(error.RowPolicyCatalogChanged, batch.revalidate(&server, producer.identity, context, null));
+        fixture.policy.?.phase = .disabled;
+        try server.requireLineageSourceReads(a, context, &lineage);
+        try batch.revalidate(&server, producer.identity, context, null);
+    }
+    fixture.policy = null;
+    // The ranked path buffers its own table IDs. A policy introduced on a
+    // separate document input between admission and release must be seen by
+    // both the exact-row and ranked paths without changing the original read.
+    {
+        var mixed = try ApiHttpServer.ArtifactLineage.init(a, &.{
+            .{ .table_id = 7, .name = "people", .indexes_json = "{}" },
+            .{ .table_id = 9, .name = "orgs", .indexes_json = "{}" },
+            .{ .table_id = 11, .name = "memberships", .indexes_json = "{}" },
+        }, &.{"people"});
+        try mixed.add(a, "srv:7", "person", @as([32]u8, @splat(1)));
+        try t.expect((try mixed.statementReads(a)).empty());
+        try mixed.addAudience(a, marker);
+        const read: ApiHttpServer.ArtifactRead = .{
+            .alloc = a,
+            .server = &server,
+            .request = context,
+            .caller = producer.identity.?,
+            .physical = mixed.sources.keys(),
+            .logical = mixed.sources.keys(),
+            .statements = try mixed.statementReads(a),
+        };
+        try t.expectEqual(3, read.statements.tables.count());
+        try t.expect(!mixed.sources.get("people").?.has_unscoped_reason);
+        try server.requireLineageSourceReads(a, context, &mixed);
+        try read.checkGrants(null);
+        var buffered = ApiHttpServer.BufferedQueryReads.init(a);
+        try buffered.recordArtifact(read);
+        fixture.policy = .{ .table_id = 7, .schema_version = 1, .generation = 2, .catalog_epoch = 3, .phase = .active };
+        try t.expectError(error.Forbidden, server.requireLineageSourceReads(a, context, &mixed));
+        try t.expectError(error.Forbidden, read.checkGrants(null));
+        try t.expectError(error.Forbidden, buffered.revalidate(&server, producer.identity, context, null));
+        try batch.revalidate(&server, producer.identity, context, null);
+        fixture.policy = null;
+        try buffered.revalidate(&server, producer.identity, context, null);
+        try mixed.addUnscoped(a, "removed");
+        try t.expectError(error.CatalogGenerationChanged, mixed.statementReads(a));
+    }
+    {
+        const with_catalog = server.source.vtable;
+        defer server.source.vtable = with_catalog;
+        server.source.vtable = &.{ .status = StatementReadFixture.status, .admin_snapshot = StatementReadFixture.snapshot, .free_admin_snapshot = StatementReadFixture.release };
+        try t.expectError(error.UnsupportedOperation, server.requireLineageSourceReads(a, context, &lineage));
+        try t.expectError(error.UnsupportedOperation, batch.revalidate(&server, producer.identity, context, null));
+    }
+    // A plan without a complete binding cannot inherit a narrower audience.
+    try lineage.addAudience(a, try (Evidence{ .source_id = 9 }).encode(a));
+    try t.expectError(error.Forbidden, server.requireLineageSourceReads(a, context, &lineage));
+    var admins = [_]usermgr.Permission{try usermgr.Permission.initOwned(a, .@"*", "*", .admin)};
+    producer.identity.?.permissions = &admins;
+    try server.requireLineageSourceReads(a, context, &lineage);
+    filters[0] = try usermgr.RowFilterEntry.initOwned(a, "unrelated", "{\"term\":{\"active\":true}}");
+    producer.identity.?.row_filter = &filters;
+    try t.expectError(error.Forbidden, server.requireLineageSourceReads(a, context, &lineage));
+}
+
 test "context statement issuer binds enrollment and rejects replaced hydration tables even without members" {
     const t = std.testing;
-    const Fixture = struct {
-        tables: [2]metadata_table_manager.TableRecord = .{
-            .{ .table_id = 7, .name = "people", .indexes_json = "{}" },
-            .{ .table_id = 9, .name = "orgs" },
-        },
-        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
-            return .{ .metadata_group_id = 1, .metrics = .{} };
-        }
-        fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return .{
-                .status = try status(ptr),
-                .tables = &self.tables,
-                .ranges = &.{},
-                .stores = &.{},
-                .placement_intents = &.{},
-                .split_transitions = &.{},
-                .merge_transitions = &.{},
-            };
-        }
-        fn release(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
-    };
+    const Fixture = StatementReadFixture;
     var fixture: Fixture = .{};
     var server = ApiHttpServer.init(t.allocator, .{ .auth_enabled = true }, .{
         .ptr = &fixture,
@@ -60399,6 +61136,12 @@ test "context statement issuer binds enrollment and rejects replaced hydration t
     };
     const context = producer.context();
     const binding = try source.capture(a, &server, context);
+    var other_epoch = binding;
+    other_epoch.metadata_incarnation = @splat('1');
+    try t.expectError(error.CatalogGenerationChanged, binding.confirm(other_epoch));
+    producer.incarnation = @splat(1);
+    try t.expectError(error.CatalogGenerationChanged, source.capture(a, &server, producer.context()));
+    producer.incarnation = null;
     try t.expectEqualStrings("", try server.authorizedReadFilter(a, context, "memberships"));
     try t.expectError(error.Forbidden, server.authorizedReadFilter(a, context, binding.logical));
     producer.identity.?.permissions = &permissions;
@@ -60651,7 +61394,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
             try std.testing.expectEqual(@as(u64, 32), group);
             try std.testing.expectEqualStrings("links", req.incoming_index_name);
             try std.testing.expect(req.incoming_index_identity.valid());
-            try std.testing.expectEqualDeep(db_mod.types.RecordedContextAudience{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"srv:9"} }, req.recorded_context_audience orelse return error.TestUnexpectedResult);
+            try std.testing.expectEqualDeep(db_mod.types.RecordedContextAudience{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"covered:v1:srv:9"} }, req.recorded_context_audience orelse return error.TestUnexpectedResult);
             self.probes += 1;
             if (self.revoke_during_probe) {
                 const grants = self.permissions orelse return error.TestUnexpectedResult;
@@ -60673,7 +61416,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
         fn preflight(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency, work: u32) anyerror!?db_mod.RuntimePreflightSummary {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const grants = self.permissions orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqualDeep(db_mod.types.RecordedContextAudience{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"srv:9"} }, req.recorded_context_audience orelse return error.TestUnexpectedResult);
+            try std.testing.expectEqualDeep(db_mod.types.RecordedContextAudience{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"covered:v1:srv:9"} }, req.recorded_context_audience orelse return error.TestUnexpectedResult);
             self.preflights += 1;
             grants[1] = grants[0];
             if (work == 0) return error.IndexNotFound;
@@ -60790,7 +61533,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
                 return .{ .version = 1, .json = try a.dupe(u8, "[]") };
             try std.testing.expect(std.mem.indexOf(u8, opts.relational_topology_json, "summary") != null or
                 std.mem.indexOf(u8, opts.relational_topology_json, "all_artifact_publication_audiences") != null);
-            return .{ .version = 1, .json = try a.dupe(u8, "[\"srv:9\"]") };
+            return .{ .version = 1, .json = try a.dupe(u8, "[\"covered:v1:srv:9\"]") };
         }
     };
     const a = std.testing.allocator;
@@ -61126,7 +61869,7 @@ test "artifact graph expansion rechecks historical target producers and rejects 
     try std.testing.expect(fixture.audience_reads > 0);
     binding.identity.?.permissions = &permissions;
     const audience = try authorize(&binding, "entities", fields);
-    try std.testing.expectEqualDeep(db_mod.types.RecordedContextAudience{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"srv:9"} }, audience);
+    try std.testing.expectEqualDeep(db_mod.types.RecordedContextAudience{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"covered:v1:srv:9"} }, audience);
     var query = db_mod.types.SearchRequest{ .fields = fields, .include_all_fields = false };
     const read = (try server.requireContextIndexQueryRead(&resolver, binding.reads.?, "entities", &query, binding.identity.?)).?;
     try read.revalidate();
@@ -73483,6 +74226,22 @@ test "native memory background selection isolates revoked execution bindings and
     var fixture: Fixture = .{};
     var server = ApiHttpServer.init(a, .{ .deployment_mode = .standalone }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .control_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.free } }, reads.source(), writes.source());
     defer server.deinit();
+    // A memory-like name and an existing control row must not admit a SQL
+    // relation, including on the standalone path without a catalog provider.
+    fixture.tables[0].sql_persistence = .{
+        .kind = .temporary,
+        .owner_node_id = 9,
+        .owner_store_id = 11,
+        .generation_instance = @splat(3),
+        .data_generation = 1,
+        .owner = .{ .issuer_node_id = 9, .connection_id = @splat(1), .wire_epoch = @splat(2), .execution_instance = @splat(3), .connection_generation = 1, .principal_digest = @splat(4) },
+    };
+    try server.advanceMemoryOnce();
+    fixture.tables[0].sql_persistence.?.kind = .unlogged;
+    fixture.tables[0].sql_persistence.?.owner = null;
+    try server.advanceMemoryOnce();
+    try std.testing.expectEqual(@as(usize, 0), server.memory_work_cursors.count());
+    fixture.tables[0].sql_persistence = null;
     for (0..6) |_| try server.advanceMemoryOnce();
     try std.testing.expectEqual(@as(usize, 1), server.memory_work_cursors.count());
     for (receipts, 0..) |receipt, index| {

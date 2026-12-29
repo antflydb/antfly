@@ -66,7 +66,8 @@ pub const StatusDetail = error_abi.Detail;
 // Version 60 negotiates metadata ownership of changefeed pressure probes.
 // Version 61 imports the session mount's executor independently of the backend.
 // Version 62 binds context statement membership to the source and row image.
-pub const abi_version: u32 = 62;
+// Version 63 binds a statement audience to the whole page, including empty results.
+pub const abi_version: u32 = 63;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 
@@ -277,8 +278,15 @@ pub const ContextStatementMember = struct {
     statement_artifact_inputs_json: ?[]const u8 = null,
 };
 
+/// Both slices use the request allocator. Membership alone cannot prove
+/// which tables or graph contributed to an empty or filtered selection.
+pub const ContextStatementPage = struct {
+    members: []const ContextStatementMember,
+    audience: []const u8,
+};
+
 pub const ContextStatementOutput = struct {
-    result: []const ContextStatementMember = &.{},
+    result: ContextStatementPage = .{ .members = &.{}, .audience = "" },
 };
 
 /// The sole discovery point for the API-kernel ABI. Keeping the table itself

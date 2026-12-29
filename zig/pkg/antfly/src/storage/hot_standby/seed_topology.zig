@@ -26,7 +26,12 @@ const topology_records = @import("antfly_local_sources").common_topology_records
 const extensions = @import("../../extensions/mod.zig");
 const validation = @import("validation.zig");
 
-pub const topology_format_version: u16 = 4;
+const replication_effects = @import("antfly_local_sources").storage_db_replication_effects;
+
+// The replicated log can start after every statement publication in the
+// snapshot. Require a capable receiver even when the entire tail is empty.
+pub const topology_format_version: u16 = 5;
+pub const minimum_artifact_journal_reader = replication_effects.statement_audience_page_reader;
 pub const topology_name = "TOPOLOGY.json";
 pub const private_provisioning_name = "restore-provisioning.json";
 pub const standalone_metadata_name = "standalone-metadata.bin";
@@ -46,7 +51,7 @@ pub const PortableAuthSeed = auth_seed.PortableAuthSeed;
 pub const LogicalCatalog = struct {
     epoch: u64,
     native_checkpoint: ?@import("../../system_catalog/projection.zig").Export.NativeCheckpoint = null,
-    // Optional only for reading v3 seeds. V4 always carries the catalog.
+    // Optional only for reading v3 seeds. V4 and later carry the catalog.
     system_catalog: ?@import("antfly_local_sources").system_catalog_domain.State = null,
     policy_install_snapshots: []const @import("antfly_local_sources").system_catalog_policies.InstallSnapshot = &.{},
     tables: []const topology_records.TableRecord,
@@ -113,10 +118,22 @@ pub fn metadataPath(keyring: ?[]const u8) []const u8 {
     return if (keyring != null) protected_metadata_name else standalone_metadata_name;
 }
 
+fn requireArtifactReader(topology: Topology, supported: u32) !void {
+    switch (topology.format_version) {
+        3, 4 => if (topology.minimum_artifact_journal_reader != null) return error.InvalidSeedTopology,
+        topology_format_version => {
+            if (topology.minimum_artifact_journal_reader != minimum_artifact_journal_reader) return error.InvalidSeedTopology;
+            if (supported < minimum_artifact_journal_reader) return error.ArtifactJournalFormatUpgradeRequired;
+        },
+        else => return error.InvalidSeedTopology,
+    }
+}
+
 /// The local policy selects the decoder. Never let an incoming manifest
 /// choose plaintext, or omit the encrypted authority and rebuild it from JSON.
 pub fn requireMetadataCheckpoint(topology: Topology, keyring: ?[]const u8) !void {
-    if (keyring != null and (topology.format_version != topology_format_version or
+    try requireArtifactReader(topology, replication_effects.artifact_journal_format);
+    if (keyring != null and (topology.format_version < 4 or
         topology.catalog.native_checkpoint == null)) return error.InvalidStandaloneMetadataCheckpoint;
     if (topology.standalone_metadata) |artifact| {
         if (!std.mem.eql(u8, artifact.path, metadataPath(keyring)) or artifact.size_bytes < 8 or
@@ -200,7 +217,10 @@ pub const AuthArtifact = struct {
 };
 
 pub const Topology = struct {
-    format_version: u16 = topology_format_version,
+    format_version: u16,
+    // Absent on the historical wire. A distinct field also makes a v5 seed
+    // fail strict decoding on older plaintext startup paths.
+    minimum_artifact_journal_reader: ?u32 = null,
     generation: []const u8,
     catalog: LogicalCatalog,
     replicas: []const ReplicaSnapshot,
@@ -261,8 +281,7 @@ pub fn validateWithMetadataKeyring(
     // Released v3 seeds may contain a truly empty public catalog without a
     // full metadata artifact. Hidden owners still require the independently
     // authenticated private/registry proofs validated above.
-    if ((topology.format_version != topology_format_version and topology.format_version != 3) or
-        !std.mem.eql(u8, topology.generation, expected_generation) or
+    if (!std.mem.eql(u8, topology.generation, expected_generation) or
         topology.catalog.epoch == 0 or
         (topology.catalog.tables.len == 0) != (topology.catalog.ranges.len == 0) or
         topology.replicas.len != all_ranges.len) return error.InvalidSeedTopology;
@@ -539,10 +558,50 @@ pub fn validateTableIdentityName(name: []const u8) !void {
     } else domain.validateStorageName(name) catch return error.InvalidSeedTopology;
 }
 
+test "storage.hot_standby late seed requires the statement page reader with an empty log tail" {
+    const t = std.testing;
+    try t.expectEqual(@as(u16, 5), topology_format_version);
+    try t.expectEqual(@as(u32, 65), minimum_artifact_journal_reader);
+    const previous = replication_effects.context_statement_audience_intent_version;
+    const current = Topology{
+        .format_version = topology_format_version,
+        .minimum_artifact_journal_reader = minimum_artifact_journal_reader,
+        .generation = "already-published",
+        .catalog = .{ .epoch = 1, .tables = &.{}, .ranges = &.{}, .system_catalog = .{} },
+        .replicas = &.{},
+    };
+    try validateWithMetadataKeyring(t.allocator, t.io, ".", current.generation, current, null);
+    try t.expectError(error.ArtifactJournalFormatUpgradeRequired, requireArtifactReader(current, previous));
+    var malformed = current;
+    for ([_]?u32{ null, previous, minimum_artifact_journal_reader + 1 }) |reader| {
+        malformed.minimum_artifact_journal_reader = reader;
+        try t.expectError(error.InvalidSeedTopology, requireMetadataCheckpoint(malformed, null));
+    }
+    malformed = current;
+    malformed.format_version += 1;
+    try t.expectError(error.InvalidSeedTopology, requireMetadataCheckpoint(malformed, null));
+    for ([_]u16{ 3, 4 }) |version| {
+        var historical = current;
+        historical.format_version = version;
+        try t.expectError(error.InvalidSeedTopology, requireMetadataCheckpoint(historical, null));
+        historical.minimum_artifact_journal_reader = null;
+        if (version == 3) historical.catalog.system_catalog = null;
+        const raw = try std.json.Stringify.valueAlloc(t.allocator, historical, .{ .emit_null_optional_fields = false });
+        defer t.allocator.free(raw);
+        try t.expect(std.mem.indexOf(u8, raw, "minimum_artifact_journal_reader") == null);
+        var old = try std.json.parseFromSlice(Topology, t.allocator, raw, .{});
+        defer old.deinit();
+        try requireArtifactReader(old.value, previous);
+        try validateWithMetadataKeyring(t.allocator, t.io, ".", current.generation, old.value, null);
+    }
+}
+
 test "empty standalone seed retains epoch and rejects incomplete topology" {
     const alloc = std.testing.allocator;
     const io = std.Options.debug_io;
     const empty = Topology{
+        .format_version = topology_format_version,
+        .minimum_artifact_journal_reader = minimum_artifact_journal_reader,
         .generation = "empty-1",
         .catalog = .{ .epoch = 1, .tables = &.{}, .ranges = &.{}, .system_catalog = .{} },
         .replicas = &.{},

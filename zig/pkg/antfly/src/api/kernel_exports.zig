@@ -1363,6 +1363,22 @@ test "API kernel create enforces owner I/O capabilities and preserves their life
     try std.testing.expect(handle == null);
 }
 
+test "API kernel context statement rejects a member-only result contract before reading borrowed inputs" {
+    const MemberOnly = struct { result: []const abi.ContextStatementMember };
+    var legacy: MemberOnly = .{ .result = &.{} };
+    var call: CallContext = .{
+        .abi_version = 62,
+        .handle = @ptrFromInt(1),
+        .input = @ptrFromInt(1),
+        .input_contract = .of(abi.ContextStatementInput),
+        .output = &legacy,
+        .output_contract = .of(MemberOnly),
+    };
+    try std.testing.expectEqual(error.UnsupportedVersion, abi.errorFromStatus(function_table.context_statement(&call)));
+    call.abi_version = abi.abi_version;
+    try std.testing.expectEqual(error.InvalidArgument, abi.errorFromStatus(function_table.context_statement(&call)));
+}
+
 test "API kernel combined privacy profile rejects34 and mismatched types before borrowed inputs" {
     var allocator = std.testing.allocator;
     const owner_alloc = abi.memory_abi.Allocator.fromStd(&allocator);

@@ -4828,8 +4828,27 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         # A native graph or join can have bindings without a managed table.
         # Every portal checks the same credential and grant generation before
         # advancing either hint or returning a suspended mutation result.
+        retained = method("RetainedRead", "check")
+        self.assertLess(
+            retained.index("tryself.requireTemporaryOwner("),
+            retained.index("tryself.checkInContext("),
+        )
+        context = method("OwnedRead", "validationContext")
+        self.assertIn("tryself.retained.requireTemporaryOwner(", context)
+        for delivery in ("validateCursor", "checkPageAccess"):
+            body = method("OwnedRead", delivery)
+            self.assertLess(
+                body.index("constcontext=tryself.validationContext("),
+                body.index("tryself.validateSqlPolicies(alloc,context,"),
+            )
+        check = method("RetainedRead", "checkInContext")
+        self.assertIn(
+            "if(!std.meta.eql(self.temporary_owner,admitted.sql_relation_owner))"
+            "returnerror.SqlTemporaryRelationNotOwned;",
+            check,
+        )
         self.assertTrue(
-            method("RetainedRead", "check").endswith(
+            check.endswith(
                 "}trycredential.confirmReadRevision(revision);"
                 "self.validated=revision;self.validated_stamp=cut.stamp;}"
             )
@@ -7063,6 +7082,208 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         )
         self.assertIn("tryself.identities.put(", corpus)
 
+    def test_statement_reader_requirement_precedes_all_context_effect_writes(self):
+        db = ROOT / "antfly-embedded/src/storage/db"
+        commands = (db / "enrichment/context_dependency_command.zig").read_text()
+        primary = (db / "primary_effect.zig").read_text()
+        classify = function_flow(commands, "effectEvidence")
+        self.assertIn("store.intentEvidence(", classify)
+        self.assertIn("store.statementPublicationEffect(", classify)
+        self.assertIn(
+            "self.carries_statement_audience",
+            function_flow(commands, "requiresExactReplay"),
+        )
+        for function in ("commandAlloc", "applyTxn"):
+            with self.subTest(function=function):
+                # A deleted audience key carries the same reader requirement
+                # as a newly published one.
+                body = function_flow(commands, function)
+                self.assertRegex(body, r"effectEvidence\(a,[^,()]+,null\)")
+                self.assertRegex(body, r"effectEvidence\(a,[^,()]+,(?!null\))")
+                self.assertIn("evidence.statement_audience", body)
+        for function, check, write in (
+            (
+                "applyTxn",
+                "evidence.statement_audience!=command.carries_statement_audience",
+                "effect.apply(txn)",
+            ),
+            (
+                "applyCommittedEffects",
+                "!allowed.statement_audienceandevidence.statement_audience",
+                "item.apply(txn)",
+            ),
+        ):
+            with self.subTest(function=function):
+                body = function_flow(commands, function)
+                self.assertLess(body.index("effectEvidence("), body.index(check))
+                self.assertLess(body.index(check), body.index(write))
+        reader = function_flow(primary, "needsStatementReader")
+        self.assertIn("store.statementPublicationEffect(", reader)
+        self.assertIn("store.statementAudienceKey(", reader)
+        for function in ("encodeWithCoverageAlloc", "decode"):
+            self.assertIn("tryneedsStatementReader(", function_flow(primary, function))
+
+    def test_statement_audience_survives_empty_results_and_buffered_delivery(self):
+        api = ROOT / "antfly/src/api"
+        db = ROOT / "antfly-embedded/src/storage/db"
+        server = (api / "http_server.zig").read_text()
+        resolution = (db / "enrichment/context_resolution.zig").read_text()
+        store = (db / "enrichment/context_dependency_store.zig").read_text()
+        search = function_flow(resolution, "resolveSearch")
+        checked = search.index(".checkStatementPage(")
+        marker = search.index("if(page.statement_audience)|id|", checked)
+        self.assertIn("audience.rows_complete=false;", search[checked:marker])
+        self.assertIn("audience.includeCorpus(", search[marker:])
+        self.assertIn("tryaudience.identities.put(", search[marker:])
+        self.assertIn("elseaudience.complete=false;", search[marker:])
+        publish = function_flow(store, "planPublicationAudience")
+        self.assertEqual(publish.count("tryplanPublicationSource("), 2)
+        self.assertIn(
+            "trycoveredPublicationIdentityAlloc(",
+            function_flow(store, "planPublicationSource"),
+        )
+        recorded = function_flow(server, "collectRecordedContextAudience")
+        self.assertIn("ledger.publicationTableIdentity(id)", recorded)
+        self.assertIn("lineage.statements.needs_admin=true;", recorded)
+        self.assertIn("lineage.addAudience(a,raw)", recorded)
+        index = function_flow(server, "requireContextIndexQueryRead")
+        self.assertLess(
+            index.index("read.statements=trylineage.statementReads(a);"),
+            index.index("trybatch.recordArtifact(read)"),
+        )
+        self.assertIn(
+            "tryself.statements.merge(self.arena,&read.statements)",
+            function_flow(server, "recordArtifact"),
+        )
+        self.assertIn(
+            "tryself.statements.check(",
+            function_flow(server, "checkProducers"),
+        )
+        mixed = function_flow(server, "statementReads")
+        self.assertIn("reads.tables.count()!=self.sources.count()", mixed)
+        lineage = function_flow(server, "requireLineageSourceReadsAt")
+        self.assertLess(
+            lineage.index("trylineage.statementReads(a)"),
+            lineage.index("trystatements.check("),
+        )
+        self.assertIn(
+            "lineage.statements.tables.count()!=0and!source.policy_inactive",
+            function_flow(server, "logicalNames"),
+        )
+        self.assertIn(
+            "self.requireLineageSourceReadsAt(", function_flow(server, "canReadLineage")
+        )
+        projection = function_flow(server, "filterPublicLookupArtifactProjection")
+        self.assertIn("self.filterPointStatements(", projection)
+        point = function_flow(server, "filterPointStatements")
+        self.assertLess(
+            point.index("PointStatementReads.capture("),
+            point.index("self.canReadLineage("),
+        )
+        self.assertLess(
+            point.index("self.canReadLineage("), point.index("batch.release.confirm(")
+        )
+        bindings = function_flow(
+            server[server.index("const PointStatementReads = struct") :], "capture"
+        )
+        self.assertIn(".include_storage_bindings=true", bindings)
+        self.assertIn(".expected_revision=revision", bindings)
+        self.assertIn("tryresolved.validateAuthority(a,lookup);", bindings)
+        self.assertIn(
+            "tryrequest.checkCatalogIncarnation(resolved.source_epoch);", bindings
+        )
+        self.assertIn("server.source.systemCatalog(", bindings)
+        self.assertIn("first.eql(resolved.source_epoch", bindings)
+        self.assertIn("consttable=bindingorelsecontinue;", bindings)
+        self.assertIn(
+            "constcurrent=source.table_idorelsereturnerror.CatalogGenerationChanged;",
+            function_flow(
+                server[server.index("const PointStatementReads = struct") :],
+                "logicalNames",
+            ),
+        )
+        release = function_flow(
+            server[server.index("const StatementReads = struct") :], "check"
+        )
+        self.assertIn(".verifyContextFootprintAt(", release)
+        self.assertIn("self.tables.keyIterator()", release)
+        self.assertIn("if(!source.policy_inactive)returnerror.Forbidden;", release)
+        self.assertIn(
+            "if(!tryserver.nativeRowPolicyInactive(id.*,request))returnerror.Forbidden;",
+            release,
+        )
+        self.assertIn(".include_storage_policy_status=true", bindings)
+        self.assertIn("policy_context.row_policy_install_authority=true", bindings)
+        self.assertIn(".storage_definition_ids=batch.graph_definitions.ids(", bindings)
+        self.assertLess(
+            bindings.index("tryresolved.validateAuthority(a,lookup);"),
+            bindings.index("source.policy_inactive="),
+        )
+        policy = function_flow(server, "nativeRowPolicyInactive")
+        self.assertIn(".policy_publication_status=table_id", policy)
+        self.assertIn("StoragePolicyStatus.observe(table_id,publication.value)", policy)
+
+    def test_statement_point_policy_uses_the_authorized_reverse_binding(self):
+        domain = (ROOT / "antfly-embedded/src/system_catalog/domain.zig").read_text()
+        observation = function_flow(
+            domain[domain.index("pub const StoragePolicyStatus = struct") :], "observe"
+        )
+        self.assertIn("stamp.table_id!=table_id", observation)
+        self.assertIn("trystamp.servingAuthority()==null", observation)
+        checked = function_flow(
+            domain[domain.index("pub const ResolvedMany = struct") :],
+            "validateAuthority",
+        )
+        self.assertIn(
+            "self.storage_policy_status.len!=self.storage_tables.len", checked
+        )
+        self.assertIn("observed.?.table_id!=table.table_id", checked)
+        self.assertIn("definition.table_id!=table.table_id", checked)
+        store = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
+        lookup = function_flow(store, "resolveSystemCatalogIdentitiesWithContext")
+        self.assertLess(
+            lookup.index("!context.row_policy_install_authority"),
+            lookup.index("self.beginQueryCatalogReadTxn("),
+        )
+        self.assertIn(
+            "self.policyStampStateTxn(alloc,&txn,group_id,table.table_id)", lookup
+        )
+        self.assertIn("StoragePolicyStatus.observe(table.table_id,stamp)", lookup)
+        self.assertIn(".storage_policy_status=statuses", lookup)
+
+    def test_ranked_context_producers_require_covered_source_identities(self):
+        host = (ROOT / "antfly/src/api/context_host.zig").read_text()
+        dispatch = function_flow(host, "callWithCancellation")
+        alias = dispatch.index("trybindPrivateAliases(")
+        admit = dispatch.index("tryadmitPrivateSearch(")
+        query = dispatch.index("read.reads.query(")
+        self.assertLess(alias, admit)
+        self.assertLess(admit, query)
+        selectors = function_flow(host, "requireTableSelectors")
+        self.assertIn("ctx.sqlRequestValue(", selectors)
+        self.assertIn("ctx.cypherRequestValue(", selectors)
+        self.assertIn("returnerror.Forbidden;", selectors)
+        identities = function_flow(host, "coveredSources")
+        self.assertIn("store.coveredPublicationIdentityAlloc(", identities)
+        producer = function_flow(host, "rankedProducer")
+        self.assertIn("tryrequireTableSelectors(", producer)
+        self.assertIn(".allowed_source_ids=trycoveredSources(", producer)
+        binding = function_flow(host, "bindRankedText")
+        self.assertIn("req.recorded_context_audience=bound.audience", binding)
+        self.assertIn("req.index_alias_fences=", binding)
+        # The optional exact proof cannot gate admission for broader shapes.
+        admission = function_flow(host, "admitPrivateSearch")
+        self.assertIn("trybindRankedText(", admission)
+        self.assertIn("tryaccess.producerScopeAlloc(", admission)
+        self.assertIn("producers.owner_artifacts", admission)
+        self.assertIn("for(producers.upstream)", admission)
+        self.assertEqual(admission.count("tryrequirePrivateProducers("), 2)
+        self.assertIn("req.recorded_context_audience=.{", admission)
+        self.assertIn(".allowed_source_ids=trycoveredSources(", admission)
+        self.assertIn(
+            "tryrequireTableSelectors(", function_flow(host, "requirePrivateProducers")
+        )
+
     def test_statement_producers_share_read_policy_and_confirm_before_delivery(self):
         api = ROOT / "antfly/src/api"
         server = (api / "http_server.zig").read_text()
@@ -7072,14 +7293,19 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         revision = flow.index("authorization_revision.load(.acquire)")
         grant = flow.index("tryauthorizer.verifySignature(", revision)
         admit = flow.index("tryProducerRead.init(self.alloc,manager,revision,", grant)
-        capture = flow.index("trysource.capture(a,self,context)", admit)
+        capture = flow.index("trysource.capture(a,self,read.context())", admit)
+        epoch = flow.index("read.incarnation=epoch;", capture)
+        capture = flow.index("constcontext=read.context();", epoch)
         rights = flow.index(
             "tryself.authorizedReadFilter(a,context,admitted.logical)", capture
         )
         enrolled = flow.index("trysource.requireDeclaration(", rights)
         dispatch = flow.index("switch(kind)", enrolled)
         hydrate = flow.index("trysource.authorizeMembers(", dispatch)
-        generated = flow.index("trysource.authorizeArtifacts(", hydrate)
+        encoded = flow.index("tryaudience.encode(alloc)", hydrate)
+        generated = flow.index("trysource.authorizeArtifacts(", encoded)
+        self.assertIn("executeForContext(", flow[dispatch:hydrate])
+        self.assertIn("&audience.sql_table_id", flow[dispatch:hydrate])
         current = flow.index(
             "tryadmitted.confirm(trysource.capture(a,self,context))", generated
         )
@@ -7094,7 +7320,8 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertNotIn("returnresult;", flow)
         self.assertEqual(flow.count("StatementSource.copyMembers("), 1)
         self.assertIn(
-            "returntryStatementSource.copyMembers(alloc,members);", flow[release:]
+            "return.{.members=tryStatementSource.copyMembers(alloc,members),.audience=encoded};",
+            flow[release:],
         )
 
         membership = function_flow(server, "authorizeMembers")
@@ -7258,7 +7485,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             "try release.check(server.alloc, name.*, request, .logical);", checks
         )
         self.assertIn("try release.confirm(request);", checks)
-        self.assertIn("server.objectTablePolicyAllowed(id.*, request)", checks)
+        self.assertIn("server.nativeRowPolicyInactive(id.*, request)", checks)
         self.assertIn(
             "if (resolver.buffered_reads) |batch| try batch.recordArtifact(read);",
             source,
@@ -7276,7 +7503,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             "LiveRootRead.init(&identity,table_name,context)", flow[:dispatch]
         )
         for check in (
-            "tryself.objectTablePolicyAllowed(",
+            "tryself.nativeRowPolicyInactive(",
             "if(root)|grant|trygrant.revalidate(",
         ):
             self.assertIn(check, flow[:dispatch])
@@ -8231,7 +8458,12 @@ class GuardedVectorMergePolicy(unittest.TestCase):
         self.ordered(
             function_flow(table, "requiredWriteCapabilities"),
             "if(req.online_source)|command|if(command==.admitandcommand.admit.guarded_vectors){required|=guarded_vector_capability;};",
-            "if(reader)|floor|required|=artifactReaderCapabilities(floor);",
+            "if(reader)|floor|{required|=artifactReaderCapabilities(floor);",
+            "if(floor==.statement_audience){",
+            "if(types.requiresOrderedRepairReader(req)){",
+            "required|=artifactReaderCapabilities(.ordered_repair);",
+            "elseif(types.requiresModelRotationReader(req)){",
+            "required|=artifactReaderCapabilities(.model_rotation);",
             "returnrequired;",
         )
         self.ordered(
@@ -8268,12 +8500,20 @@ class GuardedVectorMergePolicy(unittest.TestCase):
             function_flow(peer, "requireAllCapabilities"),
         )
         self.assertIn(
-            "returnself.runReadProbes(local_bound,required,all,null);",
+            "returnself.runReadProbes(local_bound,required,all,null,.normal);",
             function_flow(peer, "readQuorumWithLocal"),
+        )
+        self.assertIn(
+            "tryself.runReadProbes(null,required,true,null,.storage);",
+            function_flow(peer, "requireStorageReaders"),
         )
         self.ordered(
             function_flow(peer, "runReadProbes"),
             "self.config.read_capabilities&required!=required",
+            "if(caller==.storage)",
+            "if(!self.mutex.tryLock())returnerror.ReadUnavailable;",
+            "if(self.log.sealed!=null)returnerror.ConfigurationSealed;",
+            "tryself.log.readUpperBound()",
             "if(all)nelsen/2+1;",
             "calls.start(.{self,voter,nonce,required,null});",
             "tryself.probe(self.log.local,nonce,required);",
@@ -9356,9 +9596,22 @@ class StorageKeyPolicy(unittest.TestCase):
         self.assertIn(
             "descriptor.writeIdentity(stream)", function_flow(secret, "writeReport")
         )
-        self.assertEqual(
-            list(dependency_report_operations(function_flow(secret, "writeIdentity"))),
-            ["manual JSON field", "manual JSON field"],
+        identity = function_flow(secret, "writeIdentity")
+        descriptor = function_flow(secret, "writeDependency")
+        self.assertIn("self.writeDependency(stream)", identity)
+        self.assertIn('objectField("key_dependency")', descriptor)
+        self.assertIn('objectField("wrapping_key_id")', identity)
+        for writer in (descriptor, identity):
+            self.assertEqual(
+                list(dependency_report_operations(writer)), ["manual JSON field"]
+            )
+        archive = (
+            ROOT / "antfly/src/metadata/managed_successor_archive.zig"
+        ).read_text()
+        member = archive.split("const Manifest = struct", 1)[1]
+        self.assertIn(
+            "self.dependency.writeDependency(writer)",
+            function_flow(member, "jsonStringify"),
         )
 
     def test_nested_dependencies_cannot_cover_a_sibling_report(self):
@@ -10350,6 +10603,12 @@ class ScratchPolicy(unittest.TestCase):
             "readToEndAlloc",
         }
         self.assertEqual(list(operations(archive, whole_file)), [])
+        mounted = function_flow(db, "importArchiveFile")
+        self.assertEqual(list(operations(mounted, whole_file)), [])
+        self.assertIn(".PlainInput", mounted)
+        self.assertIn(".pin=.{.plain=digest}", mounted)
+        self.assertEqual(mounted.count("importDatabaseImage("), 2)
+        self.assertEqual(mounted.count("&archive.archive"), 2)
         for suffix in ("Directory", "LiteFile"):
             entry = function_flow(db, "restorePortableBackupPathTo" + suffix)
             self.assertIn(".PlainInput", entry)
@@ -10370,6 +10629,9 @@ class ScratchPolicy(unittest.TestCase):
             "authorityTag(",
             "self.nextFrame(",
             "readSliceShort(",
+            "self.hash.update(&digest)",
+            "&self.hash.finalResult()",
+            "&ciphertext.hash.finalResult()",
         ):
             self.assertLess(finish.index(check), finish.index("self.verified=true"))
         lite = function_flow(archive, "activateStream")
@@ -10390,6 +10652,30 @@ class ScratchPolicy(unittest.TestCase):
         )
         self.assertLess(configure_child, child.index(".DB.open(alloc,child_path,opts)"))
 
+    def test_lite_archive_exports_stream_to_private_staging_before_publication(self):
+        source = (ROOT / "antfly-embedded/src/cmd/lite.zig").read_text()
+        body = function_flow(source, "backupWithFileKey")
+        self.assertNotIn("Writer.Allocating", body)
+        self.assertNotIn("writeFileAtomically(", body)
+        self.assertEqual(body.count("exportSingleTableArchive("), 2)
+        for steps in (
+            (
+                "StagedOutput.create(",
+                "&sealer.interface",
+                "sealer.finish()",
+                "staged.publish(",
+            ),
+            (
+                "StagedOutput.createReplacement(",
+                "LimitedWriter.init(",
+                "&limited.interface",
+                "validatePortableFileWithLimits(",
+                "staged.replaceVerified(",
+            ),
+        ):
+            positions = [body.index(step) for step in steps]
+            self.assertEqual(positions, sorted(positions))
+
     def test_filesystem_backup_publication_uses_private_staging(self):
         common = ROOT / "antfly-embedded/src/common/backup_files.zig"
         creation = {
@@ -10402,17 +10688,37 @@ class ScratchPolicy(unittest.TestCase):
         }
         self.assertCountEqual(
             operations(common.read_text(), WRITERS | creation),
-            [("createPrivate", "createFile"), ("stageAtomic", "createFileAtomic")],
+            [("createPrivate", "createFile"), ("stage", "createFileAtomic")],
         )
+        staged = common.read_text().split("pub const StagedOutput = struct", 1)[1]
+        opening = function_flow(staged, "createPrivate")
+        self.assertLess(
+            opening.index("Publication.requireSeparateOutput("),
+            opening.index("Publication.createPrivate("),
+        )
+        # The shared stage checks mounted paths again immediately before
+        # replacement. A no-replace stage cannot be promoted to replacement.
+        replacing = function_flow(common.read_text(), "replaceVerified")
+        checks = [
+            replacing.index(expr)
+            for expr in (
+                "replacement_inputsorelsereturnerror.InvalidArgument",
+                "self.finishWriting(",
+                "Publication.requireSeparateOutput(",
+                "Dir.rename(",
+                "syncDirectoryHandlePortable(",
+            )
+        ]
+        self.assertEqual(checks, sorted(checks))
         archive = ROOT / "antfly-embedded/src/capi/database_backup.zig"
         self.assertCountEqual(
             operations(
                 archive.read_text(),
-                creation | {"stageReplacement", "commitReplacement", "createPrivate"},
+                creation | {"createReplacement", "replaceVerified", "createPrivate"},
             ),
             [
-                ("exportPlainFile", "stageReplacement"),
-                ("exportPlainFile", "commitReplacement"),
+                ("exportPlainFile", "createReplacement"),
+                ("exportPlainFile", "replaceVerified"),
                 # Managed restore creates a new encrypted child in its private generation.
                 ("stageManaged", "createPrivate"),
             ],

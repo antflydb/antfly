@@ -14360,7 +14360,7 @@ pub const DB = struct {
                     } else if (audience_entry) {
                         if (!page.artifact_audience_page or artifact.value.len != 0) return error.InvalidRestoreStagingCommand;
                         const offset = audience.publicationAudienceIdentityOffset(artifact.key) catch return error.InvalidRestoreStagingCommand;
-                        const identity = artifact.key[offset..];
+                        const identity = audience.publicationTableIdentity(artifact.key[offset..]) catch return error.InvalidRestoreStagingCommand;
                         if (!audience.isUnqualifiedRestoredAudience(identity)) {
                             if (!page.artifact_owner_audience_page) return error.InvalidRestoreStagingCommand;
                             if (!std.mem.eql(u8, identity, owner_identity)) {
@@ -40832,6 +40832,7 @@ pub const DB = struct {
             try @import("enrichment/context_dependency_command.zig").applyCommittedEffects(self.alloc, &txn, frame.effects, .{
                 .row_digests = frame.row_digests == true,
                 .inherited_rows = frame.inherited_rows == true,
+                .statement_audience = frame.statement_audience == true,
             });
             var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
             const marker = orderedApplyReceiptWrite(frame.entry, &marker_buf);
@@ -40906,6 +40907,7 @@ pub const DB = struct {
                     .effects = effects.items,
                     .row_digests = if (command.carries_row_digests) true else null,
                     .inherited_rows = if (command.carries_inherited_rows) true else null,
+                    .statement_audience = if (command.carries_statement_audience) true else null,
                 });
                 try self.stageRestoreStagingReplicationOutbox(&txn, payload);
             } else {
@@ -74436,10 +74438,14 @@ const PrimaryReplicationEffect = struct {
     value: ?[]u8 = null,
 
     fn prepare(ctx: *const BatchExecutionContext, writes: []const docstore_mod.KVPair, deletes: []const []const u8, replay: []const u8) !@This() {
+        return prepareWithCoverage(ctx, writes, deletes, replay, false);
+    }
+
+    fn prepareWithCoverage(ctx: *const BatchExecutionContext, writes: []const docstore_mod.KVPair, deletes: []const []const u8, replay: []const u8, coverage: bool) !@This() {
         const mirror = ctx.replication_async_effect_mirror orelse return .{};
         if (ctx.async_context) |async_ctx| if (async_ctx.primary_replication_append_pending.load(.acquire)) return error.ReplicationPublisherUnavailable;
         try preflightReplicationMirrorSyncCommitContext(ctx, mirror);
-        const payload = try replication_effects_mod.primary_effect.encodeAlloc(ctx.alloc, writes, deletes, replay);
+        const payload = try replication_effects_mod.primary_effect.encodeWithCoverageAlloc(ctx.alloc, writes, deletes, replay, coverage);
         return prepareEncoded(ctx, payload);
     }
 
@@ -75452,7 +75458,8 @@ fn commitContextAssetEffect(ctx: *const BatchExecutionContext, publication: enri
     for (publication.writes) |item| try writes.append(a, .{ .key = item.key, .value = item.value });
     for (plan.puts.keys(), plan.puts.values()) |key, value| try writes.append(a, .{ .key = key, .value = value });
     try deletes.appendSlice(a, plan.deletes.keys());
-    var effect = try PrimaryReplicationEffect.prepare(ctx, writes.items, deletes.items, replay);
+    const coverage = publication.source.dependency.?.publish.resolution.statement_coverage;
+    var effect = try PrimaryReplicationEffect.prepareWithCoverage(ctx, writes.items, deletes.items, replay, coverage);
     errdefer effect.deinit(ctx.alloc);
     var keys: std.ArrayListUnmanaged([]u8) = .empty;
     var values: std.ArrayListUnmanaged([]u8) = .empty;
@@ -195051,7 +195058,7 @@ test "db context sources keep overlapping scans of the same filter independent" 
                     if (resume_page) self.resumes += 1;
                     return adapter.encodePageAlloc(a, &.{.{ .key = @constCast(if (resume_page) "b" else "a"), .value = @constCast("{\"org\":\"o\"}") }}, resume_page);
                 },
-                .artifact_inputs_ready, .row_evidence_ready, .inherited_rows_ready => return a.dupe(u8, "1"),
+                .artifact_inputs_ready, .row_evidence_ready, .inherited_rows_ready, .statement_audience_ready => return a.dupe(u8, "1"),
                 .artifact_input_row_evidence => {
                     // Interleave a second resolution between the first page
                     // and its continuation without relying on thread timing.

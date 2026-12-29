@@ -632,6 +632,8 @@ pub const split_vector_bootstrap_version: u16 = 391;
 pub const guarded_vector_merge_version: u16 = 392;
 /// SQL index publication and retirement retain the originating command
 /// fence in the plan or catalog journal and record its effect at admission.
+/// TEMP and UNLOGGED owner proofs also require the initialized physical
+/// image verifier, including UNLOGGED work admitted without a SQL fence.
 pub const index_command_fence_version: u16 = 393;
 /// A superseding native boot can record lost native work before its old
 /// owner is retired. Every metadata voter must understand the loss record.

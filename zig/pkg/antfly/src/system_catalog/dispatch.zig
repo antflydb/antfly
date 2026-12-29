@@ -117,7 +117,7 @@ pub fn prepare(session: anytype, a: std.mem.Allocator, request: Context, input: 
                 .relational_index_source_accept => |value| value.decoderVersion(),
                 .relational_index_source_complete => |value| value.decoderVersion(),
                 .relational_index_publish_decide => topology_protocol.index_publication_decision_version,
-                .relational_index_owner_ack => |ack| if (ack.signed.mldsa87 != null or ack.owner_mldsa87 != null) ProofPolicy.index_publication.version() else if (ack.signed.quepaxa != null) topology_protocol.quepaxa_index_receipt_version else topology_protocol.index_publication_head_version,
+                .relational_index_owner_ack => |ack| ack.decoderVersion(),
                 .relational_index_prepare => |preparation| tbl: {
                     try session.ensureLinearizableReadWithContext(request);
                     break :tbl try (session.projectedStore() orelse return error.MissingMetadataStore).relationalIndexPlacementDecoder(session.metadata_group_id, preparation.guard.owner.table_id);
@@ -126,7 +126,7 @@ pub fn prepare(session: anytype, a: std.mem.Allocator, request: Context, input: 
                     try session.ensureLinearizableReadWithContext(request);
                     const plan = begin.begin.plan;
                     const placement = try (session.projectedStore() orelse return error.MissingMetadataStore).relationalIndexPlacementDecoder(session.metadata_group_id, plan.before.table_id);
-                    break :tbl @max(placement, topology_protocol.indexPublicationBeginVersion(plan.index_command_fence != null));
+                    break :tbl @max(placement, plan.beginDecoderVersion());
                 },
                 .relational_index_cancel => topology_protocol.index_publication_head_version,
                 else => unreachable,

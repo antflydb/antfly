@@ -32,6 +32,7 @@ const native_control = local.storage_db_relational_index_owner_control;
 const raft_control = local.storage_db_relational_index_raft_contract;
 const readers = local.common_schema_readers;
 const root_enrollment = @import("../store_root_enrollment.zig");
+const SignedBinding = @import("../sql/relation_lifecycle/attestation.zig").SignedBinding;
 const CommandFence = @import("../../system_catalog/command_fence.zig").Fence;
 
 fn readerRequirements(before: records.TableRecord, after: records.TableRecord) !?readers.ReaderRequirements {
@@ -750,6 +751,40 @@ pub const TerminalWitness = struct {
         state.final(&result.record_digest);
         return result;
     }
+
+    /// A clean UNLOGGED restart can change the reporter without replacing
+    /// the physical image. The new terminal signature must cover the exact
+    /// prior hybrid attestation as well as the durable release record. An
+    /// older reader expecting a Raft recovery witness rejects this digest.
+    pub fn fromNativeAdoption(record: TerminalRecord, predecessor: Digest) !@This() {
+        if ((try record.receipt()).position != .native or std.mem.allEqual(u8, &predecessor, 0)) return error.InvalidIndexOwnerReceipt;
+        var state = std.crypto.hash.Blake3.init(.{});
+        state.update("antfly/index-terminal-native-adoption/v1");
+        state.update(&(try fromRecord(record)).record_digest);
+        state.update(&predecessor);
+        var result: @This() = undefined;
+        state.final(&result.record_digest);
+        return result;
+    }
+
+    fn requireRecord(self: @This(), record: TerminalRecord, prior: SignedReceipt, signed: SignedReceipt) !void {
+        try self.verifyScope(signed);
+        if (prior.proof.native_pin == null and signed.proof.native_pin == null) {
+            // Ordinary replacement-root recovery uses the existing record
+            // commitment. It cannot move to or from a scoped native image.
+            if (!std.meta.eql(self, try fromRecord(record))) return error.IndexOwnerReceiptChanged;
+            return;
+        }
+        const before = prior.proof;
+        const after = signed.proof;
+        if (before.authority != .native or after.authority != .native or before.native_pin == null or
+            before.reporter_incarnation == after.reporter_incarnation or before.root_generation != after.root_generation or
+            !std.meta.eql(before.identity, after.identity) or !std.meta.eql(before.authority, after.authority) or
+            !std.meta.eql(before.native_pin, after.native_pin) or
+            !std.mem.eql(u8, &(prior.mldsa87 orelse return error.IndexOwnerReceiptChanged).key_id, &(signed.mldsa87 orelse return error.IndexOwnerReceiptChanged).key_id) or
+            !std.meta.eql(self, try fromNativeAdoption(record, try prior.commitment()))) return error.IndexOwnerReceiptChanged;
+    }
+
     pub fn verifyFor(self: @This(), signed: SignedReceipt) !void {
         try signed.verifySignature();
         try self.verifyScope(signed);
@@ -805,9 +840,18 @@ pub const StoredProof = struct {
         }
         return result;
     }
-    pub fn hasQuePaxaPrefix(raw: []const u8) bool {
+    fn receiptBytes(raw: []const u8) []const u8 {
         const inner = if (raw.len > hybrid_prefix and std.mem.startsWith(u8, raw, hybrid_magic)) raw[hybrid_prefix..] else raw;
-        const signed = if (std.mem.startsWith(u8, inner, magic)) inner[magic.len..] else inner;
+        return if (std.mem.startsWith(u8, inner, magic)) inner[magic.len..] else inner;
+    }
+
+    pub fn hasNativePin(raw: []const u8) bool {
+        const signed = receiptBytes(raw);
+        return signed.len >= SignedReceipt.pinned_encoded_len and std.mem.startsWith(u8, signed, "AIPR") and signed[4] == 2;
+    }
+
+    pub fn hasQuePaxaPrefix(raw: []const u8) bool {
+        const signed = receiptBytes(raw);
         return signed.len >= SignedReceipt.quepaxa_encoded_len and std.mem.startsWith(u8, signed, "AIPR") and signed[4] == 3;
     }
 
@@ -882,6 +926,16 @@ pub const Ack = struct {
     terminal: ?TerminalWitness = null,
 
     owner_mldsa87: ?[]const u8 = null,
+
+    pub fn decoderVersion(self: *const Ack) u16 {
+        const protocol = @import("../topology_protocol.zig");
+        if (self.signed.proof.native_pin != null or
+            (self.validation != null and self.validation.?.signed.proof.native_pin != null) or
+            (self.installation != null and self.installation.?.signed.proof.native_pin != null))
+            return protocol.index_command_fence_version;
+        if (self.signed.mldsa87 != null or self.owner_mldsa87 != null) return hybrid_proof.Policy.index_publication.version();
+        return if (self.signed.quepaxa != null) protocol.quepaxa_index_receipt_version else protocol.index_publication_head_version;
+    }
 
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
         return hybrid_proof.Family.index_owner_ack.skipAbsent(self, field);
@@ -1275,9 +1329,7 @@ pub fn requireReleaseReceipt(group: u64, incarnation: local.metadata_incarnation
     try grant.validateFor(group, incarnation, head, owner);
     if (!std.meta.eql(try grant.intent().receiptAt(signed.receipt.position), signed.receipt)) return error.IndexOwnerReceiptChanged;
     if (terminal) |physical| {
-        try physical.verifyScope(signed);
-        if (!std.meta.eql(physical, try TerminalWitness.fromRecord(.{ .release = .{ .intent = grant.intent(), .position = signed.receipt.position } }))) return error.IndexOwnerReceiptChanged;
-        return;
+        return physical.requireRecord(.{ .release = .{ .intent = grant.intent(), .position = signed.receipt.position } }, installed.signed, signed);
     }
     if (!std.meta.eql(installed.signed.proof.identity, signed.proof.identity) or
         !std.meta.eql(installed.signed.proof.authority, signed.proof.authority) or
@@ -1367,9 +1419,7 @@ pub fn requireCancellationReleaseReceipt(group: u64, incarnation: local.metadata
     try grant.validateFor(group, incarnation, head, owner);
     if (!std.meta.eql(try grant.intent().receiptAt(signed.receipt.position), signed.receipt)) return error.IndexOwnerReceiptChanged;
     if (terminal) |physical| {
-        try physical.verifyScope(signed);
-        if (!std.meta.eql(physical, try TerminalWitness.fromRecord(.{ .cancel_release = .{ .intent = grant.intent(), .position = signed.receipt.position } }))) return error.IndexOwnerReceiptChanged;
-        return;
+        return physical.requireRecord(.{ .cancel_release = .{ .intent = grant.intent(), .position = signed.receipt.position } }, canceled.signed, signed);
     }
     if (!std.meta.eql(canceled.signed.proof.identity, signed.proof.identity) or
         !std.meta.eql(canceled.signed.proof.authority, signed.proof.authority) or
@@ -1618,6 +1668,31 @@ test "relational index publication recovery retains one stage and a fixed termin
     try std.testing.expect(@sizeOf(RaftRecoveryGrant.Retained) < @sizeOf(local.storage_db_relational_index_validation.Seal) + @sizeOf(local.storage_db_relational_index_validation.Installed) + @sizeOf(local.storage_db_relational_index_owner_job.Canceled));
 }
 
+/// The sole allowed native reporter handoff is a signed clean adoption of
+/// the same UNLOGGED image. Metadata verifies the enrolled, detached ML-DSA
+/// proof at both the permission read and the ACK CAS. The receiver also
+/// checks the signed binding against its grant before touching the image.
+pub fn requireNativeReleaseAuthority(group: u64, view: NativeSigningView, proof: RootProof, pq: ?OwnerPqBinding, adoption: ?SignedBinding) !void {
+    if (proof.authority != .native or !std.meta.eql(proof.identity, view.identity) or
+        !std.meta.eql(proof.native_pin, view.native_pin) or !std.mem.eql(u8, &proof.authority.native, &view.binding_digest))
+        return error.InvalidCatalogRecord;
+    if (proof.reporter_incarnation == view.reporter_incarnation) {
+        if (adoption != null) return error.InvalidCatalogRecord;
+        return;
+    }
+    const binding = adoption orelse return error.InvalidCatalogRecord;
+    const pin = view.native_pin orelse return error.InvalidCatalogRecord;
+    const previous = pq orelse return error.InvalidCatalogRecord;
+    const key_id = view.ack_pq_key_id orelse return error.InvalidCatalogRecord;
+    binding.verify() catch return error.InvalidCatalogRecord;
+    const descriptor = binding.binding.descriptor;
+    if (binding.version != 2 or binding.kind != .adopted or descriptor.kind != .unlogged or
+        binding.metadata_group_id != group or binding.reporter_incarnation != view.reporter_incarnation or
+        !std.meta.eql(binding.identity, view.identity) or !std.mem.eql(u8, &previous.key_id, &key_id) or
+        !std.mem.eql(u8, &(binding.previous_descriptor_fingerprint orelse return error.InvalidCatalogRecord), &try descriptor.fingerprint()) or
+        !pin.eql(try records.RelationPersistence.PhysicalPin.fromBinding(binding.binding))) return error.InvalidCatalogRecord;
+}
+
 pub const OwnerDecision = struct {
     pub const Attestation = struct {
         table_name: []const u8,
@@ -1638,10 +1713,19 @@ pub const OwnerDecision = struct {
     installation: ?InstallGrant = null,
     release: ?ReleaseGrant = null,
     cancellation_release: ?CancellationReleaseGrant = null,
+    native_adoption: ?SignedBinding = null,
     /// Read-only recovery of an already accepted latest stage. This is never
     /// execution permission, schema input, or an index allocation request.
     attestation: ?Attestation = null,
     raft_recovery: ?RaftRecoveryGrant = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "native_adoption") and self.native_adoption == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try root_enrollment.writeFields(self, writer);
+    }
 
     pub fn requireRequest(self: OwnerDecision, request: OwnerRequest) !void {
         try request.validate();
@@ -1649,6 +1733,8 @@ pub const OwnerDecision = struct {
         if (self.head.table_id != request.table_id or self.owner.owner.group_id != request.group_id or
             !std.mem.eql(u8, &self.head.plan_id, &request.id)) return error.GenerationPublicationChanged;
         if (try ownerPermission(self.head, self.owner, request.operation) != self.disposition) return error.InvalidCatalogRecord;
+        if (self.native_adoption != null and (self.owner.owner.authority != .native or self.disposition != .execute or
+            self.head.owner_count != 1 or (request.operation != .release and request.operation != .cancel_release))) return error.InvalidCatalogRecord;
         if (self.raft_recovery) |grant| {
             if (self.dispatch != null or self.inputs != null or self.native_signing != null or self.raft_signing != null or self.attestation != null or
                 self.target_expectation != null or self.installation != null or self.release != null or self.cancellation_release != null or self.claim_routes != null or request.claim_groups != null) return error.InvalidCatalogRecord;
@@ -1675,8 +1761,7 @@ pub const OwnerDecision = struct {
             try self.requireRetainedBinding(grant.installed.command.validation.command.binding, self.owner.owner.authority);
             if (self.owner.owner.authority == .native) {
                 const view = self.native_signing orelse return error.InvalidCatalogRecord;
-                if (!std.meta.eql(grant.installation_proof.identity, view.identity) or grant.installation_proof.reporter_incarnation != view.reporter_incarnation or
-                    grant.installation_proof.authority != .native or !std.mem.eql(u8, &grant.installation_proof.authority.native, &view.binding_digest)) return error.InvalidCatalogRecord;
+                try requireNativeReleaseAuthority(self.metadata_group_id, view, grant.installation_proof, grant.predecessor_pq, self.native_adoption);
             } else if (self.raft_signing) |view| {
                 if (!std.meta.eql(grant.installation_proof.identity, view.identity) or grant.installation_proof.reporter_incarnation != view.reporter_incarnation or
                     grant.installation_proof.authority != .raft or grant.installation_proof.authority.raft != view.replica_id or grant.installation_proof.root_generation != view.root_generation) return error.InvalidCatalogRecord;
@@ -1688,8 +1773,7 @@ pub const OwnerDecision = struct {
             try self.requireRetainedBinding(grant.canceled.binding, self.owner.owner.authority);
             if (self.owner.owner.authority == .native) {
                 const view = self.native_signing orelse return error.InvalidCatalogRecord;
-                if (!std.meta.eql(grant.cleanup_proof.identity, view.identity) or grant.cleanup_proof.reporter_incarnation != view.reporter_incarnation or
-                    grant.cleanup_proof.authority != .native or !std.mem.eql(u8, &grant.cleanup_proof.authority.native, &view.binding_digest)) return error.InvalidCatalogRecord;
+                try requireNativeReleaseAuthority(self.metadata_group_id, view, grant.cleanup_proof, grant.predecessor_pq, self.native_adoption);
             } else if (self.raft_signing) |view| {
                 if (!std.meta.eql(grant.cleanup_proof.identity, view.identity) or grant.cleanup_proof.reporter_incarnation != view.reporter_incarnation or
                     grant.cleanup_proof.authority != .raft or grant.cleanup_proof.authority.raft != view.replica_id or grant.cleanup_proof.root_generation != view.root_generation) return error.InvalidCatalogRecord;
@@ -3002,6 +3086,11 @@ pub const Plan = struct {
     /// placement and physical identity fields, not only routing boundaries.
     owners: []const Owner,
 
+    pub fn beginDecoderVersion(self: Plan) u16 {
+        return @import("../topology_protocol.zig").indexPublicationBeginVersion(self.index_command_fence != null or
+            self.before.sql_persistence != null or self.after.sql_persistence != null);
+    }
+
     pub fn nativeJsonSkipField(self: Plan, comptime field: []const u8) bool {
         return (comptime std.mem.eql(u8, field, "index_command_fence")) and self.index_command_fence == null;
     }
@@ -3029,6 +3118,10 @@ pub const Plan = struct {
         if (std.mem.allEqual(u8, &self.id, 0) or
             self.namespace_id == 0 or self.index_name.len == 0 or self.index_name.len > names.max_name_bytes or
             self.owners.len == 0 or self.owners.len > progress.max_owners)
+            return error.InvalidIndexPublicationCandidate;
+        // The catalog selects a single initialized image for TEMP and
+        // UNLOGGED. A request cannot replace that owner with a Raft route.
+        if (self.before.sql_persistence != null and (self.owners.len != 1 or self.owners[0].receipt_authority != .native))
             return error.InvalidIndexPublicationCandidate;
         var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
@@ -3292,6 +3385,29 @@ pub const Verified = struct {
     }
 };
 
+/// Historical table-scoped work has one initialized physical image. Its
+/// reporter may change on clean adoption, but the image cannot. A pin was
+/// never eligible for the historical classical-only policy.
+pub const RetainedNativeImage = struct {
+    descriptor: ?records.RelationPersistence.Descriptor = null,
+    pin: ?records.RelationPersistence.PhysicalPin = null,
+
+    pub fn require(self: *@This(), owner: progress.Owner, proof: RootProof, countersigned: bool) !void {
+        const descriptor = self.descriptor orelse {
+            if (proof.native_pin != null) return error.InvalidCatalogRecord;
+            return;
+        };
+        const pin = proof.native_pin orelse return error.InvalidCatalogRecord;
+        if (!countersigned or owner.authority != .native or proof.authority != .native or
+            descriptor.owner_node_id != proof.identity.node_id or descriptor.owner_store_id != proof.identity.store_id or
+            descriptor.data_generation != pin.data_generation or pin.table_id != owner.namespace.table_id or
+            pin.shard_id != owner.namespace.shard_id or pin.range_id != owner.namespace.range_id)
+            return error.InvalidCatalogRecord;
+        if (self.pin) |previous| if (!previous.eql(pin)) return error.InvalidCatalogRecord;
+        self.pin = pin;
+    }
+};
+
 /// Keep the independently decoded plan alive for the metadata adapter's
 /// current table/range/namespace checks, without parsing the frame a second time.
 pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified {
@@ -3327,12 +3443,13 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
     var delivery_rows: [2]u64 = @splat(0);
     var completed_sources: u16 = 0;
     var cached_enrollment: ?root_enrollment.Identity = null;
+    var image: RetainedNativeImage = .{ .descriptor = parsed.value.before.sql_persistence };
     for (prepared.owners, 0..) |expected, i| {
         const owner = progress.OwnerState.decode(try txn.get(try ownerKey(&buf, group, table, @intCast(i)))) catch return error.InvalidCatalogRecord;
         if (!std.meta.eql(owner.owner, expected.owner)) return error.InvalidCatalogRecord;
         if (try ownerOrdinal(txn, group, table, owner.owner.group_id) != i) return error.InvalidCatalogRecord;
         if (!std.mem.eql(u8, try txn.get(try dispatchKey(&buf, group, table, @intCast(i))), prepared.dispatch[i])) return error.InvalidCatalogRecord;
-        const accepted = try @import("delivery_journal.zig").verifyOwner(a, txn, group, head, owner, std.fmt.bytesToHex(parsed.value.table_guard.incarnation, .lower));
+        const accepted = try @import("delivery_journal.zig").verifyOwner(a, txn, group, head, owner, std.fmt.bytesToHex(parsed.value.table_guard.incarnation, .lower), &image);
         delivery_counts[0] += accepted.sources;
         completed_sources += accepted.completed;
         delivery_counts[1] += accepted.targets;
@@ -3354,8 +3471,11 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
             // branch. A replacement root cannot reset an admitted PQ floor.
             if (hybrid_required and signed.mldsa87 == null) return error.InvalidCatalogRecord;
             hybrid_required = signed.mldsa87 != null;
+            try image.require(owner.owner, signed.proof, signed.mldsa87 != null);
             if (action == .installed) installed_proof = retained;
             if (action == .fenced or action == .reserved or action == .validated) prior_cleanup = retained;
+            if (retained.terminal != null and image.descriptor != null and image.descriptor.?.kind != .unlogged)
+                return error.InvalidCatalogRecord;
             if (retained.cancellation) |witness| {
                 var dispatch = try readDispatch(a, txn, group, owner.owner);
                 defer dispatch.deinit();
@@ -3556,6 +3676,50 @@ pub const testing = if (@import("builtin").is_test) struct {
     }
 } else struct {};
 
+test "relational index publication retained native image binds every stage to a countersigned pin" {
+    const a = std.testing.allocator;
+    var ack = try testing.fencedAck();
+    const owner = ack.signed.receipt.owner;
+    const identity = ack.signed.proof.identity;
+    const root: signing_keys.State = .{ .seed = @splat(9), .root_incarnation = identity.root_incarnation, .public_key = identity.public_key };
+    const pq_seed: [32]u8 = @splat(91);
+    const public = (try signing_keys.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
+    const pq: signing_keys.PqIdentity = .{ .seed = pq_seed, .root_incarnation = root.root_incarnation, .key_id = signing_keys.pqKeyId(&public) };
+    const pin: records.RelationPersistence.PhysicalPin = .{ .physical_root_incarnation = 12, .table_id = 101, .shard_id = 301, .range_id = 401, .data_generation = 9 };
+    const policy: RetainedNativeImage = .{ .descriptor = .{ .kind = .unlogged, .owner_node_id = identity.node_id, .owner_store_id = identity.store_id, .generation_instance = @splat(8), .data_generation = pin.data_generation } };
+    var image = policy;
+    var ordinary: RetainedNativeImage = .{};
+    try ordinary.require(owner, ack.signed.proof, false);
+    try std.testing.expectError(error.InvalidCatalogRecord, image.require(owner, ack.signed.proof, true));
+    ack.signed.proof.native_pin = pin;
+    ack.signed.proof.authority.native = try @import("../sql/relation_lifecycle/attestation.zig").nativeAuthorityDigest(identity, pin);
+    ack.signed.proof = try ack.signed.proof.sign(root, try ack.signed.receipt.digest());
+    try ack.validate();
+    try std.testing.expectError(error.InvalidCatalogRecord, image.require(owner, ack.signed.proof, false));
+    try ack.countersign(a, &pq);
+    defer ack.freeCountersignature(a);
+    try ack.verifyEnrolled(&public);
+    const stored = try ack.storedProof();
+    try std.testing.expect(StoredProof.hasNativePin(stored.slice()));
+    const retained = (try StoredProof.decode(a, stored.slice())).signed;
+    try retained.requireVerifier(&public);
+    try std.testing.expectError(error.InvalidCatalogRecord, ordinary.require(owner, retained.proof, true));
+    try image.require(owner, retained.proof, retained.mldsa87 != null);
+    var next = retained.proof;
+    next.reporter_incarnation += 1;
+    // This check only compares previously verified image identities.
+    // The release verifier separately proves the adoption and signature.
+    try image.require(owner, next, true);
+    next.native_pin.?.physical_root_incarnation += 1;
+    try std.testing.expectError(error.InvalidCatalogRecord, image.require(owner, next, true));
+    image = policy;
+    image.descriptor.?.owner_node_id += 1;
+    try std.testing.expectError(error.InvalidCatalogRecord, image.require(owner, retained.proof, true));
+    image = policy;
+    image.descriptor.?.data_generation += 1;
+    try std.testing.expectError(error.InvalidCatalogRecord, image.require(owner, retained.proof, true));
+}
+
 test "relational index publication signs and retains a QuePaxa prefix without changing the logical receipt" {
     const seed: [32]u8 = @splat(9);
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
@@ -3742,6 +3906,10 @@ test "relational index publication signatures bind owner authority position and 
             try std.testing.expectEqual(@as(usize, SignedReceipt.pinned_encoded_len), durable.len);
             try std.testing.expectEqualDeep(pinned, try SignedReceipt.decode(durable.slice()));
             const stored = try StoredProof.encode(pinned, null, null, null, null);
+            try std.testing.expect(StoredProof.hasNativePin(stored.slice()));
+            try std.testing.expect(!StoredProof.hasQuePaxaPrefix(stored.slice()));
+            const ack: Ack = .{ .table_id = receipt.owner.namespace.table_id, .expected_revision = 1, .signed = pinned };
+            try std.testing.expectEqual(@import("../topology_protocol.zig").index_command_fence_version, ack.decoderVersion());
             try std.testing.expectEqualDeep(pinned, (try StoredProof.decode(std.testing.allocator, stored.slice())).signed);
             var stripped = pinned;
             stripped.proof.native_pin = null;
@@ -4859,6 +5027,10 @@ test "relational index publication rejects stale guards partial cuts and substit
     defer scratch.deinit();
     const plan = try testPlan(scratch.allocator());
     var invalid = plan;
+    invalid.before.sql_persistence = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 1, .generation_instance = @splat(8), .data_generation = 1 };
+    invalid.after.sql_persistence = invalid.before.sql_persistence;
+    try std.testing.expectError(error.InvalidIndexPublicationCandidate, invalid.prepare(a));
+    invalid = plan;
     invalid.after.description = "unrelated mutation";
     try std.testing.expectError(error.InvalidGenerationPublication, invalid.prepare(a));
     invalid = plan;

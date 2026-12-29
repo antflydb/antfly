@@ -51,12 +51,14 @@ pub fn isRelationalIndexDelivery(command: storage.TransitionCommand) bool {
     };
 }
 
-/// Only a scoped admission may use the higher decoder. Activation does
+/// Only a scoped admission, proof or retirement may use the higher decoder. Activation does
 /// not change the general SQL or restore command ceiling.
 pub fn indexCommandFenceDecoder(command: storage.TransitionCommand) ?u16 {
     const wire = @import("schema_reader_wire.zig");
     const scoped = switch (command) {
-        .begin_relational_index_publication => |bytes| wire.requiresIndexCommandFence(bytes),
+        .begin_relational_index_publication => |bytes| wire.requiresScopedIndexAdmission(bytes),
+        .ack_relational_index_publication => |bytes| wire.indexOwnerAckDecoderVersion(bytes) == topology_protocol.index_command_fence_version,
+        .accept_relational_index_delivery, .complete_relational_index_source => |bytes| wire.indexDeliveryDecoderVersion(bytes) == topology_protocol.index_command_fence_version,
         .apply_system_catalog => |bytes| wire.requiresIndexRetirement(bytes),
         else => false,
     };
@@ -305,6 +307,14 @@ test "QuePaxa scoped index admission has a dedicated catalog decoder" {
     try std.testing.expect(version > table_topology_version);
     const scoped = "{\"plan\":{\"format_version\":2,\"index_command_fence\":{}}}";
     try std.testing.expectEqual(@as(?u16, version), indexCommandFenceDecoder(.{ .begin_relational_index_publication = scoped }));
+    const pinned = "{\"proof\":{\"native_pin\":{}},\"closure_mldsa87\":\"signed\"}";
+    for ([_]storage.TransitionCommand{
+        .{ .begin_relational_index_publication = "{\"plan\":{\"format_version\":1,\"before\":{\"sql_persistence\":{\"kind\":\"unlogged\"}}}}" },
+        .{ .ack_relational_index_publication = pinned },
+        .{ .accept_relational_index_delivery = pinned },
+        .{ .complete_relational_index_source = pinned },
+    }) |command| try std.testing.expectEqual(@as(?u16, version), indexCommandFenceDecoder(command));
+    try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .ack_relational_index_publication = "{\"proof\":{\"native_pin\":null}}" }));
     try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .begin_relational_index_publication = "{\"plan\":{\"format_version\":1}}" }));
     try std.testing.expectEqual(@as(?u16, null), indexCommandFenceDecoder(.{ .apply_system_catalog = scoped }));
     try std.testing.expectEqual(@as(?u16, version), indexCommandFenceDecoder(.{ .apply_system_catalog = "{\"sql_relation\":{\"change\":{\"sql_index_retirement\":{}}}}" }));

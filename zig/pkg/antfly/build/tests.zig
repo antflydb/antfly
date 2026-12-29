@@ -292,6 +292,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "enrolled source vector payloads reopen encrypted",
             "db context sources evaluate antfly filter trees with storage row filters",
             "statement artifact inputs",
+            "statement audience",
+            "statement coverage",
+            "resolution binds inherited source identity",
+            "enrichment voter handoff",
+            "artifact input capture qualifies",
+            "json host adapter",
         }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -3853,6 +3859,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "artifact operations apply source document",
         "API catalog adapter preserves compact routing for artifact reads",
         "context statement issuer",
+        "statement SQL corpus",
+        "Cypher context footprint",
+        "ranked generated source",
+        "ranked private worker admits every selected producer",
         "context host preserves physical source identity",
         "context host withholds changed statement images",
     };
@@ -4239,6 +4249,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     lite_cmd_test_mod.addImport("antfly-zig", antfly_mod);
     lite_cmd_test_mod.addImport("antfly-client", antfly_client_pkg_mod);
     const lite_cmd_tests = b.addTest(.{
+        .name = "lite-cmd-tests",
         // macOS Debug with the embedded storage graph measured 15.9 GiB.
         // Leave other targets on the aggregate's existing default budget.
         .max_rss = if (target.result.os.tag == .macos) 20 * 1024 * 1024 * 1024 else 0,
@@ -4364,6 +4375,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = selectTestFilters(b, &.{
             "http host negotiates managed snapshots with enrolled peer roots",
             "managed bootstrap placement checks the local storage owner",
+            "system catalog storage policy status crosses only the dedicated storage owner projection",
+            "system catalog storage policy reads reject missing and unsolicited decisions",
             "native primary preparation requires an authenticated internal request",
             "native primary mount proof requires a service credential",
             "native primary point read requires a service credential",
@@ -5429,6 +5442,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "every catalog operation declares",
             "catalog delegation binds",
+            "catalog delegation gates storage policy status before a replicated read",
             "SQL scope retirement population forwarding",
             "SQL pgwire native catalog forwarding",
             "SQL database defaults read authority",
@@ -7899,7 +7913,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const standalone_ddl_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = system_catalog_standalone_test_mod,
-        .filters = &.{"system catalog standalone relation coordinator"},
+        .filters = &.{ "system catalog standalone relation coordinator", "system catalog standalone storage policy reads" },
     });
     b.step("antfly-standalone-pgwire-ddl-test", "Run standalone relation publication and guarded DDL tests").dependOn(&addFilteredTestRunArtifact(b, standalone_ddl_tests).step);
     const standalone_privacy_binding_tests = b.addTest(.{
@@ -9635,7 +9649,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     graph_resolver_activation_step.dependOn(&addFilteredTestRunArtifact(b, graph_query_repair_tests).step);
     const grouped_source_production_tests = b.addTest(.{ .root_module = db_test_mod, .filters = &.{ "grouped sources production", "ordered artifact inventory document delete", "group worker resumes durable activation", "ordered artifact inventory completion checkpoint resumes", "ordered artifact inventory completion control preserves bounded binary claims" }, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
-    const grouped_source_protocol_tests = b.addTest(.{ .root_module = data_implementation_module, .filters = &.{"grouped source protocol negotiates"}, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
+    const grouped_source_protocol_tests = b.addTest(.{ .root_module = data_implementation_module, .filters = &.{ "grouped source protocol negotiates", "grouped source sweep skips TEMP" }, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     const grouped_source_step = b.step("antfly-group-sources-test", "Verify grouped source publication, graph proofs, protocol negotiation and durable owner lifecycle");
     grouped_source_step.dependOn(&addFilteredTestRunArtifact(b, grouped_source_production_tests).step);
     grouped_source_step.dependOn(&addFilteredTestRunArtifact(b, grouped_source_protocol_tests).step);

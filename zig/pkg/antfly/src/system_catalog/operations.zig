@@ -1479,10 +1479,10 @@ pub fn beginRelationalIndexPublication(svc: anytype, alloc: std.mem.Allocator, c
     const bytes = try std.json.Stringify.valueAlloc(alloc, request.begin, .{});
     defer alloc.free(bytes);
     if (bytes.len > publication.max_command_bytes) return error.CatalogCommandTooLarge;
-    const required = protocol.indexPublicationBeginVersion(request.begin.plan.index_command_fence != null);
+    const required = request.begin.plan.beginDecoderVersion();
     // The retained plan outlives this request. Observe the durable activation
     // before taking the mutation lock, then recheck the current membership.
-    if (request.begin.plan.index_command_fence != null)
+    if (required == protocol.index_command_fence_version)
         try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, required);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
@@ -1627,6 +1627,26 @@ test "relational index publication admission releases its gate and recovers lost
     try std.testing.expectEqual(protocol.index_command_fence_version, svc.activated);
     try std.testing.expectEqual(1, svc.proposals);
     try std.testing.expect(!svc.locked);
+
+    // A service-issued UNLOGGED plan has no SQL command field, but its
+    // owner can only advance via an initialized-image receipt.
+    var unlogged = request;
+    var owners = [_]publication.Owner{plan.owners[0]};
+    owners[0].receipt_authority = .native;
+    unlogged.begin.plan.owners = &owners;
+    unlogged.begin.plan.before.sql_persistence = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 1, .generation_instance = @splat(8), .data_generation = 1 };
+    unlogged.begin.plan.after.sql_persistence = unlogged.begin.plan.before.sql_persistence;
+    var native = try unlogged.begin.plan.prepare(alloc);
+    defer native.deinit();
+    svc = .{ .decoder_ceiling = protocol.index_command_fence_version - 1, .store = .{ .head = native.head } };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, beginRelationalIndexPublication(&svc, alloc, context, unlogged));
+    try std.testing.expectEqual(0, svc.activated);
+    try std.testing.expectEqual(0, svc.proposals);
+    svc.decoder_ceiling = protocol.index_command_fence_version;
+    const native_admitted = try beginRelationalIndexPublication(&svc, alloc, context, unlogged);
+    defer alloc.free(native_admitted);
+    try std.testing.expectEqual(protocol.index_command_fence_version, svc.activated);
+    try std.testing.expectEqual(1, svc.proposals);
 }
 
 pub fn relationalIndexAdmissionStatusJson(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("../metadata/relational_index/publication.zig").AdmissionRequest) ![]u8 {
@@ -1743,7 +1763,7 @@ pub fn acknowledgeRelationalIndexOwner(svc: anytype, alloc: std.mem.Allocator, c
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.validate();
-    const required = if (request.signed.mldsa87 != null or request.owner_mldsa87 != null) ProofPolicy.index_publication.version() else protocol.index_publication_head_version;
+    const required = request.decoderVersion();
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, required);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
@@ -2298,10 +2318,7 @@ pub fn acceptRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, conte
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.signed.verify();
-    const required: u16 = if (request.signed.closure_mldsa87 != null or (request.consumed != null and request.consumed.?.consumption_mldsa87 != null)) ProofPolicy.index_publication.version() else for (request.signed.data.parts.items) |part| {
-        if (part.target.claim_mldsa87 != null) break ProofPolicy.index_publication.version();
-    } else protocol.index_delivery_version;
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, @max(request.decoderVersion(), required));
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, request.decoderVersion());
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;
@@ -2330,7 +2347,7 @@ pub fn completeRelationalIndexSource(svc: anytype, alloc: std.mem.Allocator, con
     if (!context.index_publication_authority) return error.Forbidden;
     try context.ensureActive();
     try request.validate();
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, @max(request.decoderVersion(), if (request.consumed.consumption_mldsa87 != null) ProofPolicy.index_publication.version() else protocol.index_delivery_version));
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, request.decoderVersion());
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;

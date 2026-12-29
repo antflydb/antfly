@@ -1965,9 +1965,9 @@ test "native index owner adapter executes fresh permission stages and recovers r
         try std.testing.expectEqualDeep(cleanup_progress.head, metadata.value.head);
         try std.testing.expectEqual(@as(usize, 1), metadata.cleanup_acks);
         const release_intent = metadata.value.cancellation_release.?.intent();
-        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, 0, signing_root.root_incarnation, .{}));
-        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation + 1, signing_root.root_incarnation, .{}));
-        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation, other_root, .{}));
+        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, 0, signing_root.root_incarnation, null, .{}));
+        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation + 1, signing_root.root_incarnation, null, .{}));
+        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation, other_root, null, .{}));
         {
             var unchanged = try owners.nativeIndexOwnerCancellationState(alloc, group, plan.before.name, owner_identity, .{});
             defer unchanged.deinit();
@@ -1975,13 +1975,13 @@ test "native index owner adapter executes fresh permission stages and recovers r
             try std.testing.expectEqual(completed.outcome.value.position.sequence, unchanged.value.source.sequence);
             try std.testing.expect(unchanged.value.binding != null);
         }
-        var released = try owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation, signing_root.root_incarnation, .{});
+        var released = try owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation, signing_root.root_incarnation, null, .{});
         defer released.deinit();
         try std.testing.expectEqual(root_generation, released.root_generation);
         try std.testing.expect(!released.outcome.value.duplicate and released.outcome.value.receipt != null);
         try std.testing.expectEqual(.cancel_released, released.outcome.value.receipt.?.action);
         try std.testing.expectEqual(completed.outcome.value.position.sequence + 1, released.outcome.value.position.sequence);
-        var release_retry = try owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation, signing_root.root_incarnation, .{});
+        var release_retry = try owners.applyNativeIndexOwnerCancellationReleaseAtRoot(alloc, group, plan.before.name, release_intent, root_generation, signing_root.root_incarnation, null, .{});
         defer release_retry.deinit();
         try std.testing.expect(release_retry.outcome.value.duplicate);
         try std.testing.expectEqualDeep(released.outcome.value.receipt, release_retry.outcome.value.receipt);

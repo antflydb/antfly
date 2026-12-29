@@ -218,7 +218,7 @@ const OpaqueApiHttpServer = struct {
         try callFallible(@import("../common/runtime_lifecycle.zig").ShutdownDeadline, void, self.functions.drain_sql_connections, self.opaque_handle, &deadline, null);
     }
 
-    pub fn executeContextStatement(self: *OpaqueApiHttpServer, alloc: std.mem.Allocator, owner_table_id: u64, source_table_id: u64, source_table: []const u8, limit: u32, request: []const u8) ![]const abi.ContextStatementMember {
+    pub fn executeContextStatement(self: *OpaqueApiHttpServer, alloc: std.mem.Allocator, owner_table_id: u64, source_table_id: u64, source_table: []const u8, limit: u32, request: []const u8) !abi.ContextStatementPage {
         if (!abi.validFunctionTable(self.functions, abi.Capability.context_statement)) return error.ContextSearchUnavailable;
         const in: abi.ContextStatementInput = .{ .allocator = alloc, .owner_table_id = owner_table_id, .source_table_id = source_table_id, .source_table = source_table, .limit = limit, .request = request };
         var out: abi.ContextStatementOutput = .{};

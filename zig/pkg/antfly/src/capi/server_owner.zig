@@ -3069,9 +3069,16 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.resolveSystemCatalogIdentity(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
-                .catalog_resolve_many => |input| {
+                .catalog_resolve_many, .catalog_storage_policy_status => |input| {
                     if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
+                    // Only the trusted host may select this private projection.
+                    // The ordinary resolver payload cannot grant itself policy
+                    // access, and the private opcode accepts no other read.
+                    const policy_status = input_request == .catalog_storage_policy_status;
+                    if (input.include_storage_policy_status != policy_status) break :blk .invalid_argument;
+                    input.validateStoragePolicyRequest() catch break :blk .invalid_argument;
                     const context: @import("antfly_local_sources").api_operation.RequestContext = .{
+                        .row_policy_install_authority = policy_status,
                         .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
                         .cancellation = ownerQueryCancellation(&request.control),
                     };
