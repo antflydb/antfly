@@ -45,7 +45,12 @@ TRANSFER_NAMES = frozenset(
         "quepaxa-snapshot-download.v1",
     )
     for suffix in ("", ".partial")
-)
+) | {
+    # stageVoterSnapshot retains the image at the voter root until it
+    # moves into a generation as SNAPSHOT_NAME. Its progress marker only
+    # contains hashes and offsets.
+    "quepaxa-voter-snapshot.partial",
+}
 
 
 def transfer_member(name):

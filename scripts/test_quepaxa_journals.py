@@ -15,14 +15,42 @@
 
 import hashlib
 import os
+import re
 import struct
 import sys
+from pathlib import Path
 
 import pytest
 
-from recovery.quepaxa_journals import check_result_journals, resolve_generation
+from recovery.quepaxa_journals import (
+    TRANSFER_NAMES,
+    check_result_journals,
+    resolve_generation,
+    transfer_member,
+)
 from recovery.replica_directories import Directory
 from recovery.retained_inventory import directory_envelope_members
+
+
+def test_voter_transfer_names_match_native_storage():
+    """New native snapshot spools must participate in retirement inventory."""
+    src = Path(__file__).resolve().parents[1] / "zig/pkg/antfly/src"
+    names = set()
+    for path in (
+        *src.glob("quepaxa/*.zig"),
+        *src.glob("data/quepaxa*.zig"),
+        *src.glob("metadata/quepaxa*.zig"),
+    ):
+        for name in re.findall(r'"(quepaxa-[a-z0-9.-]+)"', path.read_text()):
+            if name.endswith(".partial"):
+                names.add(name)
+            elif any(kind in name for kind in ("snapshot", "archive", "learner")):
+                if re.search(r"\.v[0-9]+$", name):
+                    names.update((name, name + ".partial"))
+    assert names == TRANSFER_NAMES
+    assert transfer_member("node-4-learner.partial")
+    assert transfer_member("node-4-learner-" + "ab" * 32 + ".snapshot")
+    assert not transfer_member("quepaxa-voter-snapshot.partial.progress")
 
 
 def selector_bytes(

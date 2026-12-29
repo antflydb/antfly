@@ -127,6 +127,7 @@ def load(item):
         "node-2-learner-" + "cd" * 32 + ".snapshot",
         "node-1-quepaxa-epoch-8/" + SNAPSHOT_NAME,
         "node-2/wal/directory.key",
+        "current/quepaxa-voter-snapshot.partial",
         "current/quepaxa-wal-" + "aa" * 16 + "/" + SNAPSHOT_NAME,
         "current/quepaxa-wal-" + "bb" * 16 + "/wal/directory.key",
     ],
@@ -172,6 +173,7 @@ def test_restart_pins_quepaxa_group_transfers(compacted, tmp_path, name, compact
     voter = selector.parent if compacted_wal else group / "node-1"
     (voter / "quepaxa-results.v2").write_bytes(b"advancing cursor")
     (voter / "quepaxa-wal-operator-file").touch()
+    (voter / "quepaxa-voter-snapshot.partial.progress").write_bytes(bytes(120))
     assert current_generations(pins)
     extra = (
         voter / name.removeprefix("current/")
@@ -181,7 +183,12 @@ def test_restart_pins_quepaxa_group_transfers(compacted, tmp_path, name, compact
     extra.parent.mkdir(parents=True, exist_ok=True)
     extra.write_bytes(b"transfer")
     assert not current_generations(pins)
-    with pytest.raises(ValueError, match="unlisted.*QuePaxa restart"):
+    failure = (
+        "unexpected restart selector or snapshot"
+        if name == "current/quepaxa-voter-snapshot.partial"
+        else "unlisted.*QuePaxa restart"
+    )
+    with pytest.raises(ValueError, match=failure):
         files.check("cluster", ["1"], index)
 
 
@@ -510,7 +517,13 @@ def test_successor_base_without_local_selector(compacted, tmp_path, fault):
 
 
 @pytest.mark.parametrize(
-    "extra", [SELECTOR_NAME, SNAPSHOT_NAME, "quepaxa-snapshot-download.v1.partial"]
+    "extra",
+    [
+        SELECTOR_NAME,
+        SNAPSHOT_NAME,
+        "quepaxa-snapshot-download.v1.partial",
+        "quepaxa-voter-snapshot.partial",
+    ],
 )
 def test_envelope_only_scan_blocks_unlisted_transfers(tmp_path, extra):
     from verify_retained_backup_keys import (

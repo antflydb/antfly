@@ -13299,6 +13299,15 @@ the `quepaxa-history-archive/<incarnation>/<application>/<group>/<epoch>/<node>`
 wrapping scope. Archive publication verifies the archived cut and the
 original WAL before reclaiming the retired generation.
 
+A canceled data or catalog repair can leave
+`quepaxa-voter-snapshot.partial` at the voter root. That snapshot can
+carry a separately wrapped key even before a generation is selected.
+An unresolved image blocks the stopped inventory, rewrap and restart
+checks. Resume the repair and collect a new inventory after it finishes.
+The `.progress` file alone contains offsets and hashes. It requires no
+additional key. The [inventory tests](../scripts/test_quepaxa_journals.py)
+check that the recovery tools recognize native transfer filenames.
+
 For a stopped QuePaxa data voter, collect the WAL selected by
 `quepaxa-voter-wal.v1`. The inventory pins the selector, generation ID,
 snapshot and cut coordinates, transfer scope and snapshot file digest.
