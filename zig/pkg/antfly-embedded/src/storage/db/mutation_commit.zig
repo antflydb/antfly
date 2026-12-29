@@ -2652,6 +2652,23 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.overwrite_probe_ns, overwrite_probe_start_ns);
             }
 
+            // Only ordinary replacements can retain local external outputs.
+            // Copies and restores carry their own evidence. Keep the physical
+            // row in the transaction even on a semantic no-op when its new
+            // timestamp must be observed by a retained receipt.
+            const external_names: []const []const u8 = retained: {
+                if (S.ownerField(self, "root_incarnation").* == 0 or
+                    opts.restore_staging != null or effective_req.restore_staging_scope != null or
+                    effective_req.merge_replication != null or effective_req.split_replication != null or
+                    effective_req.merge_page != null or effective_req.merge_artifacts.len != 0 or
+                    std.mem.indexOfScalar(bool, overwritten_flags, true) == null) break :retained &.{};
+                const names = try S.ownerField(self, "core").*.index_manager.externalVectorNames(commit_alloc);
+                if (names.len == 0 or try @import("artifact_publication.zig").authority(try batchProbe(&batch_probe, self)) == null)
+                    break :retained &.{};
+                break :retained names;
+            };
+            const retain_external = external_names.len != 0;
+
             // A document-mode semantic no-op may avoid rewriting the primary value
             // while retaining its timestamp sidecar. AROW carries the authoritative
             // TTL timestamp in its checksummed header, so relational rows must still
@@ -2663,7 +2680,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // value while updating TTL would violate that durable bound.
                 if (opts.transaction_resolution != null) continue;
                 // Capacity is reserved only when elision applies (no packet).
-                if (!can_elide_primary_noops) continue;
+                if (!can_elide_primary_noops or retain_external) continue;
                 if (derived_changed_flags[entry.write_index]) continue;
                 if (internal_keys.isRelationalRowKey(entry.key)) continue;
                 semantic_noop_store_keys.putAssumeCapacity(entry.key, {});
@@ -4385,6 +4402,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // primary commit boundary; Raft replay leases have no wall-time limit.
             if (opts.row_policy_lease) |lease| try lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
             const authored_root = blk: {
+                if (retain_external) break :blk S.ownerField(self, "root_incarnation").*;
                 if (S.ownerField(self, "root_incarnation").* == 0 or write_buffers.explicit_embedding_artifact_writes.items.len == 0) break :blk 0;
                 var probe = try S.ownerField(self, "core").*.store.beginProbeTxn();
                 defer probe.abort();
@@ -4398,6 +4416,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 write_buffers.store_writes.items,
             );
             defer authored_acceptance.deinit();
+            if (retain_external) try authored_acceptance.retainExternal(
+                S.ownerField(self, "alloc").*,
+                try batchProbe(&batch_probe, self),
+                external_names,
+                effective_req.writes,
+                overwritten_flags,
+                write_buffers.store_writes.items,
+                write_buffers.delete_keys.items,
+            );
             // Ordinary ingress may omit an authored receipt when the batch
             // lacks a complete source postimage. An ordered copy cannot move
             // the durable cursor past any such vector. Its page and rows have

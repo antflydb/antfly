@@ -7830,7 +7830,13 @@ fn requireRows(req: types.BatchRequest) !void {
             std.mem.eql(u8, field, "row_policy_admitted_at_seconds")) continue;
         const v = @field(req, field);
         if (comptime @typeInfo(@TypeOf(v)) == .pointer and @typeInfo(@TypeOf(v)).pointer.size == .slice) {
-            if (v.len != 0) return error.UnsupportedTableCommand;
-        } else if (!std.meta.eql(v, @field(defaults, field))) return error.UnsupportedTableCommand;
+            if (v.len != 0) {
+                std.log.debug("QuePaxa row command requires separate admission field={s}", .{field});
+                return error.UnsupportedTableCommand;
+            }
+        } else if (!std.meta.eql(v, @field(defaults, field))) {
+            std.log.debug("QuePaxa row command requires separate admission field={s}", .{field});
+            return error.UnsupportedTableCommand;
+        }
     }
 }

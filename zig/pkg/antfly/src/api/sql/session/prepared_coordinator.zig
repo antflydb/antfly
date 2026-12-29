@@ -40,6 +40,10 @@ pub const Registry = struct {
     database_id: u64,
     native_admin: bool = false,
     stateless_admission: ?transactions.ExternalPreparationSeal = null,
+    // Consumed only by the first admission of a new unkeyed graph request.
+    // Bound to the operation by the seal checked below. Never reused by
+    // outcome lookup, generated publication resume or decision recovery.
+    fresh_graph_cut: ?*const registry.Snapshot = null,
     // A head is an admission window, not an equality precondition. Reuse it
     // across this bounded controller pass instead of adding a quorum read for
     // every phase. Durable CAS still fences the exact job revision.
@@ -253,7 +257,14 @@ pub const Registry = struct {
         };
         const owner = try identity.owner(a);
         if (!(try sealed.identity.owner(a)).eql(owner) or !std.mem.eql(u8, &identity.manifest_digest, &try registry.manifestDigest(a, participants, identity.metadata_incarnation))) return error.ExternalTransactionDecisionChanged;
-        const cut = try self.snapshot(a, .{ .operation = identity.operation_id });
+        const cut = if (self.fresh_graph_cut) |fresh| blk: {
+            self.fresh_graph_cut = null;
+            if (identity.kind != .graph_commit or identity.graph_request != null or
+                !std.mem.eql(u8, &sealed.identity.operation_id, &identity.operation_id) or
+                fresh.head != sealed.admission_head or fresh.standalone != sealed.standalone)
+                return error.ExternalTransactionDecisionChanged;
+            break :blk fresh.*;
+        } else try self.snapshot(a, .{ .operation = identity.operation_id });
         try checkRealm(cut, identity);
         if (cut.records.len != 0) {
             const existing = cut.records[0];
@@ -1675,6 +1686,103 @@ fn bindActivationPage(tables: []distributed.TableCommitRequest) !void {
     if (sources != 1) return error.InvalidConstraintActivation;
 }
 
+test "distributed txn fresh graph admission reuses one cut and reconciles a lost reply" {
+    const Probe = struct {
+        const id: [16]u8 = @splat(2);
+        const realm: [16]u8 = @splat(4);
+        retained: bool,
+        reads: usize = 0,
+        mutations: usize = 0,
+        observations: usize = 0,
+        command: [32]u8 = undefined,
+
+        fn status(_: *anyopaque) !@import("../../../metadata/api.zig").MetadataStatus {
+            return error.TestUnexpectedResult;
+        }
+
+        fn catalog(raw: *anyopaque, alloc: A, _: local.api_operation.RequestContext, call: @import("../../../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (call) {
+                .sql_prepared_read => |lookup| {
+                    try std.testing.expect(lookup == .operation and std.mem.eql(u8, &id, &lookup.operation));
+                    self.reads += 1;
+                    if (self.reads != 1) return error.ReadUnavailable;
+                    return std.json.Stringify.valueAlloc(alloc, registry.Snapshot{ .incarnation = realm, .head = 7, .active = 0, .records = &.{} }, .{});
+                },
+                .sql_prepared_mutate => |request| {
+                    try std.testing.expect(request.operation == .admit);
+                    try std.testing.expectEqualSlices(u8, &id, &request.admission.nonce);
+                    try std.testing.expectEqual(@as(u64, 7), request.admission.head);
+                    self.command = try registry.commandDigest(alloc, request);
+                    self.mutations += 1;
+                    return error.MetadataMutationOutcomeUnknown;
+                },
+                .sql_prepared_outcome => |request| {
+                    try std.testing.expectEqual(@as(usize, 1), self.mutations);
+                    try std.testing.expectEqualSlices(u8, &self.command, &try registry.commandDigest(alloc, request));
+                    self.observations += 1;
+                    if (!self.retained) return alloc.dupe(u8, "null");
+                    const outcome: registry.outcomes.Outcome = .{ .success = .{ .revision = 1, .identity = null, .removed = 0 } };
+                    return std.json.Stringify.valueAlloc(alloc, outcome, .{});
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    };
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const server = try a.create(http.ApiHttpServer);
+    const hex = std.fmt.bytesToHex(Probe.realm, .lower);
+    const parts = [_]registry.Participant{.{
+        .table_name = "docs",
+        .route = .{
+            .metadata_group_id = 1,
+            .metadata_incarnation = hex,
+            .catalog_revision = 1,
+            .table_id = 3,
+            .topology_epoch = 1,
+            .route = .{ .group_id = 7, .range_id = 8, .identity_namespace = .{ .table_id = 3, .shard_id = 7, .range_id = 8 } },
+        },
+        .dag = .{ .role = .source_and_authority, .domains = &.{@splat(9)} },
+    }};
+    const identity: registry.Identity = .{
+        .kind = .graph_commit,
+        .gid = "",
+        .database_id = 1,
+        .principal = .bootstrap,
+        .txn_id = Probe.id,
+        .operation_id = Probe.id,
+        .metadata_incarnation = hex,
+        .begin_timestamp = 10,
+        .expires_at_unix_ns = 100,
+        .plan_digest = try registry.planDigest("[]"),
+        .manifest_digest = try registry.manifestDigest(a, &parts, hex),
+    };
+    for ([_]bool{ true, false }) |retained| {
+        var probe: Probe = .{ .retained = retained };
+        server.source = .{ .ptr = &probe, .vtable = &.{ .status = Probe.status, .system_catalog = Probe.catalog } };
+        var source: Registry = .{ .server = server, .context = .{}, .database_id = 1 };
+        const cut = try source.snapshot(a, .{ .operation = Probe.id });
+        source.stateless_admission = .{ .admission_head = cut.head, .admitted_at_ns = 10, .standalone = cut.standalone, .identity = identity, .actor = source.actor, .participants = &parts };
+        source.fresh_graph_cut = &cut;
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, Registry.admit(&source, a, identity, &.{}));
+        if (retained) {
+            const record = try Registry.admit(&source, a, identity, &parts);
+            try std.testing.expect((try record.identity.owner(a)).eql(try identity.owner(a)));
+        } else {
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, Registry.admit(&source, a, identity, &parts));
+        }
+        try std.testing.expectEqual(@as(usize, 1), probe.reads);
+        try std.testing.expectEqual(@as(usize, 1), probe.observations);
+        // A later attempt must observe the registry even if the reply was lost.
+        try std.testing.expectError(error.ReadUnavailable, Registry.admit(&source, a, identity, &parts));
+        try std.testing.expectEqual(@as(usize, 2), probe.reads);
+        try std.testing.expectEqual(@as(usize, 1), probe.mutations);
+    }
+}
+
 test "distributed txn activation pins every schema version and refuses unrelated mutations" {
     var requests = [_]distributed.TableCommitRequest{
         .{ .table_name = "child", .relational_schema_version = 3, .relational_activation = .{ .routing_key = "", .expected = null, .next = "next" } },
@@ -1739,6 +1847,9 @@ fn commitStateless(
         .manifest_digest = try registry.manifestDigest(scratch, cohort.manifest, incarnation),
     };
     source.stateless_admission = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
+    // The admission command validates absence and ownership atomically.
+    // Re-reading the same operation cannot update this sealed head.
+    if (kind == .graph_commit and identified == null) source.fresh_graph_cut = &cut;
     var transport: ParticipantTransport = undefined;
     try transport.init(server);
     const worker = transport.worker();

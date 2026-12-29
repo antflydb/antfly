@@ -112,6 +112,7 @@ const Vector = struct {
     source_digest: publication.Digest,
     output_digest: publication.Digest,
     timestamp: u64,
+    retained: ?*const Accepted = null,
 };
 const Postimage = struct { bytes: []const u8, value_digest: publication.Digest, matched: bool = false };
 
@@ -175,6 +176,82 @@ pub const Prepared = struct {
         return result;
     }
 
+    /// External vectors are independent of the primary's JSON. An omitted
+    /// sibling keeps its payload and native index entry. Only renew an
+    /// existing local receipt for the exact source and output we inspected
+    /// under the mutation owner. In particular, a generated output is never
+    /// converted into caller input by observing its header.
+    pub fn retainExternal(
+        self: *Prepared,
+        alloc: std.mem.Allocator,
+        txn: anytype,
+        names: []const []const u8,
+        rows: anytype,
+        overwritten: []const bool,
+        writes: anytype,
+        deletes: []const []const u8,
+    ) !void {
+        const authority = (try publication.authority(txn)) orelse return error.ArtifactCatalogDrift;
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        var final: std.StringHashMapUnmanaged(?[]const u8) = .empty;
+        for (writes) |write| try final.put(scratch.allocator(), write.key, write.value);
+        for (deletes) |deleted| try final.put(scratch.allocator(), deleted, null);
+
+        const a = self.arena.allocator();
+        var vectors: std.ArrayListUnmanaged(Vector) = .empty;
+        var row_arena = std.heap.ArenaAllocator.init(alloc);
+        defer row_arena.deinit();
+        for (rows, overwritten) |row, replaced| {
+            if (!replaced) continue;
+            _ = row_arena.reset(.retain_capacity);
+            const tmp = row_arena.allocator();
+            const document = row.key;
+            const doc = try keys.documentKeyAlloc(tmp, document);
+            const rel = try keys.relationalRowKeyAlloc(tmp, document);
+            if (final.contains(doc) and final.contains(rel)) continue;
+            const primary = if (final.contains(doc)) doc else rel;
+            const value = (final.get(primary) orelse continue) orelse continue;
+            const ttl = try keys.ttlKeyAlloc(tmp, document);
+            const clock = (final.get(ttl) orelse continue) orelse continue;
+            const version = @import("../ttl.zig").writeVersion(clock) orelse continue;
+            if (version == 0) continue;
+            var source: ?publication.Source = null;
+            for (names) |name| {
+                const artifact = try keys.embeddingArtifactKeyForDocumentAlloc(tmp, document, name);
+                // An explicit replacement, clear, or deletion always wins.
+                if (final.contains(artifact)) continue;
+                const previous = (try readCurrent(txn, self.root, document, artifact)) orelse continue;
+                if (source == null) source = try publication.capturePrimarySource(tmp, txn, authority.namespace, document);
+                if (!previous.matchesSource(source.?)) return error.EnrichmentSourceChanged;
+                const raw = try txn.getLeasedWithScratch(artifact, tmp);
+                if (!(try codec.decodeHeader(raw)).flags.authored or !std.meta.eql(previous.output_digest, digest(raw)))
+                    return error.EnrichmentSourceChanged;
+
+                const owned = try a.dupe(u8, artifact);
+                try final.put(scratch.allocator(), owned, null);
+                const primary_key = try a.dupe(u8, primary);
+                const ttl_key = try a.dupe(u8, ttl);
+                _ = try self.remember(a, ttl_key, clock);
+                const prior = try a.create(Accepted);
+                prior.* = previous;
+                try vectors.append(a, .{
+                    .document = document,
+                    .artifact = owned,
+                    .primary = primary_key,
+                    .ttl = ttl_key,
+                    .source_digest = try self.remember(a, primary_key, value),
+                    .output_digest = previous.output_digest,
+                    .timestamp = version,
+                    .retained = prior,
+                });
+            }
+        }
+        if (vectors.items.len == 0) return;
+        try vectors.appendSlice(a, self.vectors);
+        self.vectors = try vectors.toOwnedSlice(a);
+    }
+
     /// A writer retry starts fresh. Merely preparing or enqueueing a batch is
     /// not evidence that any of its postimages reached the transaction.
     pub fn reset(self: *Prepared) void {
@@ -217,7 +294,22 @@ pub const Prepared = struct {
         for (self.vectors) |vector| {
             const primary = self.postimages.get(vector.primary).?.matched;
             const timestamp = self.postimages.get(vector.ttl).?.matched;
-            const artifact = self.postimages.get(vector.artifact).?.matched;
+            const selected = key(acceptance, self.root, vector.artifact);
+            const artifact = if (vector.retained) |prior| retained: {
+                if (!primary or !timestamp) return error.EnrichmentSourceChanged;
+                // Compare both small witnesses in the actual commit. This
+                // cannot revive an output deleted or regenerated since the
+                // probe and does not emit another vector replay record.
+                const revision = try publication.artifactRevision(txn, authority.namespace, vector.artifact);
+                if (!std.meta.eql(revision, prior.source.input_position) or !std.meta.eql(selected, prior.reference))
+                    return error.EnrichmentSourceChanged;
+                const current = try txn.get(&selected);
+                try validateRecord(&selected, current);
+                if (!std.mem.eql(u8, current[checksum_offset..], &prior.record_digest) or
+                    !std.mem.eql(u8, current[4..36], &authority.catalog_digest)) return error.EnrichmentSourceChanged;
+                try publication.stageArtifactRevision(txn, authority.namespace, vector.artifact, position);
+                break :retained true;
+            } else self.postimages.get(vector.artifact).?.matched;
             if (@import("builtin").mode == .debug and @import("write_stall_trace.zig").enabled()) {
                 std.log.debug("authored vector observation shard={d} epoch={d} clock={s} primary={} timestamp={} artifact={}", .{
                     publication.namespaceFromBytes(authority.namespace).shard_id, acceptance.epoch, @tagName(position), primary, timestamp, artifact,
@@ -234,7 +326,6 @@ pub const Prepared = struct {
             @memcpy(raw[141..173], &vector.output_digest);
             const revision_key = publication.artifactRevisionKey(authority.namespace, vector.artifact);
             @memcpy(raw[173..205], revision_key[revision_key.len - 32 ..]);
-            const selected = key(acceptance, self.root, vector.artifact);
             @memcpy(raw[checksum_offset..], &recordDigest(&selected, raw[0..checksum_offset]));
             try txn.put(&selected, &raw);
         }

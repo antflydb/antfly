@@ -33,6 +33,9 @@ test "proved aborted graph policy denial retains its stable boundary identity" {
 }
 
 test "identified batch failures preserve meaning across API and data callbacks" {
+    const command = statusFromError(error.UnsupportedTableCommand);
+    try std.testing.expectEqual(@backingInt(Code.unsupported), command.code);
+    try std.testing.expectEqual(error.UnsupportedTableCommand, errorFromStatus(command));
     const unsupported = statusFromError(error.IdentifiedBatchUnsupported);
     try std.testing.expectEqual(@backingInt(Code.unsupported), unsupported.code);
     try std.testing.expectEqual(@as(c_int, 1235), unsupported.detail);
@@ -1523,6 +1526,7 @@ pub const Detail = enum(c_int) {
     timeline_dag_busy = 1391,
     timeline_dag_attempt_conflict = 1392,
     timeline_dag_invalid_mutation = 1393,
+    unsupported_table_command = 1394,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2713,6 +2717,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.UnsupportedProtectedDocument => status(.invalid_argument, .unsupported_protected_document),
         error.ProtectedFieldTooLarge => status(.invalid_argument, .protected_field_too_large),
         error.ManagedPrimaryKeyPolicyUnavailable => status(.unavailable, .managed_primary_key_policy_unavailable),
+        error.UnsupportedTableCommand => status(.unsupported, .unsupported_table_command),
         error.IdentifiedBatchUnsupported => status(.unsupported, .identified_batch_unsupported),
         error.IdentifiedGraphRequired => status(.conflict, .identified_graph_required),
         error.RequestConflict => status(.conflict, .request_conflict),
@@ -4264,6 +4269,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .semantic_index_required => "SemanticIndexRequired",
         .ambiguous_semantic_index => "AmbiguousSemanticIndex",
         .ambiguous_text_index => "AmbiguousTextIndex",
+        .unsupported_table_command => "UnsupportedTableCommand",
         .identified_batch_unsupported => "IdentifiedBatchUnsupported",
         .identified_graph_required => "IdentifiedGraphRequired",
         .request_conflict => "RequestConflict",

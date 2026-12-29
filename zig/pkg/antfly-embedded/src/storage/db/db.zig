@@ -72865,6 +72865,37 @@ pub const DB = struct {
                 snapshot_req.identity_read_generation = cut.text.identity;
                 break :capture try cut.forkDense(entry);
             }
+            // A cold restart drops volatile primary/ANN pairs. A previously
+            // certified empty posting set is self-contained for an ordinary
+            // unscoped search. Never borrow a newer identity, resolve a
+            // predicate, or use this proof as a transaction window.
+            if (standalone and !bounded and !reducing and !structured_scope and !hasNativeDocIdConstraints(req) and
+                req.filter_ids.len == 0 and req.exclude_ids.len == 0 and req.fields.len == 0 and
+                req.identity_read_generation == null and privacy_policy == null and target > minimum and
+                dense.k != 0 and dense.vector.len == entry.dims and dense.min_distance == null and dense.max_distance == null and
+                !try self.hasStatementTimeline())
+            {
+                if (entry.emptyServingRevision()) |revision| {
+                    if (revision >= minimum and revision < target and target - revision <= index_manager_mod.IndexManager.max_text_cut_lag) {
+                        for (dense.vector) |value| if (!std.math.isFinite(value)) return error.InvalidQueryRequest;
+                        try self.proveVectorSearchAccessPath(req.index_name, .dense_vector, false);
+                        self.core.unlockApplyShared();
+                        apply_held = false;
+                        try db_query_search.checkSearchRequestDeadline(req);
+                        executing.* = true;
+                        var empty = types.SearchResult{
+                            .alloc = alloc,
+                            .hits = &.{},
+                            .total_hits = 0,
+                            .read_revision = revision,
+                            .target_revision = target,
+                        };
+                        errdefer empty.deinit();
+                        try stampVectorProjection(entry, &empty);
+                        return .{ .request = req, .result = empty, .dense_profile = if (include_profile) .{ .search_route = "certified_empty" } else null };
+                    }
+                }
+            }
             if (standalone) return error.IndexRebuilding;
             return declineDenseSnapshot("generation_bundle");
         };
@@ -146079,17 +146110,33 @@ test "db replay blocks and preserves corrupt dense embedding artifacts" {
     try std.testing.expect(observed_terminal_repair);
     try std.testing.expect(!reopened.core.index_manager.repairUnavailable("dv_v1"));
 
-    var result = try reopened.search(alloc, .{
+    const serving = reopened.core.denseIndex("dv_v1").?;
+    if (serving.emptyServingRevision() == null) {
+        std.debug.print("empty proof checkpoint={any} native={any} certificate={any}\n", .{ index_manager_mod.IndexManager.denseProjectionCheckpointMetadataForEntry(serving), serving.index.nativeServingSnapshot(), serving.verified_serving_certificate });
+    }
+    const request: types.SearchRequest = .{
         .index_name = "dv_v1",
         .dense = .{
             .vector = &[_]f32{ 1, 0 },
             .k = 1,
         },
         .limit = 1,
-    });
+    };
+    var result = try reopened.search(alloc, request);
     defer result.deinit();
-
     try std.testing.expectEqual(@as(u32, 0), result.total_hits);
+    try std.testing.expectEqual(@as(?u64, 0), result.read_revision);
+    try std.testing.expectEqual(@as(?u64, appended_sequence), result.target_revision);
+    var profiled = try reopened.searchWithDenseProfile(alloc, request);
+    defer profiled.result.deinit();
+    try std.testing.expectEqual(result.read_revision, profiled.result.read_revision);
+    try std.testing.expectEqual(result.target_revision, profiled.result.target_revision);
+    var newer = request;
+    newer.read_mode = .at_least;
+    newer.minimum_revision = appended_sequence;
+    var executing = false;
+    try std.testing.expectError(error.IndexRebuilding, reopened.captureDenseStatement(alloc, newer, request.dense.?, false, &executing));
+    try std.testing.expect(!executing);
 
     const artifact_key = try expectedDocumentEmbeddingArtifactKeyAlloc(alloc, "doc:a", "dv_v1");
     defer alloc.free(artifact_key);
@@ -187698,7 +187745,7 @@ test "db ordered timeline merge retains authenticated external siblings across s
         .{ .key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(scratch, "doc", "dense"), .value = try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(scratch, &.{ 1, 2 }) },
         .{ .key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(scratch, "doc", "terms"), .value = try enrichment_artifact_codec.encodeAuthoredSparseEmbeddingAlloc(scratch, &.{7}, &.{3}) },
     };
-    const sealed = blk: {
+    var sealed = blk: {
         var db = try DB.open(a, dir.path(), F.options);
         defer db.close();
         try db.setSchemaJson(a, "{}");
@@ -187719,16 +187766,46 @@ test "db ordered timeline merge retains authenticated external siblings across s
         vectors[0].value = try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(scratch, &.{ 4, 5 });
         break :blk try Case.verify(&db, f, 5, &vectors);
     };
+    {
+        defer index_manager_mod.test_inject_index_open_error = null;
+        index_manager_mod.test_inject_index_open_error = error.InvalidIndexConfig;
+        var cold = try DB.open(a, dir.path(), F.options);
+        defer cold.close();
+        index_manager_mod.test_inject_index_open_error = null;
+        try std.testing.expect(cold.core.index_manager.loadFailure("dense") != null);
+        try Case.write(&cold, 6, "{\"title\":\"offline\"}");
+        for ([_][]const u8{ "dense", "terms" }) |name| {
+            if (cold.core.index_manager.loadFailure(name) != null)
+                try std.testing.expectEqual(1, (try cold.retryQuarantinedIndexLoad(name, true)).recovered);
+        }
+        const next = try Case.verify(&cold, f, 6, &vectors);
+        try std.testing.expect(!std.meta.eql(sealed, next));
+        sealed = next;
+    }
     var db = try DB.open(a, dir.path(), F.options);
     defer db.close();
-    try std.testing.expectEqualDeep(sealed, try Case.verify(&db, f, 5, &vectors));
+    try std.testing.expectEqualDeep(sealed, try Case.verify(&db, f, 6, &vectors));
     // Explicit null retires one sibling. An omitted value must never revive it.
-    try Case.write(&db, 6, "{\"title\":\"third\",\"_embeddings\":{\"terms\":null}}");
-    try Case.write(&db, 7, "{\"title\":\"last\"}");
-    _ = try Case.verify(&db, f, 7, vectors[0..1]);
-    // Even an unchanged primary may acquire a new timestamp and input revision.
+    try Case.write(&db, 7, "{\"title\":\"third\",\"_embeddings\":{\"terms\":null}}");
     try Case.write(&db, 8, "{\"title\":\"last\"}");
     _ = try Case.verify(&db, f, 8, vectors[0..1]);
+    // Even an unchanged primary may acquire a new timestamp and input revision.
+    try Case.write(&db, 9, "{\"title\":\"last\"}");
+    _ = try Case.verify(&db, f, 9, vectors[0..1]);
+
+    // A surviving authored flag cannot replace missing acceptance.
+    const acceptance = @import("artifact_authored_acceptance.zig");
+    const prior = prior: {
+        var txn = try db.core.store.beginReadTxn();
+        defer txn.abort();
+        break :prior (try acceptance.readCurrent(&txn, db.root_incarnation, "doc", vectors[0].key)).?;
+    };
+    try db.core.store.delete(&prior.reference);
+    try Case.write(&db, 10, "{\"title\":\"missing receipt\"}");
+    var txn = try db.core.store.beginReadTxn();
+    defer txn.abort();
+    try std.testing.expect(try acceptance.readCurrent(&txn, db.root_incarnation, "doc", vectors[0].key) == null);
+    try std.testing.expectError(error.UnsupportedTimelineEffect, db.timelineMergeDocumentsPage(scratch, f.context.receiver_group_id, f.base, null));
 }
 
 test "db ordered timeline merge preserves authenticated caller overrides on generated slots cold" {

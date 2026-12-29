@@ -3303,6 +3303,20 @@ pub const IndexManager = struct {
             return certified;
         }
 
+        /// No primary mapping is needed to consume an empty posting set. Only
+        /// accept the exact checkpoint validated at open or publication. The
+        /// looser propagation rule for a later source-only advance cannot
+        /// certify a statement at a different revision.
+        pub fn emptyServingRevision(self: *DenseIndex) ?u64 {
+            var checkpoint = IndexManager.denseProjectionCheckpointMetadataForEntry(self) orelse return null;
+            if (checkpoint.status != .clean or checkpoint.config_hash != types.indexConfigHash(self.config)) return null;
+            checkpoint.published_count = 0;
+            if (!self.hasValidatedServingCertificate(checkpoint)) return null;
+            const snapshot = self.index.nativeServingSnapshot() orelse return null;
+            if (snapshot.active_count != 0 or snapshot.source_sequence != checkpoint.applied_sequence) return null;
+            return checkpoint.applied_sequence;
+        }
+
         /// Status reads must never turn a previously failed certificate into
         /// a valid one just because later live writes reach the same count.
         pub fn hasValidatedServingCertificate(self: *DenseIndex, checkpoint: apply_state.ProjectionCheckpoint) bool {
@@ -7722,6 +7736,24 @@ pub const IndexManager = struct {
             return false;
         }
     };
+
+    /// An external value and its receipt outlive the mounted search
+    /// handle. An ordered edit must make the same decision on a voter
+    /// temporarily unable to open that index. The caller owns the arena.
+    pub fn externalVectorNames(self: *IndexManager, arena: Allocator) ![]const []const u8 {
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        var names: std.ArrayList([]const u8) = .empty;
+        inline for (.{ "dense_indexes", "sparse_indexes" }) |field| {
+            for (@field(self.*, field).items) |entry| {
+                if (entry.external) try names.append(arena, try arena.dupe(u8, entry.config.name));
+            }
+        }
+        for (self.status_only_index_configs) |cfg| {
+            if (try configUsesExternalCoverage(arena, cfg)) try names.append(arena, try arena.dupe(u8, cfg.name));
+        }
+        return names.items;
+    }
 
     /// Capture the only catalog data required by artifact projection. The
     /// returned snapshot is request-owned, so scans never retain the catalog

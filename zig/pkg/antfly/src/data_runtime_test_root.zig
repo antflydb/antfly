@@ -6746,7 +6746,13 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(closed, try voters[1].replica.appliedIndex());
             try writer.batchGroupRoutedWithCancellation(a, request.fence, binding.table, routed, .none);
             try voters[1].expectRow(io, "{\"count\":4}");
-            const identified = batch("{\"count\":5}", &write);
+            // Replaying a non-idempotent transform must return the original
+            // decision without incrementing the document a second time.
+            const identified: app.db.types.BatchRequest = .{
+                .source_producer = .ordinary,
+                .transforms = &.{.{ .key = "doc", .operations = &.{.{ .op = .inc, .path = "count", .value_json = "1" }} }},
+                .sync_level = .write,
+            };
             for (0..2) |_| try writer.batchGroupIdentified(a, request.fence, binding.table, identified, .none, .{ .group = group, .id = 4552 });
             try voters[1].expectRow(io, "{\"count\":5}");
             try std.testing.expectEqual(closed + 2, try voters[1].replica.appliedIndex());
