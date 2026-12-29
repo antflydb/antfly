@@ -15,6 +15,7 @@
 
 """Exercise the Zig workflow's actual Git path filter against tracked inputs."""
 
+import ast
 import json
 import os
 import re
@@ -30,6 +31,36 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ZigValidationScopeTests(unittest.TestCase):
+    def test_recovery_builds_do_not_require_local_inference(self):
+        fixture = ROOT / "zig/e2e/antfly/test_managed_raft_upgrade.py"
+        driver = next(
+            node
+            for node in ast.parse(fixture.read_text()).body
+            if isinstance(node, ast.FunctionDef) and node.name == "managed_raft_driver"
+        )
+        recovery_args = [
+            arg.value
+            for node in ast.walk(driver)
+            if isinstance(node, ast.List)
+            for arg in node.elts
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+        ]
+        backup = (ROOT / "scripts/test-backup-s3-integration.sh").read_text()
+        backup_args = shlex.split(backup.rsplit("zig build ", 1)[1])
+        for args, step in (
+            (recovery_args, "install-managed-raft-recovery-tests"),
+            (backup_args, "antfly-api-storage-authority-test"),
+        ):
+            self.assertIn(step, args)
+            for prefix, value in (
+                ("-Dlocal-inference=", "false"),
+                ("-Dstrip=", "true"),
+                ("-j", "1"),
+            ):
+                self.assertEqual(
+                    [arg for arg in args if arg.startswith(prefix)], [prefix + value]
+                )
+
     def test_sdk_zig_outputs_use_the_existing_build_volume(self):
         workflow = (ROOT / ".github/workflows/sdks-ci.yml").read_text()
         block = workflow.split("      - name: Prepare SDK build caches\n", 1)[1]
