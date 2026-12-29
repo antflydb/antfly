@@ -1887,6 +1887,7 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
         fault: enum { none, before_apply, after_apply, read_unavailable } = .none,
         proposals: usize = 0,
         reads_blocked: bool = false,
+        lose_take: ?*transactions.DurableSessionStore = null,
 
         fn read(ptr: *anyopaque, _: A, _: local.api_operation.RequestContext) !local.storage_backend_erased.ReadTxn {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -1911,6 +1912,12 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
                 break :blk matched;
             };
             self.reads_blocked = fault == .read_unavailable;
+            if (self.lose_take) |store| {
+                if (applied and try phase(store) == .executing) {
+                    self.lose_take = null;
+                    return error.TestLostReply;
+                }
+            }
             if (fault != .none) return error.TestLostReply;
             return applied;
         }
@@ -1975,6 +1982,43 @@ test "SQL command producer native lost BEGIN and FINISH replies recover without 
     host.reads_blocked = false;
     try std.testing.expectEqual(.finishing, try phase(&source));
     try native.until(&source, .idle, 2);
+
+    // Lose the TAKE acknowledgement inside foreground admission. No loan
+    // escaped, so only the exact attempt may hand the command to FINISH.
+    host.lose_take = &source;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, owner.take(a, @splat(44)));
+    try std.testing.expect(host.lose_take == null);
+    try std.testing.expectEqual(.finishing, try phase(&source));
+    var successor = try owner.take(a, @splat(44));
+    try std.testing.expectEqual(@as(u64, 4), successor.ticket.command.sequence);
+    try std.testing.expectError(error.SqlConnectionBusy, owner.take(a, @splat(44)));
+    try std.testing.expectEqual(.executing, try phase(&source));
+    // A missing FINISH can be resubmitted against this exact EXECUTING
+    // predecessor. Its command and TAKE must never run again.
+    const before_finish = host.proposals;
+    host.fault = .before_apply;
+    try successor.finish(a);
+    try std.testing.expectEqual(before_finish + 2, host.proposals);
+    try std.testing.expectEqual(.finishing, try phase(&source));
+    try native.until(&source, .idle, 2);
+
+    // Two dispatchers can read the same READY ticket. Only the winner
+    // can surrender the permit, even with the original body and owner.
+    {
+        const shared = try begin(&native, &source, 46);
+        var ready = (try producer.load(&source, a, connection)).?;
+        defer ready.deinit();
+        const winner = id(48);
+        const loser = id(49);
+        _ = try producer.takeForDelivery(&source, "alice", ready.value, instance, shared, winner, 2);
+        try std.testing.expectError(error.SqlConnectionBusy, producer.takeForDelivery(&source, "alice", ready.value, instance, shared, loser, 2));
+        var started = (try producer.load(&source, a, connection)).?;
+        defer started.deinit();
+        try std.testing.expectError(error.SqlConnectionBusy, producer.finish(&source, "alice", started.value, instance, shared.forExecution(loser), 0, loser));
+        try std.testing.expectEqual(.executing, try phase(&source));
+        try producer.finish(&source, "alice", started.value, instance, shared.forExecution(winner), 0, winner);
+        try native.until(&source, .idle, 2);
+    }
 
     // Observing EXECUTING can never prove that this caller holds a permit.
     const ticket = try begin(&native, &source, 50);

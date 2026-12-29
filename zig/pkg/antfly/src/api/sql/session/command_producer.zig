@@ -36,6 +36,19 @@ pub const Ticket = struct {
     instance: Id,
     command: authority.scopes.Command,
     body: [32]u8,
+    /// Bind the existing body digest to this dispatcher's private FINISH
+    /// nonce. The execution ticket is written atomically with TAKE. Two
+    /// dispatchers holding the same READY record cannot claim one another's
+    /// cleanup, even if one of them loses its compare reply.
+    pub fn forExecution(self: Ticket, nonce: Id) Ticket {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/sql-command-take/v1\x00");
+        hash.update(&self.body);
+        hash.update(&nonce);
+        var taken = self;
+        hash.final(&taken.body);
+        return taken;
+    }
     fn validate(self: Ticket) !void {
         try self.command.validate();
         if (zero(self.instance) or zero(self.body)) return error.InvalidSqlConnection;
@@ -633,7 +646,7 @@ const Change = union(enum) {
     replace: struct { revision: u64, prior_digest: [32]u8, next: Record },
     begin_observed: struct { revision: u64, prior_digest: [32]u8, next: Record, now_ms: u64, native_transaction: ?Id },
     handoff_renewal: struct { revision: u64, active_txn: ?Id, instance: Id, now_ms: u64, head: u64, nonce: Id },
-    take: struct { revision: u64, prior_digest: [32]u8, ticket: Ticket },
+    take: struct { revision: u64, prior_digest: [32]u8, ticket: Ticket, finish_nonce: ?Id },
     temporary_owner: struct { owner: TemporaryOwner, fence: authority.scopes.CommandFence, database: []const u8, now_ms: u64 },
     temporary_progress: struct { revision: u64, prior_digest: [32]u8, retirement: ?TemporaryRetirement },
 };
@@ -795,6 +808,7 @@ fn changeTxn(store: *transactions.DurableSessionStore, txn: anytype, id: [32]u8,
             if (connection == null) return error.SqlConnectionNotFound;
             var old = if (previous) |value| value.value else return error.SqlConnectionNotFound;
             if (old.revision != claim.revision or !std.mem.eql(u8, &try digest(a, old), &claim.prior_digest) or old.pending != null or old.phase != .ready or old.recovery or old.body_skipped or !std.meta.eql(old.ticket, @as(?Ticket, claim.ticket))) return error.SqlConnectionBusy;
+            if (claim.finish_nonce) |nonce| old.ticket = claim.ticket.forExecution(nonce);
             old.phase = .executing;
             old.revision = std.math.add(u64, old.revision, 1) catch return error.SqlProgramLimitExceeded;
             break :blk old;
@@ -811,19 +825,27 @@ fn digest(a: A, record: Record) ![32]u8 {
     return result;
 }
 
+const Publication = enum { confirmed, unchanged, unknown };
+
 /// After the failed writer unwinds, read the command and its work marker
 /// together on a fresh journal cut. Only the exact expected record proves
 /// this control step is durable, including its revision, owner, ticket,
 /// request nonce and pending operation. This never grants a TAKE permit.
-fn observedPublication(store: *transactions.DurableSessionStore, expected: Record, context: RequestContext) bool {
-    if ((expected.phase != .beginning and expected.phase != .finishing) or expected.recovery or expected.body_skipped) return false;
-    context.ensureActive() catch return false;
+fn checkPublication(store: *transactions.DurableSessionStore, expected: Record, prior_digest: ?[32]u8, context: RequestContext) Publication {
+    if ((expected.phase != .beginning and expected.phase != .finishing) or expected.recovery or expected.body_skipped) return .unknown;
+    context.ensureActive() catch return .unknown;
     const a = store.alloc;
-    var observed = (loadModeControlled(store, a, expected.registration.connection, true, context) catch return false) orelse return false;
+    var observed = (loadModeControlled(store, a, expected.registration.connection, true, context) catch return .unknown) orelse return .unknown;
     defer observed.deinit();
-    const wanted = digest(a, expected) catch return false;
-    const actual = digest(a, observed.value) catch return false;
-    return std.mem.eql(u8, &wanted, &actual);
+    const wanted = digest(a, expected) catch return .unknown;
+    const actual = digest(a, observed.value) catch return .unknown;
+    if (std.mem.eql(u8, &wanted, &actual)) return .confirmed;
+    if (prior_digest) |prior| if (std.mem.eql(u8, &prior, &actual)) return .unchanged;
+    return .unknown;
+}
+
+fn observedPublication(store: *transactions.DurableSessionStore, expected: Record, context: RequestContext) bool {
+    return checkPublication(store, expected, null, context) == .confirmed;
 }
 
 /// Only a staged or acknowledged renewal may race idle admission. Expiry in
@@ -869,9 +891,22 @@ fn replaceControlled(store: *transactions.DurableSessionStore, principal: []cons
     var next = next_value;
     if (next.recovery) try next.retireTemporaryOwner();
     next.revision = std.math.add(u64, prior.revision, 1) catch return error.SqlProgramLimitExceeded;
-    changeControlled(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .replace = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .next = next } }, context) catch |err| {
-        if (err != error.SessionWriteOutcomeUnknown or prior.phase != .executing or next.phase != .finishing or
-            !observedPublication(store, next, context)) return err;
+    const edit: Change = .{ .replace = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .next = next } };
+    const id = prior.registration.connection;
+    const node = prior.registration.lease.node;
+    changeControlled(store, id, principal, node, edit, context) catch |err| {
+        if (err != error.SessionWriteOutcomeUnknown or prior.phase != .executing or next.phase != .finishing) return err;
+        switch (checkPublication(store, next, edit.replace.prior_digest, context)) {
+            .confirmed => return,
+            .unknown => return err,
+            .unchanged => {
+                // FINISH only. If the first proposal is still in flight, the
+                // same revision and digest let only one copy replace EXECUTING.
+                changeControlled(store, id, principal, node, edit, context) catch {
+                    if (!observedPublication(store, next, context)) return err;
+                };
+            },
+        }
     };
 }
 /// Persist the exact session owner before publishing even an empty namespace.
@@ -943,10 +978,15 @@ pub fn beginObserved(store: *transactions.DurableSessionStore, a: A, principal: 
 /// Persist execution-start before returning authority. Neither retrying this
 /// call nor reopening the source store can issue a second permit.
 pub fn take(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, now_ms: u64) !authority.scopes.CommandFence {
+    return takeForDelivery(store, principal, prior, instance, ticket, null, now_ms);
+}
+
+pub fn takeForDelivery(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, instance: Id, ticket: Ticket, finish_nonce: ?Id, now_ms: u64) !authority.scopes.CommandFence {
     try prior.validate(store.alloc);
     try ticket.validate();
+    if (finish_nonce) |nonce| if (zero(nonce)) return error.InvalidSqlConnection;
     if (!std.mem.eql(u8, &instance, &ticket.instance) or prior.registration.lease.expires_at_ms <= now_ms) return error.SqlConnectionBusy;
-    try change(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .take = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .ticket = ticket } });
+    try change(store, prior.registration.connection, principal, prior.registration.lease.node, .{ .take = .{ .revision = prior.revision, .prior_digest = try digest(store.alloc, prior), .ticket = ticket, .finish_nonce = finish_nonce } });
     return prior.fence();
 }
 /// Cancellation before take cannot justify dropping an existing session's

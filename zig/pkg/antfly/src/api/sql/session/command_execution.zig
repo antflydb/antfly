@@ -233,8 +233,8 @@ pub const Controller = struct {
             if (owned.value.recovery or !std.meta.eql(owned.value.ticket, @as(?source.Ticket, ticket))) return error.SqlConnectionBusy;
             if (owned.value.phase == .ready) {
                 progress.stage = .permit;
-                const fence = try source.take(self.store, self.principal, owned.value, self.instance, ticket, self.now());
-                return .{ .controller = self, .ticket = ticket, .fence = fence, .finish_nonce = finish_nonce, .relation_owner = relation_owner };
+                const fence = try source.takeForDelivery(self.store, self.principal, owned.value, self.instance, ticket, finish_nonce, self.now());
+                return .{ .controller = self, .ticket = ticket.forExecution(finish_nonce), .fence = fence, .finish_nonce = finish_nonce, .relation_owner = relation_owner };
             }
             if (owned.value.phase != .beginning) return error.SqlConnectionBusy;
             try self.advance(a, owned.value);
@@ -245,10 +245,22 @@ pub const Controller = struct {
         for (0..8) |_| {
             // The request may already have timed out during BEGIN. As with
             // Loan.finish, cleanup must still be able to read the journal.
-            // Only the exact, untaken ticket can be marked body-free.
             var owned = try self.loadWithContext(a, .{});
             defer owned.deinit();
-            if (!std.meta.eql(owned.value.ticket, @as(?source.Ticket, ticket)) or owned.value.recovery or owned.value.body_skipped) return;
+            if (owned.value.recovery or owned.value.body_skipped) return;
+            if (owned.value.phase == .executing) {
+                // This errdefer runs only before a Loan could escape. A lost
+                // TAKE reply may have consumed the permit. Surrender only
+                // this attempt's permit, never grant one from a readback.
+                const taken = ticket.forExecution(nonce_value);
+                if (!std.meta.eql(owned.value.ticket, @as(?source.Ticket, taken)) or owned.value.control_effect != null) return;
+                source.finish(self.store, self.principal, owned.value, self.instance, taken, 0, nonce_value) catch |err| switch (err) {
+                    error.SqlConnectionChanged, error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown => continue,
+                    else => return err,
+                };
+                return;
+            }
+            if (!std.meta.eql(owned.value.ticket, @as(?source.Ticket, ticket))) return;
             if (owned.value.phase != .beginning and owned.value.phase != .ready) return;
             source.skipBeforeTake(self.store, self.principal, owned.value, self.instance, ticket, nonce_value) catch |err| switch (err) {
                 error.SqlConnectionChanged, error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown => continue,
