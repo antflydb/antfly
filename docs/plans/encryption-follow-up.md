@@ -83,6 +83,38 @@ macOS library also passed 25 native tests with Rust 1.95.0, including all
 five [protected storage tests](../../rs/crates/embedded/tests/protected.rs),
 six SQLx tests and 14 concurrency and error handling tests.
 
+### Restore receipts and voter recovery on the follow-up
+
+The Zig inputs at `7bdb0a85a1` matched the checked source diff
+`c529feced920` over `9db1f584e8`. The stripped, inference-free Debug
+package on macOS arm64 passed 159 steps with Zig 0.17.0. This included
+39 frozen-plan and 64 artifact HTTP tests. The library exposed the
+expected 177 public functions. The SHA-256 prefixes were
+`423aca6e03f8` for the CLI, `b0f735f103bb` for the library and
+`ef1f9a7d644a` for the managed recovery driver.
+
+- All 45 [restore CLI checks](../../zig/e2e/antfly/test_cli.py) passed in
+  36 seconds. The tests cover detached polling, Lite promotion, identity
+  changes, transient responses, ambiguous submission and a shared deadline.
+  All 526 [key lifecycle tests](../../scripts/test_managed_lifecycle.py)
+  passed against the pinned library in 128 seconds. Preview receipts
+  cannot authorize writes. The 122 native repository staging cases at
+  `434ee7afde` exercised interrupted transfers, late cancellation and
+  file replacement before acknowledging progress.
+- The mounted QuePaxa and history checks passed 182 tests. The packaged
+  driver also passed the interrupted successor cutover case with the
+  original predecessor selector. A separate run at source diff
+  `be805442b770` passed 714 client, command, SQL protocol and data storage
+  tests. The architecture suite passed 295 checks before the protected
+  native return changes.
+- Six packaged PostgreSQL 18.7 tests passed in 139 seconds. They cover
+  cancellation, statement timeout, session isolation, temporary index
+  ownership and queue capacity. A separate protected QuePaxa replication
+  run passed mount loss. After replacement, the client received an
+  unknown outcome from `START_REPLICATION`. The log did not establish
+  whether the metadata command committed. The earlier replacement pass
+  above used the #2289 package.
+
 ## Earlier qualification
 
 [PR #2011](https://github.com/antflydb/antfly/pull/2011) established the
