@@ -65,4 +65,5 @@ pub const images = struct {
     pub const @"segment_attention.ptx" = @embedFile("../segment_attention.ptx") ++ "\x00";
     pub const @"grouped_delta_chunk.ptx" = @embedFile("../grouped_delta_chunk.ptx") ++ "\x00";
     pub const @"silu_product_f16.ptx" = @embedFile("../silu_product_f16.ptx") ++ "\x00";
+    pub const @"unmasked_gqa_flash.ptx" = @embedFile("../unmasked_gqa_flash.ptx") ++ "\x00";
 };

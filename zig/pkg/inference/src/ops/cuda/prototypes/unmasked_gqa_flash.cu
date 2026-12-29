@@ -13,8 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Rebuild with CUDA 13.0: nvcc -ptx -arch=compute_80 unmasked_gqa_flash.cu.
-// Preserve the license and refresh the source-sha256 header in the PTX.
 #include <cuda_fp16.h>
 // tile-codegen:begin attention.grouped_flash.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 

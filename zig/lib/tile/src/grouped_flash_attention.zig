@@ -18,7 +18,7 @@
 //! key/value conversion that feeds it.
 //!
 //! Tile codegen writes this source into the regions of
-//! `pkg/inference/src/ops/cuda/unmasked_gqa_flash.cu`; the PTX beside it is
+//! `pkg/inference/src/ops/cuda/prototypes/unmasked_gqa_flash.cu`; its standalone image is
 //! rebuilt from that file (CUDA 13.0, compute_80) and carries its SHA-256.
 //! Both widths take F16 operands with F32 accumulation and an online
 //! softmax; the comments in the source give the schedules.

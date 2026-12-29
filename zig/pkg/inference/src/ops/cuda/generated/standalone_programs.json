@@ -1225,5 +1225,23 @@
     "hidden": 0,
     "wide": 0,
     "bf16": false
+  },
+  {
+    "family": "unmasked_gqa_flash",
+    "file": "unmasked_gqa_flash.ptx",
+    "entry": "antfly_unmasked_gqa_flash_hd256_f16kv_f32",
+    "producer": "unmasked_gqa_flash.cu",
+    "exports": [
+      "antfly_unmasked_gqa_flash_hd256_f16kv_f32",
+      "antfly_unmasked_gqa_flash_hd512_f16kv_f32",
+      "antfly_head_major_f32_to_token_f16"
+    ],
+    "nvcc_flags": [],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
   }
 ]

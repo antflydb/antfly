@@ -60,7 +60,7 @@ pub const regions = r.regions(&.{
     r.nativeFamily("src/ops/cuda/kernels/gliner25_attention_fp32.cuh", "", "attention.disentangled_rows_f32", struct {
         pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").disentangled_attention_rows.cuda_source, .cuda);
     }),
-    r.nativeFamily("src/ops/cuda/unmasked_gqa_flash.cu", "", "attention.grouped_flash", struct {
+    r.nativeFamily("src/ops/cuda/prototypes/unmasked_gqa_flash.cu", "", "attention.grouped_flash", struct {
         pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").grouped_flash_attention.cuda_source, .cuda);
     }),
     r.shared(r.nativeFamily("src/ops/cuda/kernels/vision_bf16_attention_m32n16.cuh", "", "attention.vision_online", @import("native/attention_programs.zig").cuda_tensor_online), &.{.{ .operation = "attention.online", .source = "../../lib/tile/src/native_attention.zig", .scope = .phase, .precision = "F32 finite-sentinel guards and expf; preserve F16/BF16 publication", .schedule = "native MMA/warp schedule retains maximum, probability reduction and rescale barriers" }}),
