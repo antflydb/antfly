@@ -74,6 +74,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/paged_attention_bf16.zig",
     "../../lib/tile/src/parallel.zig",
     "../../lib/tile/src/patch_transformer_bf16.zig",
+    "../../lib/tile/src/precision_boundary_f32.zig",
     "../../lib/tile/src/prefill_attention.zig",
     "../../lib/tile/src/q4_0_ordered_pair.zig",
     "../../lib/tile/src/q4_0_projection_rows.zig",

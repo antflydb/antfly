@@ -65,6 +65,7 @@ pub const files = [_]File{
     .{ .path = "src/ops/cuda/prototypes/segment_attention.cu", .data = gpu.license_header ++ @import("antfly_tile").segment_attention.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/grouped_delta_chunk.cu", .data = gpu.license_header ++ @import("antfly_tile").grouped_delta_chunk.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/silu_product_f16.cu", .data = gpu.license_header ++ @import("antfly_tile").silu_product_f16.cuda_source },
+    .{ .path = "src/ops/cuda/prototypes/precision_boundary_f32.cu", .data = gpu.license_header ++ @import("antfly_tile").precision_boundary_f32.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/block_decoder_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").block_decoder_bf16.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/bf16_rows_projection.cu", .data = gpu.license_header ++ @import("antfly_tile").bf16_rows_projection.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/causal_depthwise4_bf16.cu", .data = gpu.license_header ++ @import("antfly_tile").causal_conv.cuda_source },

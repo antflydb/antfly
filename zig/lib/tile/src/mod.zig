@@ -122,3 +122,4 @@ pub const q6_k_q8_1_pair_head = @import("q6_k_q8_1_pair_head.zig");
 pub const segment_attention = @import("segment_attention.zig");
 pub const grouped_delta_chunk = @import("grouped_delta_chunk.zig");
 pub const silu_product_f16 = @import("silu_product_f16.zig");
+pub const precision_boundary_f32 = @import("precision_boundary_f32.zig");

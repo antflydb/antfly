@@ -453,6 +453,17 @@ pub const grouped_delta_chunk = nativeProfile("grouped_delta_chunk", "grouped_de
 pub const silu_product_f16_entries = .{ .product = "antfly_silu_product_f32_f16" };
 pub const silu_product_f16 = nativeProfile("silu_product_f16", "silu_product_f16.ptx", "silu_product_f16.cu", 80, silu_product_f16_entries, &.{"-std=c++17"});
 
+/// Element-wise precision boundaries (`lib/tile` `precision_boundary_f32`).
+pub const precision_boundary_entries = .{
+    .clamp = "antfly_clamp_f32",
+    .widen = "antfly_widen_16bit_f32",
+    .nonfinite_f16 = "antfly_mark_nonfinite_f16",
+    .split = "antfly_split_bf16_terms_toward_zero",
+    .split_rounded = "antfly_split_rounded_terms",
+    .finish_projection = "antfly_finish_projection_repair_nonfinite",
+};
+pub const precision_boundary = nativeProfile("precision_boundary_f32", "precision_boundary_f32.ptx", "precision_boundary_f32.cu", 75, precision_boundary_entries, &.{ "--fmad=false", "-std=c++17" });
+
 /// Grouped-query flash attention at head widths 256 and 512 (`lib/tile`
 /// `grouped_flash_attention`); launch geometry stays in `unmasked_gqa_flash.zig`.
 pub const unmasked_gqa_flash_entries = .{ .hd256 = "antfly_unmasked_gqa_flash_hd256_f16kv_f32", .hd512 = "antfly_unmasked_gqa_flash_hd512_f16kv_f32", .convert = "antfly_head_major_f32_to_token_f16" };
@@ -546,4 +557,4 @@ pub const memorilla_entries = .{
 };
 pub const memorilla = nativeProfile("memorilla", "memorilla_tiled_prefill.ptx", "memorilla_tiled_prefill.cu", 121, memorilla_entries, &.{"-std=c++17"});
 
-pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, bf16_logit_heads, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step, q6_k_pair_head, segment_attention, grouped_delta_chunk, silu_product_f16, unmasked_gqa_flash };
+pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, bf16_logit_heads, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step, q6_k_pair_head, segment_attention, grouped_delta_chunk, silu_product_f16, unmasked_gqa_flash, precision_boundary };

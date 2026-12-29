@@ -66,4 +66,5 @@ pub const images = struct {
     pub const @"grouped_delta_chunk.ptx" = @embedFile("../grouped_delta_chunk.ptx") ++ "\x00";
     pub const @"silu_product_f16.ptx" = @embedFile("../silu_product_f16.ptx") ++ "\x00";
     pub const @"unmasked_gqa_flash.ptx" = @embedFile("../unmasked_gqa_flash.ptx") ++ "\x00";
+    pub const @"precision_boundary_f32.ptx" = @embedFile("../precision_boundary_f32.ptx") ++ "\x00";
 };
