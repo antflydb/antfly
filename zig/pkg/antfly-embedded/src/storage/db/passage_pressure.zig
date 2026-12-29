@@ -312,6 +312,60 @@ fn load(comptime DB: type, active: *DB, db: *DB, rows: usize, controlled: bool) 
     });
 }
 
+// Each worker owns its result, allocator and thread-local route probe.
+// Release the workers as a wave, then consume results in original order.
+// The benchmark never abandons a thread that still holds a DB reference.
+fn Wave(comptime Handle: type) type {
+    return struct {
+        db: Handle,
+        rows: usize,
+        start: usize,
+        go: std.atomic.Value(bool) = .init(false),
+        ready: std.atomic.Value(usize) = .init(0),
+        results: [8]Result = undefined,
+        errors: [8]?anyerror = @splat(null),
+        profile: [8]Work = @splat(.{}),
+        elapsed_us: [8]u64 = undefined,
+
+        fn worker(self: *@This(), slot: usize) void {
+            _ = self.ready.fetchAdd(1, .release);
+            while (!self.go.load(.acquire)) platform.time.sleepNs(50 * std.time.ns_per_us);
+            const t = now();
+            self.results[slot] = search(self.db, self.rows, self.start + slot, &self.profile[slot]) catch |err| {
+                self.errors[slot] = err;
+                return;
+            };
+            self.elapsed_us[slot] = (now() - t) / std.time.ns_per_us;
+        }
+
+        fn run(self: *@This(), callers: usize) !u64 {
+            if (callers == 1) {
+                self.go.store(true, .release);
+                self.worker(0);
+                if (self.errors[0]) |err| return err;
+                return self.elapsed_us[0];
+            }
+            var threads: [8]std.Thread = undefined;
+            var started: usize = 0;
+            var released: u64 = undefined;
+            {
+                defer {
+                    self.go.store(true, .release);
+                    for (threads[0..started]) |thread| thread.join();
+                }
+                for (0..callers) |slot| {
+                    threads[slot] = try std.Thread.spawn(.{}, worker, .{ self, slot });
+                    started += 1;
+                }
+                while (self.ready.load(.acquire) != callers) platform.time.sleepNs(50 * std.time.ns_per_us);
+                released = now();
+            }
+            for (self.errors[0..callers]) |failure| if (failure) |err| return err;
+            return (now() - released) / std.time.ns_per_us;
+        }
+    };
+}
+
 fn pass(db: anytype, manager: *Manager, rows: usize, answers: []Result, comptime phase: []const u8) !void {
     _ = manager.exact_meter.take();
     var digest = std.crypto.hash.sha2.Sha256.init(.{});
@@ -319,26 +373,34 @@ fn pass(db: anytype, manager: *Manager, rows: usize, answers: []Result, comptime
     var work: Work = .{};
     var before = try Snapshot.sample();
     const stride = answers.len / 4;
-    for (answers, 0..) |*expected, q| {
-        const t = now();
-        const result = try search(db, rows, q, &work);
-        times[q] = (now() - t) / std.time.ns_per_us;
-        if (comptime std.mem.eql(u8, phase, "indexed")) {
-            expected.* = result;
-        } else {
-            if (!std.meta.eql(expected.ids, result.ids) or !std.meta.eql(expected.scores, result.scores))
-                return error.OrderedResultsChanged;
+    const callers = platform.env.getenvUsize("ANTFLY_BENCH_PASSAGE_CALLERS") orelse 1;
+    var durations: [512]u64 = undefined;
+    var start: usize = 0;
+    while (start < answers.len) : (start += callers) {
+        var wave: Wave(@TypeOf(db)) = .{ .db = db, .rows = rows, .start = start };
+        durations[start / callers] = try wave.run(callers);
+        for (answers[start..][0..callers], 0..) |*expected, slot| {
+            const result = wave.results[slot];
+            times[start + slot] = wave.elapsed_us[slot];
+            inline for (@typeInfo(Work).@"struct".field_names) |name|
+                @field(work, name) += @field(wave.profile[slot], name);
+            if (comptime std.mem.eql(u8, phase, "indexed")) {
+                expected.* = result;
+            } else {
+                if (!std.meta.eql(expected.ids, result.ids) or !std.meta.eql(expected.scores, result.scores))
+                    return error.OrderedResultsChanged;
+            }
+            digest.update(std.mem.asBytes(&result.ids));
+            digest.update(std.mem.asBytes(&result.scores));
         }
-        digest.update(std.mem.asBytes(&result.ids));
-        digest.update(std.mem.asBytes(&result.scores));
-        if ((q + 1) % stride == 0) {
+        if ((start + callers) % stride == 0) {
             const after = try Snapshot.sample();
-            try after.report(before, phase, (q + 1) / stride);
+            try after.report(before, phase, (start + callers) / stride);
             before = after;
         }
     }
     const ordered = std.fmt.bytesToHex(digest.finalResult(), .lower);
-    emit("pass", .{ .phase = phase, .ordered = @as([]const u8, &ordered), .latency = try distribution(times[0..answers.len]), .work = work, .locality = manager.exact_meter.take() });
+    emit("pass", .{ .phase = phase, .ordered = @as([]const u8, &ordered), .latency = try distribution(times[0..answers.len]), .waves = try distribution(durations[0 .. answers.len / callers]), .work = work, .locality = manager.exact_meter.take() });
 }
 
 // Compute exact cosine recall only after every timed phase. Generate each
@@ -391,7 +453,9 @@ pub fn run(comptime DB: type, path: []const u8, schedule: []const u8) !void {
     if (rows < active_rows or rows > 1_000_000 or queries < 20 or queries > 512 or queries % 4 != 0) return error.InvalidFixture;
     const route = platform.env.getenv("ANTFLY_BENCH_PASSAGE_ROUTE") orelse "auto";
     if (!std.mem.eql(u8, route, "auto") and !std.mem.eql(u8, route, "hbc")) return error.InvalidRouteControl;
-    emit("config", .{ .rows = rows, .active_rows = active_rows, .schedule = schedule, .dims = dims, .k = k, .queries = queries, .route = route });
+    const callers = platform.env.getenvUsize("ANTFLY_BENCH_PASSAGE_CALLERS") orelse 1;
+    if ((callers != 1 and callers != 8) or queries % (4 * callers) != 0) return error.InvalidWave;
+    emit("config", .{ .rows = rows, .active_rows = active_rows, .schedule = schedule, .dims = dims, .k = k, .queries = queries, .route = route, .callers = callers });
     const answers = try std.heap.page_allocator.alloc(Result, queries);
     defer std.heap.page_allocator.free(answers);
     const a = platform.allocator.processAllocator(std.heap.page_allocator);

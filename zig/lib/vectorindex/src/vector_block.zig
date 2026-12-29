@@ -832,6 +832,7 @@ pub const Writer = struct {
 pub const StreamingWriter = struct {
     file_hash: std.hash.XxHash64 = std.hash.XxHash64.init(0),
     cluster_projections: bool = false,
+    align_exact_arena: bool = false,
     alloc: Allocator,
     page: Writer,
     index: std.ArrayListUnmanaged(u8) = .empty,
@@ -872,10 +873,22 @@ pub const StreamingWriter = struct {
         const last_key = try self.alloc.dupe(u8, previous.key);
         errdefer self.alloc.free(last_key);
         self.page.cluster_projections = self.cluster_projections;
+        const aligned = std.mem.alignForward(usize, sink.len(), @alignOf(u64));
+        // Align the *start* of each large packed float32 arena. A 3072-byte
+        // stride starting at an arbitrary key boundary can straddle two 4 KiB
+        // pages for three of four rows. An aligned start cuts that to two.
+        // Pad after the keys, once per flush, never between vectors. Offset
+        // fixups, per-row checksums and the existing reader remain unchanged.
+        if (self.align_exact_arena and self.page.encoding == .float32 and
+            self.page.vector_data.items.len >= page_bytes / 4)
+        {
+            const start = try std.math.add(usize, aligned - header_size, self.page.data.items.len);
+            const padding = (0 -% start) & (4096 - 1);
+            try self.page.data.appendNTimes(self.alloc, 0, padding);
+        }
         const bytes = try self.page.build();
         defer self.alloc.free(bytes);
         const reader = try Reader.init(bytes);
-        const aligned = std.mem.alignForward(usize, sink.len(), @alignOf(u64));
         var zeros: [@alignOf(u64)]u8 = @splat(0);
         try self.emit(sink, zeros[0 .. aligned - sink.len()]);
         const bias = sink.len() - header_size;
@@ -928,6 +941,54 @@ pub const StreamingWriter = struct {
         return .{ .bytes = sink.len(), .admission_checksum = Crc32.hash(&identity), .exact_residuals = self.exact_residuals };
     }
 };
+
+test "vector block streaming exact arena alignment preserves scores and bounds padding" {
+    const Sink = struct {
+        bytes: std.ArrayListUnmanaged(u8) = .empty,
+        fn len(self: *@This()) usize {
+            return self.bytes.items.len;
+        }
+        fn appendSlice(self: *@This(), bytes: []const u8) !void {
+            try self.bytes.appendSlice(std.testing.allocator, bytes);
+        }
+    };
+    const alloc = std.testing.allocator;
+    const n = 1024;
+    var sizes: [2]usize = undefined;
+    var touches: [2]usize = @splat(0);
+    for (0..2) |variant| {
+        var sink: Sink = .{};
+        defer sink.bytes.deinit(alloc);
+        var writer = try StreamingWriter.init(alloc, &sink, 1, 0, 1, n, .float32);
+        defer writer.deinit();
+        writer.align_exact_arena = variant != 0;
+        var chunks: usize = 1;
+        for (0..n) |i| {
+            const row: [768]f32 = @splat(@floatFromInt(i + 1));
+            try writer.page.appendVector("same-key", i + 1, i + 1, &row);
+            const count = writer.count;
+            try writer.flushIfNeeded(&sink);
+            if (writer.count != count) chunks += 1;
+        }
+        try std.testing.expect(chunks > 1);
+        const finished = try writer.finish(&sink);
+        sizes[variant] = sink.len();
+        const reader = try Reader.init(sink.bytes.items);
+        try std.testing.expectEqual(n, reader.count);
+        try std.testing.expectEqual(finished.admission_checksum, reader.admissionChecksum());
+        for (0..n) |i| {
+            const row = (try reader.get("same-key", i + 1, i + 1)).vector;
+            const exact = row.vectorView() orelse return error.ExpectedFloat32;
+            try std.testing.expectEqual(768, exact.len);
+            for (exact) |value| try std.testing.expectEqual(@as(f32, @floatFromInt(i + 1)), value);
+            const off = @intFromPtr(row.bytes.ptr) - @intFromPtr(sink.bytes.items.ptr);
+            touches[variant] += 1 + (off + row.bytes.len - 1) / 4096 - off / 4096;
+        }
+        if (variant != 0) try std.testing.expect(sizes[1] <= sizes[0] + 4096 * chunks);
+    }
+    try std.testing.expect(touches[1] < touches[0]);
+    std.debug.print("packed arena bytes {d} -> {d}, logical 4K touches {d} -> {d}\n", .{ sizes[0], sizes[1], touches[0], touches[1] });
+}
 
 test "vector block streaming pages preserve exact values and global ordering" {
     const alloc = std.testing.allocator;

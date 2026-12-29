@@ -19218,7 +19218,7 @@ fn searchDenseInternalScoped(
         var route_costs = entry.index.denseRouteCostSnapshot();
         if (entry.index.resource_manager) |manager| {
             if (manager.io_aware_exact and entry.index.leann == null and !entry.leann_transient and entry.index.hasExternalVectorLoader())
-                @import("../../exact_io.zig").priceExternalMisses(&route_costs, effective_native_filter_candidate_count, hbc_effective_k);
+                @import("../../exact_io.zig").priceExternalMisses(&route_costs, effective_native_filter_candidate_count, hbc_effective_k, entry.dims);
         }
         const exact_has_residual = hbc_req.key_predicate != null or hbc_req.filter_prefix.len != 0;
         if (!exact_has_residual) route_costs.exact_residual_ns_per_candidate = 0;
@@ -19760,7 +19760,7 @@ test "dense search route does not assume thousands of cheap lookups after observ
     };
     const automatic = denseSearchRouteWithCosts(true, 6554, 65536, 768, 100, 68, 128, true, true, costs, false, 1000);
     try std.testing.expect(automatic.exact_native_filter);
-    @import("../../exact_io.zig").priceExternalMisses(&costs, 6554, 100);
+    @import("../../exact_io.zig").priceExternalMisses(&costs, 6554, 100, 768);
     const corrected = denseSearchRouteWithCosts(true, 6554, 65536, 768, 100, 68, 128, true, true, costs, false, 1000);
     try std.testing.expect(!corrected.exact_native_filter);
     try std.testing.expectEqual(automatic.estimated_hbc_work_ns, corrected.estimated_hbc_work_ns);
@@ -19814,7 +19814,7 @@ fn resolveDenseRouteCosts(
     const filter_prior_ns: u64 = 64;
     const quantized_prior_ns = @max(@as(u64, 32), dimensions / 8);
     const artifact_miss_prior_ns = if (external_vector_storage)
-        @max(@as(u64, 1_000), dimensions *| 8)
+        @import("../../exact_io.zig").externalPrior(dimensions)
     else
         @max(@as(u64, 64), dimensions / 2);
     const exact_distance_prior_ns = @max(@as(u64, 32), dimensions / 4);

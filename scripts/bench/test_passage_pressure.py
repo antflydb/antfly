@@ -25,6 +25,7 @@ import passage_pressure as bench
 class TestPressure(unittest.TestCase):
     def setUp(self):
         self.setup = {
+            "callers": 1,
             "schedule": "controlled",
             "route": "auto",
             "rows": 65536,
@@ -60,6 +61,7 @@ class TestPressure(unittest.TestCase):
         }
         emit(
             "config",
+            callers=1,
             rows=65536,
             active_rows=5120,
             schedule="controlled",
@@ -87,6 +89,7 @@ class TestPressure(unittest.TestCase):
                 io(phase, quarter)
             emit(
                 "pass",
+                waves=times,
                 phase=phase,
                 latency=times,
                 ordered="b" * 64,
@@ -142,6 +145,7 @@ class TestPressure(unittest.TestCase):
     def test_wrong_control(self):
         for key, value in [
             ("schedule", "live"),
+            ("callers", 8),
             ("limit_mib", 2048),
             ("guard_exact", True),
             ("io_aware", True),
@@ -206,6 +210,22 @@ class TestPressure(unittest.TestCase):
         data["locality"]["indexed"].update(cache_hits=1, hints_avoided=1, backwards=0)
         self.assertEqual([], bench.treatment_evidence(self.control, data))
 
+    def test_alignment_requires_fewer_pages_per_uncached_payload(self):
+        data = copy.deepcopy(self.control)
+        data["flags"], _ = bench.settings_for(["ALIGN_EXACT_ARENA"], False, False)
+        self.control["locality"]["indexed"] = {
+            "blocks": 100,
+            "cache_hits": 0,
+            "page_touches": 175,
+        }
+        local = data["locality"]["indexed"]
+        local.update(blocks=100, cache_hits=20, page_touches=140)
+        self.assertTrue(bench.treatment_evidence(self.control, data))
+        local["page_touches"] = 120
+        self.assertFalse(bench.treatment_evidence(self.control, data))
+        with self.assertRaises(ValueError):
+            bench.settings_for(["ALIGN_EXACT_ARENA", "EXACT_CACHE"], False, False)
+
     def test_float16_requires_both_projection_and_exact_completion(self):
         data = copy.deepcopy(self.control)
         data["flags"], env = bench.settings_for(["FLOAT16"], False, False)
@@ -220,10 +240,20 @@ class TestPressure(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.settings_for(["FLOAT16", "EXACT_CACHE"], False, False)
 
+    def test_complete_waves_and_setup_identity(self):
+        with self.assertRaises(ValueError):
+            bench.summary(self.records, {**self.setup, "callers": 8})
+        with self.assertRaises(ValueError):
+            bench.run(mock.Mock(callers=8, rows=65536, queries=40))
+        self.assertEqual(
+            self.control["waves"]["indexed"], self.control["phases"]["indexed"]
+        )
+
     def test_no_launch_without_verified_control(self):
         args = mock.Mock(
             rows=65536,
             queries=96,
+            callers=1,
             rate=300,
             limit_mib=1024,
             enable=["RETAIN_POSTING_PAGES"],

@@ -1055,6 +1055,7 @@ pub const Store = struct {
         sink.setCacheIntent(if (warmVectorWritePolicy("all")) .normal else cache_intent);
         var writer = try vector_block.StreamingWriter.init(self.alloc, &sink, generation, shard, shards, sequence, encoding);
         writer.cluster_projections = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PROJECTION_CLUSTERING");
+        writer.align_exact_arena = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_ALIGN_EXACT_ARENA");
         return .{ .store = self, .sink = sink, .writer = writer };
     }
 

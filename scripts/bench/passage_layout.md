@@ -789,7 +789,7 @@ Keep `--rows`, `--queries`, resource caps and scheduling identical.
 For example, after the controlled run above, run each arm separately.
 
 ```sh
-for arm in EXACT_LOCALITY EXACT_CACHE COORDINATE_EXACT FLOAT16
+for arm in EXACT_LOCALITY EXACT_CACHE COORDINATE_EXACT FLOAT16 ALIGN_EXACT_ARENA
 do
   python3 "$probe" "$binary" "zig-out/controlled-$arm.json" \
     --schedule controlled --rows 65536 --route hbc --limit-mib 896 \
@@ -807,9 +807,20 @@ done
   suppress a redundant hint. It cannot satisfy a read or authorize a hit.
   Sequential callers can miss this opportunity entirely. Use the eight
   caller test in `exact_io.zig` to exercise concurrent hint admission.
+  For a database comparison use `--callers 8 --queries 32` on both
+  the baseline and the treatment. Each quarter contains complete waves.
+  The driver records individual latencies and wave completion separately.
+  Concurrent callers start together, so the wave is a stress test and
+  does not reproduce the scheduled arrivals of the paper benchmark.
 * `FLOAT16` builds the existing bounded projection with exact residuals.
   Run it alone. Require both projection and completion reads, and the
   same ordered IDs and scores. Charge it for changed build and write costs.
+* `ALIGN_EXACT_ARENA` adds up to 4,095 bytes once per streaming flush
+  with at least 256 KiB of float32 payloads. Keys and payloads retain
+  their respective order. The existing directory stores the adjusted
+  absolute offsets. On a 4 KiB host compare page touches per uncached
+  block request and inspect actual device traffic independently. A lower
+  page count alone does not establish a latency or throughput win.
 
 Every arm enables identical read profiling. `locality` counts requested
 payloads after cache hits, including overlapping file pages and their
