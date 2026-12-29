@@ -106,6 +106,20 @@ const Work = struct {
     hbc_reranked_vectors: u64 = 0,
     hbc_rerank_metadata_lookup_ns: u64 = 0,
     hbc_rerank_artifact_read_ns: u64 = 0,
+    hbc_rerank_artifact_decode_ns: u64 = 0,
+    hbc_rerank_artifact_vectors_loaded: u64 = 0,
+    hbc_rerank_artifact_cache_hits: u64 = 0,
+    hbc_rerank_vector_block_hits: u64 = 0,
+    hbc_rerank_vector_block_misses: u64 = 0,
+    hbc_rerank_vector_block_fallbacks: u64 = 0,
+    hbc_rerank_vector_projection_reads: u64 = 0,
+    hbc_rerank_vector_projection_bytes: u64 = 0,
+    hbc_rerank_vector_residual_reads: u64 = 0,
+    hbc_rerank_vector_residual_bytes: u64 = 0,
+    hbc_rerank_read_mapped_requests: u64 = 0,
+    hbc_rerank_read_mapped_bytes: u64 = 0,
+    route_estimated_exact_work_ns: u64 = 0,
+    route_estimated_hbc_work_ns: u64 = 0,
     doc_key_resolve_ns: u64 = 0,
     load_projected_document_ns: u64 = 0,
 };
@@ -150,6 +164,8 @@ fn search(db: anytype, rows: usize, q: usize, work: ?*Work) !Result {
                 .leaves = profile.hbc_leaves_explored,
                 .exact = profile.exact_candidate_count,
                 .request_ns = profile.db_request_ns,
+                .estimated_exact_ns = profile.route_estimated_exact_work_ns,
+                .estimated_hbc_ns = profile.route_estimated_hbc_work_ns,
             });
             return error.ExpectedHbcTraversal;
         }
@@ -296,7 +312,8 @@ fn load(comptime DB: type, active: *DB, db: *DB, rows: usize, controlled: bool) 
     });
 }
 
-fn pass(db: anytype, rows: usize, answers: []Result, comptime phase: []const u8) !void {
+fn pass(db: anytype, manager: *Manager, rows: usize, answers: []Result, comptime phase: []const u8) !void {
+    _ = manager.exact_meter.take();
     var digest = std.crypto.hash.sha2.Sha256.init(.{});
     var times: [512]u64 = undefined;
     var work: Work = .{};
@@ -321,7 +338,7 @@ fn pass(db: anytype, rows: usize, answers: []Result, comptime phase: []const u8)
         }
     }
     const ordered = std.fmt.bytesToHex(digest.finalResult(), .lower);
-    emit("pass", .{ .phase = phase, .ordered = @as([]const u8, &ordered), .latency = try distribution(times[0..answers.len]), .work = work });
+    emit("pass", .{ .phase = phase, .ordered = @as([]const u8, &ordered), .latency = try distribution(times[0..answers.len]), .work = work, .locality = manager.exact_meter.take() });
 }
 
 // Compute exact cosine recall only after every timed phase. Generate each
@@ -406,7 +423,7 @@ pub fn run(comptime DB: type, path: []const u8, schedule: []const u8) !void {
         defer db.closeOwned();
         try configure(db, a);
         try load(DB, active, db, rows, controlled);
-        try pass(db, rows, answers, "indexed");
+        try pass(db, &manager, rows, answers, "indexed");
         const before = try Snapshot.sample();
         const t = now();
         try db.forceCompactTextIndexes();
@@ -414,7 +431,7 @@ pub fn run(comptime DB: type, path: []const u8, schedule: []const u8) !void {
         try db.sync(false);
         emit("maintenance", .{ .elapsed_us = (now() - t) / std.time.ns_per_us });
         try (try Snapshot.sample()).report(before, "maintenance", 0);
-        try pass(db, rows, answers, "settled");
+        try pass(db, &manager, rows, answers, "settled");
     }
     {
         var manager = Manager.init(.{});
@@ -432,8 +449,8 @@ pub fn run(comptime DB: type, path: []const u8, schedule: []const u8) !void {
         defer db.closeOwned();
         try db.waitForCurrentSyncLevel(.full_index);
         emit("reopen", .{ .elapsed_us = (now() - t) / std.time.ns_per_us });
-        try pass(db, rows, answers, "reopened");
-        try pass(db, rows, answers, "repeat");
+        try pass(db, &manager, rows, answers, "reopened");
+        try pass(db, &manager, rows, answers, "repeat");
         try std.testing.expectEqual(rows, try db.primaryDocCount(a));
     }
     try truth(rows, answers);

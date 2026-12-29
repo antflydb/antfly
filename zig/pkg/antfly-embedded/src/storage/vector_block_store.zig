@@ -36,6 +36,7 @@ const vector_wal = vectorindex.vector_block_wal;
 const vector_manifest = vectorindex.vector_block_manifest;
 const wal_view = @import("vector_wal_view.zig");
 const resource_manager_mod = @import("resource_manager.zig");
+const exact_io = @import("exact_io.zig");
 const internal_keys = @import("internal_keys.zig");
 const artifact_codec = @import("db/enrichment/artifact_codec.zig");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
@@ -4417,6 +4418,10 @@ pub const Opened = struct {
         if (comptime builtin.os.tag != .linux) return;
         var advice: ExactPayloadAdvice = .init();
         defer advice.flush();
+        var counts: exact_io.Counts = .{};
+        const manager = self.resource_manager;
+        const shared = if (manager) |m| m.coordinate_exact else false;
+        const now = if (shared) readWindowClock({}) else 0;
         for (requests) |*request| {
             if (request.located != .block or request.located.block.location.encoding != .float32) continue;
             const block = request.located.block;
@@ -4425,8 +4430,35 @@ pub const Opened = struct {
             const retained = owner.blocks[block.reader_index];
             if (retained.shared.payload != .mapped) continue;
             const mapping = retained.shared.payload.mapped.bytes;
+            if (@hasField(@TypeOf(request.*), "serving") and request.serving) {
+                if (shared) {
+                    const offset = block.location.vector_offset;
+                    const len = block.location.vector_len;
+                    const id = retained.shared.identity;
+                    if (manager.?.dense_exact_cache_enabled) {
+                        if (manager.?.dense_projection_pages.load(.acquire)) |cache| {
+                            if (cache.hasExact(id, offset, len)) {
+                                counts.hints_avoided += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    const range = exactReadAdviceRange(mapping.len, offset, len, advice.page_size) orelse continue;
+                    var page = range.start / advice.page_size;
+                    var fresh = false;
+                    while (page <= (range.end - 1) / advice.page_size) : (page += 1) {
+                        if (manager.?.exact_hints.claim(id, page, now)) fresh = true;
+                    }
+                    if (!fresh) {
+                        counts.hints_avoided += 1;
+                        continue;
+                    }
+                }
+                counts.hints += 1;
+            }
             advice.add(mapping, block.location.vector_offset, block.location.vector_len);
         }
+        if (manager) |m| if (m.dense_read_profile) m.exact_meter.add(counts);
     }
 
     /// Sort complete requests, including their destinations, by retained file
@@ -4456,6 +4488,41 @@ pub const Opened = struct {
         std.mem.sort(Request, requests, self, Order.lessThan);
     }
 
+    fn measureServingBatch(self: *const Opened, requests: []const ExactReadRequest) void {
+        var spans: [256]exact_io.Span = undefined;
+        var used: usize = 0;
+        var counts: exact_io.Counts = .{};
+        for (requests) |request| {
+            if (!request.serving) continue;
+            if (request.located == .wal) {
+                counts.wal += 1;
+                continue;
+            }
+            counts.blocks += 1;
+            if (request.cached) {
+                counts.cache_hits += 1;
+                continue;
+            }
+            const block = request.located.block;
+            const owner = block.owner orelse self;
+            // A failed read can be retried from primary storage. Never
+            // inspect an unvalidated reader index for the diagnostic.
+            if (request.err != null or block.reader_index >= owner.blocks.len) continue;
+            spans[used] = .{
+                .file = owner.blocks[block.reader_index].shared.identity,
+                .offset = block.location.vector_offset,
+                .len = block.location.vector_len,
+            };
+            used += 1;
+            if (used == spans.len) {
+                counts.measure(&spans, std.heap.pageSize());
+                used = 0;
+            }
+        }
+        counts.measure(spans[0..used], std.heap.pageSize());
+        self.resource_manager.?.exact_meter.add(counts);
+    }
+
     pub fn readExactIntoBatch(
         self: *const Opened,
         io: ?std.Io,
@@ -4466,6 +4533,7 @@ pub const Opened = struct {
         var stats: ReadBatchStats = .{};
         const profile_reads = if (self.resource_manager) |manager| manager.dense_read_profile else false;
         try runPositionalReadBatchProfiled(ExactReadRequest, self, io, requests, runExactRead, self.resource_manager, if (profile_reads) &stats.dispatch else null);
+        if (profile_reads) self.measureServingBatch(requests);
         for (requests) |request| switch (request.located) {
             .wal => {},
             .block => |block| {
