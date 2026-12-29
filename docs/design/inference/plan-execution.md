@@ -1370,6 +1370,65 @@ tools by their former commands:
 | `antfly inference quant-kernel-codegen ...` | `antfly-inference-dev quant-kernel-codegen ...` or `zig build quant-kernel-codegen -- ...` (architecture independent, in every dev build) |
 | `antfly inference bench-cuda ...` | `antfly-inference-dev bench-cuda ...` (architecture independent, in every dev build) |
 
+### Pruned-build crashes
+
+Pruned builds (`-Ddev-architectures=gpt`, `embedding_gemma2`, and
+`gpt,embedding_gemma2,diffusion_gemma`) crashed where full builds worked: a
+SIGTRAP with no message in Debug, and SIGBUS or SIGSEGV in ReleaseFast. The
+affected commands were `gpt generate` after the `rope_freqs` log line, EG2
+session creation (`getEmbeddingGemma2Config` returned null), and `gpt tower`.
+
+**Cause.** Zig 0.17 folds `value != .tag` to `false` when the union field
+for `.tag` is `noreturn`, which is what an excluded family's `ArchConfig`
+payload is. The correct result is `true`, and `value == .tag` folds
+correctly to `false`. A three-tag union holding `.x` returns `false` for
+`u != .y`. Every guard of the form
+`if (arch_config != .modern_bert) return ...;` was therefore skipped for
+every model, and the excluded payload read after it ran anyway: a trap in
+Debug, undefined behavior in ReleaseFast. The other code also took
+other families' branches on the EG2 session, for example returning
+`ArchitectureNotBuilt` from the modern_bert helpers. These were not
+pointer-read traps: a read behind `if (u == .tag)` is correct.
+
+**Fix.** All 59 `ArchConfig` comparisons now use
+`std.meta.activeTag(value) != .tag`. `tools/arch_config_audit.zig` parses
+`src/` with `std.zig.Ast` and fails on any `!=` against an `ArchType` tag
+literal unless the other side is a plain-enum field (`family`,
+`embedding_style`, `capability_profile`, ...). `zig build check` and
+`zig build dev-cli` run the audit. The dev CLI also prints a stack trace on
+SIGTRAP.
+
+`gpt generate` now takes the route `antfly inference generate` selects
+(`native_generate.GenerationRoute`: route selection, decoder-runtime prewarm,
+graph cache, compiled partition and KV pool plan). Before, it ran the eager
+default, whose Metal direct prefill frame found no bound decoder-runtime
+weight slots (`UnsupportedOperation`).
+
+Measured on stinkbug (Metal, M4 Max), single runs of ReleaseFast dev-cli builds with `-Dstrip=true`. Each pruned build is compared with a full build of the same tree. All rows are measured.
+
+| Case | Tree | Pruned build | Pruned result | Full result | Same output |
+| --- | --- | --- | --- | --- | --- |
+| `gpt generate` E2B GGUF `hello --max-tokens 8`, `ANTFLY_GPT_PLAIN_KV=1`, native | fix only | `gpt` | "Hello! How can I help you today" | same | yes |
+| same, Metal | fix only | `gpt` | `UnsupportedOperation` (eager route) | `UnsupportedOperation` | yes (no crash) |
+| same, native | fix + shared route | `gpt` | "Hello! How can I help you today" | same | yes |
+| same, Metal | fix + shared route | `gpt` | "Hello! How can I help you today", 171 tok/s decode, 868 MB peak | same, 171 tok/s, 869 MB | yes |
+| same without `ANTFLY_GPT_PLAIN_KV`, native and Metal | fix + shared route | `gpt` | same text | same text | yes |
+| `embedding_gemma2 embed --tokens 16`, eager and planned, native | eg2text + fix | `embedding_gemma2` | hash d7ab0123c4659748 | d7ab0123c4659748 | yes |
+| same, Metal | eg2text + fix | `embedding_gemma2` | hash 3fd37ba9fc2bd14d | 3fd37ba9fc2bd14d | yes |
+| `gpt tower` E2B mmproj, `hello.png`, Metal | gemmavision + fix | `gpt` | completes; budget 1120 planned 1233.9 ms | 1235.2 ms | completes (prints timings only) |
+| same | gemmavision + fix | `gpt,embedding_gemma2,diffusion_gemma` | completes; planned 1235.1 ms | 1235.2 ms | completes (prints timings only) |
+
+`zig build check -Dstrip=true` passes for all 17 single-family selections and
+for the full build. A bare `arch_config != .modern_bert`, inserted as a test,
+fails `check` with the audit's file:line report.
+
+Not done:
+
+- `gpt tower` prints only timings, so pruned and full tower outputs aren't
+  compared numerically.
+- Native `gpt generate` on E2B peaks at 6.9 GB in both builds, against 0.87
+  GB on Metal. This is a native-backend memory gap, not a pruning issue.
+
 ## Verification
 
 `zig build test-plan` in `zig/pkg/inference`, with `ANTFLY_TRANSNETV2_MODEL`,
