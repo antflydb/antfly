@@ -473,6 +473,10 @@ fn pass(db: anytype, manager: *Manager, rows: usize, answers: []Result, comptime
 // These diagnostics run after the recovery checks so neither forced exact
 // scans nor unfiltered requests can warm the timed filtered workload.
 fn subgroupSample(db: anytype, rows: usize) !void {
+    var probe = hbc.PassageRerankProbe{};
+    const saved = hbc.passage_rerank_probe;
+    hbc.passage_rerank_probe = &probe;
+    defer hbc.passage_rerank_probe = saved;
     var work = Work{};
     var digest = std.crypto.hash.sha2.Sha256.init(.{});
     var samples: [8]u64 = undefined;
@@ -486,7 +490,7 @@ fn subgroupSample(db: anytype, rows: usize) !void {
         digest.update(std.mem.asBytes(&answer.scores));
     }
     const digest_hex = std.fmt.bytesToHex(digest.finalResult(), .lower);
-    emit("unfiltered", .{ .work = work, .ordered = @as([]const u8, &digest_hex), .latency = try distribution(&samples), .device = try (try Snapshot.sample()).io.difference(start.io) });
+    emit("unfiltered", .{ .work = work, .refined = probe.refined, .ordered = @as([]const u8, &digest_hex), .latency = try distribution(&samples), .device = try (try Snapshot.sample()).io.difference(start.io) });
 }
 
 fn routingSweep(db: anytype, rows: usize) !void {

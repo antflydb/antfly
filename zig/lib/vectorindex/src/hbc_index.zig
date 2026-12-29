@@ -3947,6 +3947,7 @@ fn drainGlobalSubgroups(self: anytype, txn: anytype, scratch: anytype, req: sear
     const route_start = now();
     var total: u64 = 0;
     const certified = prune and if (comptime @hasDecl(childType(@TypeOf(self)), "nativeCertifiedSubgroupsEnabled")) self.nativeCertifiedSubgroupsEnabled() else false;
+    const certificate_scale = if (certified) @import("posting_subgroups.zig").View.queryScale(req.query) else null;
     var can_prune = prune and !certified;
     var compact_query: [@import("posting_subgroups.zig").max_dims]i8 = undefined;
     var compact_query_scale: ?f32 = null;
@@ -3963,7 +3964,11 @@ fn drainGlobalSubgroups(self: anytype, txn: anytype, scratch: anytype, req: sear
             const count = range.end - range.start;
             total += count;
             const id = leaf.first_group + group;
-            const score = if (!prune or certified) 0 else if (compact_query_scale != null and leaf.plan.compact != null) compact: {
+            // Rank potential witnesses by their worst possible source
+            // distance. A missing certificate cannot support a cutoff.
+            const score = if (certificate_scale) |scale|
+                -(leaf.plan.upperBoundScaled(group, req.query, scale) orelse 2)
+            else if (!prune or certified) 0 else if (compact_query_scale != null and leaf.plan.compact != null) compact: {
                 profile.subgroup_compact_groups_scored += 1;
                 break :compact leaf.plan.compact.?.score(group, compact_query[0..req.query.len], compact_query_scale.?);
             } else planner.dot(req.query, leaf.plan.centers[group * self.config.dims ..][0..self.config.dims]);
@@ -3972,25 +3977,17 @@ fn drainGlobalSubgroups(self: anytype, txn: anytype, scratch: anytype, req: sear
         }
     }
     const cancellation: ?quantizer_mod.CancellationToken = if (req.cancellation) |token| .{ .ptr = token.ptr, .is_cancelled_fn = token.is_cancelled_fn } else null;
+    const cancel: ?planner.weighted.Cancellation = if (req.cancellation) |token| .{ .ptr = token.ptr, .cancelled = token.is_cancelled_fn } else null;
     if (can_prune) {
-        _ = try planner.weighted.select(plan.entries[0..plan.group_count], plan.selected[0..plan.group_count], (total * 3 + 3) / 4, if (req.cancellation) |token| .{ .ptr = token.ptr, .cancelled = token.is_cancelled_fn } else null);
+        _ = try planner.weighted.select(plan.entries[0..plan.group_count], plan.selected[0..plan.group_count], (total * 3 + 3) / 4, cancel);
     }
+    // RaBitQ error intervals are statistical. They cannot certify the k
+    // witnesses needed to discard an entire subgroup before scoring.
+    const certified_upper = if (certificate_scale != null) try plan.witnessUpper(req.k, total, cancel) else null;
     profile.subgroup_routing_ns += elapsed(route_start);
     const scan_start = now();
-    var certified_upper: ?f32 = null;
-    const certificate_scale = if (certified) @import("posting_subgroups.zig").View.queryScale(req.query) else null;
-    for (plan.leaves[0..plan.leaf_count], 0..) |*leaf, leaf_index| {
+    for (plan.leaves[0..plan.leaf_count]) |*leaf| {
         try search_types.checkCancelled(req);
-        // A stale upper bound from k already-observed members remains safe.
-        // Refresh in bounded waves, not by sorting the candidate heap for
-        // every tiny group. This changes proof tightness, not search effort.
-        if (certified and (certified_upper == null or leaf_index % 64 == 0)) {
-            // A cold fused/global scan may never have allocated score scratch.
-            // Do not silently disable certification until a prior rerank happens
-            // to leave a sufficiently large buffer in the scratch pool.
-            try scratch.ensureScoreCapacity(self.alloc, results.items.items.len);
-            certified_upper = approxTopKUpperBound(results.items.items, req.k, scratch.distances);
-        }
         var ranges: [16]quantizer_mod.ScoreRange = undefined;
         var count: usize = 0;
         var selected_rows: usize = 0;
@@ -4022,7 +4019,15 @@ fn drainGlobalSubgroups(self: anytype, txn: anytype, scratch: anytype, req: sear
                 count += 1;
             }
         };
-        var sink = RangeCandidateScoreSink{ .base = .{ .results = results, .ids = leaf.ids } };
+        // The range sink sees physical row numbers, including gaps. Feed
+        // those same rows through ordinary extended-code refinement.
+        var ex_stack: ExRefine.Stack = .{};
+        var refine = try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &leaf.set, approx_query, leaf.leaf_id);
+        defer if (refine) |*r| {
+            profile.ex_refined_vectors += r.refined;
+            r.deinit();
+        };
+        var sink = RangeCandidateScoreSink{ .base = streamedLeafSink(results, leaf.ids, if (refine) |*r| r else null) };
         try self.quantizer.estimateDistancesInRangesTo(&leaf.set, approx_query, &scratch.estimate, cancellation, ranges[0..count], &sink);
         sink.base.flush();
         profile.subgroup_leaves_scored += @intFromBool(can_prune or certified);
@@ -4752,7 +4757,7 @@ fn scoreLeafMemberIds(
             var groups = native_subgroups.?;
             if (comptime @hasDecl(childType(@TypeOf(self)), "nativeCompactSubgroups"))
                 groups.compact = self.nativeCompactSubgroups(txn, groups);
-            if (scratch.global_subgroups.append(member_ids, native_quantized.?.rabit, groups)) {
+            if (scratch.global_subgroups.append(leaf_id, member_ids, native_quantized.?.rabit, groups)) {
                 profile.max_leaf_vectors_considered = @max(profile.max_leaf_vectors_considered, member_ids.len);
                 profile.subgroup_routing_ns += elapsed_fn_u64(start);
                 return;

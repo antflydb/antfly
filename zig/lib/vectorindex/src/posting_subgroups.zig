@@ -93,6 +93,17 @@ pub const View = struct {
 
     /// `scale` must be queryScale(query); callers can normalize once per query.
     pub fn lowerBoundScaled(self: View, group: usize, query: []const f32, scale: f64) ?f32 {
+        return self.capLowerBound(group, query, scale, false);
+    }
+
+    /// d(q,x) = 2 - d(-q,x) for nonzero cosine vectors. Keep the
+    /// subtraction in f64 to retain the outward margin of the lower bound.
+    pub fn upperBoundScaled(self: View, group: usize, query: []const f32, scale: f64) ?f64 {
+        const lower = self.capLowerBound(group, query, scale, true) orelse return null;
+        return 2 - @as(f64, lower);
+    }
+
+    fn capLowerBound(self: View, group: usize, query: []const f32, scale: f64, negate: bool) ?f32 {
         if (self.radii.len != self.ends.len or group >= self.ends.len or query.len != self.dims) return null;
         if (!std.math.isFinite(scale) or scale <= 0 or !std.math.isFinite(self.radii[group]) or self.radii[group] < 0) return null;
         const center = self.centers[group * self.dims ..][0..self.dims];
@@ -121,7 +132,7 @@ pub const View = struct {
         const radius = self.radii[group] + @abs(center_norm - 1);
         const slack = 8 * @as(f64, @floatFromInt(self.dims)) * std.math.floatEps(f32);
         if (radius >= 2) return @floatCast(-slack);
-        const cosine = std.math.clamp(dot * scale / center_norm, -1, 1);
+        const cosine = std.math.clamp((if (negate) -dot else dot) * scale / center_norm, -1, 1);
         const cap_cosine = 1 - radius * radius * 0.5;
         if (cosine >= cap_cosine) return @floatCast(-slack);
         const maximum_dot = cosine * cap_cosine + @sqrt(@max(0, (1 - cosine * cosine) * (1 - cap_cosine * cap_cosine)));
@@ -496,6 +507,7 @@ test "certified subgroup spherical bounds cover SIMD tails high dimensions and s
             for (query) |*q| q.* = (random.random().float(f32) - 0.5) * (if (trial % 2 == 0) @as(f32, 0.01) else 99);
             for (0..4) |group| {
                 const bound = plan.view.lowerBound(group, query).?;
+                const upper = plan.view.upperBoundScaled(group, query, View.queryScale(query).?).?;
                 const r = plan.view.range(group);
                 for (plan.view.rows[r.start..r.end]) |row| {
                     var norm: f64 = 0;
@@ -507,6 +519,7 @@ test "certified subgroup spherical bounds cover SIMD tails high dimensions and s
                     }
                     const exact = 1 - dot * View.queryScale(query).? / @sqrt(norm);
                     try std.testing.expect(@as(f64, bound) <= exact);
+                    try std.testing.expect(exact <= upper);
                 }
             }
         }

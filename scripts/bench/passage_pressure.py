@@ -400,6 +400,10 @@ def treatment_evidence(control, data):
             or not broad["work"]["hbc_traversal_bound_resolutions"]
         ):
             missing.append("certificates_bypassed")
+        if not broad.get("refined") or not control["study"]["unfiltered"].get(
+            "refined"
+        ):
+            missing.append("missing_four_bit_refinement")
         if broad["ordered"] != control["study"]["unfiltered"]["ordered"]:
             missing.append("unfiltered_order_changed")
     if "ANTFLY_EXPERIMENT_ALIGN_EXACT_ARENA" in flags:
