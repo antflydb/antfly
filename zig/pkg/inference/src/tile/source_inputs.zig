@@ -27,6 +27,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/block_scaled_weight_decode.zig",
     "../../lib/tile/src/boundary_operators.zig",
     "../../lib/tile/src/causal_conv.zig",
+    "../../lib/tile/src/causal_relative_gqa_training.zig",
     "../../lib/tile/src/cluster_screened_argmax.zig",
     "../../lib/tile/src/conformance.zig",
     "../../lib/tile/src/cpu.zig",
