@@ -143,6 +143,7 @@ fn takeEscape(state: *State, planner: *layout.Planner, len: usize) ?u64 {
     }
     planner.skipEscaped();
     escape.live = true;
+    noteEscapeEvent("take", planner.key, index, escape.buffer.ptr);
     return escape.buffer.ptr;
 }
 
@@ -155,11 +156,26 @@ fn noteEscapeMiss(key: u64, index: usize, len: usize, why: []const u8, count: us
     std.log.info("cuda plan arena: forward {x} escaped slot {d} ({d} bytes): {s} ({d} escapes kept)", .{ key, index, len, why, count });
 }
 
+/// Under `ANTFLY_INFERENCE_PLAN_ESCAPE_TRACE=1`, each escape taken and
+/// released (the first 400).
+var escape_events_logged: u16 = 0;
+fn noteEscapeEvent(what: []const u8, key: u64, index: usize, address: u64) void {
+    // The first two escaped slots of each forward tell the story.
+    if (index > 8 and index != std.math.maxInt(usize)) return;
+    if (escape_events_logged >= 3000 or !platform.env.getenvBool("ANTFLY_INFERENCE_PLAN_ESCAPE_TRACE")) return;
+    escape_events_logged += 1;
+    std.log.info("cuda plan arena escape: {s} forward {x} slot {d} at {x}", .{ what, key, index, address });
+}
+
 fn releaseEscape(state: *State, address: u64) bool {
     const at = state.escape_addresses.get(address) orelse return false;
     const escape = &state.escapes[at];
-    if (!escape.live) return false;
+    if (!escape.live) {
+        noteEscapeEvent("release of an idle escape", escape.key, escape.index, address);
+        return false;
+    }
     escape.live = false;
+    noteEscapeEvent("release", escape.key, escape.index, address);
     return true;
 }
 
@@ -248,6 +264,7 @@ pub fn beginForward(ctx: *anyopaque, key: u64) bool {
     }
     const planner = &state.planner.?;
     planner.begin(key, Owner{ .self = self });
+    noteEscapeEvent(if (planner.recording()) "forward begins recording" else if (planner.idle()) "forward begins unplanned" else "forward begins replaying", key, std.math.maxInt(usize), 0);
     if (planner.idle() and planner.hasLayout(key)) noteIdle(planner, key);
     if (planner.recording()) dropIdleArenaForRecording(self);
     return !planner.recording();
@@ -288,6 +305,7 @@ pub fn endForward(ctx: *anyopaque, keep: bool) void {
     const planner = if (state.planner) |*planner| planner else return;
     const key = planner.key;
     const recorded = planner.recording();
+    noteEscapeEvent(if (keep) "forward ends" else "forward ends, failed", key, std.math.maxInt(usize), 0);
     planner.end(keep);
     if (recorded and keep) provideEscapes(compute(ctx), key);
     if (planner.first_divergence) |parted| {
