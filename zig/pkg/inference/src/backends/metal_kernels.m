@@ -2051,6 +2051,7 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> dual_rms_residual_simd4_pipeline;
     id<MTLComputePipelineState> head_rms_rope_split_f32_sg32_pipeline;
     id<MTLComputePipelineState> qkv_head_rms_rope_f32_sg32_pipeline;
+    id<MTLComputePipelineState> rms_norm_add_device_scale_simd4_pipeline;
     id<MTLComputePipelineState> head_rms_rope_hd128_sg_pipeline;
     ANTFLY_METAL_PIPELINE_GROUP_3(ANTFLY_METAL_DECLARE_PIPELINE)
     id<MTLBuffer> attention_split_partials_buffer;
@@ -14740,7 +14741,9 @@ static NSString *antfly_metal_shader_source(void) {
            "kernel void antfly_apply_rms_norm_add_scale_rows(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *residual [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_row_norm_scale_params &p [[buffer(4)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]], uint tpg [[threads_per_threadgroup]]) {\n"
            "    if (row >= p.rows) return; antfly_rms_norm_tree<true, true>(input, weight, residual, output, shmem, row * p.hidden_size, p.hidden_size, p.eps, p.scale, tid, tpg);\n"
            "}\n"
-           "kernel void antfly_apply_rms_norm_add_scale_simd4(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *residual [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_row_norm_scale_params &p [[buffer(4)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
+           "// One row of (residual + rms_norm(input) * weight) * scale; the scale is\n"
+           "// a launch constant or, for a scale the device holds, read from a buffer.\n"
+           "inline void antfly_rms_norm_add_scale_simd4_row(device const float *input, device const float *weight, device const float *residual, device float *output, constant antfly_metal_apply_row_norm_scale_params &p, float scale, threadgroup float *shmem, uint tid, uint tpg, uint simd_group, uint simd_lane, uint row) {\n"
            "    if (row >= p.rows || p.hidden_size == 0u || (p.hidden_size & 3u) != 0u) return;\n"
            "    uint base = row * p.hidden_size;\n"
            "    uint vectors = p.hidden_size >> 2u;\n"
@@ -14759,9 +14762,15 @@ static NSString *antfly_metal_shader_source(void) {
            "        float4 normalized = float4(rounded[i], rounded[i + 1u], rounded[i + 2u], rounded[i + 3u]);\n"
            "        float4 r = float4(residual[i], residual[i + 1u], residual[i + 2u], residual[i + 3u]);\n"
            "        float4 y = normalized + r;\n"
-           "        if (p.scale != 1.0f) y *= p.scale;\n"
+           "        if (scale != 1.0f) y *= scale;\n"
            "        output[i] = y.x; output[i + 1u] = y.y; output[i + 2u] = y.z; output[i + 3u] = y.w;\n"
            "    }\n"
+           "}\n"
+           "kernel void antfly_apply_rms_norm_add_scale_simd4(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *residual [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_row_norm_scale_params &p [[buffer(4)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_rms_norm_add_scale_simd4_row(input, weight, residual, output, p, p.scale, shmem, tid, tpg, simd_group, simd_lane, row);\n"
+           "}\n"
+           "kernel void antfly_apply_rms_norm_add_device_scale_simd4(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *residual [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_row_norm_scale_params &p [[buffer(4)]], device const float *scale [[buffer(5)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_rms_norm_add_scale_simd4_row(input, weight, residual, output, p, scale[0], shmem, tid, tpg, simd_group, simd_lane, row);\n"
            "}\n"
            // tile-codegen:end rms_norm.4 family
            // tile-codegen:begin rms_norm.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
@@ -44365,6 +44374,7 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
             runtime->q6_screen.trace = runtime->q6_screen.trace_print;
             runtime->head_rms_rope_split_f32_sg32_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_head_rms_rope_split_f32_sg32");
             runtime->qkv_head_rms_rope_f32_sg32_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_qkv_head_rms_rope_f32_sg32");
+            runtime->rms_norm_add_device_scale_simd4_pipeline = antfly_metal_make_pipeline(device, library, @"antfly_apply_rms_norm_add_device_scale_simd4");
             if (runtime->head_rms_rope_split_f32_sg32_pipeline.threadExecutionWidth != 32 ||
                 runtime->head_rms_rope_split_f32_sg32_pipeline.maxTotalThreadsPerThreadgroup < 128)
                 runtime->head_rms_rope_split_f32_sg32_pipeline = nil;
@@ -45164,6 +45174,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->dual_rms_residual_simd4_pipeline = nil;
     runtime->head_rms_rope_split_f32_sg32_pipeline = nil;
     runtime->qkv_head_rms_rope_f32_sg32_pipeline = nil;
+    runtime->rms_norm_add_device_scale_simd4_pipeline = nil;
     runtime->prefill_split_heads_f16_pages = nil;
     runtime->qkv_heads_f16_pages = nil;
     runtime->qkv_heads_f16_pages_attempted = false;
@@ -75568,6 +75579,68 @@ int antfly_metal_decode_runtime_apply_rms_norm_add_scale_device(
                 -12);
         if (rc != 0) return rc;
         return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -13);
+    }
+}
+
+// One row of (residual + rms_norm(input) * w) * scale[0], the scale read on
+// the device (a layer's output scale weight), in the same row kernel the
+// launch-constant scale takes, so it matches a norm-add followed by the
+// scale bit for bit. 1 declines where the single-row kernel would not run.
+int antfly_metal_decode_runtime_apply_rms_norm_add_tensor_scale_device(
+    antfly_metal_decode_runtime *runtime,
+    void *input_handle,
+    size_t input_offset,
+    size_t norm_slot,
+    void *residual_handle,
+    size_t residual_offset,
+    size_t hidden_size,
+    float eps,
+    void *scale_handle,
+    size_t scale_offset,
+    void *output_handle,
+    size_t output_offset
+) {
+    if (runtime == NULL || input_handle == NULL || residual_handle == NULL || scale_handle == NULL || output_handle == NULL) return -1;
+    if (hidden_size == 0 || hidden_size > UINT32_MAX || norm_slot >= ANTFLY_METAL_RMS_NORM_SLOT_CAPACITY) return -2;
+    if (antfly_metal_rms_norm_slot_prepared(runtime, norm_slot) == 0 || runtime->rms_norm_hidden_sizes[norm_slot] != hidden_size) return 1;
+    if (runtime->rms_norm_add_device_scale_simd4_pipeline == nil || runtime->rms_norm_add_scale_simd4_pipeline == nil ||
+        !antfly_metal_decode_norm_simd_reduce(runtime, hidden_size) ||
+        !antfly_metal_a4b_simd4_rms_norm_rows_preferred(runtime, 1u, hidden_size)) return 1;
+    @autoreleasepool {
+        id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
+        id<MTLBuffer> residual_buffer = (__bridge id<MTLBuffer>)residual_handle;
+        id<MTLBuffer> scale_buffer = (__bridge id<MTLBuffer>)scale_handle;
+        id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
+        id<MTLBuffer> weight_buffer = runtime->rms_norm_weight_buffers[norm_slot];
+        const size_t bytes = hidden_size * sizeof(float);
+        if (!antfly_metal_buffer_range_valid(input_buffer, input_offset, bytes) ||
+            !antfly_metal_buffer_range_valid(residual_buffer, residual_offset, bytes) ||
+            !antfly_metal_buffer_range_valid(scale_buffer, scale_offset, sizeof(float)) ||
+            !antfly_metal_buffer_range_valid(output_buffer, output_offset, bytes)) return -3;
+        bool frame_owned = true;
+        id<MTLCommandBuffer> command_buffer = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
+        if (command_buffer == nil) return -4;
+        antfly_metal_planned_encoder_range accesses[5];
+        if (antfly_metal_planned_range_make(input_buffer, input_offset, bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -5) != 0 ||
+            antfly_metal_planned_range_make(weight_buffer, 0, bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -5) != 0 ||
+            antfly_metal_planned_range_make(residual_buffer, residual_offset, bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[2], -5) != 0 ||
+            antfly_metal_planned_range_make(scale_buffer, scale_offset, sizeof(float), ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[3], -5) != 0 ||
+            antfly_metal_planned_range_make(output_buffer, output_offset, bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[4], -5) != 0 ||
+            antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 5, -5) != 0) return -5;
+        id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
+        const BOOL planned_encoder = (encoder != nil);
+        if (!planned_encoder) {
+            encoder = antfly_metal_tracked_compute_command_encoder_for(command_buffer, ANTFLY_METAL_COMPUTE_SOURCE_RMS_NORM);
+            if (encoder == nil) return -6;
+        }
+        antfly_metal_apply_row_norm_scale_params params = { .rows = 1u, .hidden_size = (uint32_t)hidden_size, .eps = eps, .scale = 1.0f };
+        antfly_metal_set_compute_pipeline(encoder, runtime->rms_norm_add_device_scale_simd4_pipeline);
+        antfly_metal_bind_four_buffers(encoder, input_buffer, input_offset, weight_buffer, 0, residual_buffer, residual_offset, output_buffer, output_offset, &params, sizeof(params));
+        [encoder setBuffer:scale_buffer offset:scale_offset atIndex:5];
+        [encoder setThreadgroupMemoryLength:32u * sizeof(float) atIndex:0];
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(ANTFLY_ROW_RMS_SIMD_THREADS(1u, hidden_size), 1, 1));
+        if (!planned_encoder) [encoder endEncoding];
+        return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -7);
     }
 }
 

@@ -24852,6 +24852,22 @@ pub extern fn antfly_metal_decode_runtime_layer_norm_backward_f32(
 ) c_int;
 pub extern fn antfly_metal_rms_residual_available(runtime: ?*RawMetalDecodeRuntime, rows: usize) bool;
 pub extern fn antfly_metal_rms_residual_buffers(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, weight: ?*anyopaque, weight_offset: usize, residual: ?*anyopaque, residual_offset: usize, rows: usize, dim: usize, eps: f32, output: ?*anyopaque, output_offset: usize) c_int;
+/// One row of `(residual + rms_norm(input) * w) * scale[0]` with the scale
+/// on the device; 1 declines.
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm_add_tensor_scale_device(
+    runtime: ?*RawMetalDecodeRuntime,
+    input_handle: ?*anyopaque,
+    input_offset: usize,
+    norm_slot: usize,
+    residual_handle: ?*anyopaque,
+    residual_offset: usize,
+    hidden_size: usize,
+    eps: f32,
+    scale_handle: ?*anyopaque,
+    scale_offset: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_rms_norm_add_scale_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,

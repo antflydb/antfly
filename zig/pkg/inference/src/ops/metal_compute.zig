@@ -25759,12 +25759,51 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         eps: f32,
     ) anyerror!?CT {
         const buf = toBuf(scalar);
+        if (denseDeviceF32(scalar)) |scale| {
+            if (scale.elemCount() != 1) return null;
+            return rmsNormAddDeviceScaledTensor(ctx, input, weight, residual, scale, dim, eps);
+        }
         if (buf.metal_tensor != null or buf.mutable_state or buf.lazy_entry != null or buf.lazy_multiply != null or
             buf.integer_storage or hasHostView(buf) or bufHasAnyQuantizedStorage(buf) or buf.native_dense_bytes != null or
             buf.data.len != 1) return null;
         const value = buf.data[0];
         if (!std.math.isFinite(value)) return null;
         return rmsNormAddScaledTensor(ctx, input, weight, residual, dim, eps, value);
+    }
+
+    /// One row, the scale a one-element device tensor read by the kernel.
+    fn rmsNormAddDeviceScaledTensor(ctx: *anyopaque, input: CT, weight: CT, residual: CT, scale: MetalTensor, dim: usize, eps: f32) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (!self.frame_parallel_row_kernels and !residentExpertsFeatureEnabled(self, "rms_norm_add_fusion")) return null;
+        if (dim == 0 or disableRuntimeElementwise()) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (bufHasAnyQuantizedStorage(toBuf(weight)) or bufElemCount(toBuf(weight)) != dim) return null;
+        const x = denseDeviceF32(input) orelse return null;
+        const r = denseDeviceF32(residual) orelse return null;
+        if (x.elemCount() != dim or r.elemCount() != dim) return null;
+        const slot = (try self.ensureDynamicRmsNormSlot(weight, dim)) orelse return null;
+        const shape = [_]i32{ 1, std.math.cast(i32, dim) orelse return null };
+        var output = try MetalTensor.deviceAllocate(runtime, dim * @sizeOf(f32), .private, &shape);
+        const rc = metal_runtime.antfly_metal_decode_runtime_apply_rms_norm_add_tensor_scale_device(
+            runtime,
+            x.deviceHandle(),
+            x.deviceByteOffset(),
+            slot,
+            r.deviceHandle(),
+            r.deviceByteOffset(),
+            dim,
+            eps,
+            scale.deviceHandle(),
+            scale.deviceByteOffset(),
+            output.deviceHandle(),
+            output.deviceByteOffset(),
+        );
+        if (rc != 0) {
+            self.retireTemporaryWorkspaceValue(&output);
+            if (rc == 1) return null;
+            return error.MetalRuntimeUnavailable;
+        }
+        return try self.ctFromOwnedMetalTensor(output);
     }
 
     fn rmsNormAddScaledTensor(
@@ -66600,7 +66639,7 @@ test "metal_compute: grouped attention over token-major key segments agrees with
     }
 }
 
-test "metal_compute: fused Q/K/V head norms match the split head norms and the norm-add output scale matches norm-add then scale" {
+test "metal_compute: fused Q/K/V head norms match the split head norms and the norm-add output scale (host or device) matches norm-add then scale" {
     if (!build_options.enable_metal or !metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const heads = 8;
@@ -66719,9 +66758,14 @@ test "metal_compute: fused Q/K/V head norms match the split head norms and the n
     defer cb.free(plain);
     const then_scaled = try cb.multiply(plain, scale_device);
     defer cb.free(then_scaled);
+    const device_scaled = (try cb.rmsNormAddOutputScaleTensor(x, w, r, scale_device, hidden, eps)) orelse return error.SkipZigTest;
+    defer cb.free(device_scaled);
     const got = try cb.toFloat32(scaled, allocator);
     defer allocator.free(got);
+    const got_device = try cb.toFloat32(device_scaled, allocator);
+    defer allocator.free(got_device);
     const want = try cb.toFloat32(then_scaled, allocator);
     defer allocator.free(want);
     try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)));
+    try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got_device)));
 }
