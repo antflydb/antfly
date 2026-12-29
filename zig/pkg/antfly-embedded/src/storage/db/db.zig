@@ -202475,6 +202475,55 @@ fn checkReadonlySearchVisibility(pending: change_journal_mod.TargetHint, stale: 
     try std.testing.expectEqual(sequence, try reader.waitForCurrentIndexTargets(&.{current}, deadline));
 }
 
+test "db text search filters by a list of numeric range values in one column scan" {
+    const a = std.testing.allocator;
+    const query_filters = @import("../../search/query.zig");
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{});
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"body":{"type":"string","x-antfly-field":{"type":"text"}},"group":{"type":"integer","x-antfly-field":{"type":"numeric","sortable":true}}}}}}}
+    );
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var writes: [200]types.BatchWrite = undefined;
+    for (&writes, 0..) |*write, i| write.* = .{
+        .key = try std.fmt.allocPrint(scratch, "doc:{d:0>3}", .{i}),
+        .value = try std.fmt.allocPrint(scratch, "{{\"body\":\"harbor\",\"group\":{d}}}", .{i % 50}),
+    };
+    try db.batch(.{ .writes = &writes, .sync_level = .full_index });
+
+    // Unordered, with a duplicate and a value no document has.
+    const groups = [_]u32{ 41, 3, 17, 3, 8, 99, 22, 30, 12, 26 };
+    var filter: std.ArrayList(u8) = .empty;
+    for (groups, 0..) |group, i| try filter.print(scratch,
+        \\{s}{{"numeric_range":{{"field":"group","min":{d},"max":{d},"inclusive_max":true}}}}
+    , .{ if (i == 0) "{\"disjuncts\":[" else ",", group, group });
+    try filter.appendSlice(scratch, "]}");
+
+    var scans: usize = 0;
+    query_filters.test_range_scans = &scans;
+    defer query_filters.test_range_scans = null;
+    var result = try db.search(a, .{
+        .index_name = "ft",
+        .limit = 200,
+        .include_stored = false,
+        .full_text = .{ .match = .{ .field = "body", .text = "harbor" } },
+        .filter_query_json = filter.items,
+    });
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), scans);
+    try std.testing.expectEqual(@as(usize, 32), result.hits.len);
+    for (result.hits) |hit| {
+        const group = try std.fmt.parseInt(u32, hit.id["doc:".len..], 10) % 50;
+        try std.testing.expect(std.mem.indexOfScalar(u32, &groups, group) != null);
+    }
+}
+
 test "optional numeric range freshness follows the selected text replay frontier" {
     const a = std.testing.allocator;
     var directory = try TestDirectory.init("range-projection-frontier");
