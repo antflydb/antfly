@@ -19,10 +19,11 @@ import io
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from attribute_json_wire import attribute
-from measure_json_wire import check_budget
+from measure_json_wire import check_budget, paired_samples, timings
 
 
 def result(size=100, peak=100, calls=10, ns=100):
@@ -52,6 +53,38 @@ class MeasurementTests(unittest.TestCase):
         with contextlib.redirect_stderr(output):
             self.assertEqual([], check_budget("fast", "server", variants))
         self.assertEqual(3, output.getvalue().count("::warning::"))
+
+    def test_interleaved_samples_and_ranges(self):
+        with patch(
+            "measure_json_wire.run", side_effect=["X 1 0", "X 2 0", "X 4 0", "X 3 0"]
+        ) as execute:
+            a, b = paired_samples(("old", "new"), 2)
+        self.assertEqual(
+            [c.args[0] for c in execute.call_args_list], ["old", "new", "new", "old"]
+        )
+        self.assertEqual(
+            timings(a), {"samples_ns": {"X": [1, 3]}, "ns_per_op": {"X": 2}}
+        )
+        self.assertEqual(b, {"X": [2, 4]})
+        with (
+            patch("measure_json_wire.run", side_effect=["X 1 0", "Y 2 0"]),
+            self.assertRaises(RuntimeError),
+        ):
+            paired_samples(("old", "new"), 1)
+
+    def test_previous_latency_and_escape_targets(self):
+        variants = {
+            "standard": result(),
+            "descriptor": result(90, ns=106),
+            "previous": result(91),
+        }
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            self.assertEqual([], check_budget("fast", "server", variants))
+            for v in variants.values():
+                v["ns_per_op"] = {"Escapes": v["ns_per_op"]["Query"]}
+            self.assertEqual([], check_budget("debug", "populated", variants))
+        self.assertEqual(2, output.getvalue().count("::warning::"))
 
     def test_text_ranges_exclude_data_and_final_symbol(self):
         labels = [

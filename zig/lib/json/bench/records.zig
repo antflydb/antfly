@@ -129,6 +129,11 @@ fn endpoint(comptime Root: type, comptime name: []const u8, comptime tag: ?[]con
         fn run(a: Allocator, input: []const u8) !void {
             const expected = try std.json.parseFromSliceLeaky(T, a, input, opts);
             const before = try std.json.Stringify.valueAlloc(a, expected, .{});
+            if (@typeInfo(T) == .@"struct" and @hasDecl(T, "openApiFieldMetadata")) {
+                const tree = try std.json.parseFromSliceLeaky(std.json.Value, a, input, opts);
+                const converted = try std.json.parseFromValueLeaky(T, a, tree, opts);
+                try std.testing.expectEqualStrings(before, try std.json.Stringify.valueAlloc(a, converted, .{}));
+            }
             if (sample == .server) {
                 const result = try @field(@import("server").server, name)(a, input);
                 defer result.deinit();
@@ -204,6 +209,10 @@ pub fn main() !void {
             makeCase(client.BatchRequest, data.batch),
             makeCase(client.InferenceServerConfig, data.inference),
             makeCase(client.ChatGPTOutcome, data.escapes),
+            makeCase(client.ChatGPTOutcome, data.escaped_strings),
+            makeCase(struct { id: u64 = 0 }, data.unknown_fields),
+            makeCase(client.QueryRequest, "{}"),
+            makeCase(struct { values: []const f64 }, data.numbers),
         };
         return data.run(&populated, reader == .check, nowNs);
     }

@@ -45,13 +45,14 @@ pub fn build(b: *std.Build) void {
         opts.addOption(bool, "responses", b.option(bool, "responses", "Use the small client response corpus") orelse false);
         const sample = b.option(Sample, "sample", "Generated API corpus") orelse .flat;
         opts.addOption(Sample, "sample", sample);
-        const probe = b.createModule(.{ .root_source_file = b.path("lib/json/src/wire_probe.zig") });
+        const source = b.path(b.option([]const u8, "reader-source", "Reference reader and generated modules") orelse ".");
+        const probe = b.createModule(.{ .root_source_file = source.path(b, "lib/json/src/wire_probe.zig") });
         const httpx = b.createModule(.{ .root_source_file = b.path("lib/httpx/src/httpx.zig") });
         root.addImport("httpx", httpx);
         const api = @import("build_support/openapi.zig").createCommittedModules(b, .{
-            .root = b.path("pkg/antfly-embedded/src/openapi/generated"),
-            .client_root = b.path("pkg/antfly-client/src/openapi/generated"),
-            .server_root = b.path("pkg/antfly-server-api/src/openapi/generated"),
+            .root = source.path(b, "pkg/antfly-embedded/src/openapi/generated"),
+            .client_root = source.path(b, "pkg/antfly-client/src/openapi/generated"),
+            .server_root = source.path(b, "pkg/antfly-server-api/src/openapi/generated"),
             .target = b.graph.host,
             .optimize = optimize,
             .httpx = httpx,

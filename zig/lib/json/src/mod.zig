@@ -1084,3 +1084,50 @@ test "record decoder frees partial collections and reused scanner stack on alloc
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
+
+test "vector decimals agree bit for bit with standard float parsing" {
+    const input =
+        \\{"values":[-0,0.0,-0.00000,1.000001,-12.31,0.1234567,9999999,16777217,1e-20,-0.00000000001,"0.25"],"fixed":[-0.0625,1.4e-10]}
+    ;
+    inline for (.{ f32, f64 }) |F| {
+        const T = struct { values: []const F, fixed: [2]F };
+        const a = std.testing.allocator;
+        const expected = try std.json.parseFromSlice(T, a, input, .{});
+        defer expected.deinit();
+        const actual = try openApi.parseFromSlice(T, a, input, .{});
+        defer actual.deinit();
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected.value.values), std.mem.sliceAsBytes(actual.value.values));
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&expected.value.fixed), std.mem.asBytes(&actual.value.fixed));
+        try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(T, a, "{\"values\":[0.000001]}", .{ .max_value_len = 6 }));
+        for ([_][]const u8{ "01", "1.", "1e", "--1", ".1", "1.2.3" }) |number| {
+            const raw = try std.fmt.allocPrint(a, "{{\"values\":[{s}],\"fixed\":[1,2]}}", .{number});
+            defer a.free(raw);
+            if (openApi.parseFromSlice(T, a, raw, .{})) |parsed| {
+                parsed.deinit();
+                return error.ExpectedInvalidNumber;
+            } else |_| {}
+        }
+    }
+}
+
+test "unindexed ignored strings validate escapes and spill past the local stack" {
+    const T = struct { id: u32 = 3, name: ?[]const u8 = null };
+    const a = std.testing.allocator;
+    const opts: ParseOptions = .{ .ignore_unknown_fields = true };
+    const nested = "{\"ignore\":" ++ @as([140]u8, @splat('[')) ++ "\"\\uD83D\\uDE80\"" ++ @as([140]u8, @splat(']')) ++ ",\"\\u0069d\":7}";
+    const result = try openApi.parseFromSlice(T, a, nested, opts);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(u32, 7), result.value.id);
+    try std.testing.expectEqual(null, result.value.name);
+    for ([_][]const u8{
+        \\{"ignored":[{"\uD800":0}]}
+        ,
+        \\{"ignored":["\uDC00"]}
+        ,
+        \\{"ignored":"\x"}
+        ,
+        \\{"ignored":"\u000Z"}
+        ,
+        "{\"ignored\":\"\n\"}",
+    }) |raw| try std.testing.expectError(error.SyntaxError, openApi.parseFromSlice(T, a, raw, opts));
+}

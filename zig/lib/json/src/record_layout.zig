@@ -66,6 +66,7 @@ pub const Layout = struct {
     fields: []const Field,
     slots: []const u8,
     required: u64,
+    defaults: u64,
     size: usize,
     // Let Zig establish the optional payload address and tag for each type.
     set_optional: *const fn ([*]u8, bool) ?[*]u8,
@@ -184,7 +185,7 @@ pub fn get(comptime T: type) *const Layout {
         }
         const table = slots;
         const values = fields;
-        const result = Layout{ .fields = &values, .slots = &table, .required = required, .size = @sizeOf(T), .set_optional = struct {
+        const result = Layout{ .fields = &values, .slots = &table, .required = required, .defaults = std.math.maxInt(u64) >> @intCast(64 - n) & ~required, .size = @sizeOf(T), .set_optional = struct {
             fn set(address: [*]u8, present: bool) ?[*]u8 {
                 const ptr: *?T = @ptrCast(@alignCast(address));
                 if (!present) {

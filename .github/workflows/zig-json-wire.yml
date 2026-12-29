@@ -15,12 +15,16 @@ on:
       - 'zig/lib/json/src/wire_probe.zig'
       - 'zig/lib/openapi/src/codegen_types.zig'
       - 'zig/lib/openapi/src/object_writer.zig.txt'
+      - 'zig/lib/openapi/src/object_value_reader.zig.txt'
       - 'zig/tools/measure_json_wire.py'
   workflow_dispatch:
     inputs:
       baseline:
         description: Git commit for the reference generated writers
         required: true
+      previous:
+        description: Compatible shared reader revision for paired timing
+        required: false
 
 permissions:
   contents: read
@@ -33,7 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '2' }}
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '8' }}
       - uses: ./.github/actions/load-toolchain-policy
         id: toolchain
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
@@ -49,10 +53,25 @@ jobs:
           echo "$zig_path/bin" >> "$GITHUB_PATH"
       - name: Measure isolated JSON units
         env:
+          PREVIOUS: ${{ inputs.previous }}
           # Match the actual merge checkout even if main moved after the event.
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || inputs.baseline }}
         run: |
           flags=()
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then flags+=(--quick); fi
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            flags+=(--quick)
+            # Prefer the base branch. During initial rollout the compatible
+            # endpoint probe exists only in the PR's own history.
+            probe=zig/lib/json/src/wire_probe.zig
+            if git grep -q 'pub const openApi =' "$BASE" -- "$probe"; then
+              PREVIOUS="$BASE"
+            else
+              ref=$(git log -1 --format=%H HEAD^2^ -- "$probe")
+              if [[ -n "$ref" ]] && git grep -q 'pub const openApi =' "$ref" -- "$probe"; then
+                PREVIOUS="$ref"
+              fi
+            fi
+          fi
+          if [[ -n "$PREVIOUS" ]]; then flags+=(--previous "$PREVIOUS"); fi
           python3 zig/tools/measure_json_wire.py "$BASE" "${flags[@]}" --rounds 7 --budgets --summary "$GITHUB_STEP_SUMMARY"
         shell: bash

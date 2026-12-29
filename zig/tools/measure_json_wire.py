@@ -21,6 +21,7 @@ import contextlib
 import json
 import platform
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -44,7 +45,49 @@ def run(*args):
     ).stdout
 
 
-def measure(mode, op, baseline, rounds, cache, reader=None):
+def previous_sources(ref, dest):
+    """Stage only the reference reader and generated endpoint modules."""
+    for directory in (
+        "lib/json/src",
+        "pkg/antfly-embedded/src/openapi/generated",
+        "pkg/antfly-client/src/openapi/generated/antfly_client_openapi",
+        "pkg/antfly-server-api/src/openapi/generated/antfly_public_server_openapi",
+    ):
+        tree = f"{ref}:zig/{directory}"
+        names = run("git", "ls-tree", "--full-tree", "-r", "--name-only", tree)
+        output = dest / directory
+        output.mkdir(parents=True)
+        for name in names.splitlines():
+            if name.endswith(".zig"):
+                (output / name).parent.mkdir(exist_ok=True, parents=True)
+                (output / name).write_text(run("git", "show", f"{tree}/{name}"))
+
+
+def paired_samples(paths, rounds):
+    """Interleave the two binaries, reversing order on alternating rounds."""
+    results = [{}, {}]
+    for i in range(rounds):
+        for side in (0, 1) if i % 2 == 0 else (1, 0):
+            for row in run(paths[side]).splitlines():
+                name, ns, *_ = row.split()
+                results[side].setdefault(name, []).append(int(ns))
+    if any(
+        not side or any(len(v) != rounds for v in side.values()) for side in results
+    ):
+        raise RuntimeError("incomplete paired samples")
+    if results[0].keys() != results[1].keys():
+        raise RuntimeError("reference and current inventories differ")
+    return results
+
+
+def timings(samples):
+    return {
+        "ns_per_op": {k: statistics.median(v) for k, v in samples.items()},
+        "samples_ns": samples,
+    }
+
+
+def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
     cmd = [
         sys.executable,
         "tools/run_bounded_zig_build.py",
@@ -54,6 +97,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None):
         "json_wire.build.zig",
         *(["--cache-dir", cache] if cache else []),
         "-Dstrip=true",
+        *([f"-Dreader-source={source.relative_to(ROOT)}"] if source else []),
         *([f"-Dreader={reader}"] if reader else []),
         *([f"-Dsample={op}"] if op in ENDPOINTS else []),
         *(["-Dresponses=true"] if op == "responses" else []),
@@ -110,7 +154,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None):
             "corpus": 1,
             "components": 7,
             **dict.fromkeys(ENDPOINTS, 1),
-            "populated": 5,
+            "populated": 9,
             "records": 1,
             "responses": 1,
         }[op]
@@ -119,7 +163,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None):
     return {
         "bytes": exe.stat().st_size,
         "builds": builds,
-        "ns_per_op": {k: statistics.median(v) for k, v in samples.items()},
+        **timings(samples),
         "hashes": hashes,
         **({"memory": memory} if memory else {}),
     }
@@ -148,6 +192,15 @@ def summary(path, mode, op, before, after):
         for label, elapsed in before["ns_per_op"].items():
             print(
                 f"| {label} ns/op | {change(elapsed, after['ns_per_op'][label])} |",
+                file=report,
+            )
+
+            def spread(result, label=label):
+                values = sorted(result["samples_ns"][label])
+                return f"{values[0]}–{values[-1]}"
+
+            print(
+                f"| {label} range (ns) | {spread(before)} → {spread(after)} |",
                 file=report,
             )
             if "memory" in before:
@@ -183,7 +236,33 @@ def check_budget(mode, op, variants):
             for metric in ("allocations", "peak_bytes"):
                 check(f"{name} {metric}", stats[metric], other[metric])
     for name, elapsed in reference["ns_per_op"].items():
-        check(f"{name} ns/op", elapsed, candidate["ns_per_op"][name], advisory=True)
+        limit = (
+            1.05
+            if mode == "debug"
+            and name in ("Escapes", "EscapedStrings", "UnknownFields")
+            else 1.2
+        )
+        check(
+            f"{name} ns/op", elapsed, candidate["ns_per_op"][name], limit, advisory=True
+        )
+    if "previous" in variants and op in ("client", "server"):
+        previous = variants["previous"]
+        check(
+            "previous stripped bytes",
+            previous["bytes"],
+            candidate["bytes"],
+            1,
+            advisory=True,
+        )
+        if mode == "fast":
+            for name, elapsed in previous["ns_per_op"].items():
+                check(
+                    f"previous {name} ns/op",
+                    elapsed,
+                    candidate["ns_per_op"][name],
+                    1.03,
+                    advisory=True,
+                )
     a, b = reference["builds"][0], candidate["builds"][0]
     if "peak" in a and "peak" in b:
         check("build seconds", a["wall_s"], b["wall_s"], advisory=True)
@@ -229,6 +308,10 @@ def main():
         action="store_true",
         help="Check endpoint size and memory budgets and warn on timing and compiler RSS",
     )
+    parser.add_argument(
+        "--previous",
+        help="Compatible Git revision for paired endpoint reader comparisons",
+    )
     args = parser.parse_args()
     failures = []
     if args.rounds < 1:
@@ -236,6 +319,15 @@ def main():
     ref = run(
         "git", "rev-parse", "--verify", "--end-of-options", args.base + "^{commit}"
     ).strip()
+    previous = None
+    if args.previous:
+        previous = run(
+            "git",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            args.previous + "^{commit}",
+        ).strip()
     cache = ROOT / ".zig-cache"
     (cache / "json-wire-reference").mkdir(exist_ok=True, parents=True)
     (cache / "json-wire-reference/types.zig").write_text(
@@ -305,6 +397,33 @@ def main():
                         result = measure(mode, op, False, args.rounds, local, reader)
                         del result["hashes"]
                         variants[reader] = result
+                if previous and op in ("client", "server", "populated"):
+                    with tempfile.TemporaryDirectory(
+                        dir=cache, prefix="paired-"
+                    ) as tmp:
+                        folder = Path(tmp)
+                        exe = ROOT / "zig-out/bin/json-wire"
+                        candidate = folder / "current"
+                        shutil.copy2(exe, candidate)
+                        previous_sources(previous, folder)
+                        prior = measure(mode, op, False, 1, None, "descriptor", folder)
+                        if (
+                            prior["ns_per_op"].keys()
+                            != variants["descriptor"]["ns_per_op"].keys()
+                        ):
+                            raise RuntimeError(
+                                "reference and current inventories differ"
+                            )
+                        del prior["hashes"]
+                        prior["ref"] = previous
+                        variants["previous"] = prior
+                        references += ("previous",)
+                        for result, samples in zip(
+                            (prior, variants["descriptor"]),
+                            paired_samples((exe, candidate), args.rounds),
+                            strict=True,
+                        ):
+                            result.update(timings(samples))
                 if args.budgets and op in ENDPOINTS:
                     failures.extend(check_budget(mode, op, variants))
                 if args.summary:

@@ -207,7 +207,7 @@ pub const Parser = struct {
         };
     }
 
-    fn consume(self: *Parser, byte: u8) bool {
+    inline fn consume(self: *Parser, byte: u8) bool {
         if (self.atEnd() or self.input[self.pos] != byte) return false;
         self.pos += 1;
         return true;
@@ -216,7 +216,14 @@ pub const Parser = struct {
     fn key(self: *Parser) json.ParseError(json.Scanner)!ParsedString {
         if (self.atEnd()) return error.UnexpectedEndOfInput;
         if (self.input[self.pos] != '"') return error.UnexpectedToken;
-        const name = try self.parseString();
+        const name = if (self.quote_offsets.len == 0) blk: {
+            const end = try self.currentStringClosingQuote();
+            const content = self.input[self.pos + 1 .. end];
+            self.pos = end + 1;
+            if (self.has_escapes) break :blk ParsedString{ .allocated = try strings.decodeAlloc(self.allocator, content, self.max_value_len) };
+            if (content.len > self.max_value_len) return error.ValueTooLong;
+            break :blk ParsedString{ .direct = content };
+        } else try self.parseString();
         errdefer name.deinit(self.allocator);
         self.skipWhitespace();
         if (!self.consume(':')) return error.SyntaxError;
@@ -231,8 +238,9 @@ pub const Parser = struct {
         defer self.max_value_len = limit;
         self.max_value_len = self.input.len;
         var local: [64]u8 = undefined;
-        var closes = std.ArrayList(u8).initBuffer(&local);
-        defer if (closes.items.ptr != &local) closes.deinit(self.allocator);
+        var closes: []u8 = &local;
+        var depth: usize = 0;
+        defer if (closes.ptr != &local) self.allocator.free(closes);
         while (true) {
             if (self.atEnd()) return error.UnexpectedEndOfInput;
             switch (self.input[self.pos]) {
@@ -241,12 +249,14 @@ pub const Parser = struct {
                     self.skipWhitespace();
                     const close: u8 = if (open == '{') '}' else ']';
                     if (!self.consume(close)) {
-                        if (closes.items.len == local.len and closes.items.ptr == &local) {
-                            var spill = try std.ArrayList(u8).initCapacity(self.allocator, local.len * 2);
-                            spill.appendSliceAssumeCapacity(&local);
+                        if (depth == closes.len) {
+                            const spill = try self.allocator.alloc(u8, depth * 2);
+                            @memcpy(spill[0..depth], closes);
+                            if (closes.ptr != &local) self.allocator.free(closes);
                             closes = spill;
                         }
-                        try closes.append(self.allocator, close);
+                        closes[depth] = close;
+                        depth += 1;
                         if (open == '{') try self.skipKey();
                         continue;
                     }
@@ -254,11 +264,11 @@ pub const Parser = struct {
                 '"' => try self.skipString(),
                 else => try self.skipScalar(),
             }
-            while (closes.items.len != 0) {
-                const close = closes.items[closes.items.len - 1];
+            while (depth != 0) {
+                const close = closes[depth - 1];
                 self.skipWhitespace();
                 if (self.consume(close)) {
-                    _ = closes.pop();
+                    depth -= 1;
                     continue;
                 }
                 if (!self.consume(',')) return error.SyntaxError;
@@ -278,7 +288,7 @@ pub const Parser = struct {
     }
 
     // One implementation per primitive, independent of the enclosing record.
-    fn readField(self: *Parser, field: *const record.Field, destination: ?[*]u8, missing: bool) json.ParseError(json.Scanner)!void {
+    inline fn readField(self: *Parser, field: *const record.Field, destination: ?[*]u8, comptime missing: bool) json.ParseError(json.Scanner)!void {
         const address = if (destination) |p| p + field.offset else null;
         if (field.nested) {
             const child = field.payload.nested;
@@ -349,8 +359,11 @@ pub const Parser = struct {
             }
         }
         if (seen & layout.required != layout.required) return error.MissingField;
-        for (layout.fields, 0..) |*field, i| {
-            if (seen & (@as(u64, 1) << @intCast(i)) == 0) try self.readField(field, dest, true);
+        if (dest == null) return;
+        var missing = layout.defaults & ~seen;
+        while (missing != 0) : (missing &= missing - 1) {
+            const field = &layout.fields[@ctz(missing)];
+            try self.readField(field, dest, true);
         }
     }
 
@@ -827,7 +840,7 @@ pub const Parser = struct {
 
         while (true) {
             if (i >= len) return error.LengthMismatch;
-            result[i] = if (nested) try self.readNested(Child) else try self.parseType(Child);
+            result[i] = if (nested and (Child == f32 or Child == f64)) try self.vectorNumber(Child) else if (nested) try self.readNested(Child) else try self.parseType(Child);
             i += 1;
 
             self.skipWhitespace();
@@ -847,6 +860,32 @@ pub const Parser = struct {
         }
     }
 
+    // A validated decimal of at most seven digits has an exactly representable
+    // numerator and power of ten in both f32 and f64. Round only the division.
+    fn vectorNumber(self: *Parser, comptime T: type) json.ParseError(json.Scanner)!T {
+        if (self.atEnd() or self.input[self.pos] == '"') return self.parseFloat(T);
+        const token = try self.parseNumberLikeSlice();
+        const negative = token[0] == '-';
+        const digits = token[@intFromBool(negative)..];
+        if (digits.len <= 8) fast: {
+            var numerator: u32 = 0;
+            var denominator: u32 = 1;
+            var fractional = false;
+            for (digits) |c| {
+                if (c == '.') {
+                    fractional = true;
+                } else if (std.ascii.isDigit(c)) {
+                    numerator = numerator * 10 + (c - '0');
+                    if (fractional) denominator *= 10;
+                } else break :fast;
+            }
+            if (digits.len == 8 and !fractional) break :fast;
+            const value = @as(T, @floatFromInt(numerator)) / @as(T, @floatFromInt(denominator));
+            return if (negative) -value else value;
+        }
+        return std.fmt.parseFloat(T, token);
+    }
+
     fn parseSlice(self: *Parser, comptime T: type, comptime Child: type, comptime nested: bool) json.ParseError(json.Scanner)!T {
         if (self.atEnd()) return error.UnexpectedEndOfInput;
         if (Child == u8 and self.input[self.pos] == '"') return self.parseStringSlice(T);
@@ -859,7 +898,7 @@ pub const Parser = struct {
         if (self.atEnd()) return error.UnexpectedEndOfInput;
         if (self.input[self.pos] != ']') {
             while (true) {
-                try list.append(self.allocator, if (nested) try self.readNested(Child) else try self.parseType(Child));
+                try list.append(self.allocator, if (nested and (Child == f32 or Child == f64)) try self.vectorNumber(Child) else if (nested) try self.readNested(Child) else try self.parseType(Child));
                 self.skipWhitespace();
                 if (self.atEnd()) return error.UnexpectedEndOfInput;
                 switch (self.input[self.pos]) {
@@ -1070,6 +1109,25 @@ pub const Parser = struct {
     fn skipString(self: *Parser) json.ParseError(json.Scanner)!void {
         std.debug.assert(self.input[self.pos] == '"');
 
+        if (self.quote_offsets.len == 0) {
+            const start = self.pos + 1;
+            var i = start;
+            while (i < self.input.len) {
+                const c = self.input[i];
+                i += 1;
+                switch (c) {
+                    '"' => {
+                        if (i - start - 1 > self.max_value_len) return error.ValueTooLong;
+                        self.pos = i;
+                        return;
+                    },
+                    '\\' => try validateEscape(self.input, &i),
+                    0...0x1f => return error.SyntaxError,
+                    else => {},
+                }
+            }
+            return error.UnexpectedEndOfInput;
+        }
         const closing_quote = try self.currentStringClosingQuote();
         const content = self.input[self.pos + 1 .. closing_quote];
 
@@ -1130,6 +1188,17 @@ pub const Parser = struct {
         return self.quote_offsets[self.quote_cursor + 1];
     }
 
+    fn validateEscape(content: []const u8, index: *usize) json.ParseError(json.Scanner)!void {
+        if (index.* >= content.len) return error.SyntaxError;
+        const c = content[index.*];
+        index.* += 1;
+        switch (c) {
+            '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {},
+            'u' => _ = try strings.decodeUnicodeEscapeFromSlice(content, index),
+            else => return error.SyntaxError,
+        }
+    }
+
     fn validateEscapedStringContent(content: []const u8) json.ParseError(json.Scanner)!void {
         var i: usize = 0;
         while (i < content.len) {
@@ -1137,15 +1206,7 @@ pub const Parser = struct {
             switch (b) {
                 '\\' => {
                     i += 1;
-                    if (i >= content.len) return error.SyntaxError;
-                    switch (content[i]) {
-                        '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => i += 1,
-                        'u' => {
-                            i += 1;
-                            _ = try strings.decodeUnicodeEscapeFromSlice(content, &i);
-                        },
-                        else => return error.SyntaxError,
-                    }
+                    try validateEscape(content, &i);
                 },
                 0...0x1F => return error.SyntaxError,
                 else => i += 1,
@@ -1176,7 +1237,7 @@ pub const Parser = struct {
         }
     }
 
-    fn atEnd(self: *const Parser) bool {
+    inline fn atEnd(self: *const Parser) bool {
         _ = self.structural_index;
         return self.pos >= self.input.len;
     }

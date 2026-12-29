@@ -34,7 +34,7 @@ fn documents() []const u8 {
     return result;
 }
 
-pub const labels = [_][]const u8{ "Query", "Results", "Batch", "Inference", "Escapes" };
+pub const labels = [_][]const u8{ "Query", "Results", "Batch", "Inference", "Escapes", "EscapedStrings", "UnknownFields", "Defaults", "Numbers" };
 pub const query = "{\"table\":\"stories\",\"query\":{\"match\":\"local\"},\"limit\":128,\"vector\":[" ++
     repeat("0.125,-0.0625,0.75", 128) ++ "],\"fields\":[\"title\",\"tags\"],\"search_after\":[1.25,\"doc-8\"]}";
 pub const results = "{\"took\":32,\"status\":200,\"hits\":{\"total\":{\"value\":128,\"relation\":\"eq\"},\"hits\":[" ++ repeat(
@@ -46,6 +46,13 @@ pub const batch = "{\"inserts\":{" ++ documents() ++ "},\"transforms\":[" ++ rep
 pub const inference =
     \\{"resources":{"memory":{"limit":8192}},"inference":{"max_loaded_models":4,"prompt_cache":{"enabled":true,"ttl_ms":60000},"preload":[{"kind":"generator","name":"local","memory_budget_mb":1024},{"kind":"embedder","name":"dense","pin":true}],"generation_batching":{"size":4}}}
 ;
+pub const escaped_strings =
+    \\{"sta\u0074us":"ok","connection_id":"a\"b\uD83D\uDE80"}
+;
+pub const unknown_fields = "{\"unknown\":[" ++ repeat(
+    \\{"ignored":[null,true,"abc",{"n":123}]}
+, 64) ++ "]}";
+pub const numbers = "{\"values\":[" ++ repeat("0.125,-0.0625,0.75", 128) ++ "]}";
 pub const escapes = "{\"sta\\u0074us\":\"ok\",\"connection_id\":\"a\\\"b\\uD83D\\uDE80\",\"unknown\":[" ++ repeat(
     \\{"ignored":[null,true,"ab\\cd\n\u2603",{"n":123}]}
 , 64) ++ "]}";
@@ -87,11 +94,12 @@ pub fn run(cases: anytype, comptime check: bool, nowNs: *const fn () u64) !void 
         buffer.reset();
         var meter = Meter{ .buffer = &buffer };
         try case.run(.{ .ptr = &meter, .vtable = &.{ .alloc = Meter.alloc, .resize = Meter.resize, .remap = Meter.remap, .free = Meter.free } }, case.raw);
+        const count: usize = if (!check and case.raw.len < 100) repeats * 80 else repeats;
         const start = nowNs();
-        for (0..repeats) |_| {
+        for (0..count) |_| {
             buffer.reset();
             try case.run(buffer.allocator(), case.raw);
         }
-        std.debug.print("{s} {d} {d} {d} {d}\n", .{ label, (nowNs() - start) / repeats, case.raw.len, meter.calls, meter.peak });
+        std.debug.print("{s} {d} {d} {d} {d}\n", .{ label, (nowNs() - start) / count, case.raw.len, meter.calls, meter.peak });
     }
 }
