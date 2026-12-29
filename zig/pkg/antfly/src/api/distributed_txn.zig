@@ -376,14 +376,15 @@ pub fn fetchStatementSuccessor(client: *http_client_mod.ApiHttpClient, base_uri:
 
 /// The metadata leader verifies the signed proof against the selected
 /// parent slot. The endpoint accepts identifiers only, never a peer plan.
-pub fn fetchMergePage(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group: u64, name: []const u8, table: u64, digest: [32]u8, deadline: u64, page: MergePageRead) ![]u8 {
+pub fn fetchMergePage(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group: u64, name: []const u8, table: u64, digest: [32]u8, budget: InstallBudget, page: MergePageRead) ![]u8 {
     const a = client.alloc;
     const req = StatementInstallRequest{ .group = group, .table = name, .table_id = table, .digest = digest, .action = .{ .merge_page = page } };
     try req.validate(group, name);
     const body = try std.json.Stringify.valueAlloc(a, req, .{ .emit_null_optional_fields = false });
     defer a.free(body);
     if (body.len > contract.max_merge_page_request_bytes) return error.InvalidInstallRequest;
-    var response = try client.fetchStatementMergePage(base_uri, group, name, body, try remainingDeadlineTimeoutMs(deadline));
+    const route = @import("antfly_local_sources").api_routing_budget.RouteBudget{ .clock = budget, .cancellation = budget.cancellation };
+    var response = try client.fetchStatementMergePage(base_uri, group, name, body, (try route.remainingTimeoutMs()) orelse return error.Timeout);
     defer response.deinit(a);
     if (response.body.len > contract.max_merge_page_reply_bytes) return error.InvalidInstallRequest;
     const parsed = try std.json.parseFromSlice(InstallationReply, a, response.body, .{});
@@ -394,7 +395,7 @@ pub fn fetchMergePage(client: *http_client_mod.ApiHttpClient, base_uri: []const 
     const raw = try a.alloc(u8, decoder.calcSizeForSlice(encoded) catch return error.InvalidInstallRequest);
     errdefer a.free(raw);
     decoder.decode(raw, encoded) catch return error.InvalidInstallRequest;
-    _ = try remainingDeadlineTimeoutMs(deadline);
+    try route.check();
     return raw;
 }
 

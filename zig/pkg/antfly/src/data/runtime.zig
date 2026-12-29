@@ -27998,22 +27998,29 @@ pub const DataServer = struct {
         }
     };
 
-    pub fn readMergeCertificate(self: *DataServer, a: std.mem.Allocator, input: ParentRequest, donor: ActivationControl.Range, endpoint: ActivationControl.Split.Donor, request: antfly.public_api.operation.RequestContext) !ActivationControl.Split.Frozen {
-        const deadline = request.deadline_ns orelse return error.InvalidInstallRequest;
+    fn mergeRequestBudget(request: antfly.public_api.operation.RequestContext) !antfly.public_api.table_catalog.RoutingBudget {
         try request.ensureActive();
+        return .{
+            .deadline_ns = request.deadline_ns orelse return error.InvalidInstallRequest,
+            .io = request.deadline_io,
+            .cancellation = request.cancellation,
+        };
+    }
+
+    pub fn readMergeCertificate(self: *DataServer, a: std.mem.Allocator, input: ParentRequest, donor: ActivationControl.Range, endpoint: ActivationControl.Split.Donor, request: antfly.public_api.operation.RequestContext) !ActivationControl.Split.Frozen {
+        const budget = try mergeRequestBudget(request);
         const reply = if (self.store_registration != null and self.store_registration.?.node_id == donor.placement.node)
-            try receiveStatementParent(self, a, donor.group, input.table, input.table_id, input.digest, deadline, false)
+            try self.receiveParentWithContext(donor.group, input.table, input.table_id, input.digest, try request.platformDeadline(), false)
         else remote: {
             var client = try self.statementPeerClient(a);
-            break :remote try @import("../api/distributed_txn.zig").fetchStatementParent(&client, endpoint.uri, donor.group, input.table, input.table_id, input.digest, deadline, false);
+            break :remote try @import("../api/distributed_txn.zig").fetchStatementParent(&client, endpoint.uri, donor.group, input.table, input.table_id, input.digest, budget, false);
         };
         if (reply != .frozen) return error.StatementPlacementChanged;
         return reply.frozen;
     }
 
     pub fn readMergePage(self: *DataServer, a: std.mem.Allocator, input: ParentRequest, donor: ActivationControl.Range, endpoint: ActivationControl.Split.Donor, read: @import("../api/distributed_txn.zig").MergePageRead, request: antfly.public_api.operation.RequestContext) ![]const u8 {
-        const deadline = request.deadline_ns orelse return error.InvalidInstallRequest;
-        try request.ensureActive();
+        const budget = try mergeRequestBudget(request);
         if (comptime statement_test_faults) {
             if (read.after_base64.len != 0) self.requireTestDelivery("ANTFLY_TEST_INELIGIBLE_MERGE_PAGE") catch |err| {
                 if (err != error.ReadUnavailable) return err;
@@ -28026,16 +28033,20 @@ pub const DataServer = struct {
             };
         }
         if (self.store_registration != null and self.store_registration.?.node_id == donor.placement.node)
-            return receiveMergePage(self, a, donor.group, input.table, input.table_id, input.digest, deadline, read);
+            return self.receiveMergePageWithContext(a, donor.group, input.table, input.table_id, input.digest, try request.platformDeadline(), read);
         var client = try self.statementPeerClient(a);
-        return try @import("../api/distributed_txn.zig").fetchMergePage(&client, endpoint.uri, donor.group, input.table, input.table_id, input.digest, deadline, read);
+        return try @import("../api/distributed_txn.zig").fetchMergePage(&client, endpoint.uri, donor.group, input.table, input.table_id, input.digest, budget, read);
     }
 
     fn receiveMergePage(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, request_id: [32]u8, deadline: u64, read: @import("../api/distributed_txn.zig").MergePageRead) anyerror![]const u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return self.receiveMergePageWithContext(alloc, group, table, table_id, request_id, .{ .deadline_ns = deadline }, read);
+    }
+
+    fn receiveMergePageWithContext(self: *DataServer, alloc: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, request_id: [32]u8, request: antfly.public_api.operation.RequestContext, read: @import("../api/distributed_txn.zig").MergePageRead) anyerror![]const u8 {
         if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
         const input = ParentRequest{ .table = table, .table_id = table_id, .digest = request_id, .retire = false };
-        const request = antfly.public_api.operation.RequestContext{ .deadline_ns = deadline };
+        const deadline = request.deadline_ns orelse return error.InvalidInstallRequest;
         try request.ensureActive();
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -28054,10 +28065,15 @@ pub const DataServer = struct {
     }
 
     fn receiveStatementParent(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, request_id: [32]u8, deadline: u64, retire: bool) anyerror!ParentReply {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return self.receiveParentWithContext(group, table, table_id, request_id, .{ .deadline_ns = deadline }, retire);
+    }
+
+    fn receiveParentWithContext(self: *DataServer, group: u64, table: []const u8, table_id: u64, request_id: [32]u8, request: antfly.public_api.operation.RequestContext, retire: bool) anyerror!ParentReply {
         // Every page checks support and the original request deadline
         // before accessing the owner, including on first admission.
         while (true) {
-            return receiveParentStep(ptr, group, table, table_id, request_id, deadline, retire) catch |err| switch (err) {
+            return self.receiveParentStep(group, table, table_id, request_id, request, retire) catch |err| switch (err) {
                 // The last durable page is the only cursor. Release the
                 // allocator, grant and owner before acquiring a new prefix.
                 error.StatementMergeAdvanced => continue,
@@ -28066,11 +28082,10 @@ pub const DataServer = struct {
         }
     }
 
-    fn receiveParentStep(ptr: *anyopaque, group: u64, table: []const u8, table_id: u64, request_id: [32]u8, deadline: u64, retire: bool) anyerror!ParentReply {
-        const self: *DataServer = @ptrCast(@alignCast(ptr));
+    fn receiveParentStep(self: *DataServer, group: u64, table: []const u8, table_id: u64, request_id: [32]u8, request: antfly.public_api.operation.RequestContext, retire: bool) anyerror!ParentReply {
         if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
         const input = ParentRequest{ .table = table, .table_id = table_id, .digest = request_id, .retire = retire };
-        const request = antfly.public_api.operation.RequestContext{ .deadline_ns = deadline };
+        const deadline = request.deadline_ns orelse return error.InvalidInstallRequest;
         try request.ensureActive();
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();

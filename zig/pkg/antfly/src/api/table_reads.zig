@@ -6705,36 +6705,14 @@ pub const ProvisionedTableReadSource = struct {
     ) !?query_api.QueryResponse {
         // Keep public continuation/graph wire semantics, while a dedicated
         // native graph consumer validates its own complete binding relation.
-        const delivery = @import("antfly_local_sources").api_query_response.Delivery.forQuery(requested_delivery, req.native_query_cut != null, req.graph_queries.len != 0);
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try validateDecisionRequest(alloc, req, self.decision_registry);
         try self.ensureHotStandbyReadAllowed(consistency);
         if (self.distributed_router != null) {
             var hosted = self.routedHostedSource();
-            return HostedProvisionedTableReadSource.queryWithDelivery(&hosted, alloc, table_name, req, consistency, delivery);
+            return runDistributedQuery(&hosted, alloc, table_name, req, consistency, requested_delivery);
         }
-        const timed_req = graphTimedSearchRequest(req, self.io_impl);
-        // Graph retries re-run the base scan and every shard fanout. Keep one
-        // fresh topology retry, matching the hosted path, instead of applying
-        // the generic point-read retry multiplier to expensive graph work.
-        const attempt_limit = queryTopologyAttemptLimit(req);
-        var attempt: usize = 0;
-        while (attempt < attempt_limit) : (attempt += 1) {
-            checkQueryDeadline(req) catch |err| return err;
-            return self.queryAttempt(alloc, table_name, timed_req, consistency, delivery, attempt) catch |err| {
-                // The right reader proves admission completed. Never replay
-                // evaluation or delivery against a new routing generation.
-                if (self.join_statement) |binding| {
-                    if (binding.view.joined_snapshot != null) return err;
-                }
-                switch (err) {
-                    error.TopologyChanged => if (attempt + 1 < attempt_limit) continue else return err,
-                    error.ResidentDbRetryRequired => if (attempt + 1 < attempt_limit) continue else return error.StorageReadTemporarilyUnavailable,
-                    else => return err,
-                }
-            };
-        }
-        unreachable;
+        return runDistributedQuery(self, alloc, table_name, req, consistency, requested_delivery);
     }
 
     // The hosted route snapshot and provisioned admission are both
@@ -8557,6 +8535,52 @@ pub const ProvisionedTableReadSource = struct {
     }
 };
 
+/// A retry is possible only until the first joined snapshot is pinned.
+/// Once finalization has begun the caller either receives that page or an
+/// error. A topology change cannot substitute a fresh cut for a retained one.
+fn runDistributedQuery(
+    source: anytype,
+    alloc: std.mem.Allocator,
+    table: []const u8,
+    req: db_mod.types.SearchRequest,
+    consistency: raft_mod.ReadConsistency,
+    requested_delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
+) !?query_api.QueryResponse {
+    const hosted = @TypeOf(source.*) == HostedProvisionedTableReadSource;
+    const Delivery = @import("antfly_local_sources").api_query_response.Delivery;
+    const retained = req.native_query_cut != null;
+    const delivery = if (retained) null else Delivery.forQuery(requested_delivery, false, req.graph_queries.len != 0);
+    const timed = graphTimedSearchRequest(req, source.io_impl);
+    const limit = queryTopologyAttemptLimit(req);
+    for (0..limit) |attempt| {
+        try checkQueryDeadline(timed);
+        const response = source.queryAttempt(alloc, table, timed, consistency, delivery, attempt) catch |err| {
+            if (hosted) statementFailure("hosted_attempt", err);
+            if (source.join_statement) |binding| {
+                if (binding.view.joined_snapshot != null) return err;
+            }
+            const failure = switch (err) {
+                error.TopologyChanged => err,
+                error.ReadPeerEndpointUnavailable => if (hosted) error.DistributedQueryUnavailable else return err,
+                error.ResidentDbRetryRequired => if (hosted) return err else error.StorageReadTemporarilyUnavailable,
+                else => return err,
+            };
+            if (attempt + 1 < limit) continue;
+            return failure;
+        };
+        var page = response orelse return null;
+        errdefer page.deinit(alloc);
+        // A policy can change while a later owner or the final reranker
+        // runs. Check the buffered page against live authority at handoff,
+        // outside the routing retry handler, including the no-policy case.
+        if (retained) try requireLiveStatementPolicy(alloc, source.catalog, table, timed);
+        return page;
+    }
+    unreachable;
+}
+
+// A graph retry reruns the base scan and all shard fanout. Allow one
+// fresh routing snapshot so topology churn cannot multiply that work.
 fn queryTopologyAttemptLimit(req: db_mod.types.SearchRequest) usize {
     return if (req.graph_queries.len > 0)
         2
@@ -10013,32 +10037,9 @@ pub const HostedProvisionedTableReadSource = struct {
     ) !?query_api.QueryResponse {
         // Keep public continuation/graph wire semantics, while a dedicated
         // native graph consumer validates its own complete binding relation.
-        const delivery = @import("antfly_local_sources").api_query_response.Delivery.forQuery(requested_delivery, req.native_query_cut != null, req.graph_queries.len != 0);
         const hosted: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try validateDecisionRequest(alloc, req, hosted.decision_registry);
-        const timed_req = graphTimedSearchRequest(req, hosted.io_impl);
-        // A graph retry re-runs its base scan and every shard fanout. Keep the
-        // public retry budget to one fresh topology snapshot so churn cannot
-        // amplify an expensive query up to the generic point-read limit.
-        const attempt_limit = queryTopologyAttemptLimit(req);
-        var attempt: usize = 0;
-        while (attempt < attempt_limit) : (attempt += 1) {
-            checkQueryDeadline(req) catch |err| return err;
-            return hosted.queryAttempt(alloc, table_name, timed_req, consistency, delivery, attempt) catch |err| {
-                statementFailure("hosted_attempt", err);
-                // The right reader proves admission completed. Never replay
-                // evaluation or delivery against a new routing generation.
-                if (hosted.join_statement) |binding| {
-                    if (binding.view.joined_snapshot != null) return err;
-                }
-                switch (err) {
-                    error.TopologyChanged => if (attempt + 1 < attempt_limit) continue else return err,
-                    error.ReadPeerEndpointUnavailable => if (attempt + 1 < attempt_limit) continue else return error.DistributedQueryUnavailable,
-                    else => return err,
-                }
-            };
-        }
-        unreachable;
+        return runDistributedQuery(hosted, alloc, table_name, req, consistency, requested_delivery);
     }
 
     fn queryAttempt(
@@ -29888,9 +29889,15 @@ fn consumerTests() type {
         test "hosted retained local and remote carriers finalize short cursor windows once" {
             const alloc = std.testing.allocator;
             const Fixture = struct {
+                catalog: MutableReadTopologyCatalog = .{},
                 remote: bool,
                 calls: usize = 0,
 
+                fn binding(raw: *anyopaque, _: []const u8, _: table_catalog.RoutingBudget) !metadata_api.PrivacyPolicyBinding {
+                    const catalog: *MutableReadTopologyCatalog = @ptrCast(@alignCast(raw));
+                    const self: *@This() = @fieldParentPtr("catalog", catalog);
+                    return .{ .metadata_group_id = 1, .metadata_incarnation = null, .catalog_revision = 1, .policy_version = if (self.calls < 2) @splat(0) else @splat('a') };
+                }
                 fn localNode(_: *anyopaque) u64 {
                     return 1;
                 }
@@ -29947,8 +29954,11 @@ fn consumerTests() type {
             };
             for ([_]bool{ false, true }) |remote| {
                 var fixture: Fixture = .{ .remote = remote };
-                var catalog = MutableReadTopologyCatalog{};
-                var hosted = HostedProvisionedTableReadSource.init("unused", catalog.iface(), raft_mod.read_gate.alreadyReadSafeBarrier(), .{
+                var catalog = fixture.catalog.iface();
+                var vtable = catalog.vtable.*;
+                vtable.privacy_policy_binding = Fixture.binding;
+                catalog.vtable = &vtable;
+                var hosted = HostedProvisionedTableReadSource.init("unused", catalog, raft_mod.read_gate.alreadyReadSafeBarrier(), .{
                     .ptr = &fixture,
                     .vtable = &.{ .local_node_id = Fixture.localNode, .local_status = Fixture.localStatus, .group_leader_node_id = Fixture.leader, .node_status = Fixture.nodeStatus, .node_base_uri = Fixture.uri },
                 }, .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } });
@@ -29961,7 +29971,7 @@ fn consumerTests() type {
                     .{ .group_id = 20, .namespace = .{ .table_id = 7, .shard_id = 20, .range_id = 20 }, .start_key = "m" },
                 };
                 const cursor = [_]std.json.Value{.{ .string = @constCast("before-tail") }};
-                var response = (try hosted.source().query(alloc, "docs", .{
+                const req: db_mod.types.SearchRequest = .{
                     .order_by = &.{.{ .field = "_id" }},
                     .search_after = &cursor,
                     .limit = 2,
@@ -29970,7 +29980,8 @@ fn consumerTests() type {
                     .include_stored = false,
                     .pruner = .{ .min_absolute_score = 1 },
                     .native_query_cut = .{ .id = &id, .table_id = 7, .expires_ms = std.math.maxInt(u64), .cover = &cover, .recipe = .{ .schema_json = "", .read_schema_json = "", .indexes_json = "{}" } },
-                }, .read_index)).?;
+                };
+                var response = (try hosted.source().query(alloc, "docs", req, .read_index)).?;
                 defer response.deinit(alloc);
                 try std.testing.expectEqual(@as(usize, 1), fixture.calls);
                 var parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.json, .{});
@@ -29982,6 +29993,10 @@ fn consumerTests() type {
                 const hits = wire.get("hits").?.object;
                 try std.testing.expectEqual(@as(usize, 0), hits.get("hits").?.array.items.len);
                 try std.testing.expectEqual(@as(i64, 100), hits.get("total").?.object.get("value").?.integer);
+
+                // On the second request the policy changes as the carrier returns.
+                try std.testing.expectError(error.IndexRebuilding, hosted.source().query(alloc, "docs", req, .read_index));
+                try std.testing.expectEqual(@as(usize, 2), fixture.calls);
             }
         }
 

@@ -2096,6 +2096,10 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn captureCatalogProjectionWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, budget: ProjectionBudget) !CatalogProjectionSnapshot {
+        return self.captureCatalogWithBudget(alloc, group_id, .catalog_projection, "", budget);
+    }
+
+    fn captureCatalogWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, kind: abi.MetadataProjectionKind, name: []const u8, budget: ProjectionBudget) !CatalogProjectionSnapshot {
         try budget.checkpoint();
         const Callback = struct {
             fn canceled(ptr: ?*anyopaque) callconv(.c) u8 {
@@ -2105,39 +2109,38 @@ pub const RaftApplyStore = struct {
         };
         // Older providers still take the native deadline in arg0. The
         // synchronous request borrows only a nonblocking probe.
-        return self.projectionWithAllocator(CatalogProjectionSnapshot, alloc, .{
-            .kind = .catalog_projection,
+        const snapshot = self.projectionWithAllocator(CatalogProjectionSnapshot, alloc, .{
+            .kind = kind,
             .group_id = group_id,
+            .key = .fromSlice(name),
             .arg0 = (ProjectionBudget{}).deadlineFrom(budget) orelse 0,
             .control = if (budget.cancellation.is_cancelled_fn != null) .{
                 .cancellation_ctx = @ptrCast(@constCast(&budget.cancellation)),
                 .cancellation_fn = Callback.canceled,
             } else .{},
-        }) catch |err| switch (err) {
+        }) catch |err| return switch (err) {
+            error.InvalidArgument => if (kind == .catalog_projection) err else error.InvalidDerivedCatalogIndex,
             error.Timeout => error.CatalogRoutingSnapshotTimeout,
             else => err,
         };
+        errdefer {
+            self.freeTables(alloc, snapshot.tables);
+            self.freeRanges(alloc, snapshot.ranges);
+        }
+        try budget.checkpoint();
+        return snapshot;
     }
 
     pub fn captureCatalogTableProjection(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, deadline_ns: ?u64) !CatalogProjectionSnapshot {
-        return self.captureCatalogTablePoint(alloc, group_id, name, deadline_ns, .catalog_table_projection);
+        return self.captureCatalogTablePoint(alloc, group_id, name, .init(deadline_ns), false);
     }
 
     pub fn captureCatalogTableDefinition(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, deadline_ns: ?u64) !CatalogProjectionSnapshot {
-        return self.captureCatalogTablePoint(alloc, group_id, name, deadline_ns, .catalog_table_definition);
+        return self.captureCatalogTablePoint(alloc, group_id, name, .init(deadline_ns), true);
     }
 
-    fn captureCatalogTablePoint(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, deadline_ns: ?u64, kind: abi.MetadataProjectionKind) !CatalogProjectionSnapshot {
-        return self.projectionWithAllocator(CatalogProjectionSnapshot, alloc, .{
-            .kind = kind,
-            .group_id = group_id,
-            .arg0 = deadline_ns orelse 0,
-            .key = .fromSlice(name),
-        }) catch |err| switch (err) {
-            error.InvalidArgument => error.InvalidDerivedCatalogIndex,
-            error.Timeout => error.CatalogRoutingSnapshotTimeout,
-            else => err,
-        };
+    pub fn captureCatalogTablePoint(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, budget: ProjectionBudget, comptime with_definition: bool) !CatalogProjectionSnapshot {
+        return self.captureCatalogWithBudget(alloc, group_id, if (with_definition) .catalog_table_definition else .catalog_table_projection, name, budget);
     }
 
     pub fn captureCatalogCursor(self: *RaftApplyStore, group_id: u64) !CatalogCursor {
@@ -2755,6 +2758,22 @@ fn consumerTests() type {
             }
             var reopened = try RaftApplyStore.init(a, .{ .root_dir = path });
             defer reopened.deinit();
+            var clock = RaftApplyStore.ProjectionBudget.initIo(null, std.testing.io);
+            clock.deadline_ns = clock.nowNs() +| 5 * std.time.ns_per_s;
+            var stopped = std.atomic.Value(bool).init(false);
+            clock.cancellation = .fromAtomic(&stopped);
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            inline for (.{ false, true }) |with_definition| {
+                const point = try reopened.captureCatalogTablePoint(arena.allocator(), group, "weather", clock, with_definition);
+                try std.testing.expectEqual(@as(usize, 1), point.tables.len);
+                try std.testing.expectEqual(@as(u64, 7), point.tables[0].table_id);
+                try std.testing.expectEqual(@as(usize, 1), point.ranges.len);
+                try std.testing.expectEqual(@as(u64, 27), point.ranges[0].group_id);
+            }
+            stopped.store(true, .release);
+            try std.testing.expectError(error.Canceled, reopened.captureCatalogTablePoint(arena.allocator(), group, "weather", clock, true));
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, reopened.captureCatalogTablePoint(arena.allocator(), group, "weather", .init(0), false));
             try std.testing.expectError(error.InvalidArgument, reopened.nativePrimaryReadinessControl(group, "{}", false));
             try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, reopened.nativePrimaryTableReadiness(a, group, 7));
             for ([_]@FieldType(@import("../metadata/api.zig").RaftSnapshotPolicy, "format"){ .ordinary, .unassigned }, 27..) |format, target| {

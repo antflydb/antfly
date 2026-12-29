@@ -20125,7 +20125,7 @@ fn checkStatementColdOpen(marked: bool) !void {
                 } };
                 var stale = proposal;
                 stale.split.transition += 1;
-                var step: @FieldType(TransitionCommand, "advance_statement_merge") = .{
+                const step: @FieldType(TransitionCommand, "advance_statement_merge") = .{
                     .table = 9,
                     .transition = nomination.transition_id,
                     .generation = reserved.generation,
@@ -20135,12 +20135,7 @@ fn checkStatementColdOpen(marked: bool) !void {
                 // A stale but well-framed command cannot poison committed apply.
                 try merger.applyStandaloneCommand(group, .{ .advance_statement_merge = step });
                 try std.testing.expect(try merger.pendingStatementFreeze(temp, group, 9, .{}) == null);
-                step.evidence = try proposal.encode(temp);
-                try merger.applyStandaloneCommand(group, .{ .advance_statement_merge = step });
-                const captured_freeze = try merger.pendingStatementFreeze(temp, group, 9, .{}) orelse return error.MissingStatementFreeze;
-                try std.testing.expectEqualSlices(u8, step.evidence, captured_freeze);
-                const frozen_image = try merger.snapshotBuilder().buildSnapshot(temp, group);
-                try checkPublishedStatementDonor(frozen_image, proposal, frozen, signer, record);
+                try checkPublishedStatementDonor(&merger, proposal, frozen, signer, record);
 
                 // A cold reader must still resolve the excluded donor's signer.
                 var unbound = proposal;
@@ -46886,7 +46881,10 @@ pub const ApplyStore = struct {
     }
 
     fn statementVoterMatchesTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, incarnation: [32]u8, placement: raft_reconciler.PlacementIntent, current: metadata_table_manager.StoreRecord, binding: VoterBinding) !bool {
-        if (!current.live or current.drain_requested) return false;
+        // Shutdown waits for this placement to leave, while a frozen or
+        // decided handoff pins the placement. A live voter can finish the
+        // pinned operation under its exact roster, root and version.
+        if (!current.live or (current.drain_requested and !try successorPending(txn, group, binding.table))) return false;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const mount = binding.checked orelse ((try statementMountTxn(arena.allocator(), txn, group, incarnation, binding.table, placement.record.group_id, null)) orelse return false);
@@ -76713,6 +76711,27 @@ test "native Raft return cutover atomically replaces placement and survives a sn
     try std.testing.expectError(error.StatementStoreRootEnrollmentRequired, store.verifyStatementOwner(metadata_group, table_id, group, challenge, observation, .{}));
     try store.applyStandaloneCommand(metadata_group, .{ .apply_store_root_enrollment = enrollment });
     try store.verifyStatementOwner(metadata_group, table_id, group, challenge, observation, .{});
+    {
+        // Drain can race both a parent seal and a lost installation reply.
+        // Neither changes the enrolled identity. New admissions still fail.
+        var staged = try store.store.beginWriteTxn();
+        defer staged.abort();
+        var owner = (try store.loadStoreHeaderTxn(&staged, metadata_group, candidate.placement.store)).?;
+        defer metadata_table_manager.freeStore(a, owner);
+        owner.drain_requested = true;
+        _ = try store.writeStoreComponentsTxn(&staged, metadata_group, owner.store_id, owner, true, null, null);
+        var key: [192]u8 = undefined;
+        inline for (.{ statementSplitFreezeKey, statementSplitDecisionKey }) |keyFor| {
+            try std.testing.expect(try store.statementPreparationKey(&staged, metadata_group, incarnation, table_id, candidate) == null);
+            const guard = try keyFor(&key, metadata_group, table_id);
+            try staged.put(guard, "reserved");
+            try std.testing.expectEqual(roots[0].public_key, (try store.statementPreparationKey(&staged, metadata_group, incarnation, table_id, candidate)).?);
+            var stale = candidate;
+            stale.placement.version += 1;
+            try std.testing.expect(try store.statementPreparationKey(&staged, metadata_group, incarnation, table_id, stale) == null);
+            try staged.delete(guard);
+        }
+    }
     // Exercise statement enrollment against a staged split image. The
     // original voter roots and roster are unchanged. Neither the original
     // routed identity nor a private or stale reservation can authorize it.
@@ -80905,7 +80924,7 @@ fn requireSnapshotAuthority(alloc: std.mem.Allocator, view: BorrowedTableProject
 }
 
 fn checkPublishedStatementDonor(
-    frozen_image: []const u8,
+    merger: *ApplyStore,
     request: statement_activation.Split.Freeze,
     prior_proofs: [2]statement_activation.Split.Frozen,
     signer: @import("antfly_local_sources").storage_db_root_signing_identity.State,
@@ -80931,13 +80950,9 @@ fn checkPublishedStatementDonor(
     }
     const decision = try (Split.Decision{ .prior = request.prior, .split = request.split, .sequence = sequence, .proofs = &proofs }).encode(a);
     const digest = Split.Publication.identity(decision);
-    var source = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/merge", .{tmp.sub_path}) });
-    defer source.deinit();
-    try std.testing.expect(try source.snapshotBuilder().installSnapshot(alloc, group, 10, frozen_image));
-    try source.applyStandaloneCommand(group, .{ .decide_statement_split = decision });
 
-    // An elected receiver can prove the installation under a different
-    // enrolled root. The original signers still authenticate both seals.
+    // Elect a different receiver after the decision. Both voters must
+    // already be present when the freeze pins the placement versions.
     const seed: [32]u8 = @splat(11);
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
     const elected: @TypeOf(signer) = .{ .root_incarnation = 8, .seed = seed, .public_key = pair.public_key.toBytes() };
@@ -80945,8 +80960,8 @@ fn checkPublishedStatementDonor(
     mounted.placement = .{ .node = 4, .store = 5, .replica = 6, .version = 1, .root = elected.root_incarnation };
     mounted.primary_root = 404;
     for ([_]u64{ 2, 4 }) |node|
-        try source.applyStandaloneCommand(group, .{ .register_node = .{ .node_id = node, .role = "data", .lifecycle = metadata_table_manager.node_lifecycle_active } });
-    try source.applyStandaloneCommand(group, .{ .register_store = .{
+        try merger.applyStandaloneCommand(group, .{ .register_node = .{ .node_id = node, .role = "data", .lifecycle = metadata_table_manager.node_lifecycle_active } });
+    try merger.applyStandaloneCommand(group, .{ .register_store = .{
         .node_id = 4,
         .store_id = 5,
         .role = "data",
@@ -80962,14 +80977,31 @@ fn checkPublishedStatementDonor(
         .root_incarnation = elected.root_incarnation,
         .public_key = elected.public_key,
     }, seed);
-    try source.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, enrollment, .{}) });
+    try merger.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, enrollment, .{}) });
     var proposal: @FieldType(TransitionCommand, "upsert_replica_intent") = .{
         .expected_metadata_version = null,
         .expected_version_fence = 0,
         .expected_target_drain_requested = false,
         .replacement = .{ .record = .{ .group_id = plan.destination, .local_node_id = 4, .replica_id = 6 }, .store_id = 5, .peer_node_ids = &.{ 2, 4 } },
     };
-    try source.applyStandaloneCommand(group, .{ .upsert_replica_intent = proposal });
+    try merger.applyStandaloneCommand(group, .{ .upsert_replica_intent = proposal });
+
+    const evidence = try request.encode(a);
+    try merger.applyStandaloneCommand(group, .{ .advance_statement_merge = .{
+        .table = request.prior.table,
+        .transition = plan.transition,
+        .generation = request.split.fence_generation,
+        .action = .freeze,
+        .evidence = evidence,
+    } });
+    const captured = try merger.pendingStatementFreeze(a, group, request.prior.table, .{}) orelse return error.MissingStatementFreeze;
+    try std.testing.expectEqualSlices(u8, evidence, captured);
+    const frozen_image = try merger.snapshotBuilder().buildSnapshot(a, group);
+    var source = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/merge", .{tmp.sub_path}) });
+    defer source.deinit();
+    try std.testing.expect(try source.snapshotBuilder().installSnapshot(alloc, group, 10, frozen_image));
+    try source.applyStandaloneCommand(group, .{ .decide_statement_split = decision });
+
     const position: @TypeOf(proofs[0].progress.position) = .{ .term = 8, .index = 80 };
     const cut = try Split.successorPair(&plan, mounted, proofs, .{ signer.public_key, signer.public_key }, sequence, position);
     const floor = try visibility.successorFloor(cut.entry.owner, cut.parents());
@@ -80979,6 +81011,25 @@ fn checkPublishedStatementDonor(
     }, elected);
     const publication = try (Split.Publication{ .table = request.prior.table, .decision = digest, .owners = &.{installed} }).encode(a);
     const decided_image = try source.snapshotBuilder().buildSnapshot(a, group);
+    {
+        // Lose the metadata leader between the installation receipt and
+        // publication. A delayed watermark update must leave the receipt valid.
+        var cold = try ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/decided-merge", .{tmp.sub_path}) });
+        defer cold.deinit();
+        try std.testing.expect(try cold.snapshotBuilder().installSnapshot(alloc, group, 11, decided_image));
+        var refresh = proposal;
+        refresh.expected_metadata_version = 1;
+        refresh.expected_version_fence = 1;
+        refresh.replacement.record.metadata_version = 1;
+        refresh.replacement.relocation_doc_count_watermark = 4;
+        try cold.applyStandaloneCommand(group, .{ .upsert_replica_intent = refresh });
+        const delivery = try cold.statementSplitDelivery(a, group, request.prior.table, plan.destination, digest, .{});
+        try std.testing.expectEqualSlices(u8, decision, delivery.decision);
+        try std.testing.expectEqual(signer.public_key, delivery.parent_key);
+        try std.testing.expectEqual(signer.public_key, delivery.other_parent_key.?);
+        try cold.applyStandaloneCommand(group, .{ .publish_statement_split = publication });
+        try cold.requireStatementActivation(group, plan.next, .{});
+    }
     try source.applyStandaloneCommand(group, .{ .publish_statement_split = publication });
     try source.requireStatementActivation(group, plan.next, .{});
     const image = try source.snapshotBuilder().buildSnapshot(a, group);

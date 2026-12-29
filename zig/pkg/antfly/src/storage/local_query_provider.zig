@@ -221,11 +221,13 @@ fn executeSearch(
         execution_req.native_query_cut = null;
         execution_req.identity_read_generation = null;
     };
-    // Raw worker pages are reduced by their coordinator. A final page
-    // and its aggregates must come from one native statement, even when
-    // the caller crossed the storage ABI.
+    // A raw shard page leaves reduction to its coordinator. A retained
+    // replay carries the whole original cover, even when it has one range.
+    // That owner alone can fold the original rows. Use the descriptor from
+    // before narrowing the cut to the already-open physical generation.
+    const raw = request.execution_options.enabled != 0 and request.execution_options.raw_search_result != 0;
     const finalize_aggregations = execution_req.aggregations_json.len != 0 and
-        !(request.execution_options.enabled != 0 and request.execution_options.raw_search_result != 0);
+        (!raw or owned.req.usesRetainedQueryCarrier());
     const statement = if (finalize_aggregations)
         db.tryStatementAggregation(alloc, execution_req) catch |err| return fail(err, executeOperation(request.dialect), out_failure)
     else

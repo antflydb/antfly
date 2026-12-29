@@ -4129,12 +4129,16 @@ pub fn metadataApplyStoreProjection(
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
         .catalog_table_projection, .catalog_table_definition => blk: {
-            const deadline_ns: ?u64 = if (request.arg0 == 0) null else request.arg0;
+            if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
+            const budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget = .{
+                .deadline_ns = if (request.arg0 == 0) null else request.arg0,
+                .cancellation = ownerQueryCancellation(&request.control),
+            };
             const name = request.key.slice();
             const observation = if (request.kind == .catalog_table_definition)
-                handle.store.captureCatalogTableDefinition(alloc, request.group_id, name, deadline_ns)
+                handle.store.captureCatalogTablePoint(alloc, request.group_id, name, budget, true)
             else
-                handle.store.captureCatalogTableProjection(alloc, request.group_id, name, deadline_ns);
+                handle.store.captureCatalogTablePoint(alloc, request.group_id, name, budget, false);
             const value = observation catch |err| break :blk if (err == error.CatalogRoutingSnapshotTimeout)
                 .timeout
             else

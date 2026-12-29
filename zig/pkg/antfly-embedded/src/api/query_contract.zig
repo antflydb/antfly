@@ -2890,10 +2890,13 @@ fn applySearchRequestFields(
     req.fields = fields;
     req.include_all_fields = include_all_fields;
 
-    req.include_stored = include_all_fields or fields.len > 0 or req.reranker != null or req.hasHitEvaluation() or req.field_projection_json.len != 0;
-    // Scoring still needs the document when the public field list is
-    // explicitly empty. Project only after the score has been computed.
-    req.defer_stored_projection = req.field_projection_json.len != 0 or req.hasHitEvaluation() or req.reranker != null or canDeferStoredProjection(fields) or
+    // A complete ordered page can also supply the aggregate input. Retain
+    // those rows even when the public mask hides every source field.
+    const masked_aggregate = !include_all_fields and fields.len == 0 and req.aggregations_json.len != 0 and
+        (req.order_by.len != 0 or req.remote_snapshot != null);
+    const private_source = masked_aggregate or req.reranker != null or req.hasHitEvaluation() or req.field_projection_json.len != 0;
+    req.include_stored = include_all_fields or fields.len > 0 or private_source;
+    req.defer_stored_projection = private_source or canDeferStoredProjection(fields) or
         !req.hierarchy_match_include_all_fields or
         !req.hierarchy_source_include_all_fields or
         !req.hierarchy_unit_include_all_fields;
@@ -21906,6 +21909,21 @@ test "logical query public canonical threshold survives lowering and worker tran
     try std.testing.expect(!filtered_query.req.full_text.?.bool_query.pure_should_optional);
     const invalid = "{\"query\":{\"bool\":{\"should\":[{\"contains\":\"needle\",\"field\":\"content\"}],\"minimum_should_match\":2}}}";
     try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "docs", invalid));
+}
+
+test "api query contract ordered aggregates retain hidden inputs without a reranker" {
+    const a = std.testing.allocator;
+    var page = try parsePublicQueryRequest(a, null, "docs",
+        \\{"fields":[],"limit":2,"order_by":[{"field":"_id"}],"aggregations":{"total":{"type":"sum","field":"amount"}}}
+    );
+    defer page.deinit(a);
+    try std.testing.expect(!page.req.include_all_fields and page.req.fields.len == 0);
+    try std.testing.expect(page.req.include_stored and page.req.defer_stored_projection);
+    const wire = try @import("query_execution_contract.zig").encodeQueryRequest(a, page.req);
+    defer a.free(wire);
+    var worker = try parseQueryRequest(a, null, "docs", wire);
+    defer worker.deinit(a);
+    try std.testing.expect(worker.req.include_all_fields and worker.req.include_stored);
 }
 
 test "api query contract empty fields suppress private scoring sources and their receipts" {

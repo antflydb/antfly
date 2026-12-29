@@ -752,10 +752,9 @@ pub const Plan = struct {
     /// Standalone restore uses the same wire format with local ownership.
     pub fn requireDistributedTimelines(self: *const Plan, alloc: std.mem.Allocator) !void {
         for (self.targets) |*target| {
-            // A relational rewrite can also replace a document dependency.
-            // Its preserved schema determines the new table's policy.
-            if (target.population != null or target.frozen_population != null or
-                target.native_reset != null or target.schema_only_snapshot != null or target.materialized_view != null) continue;
+            // Classify every destination by its physical definition. A SQL
+            // rewrite can preserve documents, and a query population must
+            // never reserve a document timeline for a relational table.
             const required = tables.freshDocumentTimeline(alloc, target.table) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidRestoreStaging,
@@ -3326,6 +3325,10 @@ test "relational integrity restore staging query population derives owner scopes
     defer decoded.deinit();
     try decoded.value.plan.?.validate(a);
     try std.testing.expectEqualDeep(capture, decoded.value.plan.?.targets[0].population.?);
+    try plan.requireDistributedTimelines(a);
+    targets[0].table.requires_statement_timeline = true;
+    try std.testing.expectError(error.InvalidRestoreStaging, plan.requireDistributedTimelines(a));
+    targets[0].table.requires_statement_timeline = false;
     targets[0].source_table_id = 9;
     try std.testing.expectError(error.InvalidRestoreStaging, plan.validate(a));
     targets[0].source_table_id = 0;

@@ -1352,7 +1352,8 @@ pub fn bindSplitParents(service: anytype, arena: std.mem.Allocator, command: met
     var scratch = std.heap.ArenaAllocator.init(service.alloc);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const view = try store.captureCatalogTableProjection(a, service.metadata_group_id, contract.table_name, request.deadline_ns);
+    const budget = MetadataHttpService.statementBudget(request);
+    const view = try store.captureCatalogTablePoint(a, service.metadata_group_id, contract.table_name, budget, false);
     if (view.tables.len != 1 or view.tables[0].table_id != contract.table_id or
         view.ranges.len == 0 or view.ranges.len >= 4096) return error.InvalidTableTransitionFence;
     const ids = try orderedStatementGroups(a, a, view.ranges);
@@ -1368,7 +1369,7 @@ pub fn bindSplitParents(service: anytype, arena: std.mem.Allocator, command: met
         .generation = step.generation,
         .activation = step.activation,
         .ids = ids,
-    }, .{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation }) orelse return error.InvalidTableTransitionFence;
+    }, budget) orelse return error.InvalidTableTransitionFence;
     try request.ensureActive();
     return bound;
 }
@@ -14735,6 +14736,17 @@ pub const MetadataHttpService = struct {
         }
     };
 
+    fn decoderProbeBudget(request: api_operation.RequestContext, io: std.Io, cancellation: *const http_common.RequestCancellation) metadata_http_client.RequestBudget {
+        // Peer timeouts and retries run on the outbound transport's clock.
+        const clock = StatementBudget.initIo(null, io);
+        const limit = clock.nowNs() +| reallocation_protocol_probe_timeout_ns;
+        return .{
+            .deadline_ns = @min(limit, clock.deadlineFrom(statementBudget(request)) orelse limit),
+            .io = io,
+            .cancellation = cancellation,
+        };
+    }
+
     // Proposal-time admission must not instantiate the network/activation path:
     // activation itself proposes a command, and callers may hold mutation locks.
     fn ensureTableTopologyProtocolReadyMode(self: *MetadataHttpService, request: api_operation.RequestContext, minimum_version: u16, comptime cached_only: bool, comptime commit_activation: bool) !TableTopologyProtocolReadiness {
@@ -14856,7 +14868,8 @@ pub const MetadataHttpService = struct {
                 table_topology_protocol_probe_wait_ns,
             );
         };
-        defer probe_lease.deinit();
+        var lease_held = true;
+        defer if (lease_held) probe_lease.deinit();
         if (if (statement) null else coordinator.reusableOutcome(
             expected_readiness,
             platform_time.monotonicNs(),
@@ -14889,13 +14902,9 @@ pub const MetadataHttpService = struct {
             };
         };
 
-        const now_ns = platform_time.monotonicNs();
-        const request_deadline = request.deadline_ns orelse std.math.maxInt(u64);
-        var transport_cancellation = http_common.RequestCancellation.fromToken(request.cancellation);
-        const probe_budget = metadata_http_client.RequestBudget{
-            .deadline_ns = @min(now_ns +| reallocation_protocol_probe_timeout_ns, request_deadline),
-            .cancellation = &transport_cancellation,
-        };
+        const probe_io = self.raft.host.http_host.outboundIo();
+        const transport_cancellation = http_common.RequestCancellation.fromToken(request.cancellation);
+        const probe_budget = decoderProbeBudget(request, probe_io, &transport_cancellation);
         const ProbeSlot = struct {
             node_id: u64 = 0,
             base_uri: ?[]const u8 = null,
@@ -14966,7 +14975,6 @@ pub const MetadataHttpService = struct {
         // early configuration error can never leave work borrowing `slots`.
         diagnostic_stage = .transport;
         diagnostic_member = null;
-        const probe_io = self.raft.host.http_host.outboundIo();
         var batch_start: usize = 0;
         while (batch_start < slots.len) : (batch_start += table_topology_protocol_probe_concurrency) {
             (request.ensureActive() catch |zig017_err| {
@@ -15029,6 +15037,13 @@ pub const MetadataHttpService = struct {
         // ready cache: ordinary proposals must not confuse it with committed
         // durable activation. The background worker owns that next intent.
         if (!commit_activation) return expected_readiness;
+        // CREATE and reconciliation can already hold the catalog gate
+        // when they need a live statement vote. Release the fanout lane
+        // before taking that gate. Statement votes never update the cache.
+        if (statement) {
+            probe_lease.deinit();
+            lease_held = false;
+        }
         // Record only after every protected member has demonstrated support.
         // Hold membership admission through proposal, then wait without its lock.
         var activation = required_activation;
@@ -23990,8 +24005,13 @@ test "statement recovery uses the owner clock for metadata and installation atte
     try request.ensureActive();
     const retry = MetadataHttpService.statementAttempt(request, std.math.maxInt(u64));
     try std.testing.expectEqual(round.deadline_ns, retry.deadline_ns);
+    const signal = http_common.RequestCancellation.fromToken(request.cancellation);
+    const probe = MetadataHttpService.decoderProbeBudget(request, sim.io(), &signal);
+    try std.testing.expectEqual(round.deadline_ns.?, probe.deadline_ns);
+    try std.testing.expectEqual(round.nowNs(), probe.nowNs());
     canceled.store(true, .release);
     try std.testing.expect(retry.cancellation.isCancelled());
+    try std.testing.expect(probe.cancellation.?.isCancelled());
 }
 
 test "statement recovery drains only completed fresh activations and yields on a bounded budget" {

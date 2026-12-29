@@ -1380,6 +1380,9 @@ pub fn Group(comptime Peer: type) type {
 
         pub fn ensureStatementReady(self: *Self, token: jobs.WorkToken) !void {
             const cut = try self.readWorkCut(token);
+            // encodeProposalAt checks the live quorum when publishing.
+            // Only a missing or stale enrollment needs another probe here.
+            if (try self.decoderCapabilityReady(statement_decoder_key, topology_protocol.statement_version)) return;
             _ = try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, topology_protocol.statement_version);
         }
 
