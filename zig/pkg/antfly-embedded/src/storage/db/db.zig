@@ -49269,6 +49269,7 @@ pub const DB = struct {
             .range_projection_current = rangeProjectionCurrentCallback,
             .live_filter_doc_set = liveFilterDocSetCallback,
             .live_filter_doc_set_controlled = textLiveFilterDocSetControlledCallback,
+            .sparse_text_visibility = sparseTextVisibilityCallback,
             // An absent legacy summary is unknown, not a reason to scan the
             // primary population before searching selective postings.
             .all_docs_visible = allDocsVisibleFastCallback,
@@ -50134,6 +50135,12 @@ pub const DB = struct {
         return ttl_visible;
     }
 
+    fn sparseTextVisibilityCallback(ctx: ?*anyopaque, alloc: Allocator, generation: ?u64, control: db_query_search.QueryExecutionControl) anyerror!?doc_identity.SparseTextVisibility {
+        const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+        if (ttlDurationNs(self) != 0) return null;
+        return doc_identity.sparseTextVisibilityAlloc(alloc, self.core.store, generation, control);
+    }
+
     /// The adaptive text path is identity-only; TTL tables retain their full
     /// visibility fallback. Its bulk scan must obey the request deadline.
     fn textLiveFilterDocSetControlledCallback(ctx: ?*anyopaque, alloc: Allocator, set: *const doc_set.ResolvedDocSet, generation: ?u64, control: db_query_search.QueryExecutionControl) anyerror!doc_set.ResolvedDocSet {
@@ -50143,12 +50150,34 @@ pub const DB = struct {
         var result = if (try self.allDocsVisibleSummaryFast(generation))
             try doc_set.cloneAlloc(alloc, set)
         else if (set.* == .all)
-            try self.broadLiveDocSetCachedAllocControlled(alloc, generation, control)
+            (try self.textLiveDocSetCachedAlloc(alloc, generation, control)) orelse
+                try self.broadLiveDocSetCachedAllocControlled(alloc, generation, control)
         else
             try doc_identity.visibleFilteredDocSetFromStoreAlloc(alloc, self.core.store, set, generation);
         errdefer result.deinit(alloc);
         try control.check();
         return result;
+    }
+
+    fn textLiveDocSetCachedAlloc(self: *DB, alloc: Allocator, generation: ?u64, control: db_query_search.QueryExecutionControl) !?doc_set.ResolvedDocSet {
+        const cache = &self.core.identity_visibility;
+        if (generation) |gen| {
+            lockAtomic(&cache.live_mutex);
+            defer cache.live_mutex.unlock();
+            if (cache.text_live_generation == gen) return try doc_set.cloneAlloc(alloc, &cache.text_live_set.?);
+        }
+        var computed = (try doc_identity.visibleDocSetFromVisibilityChunksAlloc(alloc, self.core.store, generation, control)) orelse return null;
+        errdefer computed.deinit(alloc);
+        if (generation) |gen| {
+            // Caching is best-effort; the computed set is still returned.
+            const cloned = doc_set.cloneAlloc(self.alloc, &computed) catch return computed;
+            lockAtomic(&cache.live_mutex);
+            defer cache.live_mutex.unlock();
+            if (cache.text_live_set) |*old| old.deinit(self.alloc);
+            cache.text_live_set = cloned;
+            cache.text_live_generation = gen;
+        }
+        return computed;
     }
 
     fn ttlVisibleResolvedDocSetNoLockAlloc(
@@ -83020,6 +83049,162 @@ test "db query capture preserves borrowed statement admission through sealing" {
     try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"score\":2}" }}, .sync_level = .full_index });
     var replay = db.core.snapshot_replay_admission.tryAcquireCapture() orelse return error.TestExpectedReplayAdmission;
     replay.release();
+}
+
+test "text live visibility avoids broad cache rebuilds after writes and a real deletion" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("sparse-text-visibility");
+    defer directory.cleanup();
+    defer cleanupTempDir(directory.path().ptr);
+    var db = try DB.open(a, std.mem.span(directory.path().ptr), .{
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const writes = try arena.allocator().alloc(types.BatchWrite, 1200);
+    for (writes, 0..) |*write, i| write.* = .{
+        .key = try std.fmt.allocPrint(arena.allocator(), "doc:{d}", .{i}),
+        .value = "{\"body\":\"common\"}",
+    };
+    try db.batch(.{ .writes = writes, .sync_level = .full_index });
+    try db.batch(.{ .deletes = &.{"doc:1"}, .sync_level = .full_index });
+    // Cross the 1024-candidate threshold after each new publication. Moving
+    // the same ID in and out of the postings also exercises stale text rows.
+    for ([_][]const u8{ "doc:2", "doc:2", "doc:new", "doc:1" }, 0..) |key, i| {
+        try db.batch(.{
+            .writes = &.{.{ .key = key, .value = if (i == 0) "{\"body\":\"rare\"}" else "{\"body\":\"common\"}" }},
+            .sync_level = .full_index,
+        });
+        var result = try db.search(a, .{
+            .full_text = .{ .match = .{ .field = "body", .text = "common" } },
+            .limit = @intCast(writes.len + 1),
+            .include_stored = false,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(1198 + i, result.hits.len);
+        try std.testing.expect(db.core.identity_visibility.live_set == null);
+        try std.testing.expect(db.core.identity_visibility.text_live_set == null);
+    }
+}
+
+test "db broad text search after deletions uses visibility chunks" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("text-visibility-chunks");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const count = 6000;
+    const writes = try arena.allocator().alloc(types.BatchWrite, count);
+    for (writes, 0..) |*write, i| write.* = .{ .key = try std.fmt.allocPrint(arena.allocator(), "doc:{d:0>4}", .{i}), .value = "{\"body\":\"harbor\"}" };
+    try db.batch(.{ .writes = writes, .sync_level = .full_index });
+
+    const cache = &db.core.identity_visibility;
+    const request: types.SearchRequest = .{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "body", .text = "harbor" } },
+        .limit = count + 1,
+        .include_stored = false,
+    };
+    // Stay above the sparse fast path, even after resurrecting doc:0001.
+    var deletes: [1026][]const u8 = undefined;
+    for (deletes[0..1024], writes[1000..2024]) |*key, write| key.* = write.key;
+    deletes[1024] = "doc:0001";
+    deletes[1025] = "doc:5999";
+    const steps = [_]struct { batch: types.BatchRequest, hits: usize, missing: []const []const u8 }{
+        .{ .batch = .{ .deletes = &deletes, .sync_level = .full_index }, .hits = count - deletes.len, .missing = &.{ "doc:0001", "doc:5999" } },
+        // One deleted document returns and a live one is rewritten.
+        .{ .batch = .{ .writes = &.{ writes[1], writes[2] }, .sync_level = .full_index }, .hits = count - deletes.len + 1, .missing = &.{"doc:5999"} },
+        .{ .batch = .{ .writes = &.{.{ .key = "doc:0003", .value = "{\"body\":\"valley\"}" }}, .sync_level = .full_index }, .hits = count - deletes.len, .missing = &.{ "doc:0003", "doc:5999" } },
+    };
+    for (steps) |step| {
+        try db.batch(step.batch);
+        for (0..2) |_| {
+            var result = try db.search(alloc, request);
+            defer result.deinit();
+            try std.testing.expectEqual(step.hits, result.hits.len);
+            for (result.hits) |hit| for (step.missing) |id| try std.testing.expect(!std.mem.eql(u8, hit.id, id));
+            try std.testing.expectEqual(try db.currentIdentityReadGeneration(), cache.text_live_generation.?);
+            try std.testing.expect(cache.live_set == null);
+        }
+    }
+}
+
+// Run with ANTFLY_SEARCH_FILTER_BENCH=1 and the antfly-query-capture-test
+// target, -Dtest-filter='search filter cost benchmark' -Doptimize=fast.
+test "search filter cost benchmark" {
+    if (platform.env.getenv("ANTFLY_SEARCH_FILTER_BENCH") == null) return error.SkipZigTest;
+    const a = std.heap.c_allocator;
+    var directory = try TestDirectory.init("search-filter-cost");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"body":{"type":"string","x-antfly-types":["text"]},"group_id":{"type":"number","x-antfly-types":["numeric"],"x-antfly-field":{"type":"numeric","sortable":true}}}}}}}
+    );
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    var rng = std.Random.DefaultPrng.init(1);
+    for (0..200) |batch_id| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var writes: [1000]types.BatchWrite = undefined;
+        for (&writes, 0..) |*write, i| {
+            const group = 1 + rng.random().uintLessThan(u32, 1600);
+            const word = if (rng.random().uintLessThan(u32, 20) == 0) "common" else if (rng.random().uintLessThan(u32, 1000) == 0) "rare" else "other";
+            write.* = .{
+                .key = try std.fmt.allocPrint(arena.allocator(), "doc:{d}", .{batch_id * writes.len + i}),
+                .value = try std.fmt.allocPrint(arena.allocator(), "{{\"body\":\"{s}\",\"group_id\":{d}}}", .{ word, group }),
+            };
+        }
+        try db.batch(.{ .writes = &writes, .sync_level = .full_index });
+    }
+    const bench = struct {
+        fn run(engine: *DB, word: []const u8, n: usize, rewrite: bool) !void {
+            const alloc = std.heap.c_allocator;
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(alloc);
+            try body.print(alloc, "{{\"limit\":10,\"full_text_search\":{{\"match\":\"{s}\",\"field\":\"body\"}}", .{word});
+            if (n > 0) {
+                try body.appendSlice(alloc, ",\"filter_query\":{\"disjuncts\":[");
+                for (1..n + 1) |id| {
+                    if (id != 1) try body.append(alloc, ',');
+                    try body.print(alloc, "{{\"field\":\"group_id\",\"min\":{d},\"max\":{d},\"inclusive_min\":true,\"inclusive_max\":true}}", .{ id, id });
+                }
+                try body.appendSlice(alloc, "]}");
+            }
+            try body.append(alloc, '}');
+            var samples: [5]u64 = undefined;
+            var hits: usize = 0;
+            for (0..samples.len + 1) |i| {
+                if (rewrite) try engine.batch(.{ .writes = &.{.{ .key = "doc:1", .value = if (i % 2 == 0) "{\"group_id\":1,\"body\":\"even\"}" else "{\"group_id\":1,\"body\":\"odd\"}" }}, .sync_level = .full_index });
+                const started = monotonicTimeNs();
+                var parsed = try @import("../../api/query_contract.zig").parsePublicQueryRequest(alloc, null, "items", body.items);
+                defer parsed.deinit(alloc);
+                var result = try engine.search(alloc, parsed.req);
+                defer result.deinit();
+                if (i != 0) samples[i - 1] = (monotonicTimeNs() - started) / std.time.ns_per_us;
+                hits = result.hits.len;
+                try std.testing.expect(hits > 0);
+            }
+            std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+            std.debug.print("FILTER_BENCH word={s} values={d} rewrite={} deleted={d} hits={d} median_us={d} sorted_us={any}\n", .{ word, n, rewrite, engine.core.identity_visibility.summary.?.tombstone_ordinals, hits, samples[2], samples });
+        }
+    };
+    for ([_]usize{ 1, 10, 40, 100 }) |n| try bench.run(&db, "common", n, false);
+    for (0..2) |i| {
+        if (i != 0) try db.batch(.{ .deletes = &.{"doc:5"}, .sync_level = .full_index });
+        try bench.run(&db, "common", 0, true);
+        try bench.run(&db, "rare", 0, true);
+    }
+    try bench.run(&db, "common", 40, false);
 }
 
 // Opt-in native benchmark: avoids rebuilding HTTP/runtime archives while
@@ -171562,6 +171747,73 @@ test "db optional numeric range filters lexical and dense candidates on fresh an
                     }
                 }
             }
+        }
+    }
+}
+
+test "db text search filters by a list of numeric range values in one column scan" {
+    const a = std.testing.allocator;
+    const query_filters = @import("../../search/query.zig");
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{});
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"body":{"type":"string","x-antfly-field":{"type":"text"}},"group":{"type":"integer","x-antfly-field":{"type":"numeric","sortable":true}}}}}}}
+    );
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var writes: [200]types.BatchWrite = undefined;
+    for (&writes, 0..) |*write, i| write.* = .{
+        .key = try std.fmt.allocPrint(scratch, "doc:{d:0>3}", .{i}),
+        .value = try std.fmt.allocPrint(scratch, "{{\"body\":\"harbor\",\"group\":{d}}}", .{i % 50}),
+    };
+    try db.batch(.{ .writes = &writes, .sync_level = .full_index });
+
+    // Unordered, with a duplicate and a value no document has.
+    const groups = [_]u32{ 41, 3, 17, 3, 8, 99, 22, 30, 12, 26 };
+    var filter: std.ArrayList(u8) = .empty;
+    for (groups, 0..) |group, i| try filter.print(scratch,
+        \\{s}{{"numeric_range":{{"field":"group","min":{d},"max":{d},"inclusive_max":true}}}}
+    , .{ if (i == 0) "{\"disjuncts\":[" else ",", group, group });
+    try filter.appendSlice(scratch, "]}");
+
+    // Exercise the flat public disjunct syntax as well as storage-level
+    // numeric_range leaves. They must reach the same single column scan.
+    var public: std.ArrayList(u8) = .empty;
+    try public.appendSlice(scratch,
+        \\{"limit":200,"full_text_search":{"field":"body","match":"harbor"},"filter_query":{"disjuncts":[
+    );
+    for (groups, 0..) |group, i| {
+        if (i != 0) try public.append(scratch, ',');
+        try public.print(scratch,
+            \\{{"field":"group","min":{d},"max":{d},"inclusive_min":true,"inclusive_max":true}}
+        , .{ group, group });
+    }
+    try public.appendSlice(scratch, "]}}");
+    var parsed = try @import("../../api/query_contract.zig").parsePublicQueryRequest(a, null, "items", public.items);
+    defer parsed.deinit(a);
+    const internal: types.SearchRequest = .{
+        .index_name = "ft",
+        .limit = 200,
+        .include_stored = false,
+        .full_text = .{ .match = .{ .field = "body", .text = "harbor" } },
+        .filter_query_json = filter.items,
+    };
+    for ([_]types.SearchRequest{ internal, parsed.req }) |request| {
+        var scans: usize = 0;
+        query_filters.test_range_scans = &scans;
+        defer query_filters.test_range_scans = null;
+        var result = try db.search(a, request);
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), scans);
+        try std.testing.expectEqual(@as(usize, 32), result.hits.len);
+        for (result.hits) |hit| {
+            const group = try std.fmt.parseInt(u32, hit.id["doc:".len..], 10) % 50;
+            try std.testing.expect(std.mem.indexOfScalar(u32, &groups, group) != null);
         }
     }
 }
