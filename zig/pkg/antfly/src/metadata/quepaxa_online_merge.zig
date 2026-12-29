@@ -239,6 +239,36 @@ pub fn Adapter(comptime Group: type) type {
     };
 }
 
+const Merge = transitions.MergeTransitionRecord;
+const Action = enum { remove, rollback, admit, recover };
+
+fn mergeAction(a: Allocator, store: anytype, group: u64, record: Merge, allow_admission: bool) !?Action {
+    if (record.phase == .finalized and record.online == null) {
+        // The statement owner publishes the new bounds and retires the
+        // donor atomically. Never reclaim a pair whose donor still exists.
+        if (try store.getRange(a, group, record.donor_group_id)) |donor| {
+            metadata.freeRange(a, donor);
+            return null;
+        }
+    }
+    if (record.phase == .finalized or record.phase == .rolled_back) return .remove;
+    if (record.online == null and record.phase != .prepare) return null;
+    if (!try @import("reconciler.zig").allowOrdinaryMerge(a, store, group, record)) return null;
+    if (record.online != null) return .recover;
+    // A restart can disable admission between durable nomination and the
+    // online CAS. Only the untouched nomination can release its fence here.
+    if (!allow_admission or record.rollback_reason != null) return .rollback;
+    return .admit;
+}
+
+fn rollbackNomination(record: Merge) !Merge {
+    if (record.online != null or record.phase != .prepare) return error.OnlineMergeRevisionChanged;
+    var result = record;
+    result.phase = .rolled_back;
+    if (result.rollback_reason == null) result.rollback_reason = "Online merge is unavailable for these shards";
+    return result;
+}
+
 /// Walk durable merge records fairly across turns. The cursor is advisory.
 pub const Reconciler = struct {
     previous: u64 = 0,
@@ -256,24 +286,17 @@ pub const Reconciler = struct {
         const records = try group.store.listMergeTransitions(a, cut.group);
         defer group.store.freeMergeTransitions(a, records);
         self.artifact_peers.retainSnapshots(records);
-        var next: ?transitions.MergeTransitionRecord = null;
-        var first: ?transitions.MergeTransitionRecord = null;
+        const Candidate = struct { record: Merge, action: Action };
+        var next: ?Candidate = null;
+        var first: ?Candidate = null;
         for (records) |record| {
-            if (record.phase == .finalized and record.online == null) {
-                // Native publication retires the donor and commits the
-                // terminal row together. Only forget an already retired pair.
-                if (try group.store.getRange(a, cut.group, record.donor_group_id)) |donor| {
-                    metadata.freeRange(a, donor);
-                    continue;
-                }
-            } else if (record.phase != .finalized and record.phase != .rolled_back) {
-                if (record.online == null and (!allow_admission or record.phase != .prepare)) continue;
-                if (!try @import("reconciler.zig").allowLegacyMerge(a, group.store, cut.group, record)) continue;
-            }
-            if (first == null or record.transition_id < first.?.transition_id) first = record;
-            if (record.transition_id > self.previous and (next == null or record.transition_id < next.?.transition_id)) next = record;
+            const action = try mergeAction(a, group.store, cut.group, record, allow_admission) orelse continue;
+            const candidate = Candidate{ .record = record, .action = action };
+            if (first == null or record.transition_id < first.?.record.transition_id) first = candidate;
+            if (record.transition_id > self.previous and (next == null or record.transition_id < next.?.record.transition_id)) next = candidate;
         }
-        const record = next orelse first orelse return false;
+        const selected = next orelse first orelse return false;
+        const record = selected.record;
         self.previous = record.transition_id;
         var adapter: Adapter(Group) = .{
             .group = group,
@@ -282,12 +305,20 @@ pub const Reconciler = struct {
             .internal_service_secret = service.secret,
             .internal_service_issuer = service.issuer,
         };
-        if (record.phase == .finalized or record.phase == .rolled_back) {
-            try adapter.publish(cut, .{ .remove_merge_transition = .{ .transition_id = record.transition_id } });
-            return true;
+        switch (selected.action) {
+            .remove => {
+                try adapter.publish(cut, .{ .remove_merge_transition = .{ .transition_id = record.transition_id } });
+                return true;
+            },
+            .rollback => {
+                // Bind the no-effect rollback to the observed work cut. A
+                // racing admission changes that cut and must be recovered.
+                try adapter.publish(cut, .{ .upsert_merge_transition = try rollbackNomination(record) });
+                return true;
+            },
+            .admit => try catalog_http.runCatalogRequest(void, group, request, Group.ensureOnlineMergeReady, .{group}),
+            .recover => {},
         }
-        if (record.online == null and record.rollback_reason == null)
-            try catalog_http.runCatalogRequest(void, group, request, Group.ensureOnlineMergeReady, .{group});
 
         // The authenticated adapter and work token are turn-local. Keep
         // candidate selection across retries, including an ambiguous RPC.
@@ -304,22 +335,88 @@ pub const Reconciler = struct {
         if (record.online) |state| {
             _ = try runtime.driver.step(state, record.rollback_reason != null);
         } else {
-            // The legacy driver has not admitted any source effect in this
-            // backend. An explicitly ineligible or canceled request can
-            // release its catalog transition fence without touching data.
-            if (record.rollback_reason == null and try runtime.driver.admit.?(runtime.driver.ptr, record) != null) return true;
+            if (try runtime.driver.admit.?(runtime.driver.ptr, record) != null) return true;
+            // Probing eligibility may have advanced the catalog. Recheck
+            // the exact nomination before rolling it back at a fresh cut.
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
-            const observed = try catalog_http.runCatalogRequest(driver.Context, group, request, Adapter(Group).projectedContext, .{ &adapter, arena.allocator(), record.transition_id });
-            var rolled_back = observed.record;
-            if (rolled_back.online != null or rolled_back.phase != .prepare) return error.OnlineMergeRevisionChanged;
-            rolled_back.phase = .rolled_back;
-            if (rolled_back.rollback_reason == null) rolled_back.rollback_reason = "Online merge is unavailable for these shards";
-            try adapter.publish(observed.authority.quepaxa, .{ .upsert_merge_transition = rolled_back });
+            const observed = try Adapter(Group).admission(&adapter, arena.allocator(), record, request);
+            try adapter.publish(observed.authority.quepaxa, .{ .upsert_merge_transition = try rollbackNomination(observed.record) });
         }
         return true;
     }
 };
+
+test "QuePaxa merge recovery releases only an unadmitted nomination when admission is disabled" {
+    const Store = struct {
+        table: metadata.TableRecord = .{ .table_id = 1, .name = "rows", .schema_json = "{\"storage_mode\":\"relational\"}" },
+        donor: bool = true,
+
+        pub fn getTable(self: *@This(), a: Allocator, _: u64, _: u64) !?metadata.TableRecord {
+            return try metadata.cloneTable(a, self.table);
+        }
+
+        pub fn getRange(self: *@This(), a: Allocator, _: u64, id: u64) !?metadata.RangeRecord {
+            if (!self.donor) return null;
+            return try metadata.cloneRange(a, .{ .table_id = 1, .group_id = id, .start_key = "", .end_key = "m" });
+        }
+    };
+    const a = std.testing.allocator;
+    var store: Store = .{};
+    const queued: Merge = .{
+        .transition_id = 9,
+        .donor_group_id = 2,
+        .receiver_group_id = 3,
+        .allow_doc_identity_reassignment = true,
+        .table_contract = .{
+            .table_id = 1,
+            .table_name = "rows",
+            .schema_json = store.table.schema_json,
+            .indexes_json = "{}",
+            .source_identity = .{ .shard_id = 2, .range_id = 4 },
+            .target_identity = .{ .shard_id = 3, .range_id = 5 },
+        },
+    };
+    try std.testing.expectEqual(Action.admit, (try mergeAction(a, &store, 21, queued, true)).?);
+    try std.testing.expectEqual(Action.rollback, (try mergeAction(a, &store, 21, queued, false)).?);
+    const terminal = try rollbackNomination(queued);
+    try std.testing.expect(terminal.phase == .rolled_back and terminal.rollback_reason != null);
+    try std.testing.expectEqual(Action.remove, (try mergeAction(a, &store, 21, terminal, false)).?);
+
+    var canceled = queued;
+    canceled.rollback_reason = "canceled";
+    try std.testing.expectEqual(Action.rollback, (try mergeAction(a, &store, 21, canceled, true)).?);
+    try std.testing.expectEqualStrings("canceled", (try rollbackNomination(canceled)).rollback_reason.?);
+
+    var admitted = queued;
+    admitted.online = .{ .scope = .{
+        .fence = .{ .transition_id = 9, .attempt = 1, .peer_group_id = 3, .owner_group_id = 2, .role = .merge_source, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 4 }, .catalog_digest = @splat(7) },
+        .receiver_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 5 },
+        .consumer_epoch = 6,
+        .copy_attempt = .{ .donor_term = 8, .sequence = 1 },
+    } };
+    try std.testing.expectEqual(Action.recover, (try mergeAction(a, &store, 21, admitted, false)).?);
+    admitted.rollback_reason = "cancel after admission";
+    try std.testing.expectEqual(Action.recover, (try mergeAction(a, &store, 21, admitted, false)).?);
+    try std.testing.expectError(error.OnlineMergeRevisionChanged, rollbackNomination(admitted));
+    var copying = queued;
+    copying.phase = .bootstrap_peer;
+    try std.testing.expect(try mergeAction(a, &store, 21, copying, false) == null);
+    try std.testing.expectError(error.OnlineMergeRevisionChanged, rollbackNomination(copying));
+
+    store.table.schema_json = "{}";
+    store.table.requires_statement_timeline = true;
+    try std.testing.expect(try mergeAction(a, &store, 21, queued, false) == null);
+    store.table.statement_timeline = .{ .activation_epoch = 1, .lineage = @splat(1) };
+    try std.testing.expect(try mergeAction(a, &store, 21, queued, false) == null);
+    try std.testing.expect(try mergeAction(a, &store, 21, queued, true) == null);
+    try std.testing.expectEqual(Action.remove, (try mergeAction(a, &store, 21, terminal, false)).?);
+    var published = queued;
+    published.phase = .finalized;
+    try std.testing.expect(try mergeAction(a, &store, 21, published, false) == null);
+    store.donor = false;
+    try std.testing.expectEqual(Action.remove, (try mergeAction(a, &store, 21, published, false)).?);
+}
 
 fn dagProducerRoster(alloc: Allocator, snapshot: *const api.AdminSnapshot, expected: online.State) ![]online.DagProducer {
     if (snapshot.peer_view or snapshot.planning_view) return error.MetadataSnapshotUnavailable;

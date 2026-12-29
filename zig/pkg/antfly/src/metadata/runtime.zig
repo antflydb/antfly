@@ -1844,18 +1844,44 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
             try workers.concurrent(io, Runtime.runCatalogPublication, .{ server, io, options.api.resource_manager });
             if (cdc_payload != null or lake_resolver != null)
                 try workers.concurrent(io, Runtime.runReplicationSources, .{ server, io, options.root, options.api, cdc_payload, lake_resolver });
-            if (server.host.profile.runsSuccessorWorker())
-                try workers.concurrent(io, Runtime.runSuccessorReconciliation, .{ server, io, options.allocation });
-            // Prepared timelines and admitted splits survive a change in
-            // initial placement policy. Each driver checks its current owner.
-            try workers.concurrent(io, Runtime.runStatementReconciliation, .{ server, io });
-            try workers.concurrent(io, Runtime.runSplitReconciliation, .{ server, io, options.allocation });
-            if (server.host.profile.initial_placement_backend == .quepaxa)
-                try workers.concurrent(io, Runtime.runOnlineMergeReconciliation, .{ server, io });
+            try startCatalogRangeWorkers(&workers, io, server, options.allocation);
             try supervisor.publishReady();
             active = true;
         }
         try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
+}
+
+fn startCatalogRangeWorkers(workers: anytype, io: std.Io, server: anytype, allocation: antfly.metadata.reconciler.Reconciler.Config) !void {
+    const Runtime = @TypeOf(server.*);
+    if (server.host.profile.runsSuccessorWorker())
+        try workers.concurrent(io, Runtime.runSuccessorReconciliation, .{ server, io, allocation });
+    // Initial placement policy controls new work. Existing transitions and
+    // terminal records still need their owners after a policy change.
+    try workers.concurrent(io, Runtime.runStatementReconciliation, .{ server, io });
+    try workers.concurrent(io, Runtime.runSplitReconciliation, .{ server, io, allocation });
+    try workers.concurrent(io, Runtime.runOnlineMergeReconciliation, .{ server, io });
+}
+
+test "QuePaxa merge recovery starts after changing initial placement to Raft" {
+    const Fixture = struct {
+        host: struct { profile: catalog_voter.Profile },
+        starts: usize = 0,
+
+        fn concurrent(_: *@This(), _: std.Io, comptime callback: anytype, args: anytype) !void {
+            @call(.auto, callback, args);
+        }
+        fn runSuccessorReconciliation(_: *@This(), _: std.Io, _: antfly.metadata.reconciler.Reconciler.Config) void {}
+        fn runStatementReconciliation(_: *@This(), _: std.Io) void {}
+        fn runSplitReconciliation(_: *@This(), _: std.Io, _: antfly.metadata.reconciler.Reconciler.Config) void {}
+        fn runOnlineMergeReconciliation(self: *@This(), _: std.Io) void {
+            self.starts += 1;
+        }
+    };
+    for ([_]@import("initial_placement.zig").Backend{ .raft, .quepaxa }) |backend| {
+        var fixture: Fixture = .{ .host = .{ .profile = .{ .group = 21, .incarnation = @splat(1), .initial_placement = true, .initial_placement_backend = backend } } };
+        try startCatalogRangeWorkers(&fixture, std.testing.io, &fixture, .{});
+        try std.testing.expectEqual(@as(usize, 1), fixture.starts);
     }
 }
 

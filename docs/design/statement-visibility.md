@@ -421,11 +421,14 @@ debt. Storage errors must propagate.
 An installed shard orders history consumers, source plans, scope changes,
 retirement and producer closure at the same physical prefix as rows.
 The control keeps its typed inner protocol. Every stamped command
-carries the route descriptor, admitted catalog revision and index
-projection. Replay rejects a missing projection even when the mounted
-descriptor still contains identical indexes.
-The admission point checks the live owner. Followers validate the
-replicated identity and descriptor without consulting a newer catalog.
+carries a physical route and a required catalog cut. The route binds the
+mounted root, placement and document identity. The cut binds the catalog
+revision, schema and index definitions used to prepare that command.
+Schema and index edits advance the cut without replacing the shard.
+Admission checks the live owner. Followers reject an older cut, a missing
+projection or different definitions at the same revision. Replay applies
+the recorded definitions to the verified route, even after further edits.
+It never consults a newer catalog.
 A legacy transaction resolver can change rows and cannot enter this path.
 
 Raft installs a one-proposal permit after revalidating the current

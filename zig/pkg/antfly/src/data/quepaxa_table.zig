@@ -2856,7 +2856,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else try splitPolicy(@TypeOf(observed)).plan(observed.state, observed.terminal, command.transition_id, command.attempt_epoch, command.destination_group_id, command.kind, command.split_key) == .idempotent;
             try requireSameStatementPrefix(try observeMountedStatement(self, read), expected);
             if (done) return prefix.cut.index;
-            const bytes = try runtime.DataServer.prepareStatementSourceStep(a, store, read.owner, read.descriptor, target, installed.value.bounds, read.deadline_ns, prefix.config.epoch, prefix.cut.index, grant, requested, command.split_key, step.sequence, .{ .start = range.start_key, .end = range.end_key orelse "" });
+            const bytes = try runtime.DataServer.prepareStatementSourceStep(a, store, read.owner, read.descriptor, target, installed.value.bounds, .init(read.deadline_ns), prefix.config.epoch, prefix.cut.index, grant, requested, command.split_key, step.sequence, .{ .start = range.start_key, .end = range.end_key orelse "" });
             return self.chooseStatement(alloc, read, null, target, quorum, prefix, .{ .slot = random.int(u64) }, bytes, random);
         }
 

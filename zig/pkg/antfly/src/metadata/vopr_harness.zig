@@ -7344,7 +7344,11 @@ pub const MetadataAdminVoprSource = struct {
             fn call(ptr: *anyopaque, alloc: std.mem.Allocator, request: StatementRequest, input: StatementRoutes.StatementPreparationRequest) !Result {
                 var owner = try statementOwner(ptr, request);
                 defer owner.close();
-                return read(&owner, alloc, request, input);
+                return read(&owner, alloc, request, input) catch |err| {
+                    if (err != error.NotLeader)
+                        std.log.warn("simulated grant failure type={s} err={s}", .{ @typeName(Result), @errorName(err) });
+                    return err;
+                };
             }
         }.call;
     }
@@ -16272,6 +16276,14 @@ const PublicDocumentScenario = struct {
         return error.PublicScenarioLeaderUnavailable;
     }
 
+    // Manual scenarios schedule data control explicitly. A metadata
+    // election tick alone cannot resolve participants or advance idle
+    // frontiers after a cross-range batch.
+    fn publishAfterBatch(self: *PublicDocumentScenario) !void {
+        try self.fixture.runOneControlRound();
+        try self.maintainAll();
+    }
+
     fn maintainAll(self: *PublicDocumentScenario) !void {
         try self.refreshCatalogs();
         for (0..VoprPublicClusterFixture.node_count) |index| try self.fixture.runManagedIndexMaintenance(index);
@@ -16388,13 +16400,7 @@ const PublicDocumentScenario = struct {
         switch (cfg.failure_mode) {
             .none => {},
             .restart_metadata_leader => {
-                fixture.transition_registrations[owner].?.deinit();
-                fixture.transition_registrations[owner] = null;
-                try fixture.metadata.?.restartWireNode(owner);
-                fixture.transition_registrations[owner] = try fixture.metadata.?.replaceExternalTransitionOps(
-                    owner,
-                    fixture.transition_adapters[owner].adapter(),
-                );
+                try fixture.restartHostedMetadataNode(owner);
                 _ = (try quorum.waitForMetadataLeader(cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
             },
             .restart_source_group_leader => {
@@ -16413,6 +16419,8 @@ const PublicDocumentScenario = struct {
             if (cfg.failure_mode == .partition_metadata_leader) try std.testing.expect(proof.node_index != owner);
         }
         try self.finishSplitWithin(cfg.table_id, transition, cfg.finalize_rounds);
+        var stage: enum { lookup_route, membership, publication, report, lookup, write, maintenance, query, count } = .lookup_route;
+        errdefer std.log.warn("post-split verification stage={s}", .{@tagName(stage)});
 
         // The statement decision publishes both ranges atomically, before
         // marker retirement. Verify the two committed records and all data
@@ -16429,6 +16437,7 @@ const PublicDocumentScenario = struct {
             self.traceSplitGroup(groups.left_group);
             self.traceSplitGroup(groups.right_group);
         }
+        stage = .membership;
         for ([_]u64{ groups.left_group, groups.right_group }, [_]usize{ verify.left_active_count, verify.right_active_count }) |id, required| {
             _ = try self.waitGroupLeaderWithin(id, 3, verify.leader_rounds);
             var active: usize = 0;
@@ -16438,19 +16447,26 @@ const PublicDocumentScenario = struct {
             }
             try std.testing.expect(active >= required);
         }
+        stage = .publication;
         try self.maintainAll();
+        stage = .report;
         for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+        stage = .lookup;
         // A replacement server owns new endpoint storage. Acquire the URI
         // after the fault, never retain its predecessor across the restart.
         const base = fixture.data_api_uris[source];
         try std.testing.expect(try waitForLookupContains(quorum, &client, base, "docs", "doc:a", "\"alpha\"", verify.lookup_rounds));
         try std.testing.expect(try waitForLookupContains(quorum, &client, base, "docs", "doc:m", "\"mid\"", verify.lookup_rounds));
         try std.testing.expect(try waitForLookupContains(quorum, &client, base, "docs", "doc:z", "\"zeta\"", verify.lookup_rounds));
+        stage = .write;
         var inserted = try client.fetchBatch(base, "docs", split_post_batch_body);
         defer inserted.deinit(std.heap.page_allocator);
         try expectBodyContainsAll(inserted.body, &.{"\"inserted\":2"});
-        try self.maintainAll();
+        stage = .maintenance;
+        try self.publishAfterBatch();
+        stage = .query;
         try std.testing.expect(try waitForQueryContainsAll(quorum, &client, base, "docs", shared_hello_query_body, &split_query_needles, verify.lookup_rounds));
+        stage = .count;
         try std.testing.expect(try waitForHelloCountProfile(quorum, &client, base, "docs", 5, 2, true, verify.count_profile_rounds orelse verify.lookup_rounds));
     }
 
@@ -16635,8 +16651,7 @@ fn forwardSplitPublicTableIo(scenario: *PublicDocumentScenario) !void {
     defer batch.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, batch.body, "\"inserted\":5") != null);
 
-    try scenario.fixture.runManagedIndexMaintenance(left);
-    try scenario.fixture.runManagedIndexMaintenance(right);
+    try scenario.publishAfterBatch();
 
     var lookup = try client.fetchLookup(client_base, "docs", "doc:z", null);
     defer lookup.deinit(std.heap.page_allocator);

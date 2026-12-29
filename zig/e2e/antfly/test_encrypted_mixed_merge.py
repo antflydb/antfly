@@ -203,6 +203,14 @@ def _run_mixed_merge(
     assert provider.stats() == cut
 
 
+def _merge_setup_auth(authorization, request):
+    # The admin session seeds and verifies rows. Metadata admission already
+    # has its own service principal and must never receive the caller's Basic auth.
+    if "X-Antfly-Trusted-Principal" not in request.headers:
+        request.headers["Authorization"] = authorization
+    return request
+
+
 def _merge_and_rejoin(
     cluster, session, provider, *, guarded, after_accept=None, row_access=None
 ):
@@ -268,8 +276,8 @@ def _merge_and_rejoin(
     shard_count = 3 if rollback else 2
     table = backups._exercise_online_document_merge(
         cluster,
-        request_headers=(
-            {"Authorization": session.headers["Authorization"]}
+        request_auth=(
+            partial(_merge_setup_auth, session.headers["Authorization"])
             if row_access is not None
             else None
         ),

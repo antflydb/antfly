@@ -3101,6 +3101,26 @@ pub const SearchRequest = struct {
         return self.evaluation_limit > 0 and !self.evaluation_graph;
     }
 
+    /// A worker reads the window selected by the coordinator. It must
+    /// neither shrink it again nor invoke an evaluator for a second time.
+    /// Owner-local graph scoring has a separate, explicitly bounded window.
+    pub fn clearCoordinatorScoring(self: *SearchRequest) void {
+        self.reranker = null;
+        self.reranker_query_text = "";
+        self.inference_binding = null;
+        self.pruner = null;
+        self.evaluation_json = "";
+        self.evaluation_limit = 0;
+        self.evaluation_matches = false;
+        self.evaluation_graph = false;
+    }
+
+    pub fn clearRelationAggregations(self: *SearchRequest) void {
+        self.relation_aggregations_json = "";
+        self.relation_aggregation_sources = .{};
+        self.captured_relations = &.{};
+    }
+
     pub fn relationAggregationsNeedWindow(self: @This()) bool {
         return self.relation_aggregation_sources.candidates or self.relation_aggregation_sources.fused;
     }

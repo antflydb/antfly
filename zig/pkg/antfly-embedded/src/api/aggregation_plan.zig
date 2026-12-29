@@ -133,10 +133,12 @@ pub fn aggregationCollectionRequest(req: types.SearchRequest, full_limit: u32, i
     full_req.order_by = &.{};
     full_req.search_after = &.{};
     full_req.search_before = &.{};
-    // Graph-metric reranking only orders and scores the returned hit page.
-    // Aggregations consume stored fields from every match, so the internal
-    // collection must not inherit its bounded candidate window. The original
-    // request and its already-reranked hits remain unchanged.
+    // Select vector windows from the original request in aggregationDomainPlan.
+    // This pass reads the full population. Hit scoring, evaluation and named
+    // page metrics all belong to the original window, never to this rerun.
+    full_req.clearCoordinatorScoring();
+    full_req.clearRelationAggregations();
+    full_req.rerank_order = .{};
     full_req.graph_metric_rerank = null;
     // Aggregations operate on the top-level result set. Canonical hierarchy
     // matches are a bounded evidence projection attached to those groups, not
@@ -198,9 +200,7 @@ fn withoutRetrievalComposition(req: types.SearchRequest) types.SearchRequest {
     out.dense_queries = &.{};
     out.sparse_queries = &.{};
     out.merge_config = null;
-    out.reranker = null;
-    out.reranker_query_text = "";
-    out.pruner = null;
+    out.clearCoordinatorScoring();
     out.clearGraphQueries();
     out.graph_metric_queries = &.{};
     out.graph_metric_rerank = null;

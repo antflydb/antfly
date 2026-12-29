@@ -782,7 +782,7 @@ pub const MetadataHttpClient = struct {
         defer resp.deinit(self.alloc);
         // A leader rejected this exact prepared cut. Trying another peer
         // cannot make that obsolete installation request authoritative.
-        if ((Result == @import("storage/statement_activation.zig").Intent or Result == routes.StatementSplitReply or Result == routes.StatementParentReply) and resp.status == 409)
+        if (resp.status == 409 and std.mem.eql(u8, path, routes.Routes.internal_statement_preparation))
             return error.InvalidTableTransitionFence;
         try requireCatalogReadStatus(resp);
         var parsed = try parseJson(Result, self.alloc, resp.body);

@@ -1326,12 +1326,12 @@ pub fn statementCopyPhase(step: metadata_reconciler.PlannedSplitStep) ?transitio
     };
 }
 
-fn allowLegacyMergeDriver(comptime Service: type) *const fn (*anyopaque, transition_state.MergeTransitionRecord) anyerror!bool {
+fn allowOrdinaryMergeDriver(comptime Service: type) *const fn (*anyopaque, transition_state.MergeTransitionRecord) anyerror!bool {
     return struct {
         fn allow(ptr: *anyopaque, record: transition_state.MergeTransitionRecord) !bool {
             const self: *Service = @ptrCast(@alignCast(ptr));
             const store = self.projectedStore() orelse return error.MissingMetadataStore;
-            return metadata_reconciler.allowLegacyMerge(self.alloc, store, self.metadata_group_id, record);
+            return metadata_reconciler.allowOrdinaryMerge(self.alloc, store, self.metadata_group_id, record);
         }
     }.allow;
 }
@@ -2037,6 +2037,114 @@ fn acceptedMetadataProposalIndex(accepted_index: ?u64, dispatch_error: ?anyerror
     if (accepted_index) |index| return index;
     if (dispatch_error) |err| return err;
     return error.NotLeader;
+}
+
+// Called only while the service runtime is locked.
+fn receiptHost(service: anytype) *raft_host.Host {
+    return if (@TypeOf(service.*) == MetadataHttpService)
+        service.raft.host.http_host.host
+    else
+        service.raft.host.host;
+}
+
+/// Receipt tracking and driver handoff are identical for in-process and
+/// HTTP proposal owners. Only the native lifecycle waits use platform time.
+/// Keep the caller's clock and cancellation active through every turn.
+fn waitForAppliedReceipt(self: anytype, receipt: MetadataProposalReceipt, request: api_operation.RequestContext) !void {
+    self.lockRuntime();
+    const tracked_receipt = receiptHost(self).acquireProposalReceipt(
+        self.metadata_group_id,
+        receipt.term,
+        receipt.index,
+    );
+    self.unlockRuntime();
+    defer if (tracked_receipt) {
+        self.lockRuntime();
+        receiptHost(self).releaseProposalReceipt(
+            self.metadata_group_id,
+            receipt.term,
+            receipt.index,
+        );
+        self.unlockRuntime();
+    };
+    // Acquire before observing cancellation. A proposal can be admitted
+    // immediately before the caller cancels; releasing this lease is what
+    // removes the zero-waiter receipt from the bounded tracker.
+    const native = try request.platformDeadline();
+
+    var progress_driver_lease: ?MetadataProposalProgressDriver.Lease = null;
+    defer if (progress_driver_lease) |*lease| lease.deinit();
+    const local_deadline_ns = platform_time.monotonicNs() +| linearizable_metadata_read_timeout_ns;
+    const deadline_ns = if (native.deadline_ns) |caller_deadline_ns|
+        @min(local_deadline_ns, caller_deadline_ns)
+    else
+        local_deadline_ns;
+    while (platform_time.monotonicNs() < deadline_ns) {
+        try request.ensureActive();
+        // Capture both generations before observing Raft so neither an
+        // apply notification nor a driver handoff can be lost between the
+        // observation and the corresponding wait.
+        const lifecycle_observation = self.lifecycle_signal.snapshot();
+        const progress_driver_epoch = self.proposal_progress_driver.currentEpoch();
+        self.lockRuntime();
+        const maybe_raft_status = receiptHost(self).raftStatus(self.metadata_group_id);
+        var lookup_error: ?anyerror = null;
+        const applied_entry_term = if (maybe_raft_status) |status| term: {
+            if (status.applied_index < receipt.index) break :term null;
+            break :term receiptHost(self).raftTermAtTrackedProposalReceipt(
+                self.metadata_group_id,
+                receipt.term,
+                receipt.index,
+            ) catch |err| {
+                lookup_error = err;
+                break :term null;
+            };
+        } else null;
+        const observation = observeMetadataProposalApply(maybe_raft_status, applied_entry_term, receipt);
+        self.unlockRuntime();
+        if (lookup_error) |err| std.log.warn(
+            "metadata proposal receipt term lookup failed group_id={} receipt_term={} index={} err={s}",
+            .{ self.metadata_group_id, receipt.term, receipt.index, @errorName(err) },
+        );
+        switch (observation) {
+            .applied => return,
+            .superseded => {
+                if (maybe_raft_status) |raft_status| {
+                    std.log.warn(
+                        "metadata proposal receipt superseded group_id={} receipt_term={} index={} current_term={} applied_index={} applied_term={?}",
+                        .{ self.metadata_group_id, receipt.term, receipt.index, raft_status.hard.current_term, raft_status.applied_index, applied_entry_term },
+                    );
+                }
+                return error.MetadataProposalSuperseded;
+            },
+            .unavailable => return error.MetadataMutationOutcomeUnknown,
+            .pending => {},
+        }
+        if (self.proposal_progress_driver.managed_owned.load(.acquire)) {
+            if (progress_driver_lease) |*lease| lease.deinit();
+            progress_driver_lease = null;
+            _ = self.proposal_progress_driver.notifyManagedOwner();
+        } else if (progress_driver_lease == null) {
+            progress_driver_lease = self.proposal_progress_driver.tryAcquire();
+        }
+        const now_ns = platform_time.monotonicNs();
+        if (now_ns >= deadline_ns) break;
+        const remaining_ns = deadline_ns - now_ns;
+        if (progress_driver_lease != null) {
+            try self.runRaftProgressOnly();
+            self.lifecycle_signal.wait(
+                lifecycle_observation,
+                @min(remaining_ns, metadata_proposal_driver_wait_ns),
+            );
+        } else {
+            self.proposal_progress_driver.waitForHandoff(
+                progress_driver_epoch,
+                @min(remaining_ns, metadata_proposal_passive_wait_ns),
+            );
+        }
+    }
+    try request.ensureActive();
+    return error.MetadataProposalApplyTimeout;
 }
 
 fn observeMetadataProposalApply(
@@ -8234,7 +8342,7 @@ pub const MetadataService = struct {
         defer self.unlockTransitions();
         if (self.raft.transition_svc) |*transitions| {
             if (self.online_merge_runtime) |runtime| transitions.online_driver = runtime.driver;
-            transitions.merge_driver_guard = .{ .ptr = self, .allow = allowLegacyMergeDriver(MetadataService) };
+            transitions.merge_driver_guard = .{ .ptr = self, .allow = allowOrdinaryMergeDriver(MetadataService) };
         }
         _ = try self.raft.stepTransitions();
     }
@@ -8699,101 +8807,7 @@ pub const MetadataService = struct {
         receipt: MetadataProposalReceipt,
         request: api_operation.RequestContext,
     ) !void {
-        self.lockRuntime();
-        const tracked_receipt = self.raft.host.host.acquireProposalReceipt(
-            self.metadata_group_id,
-            receipt.term,
-            receipt.index,
-        );
-        self.unlockRuntime();
-        defer if (tracked_receipt) {
-            self.lockRuntime();
-            self.raft.host.host.releaseProposalReceipt(
-                self.metadata_group_id,
-                receipt.term,
-                receipt.index,
-            );
-            self.unlockRuntime();
-        };
-        // Acquire before observing cancellation. A proposal can be admitted
-        // immediately before the caller cancels; releasing this lease is what
-        // removes the zero-waiter receipt from the bounded tracker.
-        try request.ensureActive();
-
-        var progress_driver_lease: ?MetadataProposalProgressDriver.Lease = null;
-        defer if (progress_driver_lease) |*lease| lease.deinit();
-        const local_deadline_ns = platform_time.monotonicNs() +| linearizable_metadata_read_timeout_ns;
-        const deadline_ns = if (request.deadline_ns) |caller_deadline_ns|
-            @min(local_deadline_ns, caller_deadline_ns)
-        else
-            local_deadline_ns;
-        while (platform_time.monotonicNs() < deadline_ns) {
-            try request.ensureActive();
-            // Capture both generations before observing Raft so neither an
-            // apply notification nor a driver handoff can be lost between the
-            // observation and the corresponding wait.
-            const lifecycle_observation = self.lifecycle_signal.snapshot();
-            const progress_driver_epoch = self.proposal_progress_driver.currentEpoch();
-            self.lockRuntime();
-            const maybe_raft_status = self.raft.host.host.raftStatus(self.metadata_group_id);
-            const applied_entry_term = if (maybe_raft_status) |raft_status|
-                if (raft_status.applied_index >= receipt.index)
-                    self.raft.host.host.raftTermAtTrackedProposalReceipt(
-                        self.metadata_group_id,
-                        receipt.term,
-                        receipt.index,
-                    ) catch |err| term: {
-                        std.log.warn(
-                            "metadata proposal receipt term lookup failed group_id={} receipt_term={} index={} applied_index={} err={s}",
-                            .{ self.metadata_group_id, receipt.term, receipt.index, raft_status.applied_index, @errorName(err) },
-                        );
-                        break :term null;
-                    }
-                else
-                    null
-            else
-                null;
-            const observation = observeMetadataProposalApply(maybe_raft_status, applied_entry_term, receipt);
-            self.unlockRuntime();
-            switch (observation) {
-                .applied => return,
-                .superseded => {
-                    if (maybe_raft_status) |raft_status| {
-                        std.log.warn(
-                            "metadata proposal receipt superseded group_id={} receipt_term={} index={} current_term={} applied_index={} applied_term={?}",
-                            .{ self.metadata_group_id, receipt.term, receipt.index, raft_status.hard.current_term, raft_status.applied_index, applied_entry_term },
-                        );
-                    }
-                    return error.MetadataProposalSuperseded;
-                },
-                .unavailable => return error.MetadataMutationOutcomeUnknown,
-                .pending => {},
-            }
-            if (self.proposal_progress_driver.managed_owned.load(.acquire)) {
-                if (progress_driver_lease) |*lease| lease.deinit();
-                progress_driver_lease = null;
-                _ = self.proposal_progress_driver.notifyManagedOwner();
-            } else if (progress_driver_lease == null) {
-                progress_driver_lease = self.proposal_progress_driver.tryAcquire();
-            }
-            const now_ns = platform_time.monotonicNs();
-            if (now_ns >= deadline_ns) break;
-            const remaining_ns = deadline_ns - now_ns;
-            if (progress_driver_lease != null) {
-                try self.runRaftProgressOnly();
-                self.lifecycle_signal.wait(
-                    lifecycle_observation,
-                    @min(remaining_ns, metadata_proposal_driver_wait_ns),
-                );
-            } else {
-                self.proposal_progress_driver.waitForHandoff(
-                    progress_driver_epoch,
-                    @min(remaining_ns, metadata_proposal_passive_wait_ns),
-                );
-            }
-        }
-        try request.ensureActive();
-        return error.MetadataProposalApplyTimeout;
+        return waitForAppliedReceipt(self, receipt, request);
     }
 
     pub fn captureTableDropAdmission(
@@ -11475,83 +11489,7 @@ pub const MetadataHttpService = struct {
         receipt: MetadataProposalReceipt,
         request: api_operation.RequestContext,
     ) !void {
-        self.lockRuntime();
-        const tracked_receipt = self.raft.host.http_host.host.acquireProposalReceipt(
-            self.metadata_group_id,
-            receipt.term,
-            receipt.index,
-        );
-        self.unlockRuntime();
-        defer {
-            if (tracked_receipt) {
-                self.lockRuntime();
-                self.raft.host.http_host.host.releaseProposalReceipt(self.metadata_group_id, receipt.term, receipt.index);
-                self.unlockRuntime();
-            }
-        }
-        var progress_driver_lease: ?MetadataProposalProgressDriver.Lease = null;
-        defer if (progress_driver_lease) |*lease| lease.deinit();
-        const local_deadline_ns = platform_time.monotonicNs() +| linearizable_metadata_read_timeout_ns;
-        const deadline_ns = if (request.deadline_ns) |caller_deadline_ns|
-            @min(local_deadline_ns, caller_deadline_ns)
-        else
-            local_deadline_ns;
-        while (platform_time.monotonicNs() < deadline_ns) {
-            try request.ensureActive();
-            // Capture before observing Raft so an apply notification between
-            // the observation and wait cannot be lost.
-            const lifecycle_observation = self.lifecycle_signal.snapshot();
-            const progress_driver_epoch = self.proposal_progress_driver.currentEpoch();
-            self.lockRuntime();
-            const maybe_raft_status = self.raft.host.http_host.host.raftStatus(self.metadata_group_id);
-            const applied_entry_term = if (maybe_raft_status) |raft_status|
-                if (raft_status.applied_index >= receipt.index)
-                    self.raft.host.http_host.host.raftTermAtTrackedProposalReceipt(
-                        self.metadata_group_id,
-                        receipt.term,
-                        receipt.index,
-                    ) catch null
-                else
-                    null
-            else
-                null;
-            const observation = observeMetadataProposalApply(maybe_raft_status, applied_entry_term, receipt);
-            self.unlockRuntime();
-            switch (observation) {
-                .applied => return,
-                .superseded => return error.MetadataProposalSuperseded,
-                .unavailable => return error.MetadataMutationOutcomeUnknown,
-                .pending => {},
-            }
-            if (self.proposal_progress_driver.managed_owned.load(.acquire)) {
-                if (progress_driver_lease) |*lease| lease.deinit();
-                progress_driver_lease = null;
-                _ = self.proposal_progress_driver.notifyManagedOwner();
-            } else if (progress_driver_lease == null) {
-                progress_driver_lease = self.proposal_progress_driver.tryAcquire();
-            }
-            const now_ns = platform_time.monotonicNs();
-            if (now_ns >= deadline_ns) break;
-            const remaining_ns = deadline_ns - now_ns;
-            if (progress_driver_lease != null) {
-                try self.runRaftProgressOnly();
-                self.lifecycle_signal.wait(
-                    lifecycle_observation,
-                    @min(remaining_ns, metadata_proposal_driver_wait_ns),
-                );
-            } else {
-                // Bound the passive sleep so request cancellation remains
-                // responsive even if the driver stalls without producing a
-                // lifecycle event. Apply and driver handoff wake passive
-                // waiters immediately.
-                self.proposal_progress_driver.waitForHandoff(
-                    progress_driver_epoch,
-                    @min(remaining_ns, metadata_proposal_passive_wait_ns),
-                );
-            }
-        }
-        try request.ensureActive();
-        return error.MetadataProposalApplyTimeout;
+        return waitForAppliedReceipt(self, receipt, request);
     }
 
     pub fn proposeTransitionCommandAndWaitApplied(
@@ -15746,9 +15684,8 @@ pub const MetadataHttpService = struct {
         defer self.transition_mutex.unlock(std.Options.debug_io);
         if (self.raft.transition_svc) |*transitions| {
             if (self.online_merge_runtime) |runtime| transitions.online_driver = runtime.driver;
-            if (comptime supportsStatementSplits(MetadataHttpService))
-                transitions.split_driver_guard = .{ .ptr = self, .allow = allowSplitDriver };
-            transitions.merge_driver_guard = .{ .ptr = self, .allow = allowLegacyMergeDriver(MetadataHttpService) };
+            transitions.split_driver_guard = .{ .ptr = self, .allow = allowSplitDriver };
+            transitions.merge_driver_guard = .{ .ptr = self, .allow = allowOrdinaryMergeDriver(MetadataHttpService) };
             transitions.ordinary_merge_guard = .{ .ptr = self, .require = requireOrdinaryMergeSafe };
         }
         defer self.publishTransitionMetricsLocked();
@@ -24170,7 +24107,13 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
         const bytes = try std.json.Stringify.valueAlloc(a, missing, .{});
         defer a.free(bytes);
         const prepare = metadata_storage.TransitionCommand{ .prepare_statement_timeline = bytes };
-        const receipt = try svc.proposeTransitionCommandAndWaitApplied(prepare);
+        const receipt = try svc.proposeTransitionCommandWithReceipt(prepare);
+        // The owner clock starts at zero even when the native host has
+        // been up for hours. Its absolute deadline is not a host instant.
+        var owner_clock = try @import("vopr").vopr_io.VoprIo.init(.{});
+        defer owner_clock.deinit();
+        const borrowed = MetadataHttpService.statementRound(owner_clock.io(), .none);
+        try svc.waitForTransitionAppliedWithContext(receipt, borrowed);
         const prepared = try store.statementProtocol(group, .{});
         try std.testing.expect(prepared.format != .none);
         try std.testing.expect(prepared.checkpoint.? >= receipt.index);

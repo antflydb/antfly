@@ -177,14 +177,8 @@ fn unionRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
     if (hasCoordinatorStages(req)) {
         union_req.offset = 0;
         union_req.limit = control_contract.distributedShardLimit(req);
-        union_req.reranker = null;
-        union_req.reranker_query_text = "";
-        union_req.pruner = null;
+        union_req.clearCoordinatorScoring();
         union_req.graph_metric_rerank = null;
-        union_req.evaluation_json = "";
-        union_req.evaluation_limit = 0;
-        union_req.evaluation_matches = false;
-        union_req.evaluation_graph = false;
     }
     return union_req;
 }

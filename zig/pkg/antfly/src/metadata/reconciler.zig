@@ -4276,9 +4276,9 @@ pub fn usesStatementMerge(table: table_manager.TableRecord) bool {
     return table.requires_statement_timeline or table.statement_timeline != null;
 }
 
-// Both legacy drivers can see a plain prepare record. Resolve ownership
+// Both ordinary drivers can see a plain prepare record. Resolve ownership
 // from the physical table before any observation, admission or cleanup.
-pub fn allowLegacyMerge(alloc: std.mem.Allocator, store: anytype, group: u64, record: transition_state.MergeTransitionRecord) !bool {
+pub fn allowOrdinaryMerge(alloc: std.mem.Allocator, store: anytype, group: u64, record: transition_state.MergeTransitionRecord) !bool {
     const contract = record.table_contract;
     const table = try store.getTable(alloc, group, contract.table_id) orelse return false;
     defer table_manager.freeTable(alloc, table);

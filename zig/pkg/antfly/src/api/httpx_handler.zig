@@ -6801,11 +6801,19 @@ pub const AntflyApiHandler = struct {
                 return textResponse(ctx, rpc.normalizationFailureHttpStatus(err), @errorName(err));
             return textResponse(ctx, rpc.errorStatus(err), @errorName(err));
         };
-        defer ctx.allocator.free(encoded);
-        try ctx.setHeader("content-type", if (parsed.value.operation == .next) @import("retained_read_page.zig").media_type else "application/json");
-        try ctx.setHeader(metadata_api.catalog_route_fence_ack_header, metadata_api.catalog_route_fence_ack_value);
-        try privacyFenceAck(ctx, parsed.value.privacy_policy_version);
-        return ctx.response.body(try ctx.allocator.dupe(u8, encoded)).build();
+        return retainedReadReply(ctx, &parsed.value, encoded);
+    }
+
+    fn retainedReadReply(ctx: *httpx.Context, input: *const @import("retained_read_rpc.zig").Request, encoded: []u8) !httpx.Response {
+        {
+            errdefer ctx.allocator.free(encoded);
+            try ctx.setHeader("content-type", if (input.operation == .next) @import("retained_read_page.zig").media_type else "application/json");
+            try ctx.setHeader(metadata_api.catalog_route_fence_ack_header, metadata_api.catalog_route_fence_ack_value);
+            try privacyFenceAck(ctx, input.privacy_policy_version);
+            _ = ctx.response.bodyOwned(ctx.allocator, encoded);
+        }
+        // The builder owns the bytes even if setting Content-Length fails.
+        return ctx.response.build();
     }
 
     fn internalGroupScan(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -27545,6 +27553,28 @@ test "httpx antfly schema update owns self partial support and requires coordina
     defer dropped.deinit();
     try std.testing.expectEqual(@as(u16, 400), dropped.status.code);
     try std.testing.expect(std.mem.indexOf(u8, dropped.body.?, "server-owned") != null);
+}
+
+test "httpx retained read transfers prepare and close replies to the response" {
+    const rpc = @import("retained_read_rpc.zig");
+    const a = std.testing.allocator;
+    const token = @import("../storage/retained_read_registry.zig").Token{ .incarnation = std.math.maxInt(u128), .sequence = 1, .slot = 0 };
+    for ([_]rpc.Request{
+        .{ .operation = .ranked_prepare, .ranked_v1 = .published, .connection = 1, .schema_version = 1 },
+        .{ .operation = .close, .token = token, .schema_version = 1 },
+    }) |input| {
+        var request = try httpx.Request.init(a, .POST, "/internal/v1/groups/7/tables/docs/retained-read");
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        const reply: rpc.Response = if (input.operation == .ranked_prepare) .{ .ranked_v1 = .published, .token = token } else .{};
+        const encoded = try rpc.encode(a, reply);
+        var response = try AntflyApiHandler.retainedReadReply(&ctx, &input, encoded);
+        defer response.deinit();
+        try std.testing.expect(response.body.?.ptr == encoded.ptr);
+        try std.testing.expectEqualStrings("application/json", response.headers.get("content-type").?);
+        try std.testing.expectEqualStrings(metadata_api.catalog_route_fence_ack_value, response.headers.get(metadata_api.catalog_route_fence_ack_header).?);
+    }
 }
 
 test "httpx retained read refuses unsigned migration requests and requires catalog authority" {

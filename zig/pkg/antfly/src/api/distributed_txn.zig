@@ -231,14 +231,14 @@ pub const MergePageRead = struct {
 };
 
 pub const StatementInstaller = struct {
-    merge_page: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, MergePageRead) anyerror![]const u8 = null,
-    copy: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!CopyProof = null,
-    parent: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!ParentReply = null,
-    successor: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!StatementSuccessorAck = null,
-    barrier: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, table_catalog.RoutingBudget) anyerror!OwnerProof = null,
-    inspect: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, table_catalog.RoutingBudget, bool) anyerror!OwnerProof = null,
+    merge_page: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, InstallBudget, MergePageRead) anyerror![]const u8 = null,
+    copy: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, InstallBudget) anyerror!CopyProof = null,
+    parent: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, InstallBudget, bool) anyerror!ParentReply = null,
+    successor: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, InstallBudget) anyerror!StatementSuccessorAck = null,
+    barrier: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, InstallBudget) anyerror!OwnerProof = null,
+    inspect: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, InstallBudget, bool) anyerror!OwnerProof = null,
     ptr: *anyopaque,
-    install: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!StatementInstallAck,
+    install: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, InstallBudget) anyerror!StatementInstallAck,
     // The data runtime owns these callbacks. Only the owning module can
     // translate its Zig error numbers to the shared runtime status codes.
     boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
@@ -294,8 +294,11 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
     const deadline = budget.deadline_ns orelse return error.Timeout;
     if (budget.nowNs() >= deadline) return error.Timeout;
     const action = parsed.value.action;
-    if (action == .barrier or action == .inspect or action == .drain) {
-        if (body.len > 4096) return error.InvalidInstallRequest;
+    if (action != .merge_page and body.len > 4096) return error.InvalidInstallRequest;
+    if (action == .installed or action == .barrier or action == .inspect or action == .drain) {
+        if (action == .installed) {
+            return .{ .installed = try StatementInstaller.Boundary.call("install", installer.boundary_dispatch, installer.install, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget }) };
+        }
         if (action == .barrier) {
             const barrier = installer.barrier orelse return error.InvalidInstallRequest;
             return .{ .owner = try StatementInstaller.Boundary.call("barrier", installer.boundary_dispatch, barrier, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget }) };
@@ -303,11 +306,10 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
         const inspect = installer.inspect orelse return error.InvalidInstallRequest;
         return .{ .owner = try StatementInstaller.Boundary.call("inspect", installer.boundary_dispatch, inspect, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget, action == .drain }) };
     }
-    const deadline_ns = table_catalog.RoutingBudget.init(null).deadlineFrom(budget).?;
     if (action == .merge_page) {
         const page = action.merge_page;
         const handle = installer.merge_page orelse return error.InvalidInstallRequest;
-        const raw = try StatementInstaller.Boundary.call("merge_page", installer.boundary_dispatch, handle, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, page });
+        const raw = try StatementInstaller.Boundary.call("merge_page", installer.boundary_dispatch, handle, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget, page });
         defer alloc.free(raw);
         const encoder = std.base64.standard.Encoder;
         const len = encoder.calcSize(raw.len);
@@ -315,14 +317,13 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
         const encoded = try alloc.alloc(u8, len);
         return .{ .merge_page = encoder.encode(encoded, raw) };
     }
-    if (body.len > 4096) return error.InvalidInstallRequest;
     if (action == .copy) {
         const inspect = installer.copy orelse return error.InvalidInstallRequest;
-        return .{ .copy = try StatementInstaller.Boundary.call("copy", installer.boundary_dispatch, inspect, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns }) };
+        return .{ .copy = try StatementInstaller.Boundary.call("copy", installer.boundary_dispatch, inspect, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget }) };
     }
     if (action == .freeze or action == .retire) {
         const handle = installer.parent orelse return error.InvalidInstallRequest;
-        const reply = try StatementInstaller.Boundary.call("parent", installer.boundary_dispatch, handle, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, action == .retire });
+        const reply = try StatementInstaller.Boundary.call("parent", installer.boundary_dispatch, handle, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget, action == .retire });
         return switch (reply) {
             .frozen => |proof| if (action == .freeze) try InstallationReply.frozenReply(proof) else error.InvalidInstallRequest,
             .advanced => |proof| if (action == .freeze) .{ .advanced = proof } else error.InvalidInstallRequest,
@@ -333,12 +334,11 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
     }
     if (action == .successor) {
         const deliver = installer.successor orelse return error.InvalidInstallRequest;
-        const ack = try StatementInstaller.Boundary.call("successor", installer.boundary_dispatch, deliver, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns });
+        const ack = try StatementInstaller.Boundary.call("successor", installer.boundary_dispatch, deliver, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, budget });
         if (ack.mounted.group != group_id) return error.InvalidTimelineOwner;
         return .{ .successor = ack };
     }
-    if (action != .installed) return error.InvalidInstallRequest;
-    return .{ .installed = try StatementInstaller.Boundary.call("install", installer.boundary_dispatch, installer.install, .{ installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns }) };
+    return error.InvalidInstallRequest;
 }
 
 /// The activation owner checks this receipt against the exact preparation
@@ -703,10 +703,12 @@ test "retained read client search cohort transports statement failures through t
     const Owner = struct {
         failure: anyerror,
         calls: usize = 0,
+        observed: table_catalog.RoutingBudget = .{},
 
-        fn install(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: u64, _: [32]u8, _: u64) anyerror!StatementInstallAck {
+        fn install(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: u64, _: [32]u8, budget: table_catalog.RoutingBudget) anyerror!StatementInstallAck {
             const owner: *@This() = @ptrCast(@alignCast(raw));
             owner.calls += 1;
+            owner.observed = budget;
             return owner.failure;
         }
 
@@ -730,6 +732,18 @@ test "retained read client search cohort transports statement failures through t
         try std.testing.expectError(failure, installStatement(installer, a, 3, "docs", body, .init(deadline)));
     }
     try std.testing.expectEqual(failures.len, owner.calls);
+
+    // The callback crosses a checked ABI dispatch. Keep the original
+    // absolute deadline, clock and live cancellation signal together.
+    var stop = std.atomic.Value(bool).init(false);
+    var budget = table_catalog.RoutingBudget.initIo(std.math.maxInt(u64), std.testing.io);
+    budget.cancellation = .fromAtomic(&stop);
+    owner.failure = error.NotLeader;
+    try std.testing.expectError(error.NotLeader, installStatement(installer, a, 3, "docs", body, budget));
+    try std.testing.expectEqual(budget.deadline_ns, owner.observed.deadline_ns);
+    try std.testing.expect(owner.observed.io != null);
+    stop.store(true, .release);
+    try std.testing.expectError(error.Canceled, owner.observed.cancellation.check());
 }
 
 test "retained read client search cohort samples committed row clocks only on the bound maintenance route" {
@@ -8831,9 +8845,9 @@ fn implementationTests() type {
                 wrong_reply: bool = false,
                 moved: bool = false,
 
-                fn receiveParent(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, until: u64, retire: bool) !ParentReply {
+                fn receiveParent(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, budget: InstallBudget, retire: bool) !ParentReply {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    _ = try accept(ptr, alloc, group, name, table_id, digest, until);
+                    _ = try accept(ptr, alloc, group, name, table_id, digest, budget);
                     const proof = OwnerProof{
                         .placement = .{
                             .node = std.math.maxInt(u64),
@@ -8861,14 +8875,14 @@ fn implementationTests() type {
                     }, .signature = @splat(255) } };
                 }
 
-                fn receiveSplit(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, until: u64) !StatementSuccessorAck {
-                    const ack = try accept(ptr, alloc, group, name, table_id, digest, until);
+                fn receiveSplit(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, budget: InstallBudget) !StatementSuccessorAck {
+                    const ack = try accept(ptr, alloc, group, name, table_id, digest, budget);
                     return .{
                         .mounted = .{ .group = group, .shard = 41, .range = 41, .primary_root = std.math.maxInt(u128), .bounds = @splat(255), .placement = .{ .node = 1, .store = 2, .replica = 3, .version = 4, .root = std.math.maxInt(u128) } },
                         .ack = .{ .term = ack.term, .index = ack.index, .signature = @splat(255) },
                     };
                 }
-                fn accept(ptr: *anyopaque, _: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, _: u64) !StatementInstallAck {
+                fn accept(ptr: *anyopaque, _: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, _: table_catalog.RoutingBudget) !StatementInstallAck {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.calls += 1;
                     try std.testing.expect(group == 42 and table_id == 7 and std.mem.eql(u8, name, "docs"));

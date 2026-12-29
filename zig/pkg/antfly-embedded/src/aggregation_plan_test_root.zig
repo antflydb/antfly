@@ -76,6 +76,34 @@ test "aggregation domain leaves requests without vector components unchanged" {
     try std.testing.expectEqual(@as(usize, 0), requestVectorComponentCount(text_only));
 }
 
+test "aggregation domain collects full rows independently of page scoring and relation bounds" {
+    const original: types.SearchRequest = .{
+        .full_text = .{ .match = .{ .field = "body", .text = "needle" } },
+        .limit = 1,
+        .reranker = .{ .provider = .antfly, .field = "body", .candidate_count = 1 },
+        .reranker_query_text = "needle",
+        .pruner = .{ .min_score_ratio = 0.5 },
+        .relation_aggregation_sources = .{ .candidates = true, .fused = true },
+        .relation_aggregations_json = "{}",
+        .captured_relations = &.{"$hits"},
+        .evaluation_json = "{}",
+        .evaluation_limit = 1,
+        .evaluation_matches = true,
+        .filter_query_json = "{\"match_all\":{}}",
+        .authorization_filter_query_json = "{\"term\":\"member\",\"field\":\"role\"}",
+    };
+    const page = aggregationCollectionRequest(original, 2, 7);
+    try std.testing.expectEqual(@as(u32, 2), page.limit);
+    try std.testing.expectEqual(7, page.identity_read_generation.?);
+    try std.testing.expectEqualStrings(original.filter_query_json, page.filter_query_json);
+    try std.testing.expectEqualStrings(original.authorization_filter_query_json, page.authorization_filter_query_json);
+    try std.testing.expect(page.reranker == null and page.reranker_query_text.len == 0 and page.pruner == null);
+    try std.testing.expect(!page.hasHitEvaluation() and !page.evaluation_matches and page.evaluation_json.len == 0);
+    try std.testing.expect(!page.relationAggregationsNeedWindow() and page.relation_aggregations_json.len == 0);
+    try std.testing.expect(page.captured_relations.len == 0);
+    try std.testing.expect(original.relationAggregationsNeedWindow() and original.hasHitEvaluation());
+}
+
 test "aggregation domain windows vector components by the original composed window" {
     // The collection request's limit is the budget. The window must come
     // from the caller's request, or every component becomes the whole index.

@@ -33,12 +33,19 @@ pub const Target = struct {
     fence: *const Fence,
     descriptor: Descriptor,
 
-    // Split lineage binds the installed storage route. Index DDL changes
-    // the write projection without changing this route or its timeline.
+    // A schema edit or an index change advances the catalog cut. Neither
+    // changes the physical route that split and merge lineage authenticate.
+    fn physicalDescriptor(self: Target) Descriptor {
+        var route = self.descriptor;
+        route.schema_json = "";
+        route.indexes_json = "";
+        return route;
+    }
+
     pub fn admissionDigest(self: Target, a: std.mem.Allocator) ![32]u8 {
         try self.validate();
         var route = self;
-        route.descriptor.indexes_json = "";
+        route.descriptor = self.physicalDescriptor();
         var baseline = self.fence.*;
         baseline.catalog_revision = 1;
         route.fence = &baseline;
@@ -84,17 +91,44 @@ const Wire = struct {
 
     const Catalog = struct {
         revision: u64,
+        schema_json: []const u8,
         indexes_json: []const u8,
+
+        fn validate(self: Catalog, a: std.mem.Allocator, target: Target) !void {
+            const installed = target.fence.catalog_revision;
+            if (self.revision < installed) return error.InvalidTimelineOwner;
+            inline for (.{ "schema_json", "indexes_json" }) |field| {
+                const json = @field(self, field);
+                if (json.len > 1024 * 1024 or
+                    (self.revision == installed and !std.mem.eql(u8, json, @field(target.descriptor, field))) or
+                    (json.len != 0 and !try std.json.validate(a, json))) return error.InvalidTimelineOwner;
+            }
+        }
+
+        fn project(self: Catalog, route: Descriptor) Descriptor {
+            var result = route;
+            result.schema_json = self.schema_json;
+            result.indexes_json = self.indexes_json;
+            return result;
+        }
+
+        fn clone(self: Catalog, a: std.mem.Allocator) !Catalog {
+            const schema = try a.dupe(u8, self.schema_json);
+            errdefer a.free(schema);
+            return .{ .revision = self.revision, .schema_json = schema, .indexes_json = try a.dupe(u8, self.indexes_json) };
+        }
     };
 
     fn init(target: Target, header: Stamp.Bytes, descriptor: []const u8, body: ?[]const u8) Wire {
-        return .{ .table = target.table, .batch = null, .statement_v1 = header, .descriptor_json = descriptor, .statement_rows = body, .catalog = .{ .revision = target.fence.catalog_revision, .indexes_json = target.descriptor.indexes_json } };
+        return .{ .table = target.table, .batch = null, .statement_v1 = header, .descriptor_json = descriptor, .statement_rows = body, .catalog = .{
+            .revision = target.fence.catalog_revision,
+            .schema_json = target.descriptor.schema_json,
+            .indexes_json = target.descriptor.indexes_json,
+        } };
     }
 
     fn routeDescriptor(a: std.mem.Allocator, target: Target) ![]u8 {
-        var route = target.descriptor;
-        route.indexes_json = "";
-        return std.json.Stringify.valueAlloc(a, route, .{});
+        return std.json.Stringify.valueAlloc(a, target.physicalDescriptor(), .{});
     }
 };
 
@@ -1089,7 +1123,7 @@ pub fn applyMergeCopy(a: std.mem.Allocator, db: anytype, fence: *const Fence, re
 }
 
 pub const Owned = struct {
-    catalog_indexes: []u8 = &.{},
+    catalog: Wire.Catalog = .{ .revision = 0, .schema_json = "", .indexes_json = "" },
     source: ?SourceControl = null,
     seal: ?SealCommand = null,
     seal_body: ?[]u8 = null,
@@ -1117,6 +1151,10 @@ pub const Owned = struct {
 
     const trace_enabled = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
 
+    pub fn applyDescriptor(self: *const Owned, route: Descriptor) Descriptor {
+        return self.catalog.project(route);
+    }
+
     // Validated rows are literal storage effects. Apply them under the
     // same per-group ordering as participant mutations. The driver still
     // owns outcome publication and cursor advancement. Split source
@@ -1126,7 +1164,8 @@ pub const Owned = struct {
     }
 
     pub fn deinit(self: *Owned, a: std.mem.Allocator) void {
-        a.free(self.catalog_indexes);
+        a.free(self.catalog.schema_json);
+        a.free(self.catalog.indexes_json);
         if (self.source) |control| {
             a.free(control.boundary);
             if (control.original) |range| {
@@ -1834,14 +1873,10 @@ fn decodeCommand(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned
     const descriptor = try Wire.routeDescriptor(a, target);
     defer a.free(descriptor);
     if (!std.mem.eql(u8, descriptor, wire.descriptor_json)) return error.InvalidTimelineOwner;
-    const cut = wire.catalog;
-    if (cut.revision < target.fence.catalog_revision or cut.indexes_json.len > 1024 * 1024 or
-        (cut.revision == target.fence.catalog_revision and !std.mem.eql(u8, cut.indexes_json, target.descriptor.indexes_json)))
-        return error.InvalidTimelineOwner;
-    if (cut.indexes_json.len != 0 and !try std.json.validate(a, cut.indexes_json)) return error.InvalidTimelineOwner;
+    try wire.catalog.validate(a, target);
     var result = try decodePayload(a, target, wire, action, payload);
     errdefer result.deinit(a);
-    result.catalog_indexes = try a.dupe(u8, cut.indexes_json);
+    result.catalog = try wire.catalog.clone(a);
     return result;
 }
 
@@ -1857,8 +1892,7 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
     if (payload == .owner_control) {
         if (action != null) return error.InvalidTimelineRecord;
         const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
-        var expected = target.descriptor;
-        expected.indexes_json = wire.catalog.indexes_json;
+        const expected = wire.catalog.project(target.descriptor);
         var control = try parseOwnerControl(a, target.table, target.fence, expected, payload.owner_control, body);
         defer control.deinit();
         return .{ .stamp = wire.statement_v1, .rows = null, .owner_control_body = try a.dupe(u8, body), .operation_tag = "owner_control" };
@@ -2350,6 +2384,36 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
     const fence = initial.fence.*;
     const timeline = fence.statement_timeline.?;
     {
+        var baseline = target;
+        baseline.descriptor.schema_json = "{\"version\":1}";
+        var later = fence;
+        later.catalog_revision += 1;
+        var updated = baseline;
+        updated.fence = &later;
+        updated.descriptor.schema_json = "{\"version\":2}";
+        updated.descriptor.indexes_json = "{}";
+        try std.testing.expectEqual(try baseline.admissionDigest(a), try updated.admissionDigest(a));
+        var wrong_schema = updated;
+        wrong_schema.descriptor.schema_json = baseline.descriptor.schema_json;
+        try std.testing.expect(!std.meta.eql(try wrong_schema.catalogDigest(a), try updated.catalogDigest(a)));
+        const schema_close = Stamp.Payload{ .close = local.storage_statement_read_fence.timeline.Time.tick(1) };
+        const entry = try encode(a, updated, schema_close, null);
+        defer a.free(entry);
+        var replay = try decode(a, baseline, entry);
+        defer replay.deinit(a);
+        const admitted = replay.applyDescriptor(baseline.descriptor);
+        try std.testing.expectEqualStrings(updated.descriptor.schema_json, admitted.schema_json);
+        try std.testing.expectEqualStrings(updated.descriptor.indexes_json, admitted.indexes_json);
+        try std.testing.expectError(error.InvalidTimelineOwner, decode(a, wrong_schema, entry));
+        var wrong_root = baseline;
+        wrong_root.descriptor.lsm_root_generation += 1;
+        try std.testing.expectError(error.InvalidTimelineOwner, decode(a, wrong_root, entry));
+        updated.descriptor.schema_json = "invalid";
+        const invalid = try encode(a, updated, schema_close, null);
+        defer a.free(invalid);
+        try std.testing.expectError(error.InvalidTimelineOwner, decode(a, baseline, invalid));
+    }
+    {
         var later = fence;
         later.catalog_revision += 1;
         var indexed = target;
@@ -2361,7 +2425,7 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         defer a.free(entry);
         var replay = try decode(a, target, entry);
         defer replay.deinit(a);
-        try std.testing.expectEqualStrings("{}", replay.catalog_indexes);
+        try std.testing.expectEqualStrings("{}", replay.catalog.indexes_json);
         // A full mounted descriptor matched the retired wire layout, but it
         // cannot attest which catalog the proposer held for this entry.
         const full = try std.json.Stringify.valueAlloc(a, indexed.descriptor, .{});

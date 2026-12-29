@@ -12091,19 +12091,8 @@ fn hydrateDistributedDocumentWindow(source: anytype, alloc: std.mem.Allocator, r
 fn prepareRetrievalWindow(copy: *db_mod.types.SearchRequest, req: db_mod.types.SearchRequest) void {
     copy.offset = 0;
     copy.limit = distributedSearchShardLimit(req);
-    copy.evaluation_json = "";
-    copy.evaluation_limit = 0;
-    copy.evaluation_matches = false;
-    copy.evaluation_graph = false;
-    copy.reranker = null;
-    copy.reranker_query_text = "";
-    copy.inference_binding = null;
-    copy.pruner = null;
-    if (retainedRowRelations(req)) {
-        copy.relation_aggregations_json = "";
-        copy.relation_aggregation_sources = .{};
-        copy.captured_relations = &.{};
-    }
+    copy.clearCoordinatorScoring();
+    if (retainedRowRelations(req)) copy.clearRelationAggregations();
     // Graph metrics live on the owning shard. Keep their expanded window.
     if (copy.graph_metric_rerank) |*rerank| rerank.candidate_count = copy.limit;
 }
@@ -12554,12 +12543,19 @@ fn retainedRowRelations(req: db_mod.types.SearchRequest) bool {
 // Recover list membership before global fusion discards losing rows.
 // Only the final page receives field projection.
 fn statementRelations(req: db_mod.types.SearchRequest) bool {
+    // A single text list supplies all rows needed for coordinator scoring.
+    // Keep retained covers, per-list capture and hybrid fusion on their
+    // existing paths; their windows need independent membership evidence.
+    if ((req.reranker != null or req.pruner != null) and
+        (req.native_query_cut != null or req.remote_snapshot != null or req.read_mode == .snapshot or
+            req.relationAggregationsNeedLists() or req.full_text_queries.len > 1 or req.dense_queries.len != 0))
+        return false;
     return req.relation_aggregations_json.len != 0 and
         (req.aggregations_json.len == 0 or req.full_text_queries.len <= 1 or req.dense_queries.len != 0) and
         (req.full_text_queries.len != 0 or req.full_text != null or req.dense_queries.len != 0) and
         req.sparse_queries.len == 0 and req.sparse == null and req.dense == null and
         req.limit != 0 and !req.count_only and req.graph_retrievers.len == 0 and req.graph_queries.len == 0 and
-        req.reranker == null and req.pruner == null and !req.hasHitEvaluation() and req.graph_metric_rerank == null and
+        !req.hasHitEvaluation() and req.graph_metric_rerank == null and
         req.hierarchy_group_level != .unit and !req.hierarchy_grouped_matches and (req.return_mode == .parent or req.return_mode == .member) and
         req.field_projection_json.len == 0 and (req.fields.len == 0 or db_mod.document_query.spanProjectionSupported(req.fields));
 }
@@ -12568,15 +12564,15 @@ fn statementWindow(req: db_mod.types.SearchRequest) !db_mod.types.SearchRequest 
     if (!statementRelations(req)) return req;
     var window = req;
     window.offset = 0;
-    window.limit = std.math.add(u32, req.limit, req.offset) catch return error.QueryCandidateBudgetExceeded;
-    if (window.limit > aggregationFullResultBudget()) return error.QueryCandidateBudgetExceeded;
+    const page_end = std.math.add(u32, req.limit, req.offset) catch return error.QueryCandidateBudgetExceeded;
+    window.limit = req.rerank_order.retrievalWindow(req) orelse page_end;
+    if (@max(page_end, window.limit) > aggregationFullResultBudget()) return error.QueryCandidateBudgetExceeded;
+    window.clearCoordinatorScoring();
     window.include_stored = true;
     window.include_all_fields = true;
     window.fields = &.{};
     window.defer_stored_projection = false;
-    window.relation_aggregations_json = "";
-    window.relation_aggregation_sources = .{};
-    window.captured_relations = &.{};
+    window.clearRelationAggregations();
     return window;
 }
 
@@ -12594,11 +12590,15 @@ const StatementRelations = struct {
             if (!std.mem.eql(u8, name, "$full_text_results")) return error.InvalidQueryRequest;
             try merged.recordRelationMembers(name, merged.hits);
         };
-        if (req.relation_aggregation_sources.fused) try merged.recordRelationMembers("$fused_results", merged.hits);
-        if (req.relation_aggregation_sources.candidates) try merged.recordRelationMembers("$candidates", merged.hits);
         var runtime = self.runtime;
         runtime.relation_aggregations = .{ .ctx = &rows, .read = StatementRows.read };
-        try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, merged, merged.hits.len, req.offset, req.limit);
+        // The full population was reduced before narrowing to the candidate
+        // window. Only now capture the score stages and page the winners.
+        if (req.reranker != null or req.pruner != null or req.relationAggregationsNeedWindow()) {
+            try query_post_processing.applyHitPostProcessing(alloc, req, merged, meta, runtime);
+        } else {
+            try query_post_processing.pageSearchHitsAfterScoreTransforms(alloc, merged, merged.hits.len, req.offset, req.limit);
+        }
         try query_post_processing.applyRelationAggregations(alloc, req, merged, meta, runtime);
         try projectRankedPage(alloc, req, merged);
     }
@@ -39105,6 +39105,36 @@ fn implementationTests() type {
                 try std.testing.expectError(error.StatementTransferLimit, exactHistogramCoverage(.{}, scratch.allocator(), req, &readers, &transfer, null, fold.covered));
                 for (readers, 0..) |reader, i| try std.testing.expectEqual(@as(usize, if (i % 2 == 0) 2 else 0), reader.value.scans);
             }
+        }
+
+        test "ranked relation aggregates keep full ordered input separate from a scored page" {
+            const a = std.testing.allocator;
+            var request = db_mod.types.SearchRequest{
+                .full_text = .{ .match = .{ .field = "body", .text = "needle" } },
+                .order_by = &.{.{ .field = "_id" }},
+                .limit = 1,
+                .include_all_fields = false,
+                .include_stored = true,
+                .defer_stored_projection = true,
+                .reranker = .{ .provider = .antfly, .field = "body", .candidate_count = 1 },
+                .reranker_query_text = "needle",
+                .aggregations_json = "{\"total\":{\"type\":\"sum\",\"field\":\"amount\"}}",
+                .relation_aggregations_json = "{\"page\":{\"from\":\"$query_results\",\"aggregation\":{\"type\":\"sum\",\"field\":\"amount\"}}}",
+            };
+            try std.testing.expect(statementRelations(request));
+            const input = statementRetrievalInput(request);
+            const shard = (try ownerRankedShardRequest(a, input)) orelse return error.MissingRankedPage;
+            try std.testing.expectEqual(aggregationFullResultBudget(), shard.limit);
+            try std.testing.expectEqualStrings("_id", shard.order_by[0].field);
+            try std.testing.expect(shard.include_stored and shard.include_all_fields);
+            try std.testing.expect(shard.reranker == null and shard.aggregations_json.len == 0 and shard.relation_aggregations_json.len == 0);
+            const page = try statementWindow(input);
+            try std.testing.expectEqual(@as(u32, 1), page.limit);
+            try std.testing.expect(page.reranker == null and page.aggregations_json.len != 0);
+            request.reranker.?.candidate_count = 2;
+            try std.testing.expectEqual(@as(u32, 2), (try statementWindow(request)).limit);
+            request.offset = std.math.maxInt(u32);
+            try std.testing.expectError(error.QueryCandidateBudgetExceeded, statementWindow(request));
         }
 
         test "retained relation aggregates use private rows without a current group reader" {

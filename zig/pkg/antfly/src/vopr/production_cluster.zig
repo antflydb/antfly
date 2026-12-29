@@ -402,6 +402,7 @@ pub const Fixture = struct {
     tenant_client: api_http_client.ApiHttpClient = undefined,
     driver_future: ?std.Io.Future(void) = null,
     metadata_driver_future: ?std.Io.Future(void) = null,
+    metadata_driver_turn: std.Io.Mutex = .init,
     raft_driver_futures: [node_count]?std.Io.Future(void) = @splat(null),
     workload_future: ?std.Io.Future(void) = null,
     driver_stop: bool = false,
@@ -2752,20 +2753,25 @@ pub const Fixture = struct {
     fn driveMetadataRaft(self: *Fixture) void {
         var rounds: usize = 0;
         while (!self.driver_stop) {
-            self.metadata.?.cluster.stepAll() catch |err| {
-                std.debug.print("vopr metadata driver t={} err={s}\n", .{ self.sim.monotonic_ns, @errorName(err) });
-                self.driver_failure = err;
-                self.driver_stop = true;
-                return;
-            };
-            rounds +|= 1;
-            if (rounds % 8 == 0 and self.metadata.?.cluster.currentMetadataLeaderIndex() == null) {
-                const campaigned = self.metadata.?.cluster.campaignBestMetadataCandidate() catch |err| {
+            {
+                self.metadata_driver_turn.lockUncancelable(self.sim.io());
+                defer self.metadata_driver_turn.unlock(self.sim.io());
+                if (self.driver_stop) return;
+                self.metadata.?.cluster.stepAll() catch |err| {
+                    std.debug.print("vopr metadata driver t={} err={s}\n", .{ self.sim.monotonic_ns, @errorName(err) });
                     self.driver_failure = err;
                     self.driver_stop = true;
                     return;
                 };
-                if (campaigned) self.metadata_recovery_campaigns +|= 1;
+                rounds +|= 1;
+                if (rounds % 8 == 0 and self.metadata.?.cluster.currentMetadataLeaderIndex() == null) {
+                    const campaigned = self.metadata.?.cluster.campaignBestMetadataCandidate() catch |err| {
+                        self.driver_failure = err;
+                        self.driver_stop = true;
+                        return;
+                    };
+                    if (campaigned) self.metadata_recovery_campaigns +|= 1;
+                }
             }
             self.sim.io().sleep(.fromMilliseconds(raft_runtime_loop.RuntimeCadence.default_raft_tick_ms), .awake) catch |err| {
                 if (err == error.Canceled and self.driver_stop) return;
@@ -3107,6 +3113,25 @@ pub const Fixture = struct {
         self.data_api_uri_live[index] = false;
         self.alloc.free(self.data_raft_uris[index]);
         self.data_raft_uri_live[index] = false;
+    }
+
+    // The scenario issues control rounds synchronously. The independent
+    // metadata driver can still be in a hosted RPC when that scenario asks
+    // for a restart. Yield to that turn before draining its registration,
+    // then keep the driver out until the replacement has its routes back.
+    pub fn restartHostedMetadataNode(self: *Fixture, index: usize) !void {
+        std.debug.assert(!self.control_round_active);
+        try self.metadata_driver_turn.lock(self.sim.io());
+        defer self.metadata_driver_turn.unlock(self.sim.io());
+        if (self.driver_failure) |err| return err;
+        if (self.driver_stop) return error.Canceled;
+        self.transition_registrations[index].?.deinit();
+        self.transition_registrations[index] = null;
+        try self.metadata.?.restartWireNode(index);
+        self.transition_registrations[index] = try self.metadata.?.replaceExternalTransitionOps(
+            index,
+            self.transition_adapters[index].adapter(),
+        );
     }
 
     pub fn restartPublicScenarioDataServer(self: *Fixture, index: usize) !void {
@@ -6206,13 +6231,7 @@ pub const Fixture = struct {
         // Retire the old process's callback admission before reconstruction;
         // the new metadata owner must reinstall its production shard RPCs.
         self.beginStandbyScalingOperation("restart metadata leader during split");
-        self.transition_registrations[old_metadata_leader].?.deinit();
-        self.transition_registrations[old_metadata_leader] = null;
-        try self.metadata.?.restartWireNode(old_metadata_leader);
-        self.transition_registrations[old_metadata_leader] = try self.metadata.?.replaceExternalTransitionOps(
-            old_metadata_leader,
-            self.transition_adapters[old_metadata_leader].adapter(),
-        );
+        try self.restartHostedMetadataNode(old_metadata_leader);
         self.beginStandbyScalingOperation("stop fenced standalone primary");
         owners.stopPrimary();
         self.beginStandbyScalingOperation("promote standby replica");

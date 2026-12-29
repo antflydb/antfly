@@ -5100,8 +5100,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer alloc.free(fence);
         const rows = if (decoded.rows) |r| try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, r.req) else null;
         defer if (rows) |body| alloc.free(body);
-        var descriptor = target.descriptor;
-        descriptor.indexes_json = decoded.catalog_indexes;
+        const descriptor = decoded.applyDescriptor(target.descriptor);
         var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, descriptor, rows != null or decoded.participant_body != null or decoded.merge_copy_body != null, position);
         defer lease.deinit();
         decoded.applied_row_commit = lease.owner().statementAtRaftEntryWithAdmission(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.backup_body orelse decoded.owner_control_body orelse decoded.participant_body orelse decoded.merge_copy_body orelse rows orelse "", position.term, position.index, worker) catch |err| {

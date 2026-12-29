@@ -36,12 +36,17 @@ fn unpublishedAdmissionError(operation: @FieldType(rpc.Request, "operation"), st
             if (std.mem.eql(u8, body, @errorName(failure))) return failure;
         }
     }
-    // A remote nonblocking capture must report the same contention as
-    // a local one. The cohort owns cleanup and the bounded wait budget.
-    if (std.mem.eql(u8, body, "Backpressured")) return switch (operation) {
-        .admit, .ranked_prepare, .ranked_fence, .ranked_pin => error.Backpressured,
-        else => null,
-    };
+    // During admission the owner can explicitly decline a pin while
+    // replay catches up. Preserve that signal under the statement deadline.
+    // Never use it to replay evaluation, an advanced page or lost traffic.
+    switch (operation) {
+        .admit, .ranked_prepare, .ranked_fence, .ranked_pin => {
+            inline for (.{ error.IndexRebuilding, error.Backpressured }) |failure| {
+                if (std.mem.eql(u8, body, @errorName(failure))) return failure;
+            }
+        },
+        else => {},
+    }
     if (!std.mem.eql(u8, body, "ReadUnavailable")) return null;
     return switch (operation) {
         .admit, .admit_graph, .capture, .ranked_prepare, .ranked_fence, .ranked_pin, .validate, .snapshot, .open => error.ReadUnavailable,
@@ -1314,15 +1319,17 @@ fn consumerTests() type {
                     else => false,
                 };
                 try std.testing.expectEqual(@as(?anyerror, if (expected) error.ReadUnavailable else null), unpublishedAdmissionError(operation, 503, true, "ReadUnavailable"));
-                try std.testing.expectEqual(@as(?anyerror, if (pressure) error.Backpressured else null), unpublishedAdmissionError(operation, 503, true, "Backpressured"));
+                inline for (.{ error.IndexRebuilding, error.Backpressured }) |failure| {
+                    try std.testing.expectEqual(@as(?anyerror, if (pressure) failure else null), unpublishedAdmissionError(operation, 503, true, @errorName(failure)));
+                }
                 for ([_]anyerror{ error.UnknownGroup, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.GroupLeaderUnavailable, error.LeaderUnavailable }) |failure| {
                     try std.testing.expectEqual(@as(?anyerror, if (operation == .admit or operation == .ranked_prepare or operation == .ranked_fence) failure else null), unpublishedAdmissionError(operation, 503, true, @errorName(failure)));
                 }
-                for ([_][]const u8{ "ReadUnavailable", "Backpressured", "UnknownGroup", "StorageReadTemporarilyUnavailable", "NotLeader", "GroupLeaderUnavailable", "LeaderUnavailable" }) |reason| {
+                for ([_][]const u8{ "ReadUnavailable", "IndexRebuilding", "Backpressured", "UnknownGroup", "StorageReadTemporarilyUnavailable", "NotLeader", "GroupLeaderUnavailable", "LeaderUnavailable" }) |reason| {
                     try std.testing.expect(unpublishedAdmissionError(operation, 503, false, reason) == null);
                     try std.testing.expect(unpublishedAdmissionError(operation, 409, true, reason) == null);
                 }
-                for ([_][]const u8{ "RetainedReadExpired", "ReadUnavailable\n", "Backpressured\n" }) |reason| {
+                for ([_][]const u8{ "RetainedReadExpired", "ReadUnavailable\n", "IndexRebuilding\n", "Backpressured\n" }) |reason| {
                     try std.testing.expect(unpublishedAdmissionError(operation, 503, true, reason) == null);
                 }
             }

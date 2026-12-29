@@ -5030,7 +5030,10 @@ def test_cluster_backup_restore_round_trip(backup_api):
 def test_three_by_three_online_merge_explicitly_disabled(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
-    _exercise_online_document_merge(three_by_three_backup_cluster, expect_online=False)
+    # The online-merge switch controls the legacy protocol only.
+    _exercise_online_document_merge(
+        three_by_three_backup_cluster, expect_statement=True
+    )
 
 
 def _seed_online_merge_setup_docs(cluster, session, table_name, documents):
@@ -5812,13 +5815,78 @@ def test_manual_split_lost_reply_observes_the_next_attempt_only(monkeypatch):
     assert calls == ["submit", 1, 0, 1]
 
 
+def _statement_merge_observer(
+    initial, table_id, donor, receiver, voters, *, transition_id=None
+):
+    """Check nomination and atomic publication against the original two parents."""
+
+    def timeline(snapshot):
+        (table,) = (
+            row for row in snapshot["tables"] if int(row["table_id"]) == table_id
+        )
+        assert table["requires_statement_timeline"] is True
+        assert table["statement_timeline"]["activation_epoch"] > 0
+        return table["statement_timeline"]
+
+    def bounds(snapshot):
+        ranges = [row for row in snapshot["ranges"] if int(row["table_id"]) == table_id]
+        cover = {
+            int(row["group_id"]): (row["start_key"], row["end_key"]) for row in ranges
+        }
+        assert len(cover) == len(ranges), "duplicate serving group"
+        return cover
+
+    original = timeline(initial)
+    before = bounds(initial)
+    left, right = sorted((before[donor], before[receiver]), key=lambda pair: pair[0])
+    assert left[1] == right[0]
+    after = {**before, receiver: (left[0], right[1])}
+    del after[donor]
+
+    def observe(snapshot):
+        assert timeline(snapshot) == original
+        cover = bounds(snapshot)
+        assert cover in (before, after), cover
+        assert _placement_rosters(snapshot, before) == {
+            group: set(voters) if group in cover else set() for group in before
+        }
+        records = [
+            record
+            for record in snapshot["merge_transitions"]
+            if int(record["transition_id"]) == transition_id
+            or int(record["donor_group_id"]) in before
+            or int(record["receiver_group_id"]) in before
+        ]
+        if not records:
+            # Publication can retire the terminal row before the first poll.
+            return "finalized" if cover == after else None
+        (record,) = records
+        if transition_id is not None:
+            assert int(record["transition_id"]) == transition_id, record
+            assert record["allow_doc_identity_reassignment"] is True, record
+        assert int(record["donor_group_id"]) == donor, record
+        assert int(record["receiver_group_id"]) == receiver, record
+        assert record.get("online") is None, record
+        assert record.get("rollback_reason") is None, record
+        if cover == after:
+            assert record["phase"] == "finalized", record
+        else:
+            assert record["phase"] in ("prepare", "cutover_pending"), record
+        return record["phase"]
+
+    if transition_id is not None:
+        assert observe(initial) is None
+    return observe
+
+
 def _exercise_online_document_merge(
     cluster,
     *,
     restore_before_merge=False,
     after_accept=None,
     before_merge=None,
-    expect_online=True,
+    expect_online=None,
+    expect_statement=False,
     expected_online_version=None,
     expect_quepaxa_ineligible=False,
     reverse_merge=False,
@@ -5831,6 +5899,13 @@ def _exercise_online_document_merge(
     request_auth=None,
     offline_data_after_accept: tuple[int, ...] = (),
 ) -> str:
+    # Select the contract in the test. A missing timeline or online scope
+    # must fail its own case instead of silently selecting the other path.
+    if expect_statement:
+        assert expect_online is None and expected_online_version is None
+        assert not expect_quepaxa_ineligible
+    elif expect_online is None:
+        expect_online = True
     if expect_quepaxa_ineligible:
         assert cluster.backend == "quepaxa" and not expect_online
         assert not restore_before_merge and after_accept is None
@@ -5858,11 +5933,12 @@ def _exercise_online_document_merge(
         )
     if timings:
         timings.mark("parent.create")
-    assert wait_until(
+    topology = wait_until(
         lambda: cluster.fully_replicated_topology(table_name) or None,
         timeout_s=90.0,
         interval_s=0.5,
-    ), cluster.debug_logs()
+    )
+    assert topology, cluster.debug_logs()
     if timings:
         timings.mark("parent.replicated_topology")
     if schema and (schema.get("unique_constraints") or schema.get("foreign_keys")):
@@ -5889,12 +5965,35 @@ def _exercise_online_document_merge(
     _seed_cluster_docs_when_writable(
         cluster, session, table_name, {"0:large": documents["0:large"]}
     )
+    restored = _backup_source_docs() if restore_before_merge else {}
+    if expect_statement:
+        # The setup writes commit independently. Observe each whole batch
+        # before using its token as the floor for the next publication.
+        first = {**restored, "0:large": documents["0:large"]}
+        floor = _restored_split_statement(
+            session,
+            cluster.data_api_urls[0],
+            table_name,
+            topology[1],
+            first,
+            previous=restored,
+        )
     _seed_online_merge_setup_docs(
         cluster,
         session,
         table_name,
         {key: value for key, value in documents.items() if key != "0:large"},
     )
+    if expect_statement:
+        floor = _restored_split_statement(
+            session,
+            cluster.data_api_urls[0],
+            table_name,
+            topology[1],
+            {**restored, **documents},
+            floor=floor,
+            previous=first,
+        )
     if timings:
         timings.mark("parent.seed")
     if before_merge is not None:
@@ -5950,8 +6049,23 @@ def _exercise_online_document_merge(
         assert expected_range["end_key"] is None or key < expected_range["end_key"]
     if timings:
         timings.mark("merge.discover_donor_receiver")
-    # This fixture exclusively owns its unique table and donor/receiver pair.
-    # A lost reply converges through that durable identity, not another POST.
+    nomination = {
+        "donor_group_id": donor,
+        "receiver_group_id": receiver,
+        "allow_doc_identity_reassignment": True,
+    }
+    if expect_statement:
+        assert topology == (table_id, {int(item["group_id"]) for item in ranges})
+        nomination["transition_id"] = time.time_ns()
+        statement_phase = _statement_merge_observer(
+            snapshot,
+            table_id,
+            donor,
+            receiver,
+            cluster.data_node_ids,
+            transition_id=nomination["transition_id"],
+        )
+    # A lost reply converges through the admitted pair or its exact successor.
 
     def submit_merge(remaining):
         nonlocal next_route
@@ -5961,11 +6075,7 @@ def _exercise_online_document_merge(
         return session.post(
             f"{cluster.metadata_admin_urls[route]}/internal/v1/tables/{physical_name}/merge",
             headers=internal_service_headers(),
-            json={
-                "donor_group_id": donor,
-                "receiver_group_id": receiver,
-                "allow_doc_identity_reassignment": True,
-            },
+            json=nomination,
             timeout=min(20, remaining),
         )
 
@@ -5980,6 +6090,8 @@ def _exercise_online_document_merge(
         if response.status_code in (503, 504):
             return False
         snapshot = _check_response(response)
+        if expect_statement:
+            return statement_phase(snapshot) is not None
         return any(
             int(value["donor_group_id"]) == donor
             and int(value["receiver_group_id"]) == receiver
@@ -6012,6 +6124,13 @@ def _exercise_online_document_merge(
             time.sleep(0.1)
             continue
         _, snapshot = current
+        if expect_statement:
+            last_observed_phase = statement_phase(snapshot)
+            if last_observed_phase == "finalized":
+                saw_completed = True
+                break
+            time.sleep(0.1)
+            continue
         transitions = [
             value
             for value in snapshot.get("merge_transitions", [])
@@ -6098,9 +6217,12 @@ def _exercise_online_document_merge(
         if timings:
             timings.mark("merge.rolled_back")
     else:
+        protocol = "online" if expect_online else "guarded"
+        if expect_statement:
+            protocol = "statement"
         assert saw_completed, (
-            f"{'online' if expect_online else 'guarded'} merge did not release source: "
-            f"{last_transition!r}\n{cluster.debug_logs()}"
+            f"{protocol} merge did not release source: "
+            f"{last_transition!r} {last_observed_phase=}\n{cluster.debug_logs()}"
         )
         assert donor not in remaining and receiver in remaining and len(remaining) == 2
         if timings:
@@ -6113,7 +6235,24 @@ def _exercise_online_document_merge(
                 if int(intent["record"]["group_id"]) == group
             } == set(cluster.data_node_ids)
     if restore_before_merge:
-        documents = {**_backup_source_docs(), **documents}
+        documents = {**restored, **documents}
+    if expect_statement:
+        # Every catalog voter must publish exactly the same successor.
+        merged = wait_until(
+            lambda: cluster.fully_replicated_topology(table_name, shard_count=2),
+            timeout_s=90,
+        )
+        assert merged == (table_id, remaining), cluster.debug_logs()
+        for replica in cluster.last_metadata_snapshots:
+            assert statement_phase(replica) == "finalized"
+        floor = _restored_split_statement(
+            session,
+            cluster.data_api_urls[0],
+            table_name,
+            remaining,
+            documents,
+            floor=floor,
+        )
     for key, expected in documents.items():
         actual = wait_until(
             lambda key=key: _lookup_doc_from_url(
@@ -6154,7 +6293,7 @@ def _exercise_online_document_merge(
                 except (requests.RequestException, ValueError) as exc:
                     observations.append({"url": api_url, "error": repr(exc)[:256]})
             assert matches, (
-                f"restored online row mismatch {key!r}: {observations}\n{cluster.debug_logs()}"
+                f"merge row mismatch {key!r}: {observations}\n{cluster.debug_logs()}"
             )
     if restore_before_merge:
         # The receiver now owns a wider range than its restore reservation.
@@ -6178,11 +6317,22 @@ def _exercise_online_document_merge(
             offline_metadata=0,
         )
         assert counts is not None and counts["inserted"] == len(updates)
-        documents.update(updates)
+        previous = documents
+        documents = {**documents, **updates}
         for endpoint in cluster.data_api_urls[:2]:
             assert_workload_state(
                 session, endpoint, table_name, table_id, rows=documents
             )
+            if expect_statement:
+                _restored_split_statement(
+                    session,
+                    endpoint,
+                    table_name,
+                    remaining,
+                    documents,
+                    floor=floor,
+                    previous=previous,
+                )
     if timings:
         timings.mark("verify.parent_rows")
     session.close()
@@ -7466,19 +7616,24 @@ def _exercise_graph_split_routes(cluster):
         )
 
 
-def _wait_for_graph_publication(cluster, group):
-    # Full-index acknowledgement can precede a follower's final rename.
-    # Observe two matching generations before deliberately killing the cohort.
-    # The stopped inventory still rejects any unfinished file left by the crash.
+def _wait_for_index_publication(cluster, groups, required):
+    # Query visibility and full-index acknowledgement can both precede a
+    # follower's final rename. Observe the entire cohort in two matching
+    # generations before SIGKILL. The stopped inventory remains strict.
+    primaries = [
+        cluster.data_volumes[node - 4] / f"data-{node}-replicas/group-{group}/table-db"
+        for node in cluster.data_node_ids
+        for group in groups
+    ]
+    assert primaries
     previous = None
 
     def stable():
         nonlocal previous
         generation = {}
         try:
-            for node in cluster.data_node_ids:
-                primary = cluster.root / f"data-{node}-replicas/group-{group}/table-db"
-                if not any(primary.rglob("indexes/links")):
+            for primary in primaries:
+                if not any(primary.rglob(required)):
                     previous = None
                     return False
                 for path in primary.rglob("*"):
@@ -7587,7 +7742,7 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
                     )
                     destinations.update(probe)
                 assert wait_until(checkpointed, timeout_s=30), cluster.debug_logs()
-            _wait_for_graph_publication(cluster, group)
+            _wait_for_index_publication(cluster, [group], "indexes/links")
             previous = _restart_index_voters(
                 cluster,
                 group,
@@ -8621,7 +8776,7 @@ def test_three_by_three_automatically_admits_online_document_merge(
 ) -> None:
     cluster = three_by_three_backup_cluster
     if cluster.backend != "quepaxa":
-        _exercise_online_document_merge(cluster)
+        _exercise_online_document_merge(cluster, expect_statement=True)
         return
 
     _exercise_encrypted_document_merge(cluster)
@@ -8709,7 +8864,9 @@ def _exercise_encrypted_document_merge(cluster):
         "8:base": {"title": terms[2]},
         "z:untouched": {"title": terms[3]},
     }
-    table = _exercise_online_document_merge(cluster, documents=documents)
+    table = _exercise_online_document_merge(
+        cluster, documents=documents, expect_statement=True
+    )
     merged = wait_until(
         lambda: cluster.fully_replicated_topology(table, shard_count=2),
         timeout_s=90,
@@ -8737,6 +8894,9 @@ def _exercise_encrypted_document_merge(cluster):
             assert observed == stores
 
     def cold_reopen(voters):
+        _wait_for_index_publication(
+            cluster, merged[1], "indexes/full_text_index_v0/segments/*.seg"
+        )
         cluster.restart_cold_majority(
             metadata=False, voters=voters, inspect_stopped=audit
         )
@@ -9364,7 +9524,9 @@ def _assert_local_rows_at(
 def test_three_by_three_explicitly_enables_online_merge(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
-    _exercise_online_document_merge(three_by_three_backup_cluster)
+    _exercise_online_document_merge(
+        three_by_three_backup_cluster, expect_statement=True
+    )
 
 
 @_replication_backends(
@@ -9392,6 +9554,13 @@ def test_three_by_three_automatically_merges_undersized_shards(
             ),
             key=lambda shard: shard["start_key"],
         )
+        statement_phase = _statement_merge_observer(
+            snapshot,
+            table_id,
+            int(donor["group_id"]),
+            int(receiver["group_id"]),
+            cluster.data_node_ids,
+        )
         donor_key = donor["start_key"] + "preserved"
         donor_document = {"title": "document in the donor range"}
         _seed_cluster_docs_when_writable(
@@ -9403,6 +9572,8 @@ def test_three_by_three_automatically_merges_undersized_shards(
         )
         assert merged, cluster.debug_logs()
         assert merged == (table_id, {int(receiver["group_id"])}), merged
+        for replica in cluster.last_metadata_snapshots:
+            assert statement_phase(replica) == "finalized"
         kept_key = donor["start_key"] + "after"
         kept_document = {"title": "write into the merged range"}
         _seed_cluster_docs_when_writable(
@@ -17028,6 +17199,7 @@ def _exercise_relational_merge(cluster):
         cluster,
         table_name=table,
         schema=_indexed_body_with_payload_schema(),
+        expect_online=True,
         documents=rows,
     )
     merged = wait_until(
@@ -21107,7 +21279,7 @@ def _backup_source_docs() -> dict:
 @both_replication_backends
 def test_published_restore_merges_online(three_by_three_backup_cluster):
     _exercise_online_document_merge(
-        three_by_three_backup_cluster, restore_before_merge=True
+        three_by_three_backup_cluster, restore_before_merge=True, expect_statement=True
     )
 
 

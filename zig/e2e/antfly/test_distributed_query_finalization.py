@@ -47,7 +47,7 @@ def _query(api_url: str, table: str, body: dict, *, retain: bool = False) -> dic
         headers={"Prefer": "retained-snapshot"} if retain else {},
         timeout=30,
     )
-    response.raise_for_status()
+    assert response.status_code == 200, response.text[:512]
     return response.json()["responses"][0]
 
 
@@ -183,6 +183,41 @@ def test_retained_query_finalizes_capture_replay_and_cursor_windows(
         "url": inference_reranker,
         "field": "text",
     }
+    # Full-match statistics and the returned page are different domains.
+    # A reranker's explicit candidate bound applies only to the latter.
+    metrics = {
+        "total": {"type": "sum", "field": "amount"},
+        "page": {"type": "sum", "field": "amount", "from": "$hits"},
+    }
+    narrow_request = {
+        **body,
+        "limit": 1,
+        "fields": [],
+        "reranker": {**reranker, "candidate_count": 1},
+        "aggregations": metrics,
+    }
+    for retain, snapshot in (
+        (False, {}),
+        (True, {}),
+        (False, {"remote_snapshot": token}),
+    ):
+        narrow = _query(
+            distributed_api_url,
+            table,
+            {**narrow_request, **snapshot},
+            retain=retain,
+        )
+        if retain or snapshot:
+            assert narrow["remote_snapshot"].startswith("native2:")
+            if snapshot:
+                assert narrow["remote_snapshot"] == token
+        else:
+            statement_read_time(narrow, num_shards, "published")
+            assert narrow["live_read"] and not narrow.get("remote_snapshot")
+        assert narrow["aggregations"]["total"]["value"] == 7
+        assert narrow["aggregations"]["page"]["value"] == 2
+        assert [hit["_id"] for hit in narrow["hits"]["hits"]] == ["doc-alpha"]
+        assert not narrow["hits"]["hits"][0].get("_source")
     for snapshot in ({}, {"remote_snapshot": token}):
         result = _query(
             distributed_api_url,
@@ -333,6 +368,15 @@ def test_retained_query_finalizes_capture_replay_and_cursor_windows(
         assert page["aggregations"]["page"]["value"] == 5
         assert page["aggregations"]["window"]["value"] == 7
         assert page["aggregations"]["fused"]["value"] == 7
+        first = _query(
+            endpoint,
+            table,
+            {**snapshot, "limit": 1, "fields": [], "aggregations": metrics},
+        )
+        assert first["remote_snapshot"] == token
+        assert first["aggregations"]["total"]["value"] == 7
+        assert first["aggregations"]["page"]["value"] == 2
+        assert not first["hits"]["hits"][0].get("_source")
         # A page-only metric also needs the private source without a model.
         tail = _query(
             endpoint,
