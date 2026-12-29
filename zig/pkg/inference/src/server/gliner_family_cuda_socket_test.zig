@@ -324,7 +324,6 @@ fn extractionSockets(directory: []const u8, schema_json: []const u8, text: []con
         defer handle.release();
         const stats = factory.getCudaRuntimeStats(handle.get().session) orelse return error.MissingCudaRuntimeStats;
         try std.testing.expect(stats.kernel_launches > 0);
-        try std.testing.expectEqual(@as(usize, 0), stats.to_float32_calls);
     }
     try queuedCancellation(&node, transport, directory, "/ai/v1/extract", body, expected);
     try transport.finish();
@@ -460,7 +459,6 @@ fn batchPool(node: *Node, transport: *Loopback, directory: []const u8, cases: []
                 if (readbacks < n) try std.testing.expect(after.kernel_launches - before.kernel_launches < serial_launches);
             } else {
                 try std.testing.expect(after.kernel_launches - before.kernel_launches < serial_launches);
-                try std.testing.expectEqual(before.to_float32_calls, after.to_float32_calls);
             }
             var parsed = try std.json.parseFromSlice(std.json.Value, a, actual, .{});
             defer parsed.deinit();

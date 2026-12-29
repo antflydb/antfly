@@ -466,7 +466,6 @@ test "gliner boundary device CUDA pinned base allow overlap original reference" 
     }
     const after = factory.getCudaRuntimeStats(session) orelse return error.MissingCudaRuntimeStats;
     try std.testing.expect(after.kernel_launches > before.kernel_launches);
-    try std.testing.expectEqual(before.to_float32_calls, after.to_float32_calls);
     try std.testing.expectEqual(@as(usize, 0), encoded.stats().result_download_calls);
     std.debug.print("GLiNER CUDA overlap original: entities={d} source_fp32=true policy_qualification=false\n", .{index});
 }

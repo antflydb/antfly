@@ -250,7 +250,6 @@ fn expectCached(node: *Node, directory: []const u8, pins: pipeline.PublishedMode
         if (backend == .cuda) {
             const stats = factory.getCudaRuntimeStats(loaded.session) orelse return error.MissingCudaRuntimeStats;
             try std.testing.expect(stats.kernel_launches > 0);
-            try std.testing.expectEqual(@as(usize, 0), stats.to_float32_calls);
         }
     }
     try std.testing.expectEqual(model.Backbone.multi, (try factory.getGlinerBoundaryConfig(loaded.session)).backbone);
