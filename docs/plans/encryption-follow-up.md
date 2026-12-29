@@ -12,7 +12,7 @@ Run focused correctness checks in Debug and measure performance in ReleaseFast.
 
 - [x] Record the [packaged CLI, shared library and recovery driver results](#results-on-the-2289-merge).
   Check live spool mount loss, offline rekey and voter replacement.
-- [ ] Verify the restore deadline and admitted-job receipt against the
+- [x] Verify the restore deadline and admitted-job receipt against the
   packaged CLI. Check encrypted snapshot transfer and interrupted publication
   on both consensus backends.
 - [ ] Reconcile outstanding CI results with the Linux owner and large
@@ -42,6 +42,11 @@ for the local tests matched the installed files after the build.
   For each backend the fixture left a torn journal index and a complete
   index awaiting rename. It checked repair on writer reopen, rotated all
   three voters one at a time and verified the cold copies.
+- On the same encrypted APFS volume, both [frozen checkpoint transfers](../../zig/e2e/antfly/test_backup_restore.py)
+  installed on replacement voters. Raft took 239 seconds and QuePaxa took
+  52 seconds. The four encrypted handoffs passed in 448 seconds total.
+  Raft to QuePaxa and the reverse direction took 156 and 164 seconds for
+  documents, and 58 and 70 seconds for relational tables.
 - PostgreSQL 18.7 passed the [live QuePaxa spool detach](../../zig/e2e/antfly/test_pgwire_replication.py)
   in 86 seconds. The listener reported that the spool was unavailable,
   emitted no replication data and preserved the slot across remount.
@@ -55,6 +60,28 @@ for the local tests matched the installed files after the build.
   response. Each retained the initial job receipt without resubmission.
   These twelve cases cover the checkpoint code before the detached
   follower and Lite promotion changes in PR #2300.
+
+### Checks on draft PR #2300
+
+The [SDK job on the merge](https://github.com/antflydb/antfly/actions/runs/52479839996/job/162351507702)
+stopped at the Python Lite type check. The same sources produced 843
+errors and 12 warnings locally. At `36e33d8a4e` the locked Python environment
+on macOS arm64 passed Ruff and Pyright with no diagnostics. The CI command
+with `ANTFLY_LIBRARY=/nonexistent` passed 53 tests and skipped 1,679.
+Both the source archive and the Python wheel built.
+
+In a separate run with the checked CLI and library above, 203 Python tests
+passed in 289 seconds. They covered encrypted files, protected tables and
+archives, directory indexes, vector WAL, the local KMS fixture and released
+plaintext upgrades. This exercised the native library from the #2289 merge.
+It did not exercise a hosted KMS or a published wheel.
+
+Both locked Rust Lite commands from [SDK CI](../../scripts/ci/check.sh)
+passed with Rust 1.95.0. The installed 1.93.1 compiler passed the default
+tests but was below the minimum for the locked SQLx dependency. The same
+macOS library also passed 25 native tests with Rust 1.95.0, including all
+five [protected storage tests](../../rs/crates/embedded/tests/protected.rs),
+six SQLx tests and 14 concurrency and error handling tests.
 
 ## Earlier qualification
 
@@ -678,11 +705,91 @@ suite membership.
 - [x] Consolidate shared Raft and QuePaxa persistence and inventory handling
   where their durability and ordering guarantees agree.
   See [common journal and staged inventory](#december-28-utc-restart-approval-and-retained-storage).
-- [ ] Measure large restores, backup throughput, peak memory, encrypted index
+- [x] Measure large restores, backup throughput, peak memory, encrypted index
   builds and queries with `-Doptimize=ReleaseFast -Dstrip=true`. Record dataset
   size and comparison baseline. Use focused correctness tests between milestones.
+  See the [paired local measurements](#december-29-utc-large-local-archives-and-indexes).
 
 ## Follow-up evidence
+
+### December 29 UTC large local archives and indexes
+
+These tests ran on a FileVault volume on an Apple M4 Mac with 16 GiB of RAM,
+macOS 27.0.1 arm64 and Zig 0.17.0. The [benchmark build](../../zig/BACKUPS.md#quepaxa-paired-recovery-on-december-29-utc)
+used `-Doptimize=ReleaseFast -Dstrip=true -Dlocal-inference=false -j1` with
+Metal and CUDA disabled. The CLI, shared library and LEANN executable had
+SHA-256 prefixes `adc9a347dd90`, `8bde68d81290` and `a68185c3a552`.
+This package predates the #2289 merge. Times and rates are medians and
+memory is the maximum process RSS over the trials. Local filesystem
+pages may be warm. These small samples do not predict cloud throughput.
+
+The [SDK export comparison](../../scripts/bench/embedded_archive_export.py)
+used encrypted Lite files with independent source and destination keys.
+Each mode ran twice in opposite order. Every restored file passed
+verification of all 34,816 values, each 31,744 bytes before hex encoding,
+and rejected both a missing key and the archive key.
+
+| Archive path | Archive bytes | Export s | Export MiB/s | Export peak MiB | Restore s | Restore MiB/s | Restore peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Buffered AFB | 2,223,016,426 | 4.905 | 432.9 | 2,235.7 | 16.690 | 127.0 | 411.8 |
+| Streaming AFB | 2,223,016,426 | 3.682 | 577.2 | 114.9 | 16.734 | 126.7 | 411.8 |
+| Streaming AFE, AES-256-GCM | 2,223,191,681 | 4.695 | 451.6 | 114.6 | 17.413 | 121.8 | 411.8 |
+
+Both AFB paths produced the same digest (`6ad8a199462c`). Each AFE
+export had distinct ciphertext. The main memory saving came from
+streaming the export. All three restores used the file import path.
+
+An independent [profiled restore](../../scripts/bench/embedded_archive_restore.py)
+used the same row and value sizes, with no text index. It verified the
+2,223,192,738-byte archive against its pinned SHA-256 (`1b3bd280d880`)
+and finished in 17.777 seconds at 119.3 MiB/s. Peak RSS was 301.9 MiB
+through import, 384.7 MiB through close and 430.4 MiB through verification.
+A second process reopened and verified the database at 282.1 MiB.
+All three 1 GiB limits passed with no native errors or worker retries.
+
+The [CLI comparison](../../scripts/bench/lite_backup_encryption.py)
+alternated AFB and AFE twice, checked matching payload digests and read
+every value. The two destination files were encrypted in each pair.
+
+| Input before base64 encoding | Archive | Export MiB/s | Restore MiB/s | Inspect s | Restore peak MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 18,432 × 64 KiB, no text | AFB | 152.60 | 79.16 | 7.804 | 287.3 |
+| 18,432 × 64 KiB, no text | AFE | 247.50 | 69.87 | 12.200 | 289.2 |
+| 8,192 × 4 KiB, text | AFB | 72.64 | 9.34 | 0.229 | 554.8 |
+| 8,192 × 4 KiB, text | AFE | 88.96 | 8.48 | 0.356 | 555.8 |
+
+All four indexed restores verified seven text segments and ran two
+128-search batches. A separate test held the AFE input fixed for the
+larger fixture. Writing a plaintext Lite file took 18.107 s at 307.3 MiB
+peak. Writing an encrypted file took 22.919 s at 290.8 MiB peak.
+For 3,072 values of 64 KiB, two trials each produced 295,399,424-byte
+snapshots in 1.030 s, rewrapped copies in 1.047 s and rekeyed copies
+in 1.051 s. Only the rekey replaced the file identity.
+
+The deferred text build loaded 16,384 rows with 1 KiB values before
+creating the index. Creation took 85 ms and draining the build took
+2.182 s. The original and all four restored files verified three
+segments and two batches of 256 queries. Median first-pass p95 was
+0.088 ms for plaintext and 0.115 ms for encrypted Lite files.
+
+The [directory comparison](../../scripts/bench/directory_primary_encryption.py)
+used 4,096 rows of 4 KiB each, 128-dimensional vectors, 128 probes per
+operation and two isolated trials per mode. Write time includes fixture
+generation and close. Read latencies are medians of first-pass p95 values.
+
+| Directory | Write ms | Build peak MiB | Open ms | Text ms | Dense ms | Sparse ms | Outgoing ms | Incoming ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plaintext | 1,859 | 242.1 | 8.54 | 0.260 | 6.408 | 4.259 | 0.161 | 0.163 |
+| Managed | 1,976 | 263.2 | 12.68 | 0.673 | 14.739 | 4.297 | 0.039 | 0.042 |
+
+All default-effort dense probes returned the original vector, including
+the managed successor after rewrap. The [LEANN test](../../scripts/bench/leann_storage_encryption.py)
+repeated four pairs per role with 100,000 vectors of 128 dimensions and
+512 top-10 searches after reopen. All 16 runs agreed on rankings and
+vector read counts within each role. Plaintext and encrypted builds
+took 21.22 and 21.19 s for the local role and 48.23 and 48.24 s for the
+replicated format. The corresponding query batches took 137.13 and
+136.90 ms, and 160.94 and 158.26 ms. Both roles ran in a local process.
 
 ### December 28–29 UTC stripped restore and index measurements
 
