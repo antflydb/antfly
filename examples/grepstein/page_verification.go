@@ -42,6 +42,7 @@ func (r correctionReceipt) valid() bool {
 
 type reviewProof struct {
 	allowMissing bool
+	primaryIssue string
 	Detection    *reviewDetection   `json:"-"`
 	Interruption string             `json:"-"`
 	Comparison   string             `json:"comparison_sha256,omitempty"`
@@ -115,11 +116,7 @@ func (e reviewEvent) explains(r *correctionReceipt, b *pageVerification, text st
 	generation, err := strconv.ParseUint(b.Generation, 10, 64)
 	prior := e.Verification
 	unchanged := reviewHash([]byte(text)) == r.Text
-	if prior.Reason == "failed_ocr" {
-		if e.Disposition != "corrected" && e.Disposition != "redacted" && e.Disposition != "obscured" || unchanged != (e.Disposition != "corrected") {
-			return false
-		}
-	} else if e.Disposition != "" || unchanged {
+	if !validTranscriptDisposition(prior.Reason, e.Disposition, unchanged) {
 		return false
 	}
 	return err == nil && r.valid() && r.Generation < generation &&
@@ -308,14 +305,14 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 // Available coverage also checks for decisions on now-unflagged pages. Hold versions for
 // one window, never transcripts or the corpus-wide decision history.
 type verificationChecks struct {
-	availableV1                   bool
-	fragments                     map[string]any
-	heads                         *reviewHeads
-	readError                     error
-	snapshot                      ocrSnapshot
-	versions                      map[string]string
-	pages, advisory               int
-	redacted, obscured, corrected int
+	availableV1                              bool
+	fragments                                map[string]any
+	heads                                    *reviewHeads
+	readError                                error
+	snapshot                                 ocrSnapshot
+	versions                                 map[string]string
+	pages, advisory                          int
+	redacted, obscured, corrected, confirmed int
 }
 
 func (c *verificationChecks) check(ctx context.Context, client *http.Client, tableURL, id, version string, raw []byte, first, last, n int, text, reason string, proof reviewProof) error {
@@ -434,6 +431,8 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 		c.redacted++
 	case "obscured":
 		c.obscured++
+	case "complete":
+		c.confirmed++
 	case "corrected":
 		c.corrected++
 	}
@@ -515,14 +514,19 @@ func (c reviewCommand) validEdit(original string) bool {
 	if c.Verification == nil {
 		return false
 	}
-	if c.Verification.Reason != "failed_ocr" {
-		return c.Disposition == "" && c.Transcript != original
+	return validTranscriptDisposition(c.Verification.Reason, c.Disposition, c.Transcript == original)
+}
+
+// Use the same rules for a proposed edit and its authenticated journal replay.
+func validTranscriptDisposition(reason, disposition string, unchanged bool) bool {
+	if reason != "failed_ocr" {
+		return disposition == "" && !unchanged
 	}
-	switch c.Disposition {
+	switch disposition {
 	case "corrected":
-		return c.Transcript != original
-	case "obscured", "redacted":
-		return c.Transcript == original
+		return !unchanged
+	case "obscured", "redacted", "complete":
+		return unchanged
 	}
 	return false
 }

@@ -259,7 +259,7 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 					if err := requireExplorerGraphIndex(ctx, client, c.tableURL, mode); err != nil {
 						return err
 					}
-					raw, err := corpusRequestWithContext(ctx, client, http.MethodPost, c.tableURL+"/query", payloads[i])
+					raw, err := explorerSearch(ctx, client, c.tableURL, payloads[i])
 					if err != nil {
 						return err
 					}
@@ -565,7 +565,7 @@ func probeRanks(ctx context.Context, client *http.Client, cs []explorerCollectio
 					probe[key] = v
 				}
 			}
-			raw, err := corpusRequestWithContext(ctx, client, http.MethodPost, c.tableURL+"/query", probe)
+			raw, err := explorerSearch(ctx, client, c.tableURL, probe)
 			if err != nil {
 				return err
 			}

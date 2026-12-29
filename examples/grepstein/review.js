@@ -354,12 +354,15 @@ function reviewControls(side, original, page, version, pipeline) {
       }
       if (failure) {
         const help = document.createElement("p");
-        help.textContent = "If the transcript already includes every visible word, record why the rest is unreadable. Leave uncertain pages unresolved. Repair other failed pages in this window before verifying.";
+        help.textContent = "If the transcript includes every visible word, choose complete for a fully legible page or indicate what hides the rest. Leave uncertain pages unresolved. Repair other failed pages in this window before verifying.";
         verification.append(help);
-        const retain = ["redacted", "obscured"].map(disposition =>
+        const retain = ["complete", "redacted", "obscured"].map(disposition =>
           button(verification, "Keep visible text · " + disposition, async () => {
             if (id !== loadID || changed()) throw Error("Discard edits before keeping the existing text.");
-            if (!confirm("Have you checked every visible word and confirmed the rest of this page is " + disposition + "? This republishes the current text for separate verification.")) return;
+            const check = disposition === "complete"
+              ? "Have you inspected the entire original and confirmed that the transcript is complete, with no hidden or uncertain text?"
+              : "Have you checked every visible word and confirmed the rest of this page is " + disposition + "?";
+            if (!confirm(check + " This republishes the current text for separate verification.")) return;
             const result = await request(suffix, {action:"correct", disposition, transcript:data.text, version,
               row_version:data.row_version, previous:head.event, verification:receipt});
             if (id !== loadID) return;

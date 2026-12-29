@@ -703,6 +703,10 @@ func corpusRequest(client *http.Client, method, endpoint string, body any) (json
 
 func corpusRequestWithContext(ctx context.Context, client *http.Client, method, endpoint string, body any) (json.RawMessage, error) {
 	data, err := corpusRawRequestContext(ctx, client, method, endpoint, body, nil)
+	return corpusJSON(endpoint, data, err)
+}
+
+func corpusJSON(endpoint string, data []byte, err error) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -791,6 +795,15 @@ func logQueryTransfer(logger *slog.Logger, resp *http.Response, data []byte, hea
 var errCorpusResponseTooLarge = errors.New("response too large")
 
 func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endpoint string, body any, requestHeaders http.Header, headers *http.Header) ([]byte, error) {
+	return corpusAttempt(ctx, client, method, endpoint, body, requestHeaders, headers, 0)
+}
+
+func corpusAttempt(ctx context.Context, client *http.Client, method, endpoint string, body any, requestHeaders http.Header, headers *http.Header, bodyIdle time.Duration) ([]byte, error) {
+	var cancel context.CancelCauseFunc
+	if bodyIdle > 0 {
+		ctx, cancel = context.WithCancelCause(ctx)
+		defer cancel(nil)
+	}
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -845,7 +858,19 @@ func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endp
 	if ctx.Value(publicPage{}) != nil {
 		maxBytes = 2 << 20
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	var input io.Reader = resp.Body
+	var watch *queryBody
+	if bodyIdle > 0 && resp.StatusCode == http.StatusOK {
+		watch = watchQueryBody(resp.Body, bodyIdle, cancel)
+		input = watch
+	}
+	data, err := io.ReadAll(io.LimitReader(input, maxBytes+1))
+	if watch != nil {
+		watch.stop()
+		if errors.Is(context.Cause(ctx), errQueryBodyStalled) {
+			err = errQueryBodyStalled
+		}
+	}
 	if measure {
 		logQueryTransfer(slog.Default(), resp, data, headersAt.Sub(start), time.Since(headersAt), err != nil, reused.Load())
 	}

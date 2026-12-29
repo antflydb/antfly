@@ -580,7 +580,7 @@ func TestUnsupportedComparisonStillRequiresReview(t *testing.T) {
 		{"", "A", "A", "literal_disagreement"},
 	} {
 		s := comparisonSet{primary: &literalBaseline{pages: []string{tc.left}}, secondary: &literalBaseline{pages: []string{tc.right}}}
-		got, proof, _, err := s.assess(1, tc.candidate)
+		got, proof, _, err := s.assess(1, tc.candidate, false)
 		if err != nil || got != tc.reason || !reviewDigest.MatchString(proof) {
 			t.Fatalf("comparison %+v: %q, %v", tc, got, err)
 		}
@@ -597,7 +597,7 @@ func TestLegacyPartialOCRProjectsOnlySyntheticMarkers(t *testing.T) {
 			fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":%q,"page_number":1,"ocr_attempted":true,"ocr_used":%t,"extraction_status":"completed","tasks":{"ocr":"partial"}}}}]}}]}`, original, source, digest, method, method == "ocr_text")
 		}))
 		var got string
-		_, err := walkLiteralPages(t.Context(), srv.Client(), srv.URL+"/tables/source", "doc", source, 1, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, nil, 1, true, nil, &ocrInventory{PDFDigest: digest}, nil, func(n int, text string, _ bool) error { got = text; return nil })
+		_, err := walkLiteralPages(t.Context(), srv.Client(), srv.URL+"/tables/source", "doc", source, 1, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, nil, 1, true, nil, &ocrInventory{PDFDigest: digest}, nil, func(n int, text string, _ literalOrigin) error { got = text; return nil })
 		srv.Close()
 		want := original
 		if method == "ocr_text" {
@@ -829,7 +829,7 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 				}
 				return
 			}
-			if err != nil || q.Compared != 2 || q.SecondaryCompared != 2 || q.Complete || q.IncompleteUnits != 1 || len(issues) != 2 || issues[0] != (literalIssue{ID: "pdf", Page: 26, Generation: 3, Reason: "failed_ocr"}) || issues[1] != (literalIssue{ID: "pdf", Page: 27, Generation: 3, Reason: "both_literal_regression"}) {
+			if err != nil || q.Compared != 2 || q.SecondaryCompared != 2 || q.Complete || q.IncompleteUnits != 1 || len(issues) != 2 || issues[0] != (literalIssue{ID: "pdf", Page: 26, Generation: 3, Reason: "failed_ocr", V1Issue: "new_ocr_failure"}) || issues[1] != (literalIssue{ID: "pdf", Page: 27, Generation: 3, Reason: "both_literal_regression", V1Issue: "literal_regression"}) {
 				t.Fatalf("queue=%+v counts=%+v error=%v", issues, q, err)
 			}
 			for _, available := range []bool{false, true} {
@@ -898,5 +898,64 @@ func TestReviewPreviewOnlyLoadsRelevantGrounding(t *testing.T) {
 				t.Fatalf("calls=%d seen=%d err=%v", calls, seen, err)
 			}
 		})
+	}
+}
+
+func TestNativeLayerPreservationKeepsStrictReview(t *testing.T) {
+	const literal = "charge <estimate\nCASE00000011"
+	for _, tc := range []struct {
+		left, right          string
+		oldNative, newNative bool
+		issue                string
+	}{
+		{"<No. 14A> A B", "<No. 14A> A\nB", false, false, ""},
+		{"<No. 14A> A B", "<No. 14B> A B", false, false, "literal_comparison_unsupported"},
+		{"<No. 1> +12", "<No. 1> -12", false, false, "literal_comparison_unsupported"},
+		{"<No. 1> A A", "<No. 1> A", false, false, "literal_comparison_unsupported"},
+		{"<No. 1> <table>", "<No. 1> <table>", false, false, "literal_comparison_unsupported"},
+		{"<No. 1> | A", "<No. 1> | A", false, false, "literal_comparison_unsupported"},
+		{"<No. 1> <input>", "<No. 1> <input>", false, false, "literal_comparison_unsupported"},
+		{"<No. 1> <invoice", "<No. 1> <invoice", false, false, "literal_comparison_unsupported"},
+		{literal, literal, true, true, ""},
+		{literal, literal, false, true, "literal_comparison_unsupported"},
+		{literal, literal, true, false, "literal_comparison_unsupported"},
+		{literal, "charge CASE00000011", true, true, "literal_comparison_unsupported"},
+		{"<table><td>42", "<table><td>42", true, true, "literal_comparison_unsupported"},
+		{"<STYLE>x", "<STYLE>x", true, true, "literal_comparison_unsupported"},
+		{"<input checked>", "<input checked>", true, true, "literal_comparison_unsupported"},
+		{"<table>", "<table>", false, false, "literal_comparison_unsupported"},
+	} {
+		ref := &literalBaseline{native: []bool{tc.oldNative}, pages: []string{tc.left}}
+		refs := comparisonSet{primary: ref, secondary: ref, availableV1: true}
+		reason, proof, issue, err := refs.assess(1, tc.right, tc.newNative)
+		if err != nil || reason != "literal_comparison_unsupported" || issue != tc.issue || !reviewDigest.MatchString(proof) {
+			t.Fatalf("wrong comparison for %+v: %s %s %v", tc, reason, issue, err)
+		}
+		refs.availableV1 = false
+		strict, binding, _, err := refs.assess(1, tc.right, false)
+		if err != nil || strict != reason || binding != proof {
+			t.Fatal("review binding changed")
+		}
+	}
+	for _, invalid := range []string{"", string([]byte{255}), strings.Repeat("X", 2<<20+1)} {
+		ref := literalBaseline{native: []bool{true}, pages: []string{invalid}}
+		if ref.plainPreserved(1, invalid, true) {
+			t.Fatal("invalid page was comparable")
+		}
+	}
+}
+
+func TestReviewCountsIndependentlyTrackV1Evidence(t *testing.T) {
+	var c reviewQueueCounts
+	c.addWindow([]literalIssue{
+		{Page: 1, Reason: "failed_ocr", V1Issue: "new_ocr_failure"},
+		{Page: 1, Reason: "both_literal_regression", V1Issue: "literal_regression"},
+		{Page: 2, Reason: "literal_comparison_unsupported", V1Issue: "literal_comparison_unsupported"},
+		{Page: 3, Reason: "failed_ocr"},
+		{Page: 4, Reason: "secondary_literal_regression"},
+		{Page: 4, Reason: "unverified_text_layer"},
+	})
+	if c.Pages != 4 || c.Failed != 2 || c.NewFailures != 1 || c.Evidence != 2 || c.Affected != 2 || c.Blocked != 2 {
+		t.Fatalf("unexpected counts %+v", c)
 	}
 }

@@ -385,8 +385,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				if unit.Provenance.Page != units+1 {
 					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, unit.Provenance.Page)
 				}
+				plain := p.Method == "pdf_text" && p.OCRUsed != nil && !*p.OCRUsed && p.Tasks.Native == "completed"
 				if visit != nil {
-					hybrid := false
+					origin := literalOrigin{nativeText: plain}
 					if baseline != nil && (unitsArtifact == corpusUnits || unitsArtifact == secondaryUnits) && p.Method == "ocr_text" && p.Status == "completed" &&
 						p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed && (p.Tasks.OCR == "completed" || p.Tasks.OCR == "partial") {
 						// A completed legacy read can have a partial quality task.
@@ -394,12 +395,12 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						text = legacyLiteral(text)
 						for token := range strings.SplitSeq(p.Warning, ";") {
 							if strings.TrimSpace(token) == "ocr_numeric_table_hybrid" {
-								hybrid = true
+								origin.legacyHybrid = true
 								break
 							}
 						}
 					}
-					if err := visit(units+1, text, hybrid); err != nil {
+					if err := visit(units+1, text, origin); err != nil {
 						return 0, err
 					}
 				}
@@ -452,7 +453,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						if reason == "footer_only" && comparisons[0].report == nil && comparisons[0].previewPage == units+1 {
 							proof.Detection = p.reviewDetection()
 						}
-						change, binding, issue, err := comparisons[0].assess(units+1, text)
+						change, binding, issue, err := comparisons[0].assess(units+1, text, plain)
 						if err != nil {
 							return 0, err
 						}
@@ -472,15 +473,20 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							// evidence are independent. Neither is reviewable until
 							// the failed extraction has been repaired.
 							if report.add != nil {
-								report.add(units+1, "failed_ocr", solidPanelHint(p.Trigger, text))
+								failure := ""
+								if _, newFailure := slices.BinarySearch(comparisons[0].primary.newFailures, units+1); newFailure {
+									failure = "new_ocr_failure"
+								}
+								report.add(units+1, "failed_ocr", solidPanelHint(p.Trigger, text), failure)
 								if change != "" {
-									report.add(units+1, change, false)
+									report.add(units+1, change, false, issue)
 								}
 							}
 							units++
 							continue
 						}
 						proof.Comparison = binding
+						proof.primaryIssue = issue
 						// Keep the warnings and the full two-reference proof for
 						// review. Only a checked v1 reading can proceed without
 						// a new decision. Never infer human approval from it.

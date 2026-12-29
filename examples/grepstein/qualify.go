@@ -160,6 +160,7 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 
 // A private work list is advisory. It is never a qualification receipt.
 type literalIssue struct {
+	V1Issue      string `json:"v1_issue,omitempty"`
 	SolidPanel   bool   `json:"solid_panel,omitempty"`
 	V1Labels     string `json:"v1_contact_labels,omitempty"`
 	V2Labels     string `json:"v2_contact_labels,omitempty"`
@@ -174,24 +175,45 @@ type literalIssue struct {
 // strings. A failed page can also disagree with both frozen transcripts.
 // No corpus-wide map or transcript retention is needed.
 type reviewQueueCounts struct {
-	Pages   int `json:"pages"`
-	Failed  int `json:"failed_ocr_pages"`
-	Blocked int `json:"waiting_for_sibling_repair_pages"`
+	NewFailures int `json:"new_ocr_failures"`
+	Evidence    int `json:"v1_evidence_issues"`
+	Affected    int `json:"v1_affected_pages"`
+	Pages       int `json:"pages"`
+	Failed      int `json:"failed_ocr_pages"`
+	Blocked     int `json:"waiting_for_sibling_repair_pages"`
 }
 
 func (c *reviewQueueCounts) addWindow(window []literalIssue) {
 	if len(window) == 0 {
 		return
 	}
-	pages := make(map[int]bool, len(window))
+	type flags struct{ failed, fresh, evidence bool }
+	pages := make(map[int]flags, len(window))
 	for _, issue := range window {
 		if issue.Page > 0 {
-			pages[issue.Page] = pages[issue.Page] || issue.Reason == "failed_ocr"
+			p := pages[issue.Page]
+			p.failed = p.failed || issue.Reason == "failed_ocr"
+			switch issue.V1Issue {
+			case "new_ocr_failure":
+				p.fresh = true
+			case "literal_regression", "literal_comparison_unsupported":
+				p.evidence = true
+			}
+			pages[issue.Page] = p
 		}
 	}
 	failures := 0
-	for _, failed := range pages {
-		if failed {
+	for _, p := range pages {
+		if p.fresh {
+			c.NewFailures++
+		}
+		if p.evidence {
+			c.Evidence++
+		}
+		if p.evidence || p.fresh {
+			c.Affected++
+		}
+		if p.failed {
 			failures++
 		}
 	}
@@ -205,6 +227,7 @@ func (c *reviewQueueCounts) addWindow(window []literalIssue) {
 type extractionQualification struct {
 	queueCounts         reviewQueueCounts
 	RedactedPages       int                `json:"reviewer_redacted_pages,omitempty"`
+	ConfirmedPages      int                `json:"reviewer_confirmed_pages,omitempty"`
 	ObscuredPages       int                `json:"reviewer_obscured_pages,omitempty"`
 	RepairedFailures    int                `json:"reviewer_transcribed_failures,omitempty"`
 	SolidPanelFailures  int                `json:"failed_solid_panel_candidates,omitempty"`
@@ -478,6 +501,7 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 			q.AdvisoryPages += result.AdvisoryPages
 			q.RedactedPages += result.RedactedPages
 			q.ObscuredPages += result.ObscuredPages
+			q.ConfirmedPages += result.ConfirmedPages
 			q.RepairedFailures += result.RepairedFailures
 			q.SolidPanelFailures += result.SolidPanelFailures
 			q.PendingVerification += result.PendingVerification
@@ -748,11 +772,11 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 	if baseline != "" || unitsArtifact == correctedUnits {
 		var report *failureReport
 		if diagnostic {
-			report = &failureReport{pages: failedPages, add: func(n int, reason string, solidPanel bool) {
+			report = &failureReport{pages: failedPages, add: func(n int, reason string, solidPanel bool, primaryIssue string) {
 				if solidPanel {
 					panelFailures++
 				}
-				*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason, SolidPanel: solidPanel})
+				*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason, SolidPanel: solidPanel, V1Issue: primaryIssue})
 			}}
 		}
 		comparisons, err = loadComparisons(ctx, ctx, client, tableURL, record, profile, baseline, raw, report, availableV1)
@@ -761,9 +785,9 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 		}
 		reference := comparisons.primary
 		if comparisons.secondary == nil {
-			visit = func(n int, text string, _ bool) error { return reference.compare(n, text) }
+			visit = func(n int, text string, _ literalOrigin) error { return reference.compare(n, text) }
 			if issues != nil {
-				visit = func(n int, text string, _ bool) error {
+				visit = func(n int, text string, _ literalOrigin) error {
 					if err := reference.compare(n, text); err != nil {
 						*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: comparisonReason(err)})
 					}
@@ -794,6 +818,7 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 				pendingVerification++
 				issue := literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason}
 				if proof.Change != "" {
+					issue.V1Issue = proof.primaryIssue
 					issue.V1Labels = comparisons.primary.contactHint(n, text)
 					issue.V2Labels = comparisons.secondary.contactHint(n, text)
 					if reason != proof.Change {
@@ -871,6 +896,7 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 	q.VerifiedPages = receipts.pages
 	q.AdvisoryPages = receipts.advisory
 	q.PendingVerification, q.SolidPanelFailures = pendingVerification, panelFailures
+	q.ConfirmedPages = receipts.confirmed
 	q.RedactedPages, q.ObscuredPages, q.RepairedFailures = receipts.redacted, receipts.obscured, receipts.corrected
 	if checkReviews {
 		latest, err := publishedCorrections(finalDoc, version, int(first), int(last))

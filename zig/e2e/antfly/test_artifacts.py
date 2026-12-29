@@ -874,6 +874,7 @@ def test_generator_repairs_only_corroborated_completed_crops(
         (True, True, None),
         (False, False, "corrected"),
         (False, False, "obscured"),
+        (False, False, "complete"),
         (False, False, "redacted"),
     ],
 )

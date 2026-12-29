@@ -597,9 +597,13 @@ Ordinary corrections require a complete published window and a changed
 transcript. To resolve a terminal `failed_ocr` page with retained PDF text,
 include `disposition` in that page's `transcript` object and bind the choice
 in the journal event. Use `corrected` for a changed literal transcript.
-Use `obscured` or `redacted` only after inspecting the original and only with
-the exact retained text, including whitespace. Neither a solid panel nor
-a detector result establishes why content is hidden.
+After inspecting the entire original, use `complete` when the retained
+text covers every visible word on a fully legible page. Use `obscured`
+or `redacted` only when the source shows why the remainder cannot be
+read. All three choices require the exact retained text, including
+whitespace, and a subsequent verification of the new generation.
+The disposition describes a reviewer's decision about one failed page.
+It cannot be inferred from a caption, a solid panel or detector output.
 
 The generation must be settled. Pending work, missing evidence or a stale
 binding blocks repair. Sibling failures keep their page numbers and failure

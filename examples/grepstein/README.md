@@ -1742,7 +1742,11 @@ inputs to check both supported branches.
    the serving version. Inspect losses even if the aggregate improves.
 4. Record cold and warm query times separately. Compare Antfly's query
    time with time to response headers, body transfer and total wall time.
-   Log the request ID for outliers. Keep the serving alias unchanged
+   Log the request ID for outliers. For a plain full-text search, Explorer
+   discards a stalled HTTP 200 response and retries once after five seconds
+   without body progress, within the original deadline. This timer starts
+   after headers. It excludes semantic search, graph queries, snapshot
+   operations and writes. Keep the serving alias unchanged
    until coverage, review and end-to-end search checks pass.
 
 For a completed legacy PDF with a verified manifest digest and missing
@@ -2035,9 +2039,10 @@ Keep visual descriptions in the separate caption.
 For a failed page, open **Review full v3_preserved transcript** on the
 listed original page. Compare the retained text, both frozen readings and
 any recovery suggestions against the whole original. When words are missing,
-publish the complete corrected transcript. If the text is already exact and
-the remainder is visibly redacted or obscured, choose the matching **Keep
-visible text** action. Leave ambiguous pages open. Never reconstruct hidden
+publish the complete corrected transcript. For an exact transcript of a
+fully legible page, choose **Keep visible text · complete**. If the remainder
+is visibly redacted or obscured, choose the matching **Keep visible text**
+action. These actions retain the exact bytes, including whitespace. Leave ambiguous pages open. Never reconstruct hidden
 content. A solid panel hint only helps locate candidates.
 
 Each action records a private decision and republishes one transcript without
@@ -2048,8 +2053,16 @@ window is complete. Then verify the republished generation separately.
 The private queue preserves `failed_ocr` and adds `solid_panel: true` for
 candidates. Compare `failed_solid_panel_candidates` with
 `pending_literal_verification_pages` and the verified disposition counts
-`reviewer_redacted_pages`, `reviewer_obscured_pages` and
+`reviewer_confirmed_pages`, `reviewer_redacted_pages`, `reviewer_obscured_pages` and
 `reviewer_transcribed_failures`. A page may have multiple queue entries.
+
+For `v3_preserved`, use `v1_issue` to triage differences from the serving
+baseline. `new_ocr_failures` excludes inherited failures.
+`v1_evidence_issues` counts literal regressions and comparisons that
+could not establish preservation. These can overlap. Use
+`v1_affected_pages` for the distinct total across both groups.
+A quality warning alone does not add to this total. The queue reports
+evidence to investigate and cannot authorize promotion.
 
 For **Review full v3_preserved transcript**, compare the candidate, v1
 and v2 against the original page. The two frozen readings are visible only
@@ -2080,8 +2093,12 @@ initiate inference or grant human verification. An old publication
 without proof still needs review or explicit fresh processing.
 
 `literal_comparison_unsupported` means the comparator could not safely
-interpret a transcript. This requires manual comparison even when all
-three strings match. A confirmed loss against the other reference retains
+interpret a transcript. Strict review keeps this warning even when all
+three strings match. For `v3_preserved` against v1, `available` also accepts
+identical native PDF text without structural markup, or numbered prose
+such as `<No. 14A>` with identical ordered tokens and only spacing changes.
+These checks never verify a page or clear a failed read. An unresolved
+table comparison still blocks the switch. A loss against the other reference retains
 its own regression flag. Only standalone synthetic image markers from
 completed legacy OCR are omitted when building the comparison text.
 
