@@ -6902,6 +6902,25 @@ producers that read generated fields if their signed declarations lack
 a bound projection. Existing primary-only declaration signatures keep
 their original interpretation.
 
+When a voter is unreachable after a cold Raft election, the leader
+can check whether the same voters already required this format.
+The [statement reader check](pkg/antfly/src/data/context_reader_admission.zig)
+requires an affirmative majority including the leader, an unchanged
+voter set and a matching, committed statement intent in both the Raft
+log and durable projection. It rechecks the term, membership, entry and
+group incarnation before dispatch. A reader that advertises an older
+version still blocks publication. So do a missing proof, a snapshot or
+membership change that obscures the original voters, and an incompatible
+standby. The bounded lookup considers groups with at most 4,096 entries
+and scans up to 1 MiB of candidate payloads. Restore voter connectivity
+when the required evidence is no longer retained.
+
+Stripped Debug CLI `efdef9185a8a` passed the
+[cross-shard context drill](e2e/antfly/test_context_sources.py). After a
+source update both surviving voters changed their generated text after
+a cold restart. The live three-shard control also passed. These tests
+used the local echo generator with local inference disabled.
+
 Upgrade standby receivers **before** capturing or installing a new seed,
 including a reseed. Every new [seed topology](pkg/antfly/src/storage/hot_standby/seed_topology.zig)
 uses version 5 and requires artifact journal reader 65. A snapshot can
@@ -9497,6 +9516,13 @@ Managed expressions support `convert`, `convert_from`, `convert_to`, `lower`, `u
 `reverse`, `translate`, `lpad`, `rpad`, `initcap`, `ascii`, `char_length`,
 `character_length`, `overlay`, `repeat`, `chr`, `||`, `regexp_like`,
 `regexp_count`, `regexp_instr`, `regexp_substr` and `regexp_replace`.
+
+The [pgwire comparison](e2e/antfly/test_pgcrypto.py) for stripped Debug
+CLI `efdef9185a8a` passed against PostgreSQL 18.7, including direct byte
+conversion, invalid encodings, unrepresentable characters and nulls.
+An earlier attempt lost its connection during setup. The comparison
+uses text encoding names. It does not establish PostgreSQL `name` type
+metadata parity. See [supported conversions](../docs/reference/sql-cryptography.md).
 
 Managed reads support `to_jsonb`, `jsonb_build_object`, `jsonb_extract_path`,
 `jsonb_extract_path_text`, `jsonb_typeof`, `jsonb_array_length`, `jsonb_set`,
@@ -19727,6 +19753,27 @@ Cold restart must preserve the exact decisions. Each surviving parent
 retains its row and signed binding. Each crashed parent resets. The
 replacement child must enforce both references and reject deletes from
 both parents.
+
+Recovery passes the remaining caller budget to the catalog clock,
+including when it classifies a canceled child's retirement journal.
+Stripped Debug CLI `efdef9185a8a` passed six encrypted owner-loss cases
+on local APFS. Raft covered simultaneous loss, parent loss during
+staging, remote parent recovery, replicated staging and three lost
+owners. QuePaxa covered the local parent. These checks included a cold
+catalog restart and exercised the recovered or newly created constraint.
+Before issuing a fresh CREATE after cancellation the test waits for the
+reset parent to be visible through the issuing gateway. A read timeout
+on an earlier CREATE cannot authorize resubmission.
+
+The [partition recovery checks](e2e/antfly/test_relational_integrity_recovery.py)
+also passed on this build. They interrupted the child receipt and
+restarted the catalog with a native or replicated parent on each
+backend. A fifth check covered ordinary partition creation on QuePaxa.
+Generated constraint names require the occupancy decoder on the current
+voters. A successful creation still requires the authoritative catalog
+and owner checks. Earlier local attempts included timeouts on enrollment,
+visibility and a valid insert. The five passes used the same deadlines
+on a less busy machine.
 
 Repeated mixed Raft runs on the earlier build completed private
 cancellation but exceeded 120 seconds waiting for the crashed public
