@@ -107,6 +107,10 @@ fn retryAtCut(
 
 pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const CheckpointCommand = @import("managed_checkpoint_change.zig").Command;
+    pub fn readQuorum(group: anytype, request: operation.RequestContext, required: u64) !u64 {
+        return AdapterFor(@TypeOf(group.*)).observe(group, request, .quorum, required);
+    }
+
     pub const enrollmentSweep = @import("managed_table_coordinator.zig").Sweep;
     pub const retry = retryUnapplied;
     pub const retryAtPrefix = retryAtCut;
@@ -187,16 +191,75 @@ fn AdapterFor(comptime Group: type) type {
             return task.await(io);
         }
 
+        // Only repeat observations without an application callback. A new
+        // barrier needs fresh probes, the same capabilities and the original
+        // caller deadline. A failed projection, capture or mutation may have
+        // already published an effect and must never enter this loop.
+        const Observation = enum {
+            quorum,
+            ranked,
+            catalog_cut,
+            worker_cut,
+            owner,
+
+            fn Input(comptime kind: Observation) type {
+                return switch (kind) {
+                    .quorum => u64,
+                    .worker_cut => WorkToken,
+                    else => void,
+                };
+            }
+
+            fn Result(comptime kind: Observation) type {
+                return switch (kind) {
+                    .quorum, .ranked => u64,
+                    .catalog_cut, .worker_cut => Catalog.ReadCut,
+                    .owner => WorkToken,
+                };
+            }
+        };
+
+        fn observe(self: *Group, request: operation.RequestContext, comptime kind: Observation, input: kind.Input()) !kind.Result() {
+            const pauses_ms = [_]u32{ 5, 15 };
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                const result = switch (kind) {
+                    .quorum => runRequest(u64, self, request, Group.readBarrierWithCapabilities, .{ self, input }),
+                    .ranked => runRequest(u64, self, request, rankedQuorum, .{self}),
+                    .catalog_cut => runRequest(Catalog.ReadCut, self, request, Group.readCut, .{self}),
+                    .worker_cut => runRequest(Catalog.ReadCut, self, request, Group.readWorkCut, .{ self, input }),
+                    .owner => runRequest(WorkToken, self, request, Group.acquireWork, .{self}),
+                };
+                const value = result catch |err| {
+                    try request.ensureActive();
+                    // Classify the cause before projecting it onto public
+                    // errors. Sealed configurations, storage faults and stale
+                    // ownership can also map to a temporarily unavailable view.
+                    switch (err) {
+                        error.ReadSlotUnavailable, error.QuorumUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => {},
+                        // readCut already drives pending publication proofs.
+                        error.CatalogPublicationProofPending => if (kind == .catalog_cut) return readAvailabilityError(err),
+                        else => return readAvailabilityError(err),
+                    }
+                    if (attempt == pauses_ms.len) return readAvailabilityError(err);
+                    const pause = pauses_ms[attempt];
+                    if (try request.remainingTimeoutMs()) |left| {
+                        if (left <= pause) return readAvailabilityError(err);
+                    }
+                    try self.peer.io.sleep(.fromMilliseconds(pause), .awake);
+                    continue;
+                };
+                try request.ensureActive();
+                return value;
+            }
+        }
+
         fn read(self: *Group, request: operation.RequestContext) !void {
-            return runRequest(void, self, request, quorum, .{ self, 0 });
+            _ = try observe(self, request, .quorum, 0);
         }
 
         fn rankedQuorum(self: *Group) !u64 {
-            return self.ranked_sql.?.barrier(self) catch |err| return readAvailabilityError(err);
-        }
-
-        fn quorum(self: *Group, required: u64) !void {
-            _ = self.readBarrierWithCapabilities(required) catch |err| return readAvailabilityError(err);
+            return self.ranked_sql.?.barrier(self);
         }
 
         fn snapshot(self: *Group, name: ?[]const u8, request: operation.RequestContext, comptime with_definition: bool) !api.CatalogRoutingSnapshot {
@@ -478,12 +541,16 @@ fn AdapterFor(comptime Group: type) type {
                     if (self.ranked_sql) |gate| {
                         if (!gate.readers.tryLockShared(self.peer.io)) return error.MetadataSnapshotUnavailable;
                         defer gate.readers.unlockShared(self.peer.io);
-                        const index = try runRequest(u64, self, request, rankedQuorum, .{self});
+                        const index = try observe(self, request, .ranked, {});
                         return gate.project(self, a, request, input, index);
                     }
                 }
                 const required: u64 = if (input.requiresSqlSnapshotCapability()) Catalog.sql_cast_and_routine_reads else 0;
-                if (session.catalog_worker != null) try session.ensureLinearizableReadWithContext(request) else try runRequest(void, self, request, quorum, .{ self, required });
+                if (session.catalog_worker != null) {
+                    try session.ensureLinearizableReadWithContext(request);
+                } else {
+                    _ = try observe(self, request, .quorum, required);
+                }
                 const cfg = self.peer.log.config;
                 // Check before projecting. A later activation cannot certify a
                 // route built without live grant confirmation. Ordinary tables
@@ -678,11 +745,10 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn ensureLinearizableReadWithContext(self: *@This(), request: operation.RequestContext) !void {
-                const read_cut = if (self.catalog_worker) |owner|
-                    runRequest(Catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, owner })
+                const observed = if (self.catalog_worker) |owner|
+                    try observe(self.group, request, .worker_cut, owner)
                 else
-                    runRequest(Catalog.ReadCut, self.group, request, Group.readCut, .{self.group});
-                const observed = read_cut catch |err| return readAvailabilityError(err);
+                    try observe(self.group, request, .catalog_cut, {});
                 if (self.pressure_guard) |guard| {
                     // The work read has applied the prefix used for conditional
                     // submission. If the projection advances after this read,
@@ -2575,11 +2641,7 @@ pub fn runCatalogRequest(comptime T: type, group: anytype, request: operation.Re
 /// slot can interrupt a session, restore or catalog worker before submission.
 /// Preserve the proposal path's separate proof of any subsequent submission.
 pub fn readWorkOwner(group: anytype, request: operation.RequestContext) !WorkToken {
-    const Group = @TypeOf(group.*);
-    const owner = runCatalogRequest(WorkToken, group, request, Group.acquireWork, .{group}) catch |err|
-        return readAvailabilityError(err);
-    try request.ensureActive();
-    return owner;
+    return AdapterFor(@TypeOf(group.*)).observe(group, request, .owner, {});
 }
 
 /// Planning can finish outside the peer lock. Both the routing inputs and

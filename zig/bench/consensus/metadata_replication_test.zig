@@ -1823,6 +1823,44 @@ test "QuePaxa HTTP native restore admission fences the worker and pins signed ma
     try std.testing.expectEqual(null, try jobs.get(tmp, fresh));
 }
 
+test "QuePaxa HTTP catalog retries only fresh observations and preserves capability requirements" {
+    const read = antfly.metadata.quepaxa_catalog_http.TestDriver.readQuorum;
+    const Group = struct {
+        peer: struct { io: std.Io = std.testing.io } = .{},
+        reads: usize = 0,
+        failures: []const anyerror,
+
+        pub fn readBarrierWithCapabilities(self: *@This(), required: u64) !u64 {
+            try std.testing.expectEqual(@as(u64, 91), required);
+            defer self.reads += 1;
+            if (self.reads < self.failures.len) return self.failures[self.reads];
+            return 71;
+        }
+    };
+    var group: Group = .{ .failures = &.{ error.ReadSlotUnavailable, error.PayloadUnavailable } };
+    try std.testing.expectError(error.DeadlineExceeded, read(&group, .{ .deadline_ns = 0 }, 91));
+    try std.testing.expectEqual(@as(usize, 0), group.reads);
+    try std.testing.expectEqual(@as(u64, 71), try read(&group, .{}, 91));
+    try std.testing.expectEqual(@as(usize, 3), group.reads);
+
+    group = .{ .failures = &.{ error.QuorumUnavailable, error.QuorumUnavailable, error.QuorumUnavailable } };
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, read(&group, .{}, 91));
+    try std.testing.expectEqual(@as(usize, 3), group.reads);
+    for ([_]anyerror{ error.NoSpaceLeft, error.DiskQuota, error.ConfigurationSealed, error.RecoveryRequired, error.CatalogGenerationChanged }) |failure| {
+        group = .{ .failures = &.{failure} };
+        try std.testing.expectError(error.MetadataSnapshotUnavailable, read(&group, .{}, 91));
+        try std.testing.expectEqual(@as(usize, 1), group.reads);
+    }
+    group = .{ .failures = &.{error.ReadCapabilityUnavailable} };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, read(&group, .{}, 91));
+    try std.testing.expectEqual(@as(usize, 1), group.reads);
+    for ([_]anyerror{ error.Canceled, error.NotLeader, error.DeadlineExceeded, error.MetadataMutationOutcomeUnknown }) |failure| {
+        group = .{ .failures = &.{failure} };
+        try std.testing.expectError(failure, read(&group, .{}, 91));
+        try std.testing.expectEqual(@as(usize, 1), group.reads);
+    }
+}
+
 test "QuePaxa HTTP catalog snapshot reads require fresh capability evidence from every voter" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;
