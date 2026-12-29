@@ -16812,12 +16812,28 @@ well, so the difference is not this change alone:
 | 31,775 | 9,455.4 | 8,556.0 | 16.73 | 16.31 | 17,301 / 17,334 |
 | 253,035 | 214,509 | 205,672 | 38.58 | 38.40 | 21,685 / 21,718 |
 
-Texts match in seven of eight pairs. In the second 10,155-token repetition
-the new arm's text differs from the base's (that request decoded at 16.7
-ms/token, which raises the new arm's 10,155-token average). The record kernel is bit-identical
-to the block kernel, so a same-tree comparison is needed to place that
-difference. Not done: that same-tree run, and the generic grouped Q4_0 path
-in `moeRoutedExperts` (non-A4B Q4_0 mixtures).
+Texts match in seven of eight pairs. The one difference (second 10,155-token
+repetition) came from `depth_bench.py` giving the two arms of a repetition
+different prompt nonces (fixed in 20e7d42e14), not from the kernel.
+
+Same-tree A/B (plan arm, ReleaseFast install, `depth_bench.py` with the
+shared nonce): base 70e76355cf against the same tree plus the record down
+only, interleaved, 65 greedy tokens. Base and new texts match in every
+repetition: 4 of 4 at 10,155 tokens and 1 of 1 at 1,415 and 31,775.
+Other GPU tenants were active during most requests (23-57%), so these are
+contended timings:
+
+| prompt tokens | prefill base ms | prefill new ms | decode base ms/token | decode new | device MiB base / new |
+|---|---|---|---|---|---|
+| 1,415 | 333.8 | 309.6 | 13.23 | 13.67 | 15,977 / 15,902 |
+| 10,155 (median of 4) | 2,529.1 | 2,275.7 | 14.50 | 15.13 | 17,856 / 17,778 |
+| 31,775 | 9,417.2 | 8,652.1 | 16.34 | 17.14 | 17,094 / 17,038 |
+
+Decode runs one row, below the 1,024-row record threshold, so it never
+reaches the record kernel. The decode difference follows the other tenants'
+share (higher on the new arms), but it was not remeasured on a quiet GPU.
+Not done: the generic grouped Q4_0 path in `moeRoutedExperts` (non-A4B Q4_0
+mixtures).
 
 ### Inkling 2 CUDA vision attention (BF16, width 64)
 
