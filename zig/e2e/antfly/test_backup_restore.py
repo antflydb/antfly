@@ -2327,9 +2327,24 @@ def _batch_cluster_docs_when_writable(
                 if idempotency_key
                 else None,
                 json=mutation,
+                allow_redirects=False,
                 timeout=max(0.001, deadline - time.monotonic()),
             )
         except requests.RequestException as exc:
+            # A read timeout with no response may follow a committed
+            # delete. Only an explicit observation budget for keys the
+            # caller read back before deletion permits reconciliation.
+            # No transport exception ever permits another POST.
+            if (
+                observation_timeout_s is not None
+                and observation_timeout_s > 0
+                and deletes
+                and not docs
+                and not idempotency_key
+                and isinstance(exc, requests.ReadTimeout)
+                and exc.response is None
+            ):
+                return "outcome_unknown"
             # A transport exception has no proven non-admission outcome.
             # In particular, adapters/hooks may raise HTTPError themselves;
             # do not let wait_until apply its broader read-only retry policy.
@@ -2370,6 +2385,7 @@ def _batch_cluster_docs_when_writable(
                 and payload.get("retryable") is False
             ):
                 return "outcome_unknown"
+        assert not 300 <= last_response.status_code < 400, "unexpected batch redirect"
         if idempotency_key:
             assert last_response.status_code == 201, last_response.text
         return _check_response(last_response)
@@ -2423,6 +2439,7 @@ def _batch_cluster_docs_when_writable(
                         response = session.get(
                             f"{base}/tables/{table_name}/documents/{quote(key, safe='')}",
                             params={"consistency": "read_index"},
+                            allow_redirects=False,
                             timeout=min(10.0, remaining),
                         )
                     except requests.RequestException:

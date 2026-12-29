@@ -22,6 +22,7 @@ import re
 import secrets
 import signal
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
@@ -84,8 +85,13 @@ def test_sql_wait_exposes_last_refusal_without_replaying_unknown(monkeypatch):
     assert session.post.call_count == 3
 
 
-def test_precommit_read_retry_requires_idle_statement_without_receipt():
-    message = "A consistent SQL statement read is temporarily unavailable."
+@pytest.mark.parametrize(
+    "hint",
+    ["", " Retry the complete statement after a bounded delay."],
+    ids=["plain", "hinted"],
+)
+def test_precommit_read_retry_requires_idle_statement_without_receipt(hint):
+    message = "A consistent SQL statement read is temporarily unavailable." + hint
     diagnostic = {
         "code": "53300",
         "message": message,
@@ -625,8 +631,9 @@ def test_integrity_batch_does_not_replay_transport_exceptions(failure, mutation)
     assert session.calls == 1
 
 
-@pytest.mark.parametrize("read_status", [404, 503])
-def test_integrity_unknown_delete_is_observed_not_replayed(read_status):
+@pytest.mark.parametrize("read_status", [404, 200, 503])
+@pytest.mark.parametrize("timeout", [False, True])
+def test_integrity_unknown_delete_is_observed_not_replayed(read_status, timeout):
     class Cluster:
         data_api_urls = ("http://unused.invalid",)
 
@@ -643,6 +650,9 @@ def test_integrity_unknown_delete_is_observed_not_replayed(read_status):
 
         def post(self, *_args, **kwargs):
             self.calls += 1
+            assert kwargs["allow_redirects"] is False
+            if timeout:
+                raise requests.ReadTimeout("response lost")
             assert kwargs["json"] == {"deletes": ["key"], "sync_level": "write"}
             response = requests.Response()
             response.status_code = 409
@@ -651,7 +661,10 @@ def test_integrity_unknown_delete_is_observed_not_replayed(read_status):
             )
             return response
 
-        def get(self, *_args, **_kwargs):
+        def get(self, url, **kwargs):
+            assert url == "http://unused.invalid/tables/rows/documents/key"
+            assert kwargs["params"] == {"consistency": "read_index"}
+            assert kwargs["allow_redirects"] is False
             response = requests.Response()
             response.status_code = read_status
             return response
@@ -660,14 +673,24 @@ def test_integrity_unknown_delete_is_observed_not_replayed(read_status):
     if read_status == 404:
         assert (
             backups._batch_cluster_docs_when_writable(
-                Cluster(), session, "rows", deletes=("key",), timeout_s=0.1
+                Cluster(),
+                session,
+                "rows",
+                deletes=("key",),
+                timeout_s=0.1,
+                observation_timeout_s=0.1 if timeout else None,
             )
             is None
         )
     else:
         with pytest.raises(AssertionError, match="uncertain transaction"):
             backups._batch_cluster_docs_when_writable(
-                Cluster(), session, "rows", deletes=("key",), timeout_s=0.1
+                Cluster(),
+                session,
+                "rows",
+                deletes=("key",),
+                timeout_s=0.1,
+                observation_timeout_s=0.1 if timeout else None,
             )
     assert session.calls == 1
 
@@ -937,12 +960,21 @@ def test_unique_claims_follow_automatic_split_after_cold_majority(
 
         if with_references:
             assert moved == "row:063"
+        # The earlier ReadIndex probes proved this key was present after
+        # the restart. Submit to the recovered shard leader. A lost reply
+        # permits observation only, including the independent cascade and
+        # unique-claim reuse checks below.
+        writer = cluster.wait_for_group_work_owner(
+            session, table, int(right["group_id"]), excluded=2, catalog=0
+        )
         backups._batch_cluster_docs_when_writable(
             cluster,
             session,
             table,
             deletes=(moved,),
             offline_data=(2,),
+            api_url=cluster.data_api_urls[writer],
+            observation_timeout_s=45,
         )
         if with_references:
 
@@ -1623,11 +1655,15 @@ def test_encrypted_unique_index_reads_cold_owners_from_metadata(
             if cluster.backend == "raft"
             else cluster.metadata_public_urls[0]
         )
+        # Topology can converge before all owners can serve the prepare
+        # cut's ReadIndex. Once begin is attempted, an unresolved admission
+        # carries an index publication receipt and must never be replayed.
         ddl = execute_distributed_sql(
             cluster,
             session,
             origin,
             f"CREATE UNIQUE INDEX {index} ON {table} (serial_number)",
+            retry_precommit_read=True,
             timeout_s=60,
         )
         assert backups._wait_for_relational_index_publication(
@@ -2800,6 +2836,7 @@ def test_fk_cascade_recovers_claims_references_and_rows(
                 time.sleep(0.1)
             return result
 
+        interrupted_node = None
         with ThreadPoolExecutor(max_workers=1) as executor:
             pending = executor.submit(delete_parent)
             wait_until(
@@ -2838,6 +2875,7 @@ def test_fk_cascade_recovers_claims_references_and_rows(
                 # Kill an owner reached by the transaction protocol, then
                 # reopen its existing logs. Do not synthesize storage effects.
                 index = next(iter(fault.observed()))
+                interrupted_node = cluster.data_node_ids[index]
                 cluster.data_procs[index].kill()
                 cluster.data_procs[index].wait(timeout=10)
                 try:
@@ -2848,33 +2886,49 @@ def test_fk_cascade_recovers_claims_references_and_rows(
                 result = pending.result(timeout=65)
                 assert result is not None
                 assert result.status_code in (200, 201, 202, 503), result.text
-            except requests.RequestException:
+                faulted_request_outcome = result.status_code
+            except requests.RequestException as exc:
                 # A crash can lose the response after a durable commit.
                 # The surviving voters must finish the transaction.
-                pass
+                faulted_request_outcome = type(exc).__name__
 
         parent_keys = ["0:parent"]
+        # Keep one observation per failed pass. These synthetic keys distinguish
+        # parent and child routes without retaining row data or error payloads.
+        blockers = Counter()
+
+        def visibility_diagnostics():
+            return (
+                f"interrupted data node={interrupted_node} "
+                f"faulted request={faulted_request_outcome} "
+                f"first blocking read per pass (node, key, outcome)={blockers.most_common(12)}\n"
+                f"{transaction_diagnostics()}"
+            )
 
         def all_absent():
-            for base in cluster.data_api_urls:
+            for node, base in zip(
+                cluster.data_node_ids, cluster.data_api_urls, strict=True
+            ):
                 for table, keys in ((parent, parent_keys), (child, children)):
                     for key in keys:
                         try:
                             response = session.get(
                                 f"{base}/tables/{table}/documents/{key}", timeout=5
                             )
-                        except requests.RequestException:
+                        except requests.RequestException as exc:
                             # Read-only observation can race process restart
                             # and ReadIndex recovery; the write is never retried.
+                            blockers[(node, key, type(exc).__name__)] += 1
                             return False
                         assert response.status_code in (200, 404, 503, 504), (
                             f"{response.status_code} {response.text}"
                         )
                         if response.status_code != 404:
+                            blockers[(node, key, response.status_code)] += 1
                             return False
             return True
 
-        assert wait_until(all_absent, timeout_s=90), transaction_diagnostics()
+        assert wait_until(all_absent, timeout_s=90), visibility_diagnostics()
         # Reusing the exact logical tuple detects leaked claim/reference
         # ownership. Bad row counts alone would miss those invisible records.
         backups._seed_cluster_docs_when_writable(
@@ -2899,7 +2953,8 @@ def test_fk_cascade_recovers_claims_references_and_rows(
             cluster, session, parent, deletes=("z:replacement",)
         )
         parent_keys.append("z:replacement")
-        assert wait_until(all_absent, timeout_s=60), cluster.debug_logs()
+        blockers.clear()
+        assert wait_until(all_absent, timeout_s=60), visibility_diagnostics()
         for owner, peer in holders:
             with pytest.raises(psycopg.Error) as refused:
                 peer.execute("BEGIN")
