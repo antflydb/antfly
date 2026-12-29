@@ -509,9 +509,10 @@ def handoff():
     return recovery, observed, final, check, reports
 
 
+@pytest.mark.parametrize("loss", ["before_retry", "during_inventory"])
 @pytest.mark.parametrize("cut", ["before_unlink", "lost_reply"])
 def test_retirement_retry_requires_joint_quorum_even_after_unlink(
-    handoff, tmp_path, monkeypatch, cut
+    handoff, tmp_path, monkeypatch, cut, loss
 ):
     from recovery import lifecycle
     from test_managed_lifecycle import mock_history_fleet
@@ -532,17 +533,20 @@ def test_retirement_retry_requires_joint_quorum_even_after_unlink(
     # checks. A durable intent alone never authorizes a later retry.
     advance_offline = lifecycle.advance_offline
     stop = cut == "before_unlink"
+    approved = False
 
     def guarded(*args, **kwargs):
         confirm_intent = kwargs.get("before_reclaim")
         if confirm_intent is not None:
 
             def approve():
+                nonlocal approved
                 confirm_intent()
                 decision = verify()
                 assert decision["next_check"] == "verify_retirement"
                 if stop:
                     raise InterruptedError("operator cancelled")
+                approved = True
 
             kwargs["before_reclaim"] = approve
         return advance_offline(*args, **kwargs)
@@ -567,9 +571,25 @@ def test_retirement_retry_requires_joint_quorum_even_after_unlink(
     # The incoming group still has a majority. The outgoing group lost it.
     restart = observed["primary", "b"]["restart"]
     healthy = restart["ready_during"]
-    restart["ready_during"] = ["c", "d"]
-    with pytest.raises(ValueError, match="lost group quorum"):
-        fleet("--reclaim")
+    approved = False
+    inventory = left.file_inventory.side_effect
+
+    def observe(**kwargs):
+        row = inventory(**kwargs)
+        # Reopening the active and retained files after approval can wait
+        # on storage long enough for the outgoing majority to disappear.
+        if approved:
+            restart["ready_during"] = ["c", "d"]
+        return row
+
+    with monkeypatch.context() as checks:
+        if loss == "before_retry":
+            restart["ready_during"] = ["c", "d"]
+        else:
+            checks.setattr(left.file_inventory, "side_effect", observe)
+        with pytest.raises(ValueError, match="lost group quorum"):
+            fleet("--reclaim")
+    assert approved is (loss == "during_inventory")
     assert [path.read_bytes() for path in paths] == intents
     assert left.reclaim_retired_file.call_count == calls
     right.reclaim_retired_file.assert_not_called()

@@ -5205,8 +5205,9 @@ def test_resume_checks_cancellation_intent_after_blocking_read(
     assert path.read_bytes() == original
 
 
+@pytest.mark.parametrize("boundary", ["intent", "refresh"])
 def test_retirement_rechecks_authority_after_reading_unlink_intent(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, boundary
 ):
     from recovery import lifecycle
 
@@ -5231,9 +5232,19 @@ def test_retirement_rechecks_authority_after_reading_unlink_intent(
     def read_receipt(*args, **kwargs):
         nonlocal revoked
         receipt = load(*args, **kwargs)
-        if receipt["phase"] == "reclaiming":
+        if boundary == "intent" and receipt["phase"] == "reclaiming":
             revoked = True
         return receipt
+
+    approved = False
+
+    def approve():
+        nonlocal revoked, approved
+        # Membership still agrees, but the last approval wait can outlive
+        # this invocation's authority to operate on the local mount.
+        if boundary == "refresh" and approved:
+            revoked = True
+        approved = True
 
     def check():
         if revoked:
@@ -5242,7 +5253,13 @@ def test_retirement_rechecks_authority_after_reading_unlink_intent(
     monkeypatch.setattr(lifecycle, "_load", read_receipt)
     with pytest.raises(ValueError, match="authority changed"):
         advance(
-            db, plan, path, operator_secret=secret, reclaim=True, check_current=check
+            db,
+            plan,
+            path,
+            operator_secret=secret,
+            reclaim=True,
+            check_current=check,
+            before_reclaim=approve,
         )
     table.reclaim_retired_file.assert_not_called()
     assert json.loads(path.read_text())["phase"] == "reclaiming"

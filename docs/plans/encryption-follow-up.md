@@ -359,6 +359,29 @@ independent copy invalidated both the existing observations and a new
 replay. Removing the active name still left the listed retained transfer
 dependent on its key.
 
+### Recovery roles and predecessor retirement
+
+With macOS arm64 CLI `6d42b0160db7` and library `aec99584e2ad`,
+2,547 inventory and retirement tests and 327 subtests passed locally.
+The [fleet tests](../../scripts/test_verify_key_retirement_evidence.py)
+reject conflicting S3 account or role names for one pinned recovery role
+ID across prefixes. A new STS session is valid. When observations
+conflict, the operator can still see the previous wrapping key on both
+copies, but cannot publish a verified dependency manifest.
+
+A separate run with the same package passed all 1,115 [lifecycle](../../scripts/test_managed_lifecycle.py)
+and [rolling recovery](../../scripts/test_rolling_recovery.py) cases.
+If provided, the operator's `before_reclaim` callback must support repeated
+checks. The [lifecycle driver](../../scripts/recovery/lifecycle.py) rechecks approval after the last blocking read of
+the predecessor and validates local receipt and mount pins again. In the
+joint-roster test the outgoing majority disappears during that read.
+The retry stops both before a first deletion and after a lost reply.
+Restoring quorum permits completion with one physical deletion.
+
+The role and quorum changes in these cases are simulated. The operator
+must still serialize its lease and membership changes with deletion.
+These runs did not contact a cloud provider.
+
 ### Released metadata voters and index publication
 
 On encrypted APFS, stripped Debug CLI `28b4c54f604b` passed all four

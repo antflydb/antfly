@@ -2054,7 +2054,12 @@ def advance(
     pin_stage=None,
     require_cutover_source=False,
 ):
-    """Validate a plan or advance one durable step. Cancel only before publication."""
+    """Validate a plan or advance one durable step. Cancel only before publication.
+
+    before_reclaim is a repeatable approval check. When provided, recheck the
+    gate on both sides of the final intent and live inventory reads, including
+    when retrying an unlink whose response was lost.
+    """
     # The caller may retain and edit the plan while opening a table or
     # checking the fleet. Execute exactly the nested schema and key IDs pinned
     # by the durable intent, including across blocking native calls.
@@ -2159,6 +2164,12 @@ def advance(
                 "predecessor changed before reclaim",
             )
             check()
+            # A quorum or lease can lapse while the storage checks block.
+            # Refresh approval even if an earlier unlink already committed,
+            # then recheck the receipt and mounted pins before SDK dispatch.
+            if before_reclaim is not None:
+                before_reclaim()
+                check()
 
         def confirm_terminal():
             # Live verification may outlast a mount or authority change.
