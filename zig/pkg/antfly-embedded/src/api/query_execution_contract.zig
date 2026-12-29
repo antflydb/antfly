@@ -896,6 +896,13 @@ pub const AlgebraicVectorWorkerCandidate = struct {
 };
 
 pub fn algebraicVectorWorkerCandidateForSearchRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) ?AlgebraicVectorWorkerCandidate {
+    // Use the full query protocol when the compact vector envelope cannot
+    // carry the caller's read view, index incarnation or scoring stage.
+    // Preflight and dispatch must make the same choice.
+    if (req.native_query_cut != null or req.remote_snapshot != null or
+        req.index_alias_fences.len != 0 or req.graph_metric_rerank != null) return null;
+    if (req.recorded_context_audience != null) return null;
+    if (req.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0)) return null;
     if (req.aggregations_json.len != 0 or
         req.full_text != null or
         req.filter_text != null or

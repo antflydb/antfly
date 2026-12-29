@@ -429,6 +429,22 @@ def test_failed_extraction_retains_published_units(stateful_api):
     _assert_terminal_pdf(stateful_api, (), "MissingRoot", retain=True)
 
 
+def _write_artifact_inputs(api, cluster, table, *, inserts, sync_level):
+    if cluster is None:
+        return api.batch_write(table, inserts=inserts, sync_level=sync_level)
+
+    # A quorum read establishes visibility, but the writer can still change
+    # before prepare. Retry only confirmed refusals. Artifact assertions
+    # require the write receipt even if an uncertain write becomes visible.
+    from test_backup_restore import _batch_cluster_docs_when_writable
+
+    written = _batch_cluster_docs_when_writable(
+        cluster, api.s, table, inserts=inserts, sync_level=sync_level
+    )
+    assert written is not None, "artifact input batch outcome was unknown"
+    return written
+
+
 def _assert_terminal_pdf(
     stateful_api,
     objects,
@@ -448,7 +464,9 @@ def _assert_terminal_pdf(
         )
     prior = None
     if retain:
-        stateful_api.batch_write(
+        _write_artifact_inputs(
+            stateful_api,
+            cluster,
             table_name,
             inserts={
                 "doc": {
@@ -468,7 +486,9 @@ def _assert_terminal_pdf(
         assert prior is not None and prior["unit_count"] == 1
         assert prior["state_json"]
     pdf = _pdf_from_objects(objects)
-    stateful_api.batch_write(
+    _write_artifact_inputs(
+        stateful_api,
+        cluster,
         table_name,
         inserts={
             "doc": {
@@ -564,7 +584,9 @@ def _assert_manifest_and_reprocess_job(stateful_api, cluster=None):
         )
     first_doc = "doc:a/with/slash"
     second_doc = "doc:b"
-    batch = stateful_api.batch_write(
+    batch = _write_artifact_inputs(
+        stateful_api,
+        cluster,
         table_name,
         inserts={
             first_doc: {
@@ -3038,7 +3060,9 @@ def _rotation_reader(stateful_api, pdf_ocr_e2e_server, *, cluster=None):
     data = base64.b64encode(_region_window_pdf(1, footer="AB12345678")).decode()
 
     def insert(key, **fields):
-        api.batch_write(
+        _write_artifact_inputs(
+            api,
+            cluster,
             table,
             inserts={
                 key: {
@@ -3363,7 +3387,9 @@ def _assert_pdf_review_preview_and_preserve(
     data = base64.b64encode(
         _region_window_pdf(1, footer=server.whole_page_text)
     ).decode()
-    stateful_api.batch_write(
+    _write_artifact_inputs(
+        stateful_api,
+        cluster,
         table,
         inserts={
             "pdf": {
@@ -3690,7 +3716,9 @@ def _write_region_pdf(
     )
     if before_write:
         before_write(table)
-    result = stateful_api.batch_write(
+    result = _write_artifact_inputs(
+        stateful_api,
+        cluster,
         table,
         inserts={
             "pdf": {
@@ -4557,21 +4585,10 @@ def _assert_artifact_full_text_three_shards(stateful_api, cluster=None):
         }
 
     def write(rows):
-        if cluster is None:
-            written = stateful_api.batch_write(
-                table_name, inserts=rows, sync_level="full_index"
-            )
-            assert written["inserted"] == len(rows)
-        else:
-            from test_backup_restore import _batch_cluster_docs_when_writable
-
-            _batch_cluster_docs_when_writable(
-                cluster,
-                stateful_api.s,
-                table_name,
-                inserts=rows,
-                sync_level="full_index",
-            )
+        written = _write_artifact_inputs(
+            stateful_api, cluster, table_name, inserts=rows, sync_level="full_index"
+        )
+        assert written["inserted"] == len(rows)
 
     write(inserts)
     manifests = {}
@@ -6061,18 +6078,9 @@ def _assert_artifact_chunk_embeddings(
     def write_rows():
         # Ordinary asynchronous ingestion is essential: full_index or an idle
         # drain can perform the final publication that the background path owes.
-        if cluster is None:
-            written = stateful_api.batch_write(
-                table_name, inserts=rows, sync_level="write"
-            )
-        else:
-            from test_backup_restore import _batch_cluster_docs_when_writable
-
-            written = _batch_cluster_docs_when_writable(
-                cluster, stateful_api.s, table_name, inserts=rows, sync_level="write"
-            )
-            # This test requires a write receipt, even if the rows later appear.
-            assert written is not None, "embedding input batch outcome was unknown"
+        written = _write_artifact_inputs(
+            stateful_api, cluster, table_name, inserts=rows, sync_level="write"
+        )
         assert written["inserted"] == len(rows)
 
     observed_counts = {}
@@ -6962,7 +6970,9 @@ def _assert_repair_clears_debt(stateful_api, cluster=None):
         "version": "1",
         "url": f"http://127.0.0.1:{closed_port}/sources/unreachable.pdf",
     }
-    stateful_api.batch_write(table, inserts={"broken": document}, sync_level="write")
+    _write_artifact_inputs(
+        stateful_api, cluster, table, inserts={"broken": document}, sync_level="write"
+    )
     artifact_path = _document_artifact_path(table, "broken", DOCUMENT_UNITS_ARTIFACT)
 
     last_manifest = {}
@@ -7040,8 +7050,12 @@ def _assert_repair_clears_debt(stateful_api, cluster=None):
         version="2",
         url="data:text/plain;base64,YWxwaGEgYmV0YQ==",
     )
-    stateful_api.batch_write(
-        table, inserts={"broken": document}, sync_level="full_index"
+    _write_artifact_inputs(
+        stateful_api,
+        cluster,
+        table,
+        inserts={"broken": document},
+        sync_level="full_index",
     )
     recovered = wait_until(
         lambda: _manifest_ready(stateful_api, table, "broken"),
@@ -7101,7 +7115,9 @@ def _assert_extraction_changed_units(api, cluster=None):
         source = "data:application/pdf;base64," + base64.b64encode(
             _region_window_pdf(pages)
         ).decode("ascii")
-        api.batch_write(
+        _write_artifact_inputs(
+            api,
+            cluster,
             table,
             inserts={
                 "doc": {
