@@ -85,6 +85,28 @@ and requested durability. This contract applies to single-primary storage,
 including [hot standby](local-replication-boundary.md#client-retries-and-promotion),
 and to distributed document groups.
 
+The API selects a participant plan from one authoritative routing cut.
+Every participating table keeps its name and ID, including tables used only
+for a version predicate. Only a source with row or edge effects enrolls a
+DAG authority. After reading any earlier decision, compare the measured
+cohort with that plan before BEGIN. An identified source can enlist remote
+voters, but every writer must still match both the reserved table and group.
+
+The storage owner provides a receipt at the applied prefix. For an
+imported history the signed cut already covers the result. For a live
+quorum log the reader checks scope, expiry, prefix coverage and the result
+at the exact command position. Both use the same resolution policy. A
+windowed identity ends with its retention window and never creates a
+durable client marker.
+
+A statement mutation attempt first prepares any new row effects outside
+the proposal lock. It then checks the selected prefix, encodes the command
+and calls the adapter once. Only failures before dispatch can invalidate
+the observation. Raft installs a byte-specific permit under the existing
+driver guard and records the waiter in the same critical section. QuePaxa
+chooses conditionally at the sampled slot and releases the admission gate
+before applying. Both confirm the effect after application.
+
 1. Check current authorization, role and target scope. The credential and
    shard qualify a public key. Freeze the logical request fingerprint before
    expanding transforms, assigning timestamps or preparing index inputs.

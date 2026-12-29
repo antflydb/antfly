@@ -1536,6 +1536,83 @@ pub fn constraintsFor(req: distributed_txn.TableCommitRequest) db_mod.types.muta
     };
 }
 
+/// External authorities are enlisted by the catalog for actual source
+/// effects. Other requirements (SQL, integrity and source ownership) stay
+/// on the existing native participant path, including pre-bound proofs.
+pub const ParticipantPlan = struct {
+    const policy = db_mod.types.mutation_admission;
+    const Requirement = struct {
+        table: []const u8,
+        authority: enum { native, dag } = .native,
+        seen: bool = false,
+        captured: bool = false,
+    };
+    pub const Claim = struct { table: u64, group: u64 };
+
+    tables: std.AutoHashMapUnmanaged(u64, Requirement) = .empty,
+    authority: policy.Intent = .rows,
+
+    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        self.tables.deinit(alloc);
+    }
+
+    pub fn include(self: *@This(), alloc: std.mem.Allocator, table: distributed_txn.TableCommitRequest, route: anytype) !void {
+        const changed = policy.mutatesSource(table);
+        // Schema and owner proofs alone do not create a participant. An
+        // explicit direct-enrichment barrier does, even for an empty table.
+        if (!changed and table.predicates.len == 0 and table.range_guards.len == 0 and
+            table.document_revision_handoffs.len == 0 and table.trigger_receipts.len == 0 and
+            table.integrity.len == 0 and table.integrity_commands.len == 0 and table.dag_owners.len == 0 and
+            table.relational_activation == null and table.relational_retirement == null and
+            table.relational_index_maintenance == null and table.commit_requires != .direct_enrichments) return;
+        const entry = try self.tables.getOrPut(alloc, route.table_id);
+        if (!entry.found_existing) entry.value_ptr.* = .{ .table = table.table_name };
+        if (!std.mem.eql(u8, entry.value_ptr.table, table.table_name)) return error.TopologyChanged;
+        if (changed and route.has_dag) {
+            entry.value_ptr.authority = .dag;
+            self.authority = .reserve_graph;
+        }
+    }
+
+    pub fn needsAuthority(self: *const @This()) bool {
+        return self.authority != .rows;
+    }
+
+    pub fn intent(self: *const @This()) policy.Intent {
+        return self.authority;
+    }
+
+    /// Validate the fresh, measured cohort before BEGIN. Every table must
+    /// still be present, including ordinary rows and predicate-only inputs.
+    /// A different source cannot spend a reservation, even if the original
+    /// group still votes as an authority. Prior decisions bypass planning.
+    pub fn validate(self: *@This(), manifest: anytype, claim: ?Claim) !void {
+        if (!self.needsAuthority()) return error.GraphConstraintNotReady;
+        var required = self.tables.valueIterator();
+        while (required.next()) |entry| {
+            entry.seen = false;
+            entry.captured = false;
+        }
+        for (manifest) |part| {
+            const table = part.route.table_id;
+            const entry = self.tables.getPtr(table) orelse return error.TopologyChanged;
+            if (!std.mem.eql(u8, part.table_name, entry.table)) return error.TopologyChanged;
+            entry.seen = true;
+            if (claim) |owner| if (table != owner.table or part.dag == null) return error.TopologyChanged;
+            const dag = part.dag orelse continue;
+            if (entry.authority != .dag) return error.GraphConstraintNotReady;
+            if (!dag.capturesSource()) continue;
+            if (claim) |owner| if (part.route.route.group_id != owner.group) return error.TopologyChanged;
+            entry.captured = true;
+        }
+        var requirements = self.tables.valueIterator();
+        while (requirements.next()) |entry| {
+            if (!entry.seen) return error.TopologyChanged;
+            if (entry.authority == .dag and !entry.captured) return error.GraphConstraintNotReady;
+        }
+    }
+};
+
 pub fn requiresCoordinatedBatch(req: distributed_txn.TableCommitRequest) bool {
     return constraintsFor(req).coordinated();
 }

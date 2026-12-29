@@ -3449,8 +3449,7 @@ pub const ExternalPreparation = struct {
         defer source_tables.deinit(scratch);
         for (self.participants.items, self.manifest) |participant, *entry| {
             if (!tables.contains(entry.route.table_id)) continue;
-            const mutates_source = participant.writes.items.len != 0 or participant.deletes.items.len != 0 or participant.transforms.items.len != 0 or
-                participant.graph_writes.items.len != 0 or participant.graph_deletes.items.len != 0;
+            const mutates_source = db_mod.types.mutation_admission.mutatesSource(participant);
             if (participant.dag_domains.len == 0) {
                 if (mutates_source) {
                     try source_tables.put(scratch, entry.route.table_id, {});
@@ -4723,8 +4722,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
             defer source_groups.deinit(alloc);
             for (groups.values()) |index| {
                 const source = &participants.items[index];
-                if (source.writes.items.len != 0 or source.deletes.items.len != 0 or source.transforms.items.len != 0 or
-                    source.graph_writes.items.len != 0 or source.graph_deletes.items.len != 0)
+                if (db_mod.types.mutation_admission.mutatesSource(source.*))
                     try source_groups.append(alloc, source.group_id);
             }
             if (source_groups.items.len == 0) break :owners &.{};

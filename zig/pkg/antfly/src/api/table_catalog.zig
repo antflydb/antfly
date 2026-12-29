@@ -397,23 +397,24 @@ pub const CatalogSource = struct {
         return try identity(self.ptr);
     }
 
-    /// Decide whether a write needs the graph coordinator from one
-    /// authoritative cut. Cache hits for every route cannot rule out a
-    /// newly installed graph, or confirm a later table is still pending.
-    pub fn batchHasDag(
+    /// Resolve all routes from one authoritative cut, including tables
+    /// required only for predicates. Only mutations can add authorities.
+    pub fn planParticipants(
         self: CatalogSource,
         alloc: std.mem.Allocator,
         tables: []const @import("antfly_local_sources").api_local_transaction_contract.TableCommitRequest,
         routing_budget: RoutingBudget,
-    ) !bool {
+    ) !@import("antfly_local_sources").api_local_table_writes.ParticipantPlan {
         var routes = try RoutingSession.initWithBudget(alloc, self, routing_budget);
         defer routes.deinit();
-        var found = false;
+        var plan: @import("antfly_local_sources").api_local_table_writes.ParticipantPlan = .{};
+        errdefer plan.deinit(alloc);
         for (tables) |table| {
             const view = try routes.tableRoutingView(table.table_name, routing_budget);
-            found = found or view.has_dag;
+            // The overwhelmingly common one-table native path needs no roster.
+            if (tables.len != 1 or view.has_dag) try plan.include(alloc, table, view);
         }
-        return found;
+        return plan;
     }
 
     /// Produce the complete routing capability carried by this catalog. A
@@ -886,26 +887,87 @@ test "retained read client search cohort direct route misses pending projections
         // The cached route for orders is healthy. Only the second table is
         // missing its timeline, and activation also enables graph ownership.
         const batch: []const @import("antfly_local_sources").api_local_transaction_contract.TableCommitRequest = &.{
-            .{ .table_name = "orders" }, .{ .table_name = "docs" },
+            .{ .table_name = "orders", .deletes = &.{"key"} }, .{ .table_name = "docs", .deletes = &.{"key"} },
         };
         var pinned = try RoutingSession.initWithBudget(a, base, .{});
         defer pinned.deinit();
-        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, base.batchHasDag(a, batch, .{}));
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, base.planParticipants(a, batch, .{}));
         try std.testing.expectEqual(4, fixture.confirmations);
         fixture.current = live;
-        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, pinned.catalog().batchHasDag(a, batch, .{}));
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, pinned.catalog().planParticipants(a, batch, .{}));
         try std.testing.expectEqual(4, fixture.confirmations);
-        try std.testing.expect(try base.batchHasDag(a, batch, .{}));
+        {
+            var plan = try base.planParticipants(a, batch, .{});
+            defer plan.deinit(a);
+            try std.testing.expectEqual(.reserve_graph, plan.intent());
+        }
         try std.testing.expectEqual(5, fixture.confirmations);
         // Both cached routes are now active, but the second route still
         // predates the graph declaration. A positive hit is insufficient.
         fixture.pending = no_graph;
-        try std.testing.expect(try base.batchHasDag(a, batch, .{}));
+        {
+            var plan = try base.planParticipants(a, batch, .{});
+            defer plan.deinit(a);
+            try std.testing.expectEqual(.reserve_graph, plan.intent());
+        }
         try std.testing.expectEqual(6, fixture.confirmations);
         fixture.current = no_graph;
-        try std.testing.expect(!try base.batchHasDag(a, batch, .{}));
+        {
+            var plan = try base.planParticipants(a, batch, .{});
+            defer plan.deinit(a);
+            try std.testing.expectEqual(.rows, plan.intent());
+        }
         try std.testing.expectEqual(7, fixture.confirmations);
+        fixture.current = live;
+        var guarded = try base.planParticipants(a, &.{ batch[0], .{
+            .table_name = "docs",
+            .predicates = &.{.{ .key = "guard", .expected_version = 1 }},
+        } }, .{});
+        defer guarded.deinit(a);
+        try std.testing.expectEqual(.rows, guarded.intent());
+        try std.testing.expectEqual(8, fixture.confirmations);
     }
+}
+
+test "retained read client search cohort binds only mutation sources to their claimed participants" {
+    const a = std.testing.allocator;
+    const Participant = @import("../system_catalog/prepared_transactions.zig").Participant;
+    const Sample = struct {
+        table_name: []const u8 = "docs",
+        dag: ?Participant.DagParticipant,
+        route: struct { table_id: u64 = 7, route: struct { group_id: u64 } },
+    };
+    var plan: @import("antfly_local_sources").api_local_table_writes.ParticipantPlan = .{};
+    defer plan.deinit(a);
+    try plan.include(a, .{ .table_name = "docs", .deletes = &.{"key"} }, .{ .table_id = 7, .has_dag = true });
+    const claim: @import("antfly_local_sources").api_local_table_writes.ParticipantPlan.Claim = .{ .table = 7, .group = 71 };
+    const single: Sample = .{ .dag = .{ .role = .source_and_authority }, .route = .{ .route = .{ .group_id = 71 } } };
+    const source: Sample = .{ .dag = .{ .role = .source }, .route = single.route };
+    const vote: Sample = .{ .dag = .{ .role = .authority }, .route = .{ .route = .{ .group_id = 72 } } };
+    const moved: Sample = .{ .dag = source.dag, .route = vote.route };
+    const replaced: Sample = .{ .dag = source.dag, .route = .{ .table_id = 8, .route = .{ .group_id = 71 } } };
+    const old_vote: Sample = .{ .dag = vote.dag, .route = single.route };
+    try plan.validate(&[_]Sample{single}, claim);
+    try plan.validate(&[_]Sample{ source, vote }, claim);
+    try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{ old_vote, moved }, claim));
+    try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{ single, moved }, claim));
+    try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{replaced}, claim));
+    try std.testing.expectError(error.GraphConstraintNotReady, plan.validate(&[_]Sample{vote}, claim));
+    try plan.include(a, .{ .table_name = "more", .deletes = &.{"other"} }, .{ .table_id = 8, .has_dag = true });
+    try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{single}, null));
+    try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{ single, replaced }, null));
+    const more: Sample = .{ .table_name = "more", .dag = source.dag, .route = replaced.route };
+    const missing: Sample = .{ .table_name = "more", .dag = null, .route = more.route };
+    try std.testing.expectError(error.GraphConstraintNotReady, plan.validate(&[_]Sample{ single, missing }, null));
+    try plan.validate(&[_]Sample{ single, more }, null);
+    try plan.include(a, .{ .table_name = "audit", .predicates = &.{.{ .key = "old", .expected_version = 3 }} }, .{ .table_id = 9, .has_dag = false });
+    const audit: Sample = .{ .table_name = "audit", .dag = null, .route = .{ .table_id = 9, .route = .{ .group_id = 90 } } };
+    try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{ single, more }, null));
+    try plan.validate(&[_]Sample{ single, more, audit }, null);
+    try plan.include(a, .{ .table_name = "barrier", .commit_requires = .direct_enrichments }, .{ .table_id = 10, .has_dag = false });
+    const barrier: Sample = .{ .table_name = "barrier", .dag = null, .route = .{ .table_id = 10, .route = .{ .group_id = 100 } } };
+    try std.testing.expectError(error.TopologyChanged, plan.validate(&[_]Sample{ single, more, audit }, null));
+    try plan.validate(&[_]Sample{ single, more, audit, barrier }, null);
 }
 
 test "retained read client search cohort confirms a newer pinned activation against the same authority" {

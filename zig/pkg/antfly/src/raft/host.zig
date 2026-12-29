@@ -1387,6 +1387,24 @@ pub const Host = struct {
         return guard.lookup(request_id, .history);
     }
 
+    /// Borrowed while the mounted replica and the proposal route are
+    /// fenced. The sealed prefix already includes application results.
+    pub const ReturnedHistory = struct {
+        host: *Host,
+        group: u64,
+        id: u128,
+
+        pub fn lookup(self: @This()) !?ReturnedRequest {
+            return self.host.lookupReturnedRequest(self.group, self.id);
+        }
+        pub fn position(_: @This(), row: ReturnedRequest) u64 {
+            return row.outcome.applied_index;
+        }
+        pub fn authorizedResult(_: @This(), row: ReturnedRequest) !writes.CommandResult {
+            return row.outcome;
+        }
+    };
+
     /// Exact canonical replay for raw clients. Graph coordination belongs
     /// to the mutation admission policy on the routed document path.
     pub fn replayReturnedRequest(self: *Host, group_id: u64, request_id: u128, canonical: []const u8) !?writes.CommandResult {

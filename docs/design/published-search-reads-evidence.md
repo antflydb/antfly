@@ -32,6 +32,13 @@ when a new regression runs on a prior binary.
   The data-runtime and Raft selections also failed test inventory checks.
   Do not count successful compilation as proof those tests executed.
 
+* fef7dedcbf passed the four forwarding-outcome checks, two Raft
+  selections (six and two tests) and the runtime compile check. Its
+  standalone handoff target linked the same file through two modules.
+  766adecb2a isolated the request envelope. The cold handoff target,
+  27 owner checks, 15 apply checks, 11 runtime adapter checks and the
+  server build passed on that revision.
+
 ## Main runs 2127m87 through 2127m92
 
 Use the bounded Zig build wrapper on one host with `-Dstrip=true -j1`.

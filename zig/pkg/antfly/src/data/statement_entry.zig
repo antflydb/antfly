@@ -2196,36 +2196,123 @@ pub const Identified = struct {
         };
     }
 
+    pub fn receipts(self: Identified) mutation.ReceiptResolver {
+        return .{ .fingerprint = self.receipt.digest, .submission = self.submission };
+    }
+
     pub fn checkScope(_: Identified, routing: anytype, fence: Fence, rows: Request) !void {
         try checkRouteScope(fence, routing);
         try checkRowKeys(routing, fence, rows);
     }
+};
 
-    /// A retained decision has no new effects. It still requires the mounted
-    /// route and the current applied prefix before returning *any* outcome.
-    pub fn intentAt(self: Identified, history: mutation.History) ?mutation.Intent {
-        return if (history == .absent) self.submission.intent else null;
-    }
-
-    pub fn prepareAtPrefix(
-        self: Identified,
-        a: std.mem.Allocator,
+/// One attempt binds expensive work to a sampled storage prefix. The only
+/// legal next step after lost admission is to discard this attempt. A
+/// dispatch failure cannot be turned into a new proposal by this executor.
+pub const MutationAttempt = struct {
+    const requirements = @import("batch_requirements.zig");
+    pub const Key = union(enum) {
+        anonymous,
+        durable: Identified,
+        windowed: request_identity.Digest,
+    };
+    pub const Dispatch = union(enum) { accepted: u64, applied: u64 };
+    pub const Result = union(enum) {
+        // These errors precede any adapter dispatch and only these may
+        // request a fresh observation of the prefix.
+        before_dispatch: anyerror,
+        accepted: u64,
+        applied: u64,
+    };
+    pub const Position = struct {
         target: Target,
-        before: Proof,
-        probe: visibility.TimelineProbe,
-        now: admission.Admission,
+        current: admission.Admission,
         last_index: u64,
         clock: visibility.RowClock,
-        rows: Request,
-    ) !?[]u8 {
-        if (self.submission.result != null) return error.InvalidRequestIdentity;
-        switch (try proposeIdentified(a, target, before, probe, now, last_index, clock, rows, self.submission.id, self.receipt.digest, self.submission.intent)) {
-            .command => |bytes| return bytes,
+        participant: ?ParticipantProbe = null,
+        decision: ?*const DecisionPlan = null,
+        staged: ?struct { vote: *StagedPrepare, owner: [32]u8 } = null,
+    };
+
+    before: Proof,
+    probe: visibility.TimelineProbe,
+    key: Key,
+    intent: ?mutation.Intent,
+
+    /// Sample history first. Replays and reservations have no new row
+    /// postimages. Only fresh mutations examine mappings or run inference.
+    pub fn prepare(
+        before: Proof,
+        probe: visibility.TimelineProbe,
+        key: Key,
+        rows: *Request,
+        required: requirements.BatchRequirements,
+        port: anytype,
+    ) !MutationAttempt {
+        const intent: ?mutation.Intent = switch (key) {
+            .durable => |client| if (probe.client_history == .absent) client.submission.intent else null,
+            .windowed, .anonymous => .rows,
+        };
+        const attempt: MutationAttempt = .{ .before = before, .probe = probe, .key = key, .intent = intent };
+        const effect = intent orelse return attempt;
+        try port.preflight(effect, rows.*);
+        if (effect != .rows) return attempt;
+        const packet = required.packet(rows.*, true);
+        const freeze = switch (packet) {
+            .none => false,
+            .required => true,
+            .explicit => port.allowed,
+            .mapped => port.allowed and try port.hasMappings(),
+        };
+        if (freeze) {
+            try port.freeze(rows, packet == .required);
+            if (rows.prepared_enrichments_json == null) return error.UnsupportedRaftBatchProtocolVersion;
+        }
+        return attempt;
+    }
+
+    fn proposal(self: *const MutationAttempt, a: std.mem.Allocator, at: Position, rows: Request) !ClientProposal {
+        if (self.key != .anonymous and (at.staged != null or at.participant != null or at.decision != null))
+            return error.InvalidRequestIdentity;
+        if (self.key == .durable) {
+            const client = self.key.durable;
+            if (client.submission.result != null) return error.InvalidRequestIdentity;
+            return proposeIdentified(a, at.target, self.before, self.probe, at.current, at.last_index, at.clock, rows, client.submission.id, client.receipt.digest, client.submission.intent);
+        }
+        if (at.staged) |prepared| return .{ .command = try prepared.vote.take(at.target, at.current, at.last_index, rows, prepared.owner) };
+        const plain = try proposeMutation(a, at.target, self.before, self.probe, at.current, at.last_index, at.clock, rows, at.participant, at.decision);
+        if (self.key == .anonymous) return .{ .command = plain };
+        defer a.free(plain);
+        return .{ .command = try request_identity.Statement.encodeWindowed(a, self.key.windowed, plain) };
+    }
+
+    /// The adapter either owns an uninterrupted proposal fence or submits
+    /// conditionally on this exact prefix. It may borrow bytes only until
+    /// submit returns. Raft reports acceptance and confirms after its waiter.
+    pub fn order(self: *const MutationAttempt, a: std.mem.Allocator, at: Position, rows: Request, port: anytype) !Result {
+        if (self.intent == null) try port.authorizeReplay(rows);
+        const proposed = self.proposal(a, at, rows) catch |err| return .{ .before_dispatch = err };
+        switch (proposed) {
             .replay => |claim| {
-                self.submission.result = claim;
-                return null;
+                try self.key.durable.receipts().complete(claim);
+                return .{ .applied = self.before.applied_index };
+            },
+            .command => |bytes| {
+                defer a.free(bytes);
+                if (bytes.len > max_bytes) return .{ .before_dispatch = error.InvalidReplicatedBatch };
+                switch (try port.submit(bytes, rows)) {
+                    .accepted => |index| return .{ .accepted = index },
+                    .applied => |index| {
+                        try self.confirm();
+                        return .{ .applied = index };
+                    },
+                }
             },
         }
+    }
+
+    pub fn confirm(self: *const MutationAttempt) !void {
+        if (self.key == .durable) try self.key.durable.receipts().complete((self.intent orelse return error.InvalidRequestIdentity).applied());
     }
 };
 
@@ -2629,6 +2716,94 @@ fn checkGraphReplayAdmission(a: std.mem.Allocator, target: Target, probe: visibi
     }
 }
 
+fn checkMutationExecutor(a: std.mem.Allocator, target: Target, proof: Proof, probe: visibility.TimelineProbe, ready: admission.Admission, clock: visibility.RowClock) !void {
+    const Port = struct {
+        allowed: bool = true,
+        preflights: usize = 0,
+        dispatched: usize = 0,
+        rechecks: usize = 0,
+        frozen: usize = 0,
+        denied: bool = false,
+        failure: ?anyerror = null,
+        result: MutationAttempt.Dispatch = .{ .accepted = 8 },
+
+        pub fn preflight(self: *@This(), _: mutation.Intent, _: Request) !void {
+            self.preflights += 1;
+        }
+        pub fn hasMappings(_: *@This()) !bool {
+            return error.UnexpectedLookup;
+        }
+        pub fn freeze(self: *@This(), rows: *Request, _: bool) !void {
+            self.frozen += 1;
+            rows.prepared_enrichments_json = "{}";
+        }
+        pub fn authorizeReplay(self: *@This(), _: Request) !void {
+            self.rechecks += 1;
+            if (self.denied) return error.TopologyChanged;
+        }
+        pub fn submit(self: *@This(), bytes: []const u8, _: Request) !MutationAttempt.Dispatch {
+            self.dispatched += 1;
+            try std.testing.expect(bytes.len != 0);
+            if (self.failure) |err| return err;
+            return self.result;
+        }
+    };
+    var rows = Request{ .timestamp_ns = 17, .writes = &.{.{ .key = "x", .value = "{}" }} };
+    if (comptime @hasField(Request, "source_producer")) rows.source_producer = .ordinary;
+    var request: mutation.Submission = .{ .id = 42, .intent = .rows };
+    const fp = request_identity.digest("increment");
+    const original = Identified{ .submission = &request, .receipt = .{ .key = @splat(1), .digest = fp } };
+    const key: MutationAttempt.Key = .{ .durable = original };
+    const Required = @import("batch_requirements.zig").BatchRequirements;
+    const required = Required.init(rows, 1, .vote);
+    const ordinary = Required.init(rows, 1, .none);
+    var at: MutationAttempt.Position = .{ .target = target, .current = ready, .clock = clock, .last_index = 7 };
+    var cut = probe;
+    cut.client_history = .{ .committed = mutation.graphReservation(fp) };
+    var port: Port = .{ .denied = true };
+    const replay = try MutationAttempt.prepare(proof, cut, key, &rows, required, &port);
+    try std.testing.expectError(error.TopologyChanged, replay.order(a, at, rows, &port));
+    port.denied = false;
+    at.last_index = 8;
+    try std.testing.expect((try replay.order(a, at, rows, &port)).before_dispatch == error.ReadUnavailable);
+    try std.testing.expect(request.result == null);
+    at.last_index = 7;
+    try std.testing.expectEqual(7, (try replay.order(a, at, rows, &port)).applied);
+    try std.testing.expectEqual(mutation.Claim.graph_reserved, try request.completed());
+    try std.testing.expectEqual(3, port.rechecks);
+    try std.testing.expectEqual(0, port.preflights + port.frozen + port.dispatched);
+    request.result = null;
+    cut.client_history = .absent;
+    const fresh = try MutationAttempt.prepare(proof, cut, key, &rows, ordinary, &port);
+    at.last_index = 8;
+    try std.testing.expect((try fresh.order(a, at, rows, &port)).before_dispatch == error.ReadUnavailable);
+    try std.testing.expectEqual(0, port.dispatched);
+    at.last_index = 7;
+    // The same error after the adapter starts cannot authorize a retry.
+    port.failure = error.ReadUnavailable;
+    try std.testing.expectError(error.ReadUnavailable, fresh.order(a, at, rows, &port));
+    try std.testing.expectEqual(1, port.dispatched);
+    try std.testing.expect(request.result == null);
+    port.failure = null;
+    const accepted = try MutationAttempt.prepare(proof, cut, key, &rows, ordinary, &port);
+    try std.testing.expectEqual(8, (try accepted.order(a, at, rows, &port)).accepted);
+    try std.testing.expect(request.result == null);
+    try accepted.confirm();
+    try request.requireRows();
+    request.result = null;
+    port.result = .{ .applied = 8 };
+    const quorum = try MutationAttempt.prepare(proof, cut, key, &rows, ordinary, &port);
+    try std.testing.expectEqual(8, (try quorum.order(a, at, rows, &port)).applied);
+    try request.requireRows();
+    request.result = null;
+    request.intent = .reserve_graph;
+    _ = try MutationAttempt.prepare(proof, cut, key, &rows, required, &port);
+    try std.testing.expectEqual(0, port.frozen);
+    request.intent = .rows;
+    _ = try MutationAttempt.prepare(proof, cut, key, &rows, required, &port);
+    try std.testing.expectEqual(1, port.frozen);
+}
+
 fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     const timeline = target.fence.statement_timeline.?;
     const binding = visibility.Binding{ .root = 1, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } };
@@ -2642,6 +2817,7 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     const ready = admission.Admission.atRaftBarrier(2, timeline, proof, 7, true);
     const clock = visibility.RowClock{ .lineage = timeline.lineage, .physical = 3 * std.time.ns_per_s + 127 };
     try checkGraphReplayAdmission(a, target, probe, clock);
+    try checkMutationExecutor(a, target, proof, probe, ready, clock);
     {
         var keyed = probe;
         keyed.client_history = .absent;

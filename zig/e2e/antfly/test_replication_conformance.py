@@ -423,6 +423,14 @@ def test_identified_increment_across_graph_admission(replication_backend):
     lost = _committed(backend.batch(_increment(), key="before", lose_reply=True))
     prior = backend.lookup("source")
     backend.activate_graph()
+    empty = backend.batch({"sync_level": "write", "inserts": {}})
+    assert empty.status_code == 201, empty.text
+    assert empty.json() == {
+        "status": "committed",
+        "inserted": 0,
+        "deleted": 0,
+        "transformed": 0,
+    }
     assert backend.lookup("source") == prior
     _assert_replay(backend, "before", lost, {"counter": 1, "parents": ["target"]})
     after = _committed(backend.batch(_increment(), key="after"))

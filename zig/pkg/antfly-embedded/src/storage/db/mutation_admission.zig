@@ -61,6 +61,17 @@ pub fn graphReservation(fingerprint: Digest) Digest {
     return hash.finalResult();
 }
 
+/// Use the same inventory for a public request and the per-range buffers
+/// built from it. Predicates and authority votes carry no source postimage.
+pub fn mutatesSource(rows: anytype) bool {
+    inline for (.{ "writes", "deletes", "transforms", "graph_writes", "graph_deletes" }) |name| {
+        const values = @field(rows, name);
+        const items = if (@typeInfo(@TypeOf(values)) == .pointer) values else values.items;
+        if (items.len != 0) return true;
+    }
+    return false;
+}
+
 pub const Constraints = struct {
     graph: bool = false,
     integrity: bool = false,
@@ -163,6 +174,37 @@ pub const Submission = struct {
 
     pub fn requireRows(self: Submission) !void {
         if (try self.completed() != .ordinary_applied) return error.TopologyChanged;
+    }
+};
+
+/// A replica locates evidence and verifies its local application. The
+/// database owns the decision to return an old result or admit a new slot.
+/// A sealed handoff has already certified its full cut. A live log must
+/// supply the applied position witnessed by this particular attempt.
+pub const ReceiptResolver = struct {
+    fingerprint: Digest,
+    submission: ?*Submission,
+
+    pub const Cut = union(enum) { sealed, through: u64 };
+
+    pub fn resolve(self: @This(), cut: Cut, reader: anytype) !?u64 {
+        if (self.submission) |request| if (request.result != null) return error.InvalidRequestIdentity;
+        const found = try reader.lookup() orelse return null;
+        const at = reader.position(found);
+        if (cut == .through and at > cut.through) return error.PrefixChanged;
+        // Keep the authority check ahead of any payload conflict, including
+        // deterministic errors. A failed result lookup is never absence.
+        const outcome = try reader.authorizedResult(found);
+        if (outcome.applied_index != at) return error.RaftBatchWriteOutcomeUnknown;
+        try self.complete(try replayOutcome(self.fingerprint, found.fingerprint, outcome));
+        return at;
+    }
+
+    pub fn complete(self: @This(), claim: Claim) !void {
+        if (self.submission) |request| {
+            if (request.result != null) return error.InvalidRequestIdentity;
+            request.result = claim;
+        } else if (claim != .ordinary_applied) return error.TopologyChanged;
     }
 };
 
@@ -284,4 +326,64 @@ test "mutation admission binds replay to the recorded digest and applied result"
     try std.testing.expectError(error.RequestConflict, replayOutcome(fp, null, ok));
     try std.testing.expectError(error.RequestConflict, replayOutcome(fp, fingerprintOf("different"), rejected));
     try std.testing.expectError(error.VersionConflict, replayOutcome(fp, fp, rejected));
+}
+
+test "mutation admission resolves sealed and live receipts through one authorized outcome" {
+    const fp = fingerprintOf("same document");
+    const Reader = struct {
+        const Record = struct { index: u64, fingerprint: ?Digest };
+        const Result = struct {
+            applied_index: u64,
+            rejection: ?anyerror = null,
+
+            pub fn requireSuccess(self: @This()) !u64 {
+                if (self.rejection) |err| return err;
+                return self.applied_index;
+            }
+        };
+        original: ?Record = null,
+        result: Result = .{ .applied_index = 12 },
+        lookup_error: ?anyerror = null,
+        admission_error: ?anyerror = null,
+        examined: usize = 0,
+
+        pub fn lookup(self: *@This()) !?Record {
+            if (self.lookup_error) |err| return err;
+            return self.original;
+        }
+        pub fn position(_: *@This(), value: Record) u64 {
+            return value.index;
+        }
+        pub fn authorizedResult(self: *@This(), _: Record) !Result {
+            self.examined += 1;
+            if (self.admission_error) |err| return err;
+            return self.result;
+        }
+    };
+    inline for ([_]ReceiptResolver.Cut{ .sealed, .{ .through = 12 } }) |cut| {
+        var reader: Reader = .{};
+        var request: Submission = .{ .id = 7, .intent = .rows };
+        const client: ReceiptResolver = .{ .fingerprint = fp, .submission = &request };
+        try std.testing.expect(try client.resolve(cut, &reader) == null);
+        reader.lookup_error = error.RequestExpired;
+        try std.testing.expectError(error.RequestExpired, client.resolve(cut, &reader));
+        reader.lookup_error = null;
+        reader.original = .{ .index = 12, .fingerprint = graphReservation(fp) };
+        try std.testing.expectError(error.PrefixChanged, client.resolve(.{ .through = 11 }, &reader));
+        try std.testing.expectEqual(0, reader.examined);
+        reader.result.applied_index = 11;
+        try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.resolve(cut, &reader));
+        reader.result.applied_index = 12;
+        reader.original.?.fingerprint = null;
+        reader.admission_error = error.TopologyChanged;
+        try std.testing.expectError(error.TopologyChanged, client.resolve(cut, &reader));
+        reader.admission_error = null;
+        try std.testing.expectError(error.RequestConflict, client.resolve(cut, &reader));
+        reader.original.?.fingerprint = graphReservation(fp);
+        const bounded: ReceiptResolver = .{ .submission = null, .fingerprint = fp };
+        try std.testing.expectError(error.TopologyChanged, bounded.resolve(cut, &reader));
+        try std.testing.expect(request.result == null);
+        try std.testing.expectEqual(@as(u64, 12), (try client.resolve(cut, &reader)).?);
+        try std.testing.expectEqual(Claim.graph_reserved, try request.completed());
+    }
 }

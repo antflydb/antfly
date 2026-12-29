@@ -18,7 +18,6 @@
 //! port. A failed proposal is never an instruction to try a different write.
 const std = @import("std");
 const local = @import("antfly_local_sources");
-const policy = local.storage_db_types.mutation_admission;
 const http = @import("http_server.zig");
 const txn = @import("distributed_txn.zig");
 const coordinator = @import("sql/session/prepared_coordinator.zig");
@@ -59,44 +58,17 @@ pub fn execute(
         return try (try writer.orderIdentified(a, tables, context, .rows)).rows();
     };
 
-    // Windowed keys belong to an exact shard history. They cannot be
-    // exchanged for a long-lived reservation in the transaction registry.
+    // Windowed claims are valid only in their original log. Never promote
+    // them to durable transaction identities.
     const windowed = if (key) |id| id.windowed_incarnation != null else false;
-    if (!windowed and tables.len != 0 and server.cfg.dag_preparation != null) {
-        const catalog = server.catalogSource();
-        const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
-        var budget = catalog.budget(deadline);
-        budget.cancellation = context.cancellation;
-        const graph = catalog.batchHasDag(a, tables, budget) catch |err|
-            return txn.preDispatchRoutingError(err, .{});
-        // Retired decisions remain authoritative after a graph is dropped
-        // or a split moves the request out of its original shard. Do not
-        // propose an ordinary mutation to discover historical coordination.
-        if (!graph and key != null and server.cfg.deployment_mode != .standalone) {
-            if (try coordinator.recoverIdentifiedMutation(server, a, user, context, tables, sync, key.?, .registry)) |outcome|
-                return outcome;
-        }
-        if (policy.plan(.{ .graph = graph }) == .coordinate) {
-            if (try coordinator.commitGraphMutation(server, writer, a, user, context, tables, sync)) |outcome|
-                return outcome;
-            // A change between selection and participant capture requires a
-            // fresh cut. Never downgrade an already selected constraint.
-            return error.GraphConstraintNotReady;
-        }
+    if (!windowed and tables.len != 0) {
+        var participants = try coordinator.planMutation(server, a, context, tables);
+        defer participants.deinit(a);
+        if (participants.needsAuthority() or key != null)
+            return coordinator.commitPlannedMutation(server, writer, a, user, context, tables, sync, &participants);
     }
     return switch (mode) {
         .transaction => writer.commitTransactionWithContext(a, tables, sync, context),
-        .multi_batch => blk: {
-            if (key != null and !windowed) {
-                switch (try writer.orderIdentified(a, tables, context, .rows)) {
-                    .complete => |result| return result,
-                    // A reservation can outlive its constraint. Resolve only
-                    // its original identity, never a new attempt at the rows.
-                    .reserved => return try coordinator.recoverIdentifiedMutation(server, a, user, context, tables, sync, key.?, .applied_reservation) orelse
-                        error.CommitDecisionUnknown,
-                }
-            }
-            break :blk writer.commitBatchWithContext(a, tables, sync, context);
-        },
+        .multi_batch => writer.commitBatchWithContext(a, tables, sync, context),
     };
 }

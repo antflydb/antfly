@@ -1472,6 +1472,52 @@ def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_clus
             cluster.debug_logs()
         )
 
+        # The DAG contributes only an optimistic read. The ordinary audit
+        # table is the sole mutation source and needs no graph authority.
+        audit = "dag_backfill_audit"
+        _create_cluster_table_when_admitted(cluster, session, audit, {"num_shards": 1})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(audit, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        _seed_cluster_docs_when_writable(
+            cluster, session, audit, {"accepted": {"n": 0}}
+        )
+
+        def observed(name, key, voter=0):
+            row = session.get(
+                f"{cluster.data_api_urls[voter]}/tables/{name}/documents/{key}",
+                params={"consistency": "read_index"},
+                timeout=10,
+            )
+            assert row.status_code == 200, row.text
+            return row.json(), row.headers["X-Antfly-Version"]
+
+        original = observed(table, "source")
+
+        def guarded_write(n):
+            return session.post(
+                f"{cluster.data_api_urls[0]}/transactions/commit",
+                json={
+                    "sync_level": "write",
+                    "read_set": [
+                        {"table": table, "key": "source", "version": original[1]}
+                    ],
+                    "tables": {audit: {"inserts": {"accepted": {"n": n}}}},
+                },
+                timeout=30,
+            )
+
+        committed = guarded_write(1)
+        assert committed.status_code == 200, committed.text
+        result = committed.json()
+        assert result["status"] == "committed", result
+        assert result["tables"][audit]["inserted"] == 1, result
+        assert result["tables"][table]["inserted"] == 0, result
+        assert observed(table, "source") == original
+        accepted = observed(audit, "accepted")
+        assert accepted[0] == {"n": 1}
+
         def mutate(voter, documents, expected_status):
             def attempt():
                 response = session.post(
@@ -1505,12 +1551,28 @@ def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_clus
             cluster.debug_logs()
         )
 
+        # Reuse the captured version after reparenting. A stale guard must
+        # abort the other table's write without even advancing its version.
+        current = observed(table, "source")
+        assert current[1] != original[1]
+        stale = guarded_write(2)
+        assert stale.status_code == 409, stale.text
+        rejected = stale.json()
+        assert rejected["status"] == "aborted", rejected
+        conflict = rejected["conflict"]
+        assert conflict["kind"] == "version_conflict", conflict
+        assert (conflict["table"], conflict["key"]) == (table, "source")
+        assert str(conflict["expected_version"]) == original[1]
+        assert str(conflict["current_version"]) == current[1]
+        assert observed(audit, "accepted") == accepted
+
         cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False)
         for voter in (1, 2):
             assert wait_until(
                 lambda: published(voter, {"target", "leaf"}), timeout_s=60
             ), cluster.debug_logs()
+            assert observed(audit, "accepted", voter) == accepted
         mutate(1, reverse, 409)
         for voter in (1, 2):
             target = session.get(
