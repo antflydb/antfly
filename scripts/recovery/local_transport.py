@@ -1348,6 +1348,8 @@ def recovery_timings(case, name):
             f"target_{target}_stores": 42,
             f"source_{source}_catalog_stores": 6,
             f"target_{target}_catalog_stores": 6,
+            f"source_{source}_auth_stores": 6,
+            f"target_{target}_auth_stores": 6,
         }
         if name in TENANT_VOLUME_CASES:
             cold.update(

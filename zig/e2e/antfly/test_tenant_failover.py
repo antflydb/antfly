@@ -178,23 +178,28 @@ def _tenant_cluster(
         cluster = PgwireBackupCluster(binary, {})
         cluster.tenant_data_gateway = False
         cluster.writable = mode == "pgwire-rw"
-    elif mode == "raft-protected":
-        from test_backup_restore import _encrypted_frozen_cluster
-
-        work = protected_work or request.getfixturevalue("tmp_path").resolve()
-        cluster, _ = _encrypted_frozen_cluster(
-            binary, monkeypatch, work, cluster_type=TenantCluster
-        )
-    elif mode == "quepaxa-protected":
+    elif mode in ("raft-protected", "quepaxa-protected"):
         # Always use private fixture keys, including on hosts with default rings.
-        from test_backup_restore import _isolate_session_auth, _quepaxa_session_keys
+        from test_backup_restore import (
+            _encrypted_frozen_cluster,
+            _isolate_session_auth,
+            _quepaxa_session_keys,
+        )
 
         work = protected_work or request.getfixturevalue("tmp_path").resolve()
         _isolate_session_auth(monkeypatch, work)
-        _quepaxa_session_keys(monkeypatch, work)
-        cluster = TenantCluster(
-            binary, backend="quepaxa", root_parent=work, protect_quepaxa_replica=True
-        )
+        if mode == "raft-protected":
+            cluster, _ = _encrypted_frozen_cluster(
+                binary, monkeypatch, work, cluster_type=TenantCluster
+            )
+        else:
+            _quepaxa_session_keys(monkeypatch, work)
+            cluster = TenantCluster(
+                binary,
+                backend="quepaxa",
+                root_parent=work,
+                protect_quepaxa_replica=True,
+            )
     elif isinstance(mode, dict) and "pgwire" in mode:
         cluster = PgwireBackupCluster(binary, {}, backend=mode["backend"])
         cluster.writable = mode["pgwire"] == "pgwire-rw"
@@ -278,21 +283,17 @@ def test_tenant_fixture_profile(monkeypatch, tmp_path, backend, protected):
         assert cluster.tenant_data_gateway
         assert cluster._data_command(0).count("--quorum-ranked-sql") == int(ranked)
         if protected:
-            roles = ["PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"]
-            if backend == "quepaxa":
-                roles.append("METADATA")
-                auth = Path(cluster.process_env["ANTFLY_AUTH_DIRECTORY_KEYRING"])
-                assert auth == tmp_path / "AUTH.json" and auth.is_file()
-                assert auth.stat().st_mode & 0o077 == 0
-                assert not auth.samefile(
-                    cluster.process_env["ANTFLY_QUEPAXA_METADATA_KEYRING"]
-                )
+            roles = ["PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT", "METADATA"]
+            auth = Path(cluster.process_env["ANTFLY_AUTH_DIRECTORY_KEYRING"])
+            assert auth == tmp_path / "AUTH.json" and auth.is_file()
+            assert auth.stat().st_mode & 0o077 == 0
             for role in roles:
                 ring = Path(
                     cluster.process_env[f"ANTFLY_{backend.upper()}_{role}_KEYRING"]
                 )
                 assert ring.parent == tmp_path and ring.is_file()
                 assert ring.stat().st_mode & 0o077 == 0
+                assert not auth.samefile(ring)
         else:
             assert profile["rolling"]
 
@@ -6249,6 +6250,34 @@ def _tenant_catalog_stores(cluster, markers, verified_envelopes):
     return stores
 
 
+def _tenant_auth_stores(cluster, verified_envelopes):
+    """Authenticate each process's local account DB independently of its replicas."""
+    from test_backup_restore import _catalog_account_counts, _verify_directory_key
+
+    with pytest.MonkeyPatch.context() as env:
+        env.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+        from recovery.metadata_auth import AuthMount
+
+    ring = Path(cluster.process_env["ANTFLY_AUTH_DIRECTORY_KEYRING"])
+    homes = [cluster.root / f"metadata-{node}" for node in range(1, 4)]
+    homes.extend(cluster.root / f"data-{node}" for node in cluster.data_node_ids)
+    stores = {}
+    for home in homes:
+        path = home / "metadata" / "auth"
+        auth = AuthMount.capture(path, path.stat(), "auth")
+        receipt = _verify_directory_key(
+            cluster.cli_binary, path, auth.owner, ring, "AUTH"
+        )
+        _catalog_account_counts(cluster.cli_binary, auth, ring, receipt)
+        stores[auth.owner] = receipt["store_id"]
+        verified_envelopes[path / "directory.key"] = (
+            receipt["store_id"],
+            receipt["sha256"],
+        )
+    assert len(homes) == len(stores) == len(set(stores.values())) == 6
+    return set(stores.values())
+
+
 _tenant_storage_routes = pytest.mark.parametrize(
     "route",
     [
@@ -6416,8 +6445,13 @@ def _protected_tenant_stream(
                 # envelope to its approved voter and directory after remount.
                 assert len(rotated) == 21
             catalog = _tenant_catalog_stores(cluster, markers, verified_envelopes)
-            assert data.isdisjoint(catalog)
-            assert len(verified_envelopes) == len(data) + len(catalog)
+            auth = _tenant_auth_stores(cluster, verified_envelopes)
+            stores[stage] = data | catalog | auth
+            assert (
+                len(verified_envelopes)
+                == len(stores[stage])
+                == (len(data) + len(catalog) + len(auth))
+            )
             with monkeypatch.context() as env:
                 env.syspath_prepend(
                     str(Path(__file__).resolve().parents[3] / "scripts")
@@ -6431,7 +6465,6 @@ def _protected_tenant_stream(
                 request.node.user_properties.append(
                     ("tenant_cold_verified_successor_envelopes", reopened)
                 )
-            stores[stage] = data | catalog
             request.node.user_properties.extend(
                 [
                     (f"tenant_cold_{stage}_{cluster.backend}_stores", len(data)),
@@ -6439,6 +6472,7 @@ def _protected_tenant_stream(
                         f"tenant_cold_{stage}_{cluster.backend}_catalog_stores",
                         len(catalog),
                     ),
+                    (f"tenant_cold_{stage}_{cluster.backend}_auth_stores", len(auth)),
                 ]
             )
             assert_no_cleartext(archive, markers)

@@ -361,10 +361,12 @@ encrypted stream. They add the same 129-row increment as the direct
 streaming cases and never stage the plaintext archive on disk.
 Each deployment has three metadata and three data voters. Each data
 voter has two shared directory keys and four keys per table for the
-grants, source and destination tables. The
-test authenticates all 42 data stores and six catalog stores on each
-side, moves the source keyrings out of their configured paths before
-restoring and checks that no store ID survives the transfer. The report
+grants, source and destination tables. On each side the test authenticates
+42 data stores, six catalog stores and six process-local account stores.
+It opens each account database with the deployment's independent auth
+keyring and checks the owner, directory receipt and account records.
+It takes the source keyrings offline before restoring and checks that
+no store ID survives the transfer. The report
 records the cold read count, process restarts, source access denial and
 verified store counts for each route.
 It records zero filesystem remounts.
