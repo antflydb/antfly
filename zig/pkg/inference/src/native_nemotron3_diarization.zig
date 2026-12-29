@@ -924,6 +924,37 @@ test "diarization plan execution matches eager calls" {
     std.debug.print("diarization plan: {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} early frees, live peak {d} B, arena {d} B, total {d} B\n", .{ plan.stats.segments, plan.stats.nodes, plan.stats.eager_calls, plan.stats.fused_nodes, plan.stats.early_frees, plan.stats.peak_live_bytes, plan.stats.arena_bytes, plan.stats.total_bytes });
 }
 
+test "diarization plan steps over a cached FastConformer match uncached eager steps" {
+    const model_dir = platform.env.getenv("ANTFLY_SORTFORMER_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    plan_mod.test_override = true;
+    defer plan_mod.test_override = null;
+    var model = try Model.load(a, null, model_dir, .native);
+    defer model.deinit();
+    try std.testing.expectEqual(model_config.Encoder.sortformer, model.config.encoder);
+    const plan = model.session.plan orelse return error.TestUnexpectedResult;
+    const d: usize = model.config.hidden_size;
+    // Steps of two lengths: the longer one grows the cached positions, the
+    // shorter one reads the center of them.
+    for ([_]usize{ 48, 96, 48 }) |rows| {
+        const embeds = try a.alloc(f32, rows * d);
+        defer a.free(embeds);
+        for (embeds, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i % 1013)) * 0.29);
+        const uncached = try arch.stepLogits(&model.compute, a, model.config, embeds, rows, null);
+        defer a.free(uncached);
+        const cached = try arch.stepLogits(&model.compute, a, model.config, embeds, rows, &model.caches);
+        defer a.free(cached);
+        try std.testing.expectEqualSlices(f32, uncached, cached);
+        for (0..2) |_| {
+            const planned = try model.stepLogits(a, embeds, rows);
+            defer a.free(planned);
+            try std.testing.expectEqualSlices(f32, uncached, planned);
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
+    try std.testing.expect(model.planned_caches.convolutions.ready(model.config.num_hidden_layers));
+}
+
 test "diarization plan from raw audio matches the host front end" {
     const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
