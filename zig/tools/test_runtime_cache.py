@@ -2017,53 +2017,16 @@ class RuntimeCacheTest(unittest.TestCase):
                 )
                 self.assertEqual(after[1], self.bundle_digest(qualifier))
                 if backend == "cuda":
+                    dispatch = re.search(
+                        r"const dispatch_dependencies = \[_\]\[\]const u8\{(.*?)\n        \};",
+                        identity_source,
+                        re.DOTALL,
+                    )
+                    self.assertIsNotNone(dispatch)
                     self.assertEqual(
                         after[2],
                         self.bundle_digest(
-                            [
-                                "src/ops/cuda/cuda_compute.zig",
-                                "src/ops/cuda/families/deberta/compute.zig",
-                                "src/ops/cuda/families/embedding_gemma2/compute.zig",
-                                "src/ops/cuda/families/florence/compute.zig",
-                                "src/ops/cuda/gated_delta_core.zig",
-                                "src/ops/cuda/families/gemma4/compute.zig",
-                                "src/ops/cuda/families/qwen35/glide/compute.zig",
-                                "src/ops/cuda/families/gliner/compute.zig",
-                                "src/ops/cuda/families/qwen35/lightonocr/compute.zig",
-                                "src/ops/cuda/cublaslt.zig",
-                                "src/architectures/deberta.zig",
-                                "src/architectures/gliner/boundary_engine_device.zig",
-                                "src/models/gliner25_bf16_policy.zig",
-                                "src/ops/cuda/families/gliner/gliner25_fp32_attention.zig",
-                                "src/ops/cuda/families/gliner/gliner25_bf16_attention.zig",
-                                "src/ops/cuda/families/gliner/gliner25_bf16_ffn.zig",
-                                "src/ops/cuda/families/gliner/gliner25_bf16_full.zig",
-                                "src/ops/cuda/kernels/gliner25_bf16_full.cu",
-                                "src/ops/cuda/artifacts/gliner25_bf16_full.json",
-                                "src/ops/cuda/families/gliner/gliner25_bf16_projections.zig",
-                                "src/ops/cuda/families/gliner/gliner25_relative_cache.zig",
-                                "src/architectures/gliner/boundary_device.zig",
-                                "src/architectures/gliner/boundary_ops.zig",
-                                "src/architectures/gliner/boundary_device_math.zig",
-                                "src/ops/cuda/resident_structured.zig",
-                                "src/models/cuda_weights.zig",
-                                "src/execution/architecture_session.zig",
-                                "src/ops/gliner_boundary_device_ops.zig",
-                                "src/architectures/session_factory.zig",
-                                "src/ops/cuda/libraries.zig",
-                                "src/ops/cuda/kernels/gliner25_attention_fp32.cuh",
-                                "src/ops/cuda/launch_abi.zig",
-                                "src/ops/cuda/kernels/kernel_abi.cuh",
-                                "src/ops/kernel_descriptor.zig",
-                                "src/ops/kernel_geometry.zig",
-                                "src/ops/cuda/kernels/rms_q8_1_register_rows.cuh",
-                                "src/ops/cuda/kernels/quant_rows_prefetch_l2.cuh",
-                                "src/ops/cuda/kernels/gemma4_q4_prefill.cuh",
-                                "src/ops/cuda/kernels/gemma4_vision_norm_rope.cuh",
-                                "src/graph/quant_kernel_compiler.zig",
-                                "src/graph/quant_matmul.zig",
-                                "src/gguf/tensor_types.zig",
-                            ]
+                            re.findall(r'"([^"\n]+)"', dispatch.group(1))
                         ),
                     )
                 qualifier_source = self.own("zig/pkg/inference/" + qualifier[0])
