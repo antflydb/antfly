@@ -112,8 +112,7 @@ The shared build reserves 14 GiB for each storage bitcode step, 18 GiB for
 engine machine code, 17.5 GiB for adapter machine code and 19 GiB for API
 machine code. The serial production archive job admits 19 GiB. This job
 qualifies the unstripped Debug archives. Release downloads use fast
-optimization. The workflow strips the server after saving its symbols
-and builds the embedded library with `-Dstrip=true`.
+optimization and compile the server and embedded library with `-Dstrip=true`.
 
 On the same shared-lake inputs, the stripped adapter took 2m 01s, peaked at
 10.76 GiB and passed the same C consumer check. In the stripped functional
@@ -426,13 +425,104 @@ ambiguous, configuration lists the matching steps, groups identical descriptions
 with a count, and exits.
 `--maxrss` sets the aggregate compiler budget.
 
+### Stripped remote-only builds
+
+From `zig/`, use Zig 0.17.0 with the default storage settings and libc.
+On x86-64 GNU/Linux add `-Dcpu=baseline` to the Apple Silicon command below.
+The build adds CX16 to the Linux baseline.
+
+```sh
+python3 tools/run_bounded_zig_build.py -- build antfly -Doptimize=debug \
+  -Dstrip=true -Dlocal-inference=false -j6 --summary all
+```
+
+Use `-Doptimize=fast` for stripped ReleaseFast. The policy covers the
+compilers reachable from the server link. Focused `runtime-unit-*` steps
+reuse these same compiler nodes. Explicit `-Dmemory-overrides` apply last.
+Local inference, unstripped builds, cross-compilation, ThreadSanitizer,
+TLA instrumentation and other storage configurations retain their prior
+reservations.
+
+Each measured compiler reserves 120% of its peak rounded up to 256 bytes.
+Zig schedules steps against the wrapper's total budget and reports an error
+when its measured peak exceeds the declared reservation. Reservations
+do not change generated code.
+See `build_support/compile_memory.zig` for the byte inputs. A missing
+measurement leaves the existing reservation in place.
+
+| Compiler | Mac Debug GiB | Linux Debug GiB | Mac Fast GiB | Linux Fast GiB |
+| --- | ---: | ---: | ---: | ---: |
+| API kernel | 13.29 | 16.76 | 22.75 | — |
+| Storage adapter | 11.59 | 14.53 | 20.12 | — |
+| Storage engine | 12.29 | 14.53 | 25.01 | 8.94 |
+| Distributed | 9.21 | 11.18 | 17.99 | — |
+| Serverless | 4.86 | 6.71 | 8.63 | — |
+| CLI | 2.73 | 3.35 | 4.00 | — |
+| Local query | 0.19 | 0.21 | 0.16 | — |
+| Enrichment | 1.19 | 2.24 | 1.63 | 0.79 |
+| Storage ordinals | 0.16 | 0.18 | 0.14 | 0.15 |
+| PDF fonts | 0.19 | 0.20 | 0.16 | 0.18 |
+| Build info | 0.11 | 0.11 | 0.12 | 0.14 |
+| Debug entry | 0.49 | — | — | — |
+| Mapped Fast entry | — | — | 0.53 | — |
+| Native compiler runtime | 0.19 | — | 0.19 | — |
+| Zig executable link | — | 4.47 | 1.14 | — |
+
+The [Linux Debug job](https://github.com/antflydb/antfly/actions/runs/52357493112/job/161941604148)
+used the baseline GNU target and included local inference. We use its
+server compiler peaks for the corresponding remote-only units. Zig 0.17
+truncates MaxRSS to decimal MB or GB, so a reported 12G becomes a 13 GB
+upper bound before adding headroom. The two storage reservations total
+29.06 GiB, down from 38 GiB. The 20 GiB CI job still serializes them.
+The [Linux release job](https://github.com/antflydb/antfly/actions/runs/52242750825/job/161559065997)
+compiled the server with symbols. Only the stripped shared provider and
+asset measurements from the embedded build are used for Linux Fast.
+
+The Apple Silicon measurements used a 36 GiB Mac on `d62a26821d` with
+`-Dmetal=false -Dcuda=false`. We recorded per-process RSS at one-second
+intervals and checked the maxima against Zig summaries and whole-run
+maximum RSS. A summary above a sampled value takes precedence. Short
+compilers can fall entirely between samples. The Fast run was paused,
+so it provides memory evidence only. A subsequent stripped Fast build
+with `-Dserver-link-map=true` on the same Mac reported a storage engine
+peak of 22,377,906,176 bytes. Zig reported the overrun of the previous
+21.60 GB reservation even though its final summary reported 86 successful
+steps. The table includes the higher measured peaks from this run and
+the compiler steps specific to the external link. The upper bound for
+the storage adapter uses the reported 17G bucket.
+
+The initial cold Debug comparison used separate empty local caches, a
+shared toolchain, six jobs, and a temporary linker map. The original
+reservations took 353 s. A trial with manual overrides for five large
+archives took 222 s with a byte-identical 819.4 MiB executable. This
+trial preceded the per-unit 20% policy. Two jobs showed no improvement.
+With the per-unit policy, a six-job build took 208 s with 18.55 GiB
+sampled process-tree RSS and the same executable hash. The serverless
+reservation subsequently picked up the slightly higher observed peak.
+The host ran other work and each timing is a single observation. The
+reference runs included map instrumentation and this final trial did not.
+Linux wall-time improvements are unverified.
+
+### Release reservations and symbols
+
 On native ARM64 GNU/Linux, a stripped fast product build reserves 16 GiB for
 inference when the inference modules also use fast optimization and
 ThreadSanitizer is off. Other inference modes or ThreadSanitizer use the
 36 GiB fallback for that product build.
 
-The release workflow links the server with symbols, preserves that exact
-binary for symbolication, and strips the distributed copy. The successful
+Archive builds use `-Dstrip=true -Dserver-link-map=true` to compile the
+server and shared providers without debug information. The final linker
+writes the private function map for the executable that ships. On Darwin
+the build requests a map from Apple ld or ld64.lld. On Linux the build
+enables function sections so that LLD can identify private Zig functions.
+Zig 0.17 does not forward the ELF map option. A preliminary stripped link
+resolves the target CRT and libraries, then the bundled LLD links the same
+objects with map output enabled. This adds a link pass without recompiling
+the server. Staging checks the executable digest and requires internal
+storage names. See [release symbolication](../RELEASE.md) for lookup.
+
+The following measurements predate compile-time stripping of the server.
+The successful
 [ARM64 GNU/Linux retry](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158235599728)
 recorded the following compiler peaks for the unstripped fast build.
 

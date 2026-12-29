@@ -134,10 +134,26 @@ servers, model weights, or the repository-wide Latest release. See
 ## Release Artifacts
 
 The archive workflow retains a separate `release-symbols-<platform artifact name>`
-Actions artifact for each server build. It contains the unstripped executable
-from the same link as the distributed server. Match `antfly.sha256` to the
-executable extracted from the release archive. On macOS, match `uuid.txt` to
-the crash report before looking up addresses in the retained executable.
+Actions artifact for each server build. Current releases compile both server
+and embedded library with `-Dstrip=true`. The server's final link produces
+a private `antfly.map` containing live function ranges. Historical sources
+without map support retain the original unstripped server instead.
+
+Verify the extracted server against `antfly.sha256` before resolving addresses.
+On macOS also match `uuid.txt` to the image UUID in the crash report.
+Subtract the image slide from the runtime PC to get the link-time PC.
+For a fixed-address ELF executable use the reported PC directly. From
+the repository root, run the following with the link-time PC in hex.
+
+```sh
+python3 zig/tools/server_link_map.py /path/to/antfly.map 0x1008c376c
+```
+
+The map uses hexadecimal start and exclusive end addresses followed by the
+function or section name. Lookup reports the name and byte offset. Optimized
+or inlined functions can share code, and some code has no named range.
+The map cannot recover source lines or inlined frames.
+
 The retention window is 90 days for stable builds and 14 days otherwise.
 The symbol files stay outside package archives and release assets.
 
