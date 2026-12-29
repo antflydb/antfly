@@ -163,13 +163,14 @@ fn validate(r: Request) !void {
     try buffer.validateRegions(7, .{ r.activation, r.activation_block_scale, r.weight, r.weight_block_scale, r.expert_ids, r.row_outer_scale, r.output }, lengths, .{ 1, 1, 1, 1, 4, 4, 2 }, 6);
 }
 
-fn sm120(ctx: *const Context) bool {
+/// The image is compute_120f PTX: the block-scaled m16n8k64 MMA family.
+fn blockScaledMmaIsa(ctx: *const Context) bool {
     return ctx.info.compute_major == 12 and ctx.info.compute_minor <= 1;
 }
 
 fn supportsMatvec(ctx: *const Context, r: Request) bool {
     const fp4 = r.format == .nvfp4;
-    if (!sm120(ctx) or r.out_dim % 16 != 0 or
+    if (!blockScaledMmaIsa(ctx) or r.out_dim % 16 != 0 or
         r.in_dim % @as(u32, if (fp4) 64 else 32) != 0) return false;
     if (r.interleaved and r.weight.ptr % 16 != 0) return false;
     const packed_addresses = r.activation.ptr | r.weight.ptr;
@@ -486,11 +487,11 @@ pub const Module = struct {
             return;
         }
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &addresses[3], &addresses[4], &addresses[5], &addresses[6], &width, &repeat, &experts };
-        if (fp4 and sm120(ctx)) {
+        if (fp4 and blockScaledMmaIsa(ctx)) {
             try self.matvec.init(ctx);
             const share = !self.use_single_route and r.repeat > 1 and r.activation.ptr % @alignOf(u64) == 0;
             try self.matvec.launch(ctx, if (share) .quantize_nvfp4_routes else .quantize_nvfp4, if (share) r.input_rows else output_rows, 1, 256, &args);
-        } else if (!fp4 and !self.use_single_route and sm120(ctx) and r.input_rows >= min_grouped_input_rows and r.activation.ptr % @alignOf(u32) == 0) {
+        } else if (!fp4 and !self.use_single_route and blockScaledMmaIsa(ctx) and r.input_rows >= min_grouped_input_rows and r.activation.ptr % @alignOf(u32) == 0) {
             try self.matvec.init(ctx);
             try self.matvec.launch(ctx, .quantize_mxfp8_routes, r.input_rows, 1, threads, &args);
         } else {
@@ -504,7 +505,7 @@ pub const Module = struct {
     pub fn interleaveWeights(self: *Module, ctx: *Context, weights: *PackedWeights, format: Format, k: u32, n: u32, experts: u32) !void {
         if (format == .q8_0) return error.UnsupportedWeightFormat;
         const group: u32 = if (format == .nvfp4) 64 else 32;
-        if (weights.interleaved or !sm120(ctx) or k == 0 or k % group != 0 or n == 0 or n % 16 != 0 or experts == 0) return;
+        if (weights.interleaved or !blockScaledMmaIsa(ctx) or k == 0 or k % group != 0 or n == 0 or n % 16 != 0 or experts == 0) return;
         if (weights.values.borrowed or weights.scales.borrowed) return error.InvalidShape;
         const groups = try std.math.mul(u32, n / 16, experts);
         const tile_count: usize = try std.math.mul(usize, groups, k / group);
@@ -601,7 +602,7 @@ pub const Module = struct {
         const fp4 = r.format == .nvfp4;
         const tile_width: u32 = if (fp4) 64 else 32;
         const scale_group: u32 = if (fp4) 16 else 32;
-        if (!sm120(ctx)) return error.UnsupportedCudaDevice;
+        if (!blockScaledMmaIsa(ctx)) return error.UnsupportedCudaDevice;
         if (!r.weights.interleaved or r.input_rows == 0 or r.repeat == 0 or r.expert_count == 0 or
             r.in_dim == 0 or r.in_dim % tile_width != 0 or r.out_dim == 0 or r.out_dim % 16 != 0)
             return error.InvalidShape;
@@ -800,7 +801,7 @@ pub const Module = struct {
         var topk = r.topk;
         const grouped = try self.groupRoutes(ctx, r, layout, ids);
         const swiglu: ?WeightedSwiGlu = if (!self.use_single_route and r.activation_precision == .bf16 and
-            r.rows == 1 and sm120(ctx) and ctx.info.compute_minor == 1)
+            r.rows == 1 and blockScaledMmaIsa(ctx) and ctx.info.compute_minor == 1)
             .{ .route_weights = route_weights, .gate_cap = r.gate_cap, .up_cap = r.up_cap }
         else
             null;
@@ -836,7 +837,7 @@ pub const Module = struct {
             .expert_count = r.experts,
         };
         const fused_gate_up = r.use_pipelined_projection and r.activation_precision == .block_scaled and
-            sm120(ctx) and ctx.info.compute_minor == 1 and grouped.width == routes_per_large_group and
+            blockScaledMmaIsa(ctx) and ctx.info.compute_minor == 1 and grouped.width == routes_per_large_group and
             layout.routed_rows >= 8192 and r.hidden == 2304 and r.intermediate == 1152 and r.topk == 8 and
             (r.gate_up.values.ptr | r.gate_up.scales.ptr) % 16 == 0;
         if (fused_gate_up) {
@@ -861,7 +862,7 @@ pub const Module = struct {
         var routed_rows = layout.routed_rows;
         var gate_cap = r.gate_cap;
         var up_cap = r.up_cap;
-        const fuse = !self.use_single_route and r.activation_precision == .block_scaled and sm120(ctx) and
+        const fuse = !self.use_single_route and r.activation_precision == .block_scaled and blockScaledMmaIsa(ctx) and
             r.rows >= min_grouped_input_rows and r.intermediate == 1152;
         if (fuse and !fused_gate_up) {
             try self.matvec.init(ctx);
