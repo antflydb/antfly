@@ -4758,7 +4758,7 @@ pub const CudaCompute = struct {
     ocr_temp_cache_budget_bytes: ?usize = null,
     ocr_deferred_free_budget_bytes: ?usize = null,
     lighton: lightonocr_family.State = .{},
-    gemma_decode_head: @import("gemma_decode_head.zig").Module = .{},
+    q6_k_pair_head: @import("q6_k_pair_head.zig").Module = .{},
     temp_scan_profile: OcrTempScanProfile = .{},
     dense_gate_schedules_observed: [2][2]u32 = @splat(@splat(0)),
     ocr_pinned_inputs_enabled: bool = false,
@@ -7309,7 +7309,7 @@ pub const CudaCompute = struct {
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_attention_chunk128_calls={d}\n", .{self.lighton.attention.chunk128_calls});
         self.lighton.attention.deinit(&self.ctx);
-        self.gemma_decode_head.deinit(&self.ctx);
+        self.q6_k_pair_head.deinit(&self.ctx);
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
             std.debug.print("LIGHTONOCR3 cuda_bucketed_linear_calls={d}\n", .{self.stats.bf16_bucketed_linear_calls});
             if (self.cublaslt) |*blas| std.debug.print("LIGHTONOCR3 cuda_canonical_gdn_calls={d} plans={d}\n", .{ blas.canonical_gdn_calls, blas.canonical_gdn_plans });
@@ -26985,9 +26985,7 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                         };
                         // A two-row head reuses each dequantized weight tile
                         // while preserving the singleton row's arithmetic.
-                        if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_E4B_PAIRED_HEAD", true) and
-                            try self.gemma_decode_head.run(&self.ctx, device, q8_input, weight_tensor.buffer, rows, in_dim, out_dim))
-                        {
+                        if (try self.q6_k_pair_head.run(&self.ctx, device, q8_input, weight_tensor.buffer, rows, in_dim, out_dim)) {
                             self.dispatch_stats.note(self.allocator, .linear_no_bias, .q6_k, .q6_simt, .none, tcUnavailableReason(), rows, in_dim, out_dim, 0);
                             self.stats.launch_linear += 1;
                             return;

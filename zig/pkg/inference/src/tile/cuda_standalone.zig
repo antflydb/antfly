@@ -422,6 +422,11 @@ pub const bf16_rows_projection_entries = .{
 pub const bf16_rows_projection = nativeProfile("bf16_rows_projection", "bf16_rows_projection.ptx", "bf16_rows_projection.cu", 80, bf16_rows_projection_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const block_decoder_bf16 = nativeProfile("block_decoder_bf16", "block_decoder_bf16.ptx", "block_decoder_bf16.cu", 80, block_decoder_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
 
+/// Two-row Q6_K x Q8_1 vocabulary head (`lib/tile` `q6_k_q8_1_pair_head`),
+/// compiled with the default FMA contraction it was qualified with.
+pub const q6_k_pair_head_entries = .{ .pair = "antfly_q6_k_q8_1_pair_rows_k2560" };
+pub const q6_k_pair_head = nativeProfile("q6_k_q8_1_pair_head", "q6_k_q8_1_pair_head.ptx", "q6_k_q8_1_pair_head.cu", 75, q6_k_pair_head_entries, &.{});
+
 pub const merged_lora_q8_entries = .{ .merge = "antfly_merged_lora_bf16_q8_0", .merge_q4_k = "antfly_merged_lora_bf16_q4_k" };
 pub const merged_lora_q8 = nativeProfile("merged_lora_q8", "merged_lora_q8.ptx", "merged_lora_q8.cu", 80, merged_lora_q8_entries, &.{ "--fmad=false", "-std=c++17" });
 
@@ -510,4 +515,4 @@ pub const memorilla_entries = .{
 };
 pub const memorilla = nativeProfile("memorilla", "memorilla_tiled_prefill.ptx", "memorilla_tiled_prefill.cu", 121, memorilla_entries, &.{"-std=c++17"});
 
-pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, bf16_logit_heads, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step };
+pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, bf16_logit_heads, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step, q6_k_pair_head };

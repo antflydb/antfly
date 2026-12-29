@@ -13,8 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Rebuild with CUDA 13.0: nvcc -ptx -arch=compute_75 gemma_decode_head.cu.
-// Preserve the license and refresh the source-sha256 header in the PTX.
 #include <cuda_fp16.h>
 
 __device__ __forceinline__ float antfly_half_to_float(unsigned short h) {
@@ -81,7 +79,7 @@ __device__ __forceinline__ int antfly_pack_q6k_i8x4_sub(const unsigned char* bp,
 
 // Read/dequantize each weight tile once for two independent activation rows.
 // Every row preserves the singleton DP4A product and warp-reduction order.
-extern "C" __global__ void antfly_e4b_q6_q8_pair(
+extern "C" __global__ void antfly_q6_k_q8_1_pair_rows_k2560(
     float* dst, const unsigned char* input, const unsigned char* weight,
     unsigned int out_dim
 ) {

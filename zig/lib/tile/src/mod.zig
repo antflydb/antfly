@@ -118,3 +118,4 @@ pub const routed_block_scaled_projection = @import("routed_block_scaled_projecti
 pub const encoder_decoder_f16 = @import("encoder_decoder_f16.zig");
 pub const merged_lora_q8 = @import("merged_lora_q8.zig");
 pub const adamw_f32 = @import("adamw_f32.zig");
+pub const q6_k_q8_1_pair_head = @import("q6_k_q8_1_pair_head.zig");
