@@ -102,6 +102,52 @@ macOS library also passed 25 native tests with Rust 1.95.0, including all
 five [protected storage tests](../../rs/crates/embedded/tests/protected.rs),
 six SQLx tests and 14 concurrency and error handling tests.
 
+### December 29 UTC verifier pins, restore memory and provider identity
+
+The branch includes main through `b0f31d975d`. On macOS arm64 the
+stripped Debug build without local inference passed the [managed cohort
+checks](../../zig/pkg/antfly/src/metadata/managed_replica_cohort.zig) and
+[protected return to Raft](../../zig/pkg/antfly/src/metadata/storage/apply_store.zig).
+The latter used a repaired QuePaxa roster. A valid readiness signature from
+a different ML-DSA-87 verifier did not advance the enrolled replacement,
+even when the receipt was already staged. The [execution budget tests](../../zig/pkg/antfly/src/api/table_reads.zig)
+passed 20 cases, including a canceled remote privacy census and a stream
+that reported no support after delivering rows.
+
+A separate [large restore](../../scripts/bench/embedded_archive_restore.py)
+used stripped ReleaseFast library `ce79f2b52934` with local inference, Metal
+and CUDA disabled. On encrypted APFS, 34,816 values of 31,744 bytes before
+hex encoding produced a 2,223,192,738-byte AES-256-GCM archive (`eee61c3f61dc`).
+The runner pinned the input digest before restore and checked integrity on
+both opens. The destination rejected both a missing key and the archive key.
+
+| Phase | Peak RSS | Limit |
+|---|---:|---:|
+| Restore through close | 362.8 MiB | 1 GiB |
+| Through integrity verification | 405.7 MiB | 1 GiB |
+| Cold reopen in a separate worker | 288.3 MiB | 1 GiB |
+
+This run used no text index. Other builds ran concurrently, so these figures
+only establish the memory bound for this workload. See [paired measurements](#december-29-utc-large-local-archives-and-indexes)
+for throughput and index results.
+
+[Retirement reconciliation](../../scripts/verify_key_retirement_evidence.py)
+requires a one-to-one association between the S3 recovery role and its role
+ID across scopes. Renewing a session is valid. Replacing the role under the
+same ARN requires fresh, consistent receipts. A GCS media request ID can
+support overlapping inventories of the same receipt, including a scope
+without a transport plan. A different receipt needs its own download.
+Transport credit remains scoped to the verified route.
+
+The offline transport, GCS, AWS and retirement suites passed 2,673 cases
+and 293 subtests. Their 24 packaged cases and 34 subtests passed separately
+with ReleaseFast CLI `ce6f01ba6d78` and library `ce79f2b52934`. No cloud
+account or resource was used. Object-store test executable `9ad5f9c01b91`
+passed 271 tests. Its separate integration runs covered MinIO, Azurite
+3.35.0, and the GCS and Azure Blob TLS proxy under explicit and inherited
+policies. The proxy rejected the empty policy. A local Azure round trip
+does not inventory historical blob versions.
+
 ### December 29 UTC backup identity and voter checks
 
 Before merging [#2298](https://github.com/antflydb/antfly/pull/2298),
