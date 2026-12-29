@@ -18,7 +18,7 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 const Budget = @import("json_order.zig").Budget;
-const Encoding = enum { utf8, latin1, latin5, latin9, win1252, sql_ascii };
+const Encoding = enum { utf8, latin1, latin2, latin5, latin9, win1250, win1252, sql_ascii };
 
 // ISO-8859-9 and ISO-8859-15 each reassign a handful of LATIN1 bytes.
 // Keep each table sorted by byte and use it in both directions so the
@@ -42,6 +42,80 @@ const latin9_changes = [_]Reassignment{
     .{ .byte = 0xbd, .point = 'œ' },
     .{ .byte = 0xbe, .point = 'Ÿ' },
 };
+
+// Build a strict inverse once at compile time. These alphabets use only
+// the Latin and modifier-letter blocks plus punctuation and symbols.
+const CentralEuropean = struct {
+    high: [128]u16,
+    inverse: [0x500]u8 = @splat(0),
+
+    fn slot(cp: u21) ?usize {
+        return switch (cp) {
+            0x80...0x2ff => cp,
+            0x2000...0x21ff => 0x300 + (cp - 0x2000),
+            else => null,
+        };
+    }
+
+    fn init(comptime high: [128]u16) CentralEuropean {
+        var page: CentralEuropean = .{ .high = high };
+        for (high, 0x80..) |cp, byte| {
+            if (cp == 0) continue;
+            const index = slot(cp) orelse @compileError("unexpected code point in Central European mapping");
+            if (page.inverse[index] != 0) @compileError("ambiguous Central European mapping");
+            page.inverse[index] = @intCast(byte);
+        }
+        return page;
+    }
+
+    fn decode(self: *const CentralEuropean, byte: u8) !u21 {
+        if (byte < 0x80) return byte;
+        const cp = self.high[byte - 0x80];
+        if (cp == 0) return error.SqlCharsetUntranslatableCharacter;
+        return cp;
+    }
+
+    fn encode(self: *const CentralEuropean, cp: u21) !u8 {
+        if (cp < 0x80) return @intCast(cp);
+        const byte = self.inverse[slot(cp) orelse return error.SqlCharsetUntranslatableCharacter];
+        if (byte == 0) return error.SqlCharsetUntranslatableCharacter;
+        return byte;
+    }
+};
+
+// Strict ISO 8859-2 and Windows-1250 mappings, indexed from 0x80.
+// Bytes 0xc0..0xff are identical. Undefined Windows bytes have no mapping.
+const central_upper = [_]u16{
+    0x0154, 0x00c1, 0x00c2, 0x0102, 0x00c4, 0x0139, 0x0106, 0x00c7,
+    0x010c, 0x00c9, 0x0118, 0x00cb, 0x011a, 0x00cd, 0x00ce, 0x010e,
+    0x0110, 0x0143, 0x0147, 0x00d3, 0x00d4, 0x0150, 0x00d6, 0x00d7,
+    0x0158, 0x016e, 0x00da, 0x0170, 0x00dc, 0x00dd, 0x0162, 0x00df,
+    0x0155, 0x00e1, 0x00e2, 0x0103, 0x00e4, 0x013a, 0x0107, 0x00e7,
+    0x010d, 0x00e9, 0x0119, 0x00eb, 0x011b, 0x00ed, 0x00ee, 0x010f,
+    0x0111, 0x0144, 0x0148, 0x00f3, 0x00f4, 0x0151, 0x00f6, 0x00f7,
+    0x0159, 0x016f, 0x00fa, 0x0171, 0x00fc, 0x00fd, 0x0163, 0x02d9,
+};
+const latin2_page = CentralEuropean.init([_]u16{
+    0x0080, 0x0081, 0x0082, 0x0083, 0x0084, 0x0085, 0x0086, 0x0087,
+    0x0088, 0x0089, 0x008a, 0x008b, 0x008c, 0x008d, 0x008e, 0x008f,
+    0x0090, 0x0091, 0x0092, 0x0093, 0x0094, 0x0095, 0x0096, 0x0097,
+    0x0098, 0x0099, 0x009a, 0x009b, 0x009c, 0x009d, 0x009e, 0x009f,
+    0x00a0, 0x0104, 0x02d8, 0x0141, 0x00a4, 0x013d, 0x015a, 0x00a7,
+    0x00a8, 0x0160, 0x015e, 0x0164, 0x0179, 0x00ad, 0x017d, 0x017b,
+    0x00b0, 0x0105, 0x02db, 0x0142, 0x00b4, 0x013e, 0x015b, 0x02c7,
+    0x00b8, 0x0161, 0x015f, 0x0165, 0x017a, 0x02dd, 0x017e, 0x017c,
+} ++ central_upper);
+const win1250_page = CentralEuropean.init([_]u16{
+    0x20ac, 0x0000, 0x201a, 0x0000, 0x201e, 0x2026, 0x2020, 0x2021,
+    0x0000, 0x2030, 0x0160, 0x2039, 0x015a, 0x0164, 0x017d, 0x0179,
+    0x0000, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    0x0000, 0x2122, 0x0161, 0x203a, 0x015b, 0x0165, 0x017e, 0x017a,
+    0x00a0, 0x02c7, 0x02d8, 0x0141, 0x00a4, 0x0104, 0x00a6, 0x00a7,
+    0x00a8, 0x00a9, 0x015e, 0x00ab, 0x00ac, 0x00ad, 0x00ae, 0x017b,
+    0x00b0, 0x00b1, 0x02db, 0x0142, 0x00b4, 0x00b5, 0x00b6, 0x00b7,
+    0x00b8, 0x0105, 0x015f, 0x00bb, 0x013d, 0x02dd, 0x013e, 0x017c,
+} ++ central_upper);
+
 const windows = [_]u21{ 0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0, 0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178 };
 fn encoding(label: []const u8) !Encoding {
     var buffer: [64]u8 = undefined;
@@ -59,13 +133,15 @@ fn encoding(label: []const u8) !Encoding {
     const name = buffer[0..len];
     if (std.mem.eql(u8, name, "UTF8") or std.mem.eql(u8, name, "UNICODE")) return .utf8;
     if (std.mem.eql(u8, name, "LATIN1") or std.mem.eql(u8, name, "ISO88591")) return .latin1;
+    if (std.mem.eql(u8, name, "LATIN2") or std.mem.eql(u8, name, "ISO88592")) return .latin2;
     if (std.mem.eql(u8, name, "LATIN5") or std.mem.eql(u8, name, "ISO88599")) return .latin5;
     if (std.mem.eql(u8, name, "LATIN9") or std.mem.eql(u8, name, "ISO885915")) return .latin9;
+    if (std.mem.eql(u8, name, "WIN1250") or std.mem.eql(u8, name, "WINDOWS1250")) return .win1250;
     if (std.mem.eql(u8, name, "WIN1252") or std.mem.eql(u8, name, "WINDOWS1252")) return .win1252;
     if (std.mem.eql(u8, name, "SQLASCII")) return .sql_ascii;
     // Recognized PostgreSQL charsets need strict native conversion tables.
     // Keep their activation guarded instead of replacing unmappable bytes.
-    for ([_][]const u8{ "EUCJP", "EUCCN", "EUCKR", "EUCTW", "EUCJIS2004", "SJIS", "SHIFTJIS2004", "BIG5", "GBK", "UHC", "GB18030", "JOHAB", "MULEINTERNAL", "KOI8R", "KOI8U", "WIN866", "WIN874", "WIN1250", "WIN1251", "WIN1253", "WIN1254", "WIN1255", "WIN1256", "WIN1257", "WIN1258", "LATIN2", "LATIN3", "LATIN4", "LATIN6", "LATIN7", "LATIN8", "LATIN10", "ISO88595", "ISO88596", "ISO88597", "ISO88598" }) |known| if (std.mem.eql(u8, name, known)) return error.UnsupportedSqlShape;
+    for ([_][]const u8{ "EUCJP", "EUCCN", "EUCKR", "EUCTW", "EUCJIS2004", "SJIS", "SHIFTJIS2004", "BIG5", "GBK", "UHC", "GB18030", "JOHAB", "MULEINTERNAL", "KOI8R", "KOI8U", "WIN866", "WIN874", "WIN1251", "WIN1253", "WIN1254", "WIN1255", "WIN1256", "WIN1257", "WIN1258", "LATIN3", "LATIN4", "LATIN6", "LATIN7", "LATIN8", "LATIN10", "ISO88595", "ISO88596", "ISO88597", "ISO88598" }) |known| if (std.mem.eql(u8, name, known)) return error.UnsupportedSqlShape;
     return error.SqlInvalidParameterValue;
 }
 fn decodeLatin(byte: u8, comptime changes: []const Reassignment) u21 {
@@ -76,6 +152,8 @@ fn decodeLatin(byte: u8, comptime changes: []const Reassignment) u21 {
 }
 fn decodeByte(byte: u8, kind: Encoding) !u21 {
     if (byte == 0) return error.SqlInvalidCharacterEncoding;
+    if (kind == .latin2) return latin2_page.decode(byte);
+    if (kind == .win1250) return win1250_page.decode(byte);
     if (kind == .latin5) return decodeLatin(byte, &latin5_changes);
     if (kind == .latin9) return decodeLatin(byte, &latin9_changes);
     if (kind == .win1252 and byte >= 0x80 and byte < 0xa0) {
@@ -97,6 +175,8 @@ fn encodeLatin(cp: u21, comptime changes: []const Reassignment) !u8 {
 }
 fn encodePoint(cp: u21, kind: Encoding) !u8 {
     if (cp == 0) return error.SqlInvalidCharacterEncoding;
+    if (kind == .latin2) return latin2_page.encode(cp);
+    if (kind == .win1250) return win1250_page.encode(cp);
     if (kind == .latin5) return encodeLatin(cp, &latin5_changes);
     if (kind == .latin9) return encodeLatin(cp, &latin9_changes);
     if (kind == .latin1 and cp <= 255) return @intCast(cp);
@@ -214,6 +294,40 @@ test "SQL bytea charset conversion is strict bounded and preserves BOMs and LATI
     try std.testing.expectError(error.SqlCharsetUntranslatableCharacter, convertAlloc(none.allocator(), "😀", "LATIN1", false, 32, &work));
     try std.testing.expectError(error.SqlProgramLimitExceeded, convertAlloc(none.allocator(), "é", "UTF8", true, 1, &work));
     try std.testing.expectError(error.SqlInvalidParameterValue, convertAlloc(none.allocator(), "", "bad", true, 32, &work));
+}
+
+test "pgcrypto SQL bytea LATIN2 and WIN1250 preserve distinct Central European mappings" {
+    const a = std.testing.allocator;
+    var none = std.heap.FixedBufferAllocator.init(&.{});
+    var work: Budget = .{};
+    const Case = struct { name: []const u8, alias: []const u8, bytes: []const u8, text: []const u8 };
+    for ([_]Case{
+        .{ .name = "LATIN2", .alias = "ISO 8859-2", .bytes = "\x80\xa1\xa9\xac\xb1\xb9\xbc\xd5\xfb\xff", .text = "\xc2\x80ĄŠŹąšźŐű˙" },
+        .{ .name = "WIN1250", .alias = "Windows 1250", .bytes = "\x80\xa5\x8a\x8f\xb9\x9a\x9f\xd5\xfb\xff", .text = "€ĄŠŹąšźŐű˙" },
+    }) |case| {
+        const text = try convertAlloc(a, case.bytes, case.alias, true, case.text.len, &work);
+        defer a.free(text);
+        try std.testing.expectEqualStrings(case.text, text);
+        const bytes = try convertAlloc(a, text, case.name, false, case.bytes.len, &work);
+        defer a.free(bytes);
+        try std.testing.expectEqualSlices(u8, case.bytes, bytes);
+
+        const kind = try encoding(case.name);
+        for (1..256) |i| {
+            const byte: u8 = @intCast(i);
+            if (kind == .win1250 and std.mem.indexOfScalar(u8, "\x81\x83\x88\x90\x98", byte) != null) {
+                try std.testing.expectError(error.SqlCharsetUntranslatableCharacter, decodeByte(byte, kind));
+            } else {
+                try std.testing.expectEqual(byte, try encodePoint(try decodeByte(byte, kind), kind));
+            }
+        }
+        try std.testing.expectError(error.SqlInvalidCharacterEncoding, convertAlloc(none.allocator(), "\x00", case.name, true, 1, &work));
+        try std.testing.expectError(error.SqlCharsetUntranslatableCharacter, convertAlloc(none.allocator(), "¡", case.name, false, 1, &work));
+        try std.testing.expectError(error.SqlProgramLimitExceeded, convertAlloc(none.allocator(), case.bytes, case.name, true, case.text.len - 1, &work));
+        try std.testing.expectError(error.SqlProgramLimitExceeded, convertAlloc(none.allocator(), case.text, case.name, false, case.bytes.len - 1, &work));
+    }
+    try std.testing.expectError(error.SqlCharsetUntranslatableCharacter, convertAlloc(none.allocator(), "€", "LATIN2", false, 1, &work));
+    try std.testing.expectError(error.SqlCharsetUntranslatableCharacter, convertAlloc(none.allocator(), "\xc2\x80", "WIN1250", false, 1, &work));
 }
 
 test "pgcrypto SQL bytea LATIN5 preserves Turkish dotted and dotless I" {

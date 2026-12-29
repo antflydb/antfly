@@ -49,12 +49,17 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg, password):
         "SELECT convert_to(%s::text, %s), convert_from(%s::bytea, %s), "
         "digest(convert_to(%s::text, %s), 'sha256')"
     )
+    win1250 = bytes(i for i in range(1, 256) if i not in (0x81, 0x83, 0x88, 0x90, 0x98))
     for label, text, payload in (
         ("ISO 8859-1", "\u0080é", b"\x80\xe9"),
+        ("ISO 8859-2", "\u0080ĄŠŹ", b"\x80\xa1\xa9\xac"),
+        ("LATIN2", bytes(range(1, 256)).decode("iso8859-2"), bytes(range(1, 256))),
         ("ISO 8859-9", "IiĞİŞğış", b"Ii\xd0\xdd\xde\xf0\xfd\xfe"),
         ("LATIN5", bytes(range(1, 256)).decode("iso8859-9"), bytes(range(1, 256))),
         ("ISO 8859-15", "\u0080€é", b"\x80\xa4\xe9"),
         ("LATIN9", bytes(range(1, 256)).decode("iso8859-15"), bytes(range(1, 256))),
+        ("Windows 1250", "€ĄŠŹ", b"\x80\xa5\x8a\x8f"),
+        ("WIN1250", win1250.decode("cp1250"), win1250),
         ("Windows 1252", "€é", b"\x80\xe9"),
         ("u.t.f 8", "雪", "雪".encode()),
         ("SQL ASCII", "é", "é".encode()),
@@ -70,15 +75,23 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg, password):
 
     # Keep non-UTF8 data binary through encryption and decode on the peer.
     encrypt = (
-        "SELECT pgp_sym_encrypt_bytea(convert_to(%s::text, 'LATIN5'), %s, "
+        "SELECT pgp_sym_encrypt_bytea(convert_to(%s::text, %s), %s, "
         "'cipher-algo=aes256,s2k-digest-algo=sha256')"
     )
-    decrypt = "SELECT convert_from(pgp_sym_decrypt_bytea(%s::bytea, %s), 'ISO 8859-9')"
-    sample = "Iğdır, İstanbul, Şişli"
-    for sender, receiver in ((reference, antfly), (antfly, reference)):
-        packet = sender.execute(encrypt, (sample, password), prepare=True).fetchone()[0]
-        recovered = receiver.execute(decrypt, (packet, password), prepare=True)
-        assert recovered.fetchone() == (sample,)
+    decrypt = "SELECT convert_from(pgp_sym_decrypt_bytea(%s::bytea, %s), %s)"
+    for label, alias, sample in (
+        ("LATIN5", "ISO 8859-9", "Iğdır, İstanbul, Şişli"),
+        ("LATIN2", "ISO 8859-2", "Zażółć gęślą jaźń"),
+        ("WIN1250", "Windows 1250", "Łódź, Český Krumlov, 10 €"),
+    ):
+        for sender, receiver in ((reference, antfly), (antfly, reference)):
+            packet = sender.execute(
+                encrypt, (sample, label, password), prepare=True
+            ).fetchone()[0]
+            recovered = receiver.execute(
+                decrypt, (packet, password, alias), prepare=True
+            )
+            assert recovered.fetchone() == (sample,)
 
     # Binary substring must preserve arbitrary octets, not the bytea display
     # encoding. Start and length are int4 even for a bound NULL.
@@ -202,6 +215,16 @@ def assert_byte_codec_interoperability(antfly, reference, psycopg, password):
         ("SELECT convert_from(%s::bytea, %s)", (b"\xff", "UTF.8"), "22021"),
         ("SELECT convert_from(%s::bytea, %s)", (b"\x81", "Windows 1252"), "22P05"),
         ("SELECT convert_to(%s::text, %s)", ("€", "ISO 8859-1"), "22P05"),
+        ("SELECT convert_to(%s::text, %s)", ("€", "ISO 8859-2"), "22P05"),
+        ("SELECT convert_to(%s::text, %s)", ("¡", "LATIN2"), "22P05"),
+        ("SELECT convert_from(%s::bytea, %s)", (b"\x00", "LATIN2"), "22021"),
+        ("SELECT convert_to(%s::text, %s)", ("\u0080", "WIN1250"), "22P05"),
+        ("SELECT convert_from(%s::bytea, %s)", (b"\x00", "WIN1250"), "22021"),
+        ("SELECT convert_from(%s::bytea, %s)", (b"\x81", "Windows 1250"), "22P05"),
+        ("SELECT convert_from(%s::bytea, %s)", (b"\x83", "WIN1250"), "22P05"),
+        ("SELECT convert_from(%s::bytea, %s)", (b"\x88", "WIN1250"), "22P05"),
+        ("SELECT convert_from(%s::bytea, %s)", (b"\x90", "WIN1250"), "22P05"),
+        ("SELECT convert_from(%s::bytea, %s)", (b"\x98", "WIN1250"), "22P05"),
         ("SELECT convert_to(%s::text, %s)", ("Ý", "ISO 8859-9"), "22P05"),
         ("SELECT convert_from(%s::bytea, %s)", (b"\x00", "LATIN5"), "22021"),
         ("SELECT convert_to(%s::text, %s)", ("¤", "ISO 8859-15"), "22P05"),
