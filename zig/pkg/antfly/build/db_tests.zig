@@ -1001,7 +1001,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "unit grouping batch-loads candidates and uses sanitized projected unit payloads",
             "distributed unit grouping defers payloads owned by another child range",
             "hierarchy positions round trip arbitrary components and preserve artifact ordering",
+            "hierarchy payload",
             "hierarchy stored-value sanitizer always removes the unit fingerprint",
+            "public artifact payload sanitizer preserves opaque values and strips every private hierarchy field",
         },
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
