@@ -2234,6 +2234,21 @@ const ExternalFanoutTask = struct {
     }
 };
 
+pub fn prepareConstraintReason(cause: anyerror) ?contract.CommitConflictReason {
+    return switch (cause) {
+        error.UniqueConstraintViolation => .unique_constraint_violation,
+        error.ForeignKeyParentMissing => .foreign_key_parent_missing,
+        error.ForeignKeyReferenced => .foreign_key_referenced,
+        else => null,
+    };
+}
+
+// Only a participant's explicit rejection can end an in-flight session
+// vote early. Transport loss and missing replies leave its purpose sealed.
+pub fn rejectedSessionVote(err: anyerror) bool {
+    return err == error.VersionConflict or err == error.IntentConflict or prepareConstraintReason(err) != null;
+}
+
 fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: ExternalFanoutTask.Operation, slots: *[external_registry.max_participants]ExternalFanoutTask.Slot, options: ExecuteOptions) !void {
     const owner = try record.identity.owner(a);
     const dag_source_resolver = options.dag_source_resolver orelse authority.dag_source_resolver;
@@ -2270,7 +2285,7 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
         .visibility => record.visibility,
         else => 0,
     };
-    const abort_on_version_conflict = record.identity.kind == .session_commit and switch (operation) {
+    const session_vote = record.identity.kind == .session_commit and switch (operation) {
         .vote, .vote_ordinary, .vote_capture, .vote_dag_source, .vote_dag_authority => true,
         else => false,
     };
@@ -2293,7 +2308,7 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
             // A definite no vote closes this preparing revision. Publish it
             // before another batch can consume the deadline. Lost replies
             // alone may hide a successful vote.
-            if (abort_on_version_conflict and err == error.VersionConflict) {
+            if (session_vote and rejectedSessionVote(err)) {
                 const version = try authority.next_version(authority.ptr, record.identity.begin_timestamp);
                 _ = try authority.advance(authority.ptr, a, record, .{ .abort = version });
                 return err;
@@ -6746,12 +6761,7 @@ fn runAbortFollowerFanout(
 }
 
 fn participantConflict(participant: ParticipantTxn, cause: anyerror) CommitConflict {
-    const reason: ?contract.CommitConflictReason = switch (cause) {
-        error.UniqueConstraintViolation => .unique_constraint_violation,
-        error.ForeignKeyParentMissing => .foreign_key_parent_missing,
-        error.ForeignKeyReferenced => .foreign_key_referenced,
-        else => null,
-    };
+    const reason = prepareConstraintReason(cause);
     if (reason != null or participant.integrity.items.len != 0 or participant.integrity_commands.items.len != 0 or participant.relational_activation != null or participant.relational_retirement != null or participant.relational_index_maintenance != null) return .{
         .table_name = participant.table_name,
         .key = "",
@@ -11452,11 +11462,21 @@ test "distributed txn external coordinator freezes authority and resumes every l
         try std.testing.expectEqual(external_registry.Phase.retired, recovered.phase);
         try std.testing.expectEqual(.aborted, recovered.decision.?.status);
     }
-    {
-        var rejected: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .vote_failures = .{ error.VersionConflict, error.ConnectionResetByPeer } };
-        try std.testing.expectError(error.VersionConflict, preparation.prepare(a, rejected.worker(), rejected.authority(), session_identity, .{}));
+    for ([_]anyerror{ error.VersionConflict, error.IntentConflict, error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced }) |failure| {
+        var rejected: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .vote_failures = .{ failure, error.ConnectionResetByPeer } };
+        try std.testing.expectError(failure, preparation.prepare(a, rejected.worker(), rejected.authority(), session_identity, .{}));
         try std.testing.expectEqual(@as(usize, 1), rejected.votes);
+        try std.testing.expect(rejected.record.decision != null);
         try std.testing.expectEqual(.aborted, rejected.record.decision.?.status);
+        const recovered = try recoverExternalTransaction(a, rejected.worker(), rejected.authority(), session_identity.operation_id, 0, .{});
+        try std.testing.expectEqual(external_registry.Phase.retired, recovered.phase);
+        try std.testing.expectEqual(.aborted, recovered.decision.?.status);
+        try std.testing.expectEqual(@as(usize, 1), rejected.votes);
+    }
+    for ([_]anyerror{ error.Timeout, error.RaftBatchWriteOutcomeUnknown, error.ConnectionClosed }) |failure| {
+        var lost: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .vote_failures = .{ null, failure } };
+        try std.testing.expectError(failure, preparation.prepare(a, lost.worker(), lost.authority(), session_identity, .{}));
+        try std.testing.expect(lost.record.decision == null);
     }
     const commit_losses = [_]?ExternalAction{ null, .prepare, .{ .commit = .{ .version = 20 } }, .{ .activate = 3 }, .{ .resolve = 3 }, .{ .visibility = .{ .complete = 3 } }, .handoff };
     for (commit_losses) |loss| {

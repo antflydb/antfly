@@ -29,6 +29,14 @@ const platform_time = @import("antfly_platform").time;
 // entire cleanup one budget, even when the statement clock has expired.
 pub const cleanup_timeout_ns = 10 * std.time.ns_per_s;
 
+pub fn constraintFailure(reason: ?transactions.CommitConflictReason) ?sql.ConstraintFailure {
+    return switch (reason orelse return null) {
+        .unique_constraint_violation => .unique_constraint_violation,
+        .foreign_key_parent_missing => .foreign_key_parent_missing,
+        .foreign_key_referenced => .foreign_key_referenced,
+    };
+}
+
 fn cleanupDeadline(now: u64, live_deadline: ?u64) u64 {
     const fallback = now +| cleanup_timeout_ns;
     const deadline = live_deadline orelse return fallback;
@@ -443,12 +451,7 @@ pub const Coordinator = struct {
                 const unknown: sql.CommitResult = .{ .outcome = .unknown, .reconciliation_id = id };
                 const persisted = server.txn_sessions.recordAttemptAbortWithReason(alloc, id, plan.publication, conflict.reason);
                 _ = (persisted catch return unknown) orelse return unknown;
-                const reason: ?sql.ConstraintFailure = if (conflict.reason) |value| switch (value) {
-                    .unique_constraint_violation => .unique_constraint_violation,
-                    .foreign_key_parent_missing => .foreign_key_parent_missing,
-                    .foreign_key_referenced => .foreign_key_referenced,
-                } else null;
-                return .{ .outcome = .aborted, .reconciliation_id = id, .constraint_failure = reason };
+                return .{ .outcome = .aborted, .reconciliation_id = id, .constraint_failure = constraintFailure(conflict.reason) };
             },
             .committed => |committed| {
                 const status = transactions.terminalCommitStatusForOutcome(committed.propagation_pending, committed.visibility_pending, committed.visibility_retry_pending, committed.visibility_repair_required);
@@ -574,12 +577,7 @@ pub const Adapter = struct {
         var state = try self.check(scope, id);
         defer state.deinit(self.alloc);
         if (state.terminal_abort) {
-            const reason: ?sql.ConstraintFailure = if (state.terminal_abort_reason) |value| switch (value) {
-                .unique_constraint_violation => .unique_constraint_violation,
-                .foreign_key_parent_missing => .foreign_key_parent_missing,
-                .foreign_key_referenced => .foreign_key_referenced,
-            } else null;
-            return .{ .outcome = .aborted, .reconciliation_id = id, .constraint_failure = reason };
+            return .{ .outcome = .aborted, .reconciliation_id = id, .constraint_failure = constraintFailure(state.terminal_abort_reason) };
         }
         if (state.execution_started or state.terminal != null) {
             self.observed_execution_started = state.execution_started;

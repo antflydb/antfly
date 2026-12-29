@@ -7081,6 +7081,10 @@ pub const SessionRegistry = struct {
     /// Only a resolved private decision can finish this local purpose. Save
     /// its exact proof before releasing inputs or acknowledging metadata.
     pub fn recordExternalCommitReceipt(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, receipt: @import("../system_catalog/prepared_transactions.zig").Receipt) !?void {
+        return self.recordExternalCommitReceiptWithReason(alloc, txn_id, receipt, null);
+    }
+
+    pub fn recordExternalCommitReceiptWithReason(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, receipt: @import("../system_catalog/prepared_transactions.zig").Receipt, reason: ?CommitConflictReason) !?void {
         defer self.snapshot_retirement.drain();
         const lock = self.sessionLock(txn_id);
         lock.lock();
@@ -7098,6 +7102,7 @@ pub const SessionRegistry = struct {
             !receipt.owner.eql(try seal.identity.owner(a)) or !std.mem.eql(u8, &receipt.txn_id, &txn_id) or
             !std.meta.eql(receipt.session, seal.identity.session.?) or !std.meta.eql(receipt.lock_scope, seal.identity.lock_scope) or !std.mem.eql(u8, receipt.gid, seal.identity.gid)) return error.ExternalTransactionDecisionChanged;
         const decision = receipt.decision orelse return error.ExternalTransactionDecisionChanged;
+        if (reason != null and receipt.status != .aborted) return error.ExternalTransactionDecisionChanged;
         if (decision.version <= seal.identity.begin_timestamp or (decision.status == .committed and decision.sync_level != seal.identity.commit_sync_level)) return error.ExternalTransactionDecisionChanged;
         const status: TerminalCommitStatus = switch (receipt.progress) {
             .resolving => .committed_recovery_pending,
@@ -7127,15 +7132,18 @@ pub const SessionRegistry = struct {
                     candidate.deinit(alloc);
                     return {};
                 }
-            } else {
+            } else if (reason == null or candidate.terminal_abort_reason == reason) {
                 candidate.deinit(alloc);
                 return {};
-            }
+            } else if (candidate.terminal_abort_reason != null) return error.ExternalTransactionDecisionChanged;
         } else if (candidate.terminal_abort or candidate.terminal_commit != null) return error.ExternalTransactionDecisionChanged;
         candidate.external_decision = decision;
         if (receipt.status == .committed) {
             candidate.terminal_commit = .{ .status = status, .repair_required = repair, .coordinator_acknowledged = true, .commit_version = decision.version };
-        } else candidate.terminal_abort = true;
+        } else {
+            candidate.terminal_abort = true;
+            candidate.terminal_abort_reason = reason;
+        }
         releaseExternalExecutionInputs(&candidate, alloc);
         try seal.validate(a, candidate, null);
         try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);
@@ -16129,15 +16137,20 @@ test "distributed txn private COMMIT delivery retains exact cold decisions throu
                 try std.testing.expectError(error.TransactionCommitSealed, sessions.recordTerminalAbort(a, txn_id));
                 try std.testing.expectError(error.TransactionCommitSealed, sessions.recordTerminalCommit(a, txn_id, .committed, null, null));
                 durable.fail_writes_for_test = true;
-                try std.testing.expectError(error.InjectedSessionStoreFailure, sessions.recordExternalCommitReceipt(a, txn_id, receipt));
+                const reason: ?CommitConflictReason = if (aborted) .foreign_key_referenced else null;
+                if (!aborted) try std.testing.expectError(error.ExternalTransactionDecisionChanged, sessions.recordExternalCommitReceiptWithReason(a, txn_id, receipt, .foreign_key_referenced));
+                try std.testing.expectError(error.InjectedSessionStoreFailure, sessions.recordExternalCommitReceiptWithReason(a, txn_id, receipt, reason));
                 durable.fail_writes_for_test = false;
                 var before = (try durable.load(txn_id)).?;
                 defer before.deinit(a);
                 try std.testing.expect(before.execution_plan != null and before.external_decision == null and before.savepoints.count() == 1);
+                _ = (try sessions.recordExternalCommitReceiptWithReason(a, txn_id, receipt, reason)).?;
                 _ = (try sessions.recordExternalCommitReceipt(a, txn_id, receipt)).?;
+                if (aborted) try std.testing.expectError(error.ExternalTransactionDecisionChanged, sessions.recordExternalCommitReceiptWithReason(a, txn_id, receipt, .unique_constraint_violation));
             } else {
                 var persisted = (try durable.load(txn_id)).?;
                 defer persisted.deinit(a);
+                try std.testing.expectEqual(@as(?CommitConflictReason, if (aborted) .foreign_key_referenced else null), persisted.terminal_abort_reason);
                 // This is the actual public completion observation: terminal
                 // journal and exact seal survive cold reopen and ACK replay.
                 // The admission-only getter must remain sealed, while the
