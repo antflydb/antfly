@@ -2481,7 +2481,7 @@ test "parakeet plan call with more windows than the decode queue holds finishes"
             defer model.deinit();
             if (model.device_decoder != null and model.session.active() != null) {
                 const rate: usize = model.config.sampling_rate;
-                const clip = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, rate);
+                const clip = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
                 defer a.free(clip);
                 // One-second windows, more of them than `decode_queue` holds.
                 const windows = model.decode_queue.len + 6;

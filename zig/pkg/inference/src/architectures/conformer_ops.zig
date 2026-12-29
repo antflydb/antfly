@@ -542,8 +542,9 @@ pub fn encode(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: C
 /// `[sum(lengths), width]` rows: the projections, norms and feed-forward
 /// networks take every sequence's rows at once (the weights read once for
 /// all), the attention core and the depthwise convolution run per sequence
-/// over its own rows, so no sequence is padded or masked. More than one
-/// sequence needs `position_cache`. Takes ownership of `input`.
+/// over its own rows, so no sequence is padded or masked. Without a
+/// `position_cache` (or past its budget) a sequence shorter than the longest
+/// projects its own positions. Takes ownership of `input`.
 pub fn encodeSequences(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input: CT, lengths: []const usize, clock: *Clock, unprofiled: bool, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) !CT {
     const d = config.width;
     var w = Weights{ .cb = cb, .names = config.names, .clock = clock };
@@ -562,7 +563,6 @@ pub fn encodeSequences(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     if (cache) |value| if (!try value.reserve(cb, t, config.layers, d)) {
         cache = null;
     };
-    if (cache == null and lengths.len > 1) return error.UnsupportedOperation;
     errdefer if (cache) |value| value.rollback(cb);
     var positions = Positions{ .cache = cache, .t = t, .dim = d };
     defer positions.deinit(cb);
@@ -798,10 +798,16 @@ const Positions = struct {
         self.table = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(host, &shapeI32(.{ 2 * frames - 1, self.dim })));
     }
 
-    /// The projection for a sequence of `t` frames, at most `self.t` (a
-    /// shorter one needs the cache: the center of its table).
+    /// The projection for a sequence of `t` frames, at most `self.t`: the
+    /// center of the cached table, or without a cache its own.
     fn projectedFor(self: *Positions, cb: *const ComputeBackend, allocator: std.mem.Allocator, w: *Weights, layer: usize, t: usize) !PositionProjection {
-        if (t != self.t and self.cache == null) return error.UnsupportedOperation;
+        if (t != self.t and self.cache == null) {
+            const host = try relativePositions(allocator, t, self.dim);
+            defer allocator.free(host);
+            const table = try cb.fromFloat32Shape(host, &shapeI32(.{ 2 * t - 1, self.dim }));
+            defer cb.free(table);
+            return .{ .tensor = try w.linear(table, 2 * t - 1, self.dim, self.dim, false, layer, .position), .owned = true };
+        }
         if (self.cache) |cache| if (try cache.rows(cb, layer, t, self.dim)) |cached| return cached;
         try self.ensureTable(cb, allocator);
         const frames = if (self.cache) |cache| cache.frames else self.t;
