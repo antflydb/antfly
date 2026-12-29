@@ -4848,7 +4848,9 @@ fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSou
             const participant = &participants.items[index];
             if (participant.group_id == owned_group and participant.route_fence == null) {
                 if (generation) |selected| {
-                    const fence = try table_catalog.generationDecisionRoute(selected, table.table_name, participant.group_id, budget);
+                    // BEGIN may be forwarded before the captured worker submits
+                    // PREPARE. The decision protocol only authorizes RESOLVE.
+                    const fence = try table_catalog.generationGroupRoute(selected, table.table_name, participant.group_id, budget);
                     if (fence.topology_epoch != topology_epoch) return error.TopologyChanged;
                     participant.route_fence = fence;
                 } else {
@@ -9198,6 +9200,11 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.reject_origin) return error.SourceTransactionIdentityConflict;
                     if (self.labelled_begin_failure) |err| return err;
+                    if (req.route_fence) |fence| {
+                        try std.testing.expectEqual(metadata_api.catalog_route_fence_protocol_current, fence.protocol);
+                        try std.testing.expectEqual(group_id, fence.route.group_id);
+                        try std.testing.expectEqual(req.topology_epoch, fence.topology_epoch);
+                    }
                     try std.testing.expectEqual(@as(usize, if (self.includes_audit) 3 else 2), req.participants.len);
                     if (self.includes_audit) {
                         try std.testing.expectEqualStrings("table2:00000004:docs:7002", req.participants[0]);
@@ -9573,6 +9580,7 @@ fn consumerTests() type {
                         const self: *@This() = @ptrCast(@alignCast(raw));
                         self.calls += 1;
                         try std.testing.expectEqual(@as(u64, 7001), group);
+                        try std.testing.expectEqual(metadata_api.catalog_route_fence_protocol_current, authority.catalog.protocol);
                         try std.testing.expectEqual(@as(u64, 7), authority.catalog.table_id);
                         if (self.compare) {
                             try std.testing.expectEqual(@as(usize, 0), batch.writes.len);

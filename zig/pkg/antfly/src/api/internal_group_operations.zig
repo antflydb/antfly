@@ -2502,6 +2502,35 @@ fn consumerTests() type {
             authenticated.catalog_route_fence_json = request.catalog_route_fence_json;
             _ = try operations.routedBatch(std.testing.allocator, authenticated, 17, "documents", dag_resolution, forwarding);
             try std.testing.expectEqual(prior_calls + 1, state.calls);
+
+            // An owned worker can forward BEGIN after losing leadership.
+            // A decision fence may only resolve the transaction.
+            const a = std.testing.allocator;
+            var parsed = try std.json.parseFromSlice(metadata_api.CatalogRouteFence, a, request.catalog_route_fence_json, .{});
+            defer parsed.deinit();
+            parsed.value.protocol = metadata_api.CatalogRouteFence.decision_protocol;
+            var decision = request;
+            decision.catalog_route_fence_json = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+            defer a.free(decision.catalog_route_fence_json);
+            const before = state.calls;
+            for ([_]db_mod.types.BatchRequest{
+                .{ .transaction = .{ .begin = .{
+                    .txn_id = txn_id,
+                    .ordinary_producer = true,
+                    .begin_timestamp = 10,
+                    .created_at_ns = 11,
+                    .topology_epoch = 4,
+                    .participants = &transaction_participants,
+                } } },
+                .{ .transaction = .{ .prepare = .{ .txn_id = txn_id, .topology_epoch = 4, .ordinary_producer = true } } },
+            }) |phase| {
+                try std.testing.expectError(error.InvalidArgument, operations.routedBatch(a, decision, 17, "documents", phase, forwarding));
+                _ = try operations.routedBatch(a, request, 17, "documents", phase, forwarding);
+            }
+            _ = try operations.routedBatch(a, decision, 17, "documents", .{
+                .transaction = .{ .resolve = .{ .txn_id = txn_id, .status = .aborted, .commit_version = 12 } },
+            }, forwarding);
+            try std.testing.expectEqual(before + 3, state.calls);
         }
 
         test "typed internal query workers preserve identity generation validation" {

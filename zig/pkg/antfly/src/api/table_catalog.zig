@@ -1947,11 +1947,16 @@ pub fn decisionCatalog(catalog: CatalogSource) CatalogSource {
     return catalog;
 }
 
-pub fn generationDecisionRoute(generation: *RoutingGeneration, table_name: []const u8, group_id: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
+pub fn generationGroupRoute(generation: *RoutingGeneration, table_name: []const u8, group_id: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
     const session = &generation.indexed;
     const view = try session.tableRoutingView(table_name, budget);
-    var fence = (try session.groupFence(group_id)) orelse return error.TopologyChanged;
+    const fence = (try session.groupFence(group_id)) orelse return error.TopologyChanged;
     if (fence.table_id != view.table_id) return error.TopologyChanged;
+    return fence;
+}
+
+pub fn generationDecisionRoute(generation: *RoutingGeneration, table_name: []const u8, group_id: u64, budget: RoutingBudget) !metadata_api.CatalogRouteFence {
+    var fence = try generationGroupRoute(generation, table_name, group_id, budget);
     fence.protocol = metadata_api.CatalogRouteFence.decision_protocol;
     return fence;
 }
