@@ -1441,3 +1441,23 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
     };
     return &result;
 }
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+/// FP32 parity against the pinned captures: CUDA sessions opened while this
+/// is held take neither the F16 tensor-core boundary attention nor the TF32
+/// projections that F32 boundary models default to (each moves confidences by
+/// up to about 1e-3, beyond the captures' 5e-4 tolerance).
+pub const ExactF32Cuda = struct {
+    const names = [_][*:0]const u8{ "ANTFLY_INFERENCE_CUDA_GLINER_TENSOR_CORE_BOUNDARY_ATTENTION", "ANTFLY_INFERENCE_CUDA_GLINER_TF32" };
+
+    pub fn enter() !ExactF32Cuda {
+        for (names) |name| if (setenv(name, "0", 1) != 0) return error.EnvironmentUpdateFailed;
+        return .{};
+    }
+
+    pub fn exit(_: ExactF32Cuda) void {
+        for (names) |name| _ = unsetenv(name);
+    }
+};

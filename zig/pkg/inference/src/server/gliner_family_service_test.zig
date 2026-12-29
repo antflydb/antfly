@@ -577,6 +577,8 @@ fn sampleDecisionHttp(a: Allocator, node: *Node, directory: []const u8, backend:
 
 fn familyExtractionServiceParity(comptime backend: BackendType) !void {
     try requireAvailable(backend);
+    const exact: ?shared.ExactF32Cuda = if (backend == .cuda) try shared.ExactF32Cuda.enter() else null;
+    defer if (exact) |guard| guard.exit();
     const a = std.testing.allocator;
     var perf_config = try performanceConfig(a);
     defer if (perf_config) |*config| config.deinit();

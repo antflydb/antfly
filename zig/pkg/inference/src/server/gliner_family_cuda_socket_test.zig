@@ -249,6 +249,8 @@ fn typedDecisions(comptime production: bool, environment: [*:0]const u8) !void {
 }
 
 fn extractionSockets(directory: []const u8, schema_json: []const u8, text: []const u8, expected_sample: @import("../pipelines/gliner_boundary_pipeline.zig").ExpectedSample) !void {
+    const exact = try @import("gliner_boundary_service_test.zig").ExactF32Cuda.enter();
+    defer exact.exit();
     const a = std.testing.allocator;
     const GiB = 1024 * 1024 * 1024;
     var node = try Node.init(a, .{
@@ -542,6 +544,8 @@ fn distinctInputBatches(environment: [*:0]const u8, comptime role: enum { base, 
     if (!build_options.enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     const source = platform.env.getenv(environment) orelse return error.SkipZigTest;
+    const exact: ?@import("gliner_boundary_service_test.zig").ExactF32Cuda = if (role != .decide) try @import("gliner_boundary_service_test.zig").ExactF32Cuda.enter() else null;
+    defer if (exact) |guard| guard.exit();
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
     const published: ?[]u8 = if (role == .decide) try @import("../models/gliner_decide_qualification_fixture.zig").prepare(a, &temporary, source) else null;
