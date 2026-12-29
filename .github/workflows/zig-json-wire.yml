@@ -49,7 +49,8 @@ jobs:
           echo "$zig_path/bin" >> "$GITHUB_PATH"
       - name: Measure isolated JSON units
         env:
-          BASE: ${{ github.event.pull_request.base.sha || inputs.baseline }}
+          # Match the actual merge checkout even if main moved after the event.
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || inputs.baseline }}
         run: |
           flags=()
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then flags+=(--quick); fi
