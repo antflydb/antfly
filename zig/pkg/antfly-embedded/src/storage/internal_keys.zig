@@ -164,6 +164,7 @@ pub const GlobalReplayKind = enum(u8) {
     table_storage = 0x40,
     shared_pdf_consumer = 0x42,
     shared_pdf_attempt = 0x43,
+    ocr_recovery = 0x5e,
     promoted_keys_state = 0x44,
     graph_expiration = 0x54,
     outcome_receipt = 0x55,

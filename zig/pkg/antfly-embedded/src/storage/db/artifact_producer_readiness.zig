@@ -869,7 +869,7 @@ pub const LocalCoverage = struct {
                 try result.add(plan, entry.config, source, 1);
             } else {
                 // Legacy default full-text indexes have only an aggregate.
-                for (manager.enrichments.items) |producer| if (producer.full_text_index)
+                for (manager.enrichments.items) |*producer| if (try producer.declaresDefaultText(manager.alloc))
                     try result.add(plan, entry.config, producer.name, 0);
             }
         }

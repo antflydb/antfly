@@ -30,6 +30,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -158,19 +159,79 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 
 // A private work list is advisory. It is never a qualification receipt.
 type literalIssue struct {
-	SolidPanel   bool   `json:"solid_panel,omitempty"`
-	V1Labels     string `json:"v1_contact_labels,omitempty"`
-	V2Labels     string `json:"v2_contact_labels,omitempty"`
-	Interruption string `json:"recovery_interruption,omitempty"`
-	ID           string `json:"id"`
-	Page         int    `json:"original_page,omitempty"`
-	Generation   uint64 `json:"generation,omitempty"`
-	Reason       string `json:"reason"`
+	VerificationOnly bool   `json:"verification_only,omitempty"`
+	V1Issue          string `json:"v1_issue,omitempty"`
+	SolidPanel       bool   `json:"solid_panel,omitempty"`
+	V1Labels         string `json:"v1_contact_labels,omitempty"`
+	V2Labels         string `json:"v2_contact_labels,omitempty"`
+	Interruption     string `json:"recovery_interruption,omitempty"`
+	ID               string `json:"id"`
+	Page             int    `json:"original_page,omitempty"`
+	Generation       uint64 `json:"generation,omitempty"`
+	Reason           string `json:"reason"`
+}
+
+// Count original pages within a sealed source window, never reason
+// strings. A failed page can also disagree with both frozen transcripts.
+// No corpus-wide map or transcript retention is needed.
+type reviewQueueCounts struct {
+	NewFailures int `json:"new_ocr_failures"`
+	Evidence    int `json:"v1_evidence_issues"`
+	Affected    int `json:"v1_affected_pages"`
+	Pages       int `json:"pages"`
+	Failed      int `json:"failed_ocr_pages"`
+	Blocked     int `json:"waiting_for_sibling_repair_pages"`
+}
+
+func (c *reviewQueueCounts) addWindow(window []literalIssue) {
+	if len(window) == 0 {
+		return
+	}
+	type flags struct{ failed, fresh, evidence, verificationOnly bool }
+	pages := make(map[int]flags, len(window))
+	for _, issue := range window {
+		if issue.Page > 0 {
+			p := pages[issue.Page]
+			p.failed = p.failed || issue.Reason == "failed_ocr"
+			p.verificationOnly = p.verificationOnly || issue.VerificationOnly
+			switch issue.V1Issue {
+			case "new_ocr_failure":
+				p.fresh = true
+			case "literal_regression", "literal_comparison_unsupported":
+				p.evidence = true
+			}
+			pages[issue.Page] = p
+		}
+	}
+	failures, waiting := 0, 0
+	for _, p := range pages {
+		if p.fresh {
+			c.NewFailures++
+		}
+		if p.evidence {
+			c.Evidence++
+		}
+		if p.evidence || p.fresh {
+			c.Affected++
+		}
+		if p.failed {
+			failures++
+		} else if !p.verificationOnly {
+			waiting++
+		}
+	}
+	c.Pages += len(pages)
+	c.Failed += failures
+	if failures != 0 {
+		c.Blocked += waiting
+	}
 }
 
 type extractionQualification struct {
+	queueCounts         reviewQueueCounts
 	Unverified          int                `json:"unverified_records,omitempty"`
 	RedactedPages       int                `json:"reviewer_redacted_pages,omitempty"`
+	ConfirmedPages      int                `json:"reviewer_confirmed_pages,omitempty"`
 	ObscuredPages       int                `json:"reviewer_obscured_pages,omitempty"`
 	RepairedFailures    int                `json:"reviewer_transcribed_failures,omitempty"`
 	SolidPanelFailures  int                `json:"failed_solid_panel_candidates,omitempty"`
@@ -179,6 +240,7 @@ type extractionQualification struct {
 	Baseline            string             `json:"baseline_units,omitempty"`
 	SecondaryCompared   int                `json:"v2_compared_pages,omitempty"`
 	Compared            int                `json:"compared_pages,omitempty"`
+	AdvisoryPages       int                `json:"advisory_literal_pages,omitempty"`
 	VerifiedPages       int                `json:"verified_literal_pages,omitempty"`
 	BaselineFailures    int                `json:"baseline_failed_pages,omitempty"`
 	RetainedFailures    int                `json:"still_failed_pages,omitempty"`
@@ -260,7 +322,7 @@ func qualifyCmd(args []string) error {
 	q, err := scanPublication(ctx, &http.Client{Timeout: time.Minute}, strings.TrimRight(*endpoint, "/")+"/tables/"+url.PathEscape(*table), *state, *concurrency, pipeline, issues == nil, false, baseline.units, issues)
 	if issues != nil {
 		if err == nil {
-			end := map[string]any{"end": true, "publication_sha256": q.PublicationSHA256, "issues": q.ReviewIssues, "candidate": pipeline.units, "baseline": q.Baseline}
+			end := map[string]any{"end": true, "publication_sha256": q.PublicationSHA256, "issues": q.ReviewIssues, "candidate": pipeline.units, "baseline": q.Baseline, "review": q.queueCounts, "unverified_records": q.Unverified}
 			if pipeline.units == correctedUnits {
 				end["secondary_baseline"] = secondaryUnits
 			}
@@ -273,7 +335,7 @@ func qualifyCmd(args []string) error {
 			return err
 		}
 		if q.ReviewIssues != 0 {
-			return fmt.Errorf("%d unresolved issues, see %s", q.ReviewIssues, *queue)
+			return fmt.Errorf("%d unresolved issues across %d pages and %d unverified records, see %s", q.ReviewIssues, q.queueCounts.Pages, q.Unverified, *queue)
 		}
 		return nil
 	}
@@ -307,6 +369,9 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 	if pipeline.units == correctedUnits {
 		if baseline != "" && baseline != corpusUnits && baseline != secondaryUnits {
 			return q, fmt.Errorf("v3_preserved compares v1 and v2")
+		}
+		if available && baseline == secondaryUnits {
+			return q, errors.New("available v3_preserved coverage requires v1 as the serving baseline")
 		}
 		baseline = corpusUnits
 	}
@@ -361,6 +426,14 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 			}
 		}
 	}
+	var heads *reviewHeads
+	if available && pipeline.units == correctedUnits {
+		var err error
+		heads, err = scanReviewHeads(ctx, client, tableURL, true)
+		if err != nil {
+			return q, err
+		}
+	}
 	file, err := os.Open(filepath.Join(state, "published.ndjson"))
 	if err != nil {
 		return q, err
@@ -396,7 +469,7 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 			if queue != nil {
 				issues = &window
 			}
-			result, err := scanRecord(workerCtx, client, tableURL, record, profile, pipeline.units, available, baseline, issues)
+			result, err := scanRecordWithHeads(workerCtx, client, tableURL, record, profile, pipeline.units, available, baseline, issues, heads)
 			counts.Lock()
 			if queue != nil {
 				if err != nil {
@@ -407,6 +480,7 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 					q.Unverified++
 					err = nil
 				}
+				q.queueCounts.addWindow(window)
 				for _, issue := range window {
 					if e := queue.Encode(issue); e != nil {
 						counts.Unlock()
@@ -418,8 +492,10 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 			q.Compared += result.Compared
 			q.SecondaryCompared += result.SecondaryCompared
 			q.VerifiedPages += result.VerifiedPages
+			q.AdvisoryPages += result.AdvisoryPages
 			q.RedactedPages += result.RedactedPages
 			q.ObscuredPages += result.ObscuredPages
+			q.ConfirmedPages += result.ConfirmedPages
 			q.RepairedFailures += result.RepairedFailures
 			q.SolidPanelFailures += result.SolidPanelFailures
 			q.PendingVerification += result.PendingVerification
@@ -468,6 +544,9 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 	if q.Records == 0 && q.ReviewIssues == 0 {
 		return q, fmt.Errorf("empty extraction inventory")
 	}
+	if err := heads.recheck(ctx, client, tableURL); err != nil {
+		return q, err
+	}
 	q.Complete = queue == nil && q.IncompleteUnits == 0
 	return q, nil
 }
@@ -481,6 +560,10 @@ func inspectRecord(ctx context.Context, client *http.Client, tableURL string, re
 }
 
 func scanRecord(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string, available bool, baseline string, issues *[]literalIssue) (q extractionQualification, resultErr error) {
+	return scanRecordWithHeads(ctx, client, tableURL, record, profile, unitsArtifact, available, baseline, issues, nil)
+}
+
+func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string, available bool, baseline string, issues *[]literalIssue, heads *reviewHeads) (q extractionQualification, resultErr error) {
 	source, _ := record.Document["url"].(string)
 	version, _ := record.Document["version"].(string)
 	uri, parseErr := url.Parse(source)
@@ -508,6 +591,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		return q, fmt.Errorf("%s: invalid PDF page inventory", record.ID)
 	}
 	sourceURL := tableURL + "/documents/" + url.PathEscape(record.ID) + "?fields=url,version"
+	availableV1 := available && unitsArtifact == correctedUnits && (baseline == "" || baseline == corpusUnits) && issues == nil
 	validWindow := func(doc map[string]any) bool {
 		if unitsArtifact != correctedUnits {
 			return true
@@ -515,10 +599,24 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		m, _ := doc["metadata"].(map[string]any)
 		a, _ := corpusMetadataNumber(m["page_start"])
 		b, _ := corpusMetadataNumber(m["page_end"])
+		if availableV1 {
+			// The sparse journal path can skip the point read that checks
+			// reviewSource.window. Keep the same source guards on both reads.
+			total, ok := corpusMetadataNumber(m["original_pages"])
+			if !ok || total != float64(int(total)) || last > total || last-first >= 100 || doc["mime_type"] != "application/pdf" || !reviewVersion.MatchString(version) {
+				return false
+			}
+			if expected, ok := corpusMetadataNumber(meta["original_pages"]); ok && expected != total {
+				return false
+			}
+		}
 		return a == first && b == last
 	}
 	if unitsArtifact == correctedUnits {
 		sourceURL += ",metadata.page_start,metadata.page_end"
+	}
+	if availableV1 {
+		sourceURL += ",mime_type,metadata.original_pages,ocr_reviews.v" + reviewHash([]byte(version))
 	}
 	current, err := qualificationGet(ctx, client, sourceURL)
 	if err != nil {
@@ -637,26 +735,29 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	}
 	var visit literalVisitor
 	var comparisons comparisonSet
-	var panelFailures, pendingVerification int
+	var panelFailures, pendingVerification, firstIssue int
+	if diagnostic {
+		firstIssue = len(*issues)
+	}
 	if baseline != "" || unitsArtifact == correctedUnits {
 		var report *failureReport
 		if diagnostic {
-			report = &failureReport{pages: failedPages, add: func(n int, reason string, solidPanel bool) {
+			report = &failureReport{pages: failedPages, add: func(n int, reason string, solidPanel bool, primaryIssue string) {
 				if solidPanel {
 					panelFailures++
 				}
-				*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason, SolidPanel: solidPanel})
+				*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason, SolidPanel: solidPanel, V1Issue: primaryIssue})
 			}}
 		}
-		comparisons, err = loadComparisons(ctx, ctx, client, tableURL, record, profile, baseline, raw, report)
+		comparisons, err = loadComparisons(ctx, ctx, client, tableURL, record, profile, baseline, raw, report, availableV1)
 		if err != nil {
 			return q, err
 		}
 		reference := comparisons.primary
 		if comparisons.secondary == nil {
-			visit = func(n int, text string, _ bool) error { return reference.compare(n, text) }
+			visit = func(n int, text string, _ literalOrigin) error { return reference.compare(n, text) }
 			if issues != nil {
-				visit = func(n int, text string, _ bool) error {
+				visit = func(n int, text string, _ literalOrigin) error {
 					if err := reference.compare(n, text); err != nil {
 						*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: comparisonReason(err)})
 					}
@@ -667,7 +768,13 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		q.BaselineFailures = reference.failures
 		q.RetainedFailures = len(failedPages)
 	}
-	var receipts verificationChecks
+	receipts := verificationChecks{heads: heads, availableV1: availableV1}
+	if availableV1 {
+		receipts.fragments, err = reviewProjections(doc, version, int(first), int(last))
+		if err != nil {
+			return q, err
+		}
+	}
 	var review literalReview
 	if profile.Evidence == pdfPageEvidence && reviewPipeline(strings.TrimPrefix(unitsArtifact, "document_units_")) && strings.HasPrefix(unitsArtifact, "document_units_") {
 		review = func(n int, text, reason string, proof reviewProof) error {
@@ -681,6 +788,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 				pendingVerification++
 				issue := literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason}
 				if proof.Change != "" {
+					issue.V1Issue = proof.primaryIssue
 					issue.V1Labels = comparisons.primary.contactHint(n, text)
 					issue.V2Labels = comparisons.secondary.contactHint(n, text)
 					if reason != proof.Change {
@@ -702,6 +810,13 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	if comparisons.primary != nil {
 		if err := comparisons.verify(ctx, client); err != nil {
 			return q, err
+		}
+		// Mark only after every failed page and both references were checked.
+		if diagnostic && comparisons.report.canVerifySibling {
+			for i := firstIssue; i < len(*issues); i++ {
+				issue := &(*issues)[i]
+				issue.VerificationOnly = !comparisons.report.includes(issue.Page - int(first) + 1)
+			}
 		}
 		q.Compared = *artifact.Units
 		if comparisons.secondary != nil {
@@ -763,11 +878,19 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		q.AudioRecords = 1
 		q.TranscriptSegments = segments
 	}
+	if availableV1 {
+		final, err := reviewProjections(finalDoc, version, int(first), int(last))
+		if err != nil || !reflect.DeepEqual(receipts.fragments, final) {
+			return q, fmt.Errorf("%s: published review changed during qualification", record.ID)
+		}
+	}
 	if err := receipts.recheck(ctx, client); err != nil {
 		return q, err
 	}
 	q.VerifiedPages = receipts.pages
+	q.AdvisoryPages = receipts.advisory
 	q.PendingVerification, q.SolidPanelFailures = pendingVerification, panelFailures
+	q.ConfirmedPages = receipts.confirmed
 	q.RedactedPages, q.ObscuredPages, q.RepairedFailures = receipts.redacted, receipts.obscured, receipts.corrected
 	q.Records++
 	q.Units = *artifact.Units

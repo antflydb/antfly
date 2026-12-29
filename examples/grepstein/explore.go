@@ -125,7 +125,7 @@ func (c explorerCollection) handler(client *http.Client, bucket string, storageC
 			writeExplorerSearchError(w, mode, err)
 			return
 		}
-		raw, err := corpusRequestWithContext(r.Context(), client, "POST", tableURL+"/query", payload)
+		raw, err := explorerSearch(r.Context(), client, tableURL, payload)
 		if err != nil {
 			writeExplorerSearchError(w, mode, err)
 			return

@@ -2533,6 +2533,7 @@ pub const Client = struct {
             fn run(source: Request.BodyStream, target: @TypeOf(output), connection: @TypeOf(transport), failure: *?anyerror) Io.Cancelable!void {
                 send(source, target, connection) catch |err| {
                     failure.* = err;
+                    if (source.on_abort) |notify| notify(source.context, err);
                     if (comptime @TypeOf(connection) == *TlsSession) {
                         if (connection.socket) |socket| socket.abortRequest();
                     } else connection.abortRequest();
@@ -7055,8 +7056,14 @@ test "requestToWriter duplex upload observes response chunks before upload EOF a
         opening: Io.Event = .unset,
         partial: Io.Event = .unset,
         reads: usize = 0,
+        aborted: ?anyerror = null,
         bytes: [64]u8 = undefined,
         len: usize = 0,
+
+        fn onAbort(raw: *anyopaque, err: anyerror) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.aborted = err;
+        }
         fn read(raw: *anyopaque, dest: []u8) !usize {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (self.reads == 0) {
@@ -7124,12 +7131,15 @@ test "requestToWriter duplex upload observes response chunks before upload EOF a
         var state: State = .{ .io = io };
         var client = Client.initWithConfig(a, io, .{ .keep_alive = false });
         defer client.deinit();
-        var response = try client.requestToWriter(.POST, server.baseUrl(), .{ .body_stream = .{ .context = &state, .read = State.read }, .timeout_ms = 3000 }, &state, null, null);
+        var response = try client.requestToWriter(.POST, server.baseUrl(), .{ .body_stream = .{ .context = &state, .read = State.read, .on_abort = State.onAbort }, .timeout_ms = 3000 }, &state, null, null);
         defer response.deinit();
         try group.await(io);
         if (failure) |err| return err;
         try std.testing.expectEqual(@as(u16, if (reject) 409 else 200), response.status.code);
-        if (!reject) {
+        if (reject) {
+            try std.testing.expect(state.aborted != null and state.aborted.? == error.Canceled);
+        } else {
+            try std.testing.expect(state.aborted == null);
             try std.testing.expectEqualStrings("openingpartialdone", state.bytes[0..state.len]);
             try std.testing.expectEqual(@as(usize, 2), state.reads);
         }

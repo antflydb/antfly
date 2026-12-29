@@ -881,6 +881,7 @@ pub const Status = enum(u32) {
     commit_requirement_too_large = 921,
     commit_requirement_failed = 922,
     replay_document_not_visible = 923,
+    unsupported_hierarchy_grouping = 1146,
     lite_retirement_backlog_exceeded = 1156,
     invalid_manifest = 1157,
     read_request_timeout = 1158,

@@ -969,14 +969,7 @@ fn reprocessArtifactPages(
         shard_cursors.deinit(alloc);
     }
 
-    const group_ids = if (req.shard_cursors.len > 0) blk: {
-        const ids = try alloc.alloc(u64, req.shard_cursors.len);
-        errdefer alloc.free(ids);
-        for (req.shard_cursors, ids) |cursor, *id| id.* = cursor.group_id orelse return error.InvalidArgument;
-        break :blk ids;
-    } else blk: {
-        break :blk resolveArtifactGroups(alloc, self.catalog, table_name, req) catch |err| return artifactReplayAdmissionError(err);
-    };
+    const group_ids = resolveArtifactGroups(alloc, self.catalog, table_name, req) catch |err| return artifactReplayAdmissionError(err);
     defer alloc.free(group_ids);
     if (group_ids.len == 0) return null;
 
@@ -1014,9 +1007,32 @@ fn reprocessArtifactPages(
 // Catalog spans have an exclusive end. Artifact scans include their
 // upper bound, including when it is the first key of the next shard.
 fn resolveArtifactGroups(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, table_name: []const u8, req: db_mod.types.DocumentArtifactTableReprocessRequest) ![]u64 {
+    const resumed = req.shard_cursors.len != 0;
+    const ids = if (resumed) try alloc.alloc(u64, req.shard_cursors.len) else null;
+    errdefer if (ids) |values| alloc.free(values);
+    if (ids) |values| {
+        for (req.shard_cursors, values) |cursor, *id| id.* = cursor.group_id orelse return error.InvalidArgument;
+        if (req.owner_table_id == null) return values;
+    }
     const end = if (req.to_key.len == 0) "" else try std.mem.concat(alloc, u8, &.{ req.to_key, "\x00" });
     defer if (end.len != 0) alloc.free(end);
-    return resolveCatalogGroupsEventually(alloc, catalog, table_name, req.from_key, end, 5 * std.time.ns_per_s, 10);
+    // Bind the owner and the selected groups to the same routing snapshot
+    // before admitting any page, including a resume with explicit cursors.
+    const deadline = catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
+    const budget = catalog.budget(deadline);
+    var route = (try resolveCatalogRouteEventuallyUntil(alloc, catalog, table_name, req.from_key, end, deadline, 10)) orelse {
+        if (req.owner_table_id != null) return error.NotFound;
+        try budget.checkpoint();
+        return alloc.alloc(u64, 0);
+    };
+    defer route.deinit(alloc);
+    if (req.owner_table_id) |owner| if (route.table_id != owner) return error.NotFound;
+    if (ids) |values| {
+        const selected = try route.selectGroupsUntil(alloc, values, budget);
+        alloc.free(selected);
+        return values;
+    }
+    return route.groupIdsAllocUntil(alloc, budget);
 }
 
 fn documentArtifactReprocessRequestForCursor(
@@ -41155,8 +41171,23 @@ fn implementationTests() type {
             const groups = try resolveArtifactGroups(a, catalog.fencedIface(), "docs", target);
             defer a.free(groups);
             try std.testing.expectEqualSlices(u64, &.{7002}, groups);
+            var job = target;
+            job.owner_table_id = 8;
+            try std.testing.expectError(error.NotFound, resolveArtifactGroups(a, catalog.fencedIface(), "docs", job));
+            job.shard_cursors = &.{.{ .group_id = 7002, .next_key = "doc:m" }};
+            try std.testing.expectError(error.NotFound, resolveArtifactGroups(a, catalog.fencedIface(), "docs", job));
+            job.owner_table_id = 7;
+            const resumed = try resolveArtifactGroups(a, catalog.fencedIface(), "docs", job);
+            defer a.free(resumed);
+            try std.testing.expectEqualSlices(u64, groups, resumed);
+            job.shard_cursors = &.{.{ .group_id = 7001, .next_key = "doc:m" }};
+            try std.testing.expectError(error.TopologyChanged, resolveArtifactGroups(a, catalog.fencedIface(), "docs", job));
+            job.shard_cursors = &.{};
             const raw_target = try encodeStorageKernelArtifactRangeRequest(a, "document_units_v1", target);
             defer a.free(raw_target);
+            const wire_job = try encodeStorageKernelArtifactRangeRequest(a, "document_units_v1", job);
+            defer a.free(wire_job);
+            try std.testing.expectEqualStrings(raw_target, wire_job);
             var parsed_target = try std.json.parseFromSlice(StorageKernelArtifactRangeRequest, a, raw_target, .{});
             defer parsed_target.deinit();
             try std.testing.expect(parsed_target.value.request.exact);

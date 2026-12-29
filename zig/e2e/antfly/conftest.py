@@ -1817,6 +1817,7 @@ class PdfOcrE2EServer:
         self.generator_text = "FOOTER"
         self.generator_finish_reason = "stop"
         self.whole_page_text: str | None = None
+        self.alternate_text: str | None = None
         self.reported_reader_model: str | None = None
         self.recovery_crop_text: str | None = None
         self.truncating_widths: set[int] = set()
@@ -2032,6 +2033,11 @@ class PdfOcrE2EServer:
                         ):
                             status = "truncated"
                             text = "partial"
+                        elif (
+                            outer.alternate_text is not None
+                            and payload.get("model") == outer.recovery_model
+                        ):
+                            text = outer.alternate_text
                         elif outer.whole_page_text is not None:
                             text = outer.whole_page_text
                         elif page_number == 0:

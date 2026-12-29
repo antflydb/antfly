@@ -9549,6 +9549,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var result = try table_reads.parseStorageKernelSearchResult(alloc, response.bytes());
         errdefer result.deinit();
         try table_reads.restoreDocumentAuthority(alloc, alloc, group_id, req.document_authority_mode, &result);
+        db_types.ProjectedAncestors.markWorkerOutput(req, result.hits);
         result.identity_read_generation = response.identityReadGeneration();
         if (req.identity_read_generation) |expected| {
             if (result.identity_read_generation != expected)
