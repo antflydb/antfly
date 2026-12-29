@@ -594,7 +594,7 @@ def _replica_root(path, fmt):
     return None
 
 
-def scope_claims(base, items, roots):
+def scope_claims(base, items, roots, *, members=None):
     """Bind managed receipts to the same stopped root across fleet replay."""
     roots = set(roots)
     claims, missing = {}, set()
@@ -613,6 +613,8 @@ def scope_claims(base, items, roots):
         base_root = _replica_root(path, fmt)
         if base_root is None:
             continue
+        if members is not None:
+            members[item["ref"]] = path, base_root, fmt, item["sha256"]
         covered = False
         for root in (base_root, *base_root.parents):
             if root in roots:
@@ -640,10 +642,24 @@ def record_coverage(base, items, rows):
 
 
 def require_coverage(base, items, rows):
+    """Validate local references and bind the physical members for fleet replay."""
     indexed = {Path(row["path"]): row for row in rows}
-    claims, missing = scope_claims(base, items, indexed)
+    members = {}
+    claims, missing = scope_claims(base, items, indexed, members=members)
     if missing or any(
         row.get("managed_generation_refs", []) != claims.get(root, [])
         for root, row in indexed.items()
     ):
         raise ManagedCoverageError("incomplete_managed_generation_coverage")
+
+    # A rewrap can replace a capture or selector without changing a single
+    # directory.key. References are local to each inventory, so compare paths
+    # and authenticated bytes, including complete walks with no managed members.
+    bindings = [
+        (("managed_member", path), (owner, fmt, digest))
+        for path, owner, fmt, digest in members.values()
+    ]
+    for root in indexed:
+        paths = frozenset(members[ref][0] for ref in claims.get(root, ()))
+        bindings.append((("managed_walk", root), paths))
+    return bindings

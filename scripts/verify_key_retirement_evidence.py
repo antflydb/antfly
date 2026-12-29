@@ -1151,10 +1151,16 @@ def inventory_walk_conflicts(bindings, conflicts):
     for key, digest in bindings.items():
         if not isinstance(key, tuple):
             continue
-        if key[0] == "directory_mount":
+        if key[0] in ("directory_mount", "managed_member"):
             path = key[1]
-            for parent in path.parents:
-                walk = ("directory_walk", parent)
+            family, roots = "directory_walk", path.parents
+            if key[0] == "managed_member":
+                # Only a walk at or above the replica root owns the full
+                # generation set. A narrower journal audit cannot claim it.
+                owner = digest[0]
+                family, roots = "managed_walk", (owner, *owner.parents)
+            for parent in roots:
+                walk = (family, parent)
                 if walk in bindings and path not in bindings[walk]:
                     yield walk
                     yield key
@@ -1183,6 +1189,7 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
                 conflicts.add(digest)
                 if isinstance(digest, tuple) and digest[0] in (
                     "directory_walk",
+                    "managed_walk",
                     "repository_walk",
                 ):
                     # Independent pins must appear in every complete walk,
@@ -2036,7 +2043,9 @@ def match_local_inventory(
     if inventory_dir is not None:
         coverage_rows = report.get("directory_envelope_coverage", [])
         roots = [Path(row["path"]) for row in coverage_rows]
-        managed_generations.require_coverage(inventory_dir, expected, coverage_rows)
+        bindings.extend(
+            managed_generations.require_coverage(inventory_dir, expected, coverage_rows)
+        )
         require_secondary_roots(expected, inventory_dir, roots)
         if require_voter_controls:
             require_voter_roots(expected, inventory_dir, roots)

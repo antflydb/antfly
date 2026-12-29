@@ -3404,6 +3404,124 @@ def test_fleet_compares_directory_walks_without_mount_access(
         ]
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "same",
+        "rewrapped",
+        "omitted",
+        "nested",
+        "nested_omitted",
+        "detached",
+        "retiring",
+    ],
+)
+def test_fleet_reconciles_retained_capture_walks(
+    voter_plan, rolling_plan, tmp_path, change
+):
+    plan, reports, document, reconcile = rolling_plan
+    # Two audits of the same stopped voter can name a copy differently.
+    report = _add_offline_scope(voter_plan, "offline/replica")
+    source = plan["scopes"][-1]
+    mirror = deepcopy(source)
+    mirror.update(id="mirror", inventory="mirror.inventory", report="mirror.json")
+    plan["scopes"].append(mirror)
+    reports["mirror"] = deepcopy(report)
+    original = json.loads((tmp_path / source["inventory"]).read_bytes())
+    for entry in (source, mirror):
+        name = entry["id"]
+        plan["voter_recovery"]["retained_directories"][name] = ["live-1"]
+        inventory = deepcopy(original)
+        report = reports[name]
+        walk = report["directory_envelope_coverage"][0]
+        root = (
+            "detached"
+            if change == "detached" and entry is mirror
+            else "offline/replica"
+        )
+        inventory["copies"][0]["path"] = f"{root}/directory.key"
+        walk_root = (
+            "offline" if change.startswith("nested") and entry is source else root
+        )
+        walk["path"] = str(tmp_path / walk_root)
+        entry["scope"]["directory_envelope_roots"] = [walk["path"]]
+        if entry is source or not change.endswith("omitted"):
+            ref = f"{name}-capture"
+            identity = dict(
+                ref=ref,
+                format="raft_rotation_capture",
+                group=1,
+                term=2,
+                index=3,
+                donor=4,
+                cohort="aa" * 32,
+                scope="bb" * 16,
+                sequence=9,
+            )
+            path = f"{root}/group-1/node-4/cohort-rotation-input/capture-9"
+            replaced = entry is mirror and change in ("rewrapped", "detached")
+            digest = ("ee" if replaced else "fa") * 32
+            inventory["copies"].append(dict(**identity, path=path, sha256=digest))
+            retiring = change == "retiring"
+            report["copies"].append(
+                dict(
+                    **identity,
+                    expected_sha256=digest,
+                    status="requires_key" if retiring else "verified_other_key",
+                    wrappers=[
+                        dict(
+                            role=role,
+                            wrapping_key_id="old"
+                            if retiring and role == "primary"
+                            else "current",
+                            cipher="aes256-gcm",
+                        )
+                        for role in retained_model.RAFT_WRAPPER_ROLES[
+                            identity["format"]
+                        ]
+                    ],
+                )
+            )
+            if retiring:
+                report["status"] = evidence.DEPENDENCY
+            walk["managed_generation_refs"] = [ref]
+        raw = json.dumps(inventory).encode()
+        (tmp_path / entry["inventory"]).write_bytes(raw)
+        entry["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+
+    # An inconsistent retained walk must stop the next voter and the
+    # independent final decision, even when every live reopen succeeded.
+    voters, final = document["voters"], document["final"]
+    document.update(voters=voters[:1], final={})
+    prior = tmp_path / "partial.json"
+    progress = reconcile(rotation_progress=True, checkpoint_out=prior)
+    document.update(voters=voters, final=final)
+    if change == "rewrapped" or change.endswith("omitted"):
+        assert progress["status"] == evidence.UNVERIFIED
+        assert not prior.exists()
+        result = reconcile(dependency_manifest=True)
+        assert result["status"] == evidence.UNVERIFIED
+        assert set(result["fleet"]["unverified_scopes"]) == {"offline", "mirror"}
+        assert "dependency_manifest" not in result
+        return
+
+    assert progress["status"] == evidence.PROGRESS
+    assert progress["retained_dependency"] is (change == "retiring")
+    if change == "retiring":
+        blockers = progress["retirement_blockers"]["keys"]["old"]
+        assert {row["scope_id"] for row in blockers} == {"offline", "mirror"}
+    checkpoint = tmp_path / "complete.json"
+    options = dict(rotation_progress=True, resume_from=prior, checkpoint_out=checkpoint)
+    completed = reconcile(**options)
+    assert completed["status"] == evidence.PROGRESS
+    assert completed["retirement_blockers"] == progress["retirement_blockers"]
+    assert reconcile(**options, retry_checkpoint=True) == completed
+    expected = evidence.DEPENDENCY if change == "retiring" else evidence.CLEAR
+    assert reconcile(resume_from=checkpoint)["status"] == expected
+
+
 @pytest.mark.parametrize("detached", [True, False])
 def test_fleet_reconciles_live_siblings_before_retained_classification(
     voter_plan, detached
