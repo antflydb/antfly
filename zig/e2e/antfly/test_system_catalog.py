@@ -2944,6 +2944,13 @@ def test_distributed_document_truncate(three_by_three_backup_cluster):
         )
         cluster.restart_cold_majority(metadata=True)
         cluster.restart_cold_majority(metadata=False)
+        # Recover the replacement with the original ingress and metadata
+        # voter offline. Then require the lagging voters to catch up too.
+        cluster.assert_processes_alive(offline_metadata=0, offline_data=(0,))
+        for origin in cluster.data_api_urls[1:]:
+            assert rows(origin) == [["a", "after"]]
+        cluster.restart_crashed_node(metadata=True, index=0)
+        cluster.restart_crashed_node(metadata=False, index=0)
         assert wait_until(replacement, timeout_s=60) == after, cluster.debug_logs()
         for origin in cluster.data_api_urls:
             assert rows(origin) == [["a", "after"]]
