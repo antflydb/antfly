@@ -7251,6 +7251,10 @@ pub const MetadataAdminVoprSource = struct {
         const group_id = target.cluster.metadata_group_id;
         const result = switch (input) {
             .setting_snapshot => |scope| try store.sqlSettingSnapshotJson(alloc, group_id, scope),
+            .shuffle_join_lease_read => |job| blk: {
+                if (job == 0) return error.InvalidRequest;
+                break :blk try std.json.Stringify.valueAlloc(alloc, try store.getShuffleJoinLease(group_id, job), .{});
+            },
             .policy_definition_read => |request| try store.policyDefinitionRead(alloc, group_id, request),
             .policy_snapshot => |request| try store.sqlPolicySnapshotJson(alloc, group_id, request.table_id, request.principal, request.database, request.roles),
             // Public lookups use this stamp for the row-policy proof.
@@ -7258,7 +7262,7 @@ pub const MetadataAdminVoprSource = struct {
                 if (!context.row_policy_install_authority or table_id == 0) return error.Forbidden;
                 break :blk try store.sqlPolicyPublicationStatusJson(alloc, group_id, table_id);
             },
-            .setting_mutate => return error.Forbidden,
+            .setting_mutate, .shuffle_join_lease_upsert, .shuffle_join_lease_remove => return error.Forbidden,
             // VOPR's public catalog façade does not own the private
             // publication/coordination protocols. Keep these explicit so a
             // newly added Call remains visible to exhaustive compilation.
