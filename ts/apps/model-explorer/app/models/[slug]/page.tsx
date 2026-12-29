@@ -23,7 +23,7 @@ function buildKernelCensus(): KernelCensus {
   return {
     total: kernels.inventory.length,
     byFamily,
-    routedSourceFiles: new Set(kernels.routes.map((r) => r.generatedFile).filter(Boolean)).size,
+    routedSourceFiles: kernels.routes.length,
   };
 }
 

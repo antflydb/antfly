@@ -19,6 +19,24 @@ const Region = @import("region.zig").Region;
 const schedules = @import("q4_q8_schedule.zig");
 pub const Entry = struct { family_region: []const u8, output: []const u8, bytes: usize, sha256: []const u8, owner: enum { tile_region, generated_file }, programs: []const @import("region.zig").ProgramUse = &.{}, algorithm_sharing: enum { unclassified, shared_phases, shared_body } = .unclassified };
 const Row = struct { schedule: schedules.Schedule, threads: usize, static_shared_bytes: usize, abi: []const u8 };
+/// One Metal small-batch quant route and its dispatch schedule (the
+/// model-explorer kernel catalog reads these).
+const MetalRoute = struct { format: []const u8, row_bucket: []const u8, epilogue: []const u8, threads_per_threadgroup: u16, cols_per_threadgroup: u8, rows_per_threadgroup: u8, reduction: []const u8 };
+const metal_routes = blk: {
+    const table = @import("antfly_tile").quant_kernel_schedule.metal_production_schedules;
+    var result: [table.len]MetalRoute = undefined;
+    for (table, &result) |entry, *route| route.* = .{
+        .format = @tagName(entry.format),
+        .row_bucket = @tagName(entry.row_bucket),
+        .epilogue = @tagName(entry.epilogue),
+        .threads_per_threadgroup = entry.schedule.threads_per_threadgroup,
+        .cols_per_threadgroup = entry.schedule.cols_per_threadgroup,
+        .rows_per_threadgroup = entry.schedule.rows_per_threadgroup,
+        .reduction = @tagName(entry.schedule.reduction),
+    };
+    const final = result;
+    break :blk final;
+};
 
 pub fn render(allocator: std.mem.Allocator, regions: []const Region, extra: []const Entry) ![]u8 {
     const entries = try allocator.alloc(Entry, regions.len + extra.len);
@@ -48,6 +66,7 @@ pub fn render(allocator: std.mem.Allocator, regions: []const Region, extra: []co
         .native_regions = entries,
         .standalone_cuda = @import("cuda_standalone.zig").profiles,
         .q4_q8_rows = rows,
+        .metal_routes = &metal_routes,
         .tile_source_inputs = @import("source_inputs.zig").paths,
     }, .{ .whitespace = .indent_2 });
 }
