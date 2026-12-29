@@ -42,6 +42,7 @@ const (
 type literalOrigin struct {
 	legacyMachine bool
 	legacyHybrid  bool
+	legacyLedger  bool
 	nativeText    bool
 }
 type literalVisitor func(page int, text string, origin literalOrigin) error
@@ -50,6 +51,7 @@ type literalBaseline struct {
 	machine      []bool
 	sheets       map[int]bool
 	hybrids      map[int]bool
+	ledgers      map[int]bool
 	native       []bool
 	newFailures  []int
 	snapshot     ocrSnapshot
@@ -125,11 +127,17 @@ func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, 
 		remaining -= len(text) + 18
 		ref.native = append(ref.native, origin.nativeText)
 		ref.machine = append(ref.machine, origin.legacyMachine)
-		if origin.legacyMachine && !origin.legacyHybrid && len(text) <= maxSheetBytes && strings.Contains(text, "<table>") && strings.Contains(text, "![image](image_") {
+		if origin.legacyMachine && len(text) <= maxSheetBytes && strings.Contains(text, "<table>") && strings.Contains(text, "![image](image_") {
 			if ref.sheets == nil {
 				ref.sheets = make(map[int]bool)
 			}
 			ref.sheets[n] = true
+		}
+		if origin.legacyLedger {
+			if ref.ledgers == nil {
+				ref.ledgers = make(map[int]bool)
+			}
+			ref.ledgers[n] = true
 		}
 		if origin.legacyHybrid && origin.legacyMachine {
 			if ref.hybrids == nil {

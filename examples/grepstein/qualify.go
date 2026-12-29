@@ -125,6 +125,8 @@ func (f ocrFailure) guidance() string {
 		advice = "Check reader execution time and page size before retrying"
 	case "OcrEvidenceRegression":
 		advice = "The previous publication was retained. Compare an isolated producer against the original before switching"
+	case "InvalidReadExecutionReport":
+		advice = "Check reader token usage and execution counts before retrying the affected page"
 	case "InvalidReadResultCount":
 		advice = "Invalid reader envelope. Verify one correctly identified result per image and retry the affected record"
 	case "InvalidVisualDescription":
@@ -195,6 +197,7 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 
 // A private work list is advisory. It is never a qualification receipt.
 type literalIssue struct {
+	Check            string `json:"check,omitempty"`
 	V1Text           string `json:"v1_text_change,omitempty"`
 	Recovery         string `json:"recovery_result,omitempty"`
 	Accepted         uint64 `json:"accepted_sequence,omitempty"`
@@ -906,6 +909,7 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 				issue := literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason}
 				if proof.Change != "" {
 					issue.V1Issue = proof.primaryIssue
+					issue.Check = proofHint(comparisons.primary.pages[n-1], text, "")
 					issue.V1Labels = comparisons.primary.contactHint(n, text)
 					issue.V2Labels = comparisons.secondary.contactHint(n, text)
 					if reason != proof.Change {

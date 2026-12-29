@@ -219,8 +219,8 @@ test("review controls bind a decision to its source and never send a reviewer id
     assert.ok(url.includes("page=6"));
     assert.equal(options.headers["X-Grepstein-Reviewer"], "secret");
     if (url.includes("&pipeline=v3_preserved") && (failed === "completed" || failed === "description")) return reply({version:"fixture:1",row_version:"49",
-      text:"Footer",comparison:{v1:"Prior",v2:"Prior",review_evidence:{draftable:failed === "completed",whole_page:true,width:120,height:30,
-        candidates:[{box:[0,0,120,30],text:"Sign on wall\nFooter"}]}},
+      text:"Footer",comparison:{v1:"Prior",v2:"Prior",review_evidence:{draftable:failed === "completed",draft:failed === "completed" ? "Sign on wall\nFooter" : undefined,whole_page:true,width:120,height:30,
+        candidates:[{box:[0,0,120,30],text:"Unprojected"}]}},
       verification:{generation:"7",reason:"footer_only",change:"literal_regression"},decision:{event:""}});
     if (url.includes("&pipeline=v3_preserved") && failed === "inherited") return reply({version:"fixture:1",row_version:"49",
       text:"Readable", comparison:{inherited_failed_pages:[7], v1:"Prior",v2:"Prior"},
@@ -229,7 +229,7 @@ test("review controls bind a decision to its source and never send a reviewer id
       repair_required:{generation:"7",failed_pages:[6],text:"Footer",review_evidence:{draftable:true,whole_page:true,width:120,height:30,candidates:[{box:[0,0,120,30],text:"Recovered row\nFooter"}]},binding:{generation:"7",original_page:6,reason:"failed_ocr"}},
       comparison:{v1:"Footer",v2:"Earlier"},decision:{event:""}});
     if (url.includes("&pipeline=v3_preserved") && failed) return reply({version:"fixture:1",
-      repair_required:{generation:"7",failed_pages:[7, 10],text:"Sibling reading",review_evidence:{candidates:[{text:"<script>unverified",box:[0,0,120,30]}]}},
+      repair_required:{generation:"7",failed_pages:[7, 10],text:"Sibling reading",review_evidence:{width:120,height:48,candidates:[{text:"<script>unverified",box:[0,0,120,30],detail:{width:300,height:120,dpi:240,rotation_ccw:90}}]}},
       comparison:{v1:"Original",v2:"Earlier reading"}});
     if (url.includes("&pipeline=v3_preserved") && displaced) return reply({version:"fixture:1", row_version:"48", text:"New text", correction_displaced:true,
       comparison:{v1:"First",v2:"Second"}, verification:{generation:"6"},decision:{action:"correct",event:"previous",transcript:"Prior <script> edit"}});
@@ -239,7 +239,7 @@ test("review controls bind a decision to its source and never send a reviewer id
     if (url.includes("&pipeline=v3_preserved")) return reply({version:"fixture:1", row_version:"47", text:"Footer", advisor_model:"advisor",
       differences:{v2:{changes:[{location:"Table 1 row 2 column 3",before:"<script>",after:null}],truncated:true}},
       comparison:{detection:{detector:"org/reader",width:80,height:100,above_footer:1,boxes:[[1,2,30,40]]},v1:"Original text",v2:"Second reading",retained_literal:{candidate_text:"Displaced text"},
-        review_evidence:{width:100,height:220,candidates:[{text:"<script>suggestion",box:[10,20,50,60],detail:{rotation_ccw:90,code128:"123",corroborated:false}}]}}, verification:{generation:"5",manifest_sha256:"abc",text_sha256:"xyz",reason:"footer_only",change:"secondary_literal_regression"},decision:{event:"previous"}});
+        review_evidence:{v1_match:"grid_only",width:100,height:220,candidates:[{text:"<script>suggestion",box:[10,20,50,60],detail:{rotation_ccw:90,code128:"123",corroborated:false}}]}}, verification:{generation:"5",manifest_sha256:"abc",text_sha256:"xyz",reason:"footer_only",change:"secondary_literal_regression"},decision:{event:"previous"}});
     if (url.includes("&pipeline=v3")) return reply({version:"fixture:1", row_version:"42", text:"Whole <script> page",
       verification:{generation:"9007199254740993",reason:"partial_review"}, decision:{event:""}});
     return reply({version:"fixture:1", row_version:"42", decision:{event:"prior", action:"publish"}});
@@ -265,6 +265,7 @@ test("review controls bind a decision to its source and never send a reviewer id
   assert.ok(reviewButton("Displaced text"));
   assert.equal(reviewButton("Use full-page suggestion as draft"), undefined);
   assert.ok(reviewButton("<script>suggestion"));
+  assert.ok(reviewButton("The grid cells match v1. The heading differs. Check the heading, surrounding marks and original page."));
   assert.ok(descendants(f.viewer).some(el => el.textContent?.includes("rotated 90° counterclockwise · Code 128 123 (verify separately)")));
   const compare = reviewButton("Compare three transcripts with advisor");
   await compare.onclick();
@@ -317,6 +318,7 @@ test("review controls bind a decision to its source and never send a reviewer id
   await reviewButton("Review full v3_preserved transcript").onclick();
   assert.ok(reviewButton("Sibling reading"));
   assert.ok(reviewButton("<script>unverified"));
+  assert.ok(descendants(f.viewer).some(el => el.textContent?.includes("on 120×48 · 300×120 at 240 dpi · rotated 90° counterclockwise")));
   assert.ok(reviewButton("Original"));
   assert.ok(reviewButton("Earlier reading"));
   assert.ok(reviewButton("Read only. Repair OCR on original pages 7, 10 and reload before correcting or verifying this record."));

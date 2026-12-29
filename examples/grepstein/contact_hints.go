@@ -75,3 +75,40 @@ func (ref *literalBaseline) contactHint(n int, candidate string) string {
 	}
 	return "check_layer_labels"
 }
+
+var attachmentCell = regexp.MustCompile(`<td>` + legacyAttachment + `</td>`)
+var syntheticName = regexp.MustCompile(`(?i)\bimage[_-]?[0-9]+\.(?:png|jpe?g)\b`)
+
+// Expose bounded advice, never raw transcript text, in the worklist.
+// No hint is consulted when accepting a transcript or journal decision.
+func proofHint(old, text, trigger string) string {
+	if trigger == "unverified_text_layer" {
+		return "compare_rendered_text"
+	}
+	if len(old) > maxSheetBytes || len(text) > maxSheetBytes {
+		return ""
+	}
+	grid, _, hybrid := strings.Cut(old, embeddedRows)
+	switch {
+	case strings.HasPrefix(old, frameStart):
+		return "compare_table_cells"
+	case strings.Contains(grid, "![Image Description:"):
+		return "check_figure_provenance"
+	case syntheticName.MatchString(text):
+		return "inspect_image_reference"
+	case strings.Count(grid, "□") > 0 && (strings.Count(grid, "□") != strings.Count(text, "□") || strings.Count(grid, "+") != strings.Count(text, "+")):
+		return "compare_rating_marks"
+	case strings.Contains(grid, "■") || strings.Contains(strings.ToLower(grid), "[redacted]"):
+		return "check_visible_boundaries"
+	case strings.Contains(grid, "<table>") && strings.Contains(grid, "![image]"):
+		if hybrid {
+			return "check_extra_layer"
+		}
+		return "compare_label_positions"
+	case strings.Contains(grid, "<td>"):
+		return "compare_table_cells"
+	case literalStamp.MatchString(strings.TrimSpace(text)) || literalStamp.MatchString(strings.TrimSpace(old)):
+		return "check_sparse_marks"
+	}
+	return ""
+}

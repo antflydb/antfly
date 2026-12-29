@@ -1629,7 +1629,7 @@ fn hasStampReceipt(u: Unit, comptime key: []const u8) bool {
     if (raw.len > 8192 or std.mem.indexOf(u8, raw, "\"" ++ key ++ "\"") == null) return false;
     var storage: [2048]u8 = undefined;
     var bounded = std.heap.FixedBufferAllocator.init(&storage);
-    const flags = std.json.parseFromSliceLeaky(struct { panel_footer_match: bool = false, sparse_footer_match: bool = false, grounded_sheet_gap: bool = false }, bounded.allocator(), raw, .{ .ignore_unknown_fields = true }) catch return false;
+    const flags = std.json.parseFromSliceLeaky(struct { panel_footer_match: bool = false, sparse_footer_match: bool = false, grounded_sheet_gap: bool = false, conflicting_label_boxes: bool = false }, bounded.allocator(), raw, .{ .ignore_unknown_fields = true }) catch return false;
     return @field(flags, key);
 }
 
@@ -1906,8 +1906,28 @@ pub fn hasNumberedPhotoLabels(text: []const u8) bool {
 /// only records a disagreement and never authorizes text substitution.
 pub fn contactLabelsLost(before: []const u8, after: []const u8) bool {
     if (std.mem.indexOfScalar(u8, before, '.') == null) return false;
-    var old = ContactLabels{ .rest = before };
-    var current = ContactLabels{ .rest = after };
+    const source = visibleGrid(before);
+    const candidate = visibleGrid(after);
+    if (missingSequence(.{ .rest = source }, .{ .rest = candidate })) return true;
+    // Numeric-only labels are distinguishable from ordinary tabular
+    // values only on a sheet with real image cells.
+    if (std.mem.indexOf(u8, source, "![") == null) return false;
+    if (std.mem.indexOf(u8, source, "□") != null and hasNumberedPhotoLabels(source)) {
+        // A filename can survive while its printed rating vanishes.
+        // Opaque attachments and appended OCR rows are not ratings.
+        if (missingSequence(.{ .rest = source, .mode = .marks }, .{ .rest = candidate, .mode = .marks })) return true;
+    }
+    return missingSequence(.{ .rest = source, .mode = .cells }, .{ .rest = candidate, .mode = .digits });
+}
+
+fn visibleGrid(text: []const u8) []const u8 {
+    const rows = "\n\n--- Embedded PDF rows preserved for numeric accuracy ---\n";
+    return text[0 .. std.mem.indexOf(u8, text, rows) orelse text.len];
+}
+
+fn missingSequence(prior: ContactLabels, replacement: ContactLabels) bool {
+    var old = prior;
+    var current = replacement;
     var count: usize = 0;
     var lost = false;
     while (old.next()) |expected| {
@@ -1917,9 +1937,89 @@ pub fn contactLabelsLost(before: []const u8, after: []const u8) bool {
                 if (std.mem.eql(u8, expected, actual)) break;
             } else lost = true;
         }
-        if (lost and count >= 4 and old.images >= 4) return true;
     }
-    return lost and count >= 4 and old.images >= 4;
+    return lost and count >= 4 and (old.mode == .files or old.images >= 4);
+}
+
+// Check individually mapped labels in reading order. Grounded spans use
+// UTF-8 byte offsets and PDF points. Compare in display space, where y
+// increases downwards. A page-level citation remains usable on disagreement.
+pub fn conflictingLabelBoxes(text: []const u8, regions: []const TextRegion, rotation: ?i32) bool {
+    if (regions.len < 4 or std.mem.indexOfScalar(u8, text, '.') == null) return false;
+    const body = visibleGrid(text);
+    var count: usize = 0;
+    var end: usize = 0;
+    var conflict = false;
+    var right: f64 = 0;
+    var top: f64 = 0;
+    var bottom: f64 = 0;
+    for (regions) |region| {
+        const start, const stop = region.span;
+        if (start >= stop or stop > text.len) return hasNumberedPhotoLabels(body);
+        if (stop > body.len) continue;
+        // Never walk overlapping ranges repeatedly on malformed input.
+        if (start < end) return hasNumberedPhotoLabels(body);
+        end = stop;
+        const line = std.mem.trim(u8, body[start..stop], &std.ascii.whitespace);
+        if (!numberedLabel(line) or std.mem.indexOfAny(u8, line, "\n\r<>") != null) continue;
+        const x0, const y0, const x1, const y1 = region.bbox;
+        const box: [4]f64 = switch (@mod(rotation orelse 0, 360)) {
+            0 => .{ x0, -y1, x1, -y0 },
+            90 => .{ y0, x0, y1, x1 },
+            180 => .{ -x1, y0, -x0, y1 },
+            270 => .{ -y1, -x1, -y0, -x0 },
+            else => return true,
+        };
+        for (box) |v| if (!std.math.isFinite(v)) {
+            conflict = true;
+        };
+        if (x0 >= x1 or y0 >= y1) conflict = true;
+        if (count == 0 or box[1] >= bottom) {
+            top = box[1];
+            bottom = box[3];
+        } else {
+            // Same row must share a horizontal band. Returning to a
+            // previous row or reusing a cell is ambiguous.
+            if (box[3] <= top or box[0] < right) conflict = true;
+            top = @max(top, box[1]);
+            bottom = @min(bottom, box[3]);
+        }
+        right = box[2];
+        count += 1;
+    }
+    return count >= 4 and conflict;
+}
+
+test "content aware OCR checks ordered visible sheet labels and citations" {
+    const check = std.testing.expect;
+    try check(contactLabelsLost("01.TIF 02.TIF 03.TIF 04.TIF", "01.TIF 02.TIF 04.TIF"));
+    try check(contactLabelsLost("<td>01.JPG</td> 02.JPG 03.JPG 04.JPG", "01.JPG 02.JPG 04.JPG 03.JPG"));
+    const marker = "<td>![image](image_1.png)</td>";
+    const images = marker ++ marker ++ marker ++ marker;
+    const numbers = "<td>010</td><td>012</td><td>011</td><td>011</td>";
+    try check(!contactLabelsLost(numbers, "010"));
+    try check(contactLabelsLost(images ++ numbers, "010 012 011\n\n--- Embedded PDF rows preserved for numeric accuracy ---\n011"));
+    try check(!contactLabelsLost(images ++ numbers, "010 012 011 011"));
+    try check(contactLabelsLost(images ++ numbers, "010 012 011 011.JPG"));
+    const ratings = images ++ "□ + +<br>1.JPG 2.JPG 3.JPG 4.JPG";
+    try check(contactLabelsLost(ratings, "□ + 1.JPG 2.JPG 3.JPG 4.JPG"));
+    try check(!contactLabelsLost(ratings, "□ + + 1.JPG 2.JPG 3.JPG 4.JPG"));
+    const text = "1.JPG\n2.JPG\n3.JPG\n4.JPG";
+    var spans = [_]TextRegion{
+        .{ .span = .{ 0, 5 }, .bbox = .{ 0, 20, 10, 30 } },
+        .{ .span = .{ 6, 11 }, .bbox = .{ 20, 21, 30, 31 } },
+        .{ .span = .{ 12, 17 }, .bbox = .{ 0, 0, 10, 10 } },
+        .{ .span = .{ 18, 23 }, .bbox = .{ 20, 0, 30, 10 } },
+    };
+    try check(!conflictingLabelBoxes(text, &spans, 0));
+    spans[3].bbox = spans[2].bbox;
+    try check(conflictingLabelBoxes(text, &spans, 0));
+    spans[3].bbox = spans[0].bbox;
+    try check(conflictingLabelBoxes(text, &spans, 0));
+    spans[3].span = .{ 0, 5 };
+    try check(conflictingLabelBoxes(text, &spans, 0));
+    spans[3].span = .{ 18, 99 };
+    try check(conflictingLabelBoxes(text, &spans, 0));
 }
 
 // Both the router and the witness check must skip markup and synthetic
@@ -1928,6 +2028,8 @@ const ContactLabels = struct {
     rest: []const u8,
     word: []const u8 = "",
     images: usize = 0,
+    mode: enum { files, cells, digits, marks } = .files,
+    in_cell: bool = false,
 
     fn next(self: *@This()) ?[]const u8 {
         while (true) {
@@ -1938,12 +2040,34 @@ const ContactLabels = struct {
                 if (numberedLabel(label)) return label;
             }
             const token = nextContactToken(&self.rest) orelse return null;
-            if (token[0] == '<') continue;
-            if (std.mem.startsWith(u8, token, "![")) {
-                if (std.mem.indexOf(u8, token, "](") != null and token[token.len - 1] == ')') self.images += 1;
+            if (token[0] == '<') {
+                self.in_cell = std.ascii.eqlIgnoreCase(token, "<td>") or std.ascii.eqlIgnoreCase(token, "<th>");
                 continue;
             }
-            self.word = token;
+            if (std.mem.startsWith(u8, token, "![")) {
+                if ((self.mode != .cells or self.in_cell) and std.mem.indexOf(u8, token, "](") != null and token[token.len - 1] == ')') self.images += 1;
+                self.in_cell = false;
+                continue;
+            }
+            if (self.mode == .files) {
+                self.word = token;
+                continue;
+            }
+            if (self.mode == .marks) {
+                if (std.mem.eql(u8, token, "□") or std.mem.eql(u8, token, "+") or numberedLabel(token)) return token;
+                continue;
+            }
+            if (self.mode == .cells) {
+                if (!self.in_cell) continue;
+                self.in_cell = false;
+                const suffix = std.mem.trimStart(u8, self.rest, &std.ascii.whitespace);
+                if (!std.ascii.startsWithIgnoreCase(suffix, "</td>") and !std.ascii.startsWithIgnoreCase(suffix, "</th>")) continue;
+            }
+            if (token.len <= 8) {
+                for (token) |c| {
+                    if (!std.ascii.isDigit(c)) break;
+                } else return token;
+            }
         }
     }
 };
@@ -3427,8 +3551,12 @@ pub fn pdfReaderQualityAlloc(alloc: Allocator, quality: TextQuality, text: []con
 
 // Only a new, complete grounded read can create this receipt. Never
 // recompute a legacy manifest's retry histogram from the current heuristic.
+pub fn hasCitationConflict(u: Unit) bool {
+    return u.grounded_page_json != null and hasStampReceipt(u, "conflicting_label_boxes");
+}
+
 pub fn hasSheetGap(u: Unit) bool {
-    return u.grounded_page_json != null and hasStampReceipt(u, "grounded_sheet_gap");
+    return u.grounded_page_json != null and (hasStampReceipt(u, "grounded_sheet_gap") or hasCitationConflict(u));
 }
 
 pub fn sheetGap(u: Unit, images: usize, literal: []const u8, embedded: bool) bool {

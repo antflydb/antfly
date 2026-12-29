@@ -55,6 +55,16 @@ function reviewQueue(collection) {
   results.before(panel);
 }
 
+function reviewLocation(evidence, item) {
+  const detail = item.detail;
+  const raster = evidence.width && evidence.height ? ` on ${evidence.width}×${evidence.height}` : "";
+  const location = `box [${item.box.join(", ")}] in image pixels${raster}`;
+  const render = detail?.dpi ? ` · ${detail.width}×${detail.height} at ${detail.dpi} dpi` : "";
+  const angle = detail?.rotation_ccw ? ` · rotated ${detail.rotation_ccw}° counterclockwise` : "";
+  const barcode = detail?.code128 ? ` · Code 128 ${detail.code128} (${detail.corroborated ? "matches reading" : "verify separately"})` : "";
+  return location + render + angle + barcode;
+}
+
 function reviewControls(side, original, page, version, pipeline) {
   const endpoint = original.replace(/^\/original\?/, "/api/reviews?") + "&page=" + page;
   const token = document.createElement("input"), message = document.createElement("p");
@@ -146,6 +156,17 @@ function reviewControls(side, original, page, version, pipeline) {
       if (id !== loadID) return;
       if (data.version !== version) throw new Error("Source changed. Search again.");
       const failure = data.repair_required;
+      const evidenceMatch = (failure?.review_evidence || data.comparison?.review_evidence)?.v1_match;
+      const matchNote = {
+        exact: "The alternate reading matches v1 exactly. Check it against the original before publishing.",
+        grid_only: "The grid cells match v1. The heading differs. Check the heading, surrounding marks and original page.",
+        grid_and_heading: "The grid and heading match v1. Check all positions, extra PDF text and visible marks against the original."
+      }[evidenceMatch];
+      if (matchNote) {
+        const note = document.createElement("p");
+        note.textContent = matchNote;
+        verification.append(note);
+      }
       if (failure && !failure.binding) {
         const repair = data.repair_required;
         message.textContent = "Read only. Repair OCR on original pages " + repair.failed_pages.join(", ") +
@@ -159,7 +180,7 @@ function reviewControls(side, original, page, version, pipeline) {
         };
         reading(name + " · page " + page + " · generation " + repair.generation, repair.text);
         for (const item of repair.review_evidence?.candidates || []) {
-          reading("Unverified OCR suggestion · box [" + item.box.join(", ") + "] in image pixels", item.text);
+          reading("Unverified OCR suggestion · " + reviewLocation(repair.review_evidence, item), item.text);
         }
         reading("Compare with v1", data.comparison.v1);
         reading("Compare with v2", data.comparison.v2);
@@ -186,7 +207,7 @@ function reviewControls(side, original, page, version, pipeline) {
         verification.append(notice);
         for (const item of failure.review_evidence?.candidates || []) {
           const suggestion = document.createElement("pre");
-          suggestion.textContent = "Unverified suggestion · box [" + item.box.join(", ") + "] in image pixels\n" + item.text;
+          suggestion.textContent = "Unverified suggestion · " + reviewLocation(failure.review_evidence, item) + "\n" + item.text;
           verification.append(suggestion);
         }
       }
@@ -267,11 +288,7 @@ function reviewControls(side, original, page, version, pipeline) {
         for (const [label, content] of [
           ...(displaced ? [["Displaced reading", displaced.candidate_text]] : []),
           ...(evidence?.candidates || []).map(item => {
-            const detail = item.detail;
-            const location = `box ${item.box.join(", ")} on ${evidence.width}×${evidence.height}`;
-            const angle = detail?.rotation_ccw ? ` · rotated ${detail.rotation_ccw}° counterclockwise` : "";
-            const barcode = detail?.code128 ? ` · Code 128 ${detail.code128} (${detail.corroborated ? "matches reading" : "verify separately"})` : "";
-            return [`Alternate reading · verify against the original · ${location}${angle}${barcode}`, item.text];
+            return [`Alternate reading · verify against the original · ${reviewLocation(evidence, item)}`, item.text];
           })
         ]) {
           const hint = document.createElement("details"), summary = document.createElement("summary"), value = document.createElement("pre");
@@ -343,17 +360,19 @@ function reviewControls(side, original, page, version, pipeline) {
           // Crops remain visible as evidence above. This is a local edit.
           const frame = failure ? failure.review_evidence : data.comparison.review_evidence;
           const item = frame?.candidates?.length === 1 ? frame.candidates[0] : null;
+          const draftText = frame?.draft || item?.text;
           if (frame?.draftable === true && frame.whole_page === true && !item?.detail && item?.box?.length === 4 && item.box[0] === 0 && item.box[1] === 0 &&
               frame.width > 0 && frame.height > 0 && item.box[2] === frame.width && item.box[3] === frame.height &&
-              item.text !== data.text) {
+              draftText !== data.text) {
             button(verification, "Use full-page suggestion as draft", () => {
               if (id !== loadID) return;
-              const differs = item.text !== data.comparison.v1 || item.text !== data.comparison.v2;
+              const differs = draftText !== data.comparison.v1 || draftText !== data.comparison.v2;
               if ((changed() || differs) && !confirm(
                 (changed() ? "Replace your unsaved edits? " : "") +
+                (frame.draft ? "This draft leaves synthetic attachment cells empty. Check the complete reading and any appended PDF text. " : "") +
                 (differs ? "This suggestion differs from an earlier transcript. It may add commentary or guess obscured text. " : "") +
                 "Load it as an unverified draft for comparison with the original?")) return;
-              edit.value = item.text;
+              edit.value = draftText;
               edit.oninput();
               message.textContent = "Draft only. Check every word, table cell and page identifier against the original before publishing.";
             });

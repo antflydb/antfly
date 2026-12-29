@@ -98,6 +98,8 @@ type reviewCandidate struct {
 	Text   string        `json:"text"`
 }
 type reviewCandidates struct {
+	Match     string            `json:"v1_match,omitempty"`
+	Draft     string            `json:"draft,omitempty"`
 	Draftable bool              `json:"draftable,omitempty"`
 	WholePage bool              `json:"whole_page,omitempty"`
 	Width     int               `json:"width"`
@@ -136,15 +138,86 @@ func containsBarcode(text, code string) bool {
 func (g alternateEvidence) reviewSuggestions(id string, page int) *reviewCandidates {
 	suggestions := g.reviewCandidates()
 	if suggestions != nil && suggestions.WholePage {
-		suggestions.Draftable = candidateEvidence(id, page, suggestions.Items[0].Text) == nil
+		suggestions.Draftable = draftEvidence(id, page, suggestions.Items[0].Text)
 	}
 	return suggestions
+}
+
+// Do not let an embedded model assertion authorize a draft. The normal
+// document check intentionally allows references to other pages in prose.
+// A one-click draft has a stricter identity and markup requirement.
+func draftEvidence(id string, page int, text string) bool {
+	if !stampedWindow.MatchString(id) || candidateEvidence(id, page, text) != nil || !utf8.ValidString(text) {
+		return false
+	}
+	stamps := pageStamp.FindAllString(text, -1)
+	for _, stamp := range stamps {
+		if stamp != stamps[0] {
+			return false
+		}
+	}
+	return len(stamps) > 0 && !syntheticName.MatchString(text)
+}
+
+// Only the private comparison has the original grid. Detail reads may
+// match its cells but can never supply a complete transcript draft.
+func (c *reviewCandidates) compareOriginal(id string, page int, ref *literalBaseline) {
+	if c == nil || ref == nil || page < 1 || page > len(ref.pages) || len(c.Items) != 1 {
+		return
+	}
+	text := c.Items[0].Text
+	old := ref.pages[page-1]
+	if c.WholePage && c.Draftable && text == old {
+		c.Match = "exact"
+		return
+	}
+	if !ref.sheets[page] || len(old) > maxSheetBytes {
+		return
+	}
+	prior, _, layer := strings.Cut(old, embeddedRows)
+	if layer != ref.hybrids[page] {
+		return
+	}
+	body, tail, ok := strings.Cut(prior, "<table>")
+	grid, footer, end := strings.Cut(tail, "</table>")
+	heading, rest, found := strings.Cut(text, "<table>")
+	cells, stamp, closed := strings.Cut(rest, "</table>")
+	if !ok || !end || !found || !closed || cells != grid || !literalStamp.MatchString(strings.TrimSpace(footer)) || strings.TrimSpace(footer) != strings.TrimSpace(stamp) {
+		return
+	}
+	// Match all cell bytes including blanks and rating marks. Never
+	// project an arbitrary link, prose outside the grid, or a skipped ID.
+	ix := 0
+	projected := attachmentCell.ReplaceAllStringFunc(cells, func(token string) string {
+		ix++
+		if token != "<td>![image](image_"+strconv.Itoa(ix)+".png)</td>" {
+			return token
+		}
+		return "<td></td>"
+	})
+	if ix < 4 || strings.Contains(projected, "![") || len(numberedPhoto.FindAllStringIndex(projected, ix+1)) != ix {
+		return
+	}
+	value := heading + "<table>" + projected + "</table>" + stamp
+	if !draftEvidence(id, page, value) {
+		return
+	}
+	c.Match = "grid_only"
+	if body != heading {
+		return
+	}
+	c.Match = "grid_and_heading"
+	if c.WholePage {
+		c.Draftable = true
+		c.Draft = value
+	}
 }
 
 func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 	receipt := g.Recovery
 	plain := receipt.Route == "quality_retry" && receipt.Calls <= 2
-	if (!plain && receipt.Route != "detected") || receipt.Outcome != "review" || receipt.Calls < 1 || receipt.Calls > 8 || len(g.Grounding) == 0 || len(g.Grounding) > 2<<20 {
+	bands := receipt.Route == "regions" && receipt.Calls == 2
+	if (!plain && receipt.Route != "detected" && !bands) || receipt.Outcome != "review" || receipt.Calls < 1 || receipt.Calls > 8 || len(g.Grounding) == 0 || len(g.Grounding) > 2<<20 {
 		return nil
 	}
 	var page struct {
@@ -167,6 +240,9 @@ func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 		if len(item.Text) > 8192 || strings.TrimSpace(item.Text) == "" {
 			return nil
 		}
+		if bands && item.Detail == nil {
+			return nil
+		}
 		if d := item.Detail; d != nil && (d.Width <= 0 || d.Height <= 0 || d.Width > 8192 || d.Height > 8192 || d.DPI <= 0 || d.DPI > 600 || d.Rotation < 0 || d.Rotation > 270 || d.Rotation%90 != 0 || len(d.Code) > 96 || d.Corroborated && !containsBarcode(item.Text, d.Code)) {
 			return nil
 		}
@@ -182,6 +258,7 @@ func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 	page.WholePage = plain && page.Items[0].Detail == nil
 	// The embedded frame is model output. It cannot authorize a draft.
 	page.Draftable = false
+	page.Match, page.Draft = "", ""
 	return &page.reviewCandidates
 }
 
