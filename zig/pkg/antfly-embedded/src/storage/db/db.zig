@@ -71135,7 +71135,7 @@ pub const DB = struct {
         }
         const named_member = fenced and req.return_mode == .member and !req.hierarchy_grouped_matches and
             !ranked.coversPrimaryDocuments() and ranked.source_artifact_names.len == 1 and
-            ranked.source_selected_fields.len == 1 and (ranked.source_selected_fields[0] orelse "").len != 0;
+            ranked.source_selected_fields.len == 1 and (if (ranked.source_selected_fields[0]) |field| field.len != 0 else false);
         if ((fenced or req.read_mode != null) and (ranked.coversPrimaryDocuments() or named_member) and !ranked.isPrivacyProjection()) {
             // Both the postings and the source records must be certified by
             // the same transaction, including on an empty owner.

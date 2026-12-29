@@ -2991,6 +2991,7 @@ pub const IndexManager = struct {
                 .context = context,
                 .read_txn = txn,
                 .read_txn_kind = .snapshot,
+                .leann_artifact = if (entry.index.leann != null) entry.embedding_name orelse entry.config.name else null,
                 .snapshot_generation = self.blocks,
                 .snapshot_native_only = self.ann == .postings and (if (manager.resource_manager) |rm| rm.dense_query_snapshot_native_only else false),
                 .working_slice = .dense_search_working_set,
@@ -3372,6 +3373,9 @@ pub const IndexManager = struct {
         context: *DenseVectorLoadContext,
         read_txn: ?docstore_mod.DocStore.Txn = null,
         read_txn_kind: ReadTxnKind = .probe,
+        // Captured at the same time as the primary and graph. Do not
+        // resolve an embedding name through the mutable writer catalog.
+        leann_artifact: ?[]const u8 = null,
         // Valid only for the lifetime of the primary snapshot in read_txn.
         scoring_primary_sequence: ?u64 = null,
         /// The DB snapshot owns this reference independently of per-wave
@@ -22844,12 +22848,20 @@ pub const IndexManager = struct {
             // wait on a builder under apply or publish partially bound loaders.
             const root = self.ann.namespace;
             const index = root.runtime.load(.acquire) orelse blk: {
+                // A graph can be large. Build at most one runtime, outside
+                // apply, and never wait for another statement's decoder.
+                if (root.root == .leann and !root.preparing.tryLock()) return error.IndexRebuilding;
+                defer if (root.root == .leann) root.preparing.unlock();
+                if (root.runtime.load(.acquire)) |ready| break :blk ready;
                 const built = try root.owner.alloc.create(hbc_mod.HBCIndex);
                 errdefer root.owner.alloc.destroy(built);
                 built.* = try root.reader();
                 built.setIo(manager.io);
                 if (manager.resource_manager) |rm| built.attachResourceManagerWithSharedCacheBinding(rm, false);
-                bindDenseLoaders(built, self.source.context);
+                if (built.leann) |graph| {
+                    graph.setLoader(.{ .ctx = self.source.context, .load = loadStatementLeann });
+                    graph.statement_scan = scanStatementLeann;
+                } else bindDenseLoaders(built, self.source.context);
                 if (root.runtime.cmpxchgStrong(null, built, .acq_rel, .acquire)) |winner| {
                     built.close();
                     root.owner.alloc.destroy(built);
@@ -22934,6 +22946,18 @@ pub const IndexManager = struct {
                 .postings => |*pin| return pin.memberMatches(manager.alloc, id, document),
                 .namespace => {
                     try self.prepareReader();
+                    if (self.namespace_entry.?.index.leann) |graph| if (graph.statement_count != null) {
+                        const txn = try self.documentReadTxn();
+                        var scope = try txn.openReadScope(manager.alloc);
+                        defer scope.close();
+                        const mapped = (try statementLeannId(manager, &scope, self.entry.config.name, document)) orelse return false;
+                        if (id != mapped) return false;
+                        const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(manager.alloc, document, self.source.leann_artifact.?);
+                        defer manager.alloc.free(key);
+                        const raw = txn.getOwnedScoped(manager.alloc, key) catch |err| if (err == error.NotFound) return false else return err;
+                        defer manager.alloc.free(raw);
+                        return try enrichment_artifact_codec.decodeDenseEmbeddingDims(raw) == self.entry.dims;
+                    };
                     const metadata = try self.namespace_entry.?.index.getMetadata(id) orelse return false;
                     defer manager.alloc.free(metadata);
                     return std.mem.eql(u8, metadata, document);
@@ -23127,18 +23151,40 @@ pub const IndexManager = struct {
         defer entry.apply_mutex.unlock();
         const context = entry.vector_loader_context orelse return declineSnapshotCapture("no_loader", sequence);
         const store = self.primary_store orelse return declineSnapshotCapture("no_primary", sequence);
-        const checkpoint = denseProjectionCheckpointMetadataForEntry(entry) orelse return declineSnapshotCapture("no_checkpoint", sequence);
-        if (checkpoint.applied_sequence != sequence or checkpoint.status != .clean) return declineSnapshotCapture("namespace_checkpoint", sequence);
-        const root = try entry.index.captureNamespaceRead(sequence) orelse return declineSnapshotCapture("namespace_root", sequence);
         var owned = true;
-        defer if (owned) root.release();
         var primary = try store.beginReadTxn();
         defer if (owned) primary.abort();
         if (try store.lastReplaySequenceFromTxn(&primary, 0) != sequence) return declineSnapshotCapture("namespace_primary", sequence);
+        const checkpoint = if (entry.index.leann != null)
+            try apply_state.loadProjectionCheckpointTxn(&primary, entry.config.name)
+        else
+            denseProjectionCheckpointMetadataForEntry(entry) orelse return declineSnapshotCapture("no_checkpoint", sequence);
+        if (checkpoint.applied_sequence != sequence or checkpoint.status != .clean) return declineSnapshotCapture("namespace_checkpoint", sequence);
+        const root = if (entry.index.leann) |graph| leann: {
+            if (entry.leann_transient or entry.memberBacked() or entry.embedding_names.len != 0 or
+                (!entry.external and entry.embedding_name == null) or self.relational_base_rows) return error.UnsupportedQueryRequest;
+            if (self.leann_range_pending.load(.acquire) or !self.leann_records_mutex.tryLock()) return error.DensePublicationBusy;
+            defer self.leann_records_mutex.unlock();
+            const config = types.indexConfigHash(entry.config);
+            if (checkpoint.config_hash != config and (sequence != 0 or checkpoint.config_hash != 0))
+                return declineSnapshotCapture("leann_config", sequence);
+            const authority = try @import("../artifact_publication.zig").authority(&primary);
+            const seal: ?leann_replicated_mod.ReplaySeal = if (authority) |active| .{
+                .root = self.artifact_projection_root,
+                .namespace = active.namespace,
+                .generation = coverageGenerationForConfig(entry.config),
+                .config_hash = config,
+                .applied_sequence = sequence,
+            } else null;
+            const pin = try graph.pinStatement(seal, sequence) orelse return declineSnapshotCapture("leann_publication", sequence);
+            break :leann try entry.index.captureLeannRead(sequence, pin, self.denseFileBudget()) orelse return declineSnapshotCapture("leann_root", sequence);
+        } else try entry.index.captureNamespaceRead(sequence) orelse return declineSnapshotCapture("namespace_root", sequence);
+        defer if (owned) root.release();
         const owned_range = (try self.denseSnapshotRange(&primary, expected)) orelse return declineSnapshotCapture("owner_range", sequence);
         owned = false;
         return .{ .entry = entry, .owned_range = owned_range, .pin_slot = null, .ann = .{ .namespace = root }, .source = .{
             .context = context,
+            .leann_artifact = if (entry.index.leann != null) entry.embedding_name orelse entry.config.name else null,
             .read_txn = primary,
             .read_txn_kind = .snapshot,
             .working_slice = .dense_search_working_set,
@@ -23244,11 +23290,83 @@ pub const IndexManager = struct {
         return null;
     }
 
+    fn statementLeannSession(ctx: *anyopaque) !*DenseVectorLoadSession {
+        const loader: *DenseVectorLoadContext = @ptrCast(@alignCast(ctx));
+        const session = active_dense_vector_load_session orelse return error.DenseSnapshotNeedsPrimary;
+        if (session.context != loader or session.read_txn_kind != .snapshot or session.read_txn == null or
+            session.leann_artifact == null or session.txn_override != null) return error.DenseSnapshotNeedsPrimary;
+        return session;
+    }
+
+    fn statementLeannId(manager: *IndexManager, scope: anytype, name: []const u8, document: []const u8) !?u64 {
+        const ordinal = (try doc_identity.lookupLiveOrdinalTxn(manager.alloc, scope, document)) orelse return null;
+        const mapped = try manager.lookupDenseVectorIdTxn(scope, name, document);
+        const id = mapped orelse (try manager.lookupDenseVectorIdByOrdinalTxn(scope, name, ordinal)) orelse ordinal;
+        if (try manager.lookupDenseDocKeyByVectorIdTxn(scope, name, id)) |key| {
+            defer manager.alloc.free(key);
+            if (!std.mem.eql(u8, key, document)) return error.DenseSnapshotNeedsPrimary;
+        } else if (mapped != null or id != ordinal) return error.DenseSnapshotNeedsPrimary;
+        return id;
+    }
+
+    /// Only the statement transaction may supply exact vectors. In
+    /// particular an elided value must never trigger a provider call.
+    fn loadStatementLeann(ctx: *anyopaque, a: Allocator, _: u64, document: []const u8) ![]f32 {
+        const session = try statementLeannSession(ctx);
+        const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, document, session.leann_artifact.?);
+        defer a.free(key);
+        const raw = session.read_txn.?.getOwnedScoped(a, key) catch |err|
+            return if (err == error.NotFound) error.DenseSnapshotNeedsPrimary else err;
+        defer a.free(raw);
+        return enrichment_artifact_codec.decodeDenseEmbeddingAlloc(a, raw);
+    }
+
+    /// Unpublished replica records can trail replay. Scan only the
+    /// statement's primary range, reusing one document's scratch and the
+    /// same filters, distance and bounded result heap as the graph reader.
+    fn scanStatementLeann(ctx: *anyopaque, a: Allocator, scoring: *leann_store_mod.LeannStore.StatementScoring) !void {
+        const session = try statementLeannSession(ctx);
+        const txn = &session.read_txn.?;
+        const range = try @import("../range_state.zig").loadRangeTxn(a, txn);
+        defer range.deinit(a);
+        const lower = try internal_keys.documentRangeLowerAlloc(a, range.start);
+        defer a.free(lower);
+        const upper = try internal_keys.documentRangeEndAlloc(a, range.end);
+        defer if (upper) |key| a.free(key);
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        var item = try cursor.seekAtOrAfter(lower);
+        while (item) |row| : (item = try cursor.next()) {
+            try scoring.check();
+            if (upper) |end| if (!std.mem.lessThan(u8, row.key, end)) break;
+            if (!internal_keys.isInternalUserKey(row.key)) break;
+            if (!internal_keys.isPrimaryDocumentKey(row.key)) continue;
+            _ = scratch.reset(.retain_capacity);
+            const temp = scratch.allocator();
+            var buffer: std.ArrayListUnmanaged(u8) = .empty;
+            const document = (try internal_keys.decodeStoredDocumentRowKeyScratch(&buffer, temp, row.key)) orelse return error.InvalidInternalUserKey;
+            if (!range.contains(document)) return error.DenseSnapshotNeedsPrimary;
+            const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(temp, document, session.leann_artifact.?);
+            const raw = txn.getOwnedScoped(temp, key) catch |err| if (err == error.NotFound) continue else return err;
+            const vector = try enrichment_artifact_codec.decodeDenseEmbeddingAlloc(temp, raw);
+            var scope = try txn.openReadScope(temp);
+            defer scope.close();
+            const id = (try statementLeannId(session.context.manager, &scope, session.context.index_name, document)) orelse return error.DenseSnapshotNeedsPrimary;
+            try scoring.add(id, document, vector);
+        }
+    }
+
     pub fn searchDenseEntryWithRequest(
         self: *IndexManager,
         entry: *DenseIndex,
         req: hbc_mod.SearchRequest,
     ) !hbc_mod.SearchResults {
+        if (entry.index.borrowed_env and entry.index.leann != null) {
+            _ = try statementLeannSession(entry.vector_loader_context orelse return error.DenseSnapshotNeedsPrimary);
+            return entry.index.searchWithRequest(req);
+        }
         if (entry.index.leann != null and self.leann_range_pending.load(.acquire)) try self.dropLeannKeysOutOfRange();
         const previous_load_session = active_dense_vector_load_session;
         var vector_load_session: ?DenseVectorLoadSession = null;
@@ -23287,6 +23405,10 @@ pub const IndexManager = struct {
         entry: *DenseIndex,
         req: hbc_mod.SearchRequest,
     ) !hbc_mod.ProfiledSearchResults {
+        if (entry.index.borrowed_env and entry.index.leann != null) {
+            _ = try statementLeannSession(entry.vector_loader_context orelse return error.DenseSnapshotNeedsPrimary);
+            return entry.index.searchProfiledRequest(req);
+        }
         if (entry.index.leann != null and self.leann_range_pending.load(.acquire)) try self.dropLeannKeysOutOfRange();
         const previous_load_session = active_dense_vector_load_session;
         var vector_load_session: ?DenseVectorLoadSession = null;
@@ -23325,6 +23447,14 @@ pub const IndexManager = struct {
         entry: *DenseIndex,
         req: hbc_mod.SearchRequest,
     ) !dense_exact.SearchOutcome {
+        if (entry.index.borrowed_env and entry.index.leann != null) {
+            _ = try statementLeannSession(entry.vector_loader_context orelse return error.DenseSnapshotNeedsPrimary);
+            return .{
+                .results = try entry.index.scoreStatementLeann(req),
+                .vectors_scored = 0,
+                .profile = .{ .candidate_count = @intCast(req.filter_ids.len) },
+            };
+        }
         if (entry.index.leann != null and self.leann_range_pending.load(.acquire)) try self.dropLeannKeysOutOfRange();
         try checkDenseSearchCancelled(req);
         if (entry.leann_transient) {

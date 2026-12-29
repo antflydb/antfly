@@ -9886,6 +9886,10 @@ pub const HBCIndex = struct {
     /// Set for `algorithm: leann` indexes. Writes, deletes, searches, stats
     /// and sync route here; the HBC tree underneath stays empty.
     leann: ?*leann_store_mod.LeannStore = null,
+    // The dense apply guard serializes head replacement. Later statements
+    // share one immutable decode per generation, including after catalog
+    // publication. Readers of an older generation retain their own refs.
+    leann_statement: ?*NamespaceRead = null,
     external_vector_scratch_loader: ?ExternalVectorScratchLoader = null,
     external_previous_vector_scratch_loader: ?ExternalVectorScratchLoader = null,
     external_vector_batch_scratch_loader: ?ExternalVectorBatchScratchLoader = null,
@@ -10325,6 +10329,7 @@ pub const HBCIndex = struct {
     pub const NamespaceRead = struct {
         const Root = union(enum) {
             catalog: @typeInfo(@typeInfo(@TypeOf(native_catalog_backend.Backend.beginRead)).@"fn".return_type.?).error_union.payload,
+            leann: leann_store_mod.LeannStore.StatementPin,
             lsm: @typeInfo(@typeInfo(@TypeOf(lsm_backend.Backend.beginRead)).@"fn".return_type.?).error_union.payload,
         };
         refs: std.atomic.Value(usize) = .init(1),
@@ -10332,6 +10337,11 @@ pub const HBCIndex = struct {
         revision: u64,
         root: Root,
         runtime: std.atomic.Value(?*HBCIndex) = .init(null),
+        preparing: std.atomic.Mutex = .unlocked,
+        file_budget: ?*resource_manager_mod.DenseFileBudget = null,
+        file_bytes: usize = 0,
+        graph_memory: ?*resource_manager_mod.BudgetedAllocator = null,
+        leann_metadata: ?IndexMetadata = null,
 
         pub fn retain(self: *@This()) *@This() {
             _ = self.refs.fetchAdd(1, .monotonic);
@@ -10344,13 +10354,20 @@ pub const HBCIndex = struct {
                 self.owner.alloc.destroy(index);
             }
             switch (self.root) {
+                .leann => |*pin| pin.deinit(),
                 inline else => |*txn| txn.abort(),
             }
+            if (self.graph_memory) |memory| {
+                memory.deinit();
+                self.owner.alloc.destroy(memory);
+            }
+            if (self.file_budget) |budget| budget.release(self.file_bytes);
             self.owner.alloc.destroy(self);
         }
         fn beginRead(alloc: Allocator, ptr: *anyopaque) anyerror!vectorindex_store.NamespaceReadTxn {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             switch (self.root) {
+                .leann => return error.DenseSnapshotNeedsPrimary,
                 inline else => |*txn| {
                     var child = try txn.forkRead();
                     errdefer child.abort();
@@ -10367,25 +10384,73 @@ pub const HBCIndex = struct {
         pub fn reader(self: *@This()) !HBCIndex {
             const src = self.owner;
             var store = vectorindex_store.NamespaceStore{ .allocator = src.alloc, .ptr = self, .vtable = &vtable };
-            var txn = try store.beginRead();
-            defer txn.abort();
-            const metadata = IndexMetadata.decode(try txn.get(.meta, meta_key));
+            const metadata = self.leann_metadata orelse blk: {
+                var txn = try store.beginRead();
+                defer txn.abort();
+                break :blk IndexMetadata.decode(try txn.get(.meta, meta_key));
+            };
             var config = src.config;
             config.max_cached_nodes = @min(config.max_cached_nodes, 64);
             config.max_cached_metadata = 0;
             config.max_cached_vectors = 0;
-            var result = try initOwnedRuntime(src.alloc, src.cache_path, config, src.env_owner, store, metadata);
+            var result = try initRuntimeForOwner(src.alloc, src.cache_path, config, src.env_owner, store, metadata, self.root == .leann);
             result.borrowed_env = true;
+            errdefer result.close();
+            if (self.root == .leann) {
+                result.leann = try self.root.leann.reader(if (self.graph_memory) |memory| memory.allocator() else src.alloc);
+                result.experimental_posting_native_authority_persisted = false;
+                result.experimental_posting_authority_transition_permitted = false;
+            }
             return result;
         }
     };
 
     pub fn supportsNamespaceRead(self: *const HBCIndex) bool {
-        return self.env_owner != .native and self.leann == null and !self.experimentalPostingWalAuthoritative();
+        if (self.leann) |graph| return !self.borrowed_env and !graph.opts.transient;
+        return self.env_owner != .native and !self.experimentalPostingWalAuthoritative();
+    }
+
+    /// The caller validated the primary replay checkpoint and owns the
+    /// dense apply guard. The empty HBC wrapper is never a graph witness.
+    pub fn captureLeannRead(self: *HBCIndex, revision: u64, pin: leann_store_mod.LeannStore.StatementPin, budget: *resource_manager_mod.DenseFileBudget) !?*NamespaceRead {
+        var incoming = pin;
+        var adopted = false;
+        defer if (!adopted) incoming.deinit();
+        if (self.leann == null or !self.supportsNamespaceRead()) return null;
+        if (self.leann_statement) |root| {
+            if (root.revision == revision and root.root.leann.same(&incoming)) return root.retain();
+            self.leann_statement = null;
+            root.release();
+        }
+        const result = try self.alloc.create(NamespaceRead);
+        errdefer self.alloc.destroy(result);
+        // A statement may retain the replaced file even when another
+        // publication has advanced the owner. Reserve before adopting it.
+        const bytes = std.math.cast(usize, incoming.fileBytes() +| @sizeOf(NamespaceRead)) orelse return error.ResourceBudgetExceeded;
+        if (!budget.tryReserve(bytes)) return error.ResourceBudgetExceeded;
+        errdefer budget.release(bytes);
+        var memory: ?*resource_manager_mod.BudgetedAllocator = null;
+        if (incoming.file != null) if (self.resource_manager) |resources| {
+            const charge = try self.alloc.create(resource_manager_mod.BudgetedAllocator);
+            charge.* = resource_manager_mod.BudgetedAllocator.init(resources, .dense_search_working_set, self.alloc, 1);
+            memory = charge;
+        };
+        result.* = .{
+            .owner = self,
+            .revision = revision,
+            .root = .{ .leann = incoming },
+            .leann_metadata = self.metadata,
+            .file_budget = budget,
+            .file_bytes = bytes,
+            .graph_memory = memory,
+        };
+        adopted = true;
+        self.leann_statement = result;
+        return result.retain();
     }
 
     pub fn captureNamespaceRead(self: *HBCIndex, revision: u64) !?*NamespaceRead {
-        if (!self.supportsNamespaceRead()) return null;
+        if (self.leann != null or !self.supportsNamespaceRead()) return null;
         const result = try self.alloc.create(NamespaceRead);
         errdefer self.alloc.destroy(result);
         result.* = .{ .owner = self, .revision = revision, .root = switch (self.env_owner) {
@@ -11135,6 +11200,10 @@ pub const HBCIndex = struct {
     }
 
     fn initOwnedRuntime(alloc: Allocator, path: []const u8, config: HBCConfig, opened: EnvOwner, store: vectorindex_store.NamespaceStore, metadata: IndexMetadata) !HBCIndex {
+        return initRuntimeForOwner(alloc, path, config, opened, store, metadata, false);
+    }
+
+    fn initRuntimeForOwner(alloc: Allocator, path: []const u8, config: HBCConfig, opened: EnvOwner, store: vectorindex_store.NamespaceStore, metadata: IndexMetadata, leann_reader: bool) !HBCIndex {
         var effective_config = config;
         if (metadata.version != hbc_index_version) return error.UnsupportedVersion;
         if (metadata.dims != config.dims) return error.DimensionMismatch;
@@ -11207,7 +11276,9 @@ pub const HBCIndex = struct {
         const cache_identity = try hbcCacheIdentityAlloc(alloc, path);
         errdefer alloc.free(cache_identity.stable_path);
 
-        const posting_wal_authoritative = if (opened == .native)
+        const posting_wal_authoritative = if (leann_reader)
+            false
+        else if (opened == .native)
             true
         else blk: {
             var readable_store = store;
@@ -13163,6 +13234,10 @@ pub const HBCIndex = struct {
         }
         if (self.native_posting_startup_snapshot) |*snapshot| snapshot.deinit();
         self.native_posting_startup_snapshot = null;
+        if (self.leann_statement) |root| {
+            root.release();
+            self.leann_statement = null;
+        }
         if (self.leann) |store| {
             store.deinit();
             self.leann = null;
@@ -26989,6 +27064,18 @@ pub const HBCIndex = struct {
             null;
         defer if (working) |*budget| budget.deinit();
         return store.searchWithWorkingAllocatorAndStats(self.alloc, if (working) |*budget| budget.allocator() else self.alloc, req, search_stats);
+    }
+
+    pub fn scoreStatementLeann(self: *HBCIndex, req: SearchRequest) !SearchResults {
+        if (!self.borrowed_env) return error.DenseSnapshotNeedsPrimary;
+        const graph = self.leann orelse return error.DenseSnapshotNeedsPrimary;
+        if (req.query.len != graph.opts.dims) return error.DimensionMismatch;
+        var working = if (self.resource_manager) |manager|
+            resource_manager_mod.BudgetedAllocator.init(manager, .dense_search_working_set, self.alloc, 1)
+        else
+            null;
+        defer if (working) |*budget| budget.deinit();
+        return graph.searchStatementPrimary(self.alloc, if (working) |*budget| budget.allocator() else self.alloc, req);
     }
 
     pub fn searchWithRequest(self: *HBCIndex, req: SearchRequest) !SearchResults {

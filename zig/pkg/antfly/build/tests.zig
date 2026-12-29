@@ -9174,6 +9174,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "time series pinned numeric ",
             "dense query bundle ",
             "db ordered timeline merge ",
+            "directory LEANN statement pin ",
             "db algebraic relational replay materializes typed rows and preserves document replay across cold owners",
             "cold algebraic schema reconciliation shares unchanged catalog",
             "db query capture yields ",

@@ -2719,6 +2719,64 @@ fn ownerTextMemoryEventually(owner: *client.Owner, table_name: []const u8) !clie
     }
 }
 
+test "selected owner readiness compiled internal LEANN query stays bounded across timeline activation and reopen" {
+    const imports = @import("antfly_local_sources");
+    const a = std.testing.allocator;
+    var directory = try imports.common_test_directory.TestDirectory.init("owner-bounded-leann");
+    defer directory.cleanup();
+    const open: abi.OpenRequest = .{
+        .path = .fromSlice(std.mem.span(directory.path().ptr)),
+        .table_name = .fromSlice("docs"),
+        .group_id = 7001,
+        .lsm_root_generation = 1,
+        .has_identity_namespace = 1,
+        .identity_table_id = 7,
+        .identity_shard_id = 7001,
+        .identity_range_id = 7001,
+        .has_initial_range = 1,
+        .initial_range_start = .fromSlice("a"),
+        .initial_range_end = .fromSlice("m"),
+        .indexes_json = .fromSlice(
+            \\{"profiles":{"type":"embeddings","external":true,"dimension":8,"algorithm":"leann","leann":{"max_degree":16}}}
+        ),
+    };
+    const bounds = imports.storage_statement_read_fence.RankedRead.rangeDigest("a", "m");
+    const instant = imports.storage_statement_timeline.Time.tick(4);
+    var entry: imports.storage_db_apply_receipts.visibility.Entry = undefined;
+    for ([_]bool{ false, true }) |reopened| {
+        var owner = try client.Owner.open(open);
+        defer owner.deinit();
+        const held = try owner.timelineOwner("docs", 7001);
+        if (!reopened) {
+            // The baseline adopts existing indexed rows. Once installed,
+            // the old unpinned dense executor must never serve this query.
+            var batch = try owner.batchJson("docs",
+                \\{"inserts":{"b":{"body":"left","_embeddings":{"profiles":[1,0,0,0,0,0,0,0]}},"k":{"body":"right","_embeddings":{"profiles":[0.5,0.5,0,0,0,0,0,0]}}},"sync_level":"full_index"}
+            );
+            defer batch.deinit();
+            entry = .{ .owner = .{ .lineage = @splat(1), .incarnation = held.binding.domain().? }, .term = 1, .index = 1, .predecessor = 0 };
+            _ = try held.applyOrderedTimelineBaseline(entry, instant, bounds);
+        } else {
+            _ = try held.verifyOrderedTimelineBaseline(entry, instant, bounds);
+        }
+        // This is the bare internal group POST shape. Leave spare hit
+        // capacity so a duplicate or a foreign posting cannot be hidden.
+        var response = try owner.queryJson("docs",
+            \\{"embeddings":{"profiles":[1,0,0,0,0,0,0,0]},"indexes":["profiles"],"limit":4}
+        );
+        defer response.deinit();
+        try std.testing.expect(response.identityReadGeneration() != null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, response.bytes(), .{});
+        defer parsed.deinit();
+        const results = parsed.value.object.get("responses").?.array.items;
+        try std.testing.expectEqual(1, results.len);
+        const hits = results[0].object.get("hits").?.object.get("hits").?.array.items;
+        try std.testing.expectEqual(2, hits.len);
+        try std.testing.expectEqualStrings("b", hits[0].object.get("_id").?.string);
+        try std.testing.expectEqualStrings("k", hits[1].object.get("_id").?.string);
+    }
+}
+
 test "opaque storage owner preserves dense profiles and captured identity" {
     const alloc = std.testing.allocator;
     const path = "/tmp/antfly-owner-dense-profile";

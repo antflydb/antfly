@@ -166,6 +166,12 @@ pub const LeannStore = struct {
     // Native capture must pin the graph we opened or published. A missing
     // file is an empty graph only before the first publication.
     published_graph: ?NativeFileGeneration = null,
+    // Only immutable statement readers can use this path. It owns neither
+    // a write backend nor a provider. A projection which has not published
+    // all graph records is scored from its matching primary transaction.
+    statement_count: ?u64 = null,
+    statement_scan: ?*const fn (*anyopaque, Allocator, *StatementScoring) anyerror!void = null,
+
     test_publications: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     test_staged_publications: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
 
@@ -527,6 +533,7 @@ pub const LeannStore = struct {
     }
 
     fn statsLocked(self: *const LeannStore) Stats {
+        if (self.statement_count) |count| return .{ .live = count, .pending = 0, .graph_nodes = 0, .deleted_nodes = 0 };
         if (self.replicated) |state| {
             const st = state.stats();
             return .{ .live = st.live, .graph_nodes = st.graph_nodes, .deleted_nodes = st.deleted_nodes, .pending = st.dirty };
@@ -770,11 +777,60 @@ pub const LeannStore = struct {
         return self.searchWithWorkingAllocatorAndStats(result_alloc, alloc, req, null);
     }
 
+    pub const StatementScoring = struct {
+        result_alloc: Allocator,
+        results: *search_results.SearchResults,
+        filter: *Filter,
+        metric: leann.Metric,
+        query: []const f32,
+        seen: u64 = 0,
+
+        pub fn check(self: *const @This()) !void {
+            if (self.filter.cancelled()) return error.Cancelled;
+            if (self.filter.request.deadline_ns) |deadline| if (@import("antfly_platform").time.monotonicNs() >= deadline)
+                return error.Timeout;
+        }
+
+        pub fn add(self: *@This(), id: u64, document: []const u8, vector: []f32) !void {
+            if (vector.len != self.query.len) return error.DimensionMismatch;
+            self.seen += 1;
+            if (!try self.filter.allows(id, document)) return;
+            if (self.metric == .cosine) normalize(vector);
+            const dist = leann.distance(self.metric, self.query, vector);
+            if (!std.math.isFinite(dist) or !self.filter.distanceAllowed(dist)) return;
+            self.results.addResultWithOwnedMetadata(id, dist, 0, if (self.filter.request.load_metadata)
+                try self.result_alloc.dupe(u8, document)
+            else
+                null);
+        }
+    };
+
+    pub fn searchStatementPrimary(self: *LeannStore, result_alloc: Allocator, a: Allocator, req: search_types.SearchRequest) !search_results.SearchResults {
+        const scan = self.statement_scan orelse return error.DenseSnapshotNeedsPrimary;
+        const loader = self.loader orelse return error.MissingVectorLoader;
+        var results = search_results.SearchResults.init(result_alloc, req.k);
+        errdefer results.deinit();
+        if (req.k == 0) return results;
+        var filter = try Filter.init(a, req);
+        defer filter.deinit(a);
+        const query = try a.dupe(f32, req.query);
+        defer a.free(query);
+        const metric: leann.Metric = @fromBackingInt(@intCast(@backingInt(self.opts.metric)));
+        if (metric == .cosine) normalize(query);
+        var scoring = StatementScoring{ .result_alloc = result_alloc, .results = &results, .filter = &filter, .metric = metric, .query = query };
+        try scan(loader.ctx, a, &scoring);
+        try scoring.check();
+        if (scoring.seen != (self.statement_count orelse self.stats().live)) return error.DenseSnapshotNeedsPrimary;
+        results.sort();
+        return results;
+    }
+
     pub fn searchWithWorkingAllocatorAndStats(self: *LeannStore, result_alloc: Allocator, alloc: Allocator, req: search_types.SearchRequest, search_stats: ?*leann.SearchStats) !search_results.SearchResults {
         if (search_stats) |profile| profile.* = .{};
         if (req.query.len != self.opts.dims) return error.DimensionMismatch;
         if (req.cancellation) |token| if (token.isCancelled()) return error.Cancelled;
         if (req.deadline_ns) |deadline| if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.Timeout;
+        if (self.statement_count != null) return self.searchStatementPrimary(result_alloc, alloc, req);
         if (!self.opts.transient) {
             try self.acquireSearchRead(req);
             defer self.lock.unlockShared(self.io);
@@ -1388,20 +1444,113 @@ pub const LeannStore = struct {
         defer file.close(self.io);
         const stat = try file.stat(self.io);
         if (stat.kind != .file) return error.UnsupportedFileType;
+        try self.readProtectedFile(file, stat.size, scope);
+        self.published_graph = NativeFileGeneration.fromStat(stat);
+        return true;
+    }
+
+    fn readProtectedFile(self: *LeannStore, file: std.Io.File, length: u64, scope: *const graph_cipher.Protection) !void {
         var buffer: [64 * 1024]u8 = undefined;
         var input = file.reader(self.io, &buffer);
-        const source = @import("../segment_source.zig").Source.borrowedFileReader(&input, stat.size);
+        const source = @import("../segment_source.zig").Source.borrowedFileReader(&input, length);
         var reader = try graph_cipher.Reader.open(source, scope, @intFromBool(self.opts.replicated));
         defer reader.deinit();
         var stream: graph_cipher.ReadStream = .{ .source = &reader };
         defer stream.deinit();
         const len = std.math.cast(usize, reader.length) orelse return error.FileTooBig;
-        self.readCheckedGraph(&stream.reader, len) catch |err| return stream.err orelse err;
-        self.published_graph = NativeFileGeneration.fromStat(stat);
-        return true;
+        self.readCheckedGraph(&stream.reader, len, true) catch |err| return stream.err orelse err;
     }
 
-    fn readCheckedGraph(self: *LeannStore, input: *std.Io.Reader, len: usize) !void {
+    /// The file handle, not its path, identifies the publication. The
+    /// catalog lease outlives the handle and owns the decryption scope.
+    pub const StatementPin = struct {
+        io: std.Io,
+        opts: Options,
+        seal: ?ReplaySeal,
+        count: u64,
+        file: ?std.Io.File = null,
+        generation: ?NativeFileGeneration = null,
+        protection: ?*const graph_cipher.Protection = null,
+
+        pub fn deinit(self: *@This()) void {
+            if (self.file) |file| file.close(self.io);
+            self.* = undefined;
+        }
+
+        pub fn fileBytes(self: *const @This()) u64 {
+            return if (self.generation) |g| g.size else 0;
+        }
+
+        pub fn same(self: *const @This(), other: *const @This()) bool {
+            return self.count == other.count and std.meta.eql(self.seal, other.seal) and
+                std.meta.eql(self.generation, other.generation);
+        }
+
+        pub fn reader(self: *const @This(), a: Allocator) !*LeannStore {
+            const view = try a.create(LeannStore);
+            errdefer a.destroy(view);
+            view.* = .{ .alloc = a, .io = self.io, .opts = self.opts, .path = try a.dupe(u8, "") };
+            errdefer a.free(view.path);
+            const file = self.file orelse {
+                view.statement_count = self.count;
+                return view;
+            };
+            const generation = self.generation.?;
+            if (!generation.matches(try file.stat(self.io))) return error.DenseSnapshotNeedsPrimary;
+            if (self.protection) |scope| {
+                try view.readProtectedFile(file, generation.size, scope);
+            } else {
+                var buffer: [64 * 1024]u8 = undefined;
+                var input = file.reader(self.io, &buffer);
+                try view.readCheckedGraph(&input.interface, std.math.cast(usize, generation.size) orelse return error.FileTooBig, false);
+            }
+            errdefer {
+                if (view.replicated) |state| {
+                    state.deinit();
+                    a.destroy(state);
+                }
+                view.discardDecoded();
+            }
+            if (!std.meta.eql(view.replaySeal().*, self.seal) or view.statsLocked().live != self.count)
+                return error.DenseSnapshotNeedsPrimary;
+            return view;
+        }
+    };
+
+    /// Capture is under the index apply guard. Never flush, deserialize or
+    /// wait for a graph mutation while the caller holds that guard.
+    pub fn pinStatement(self: *LeannStore, expected: ?ReplaySeal, sequence: u64) !?StatementPin {
+        if (comptime @import("builtin").os.tag == .freestanding) return null;
+        if (self.opts.transient or !self.lock.tryLockShared(self.io)) return null;
+        defer self.lock.unlockShared(self.io);
+        const actual = self.replaySeal().*;
+        if (actual) |seal| {
+            if (seal.applied_sequence != sequence) return null;
+            if (expected) |cut| if (!seal.sameIdentity(cut)) return null;
+        } else if (expected != null and sequence != 0) return null;
+        var opts = self.opts;
+        opts.storage = null;
+        opts.directory_index = null;
+        var pin = StatementPin{ .io = self.io, .opts = opts, .seal = actual, .count = self.statsLocked().live };
+        if (self.replicated) |state| {
+            if (state.bindings.count() != state.key_of.count()) return null;
+            pin.count = state.bindings.count();
+            if (self.durable_raft_index != state.applied_raft_index or state.dirty.count() != 0 or
+                state.replica.liveCount() != pin.count) return pin;
+        }
+        if (self.dirty or actual == null) return pin;
+        if (self.opts.storage) |storage| if (!storage.supportsHostPathGenerationPublication()) return pin;
+        const generation = self.published_graph orelse return null;
+        const file = try std.Io.Dir.cwd().openFile(self.io, self.path, .{ .follow_symlinks = false, .allow_directory = false });
+        errdefer file.close(self.io);
+        if (!generation.matches(try file.stat(self.io))) return error.DenseSnapshotNeedsPrimary;
+        pin.file = file;
+        pin.generation = generation;
+        if (self.graph_protection) |*scope| pin.protection = scope;
+        return pin;
+    }
+
+    fn readCheckedGraph(self: *LeannStore, input: *std.Io.Reader, len: usize, comptime protected: bool) !void {
         var src = leann.Frame{ .input = input, .remaining = len };
         var checked: leann.CheckedFrame = .{};
         try checked.init(&src, len);
@@ -1409,14 +1558,14 @@ pub const LeannStore = struct {
         if (self.opts.replicated) {
             const state = try self.alloc.create(replicated_mod.ReplicatedState);
             errdefer self.alloc.destroy(state);
-            state.* = try replicated_mod.ReplicatedState.readBody(self.alloc, replicatedOptions(self.opts), &checked.body, .protected);
+            state.* = try replicated_mod.ReplicatedState.readBody(self.alloc, replicatedOptions(self.opts), &checked.body, if (protected) .protected else .plaintext);
             errdefer state.deinit();
             try checked.finish();
             self.replicated = state;
             self.durable_raft_index = state.applied_raft_index;
         } else {
             errdefer self.discardDecoded();
-            try self.readBody(&checked.body);
+            try self.readBody(&checked.body, protected);
             try checked.finish();
         }
     }
@@ -1747,14 +1896,14 @@ pub const LeannStore = struct {
         if (@import("antfly_hash").Crc32.hash(body) != std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little)) return error.InvalidLeannStore;
         var input: std.Io.Reader = .fixed(body);
         var r = leann.Frame{ .input = &input, .remaining = body.len };
-        try self.readBody(&r);
+        try self.readBody(&r, false);
     }
 
-    fn readBody(self: *LeannStore, r: *leann.Frame) !void {
+    fn readBody(self: *LeannStore, r: *leann.Frame, comptime protected: bool) !void {
         r.expectMagic(magic) catch return error.InvalidLeannStore;
         const version = r.takeInt(u32, .little) catch return error.InvalidLeannStore;
         // Only plaintext graphs shipped before the replay seal.
-        if (self.graph_protection != null and version != format_version) return error.InvalidLeannStore;
+        if (protected and version != format_version) return error.InvalidLeannStore;
         if (version == 0 or version > format_version) return error.InvalidLeannStore;
         if (version >= 3) self.local_replay_seal = try replicated_mod.readReplaySeal(r);
         if ((r.takeInt(u32, .little) catch return error.InvalidLeannStore) != self.opts.dims) return error.DimensionMismatch;
@@ -2937,6 +3086,72 @@ test "leann managed reembed cache charges all storage shares pressure and releas
     try testing.expectEqual(@as(u64, 0), manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
 }
 
+test "directory LEANN statement pin survives publication and rejects stale replay seals" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(19), @splat(58));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    const dims = 16;
+    const data = try testData(a, 73, dims);
+    defer a.free(data);
+    var vectors = TestVectors{ .data = data, .dims = dims };
+    const opts = Options{
+        .directory_index = .{ .parent = &parent, .name = "profiles" },
+        .dims = dims,
+        .metric = .l2_squared,
+        .build_threshold = 32,
+    };
+    const first = ReplaySeal{ .root = 17, .namespace = @splat(1), .generation = 3, .config_hash = 7, .applied_sequence = 1 };
+    {
+        const writer = try LeannStore.open(a, io, root, opts);
+        defer writer.deinit();
+        writer.setLoader(vectors.loader());
+        try addAll(a, writer, data, dims, 0, 72);
+        try writer.publishReplaySeal(first, 0);
+    }
+
+    const writer = try LeannStore.open(a, io, root, opts);
+    defer writer.deinit();
+    writer.setLoader(vectors.loader());
+    var old = (try writer.pinStatement(first, 1)) orelse return error.TestUnexpectedResult;
+    defer old.deinit();
+    try testing.expect(old.fileBytes() != 0);
+    var other = first;
+    other.generation += 1;
+    try testing.expect(try writer.pinStatement(other, 1) == null);
+    try writer.apply(&[_]TestItem{}, &.{7});
+    try addAll(a, writer, data, dims, 72, 73);
+    var second = first;
+    second.applied_sequence = 2;
+    try writer.publishReplaySeal(second, 1);
+    try testing.expect(try writer.pinStatement(first, 1) == null);
+    var fresh = (try writer.pinStatement(second, 2)) orelse return error.TestUnexpectedResult;
+    defer fresh.deinit();
+    try testing.expect(!old.same(&fresh));
+
+    // Materialize both readers after same-count rename. No open by path
+    // may replace the original encrypted graph with the newer generation.
+    const before = try old.reader(a);
+    defer before.deinit();
+    before.setLoader(vectors.loader());
+    const after = try fresh.reader(a);
+    defer after.deinit();
+    try testing.expect(try before.getMetadata(a, 72) == null);
+    try testing.expect(try after.getMetadata(a, 7) == null);
+    const metadata = (try after.getMetadata(a, 72)) orelse return error.TestUnexpectedResult;
+    defer a.free(metadata);
+    try testing.expectEqualStrings("doc-72", metadata);
+    var found = try before.search(a, .{ .query = data[7 * dims ..][0..dims], .k = 1, .filter_ids = &.{7} });
+    defer found.deinit();
+    try testing.expectEqual(@as(usize, 1), found.items.items.len);
+    try testing.expectEqual(@as(u64, 7), found.items.items[0].vector_id);
+}
+
 test "directory LEANN graph authenticates checkpoint bytes and pending vectors on cold open" {
     const a = testing.allocator;
     const io = testing.io;
@@ -3164,7 +3379,7 @@ test "LEANN released plaintext graphs remain readable only through the plaintext
             };
             defer protected.releaseProtection();
             var input: std.Io.Reader = .fixed(plain);
-            try testing.expectError(if (replicated) error.InvalidLeannState else error.InvalidLeannStore, protected.readCheckedGraph(&input, plain.len));
+            try testing.expectError(if (replicated) error.InvalidLeannState else error.InvalidLeannStore, protected.readCheckedGraph(&input, plain.len, true));
         }
     }
 }

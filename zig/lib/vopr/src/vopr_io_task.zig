@@ -1322,7 +1322,14 @@ test "task stack unwinding terminates before entering the scheduler stack" {
         noinline fn capture(self: *@This()) void {
             var addresses: [128]usize = undefined;
             const trace = std.debug.captureCurrentStackTrace(.{}, &addresses);
-            std.debug.assert(trace.return_addresses.len > 0);
+            // Zig returns an empty trace when tracing is disabled, the
+            // default for stripped builds. Exercise allocation before and
+            // after yielding the fiber in that configuration too.
+            if (std.options.allow_stack_tracing) {
+                std.debug.assert(trace.return_addresses.len > 0);
+            } else {
+                std.debug.assert(trace.return_addresses.len == 0);
+            }
             std.debug.assert(trace.return_addresses.len < addresses.len);
             std.debug.assert(trace.skipped == .none);
             // SafeAllocator captures allocation/free traces too; keep that

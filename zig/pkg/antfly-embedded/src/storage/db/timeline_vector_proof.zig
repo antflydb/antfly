@@ -187,10 +187,15 @@ pub const Catalog = struct {
         const binding = ordered.value.command.binding;
         if (binding.effect_protocol < 17 or !std.meta.eql(namespace, ordered.value.command.namespace))
             return error.UnsupportedTimelineEffect;
+        var stage: enum { inventory, authority, obligations, producers } = .inventory;
+        errdefer std.log.debug("statement vector catalog pending stage={s} donor={}", .{ @tagName(stage), donor });
         try inventory.requireReady(a, txn, namespace, binding);
+        stage = .authority;
         const guarded = @import("guarded_vector_merge.zig");
         const authority = try guarded.authority(txn, namespace, binding);
+        stage = .obligations;
         if (donor) try guarded.requireCut(txn, authority, null);
+        stage = .producers;
         var result = Catalog{ .namespace = namespace, .binding = binding };
         for (plan.generated_templates) |request| {
             if (request.kind != .dense_embedding) continue;

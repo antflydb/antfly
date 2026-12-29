@@ -176,8 +176,12 @@ fn validateSnapshotOutput(
 }
 
 pub fn requireCut(txn: anytype, active: publication.Authority, pin: ?[32]u8) !void {
+    var stage: enum { drain, validation, seal } = .drain;
+    errdefer std.log.debug("vector transfer pending stage={s} sealed={}", .{ @tagName(stage), pin != null });
     const state = try obligations.requireDrained(txn, active);
+    stage = .validation;
     try validation.requireComplete(txn, active);
+    stage = .seal;
     if (!std.meta.eql(state.sealed_attempt, pin)) return error.ArtifactCatalogDrift;
 }
 
