@@ -6187,6 +6187,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, insert_route_tests, "install-hbc-insert-route-bench", "Install the replacement batch routing benchmark", "hbc-insert-route-bench");
     b.step("antfly-hbc-insert-route-test", "Check exact and quantized replacement batch routing")
         .dependOn(&addFilteredTestRunArtifact(b, insert_route_tests).step);
+    const subgroup_tests = b.addTest(.{
+        .root_module = antfly_test_mod,
+        .filters = &.{"subgroup"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-hbc-subgroup-test", "Check subgroup scoring, updates and reopen with flat and tree routing")
+        .dependOn(&addFilteredTestRunArtifact(b, subgroup_tests).step);
     const split_matrix_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{"five qualification-sized leaf splits"},

@@ -5503,7 +5503,11 @@ fn rerankResultsWithCachePolicy(
 
     var rerank_selection = selectRerankCandidatesInto(scratch.flags[0..ranked_items.len], ranked_items, rerankBoundaryK(req), req, self.config.rerank_policy);
 
-    const complete_scores = req.exact_result_scores and self.config.rerank_policy != .never;
+    // A group certificate only excludes distant rows. It does not turn
+    // an unambiguous four-bit estimate into an authoritative score.
+    const certified_page = profile.subgroup_leaves_scored != 0 and
+        (if (comptime @hasDecl(childType(@TypeOf(self)), "nativeCertifiedSubgroupsEnabled")) self.nativeCertifiedSubgroupsEnabled() else false);
+    const complete_scores = (req.exact_result_scores or certified_page) and self.config.rerank_policy != .never;
     // Postprocessing may select any returned row. Use the full window for
     // exact completion and its stop proof, keeping pairwise diagnostics at
     // the requested rerank boundary.

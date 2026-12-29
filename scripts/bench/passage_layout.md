@@ -836,9 +836,11 @@ The driver saves the receipt before rejecting changed rankings,
 insufficient pressure, missing certification evidence or skipped arrivals.
 Keep rejected receipts separate from passing storage comparisons.
 
-Run the smaller model without Docker from the same Zig directory.
+Run the native lifecycle checks and the smaller model without Docker from
+the same Zig directory.
 
 ```sh
+python3 tools/run_bounded_zig_build.py -- build antfly-hbc-subgroup-test
 zig test -OReleaseFast --dep codec -Mroot=lib/vectorindex/four_bit_pruning.zig \
   --dep antfly_tile -Mcodec=lib/vector/src/rabitq_ex.zig \
   -Mantfly_tile=lib/tile/src/mod.zig --test-filter 'four-bit threshold'
