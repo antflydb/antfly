@@ -1121,6 +1121,7 @@ pub const Detail = enum(c_int) {
     // The four intervening detail IDs are already assigned on main.
     model_chunk_empty_video_window = 993,
     model_chunk_malformed_video_packet,
+    unsupported_hierarchy_grouping = 1230,
     read_request_timeout = 1240,
     read_execution_timeout = 1241,
     read_model_load_timeout = 1242,
@@ -1853,7 +1854,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidTableIndexMetadata => status(.invalid_argument, .invalid_table_index_metadata),
         error.InvalidEnrichmentConfig => status(.invalid_argument, .invalid_enrichment_config),
         error.UnsupportedQueryRequest, error.UnsupportedAggregation => status(.unsupported, .unsupported_query_request),
-        error.UnsupportedHierarchyGrouping => status(.unsupported, .unsupported_query_request),
+        error.UnsupportedHierarchyGrouping => status(.unsupported, .unsupported_hierarchy_grouping),
         error.UnsupportedNodeFilterQuery => status(.invalid_argument, .unsupported_node_filter_query),
         error.UnsupportedFilterQueryRequest => status(.unsupported, .unsupported_filter_query_request),
         error.UnsupportedExclusionQueryRequest => status(.unsupported, .unsupported_exclusion_query_request),
@@ -2909,6 +2910,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .unsupported_exclusion_query_request => "UnsupportedExclusionQueryRequest",
         .unsupported_sync_level => "UnsupportedSyncLevel",
         .unsupported_exact_sort => "UnsupportedExactSort",
+        .unsupported_hierarchy_grouping => "UnsupportedHierarchyGrouping",
         .unsupported_version => "UnsupportedVersion",
         .timeout => "Timeout",
         .read_index_timeout => "ReadIndexTimeout",
@@ -3901,6 +3903,13 @@ test "index dependency conflicts preserve identity across owner callbacks" {
         try std.testing.expectEqual(@backingInt(Code.conflict), result.code);
         try std.testing.expectEqual(err, errorFromStatus(result));
     }
+}
+
+test "unsupported unit grouping retains its dedicated callback detail" {
+    const result = statusFromError(error.UnsupportedHierarchyGrouping);
+    try std.testing.expectEqual(@backingInt(Code.unsupported), result.code);
+    try std.testing.expectEqual(@as(c_int, 1230), result.detail);
+    try std.testing.expectEqual(error.UnsupportedHierarchyGrouping, errorFromStatus(result));
 }
 
 test "index alias owner failures retain their runtime identities" {

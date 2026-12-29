@@ -9600,9 +9600,13 @@ fn distributedSearchShardRequest(
     if (req.hierarchy_group_level == .unit or req.hierarchy_children != null) {
         copy.defer_hierarchy_child_hydration = true;
         if (req.hierarchy_group_level == .unit) {
-            // The internal revision envelope is transported through `_source`
-            // and removed before the public response is encoded.
+            // The shard supplies the revision and selected passages. Only
+            // the coordinator can read both routed ancestors at this cut.
             copy.include_stored = true;
+            copy.hierarchy_include_source = false;
+            copy.hierarchy_include_unit = false;
+            copy.hierarchy_source_fields = &.{};
+            copy.hierarchy_unit_fields = &.{};
         }
     }
     return copy;
@@ -10242,70 +10246,55 @@ fn graphHydrateOnPreparedDb(
 
 const validateGraphHydrateIncomingIndexIdentity = physical_local_query.validateGraphHydrateIncomingIndexIdentity;
 
+const GroupedMatchExpansion = struct {
+    request: db_mod.types.SearchRequest,
+    parent_ids: []const []const u8,
+
+    fn deinit(self: @This(), alloc: std.mem.Allocator) void {
+        for (self.request.hierarchy_unit_keys) |key| alloc.free(key);
+        alloc.free(self.request.hierarchy_unit_keys);
+        alloc.free(self.parent_ids);
+    }
+};
+
 fn canonicalGroupedMatchExpansionPlanAlloc(
     alloc: std.mem.Allocator,
     req: db_mod.types.SearchRequest,
     result: db_mod.types.SearchResult,
-) !struct { request: db_mod.types.SearchRequest, parent_ids: []const []const u8, filter_json: ?[]u8 = null } {
+) !GroupedMatchExpansion {
     const parent_ids = try alloc.alloc([]const u8, result.hits.len);
     errdefer alloc.free(parent_ids);
-    for (result.hits, 0..) |hit, i| {
-        parent_ids[i] = if (req.hierarchy_group_level == .unit)
-            (hit.artifact_ref orelse return error.InvalidQueryRequest).document_id
-        else
-            hit.id;
+    const by_unit = req.hierarchy_group_level == .unit;
+    const units = try alloc.alloc([]const u8, if (by_unit) result.hits.len else 0);
+    var initialized: usize = 0;
+    errdefer {
+        for (units[0..initialized]) |key| alloc.free(key);
+        alloc.free(units);
     }
+    for (result.hits, parent_ids) |hit, *parent| {
+        if (!by_unit) {
+            parent.* = hit.id;
+            continue;
+        }
+        // A source may own many unit groups. Public predicates are evaluated
+        // on that source, while expansion must select the exact producer and
+        // unit using member identity, even after externalizing the hit ID.
+        const ref = hit.artifact_ref orelse return error.InvalidQueryRequest;
+        const unit = ref.unit_id orelse return error.InvalidQueryRequest;
+        if (ref.kind != .asset) return error.InvalidQueryRequest;
+        parent.* = ref.document_id;
+        units[initialized] = try internal_keys.documentUnitArtifactKeyAlloc(alloc, ref.document_id, ref.name, unit);
+        initialized += 1;
+    }
+    std.mem.sort([]const u8, units, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
     const snapshot_req = requestWithResultIdentityGeneration(req, result);
     var request = db_mod.types.canonicalGroupedMatchExpansionRequest(snapshot_req, parent_ids);
-    const filter_json = if (req.hierarchy_group_level == .unit)
-        try hierarchyUnitGroupsFilterJsonAlloc(alloc, req.filter_query_json, result.hits)
-    else
-        null;
-    if (filter_json) |value| request.filter_query_json = value;
-    return .{
-        .request = request,
-        .parent_ids = parent_ids,
-        .filter_json = filter_json,
-    };
-}
-
-fn hierarchyUnitGroupsFilterJsonAlloc(
-    alloc: std.mem.Allocator,
-    existing_filter_json: []const u8,
-    hits: []const db_mod.types.SearchHit,
-) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    defer out.deinit(alloc);
-    if (existing_filter_json.len > 0) {
-        try out.appendSlice(alloc, "{\"bool\":{\"must\":[");
-        try out.appendSlice(alloc, existing_filter_json);
-        try out.appendSlice(alloc, ",");
-    }
-    try out.appendSlice(alloc, "{\"bool\":{\"should\":[");
-    for (hits, 0..) |hit, i| {
-        const artifact_ref = hit.artifact_ref orelse return error.InvalidQueryRequest;
-        const unit_id = artifact_ref.unit_id orelse return error.InvalidQueryRequest;
-        const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(
-            alloc,
-            artifact_ref.document_id,
-            artifact_ref.name,
-            unit_id,
-        );
-        defer alloc.free(unit_key);
-        if (i > 0) try out.append(alloc, ',');
-        const encoded_doc_id = try std.json.Stringify.valueAlloc(alloc, artifact_ref.document_id, .{});
-        defer alloc.free(encoded_doc_id);
-        const encoded_unit_key = try std.json.Stringify.valueAlloc(alloc, unit_key, .{});
-        defer alloc.free(encoded_unit_key);
-        try out.appendSlice(alloc, "{\"bool\":{\"must\":[{\"term\":{\"path\":\"/_parent_doc_key\",\"value\":");
-        try out.appendSlice(alloc, encoded_doc_id);
-        try out.appendSlice(alloc, "}},{\"term\":{\"path\":\"/_parent_unit_key\",\"value\":");
-        try out.appendSlice(alloc, encoded_unit_key);
-        try out.appendSlice(alloc, "}}]}}");
-    }
-    try out.appendSlice(alloc, "]}}");
-    if (existing_filter_json.len > 0) try out.appendSlice(alloc, "]}}");
-    return try out.toOwnedSlice(alloc);
+    request.hierarchy_unit_keys = units;
+    return .{ .request = request, .parent_ids = parent_ids };
 }
 
 fn applyCanonicalGroupedMatchExpansion(
@@ -10382,6 +10371,13 @@ fn takeGroupedUnitRevisionEnvelopeFingerprintAlloc(
     const fingerprint = try groupedUnitRevisionEnvelopeFingerprintAlloc(alloc, stored);
     alloc.free(stored);
     hit.stored_data = null;
+    // Retire any provisional ancestor sent by an older shard. Neither
+    // its projection nor its revision can stand in for the routed lookup.
+    if (hit.ancestor_unit_data) |bytes| alloc.free(bytes);
+    if (hit.ancestor_source_data) |bytes| alloc.free(bytes);
+    hit.ancestor_unit_data = null;
+    hit.ancestor_source_data = null;
+    hit.projected_ancestors = .{};
     return fingerprint;
 }
 
@@ -10637,7 +10633,12 @@ fn hydrateDistributedGroupedUnitHits(
         return;
     }
 
-    const stored_fields = try hierarchyNavigationLookupFieldsAlloc(alloc, req.fields, req.include_all_fields);
+    // An expanded hit projection can include reranker inputs. Keep the
+    // original positions until its final mask runs. Ancestor lookups
+    // request their own exact projections and only need marker removal.
+    var stored = try hierarchy_navigation.DeferredFields.init(alloc, req.fields, req.include_all_fields, req.include_stored and req.defer_stored_projection);
+    defer stored.deinit(alloc);
+    const stored_fields = try hierarchyNavigationLookupFieldsAlloc(alloc, stored.fields, stored.include_all);
     defer alloc.free(stored_fields);
     const unit_fields = try hierarchyNavigationLookupFieldsAlloc(
         alloc,
@@ -10646,7 +10647,7 @@ fn hydrateDistributedGroupedUnitHits(
     );
     defer alloc.free(unit_fields);
     const validation_fields = [_][]const u8{hierarchy_navigation_unit_fingerprint_field};
-    const stored_options = hierarchyNavigationLookupOptions(req, stored_fields, req.include_all_fields);
+    const stored_options = hierarchyNavigationLookupOptions(req, stored_fields, stored.include_all);
     const unit_options = hierarchyNavigationLookupOptions(req, unit_fields, req.hierarchy_unit_include_all_fields);
     const validation_options = hierarchyNavigationLookupOptions(req, &validation_fields, false);
     const source_options = hierarchyNavigationLookupOptions(
@@ -10949,7 +10950,15 @@ fn hydrateDistributedGroupedUnitHits(
             const projected = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, response.json);
             defer alloc.free(projected);
             if (req.include_stored) hit.stored_data = try alloc.dupe(u8, projected);
-            if (req.hierarchy_include_unit) hit.ancestor_unit_data = try alloc.dupe(u8, projected);
+            if (req.hierarchy_include_unit) {
+                hit.ancestor_unit_data = try alloc.dupe(u8, projected);
+                hit.projected_ancestors.unit = sameLookupProjection(
+                    stored.fields,
+                    stored.include_all,
+                    req.hierarchy_unit_fields,
+                    req.hierarchy_unit_include_all_fields,
+                );
+            }
         } else {
             if (req.include_stored) {
                 const response = slot.stored_response orelse return error.StorageReadTemporarilyUnavailable;
@@ -10958,24 +10967,32 @@ fn hydrateDistributedGroupedUnitHits(
             if (req.hierarchy_include_unit) {
                 const response = slot.unit_response orelse return error.StorageReadTemporarilyUnavailable;
                 hit.ancestor_unit_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, response.json);
+                hit.projected_ancestors.unit = true;
             }
         }
         if (hit_source_indexes[hit_index]) |source_index| {
             const source_response = slots[result.hits.len + source_index].source_response orelse
                 return error.StorageReadTemporarilyUnavailable;
             hit.ancestor_source_data = try alloc.dupe(u8, source_response.json);
+            hit.projected_ancestors.source = true;
         }
 
         // Every bounded match belongs to this unit group, so reuse the routed
         // ancestor payloads instead of issuing per-chunk lookups.
         for (hit.chunk_hits) |*match| {
-            if (req.hierarchy_include_unit and match.ancestor_unit_data == null) {
+            if (req.hierarchy_include_unit) {
+                if (match.ancestor_unit_data) |bytes| alloc.free(bytes);
+                match.ancestor_unit_data = null;
                 match.ancestor_unit_data = try alloc.dupe(u8, hit.ancestor_unit_data orelse
                     return error.StorageReadTemporarilyUnavailable);
+                match.projected_ancestors.unit = hit.projected_ancestors.unit;
             }
-            if (req.hierarchy_include_source and match.ancestor_source_data == null) {
+            if (req.hierarchy_include_source) {
+                if (match.ancestor_source_data) |bytes| alloc.free(bytes);
+                match.ancestor_source_data = null;
                 match.ancestor_source_data = try alloc.dupe(u8, hit.ancestor_source_data orelse
                     return error.StorageReadTemporarilyUnavailable);
+                match.projected_ancestors.source = hit.projected_ancestors.source;
             }
         }
     }
@@ -11412,8 +11429,7 @@ fn queryProvisionedAcrossGroupsAtGenerations(
     }
 
     const expansion = try canonicalGroupedMatchExpansionPlanAlloc(alloc, req, selected);
-    defer alloc.free(expansion.parent_ids);
-    defer if (expansion.filter_json) |value| alloc.free(value);
+    defer expansion.deinit(alloc);
     const expanded_generations = try alloc.alloc(?u64, group_ids.len);
     defer alloc.free(expanded_generations);
     @memset(expanded_generations, null);
@@ -11592,8 +11608,7 @@ fn queryHostedAcrossGroupsAtGenerations(
     }
 
     const expansion = try canonicalGroupedMatchExpansionPlanAlloc(alloc, req, selected);
-    defer alloc.free(expansion.parent_ids);
-    defer if (expansion.filter_json) |value| alloc.free(value);
+    defer expansion.deinit(alloc);
     const expanded_generations = try alloc.alloc(?u64, group_ids.len);
     defer alloc.free(expanded_generations);
     @memset(expanded_generations, null);
@@ -16740,6 +16755,7 @@ fn queryRemoteWithScratch(
     // Its authenticated cut pins those generations; the current carrier has
     // no scalar generation to attest. Ordinary shard reads still require one.
     parsed.identity_read_generation = result.identity_read_generation;
+    db_mod.types.ProjectedAncestors.markWorkerOutput(req, parsed.hits);
     if (parsed.identity_read_generation == null and !usesRetainedQueryCarrier(req)) return error.InvalidQueryRequest;
     if (req.document_authority_mode != .none and req.document_authority_mode != .lookup) {
         if (parsed.document_authority_version != 1) {
@@ -20600,7 +20616,7 @@ fn consumerTests() type {
                 .limit = 10,
             };
             const expansion = try canonicalGroupedMatchExpansionPlanAlloc(alloc, req, selected);
-            defer alloc.free(expansion.parent_ids);
+            defer expansion.deinit(alloc);
             try std.testing.expectEqual(@as(u32, 0), expansion.request.offset);
             try std.testing.expectEqual(@as(u32, 2), expansion.request.limit);
             try std.testing.expectEqual(@as(usize, 2), expansion.request.filter_doc_ids.len);
@@ -20731,16 +20747,24 @@ fn consumerTests() type {
                     inner_alloc: std.mem.Allocator,
                     _: []const u8,
                     key: []const u8,
-                    _: db_mod.types.LookupOptions,
+                    options: db_mod.types.LookupOptions,
                     consistency_inner: raft_mod.ReadConsistency,
                 ) !?LookupResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     const json = if (std.mem.eql(u8, key, "doc:a")) blk: {
                         try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency_inner);
+                        try std.testing.expect(!options.include_all_fields);
+                        try std.testing.expectEqual(2, options.fields.len);
+                        try std.testing.expectEqualStrings("title", options.fields[0]);
+                        try std.testing.expectEqualStrings("tags.1.name", options.fields[1]);
                         self.source_calls += 1;
                         break :blk "{\"title\":\"source\"}";
                     } else blk: {
                         try std.testing.expectEqual(raft_mod.ReadConsistency.stale, consistency_inner);
+                        try std.testing.expectEqual(3, options.fields.len);
+                        try std.testing.expectEqualStrings("text", options.fields[0]);
+                        try std.testing.expectEqualStrings("provenance", options.fields[1]);
+                        try std.testing.expectEqualStrings(hierarchy_navigation_unit_fingerprint_field, options.fields[2]);
                         self.unit_calls += 1;
                         break :blk "{\"text\":\"unit\",\"_artifact_unit_fingerprint\":\"private\"}";
                     };
@@ -20752,9 +20776,16 @@ fn consumerTests() type {
             for (hits, 0..) |*hit, i| {
                 const unit_id = if (i == 0) "page:000001" else "page:000002";
                 const matches = try alloc.alloc(db_mod.types.ChunkHit, 1);
-                matches[0] = .{ .id = try std.fmt.allocPrint(alloc, "chunk:{d}", .{i}) };
+                matches[0] = .{
+                    .id = try std.fmt.allocPrint(alloc, "chunk:{d}", .{i}),
+                    .ancestor_unit_data = try alloc.dupe(u8, "{}"),
+                    .ancestor_source_data = try alloc.dupe(u8, "{}"),
+                    .projected_ancestors = .{ .source = true, .unit = true },
+                };
                 hit.* = .{
                     .id = try std.fmt.allocPrint(alloc, "unit:{d}", .{i}),
+                    .ancestor_unit_data = try alloc.dupe(u8, "{}"),
+                    .ancestor_source_data = try alloc.dupe(u8, "{}"),
                     .stored_data = try alloc.dupe(u8, "{\"_hierarchy_unit_revision_token\":\"private\"}"),
                     .artifact_ref = .{
                         .document_id = try alloc.dupe(u8, "doc:a"),
@@ -20780,14 +20811,15 @@ fn consumerTests() type {
                 .{
                     .hierarchy_group_level = .unit,
                     .include_stored = true,
+                    .defer_stored_projection = true,
                     .include_all_fields = false,
-                    .fields = &.{"text"},
+                    .fields = &.{ "text", "provenance.page_bbox.2" },
                     .hierarchy_include_unit = true,
                     .hierarchy_unit_include_all_fields = false,
-                    .hierarchy_unit_fields = &.{"text"},
+                    .hierarchy_unit_fields = &.{ "text", "provenance.page_bbox.2" },
                     .hierarchy_include_source = true,
                     .hierarchy_source_include_all_fields = false,
-                    .hierarchy_source_fields = &.{"title"},
+                    .hierarchy_source_fields = &.{ "title", "tags.1.name" },
                 },
                 &result,
                 .read_index,
@@ -20801,6 +20833,8 @@ fn consumerTests() type {
                 try std.testing.expectEqualStrings("{\"title\":\"source\"}", hit.ancestor_source_data.?);
                 try std.testing.expectEqualStrings(hit.ancestor_unit_data.?, hit.chunk_hits[0].ancestor_unit_data.?);
                 try std.testing.expectEqualStrings(hit.ancestor_source_data.?, hit.chunk_hits[0].ancestor_source_data.?);
+                try std.testing.expect(!hit.chunk_hits[0].projected_ancestors.unit);
+                try std.testing.expect(hit.chunk_hits[0].projected_ancestors.source);
             }
         }
 
@@ -22939,10 +22973,10 @@ fn consumerTests() type {
             try std.testing.expectEqual(db_mod.types.ArtifactKind.asset, match.artifact_ref.?.source.?.kind);
         }
 
-        test "storage-kernel search result preserves sort and hierarchy identity" {
+        test "parseRemoteSearchResult preserves storage kernel sort and hierarchy identity" {
             const alloc = std.testing.allocator;
             var result = try parseStorageKernelSearchResult(alloc,
-                \\{"responses":[{"hits":{"total":{"value":1,"relation":"exact"},"hits":[{"_id":"doc:a","_score":0.8,"_sort":[42,"doc:a"],"_source":{"title":"source"},"hierarchy":{"level":"source","parent_doc_key":"doc:a","ancestors":{"source":{"id":"doc:a","document":{"title":"source"}}},"chunks":[{"_id":"chunk:a:1","_score":0.7,"_source":{"text":"alpha"},"hierarchy":{"level":"chunk","parent_doc_key":"doc:a","parent_unit_id":"page:1","artifact":{"name":"chunks","kind":"chunk","chunk_id":1,"unit_id":"page:1","source":{"name":"pages","kind":"asset","unit_id":"page:1"}},"ancestors":{"source":{"id":"doc:a","document":{"title":"source"}},"unit":{"id":"page:1","document":{"page":1}}}}}]}}],"max_score":0.8},"took":1,"status":200,"table":"docs"}]}
+                \\{"responses":[{"hits":{"total":{"value":1,"relation":"exact"},"hits":[{"_id":"doc:a","_score":0.8,"_sort":[42,"doc:a"],"_source":{"title":"source"},"hierarchy":{"level":"source","parent_doc_key":"doc:a","ancestors":{"source":{"id":"doc:a","document":{"title":"source"}}},"chunks":[{"_id":"chunk:a:1","_score":0.7,"_source":{"text":"alpha"},"hierarchy":{"level":"chunk","parent_doc_key":"doc:a","parent_unit_id":"page:1","artifact":{"name":"chunks","kind":"chunk","chunk_id":1,"unit_id":"page:1","source":{"name":"pages","kind":"asset","unit_id":"page:1"}},"ancestors":{"source":{"id":"doc:a","document":{"title":"source"}},"unit":{"id":"page:1","artifact_name":"pages","provenance":{"bbox":[0,2]},"document":{"page":1}}}}}]}}],"max_score":0.8},"took":1,"status":200,"table":"docs"}]}
             );
             defer result.deinit();
 
@@ -22961,6 +22995,31 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings("page:1", chunk.artifact_ref.?.unit_id.?);
             try std.testing.expectEqualStrings("pages", chunk.artifact_ref.?.source.?.name);
             try std.testing.expectEqualStrings("page:1", chunk.artifact_ref.?.source.?.unit_id.?);
+
+            // Only the requesting adapter can mark projected bodies. The
+            // worker returned a unit for the child, not for the parent.
+            try std.testing.expect(!chunk.projected_ancestors.source);
+            try std.testing.expect(!chunk.projected_match);
+            db_mod.types.ProjectedAncestors.markWorkerOutput(.{
+                .hierarchy_grouped_matches = true,
+                .hierarchy_match_include_all_fields = false,
+                .hierarchy_match_fields = &.{"text"},
+                .hierarchy_include_source = true,
+                .hierarchy_source_include_all_fields = false,
+                .hierarchy_source_fields = &.{"title"},
+                .hierarchy_include_unit = true,
+                .hierarchy_unit_include_all_fields = false,
+                .hierarchy_unit_fields = &.{"page"},
+            }, result.hits);
+            var copy = try result.hits[0].clone(alloc);
+            defer copy.deinit(alloc);
+            try std.testing.expect(copy.projected_ancestors.source);
+            try std.testing.expect(!copy.projected_ancestors.unit);
+            const projected = copy.chunk_hits[0].projected_ancestors;
+            try std.testing.expect(projected.source and projected.unit);
+            try std.testing.expect(copy.chunk_hits[0].projected_match);
+            try std.testing.expectEqualStrings("{\"artifact_name\":\"pages\",\"provenance\":{\"bbox\":[0,2]}}", copy.chunk_hits[0].unit_metadata_json);
+            try std.testing.expect(copy.chunk_hits[0].unit_metadata_json.ptr != chunk.unit_metadata_json.ptr);
         }
 
         test "parseRemoteSearchResult preserves typed graph rows and hydrated documents" {
@@ -24556,10 +24615,24 @@ fn consumerTests() type {
                     .unit_id = @constCast("page:000001"),
                 },
             }};
-            const exact_filter = try hierarchyUnitGroupsFilterJsonAlloc(alloc, "", &selected);
-            defer alloc.free(exact_filter);
-            try std.testing.expect(std.mem.indexOf(u8, exact_filter, "_parent_unit_key") != null);
-            try std.testing.expect(std.mem.indexOf(u8, exact_filter, "_parent_unit_id") == null);
+            var expansion = try canonicalGroupedMatchExpansionPlanAlloc(alloc, round_trip.req, .{
+                .alloc = alloc,
+                .hits = @constCast(&selected),
+                .total_hits = 1,
+            });
+            defer expansion.deinit(alloc);
+            try std.testing.expectEqual(0, expansion.request.filter_query_json.len);
+            try std.testing.expectEqualStrings("doc:a", expansion.parent_ids[0]);
+            const key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, "doc:a", "document_units_v1", "page:000001");
+            defer alloc.free(key);
+            expansion.request.defer_hierarchy_child_hydration = true;
+            const wire = try encodeQueryRequest(alloc, expansion.request);
+            defer alloc.free(wire);
+            var worker = try query_api.parseQueryRequest(alloc, null, "docs", wire);
+            defer worker.deinit(alloc);
+            try std.testing.expectEqual(1, worker.req.hierarchy_unit_keys.len);
+            try std.testing.expectEqualStrings(key, worker.req.hierarchy_unit_keys[0]);
+            try std.testing.expectEqualStrings("doc:a", worker.req.filter_doc_ids[0]);
         }
 
         test "encode query request round-trips composed bleve full_text queries" {

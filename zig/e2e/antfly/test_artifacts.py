@@ -294,6 +294,21 @@ def test_default_text_index_tracks_chunks_without_a_named_consumer(stateful_api)
 
     write("firstterm")
     check("firstterm")
+
+    # This index mixes primary documents with chunks. The primary rows
+    # have no unit identity, so unit grouping must fail at the query boundary.
+    grouped = api._request(
+        "POST",
+        f"/tables/{table}/query",
+        {
+            "full_text_index": index,
+            "full_text_search": {"field": "body", "match": "firstterm"},
+            "fields": [],
+            "hierarchy": {"group_by": {"level": "unit"}},
+        },
+    )
+    assert grouped.status_code == 422, grouped.text
+    assert grouped.json()["error"] == "unsupported_hierarchy_grouping"
     api.restart_server()
     check("firstterm")
 
@@ -646,14 +661,14 @@ def _region_window_pdf(
 
 
 @pytest.fixture
-def _local_pdf_publication(stateful_api):
-    # v0.3.x has no replicated document extraction worker. A reader
-    # publication cannot arrive on the Raft fixture, even on the first PUT.
+def _local_extraction_publication(stateful_api):
+    # v0.3.x publishes extracted units locally. Its ordered asset worker
+    # accepts document-scoped producers only, including on the first PUT.
     if stateful_api.uses_stateful_raft:
-        pytest.skip("requires the v0.3.x standalone PDF publisher")
+        pytest.skip("requires the v0.3.x standalone document extraction publisher")
 
 
-@pytest.mark.usefixtures("_local_pdf_publication")
+@pytest.mark.usefixtures("_local_extraction_publication")
 @pytest.mark.parametrize(
     "hidden_layer,corroborate,disposition",
     [
@@ -1050,7 +1065,7 @@ def test_pdf_transcript_edit_republishes_without_reader(
     assert server.stats()["png_requests"] == reads
 
 
-@pytest.mark.usefixtures("_local_pdf_publication")
+@pytest.mark.usefixtures("_local_extraction_publication")
 @pytest.mark.parametrize(
     "alternate_result", ["matching", "stamp", "transcript", "compare"]
 )
@@ -1938,7 +1953,7 @@ def test_generator_rotation_replays_attributed_outputs_only(
     assert calls() == [model("a"), model("b"), model("c")]
 
 
-@pytest.mark.usefixtures("_local_pdf_publication")
+@pytest.mark.usefixtures("_local_extraction_publication")
 @pytest.mark.parametrize("contact_sheet", [True, False])
 def test_pdf_failed_grounding_keeps_plain_alternate_private(
     stateful_api, pdf_ocr_e2e_server, contact_sheet
@@ -2067,7 +2082,7 @@ def _rotation_reader_config(server, *, grounding=False):
     return artifact, model
 
 
-@pytest.mark.usefixtures("_local_pdf_publication")
+@pytest.mark.usefixtures("_local_extraction_publication")
 @pytest.mark.parametrize("reading", ["pinned", "wrong_model", "caption_gap"])
 def test_pdf_corroboration_requires_the_requested_reader(
     stateful_api, pdf_ocr_e2e_server, reading
@@ -2181,7 +2196,7 @@ def _rotation_reader(stateful_api, pdf_ocr_e2e_server):
     return api, server, table, path, model, insert, change
 
 
-@pytest.mark.usefixtures("_local_pdf_publication")
+@pytest.mark.usefixtures("_local_extraction_publication")
 @pytest.mark.parametrize("mode", ["metadata", "pdf", "recreate"])
 def test_pdf_reader_rotation_superseded_by_source_or_producer(
     stateful_api, pdf_ocr_e2e_server, mode
@@ -2541,7 +2556,7 @@ def test_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server):
     assert quality["human_verified"] is False
 
 
-@pytest.mark.usefixtures("_local_pdf_publication")
+@pytest.mark.usefixtures("_local_extraction_publication")
 @pytest.mark.parametrize(
     ("retry_text", "preserved"),
     [("CONTROL 2 restored", True), ("CONTROL", False)],
@@ -3232,7 +3247,7 @@ def test_pdf_auto_ocr_only_renders_pages_without_usable_embedded_text_e2e(
 
 # The distributed case exercises the replicated chunk producer in
 # test_distributed_query_finalization instead of waiting for a PDF worker.
-@pytest.mark.usefixtures("_local_pdf_publication")
+@pytest.mark.usefixtures("_local_extraction_publication")
 @pytest.mark.parametrize("migrate", [False, True], ids=["fresh", "schema-rebuild"])
 def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
     stateful_api, migrate
@@ -4912,6 +4927,185 @@ def test_artifact_chunk_embeddings_complete_background_publication(
     assert set(_query_hit_ids(result)) == set(rows)
 
 
+@pytest.mark.usefixtures("_local_extraction_publication")
+def test_grouped_unit_ancestor_selects_array_positions_once(stateful_api):
+    api = stateful_api
+    table = f"source_array_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    _provision_artifact_full_text(api, table, chunk_size=16)
+    api.create_index(
+        table,
+        "passages",
+        {
+            "type": "full_text",
+            "sources": [{"artifact": "document_chunks_v1", "field": "text"}],
+        },
+    )
+    assert wait_until(
+        lambda: ready_index_status(api.get_index(table, "passages"), until="complete"),
+        timeout_s=30,
+        retry_not_found=True,
+    )
+    text = b"leftmark common " * 8
+    tags = [{"name": "first"}, {"name": "second", "rank": 2}]
+    doc = {
+        "filename": "source.txt",
+        "mime_type": "text/plain",
+        "version": "1",
+        "tags": tags,
+        "url": "data:text/plain;base64," + base64.b64encode(text).decode(),
+    }
+    api.batch_write(table, inserts={"doc": doc}, sync_level="full_index")
+    manifest = wait_until(lambda: _manifest_ready(api, table, "doc"), timeout_s=45)
+    assert manifest and manifest["chunk_count"] > 1
+    # The manifest can be visible before the consuming index has applied
+    # its postings. Wait for all passages before checking the grouped hit.
+    assert wait_until(
+        lambda: (
+            (
+                ready_index_status(api.get_index(table, "passages"), until="complete")
+                or {}
+            ).get("doc_count")
+            == manifest["chunk_count"]
+        ),
+        timeout_s=45,
+    )
+    for fields, expected in (
+        (["tags.1.name"], [{"name": "second"}]),
+        (["tags", "-tags.0"], [tags[1]]),
+    ):
+        response = api.query_table(
+            table,
+            {
+                "full_text_index": "passages",
+                "full_text_search": {"match": "leftmark", "field": "text"},
+                "hierarchy": {
+                    "group_by": {"level": "unit"},
+                    "ancestors": {"source": {"fields": fields}},
+                },
+                "fields": [],
+                "limit": 2,
+            },
+        )["responses"][0]
+        (hit,) = response["hits"]["hits"]
+        ancestor = hit["hierarchy"]["ancestors"]["source"]
+        assert ancestor == {"id": "doc", "document": {"tags": expected}}
+
+    # A source predicate and a selected unit constrain different records.
+    # In particular the source document has no private parent-unit key.
+    for filename in (None, "source.txt", "missing.txt"):
+        query = {
+            "full_text_index": "passages",
+            "full_text_search": {"match": "leftmark", "field": "text"},
+            "hierarchy": {
+                "group_by": {
+                    "level": "unit",
+                    "matches": {"limit": 3, "fields": ["text"]},
+                }
+            },
+            "fields": [],
+            "limit": 2,
+        }
+        if filename is not None:
+            query["filter_query"] = {"term": {"path": "/filename", "value": filename}}
+        hits = api.query_table(table, query)["responses"][0]["hits"]["hits"]
+        if filename == "missing.txt":
+            assert not hits
+            continue
+        (unit,) = hits
+        assert "_source" not in unit
+        matches = unit["hierarchy"]["matches"]
+        assert len(matches) == 3
+        assert len({match["_id"] for match in matches}) == 3
+        for match in matches:
+            assert "leftmark" in match["_source"]["text"]
+            assert (
+                match["hierarchy"]["parent_unit_id"]
+                == unit["hierarchy"]["parent_unit_id"]
+            )
+
+
+def test_embedding_source_projection_is_independent_of_hit_fields(
+    stateful_api, openai_embedder
+):
+    api = stateful_api
+    table = f"embedding_source_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+
+    def declare(name, **config):
+        api.put(_table_artifact_path(table, name) + "/enrichment", config)
+        assert wait_until(
+            lambda: _table_has_artifact_enrichment(api, table, name, config["kind"]),
+            timeout_s=30,
+        )
+
+    declare("chunks", kind="chunk", field="body", chunk_size=128, chunk_overlap=0)
+    base = {
+        "kind": "embedding",
+        "expected_dims": 3,
+        "producer": {
+            "provider": "openai",
+            "model": "text-embedding-3-small",
+            "url": openai_embedder,
+        },
+    }
+    declare("direct", field="title", **base)
+    declare("derived", field="text", source_artifact_name="chunks", **base)
+    indexes = {"titles": ["direct"], "mixed": ["direct", "derived"]}
+    for index, sources in indexes.items():
+        api.create_index(
+            table,
+            index,
+            {
+                "type": "embeddings",
+                "dimension": 3,
+                "sources": [{"artifact": name} for name in sources],
+            },
+        )
+        assert wait_until(
+            lambda: ready_index_status(api.get_index(table, index), until="complete"),
+            timeout_s=30,
+            retry_not_found=True,
+        )
+    api.batch_write(
+        table,
+        inserts={"doc": {"body": "garden", "title": "harbor", "tags": ["a", "b"]}},
+        sync_level="full_index",
+    )
+    for index, sources in indexes.items():
+        assert wait_until(
+            lambda: (
+                api.get_index(table, index)["status"].get("searchable_vectors")
+                == len(sources)
+            ),
+            timeout_s=60,
+        )
+        chunks = api.get(f"/tables/{table}/documents/doc?fields=_chunks")["_chunks"]
+        assert chunks["chunks"]
+        for fields in ([], ["title"]):
+            source_fields = ["body", "tags.1", "_chunks"] if fields else ["body"]
+            expected = (
+                {"body": "garden", "tags": ["b"], "_chunks": chunks}
+                if fields
+                else {"body": "garden"}
+            )
+            query = {
+                "indexes": [index],
+                "semantic_search": "harbor",
+                "hierarchy": {"ancestors": {"source": {"fields": source_fields}}},
+                "fields": fields,
+                "limit": 5,
+            }
+            result = api.query_table(table, query)
+            hits = result["responses"][0]["hits"]["hits"]
+            assert len(hits) == len(sources)
+            direct = next(hit for hit in hits if hit["_id"] == "doc")
+            assert direct.get("_source", {}) == ({"title": "harbor"} if fields else {})
+            for hit in hits:
+                source = hit["hierarchy"]["ancestors"]["source"]
+                assert source == {"id": "doc", "document": expected}
+
+
 def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
     stateful_api, openai_embedder
 ):
@@ -5101,6 +5295,35 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
             },
         ),
     }
+
+    # A vector's physical presence row is the embedding. Its owning unit
+    # comes from the corresponding chunk, including for identity-only hits.
+    for fields in (["text"], []):
+        response = stateful_api.query_table(
+            table_name,
+            {
+                "semantic_search": "alpha concept",
+                "indexes": ["document_vectors"],
+                "hierarchy": {
+                    "group_by": {
+                        "level": "unit",
+                        "matches": {"limit": 3, "fields": fields},
+                    }
+                },
+                "limit": 3,
+                "fields": [],
+            },
+        )
+        (unit,) = response["responses"][0]["hits"]["hits"]
+        (match,) = unit["hierarchy"]["matches"]
+        assert match["hierarchy"]["parent_doc_key"] == doc_key
+        assert (
+            match["hierarchy"]["parent_unit_id"] == unit["hierarchy"]["parent_unit_id"]
+        )
+        if fields:
+            assert match["_source"] == {"text": "alpha body gamma retrieval"}
+        else:
+            assert "_source" not in match
 
     updated = stateful_api.batch_write(
         table_name,
@@ -5599,7 +5822,10 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
                 "hierarchy": {
                     "group_by": {
                         "level": "source",
-                        "matches": {"limit": 3, "fields": ["text"]},
+                        "matches": {
+                            "limit": 3,
+                            "fields": ["text", "provenance.page_bbox.2"],
+                        },
                     },
                     "ancestors": {
                         "unit": {
@@ -5608,6 +5834,7 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
                                 "provenance.page_number",
                                 "provenance.reader_model",
                                 "provenance.reader_revision",
+                                "provenance.text_regions.0.span.1",
                             ]
                         }
                     },
@@ -5627,6 +5854,9 @@ def test_pdf_visual_descriptions(stateful_api, pdf_ocr_e2e_server, executor, cas
         assert ancestor["artifact_name"] == name, ancestor
         page = ancestor.get("document", ancestor)["provenance"]
         assert page["method"] == method, ancestor
+        if term == "rectangle":
+            assert hit["_source"]["provenance"]["page_bbox"] == [201]
+            assert page["text_regions"] == [{"span": [15]}]
         return page
 
     assert matched_page("rectangle")["reader_revision"] == provenance["reader_revision"]

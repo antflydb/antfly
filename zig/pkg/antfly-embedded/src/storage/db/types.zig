@@ -2347,6 +2347,9 @@ pub const SearchRequest = struct {
     hierarchy_match_fields: []const []const u8 = &.{},
     hierarchy_match_include_all_fields: bool = true,
     hierarchy_grouped_matches: bool = false,
+    /// Sorted physical unit keys for the expansion of a selected page.
+    /// These constrain members independently of predicates on their source.
+    hierarchy_unit_keys: []const []const u8 = &.{},
     hierarchy_group_level: HierarchyGroupLevel = .source,
     hierarchy_children: ?HierarchyChildrenRequest = null,
     /// Internal distributed-planning control. Parent-owned navigation and
@@ -2520,6 +2523,7 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "hierarchy_include_unit",
     "hierarchy_omit_implicit_source_ancestor_document",
     "hierarchy_match_fields",
+    "hierarchy_unit_keys",
     "hierarchy_match_include_all_fields",
     "hierarchy_group_level",
     "hierarchy_source_fields",
@@ -3100,6 +3104,33 @@ pub const FinalizedSource = struct {
     }
 };
 
+/// Hierarchy fields, unlike deferred top-level fields, travel to the
+/// worker unchanged. An ancestor decoded from its response already has
+/// that request's mask. Track the two bodies independently because the
+/// coordinator may hydrate either one after selecting groups.
+pub const ProjectedAncestors = packed struct {
+    source: bool = false,
+    unit: bool = false,
+
+    pub fn markWorkerOutput(req: SearchRequest, hits: []SearchHit) void {
+        if (!req.hierarchy_include_source and !req.hierarchy_include_unit and !req.hierarchy_grouped_matches) return;
+        for (hits) |*hit| {
+            hit.projected_ancestors = fromHit(&req, hit);
+            for (hit.chunk_hits) |*match| {
+                match.projected_ancestors = fromHit(&req, match);
+                match.projected_match = req.hierarchy_grouped_matches and !req.hierarchy_match_include_all_fields and match.stored_data != null;
+            }
+        }
+    }
+
+    fn fromHit(req: *const SearchRequest, hit: anytype) @This() {
+        return .{
+            .source = req.hierarchy_include_source and hit.ancestor_source_data != null,
+            .unit = req.hierarchy_include_unit and hit.ancestor_unit_data != null,
+        };
+    }
+};
+
 pub const SearchHit = struct {
     /// Owned internal selection proof; absent on ordinary/public results.
     document_authority: ?*const @import("query/document_authority.zig").Authority = null,
@@ -3131,6 +3162,10 @@ pub const SearchHit = struct {
     column_source: ?ColumnSource = null,
     ancestor_source_data: ?[]u8 = null,
     ancestor_unit_data: ?[]u8 = null,
+    /// Public unit metadata from a projected shard response. The projected
+    /// passage may no longer contain the fields needed to reconstruct it.
+    unit_metadata_json: []const u8 = "",
+    projected_ancestors: ProjectedAncestors = .{},
     artifact_ref: ?ArtifactRef = null,
     chunk_hits: []ChunkHit = &.{},
     /// Highlighted fragments keyed by source field, present only when the
@@ -3153,6 +3188,7 @@ pub const SearchHit = struct {
             if (cloned.column_source) |source| source.deinit();
             if (cloned.ancestor_source_data) |data| alloc.free(data);
             if (cloned.ancestor_unit_data) |data| alloc.free(data);
+            alloc.free(cloned.unit_metadata_json);
             if (cloned.artifact_ref) |*artifact_ref| artifact_ref.deinit(alloc);
             freeHighlights(alloc, cloned.highlights);
         }
@@ -3187,6 +3223,8 @@ pub const SearchHit = struct {
         cloned.column_source = if (self.column_source) |source| try source.cloneInto(alloc) else null;
         cloned.ancestor_source_data = if (self.ancestor_source_data) |data| try alloc.dupe(u8, data) else null;
         cloned.ancestor_unit_data = if (self.ancestor_unit_data) |data| try alloc.dupe(u8, data) else null;
+        cloned.unit_metadata_json = try alloc.dupe(u8, self.unit_metadata_json);
+        cloned.projected_ancestors = self.projected_ancestors;
         cloned.artifact_ref = if (self.artifact_ref) |artifact_ref| try artifact_ref.clone(alloc) else null;
         cloned.highlights = try cloneHighlights(alloc, self.highlights);
 
@@ -3230,6 +3268,7 @@ pub const SearchHit = struct {
         if (self.column_source) |source| source.deinit();
         if (self.ancestor_source_data) |data| alloc.free(data);
         if (self.ancestor_unit_data) |data| alloc.free(data);
+        alloc.free(self.unit_metadata_json);
         if (self.artifact_ref) |*artifact_ref| artifact_ref.deinit(alloc);
         for (self.chunk_hits) |*chunk| chunk.deinit(alloc);
         if (self.chunk_hits.len > 0) alloc.free(self.chunk_hits);
@@ -3368,7 +3407,13 @@ pub const ChunkHit = struct {
     stored_data: ?[]u8 = null,
     ancestor_source_data: ?[]u8 = null,
     ancestor_unit_data: ?[]u8 = null,
+    /// Public unit metadata from a projected shard response. The projected
+    /// passage may no longer contain the fields needed to reconstruct it.
+    unit_metadata_json: []const u8 = "",
+    projected_ancestors: ProjectedAncestors = .{},
     artifact_ref: ?ArtifactRef = null,
+
+    projected_match: bool = false,
 
     pub fn clone(self: ChunkHit, alloc: Allocator) !ChunkHit {
         var cloned: ChunkHit = .{ .id = try alloc.dupe(u8, self.id) };
@@ -3379,6 +3424,9 @@ pub const ChunkHit = struct {
         cloned.stored_data = if (self.stored_data) |data| try alloc.dupe(u8, data) else null;
         cloned.ancestor_source_data = if (self.ancestor_source_data) |data| try alloc.dupe(u8, data) else null;
         cloned.ancestor_unit_data = if (self.ancestor_unit_data) |data| try alloc.dupe(u8, data) else null;
+        cloned.unit_metadata_json = try alloc.dupe(u8, self.unit_metadata_json);
+        cloned.projected_ancestors = self.projected_ancestors;
+        cloned.projected_match = self.projected_match;
         cloned.artifact_ref = if (self.artifact_ref) |artifact_ref| try artifact_ref.clone(alloc) else null;
         return cloned;
     }
@@ -3389,6 +3437,7 @@ pub const ChunkHit = struct {
         if (self.stored_data) |data| alloc.free(data);
         if (self.ancestor_source_data) |data| alloc.free(data);
         if (self.ancestor_unit_data) |data| alloc.free(data);
+        alloc.free(self.unit_metadata_json);
         if (self.artifact_ref) |*artifact_ref| artifact_ref.deinit(alloc);
         self.* = undefined;
     }

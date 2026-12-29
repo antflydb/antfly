@@ -360,6 +360,7 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_query, .err = error.InvalidQueryRequest },
     .{ .status = .unsupported_query, .err = error.UnsupportedQueryRequest },
     .{ .status = .unsupported_exact_sort, .err = error.UnsupportedExactSort },
+    .{ .status = .unsupported_hierarchy_grouping, .err = error.UnsupportedHierarchyGrouping },
     .{ .status = .index_not_found, .err = error.IndexNotFound },
     .{ .status = .index_rebuilding, .err = error.IndexRebuilding },
     .{ .status = .incomplete_published_snapshot, .err = error.IncompletePublishedSnapshot },
@@ -1218,6 +1219,15 @@ test "graph start identity requirement survives the compiled query boundary" {
     try validateFailureEnvelope(failure.status, &failure, abi.abi_version);
     try std.testing.expectError(error.GraphStartIdentityRequired, statusToError(failure.status));
     try std.testing.expectEqualStrings("GraphStartIdentityRequired", failure.errorName());
+}
+
+test "unsupported unit grouping survives both compiled query boundaries" {
+    for ([_]abi.FailureBoundary{ .storage_owner, .local_query }) |boundary| {
+        const failure = failureFromError(error.UnsupportedHierarchyGrouping, boundary, abi.abi_version, 4);
+        try validateFailureEnvelope(failure.status, &failure, abi.abi_version);
+        try std.testing.expectEqual(@as(u32, 1146), @backingInt(failure.status));
+        try std.testing.expectError(error.UnsupportedHierarchyGrouping, statusToError(failure.status));
+    }
 }
 
 test "logical value exact sort rejection survives both compiled query boundaries" {
