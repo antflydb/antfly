@@ -2874,11 +2874,7 @@ fn applySearchRequestFields(
     req.fields = fields;
     req.include_all_fields = include_all_fields;
 
-    // A complete ordered page can also supply the aggregate input. Retain
-    // those rows even when the public mask hides every source field.
-    const masked_aggregate = !include_all_fields and fields.len == 0 and req.aggregations_json.len != 0 and
-        (req.order_by.len != 0 or req.remote_snapshot != null);
-    const private_source = masked_aggregate or req.reranker != null or req.hasHitEvaluation() or req.field_projection_json.len != 0;
+    const private_source = req.maskedAggregateInput() or req.reranker != null or req.hasHitEvaluation() or req.field_projection_json.len != 0;
     req.include_stored = include_all_fields or fields.len > 0 or private_source;
     req.defer_stored_projection = private_source or canDeferStoredProjection(fields) or
         !req.hierarchy_match_include_all_fields or
@@ -3412,6 +3408,7 @@ fn parseQueryRequestWithDeadlineCore(
     try parseInternalDocIdConstraintsAlloc(alloc, effective_body, &req);
     try ensureQueryDeadline(execution_deadline_ns);
 
+    if (contract_fields.has_relation_aggregations) req.relation_aggregations_json = try parseRelationAggregationsAlloc(alloc, effective_body, &req.relation_aggregation_sources);
     const fields = try applySearchRequestFields(alloc, request.fields, &req);
     errdefer freeClonedFields(alloc, fields);
     // Validate the normalized storage contract only after projection fields
@@ -3565,7 +3562,6 @@ fn parseQueryRequestWithDeadlineCore(
             entry.filter_query_json = try embedSimilarTextLeavesAlloc(alloc, semantic_resolver, table_name, entry.filter_query_json);
         }
     }
-    if (contract_fields.has_relation_aggregations) req.relation_aggregations_json = try parseRelationAggregationsAlloc(alloc, effective_body, &req.relation_aggregation_sources);
     if (req.relation_aggregations_json.len > 0 or req.graph_queries.len > 0) req.captured_relations = try capturedRelationsAlloc(alloc, req.graph_queries, req.relation_aggregations_json, &req.relation_aggregation_sources);
     if (contract_fields.has_graph_retrievers) {
         const retrievers = try parseGraphRetrieversAlloc(alloc, effective_body);

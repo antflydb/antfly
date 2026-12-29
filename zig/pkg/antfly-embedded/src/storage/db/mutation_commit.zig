@@ -4341,6 +4341,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 write_buffers.store_writes.items,
             );
             defer authored_acceptance.deinit();
+            if (@import("builtin").mode == .debug and write_buffers.explicit_embedding_artifact_writes.items.len != 0 and types.write_stall_trace.enabled()) {
+                std.log.debug("authored vector preparation shard={d} bound={} direct={d} accepted={d} resolution={} ordered={} transfer={}", .{
+                    S.ownerField(self, "core").*.identity_namespace.shard_id,   authored_root != 0,
+                    write_buffers.explicit_embedding_artifact_writes.items.len, authored_acceptance.vectors.len,
+                    opts.transaction_resolution != null,                        opts.ordered_apply_receipt != null,
+                    req.merge_page != null,
+                });
+            }
             // Publish eligible text segments and their seals with the primary
             // write. Other targets remain in the ordered replay journal.
             // Sized independently of `commit_participant.List.max_participants`:

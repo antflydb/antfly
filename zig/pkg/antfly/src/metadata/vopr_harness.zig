@@ -16915,6 +16915,8 @@ fn runIndependentDocumentMerge(scenario: *PublicDocumentScenario, partition: boo
     } else return error.TestExpectedEqual;
     try scenario.expectNonHost(client_index, 4851);
     try scenario.expectNonHost(client_index, 4852);
+    var checkpoint: []const u8 = "activated";
+    errdefer std.debug.print("vopr independent merge stage={s} partition={}\n", .{ checkpoint, partition });
     try scenario.maintainAll();
     const base = fixture.data_api_uris[client_index];
     var client = scenario.publicClient();
@@ -16922,6 +16924,7 @@ fn runIndependentDocumentMerge(scenario: *PublicDocumentScenario, partition: boo
     defer seed.deinit(std.heap.page_allocator);
     try std.testing.expectEqual(@as(u16, 201), seed.status);
     try expectBodyContainsAll(seed.body, &.{"\"inserted\":2"});
+    checkpoint = "seeded";
     try scenario.publishAfterBatch();
     try expectHelloCountProfile(&client, base, "docs", 2, 2, true);
     for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
@@ -16959,6 +16962,7 @@ fn runIndependentDocumentMerge(scenario: *PublicDocumentScenario, partition: boo
         .lookup_rounds = 160,
         .merged_active_count = 1,
     };
+    checkpoint = "finalized";
     try scenario.finishMerge(485, 4851, 48501, 160, verify);
     try scenario.expectNonHost(client_index, 4851);
     try scenario.expectNonHost(client_index, 4852);
@@ -16970,6 +16974,7 @@ fn runIndependentDocumentMerge(scenario: *PublicDocumentScenario, partition: boo
     defer batch.deinit(std.heap.page_allocator);
     try std.testing.expectEqual(@as(u16, 201), batch.status);
     try expectBodyContainsAll(batch.body, &.{"\"inserted\":1"});
+    checkpoint = "rewritten";
     try scenario.publishAfterBatch();
     var lookup = try client.fetchLookup(base, "docs", "doc:z", null);
     defer lookup.deinit(std.heap.page_allocator);

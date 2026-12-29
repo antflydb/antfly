@@ -2872,17 +2872,23 @@ pub const Fixture = struct {
         // that was scheduled in the same turn. Two production scheduling
         // passes preserve that causal order without running unrelated control
         // lanes or inspecting derived state from the fixture.
-        for (0..2) |_| {
-            try self.data_servers[server_index].requestIndexPublicationMaintenanceRoundOnly();
-            var settled = false;
-            for (0..512) |_| {
-                if (!self.data_servers[server_index].indexPublicationMaintenanceActive()) {
-                    settled = true;
-                    break;
+        const server = &self.data_servers[server_index];
+        for (0..2) |pass| {
+            const already_active = server.indexPublicationMaintenanceActive();
+            try server.requestIndexPublicationMaintenanceRoundOnly();
+            // Check on wake as well, including the last scheduled turn.
+            var waits: usize = 0;
+            while (server.indexPublicationMaintenanceActive()) : (waits += 1) {
+                if (waits >= 512) {
+                    std.debug.print("vopr publication wait node={} round={} pass={} existing={} root={} status={} catch_up={} repair={} http={} raft={}\n", .{
+                        server_index + 1,                                      self.driver_rounds,                                  pass + 1,                                                  already_active,
+                        server.provisioned_root_refresh_active.load(.acquire), server.runtime_status_refresh_active.load(.acquire), server.provisioned_startup_catch_up_active.load(.acquire), server.provisioned_index_repair_active.load(.acquire),
+                        self.executor.activeRequestCount(),                    self.raft_executor.activeRequestCount(),
+                    });
+                    return error.ProductionManagedIndexMaintenanceTimeout;
                 }
                 try self.sim.io().sleep(.fromMilliseconds(1), .awake);
             }
-            if (!settled) return error.ProductionManagedIndexMaintenanceTimeout;
         }
     }
 

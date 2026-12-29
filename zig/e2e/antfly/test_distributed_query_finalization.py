@@ -820,7 +820,9 @@ def test_distributed_sorted_snapshot_rechecks_reader_grant(
     api, peer = cluster.data_api_urls[:2]
     table = f"sorted_scope_{time.time_ns()}"
     reader = ("sorted_reader", "reader")
-    user = f"{cluster.data_urls[0]}/auth/v1/users/{reader[0]}"
+    # The test cluster uses process-local Basic accounts. Provision the
+    # same principal at both entry points before moving the request.
+    users = [f"{base}/auth/v1/users/{reader[0]}" for base in cluster.data_urls[:2]]
     query = {**QUERY, "order_by": [{"field": "_id"}], "profile": True}
 
     def ids(page):
@@ -845,14 +847,17 @@ def test_distributed_sorted_snapshot_rechecks_reader_grant(
             sync_level="full_index",
         )
         permission = {"resource": table, "resource_type": "table", "type": "read"}
-        admin.post(
-            user,
-            json={"password": reader[1], "initial_policies": [permission]},
-            timeout=30,
-        ).raise_for_status()
-        admin.put(
-            f"{user}/row-filters/{table}", json={"term": {"tier": "gold"}}, timeout=30
-        ).raise_for_status()
+        for user in users:
+            admin.post(
+                user,
+                json={"password": reader[1], "initial_policies": [permission]},
+                timeout=30,
+            ).raise_for_status()
+            admin.put(
+                f"{user}/row-filters/{table}",
+                json={"term": {"tier": "gold"}},
+                timeout=30,
+            ).raise_for_status()
 
         live = _query(api, table, query, auth=reader)
         statement_read_time(live, 2, "published")
@@ -897,15 +902,19 @@ def test_distributed_sorted_snapshot_rechecks_reader_grant(
         assert ids(pinned) == ["Ö"] and pinned["hits"]["total"]["value"] == 2
         assert pinned["hits"]["hits"][0]["_source"] == {"text": "old Lovelace"}
 
-        removed = admin.delete(
-            f"{user}/permissions",
-            params={"resource": table, "resourceType": "table"},
-            timeout=30,
-        )
-        assert removed.status_code == 204, removed.status_code
-        for body in (query, replay):
-            denied = requests.post(
-                f"{peer}/tables/{table}/query", json=body, auth=reader, timeout=30
+        for user, endpoint in zip(users, (api, peer), strict=True):
+            removed = admin.delete(
+                f"{user}/permissions",
+                params={"resource": table, "resourceType": "table"},
+                timeout=30,
             )
-            assert denied.status_code == 403, denied.status_code
-            assert "Lovelace" not in denied.text and token not in denied.text
+            assert removed.status_code == 204, removed.status_code
+            for body in (query, replay):
+                denied = requests.post(
+                    f"{endpoint}/tables/{table}/query",
+                    json=body,
+                    auth=reader,
+                    timeout=30,
+                )
+                assert denied.status_code == 403, denied.status_code
+                assert "Lovelace" not in denied.text and token not in denied.text

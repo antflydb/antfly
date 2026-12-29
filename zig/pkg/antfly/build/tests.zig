@@ -3705,6 +3705,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db reverse graph probe rejects a deleted or replaced index incarnation",
         "api http client preserves group doc identity conflicts",
         "typed internal group reads preserve retryable resident storage failures",
+        "transition observation preserves owner contention and failed storage proofs",
         "api http client preserves remote storage read contention",
         "httpx antfly reads preserve availability and terminal failures",
         "typed routed batch preserves forwarding cancellation and identity conflicts",

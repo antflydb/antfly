@@ -215,8 +215,15 @@ pub const Prepared = struct {
         const encoded_position = try position.encode();
         const acceptance = try acceptanceAuthority(txn, authority);
         for (self.vectors) |vector| {
-            if (!self.postimages.get(vector.primary).?.matched or !self.postimages.get(vector.ttl).?.matched or
-                !self.postimages.get(vector.artifact).?.matched) continue;
+            const primary = self.postimages.get(vector.primary).?.matched;
+            const timestamp = self.postimages.get(vector.ttl).?.matched;
+            const artifact = self.postimages.get(vector.artifact).?.matched;
+            if (@import("builtin").mode == .debug and @import("write_stall_trace.zig").enabled()) {
+                std.log.debug("authored vector observation shard={d} epoch={d} clock={s} primary={} timestamp={} artifact={}", .{
+                    publication.namespaceFromBytes(authority.namespace).shard_id, acceptance.epoch, @tagName(position), primary, timestamp, artifact,
+                });
+            }
+            if (!primary or !timestamp or !artifact) continue;
             var raw: [record_len]u8 = undefined;
             @memcpy(raw[0..4], "ANA2");
             @memcpy(raw[4..36], &authority.catalog_digest);
@@ -390,6 +397,8 @@ pub const PreparedRetirement = struct {
             const current = txn.get(&candidate.selected) catch |err| if (err == error.NotFound) continue else return err;
             if (!std.mem.eql(u8, current, &candidate.record)) continue;
             if (try outputIsCurrent(txn, authority, &candidate.record)) continue;
+            if (@import("builtin").mode == .debug and @import("write_stall_trace.zig").enabled())
+                std.log.debug("authored vector retirement shard={d} epoch={d}", .{ publication.namespaceFromBytes(authority.namespace).shard_id, authority.epoch });
             try txn.delete(&candidate.selected);
         }
         const next = self.nextValue();

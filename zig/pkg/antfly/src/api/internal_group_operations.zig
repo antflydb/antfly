@@ -47,11 +47,11 @@ fn diagnosticDue(slot: *std.atomic.Value(u64)) bool {
     return now >= next and slot.cmpxchgStrong(next, now +| 5 * std.time.ns_per_s, .monotonic, .monotonic) == null;
 }
 
-fn logUnknownTransitionFailure(group_id: u64, action: metadata_mod.TransitionAction, err: anyerror) void {
+fn logUnknownTransitionFailure(group_id: u64, action: []const u8, err: anyerror) void {
     if (!diagnosticDue(&next_unknown_transition_log_ns)) return;
     // ShardOperationAdapter translates foreign failures to this unit's error
     // domain before they reach this diagnostic.
-    std.log.warn("private transition failed group_id={} action={s} err={s}", .{ group_id, @tagName(action), @errorName(err) });
+    std.log.warn("private transition failed group_id={} action={s} err={s}", .{ group_id, action, @errorName(err) });
 }
 
 pub const Error = @import("external_transaction_errors.zig").Error || @import("source_transaction_errors.zig").Error || operation.ApiError || @import("dag_errors.zig").Error || @import("relational_integrity_errors.zig").Error || @import("relational_row_errors.zig").Error || error{
@@ -524,6 +524,19 @@ pub const Operations = struct {
         }) orelse return error.NotFound;
     }
 
+    test "transition observation preserves owner contention and failed storage proofs" {
+        const expect = std.testing.expectEqual;
+        for ([_][]const u8{ "observe_split", "observe_merge", "finalize_merge" }) |action| {
+            try expect(error.GroupLeaderUnavailable, transitionFailure(1, action, error.ApplyStoreGroupRetired));
+            try expect(error.GroupLeaderUnavailable, transitionFailure(1, action, error.StorageBusy));
+            try expect(error.SplitSourceProjectionNotReady, transitionFailure(1, action, error.SplitSourceProjectionNotReady));
+            try expect(error.TransitionOperationBusy, transitionFailure(1, action, error.TransitionOperationBusy));
+            try expect(error.DeadlineExceeded, transitionFailure(1, action, error.TimedOut));
+            try expect(error.TopologyChanged, transitionFailure(1, action, error.TopologyChanged));
+            try expect(error.Internal, transitionFailure(1, action, error.InvalidTableTransitionFence));
+        }
+    }
+
     pub fn observeSplit(
         self: Operations,
         request: operation.RequestContext,
@@ -534,19 +547,7 @@ pub const Operations = struct {
         const ops = self.shard_ops orelse return error.NotFound;
         if (group_id != record.source_group_id and group_id != record.destination_group_id)
             return error.InvalidArgument;
-        var observation = ops.observeSplit(record) catch |err| switch (err) {
-            error.UnknownGroup, error.UnknownSplitRuntime, error.MissingSplitRuntime => return error.NotFound,
-            error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
-            error.LeaderUnavailable,
-            error.GroupLeaderUnavailable,
-            error.SplitSourceProjectionNotReady,
-            error.DurableRootIncarnationUnavailable,
-            error.AutoBulkIngestBusy,
-            error.ApplyStoreGroupRetired,
-            error.ApplyStoreShuttingDown,
-            => return error.GroupLeaderUnavailable,
-            else => return error.Internal,
-        };
+        var observation = ops.observeSplit(record) catch |err| return transitionFailure(group_id, "observe_split", err);
         if (group_id == record.source_group_id) observation.source_local_leader = true;
         if (group_id == record.destination_group_id) observation.destination_local_leader = true;
         return observation;
@@ -562,12 +563,7 @@ pub const Operations = struct {
         const ops = self.shard_ops orelse return error.NotFound;
         if (group_id != record.donor_group_id and group_id != record.receiver_group_id)
             return error.InvalidArgument;
-        var observation = ops.observeMerge(record) catch |err| switch (err) {
-            error.UnknownGroup, error.UnknownMergeRuntime, error.MissingMergeRuntime => return error.NotFound,
-            error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
-            error.LeaderUnavailable, error.GroupLeaderUnavailable => return error.GroupLeaderUnavailable,
-            else => return error.Internal,
-        };
+        var observation = ops.observeMerge(record) catch |err| return transitionFailure(group_id, "observe_merge", err);
         if (group_id == record.donor_group_id) observation.donor_local_leader = true;
         if (group_id == record.receiver_group_id) observation.receiver_local_leader = true;
         return observation;
@@ -582,7 +578,14 @@ pub const Operations = struct {
         try request.ensureActive();
         const ops = self.shard_ops orelse return error.NotFound;
         if (!transitionActionMatchesGroup(action, group_id)) return error.InvalidArgument;
-        ops.execute(action) catch |err| switch (err) {
+        ops.execute(action) catch |err| return transitionFailure(group_id, @tagName(action), err);
+    }
+
+    // Both observations and mutations pin the transition owner. A split
+    // generation being published can block a merge observation, and vice
+    // versa. Carry the same retry class over the private RPC in either case.
+    fn transitionFailure(group_id: u64, action: []const u8, err: anyerror) Error {
+        switch (err) {
             error.UnknownGroup,
             error.UnknownSplitRuntime,
             error.UnknownMergeRuntime,
@@ -598,6 +601,9 @@ pub const Operations = struct {
             error.SplitSourceProjectionAdvanced,
             error.DurableRootIncarnationUnavailable,
             => |retry| return retry,
+            error.Canceled => return error.Canceled,
+            error.TimedOut, error.DeadlineExceeded => return error.DeadlineExceeded,
+            error.NotLeader,
             error.LeaderUnavailable,
             error.GroupLeaderUnavailable,
             error.MetadataSnapshotUnavailable,
@@ -610,11 +616,13 @@ pub const Operations = struct {
             error.MergeReceiverProjectionNotReady,
             error.MergeSourceProjectionNotReady,
             error.MergeSourceProjectionAdvanced,
+            error.StorageOwnerAdmissionPending,
+            error.StorageKernelOwnerStaleDescriptor,
             error.StorageBusy,
             => {
                 std.log.debug("transition temporarily unavailable group_id={} action={s} err={s}", .{
                     group_id,
-                    @tagName(action),
+                    action,
                     @errorName(err),
                 });
                 return error.GroupLeaderUnavailable;
@@ -623,7 +631,7 @@ pub const Operations = struct {
                 logUnknownTransitionFailure(group_id, action, err);
                 return error.Internal;
             },
-        };
+        }
     }
 
     pub fn batch(

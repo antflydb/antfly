@@ -3138,6 +3138,14 @@ pub const SearchRequest = struct {
         return std.mem.startsWith(u8, reranker.model, "connections/");
     }
 
+    /// Aggregations consume private rows even when the result contains
+    /// only IDs and sort keys. Keep that requirement through planning.
+    pub fn maskedAggregateInput(self: *const SearchRequest) bool {
+        return !self.include_all_fields and self.fields.len == 0 and
+            (self.aggregations_json.len != 0 or self.relation_aggregations_json.len != 0) and
+            (self.order_by.len != 0 or self.remote_snapshot != null);
+    }
+
     pub fn hasHitEvaluation(self: @This()) bool {
         return self.evaluation_limit > 0 and !self.evaluation_graph;
     }

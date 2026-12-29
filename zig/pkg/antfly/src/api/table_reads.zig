@@ -12686,6 +12686,41 @@ test "retained read client search cohort direct sorted first page uses primary r
     try std.testing.expect(try directRankedShardRequest(a, true, req) == null);
 }
 
+test "retained read client search cohort widens ordered aggregate inputs on the primary pin" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var req = db_mod.types.SearchRequest{
+        .limit = 1,
+        .offset = 2,
+        .include_all_fields = false,
+        .include_stored = true,
+        .order_by = &.{.{ .field = "_id" }},
+        .aggregations_json = "{\"total\":{\"type\":\"sum\",\"field\":\"rank\"}}",
+        .filter_query_json = "{\"doc_id\":[\"visible\"]}",
+    };
+    try std.testing.expect(req.maskedAggregateInput());
+    const input = statementRetrievalInput(req);
+    try std.testing.expect(tables_api.activePrimaryRows(true, input));
+    const direct = (try directRankedShardRequest(a, true, input)) orelse return error.MissingRankedPage;
+    const routed = (try scopedRankedShardRequest(a, input, true)) orelse return error.MissingRankedPage;
+    for ([_]db_mod.types.SearchRequest{ direct, routed }) |shard| {
+        try std.testing.expectEqual(aggregationFullResultBudget(), shard.limit);
+        try std.testing.expectEqual(0, shard.offset);
+        try std.testing.expect(shard.include_all_fields and shard.include_stored);
+        try std.testing.expectEqualStrings("_id", shard.order_by[0].field);
+        try std.testing.expectEqualStrings(req.filter_query_json, shard.filter_query_json);
+        try std.testing.expect(local_query_contract.primaryStatementRows(shard));
+    }
+    try std.testing.expect(!req.include_all_fields and req.fields.len == 0);
+    try std.testing.expect(try directRankedShardRequest(a, false, input) == null);
+    req.search_after = &.{.{ .string = "p" }};
+    try std.testing.expect(try directRankedShardRequest(a, true, statementRetrievalInput(req)) == null);
+    req.search_after = &.{};
+    req.read_mode = .snapshot;
+    try std.testing.expect(try directRankedShardRequest(a, true, statementRetrievalInput(req)) == null);
+}
+
 test "retained read client search cohort pins counts and ID pages without expanding the scope of join keys" {
     const a = std.testing.allocator;
     var request = db_mod.types.SearchRequest{
@@ -12831,7 +12866,8 @@ fn statementRelations(req: db_mod.types.SearchRequest) bool {
         return false;
     return req.relation_aggregations_json.len != 0 and
         (req.aggregations_json.len == 0 or req.full_text_queries.len <= 1 or req.dense_queries.len != 0) and
-        (req.full_text_queries.len != 0 or req.full_text != null or req.dense_queries.len != 0) and
+        (req.full_text_queries.len != 0 or req.full_text != null or req.dense_queries.len != 0 or
+            (req.order_by.len != 0 and tables_api.primaryRowPopulation(req))) and
         !hasSparseComponent(req) and req.dense == null and
         req.limit != 0 and !req.count_only and req.graph_retrievers.len == 0 and req.graph_queries.len == 0 and
         !req.hasHitEvaluation() and req.graph_metric_rerank == null and
@@ -13041,7 +13077,7 @@ fn coordinatorScoresHits(req: db_mod.types.SearchRequest) bool {
 }
 
 fn statementNeedsSource(req: db_mod.types.SearchRequest) bool {
-    return req.field_projection_json.len != 0 or req.reranker != null or req.hasHitEvaluation() or retainedRowRelations(req);
+    return req.maskedAggregateInput() or req.field_projection_json.len != 0 or req.reranker != null or req.hasHitEvaluation() or retainedRowRelations(req);
 }
 
 // Use the same input for route checks, pin capture, scope binding and reduction.
@@ -13080,7 +13116,7 @@ pub fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchReq
     if (hasSparseComponent(req) or req.dense_queries.len != 0 or req.relation_aggregations_json.len != 0 or req.hierarchy_group_level == .unit)
         return planRankedShard(a, req, true);
     if (req.aggregations_json.len == 0 or primaryReduction(req) or try temporalReduction(a, req)) return rankedShardRequest(a, req);
-    if (req.order_by.len != 0) return null;
+    if (req.order_by.len != 0) return planRankedShard(a, req, true);
     const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
     defer query_api.freeAggregationRequests(a, requests);
     if (!aggregation_contract.supportsStatementDomain(requests, queryNeedsDistributedTextStats(req)) or
@@ -13165,7 +13201,7 @@ fn textCountShardRequest(arena: std.mem.Allocator, req: db_mod.types.SearchReque
 }
 
 fn scopedRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest, allow_primary: bool) !?db_mod.types.SearchRequest {
-    if (allow_primary and local_query_contract.primaryStatementRows(req))
+    if (allow_primary and tables_api.primaryRowPopulation(req))
         return planShard(a, req, true, true);
     return ownerRankedShardRequest(a, req);
 }
@@ -13215,19 +13251,26 @@ fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, 
         }
         req.full_text = null;
     }
-    if (req.relation_aggregations_json.len != 0) {
-        if (!statementRelations(req)) return null;
+    const ordered_reduction = req.order_by.len != 0 and req.aggregations_json.len != 0 and
+        req.limit != 0 and !req.count_only and req.dense_queries.len == 0 and !hasSparseComponent(req);
+    if (req.relation_aggregations_json.len != 0 or ordered_reduction) {
+        if (req.relation_aggregations_json.len != 0 and !statementRelations(req)) return null;
         var window = try statementWindow(req);
         if (window.aggregations_json.len != 0 and window.dense_queries.len == 0) {
             // A full-domain reduction needs all matches. Its named page
             // and list reductions still use the original request window.
             const shapes = try query_api.parseAggregationRequestsJson(alloc, window.aggregations_json);
             defer query_api.freeAggregationRequests(alloc, shapes);
-            if (!aggregation_contract.supportsStatementRows(shapes)) return null;
+            if (!aggregation_contract.supportsStatementRows(shapes) or
+                (req.fields.len != 0 and !db_mod.document_query.spanProjectionSupported(req.fields))) return null;
             window.aggregations_json = "";
             window.limit = aggregationFullResultBudget();
+            window.offset = 0;
+            window.include_all_fields = true;
+            window.include_stored = true;
+            window.fields = &.{};
         }
-        return planRankedShard(alloc, window, false);
+        return planShard(alloc, window, false, membership);
     }
     const temporal = try temporalReduction(alloc, req);
     const ordered = !membership and local_query_contract.statementOrderedText(req);
@@ -14495,7 +14538,7 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
     const Stats = []const distributed_stats_mod.TextFieldStats;
     const fields = try alloc.alloc(Stats, group_ids.len);
     defer alloc.free(fields);
-    const terms = try alloc.alloc(Stats, if (temporal or primaryReduction(req) or local_query_contract.primaryStatementRows(req) or statementVectorOnly(req)) 0 else @max(1, req.full_text_queries.len));
+    const terms = try alloc.alloc(Stats, if (temporal or primaryReduction(req) or tables_api.primaryRowPopulation(req) or statementVectorOnly(req)) 0 else @max(1, req.full_text_queries.len));
     defer alloc.free(terms);
     var initialized: usize = 0;
     defer for (terms[0..initialized]) |item| distributed_stats_mod.deinitTextFieldStats(alloc, item);

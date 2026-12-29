@@ -2313,7 +2313,7 @@ pub fn timelineDocumentStatement(table: *const metadata_table_manager.TableRecor
 /// A first ID page or count on an active timeline uses the primary reader.
 /// Explicit retained reads keep their original index and snapshot recipe.
 pub fn timelinePrimaryRows(table: *const metadata_table_manager.TableRecord, req: db_mod.types.SearchRequest) bool {
-    return timelineDocumentStatement(table, req) and @import("antfly_local_sources").api_local_query_contract.primaryStatementRows(req);
+    return timelineDocumentStatement(table, req) and primaryRowPopulation(req);
 }
 
 /// The catalog selects the owner before planning. A planner declining a live
@@ -2328,7 +2328,22 @@ pub fn liveDocumentStatement(active: bool, req: db_mod.types.SearchRequest) bool
 }
 
 pub fn activePrimaryRows(active: bool, req: db_mod.types.SearchRequest) bool {
-    return liveDocumentStatement(active, req) and @import("antfly_local_sources").api_local_query_contract.primaryStatementRows(req);
+    return liveDocumentStatement(active, req) and primaryRowPopulation(req);
+}
+
+/// A reduction over an ID-ordered page does not introduce a text index.
+/// Choose the same population before binding defaults and computing stats.
+/// Only the coordinator strips reductions from the owner request.
+pub fn primaryRowPopulation(req: db_mod.types.SearchRequest) bool {
+    const contract = @import("antfly_local_sources").api_local_query_contract;
+    if (req.order_by.len == 0 or req.limit == 0 or req.count_only or
+        (req.aggregations_json.len == 0 and req.relation_aggregations_json.len == 0))
+        return contract.primaryStatementRows(req);
+    if (req.relationAggregationsNeedLists()) return false;
+    var rows = req;
+    rows.aggregations_json = "";
+    rows.clearRelationAggregations();
+    return contract.primaryStatementRows(rows);
 }
 
 // The implicit match-all list for a filtered member query includes every
