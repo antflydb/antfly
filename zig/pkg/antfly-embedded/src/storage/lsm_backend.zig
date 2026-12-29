@@ -12397,6 +12397,23 @@ fn implementationTests() type {
             try job.run(job.ptr);
             try std.testing.expectEqual(1, backend.write_stats.immutable_flushes);
             try std.testing.expectEqualStrings("first", try backend.getMergedWithMutable(&backend.mutable, ns, "key"));
+
+            // Redeliver the exact command after the worker has made room.
+            // The rejected attempt must not have reached the WAL.
+            const resumed = backend.write_stats.wal_append_records;
+            {
+                var retry = try backend.beginBatchWithOptions(opts);
+                errdefer retry.abort();
+                try retry.put(ns, "key", "second");
+                try retry.commit();
+            }
+            try std.testing.expectEqual(resumed + 1, backend.write_stats.wal_append_records);
+            const rotation = lane.submitted_job.?;
+            lane.submitted_job = null;
+            defer rotation.deinit(rotation.ptr);
+            try rotation.run(rotation.ptr);
+            try std.testing.expectEqual(2, backend.write_stats.immutable_flushes);
+            try std.testing.expectEqualStrings("second", try backend.getMergedWithMutable(&backend.mutable, ns, "key"));
         }
 
         test "lsm ordered admission sends a full mutable generation to a worker before WAL" {

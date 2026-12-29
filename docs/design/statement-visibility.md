@@ -1,7 +1,7 @@
 # Statement visibility and replay coverage
 
 Design target for [#2172](https://github.com/antflydb/antfly/issues/2172)
-on main and v0.3.x. Track deployment and evidence in the
+on main. Track deployment and evidence in the
 [release checklist](published-search-reads.md). On main, Raft and QuePaxa use
 one visibility protocol for distributed document tables. Lite retains
 its existing file format and native single-statement reads.
@@ -1801,7 +1801,7 @@ an owner. Every admitted view must see all or none of A. Repeat with clock
 rollback, a stale proposal, a missing history point, split and compaction.
 Check that ordinary reads append zero metadata commands and that idle
 frontiers advance. Compare #2164 hourly buckets and batch versions with an
-exact statement oracle under ingestion and replacement on both branches.
+exact statement oracle under ingestion and replacement on Raft and QuePaxa.
 
 
 ### Standalone copy and finalization

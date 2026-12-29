@@ -491,6 +491,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 prepared_row_allocator.captureIoDomain();
                 return @import("antfly_source_root").antfly_sources.storage_engine.call("batchPrepared", .{ self, incoming_req, profile, opts, generated_memo, prepared_row_allocator });
             }
+            const timeline_group = opts.timeline_clock != null and opts.group_source_command != null;
+            if (timeline_group) {
+                // DB extracts the isolated command into the execution options.
+                // Check that its inner batch cannot smuggle rows past the clock.
+                if (incoming_req.group_source != null or opts.source_producer != .unlabelled or
+                    opts.extra_store_writes.len != 0 or opts.extra_store_deletes.len != 0 or
+                    opts.outcome_marker_writes.len != 0) return error.InvalidGroupedSourceCommand;
+                var control = incoming_req;
+                control.group_source = opts.group_source_command.?.*;
+                try @import("../statement_range.zig").ArtifactEffect.requireOrderedGroupSource(control);
+            }
             const timeline_merge = opts.timeline_clock != null and incoming_req.merge_replication != null;
             if (!timeline_merge and (incoming_req.timeline_merge_vectors.len != 0 or incoming_req.timeline_merge_timestamps.len != 0))
                 return error.InvalidBatchRequest;
@@ -1435,7 +1446,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // Probe duplicate disposition here. The transaction
                     // manager owns the actual receipt for a stamped decision.
                     if (resolution.timeline_decision != null) .metadata else .legacy_resolution
-                else if (timeline_merge)
+                else if (timeline_merge or timeline_group)
                     .{ .control = opts.timeline_clock.?.lineage }
                 else
                     .{ .rows = .{ .batch = &incoming_req, .clock = opts.timeline_clock } };
@@ -1493,7 +1504,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     break :scoped policy.Producer.scoped_source;
                 } else ordinary: {
                     if (row_producer == .scoped_source) return error.InvalidSourceAdmission;
-                    break :ordinary if (ordered_topology and row_producer == .unlabelled) policy.Producer.ordinary else row_producer;
+                    // The isolated, stamped worker mutates only private units.
+                    // Keep the physical owner check after legacy producer closure.
+                    break :ordinary if ((ordered_topology or timeline_group) and row_producer == .unlabelled) policy.Producer.ordinary else row_producer;
                 };
                 if (opts.transaction_resolution != null and opts.transaction_resolution.?.legacy_terminal != null) {
                     const resolution = opts.transaction_resolution.?;
@@ -1849,6 +1862,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (req.graph_preparation) |proof| try @import("prepared_graph_effects.zig").requireDefinitions(preparation_alloc, S.ownerField(self, "core").*.index_manager, proof);
             // An index-only publication need not change the schema generation.
             if (!S.ownerField(self, "core").*.relational_indexes.isCurrent(relational_index_snapshot)) return error.PreparedGenerationChanged;
+            if (timeline_group and preparation.write_plan.?.generation() != S.ownerField(self, "core").*.index_manager.writePlanGeneration())
+                return error.StorageOwnerAdmissionPending;
             if (preparation.write_plan) |pinned| if (pinned.plan().group_sources) |group_plan| {
                 if (group_plan.entries.len > 0 and pinned.generation() != S.ownerField(self, "core").*.index_manager.writePlanGeneration()) return error.PreparedGenerationChanged;
             };
@@ -3401,15 +3416,40 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (effect.value != null) try transferred_group_changed.append(group_alloc, info.document) else try transferred_group_deleted.append(group_alloc, info.document);
                 }
             }
+            // A retired declaration can overtake a queued worker command.
+            // Its durable queues drive a fresh visit. A missing local projection,
+            // even an empty one during GC, must instead leave the log pending.
+            const group_control: @TypeOf(opts.group_source_command) = selected: {
+                const command = opts.group_source_command orelse break :selected null;
+                if (!timeline_group) break :selected command;
+                const inventory = @import("artifact_inventory.zig");
+                const ordered = (try inventory.load(group_alloc, &group_overlay)) orelse break :selected null;
+                defer ordered.deinit();
+                const catalog = ordered.value.command;
+                if (!std.meta.eql(catalog.namespace, command.namespace)) return error.IdentityNamespaceMismatch;
+                const authority = (try @import("artifact_publication.zig").authority(&group_overlay)) orelse break :selected null;
+                if (!catalog.binding.activatesWithCatalog() or authority.epoch != catalog.binding.epoch or
+                    !std.meta.eql(authority.namespace, command.namespace) or
+                    !std.meta.eql(authority.catalog_digest, catalog.binding.digest)) break :selected null;
+                if (!preparation.write_plan.?.plan().matchesArtifactInventory(catalog.catalogs) or
+                    !std.meta.eql((try inventory.catalogs(&group_overlay)).digest(), catalog.binding.digest))
+                    return error.StorageOwnerAdmissionPending;
+                if (command.action == .retire) break :selected command;
+                if (group_plan) |plan| for (plan.entries) |entry| {
+                    if (std.mem.eql(u8, entry.name, command.artifact) and std.meta.eql(entry.configuration, command.definition.configuration))
+                        break :selected command;
+                };
+                break :selected null;
+            };
             // Reserve exactly once before inspecting replica-local maintenance
             // candidates. Every replica consumes the same portable clock tick,
             // even if a stale covering hint is absent on one of them. Imported
             // clocks may be ahead of this owner's Raft log after range handoff.
-            if (group_plan) |plan| if (plan.entries.len != 0 and (effective_req.writes.len != 0 or effective_req.deletes.len != 0 or (if (opts.group_source_command) |command| command.action == .backfill else false))) {
+            if (group_plan) |plan| if (plan.entries.len != 0 and (effective_req.writes.len != 0 or effective_req.deletes.len != 0 or (if (group_control) |command| command.action == .backfill else false))) {
                 const table = try group_mutations.tableIdentity(&group_overlay, S.ownerField(self, "core").*.identity_namespace.table_id, S.ownerField(self, "root_incarnation").*);
                 _ = try group_overlay.eventRevision(.{ .table_incarnation = table, .configuration = plan.entries[0].configuration });
             };
-            if (opts.group_source_command) |command| {
+            if (group_control) |command| apply_group: {
                 const empty_groups = group_mutations.Plan{ .arena = undefined, .entries = &.{} };
                 const plan = group_plan orelse &empty_groups;
                 var matched = false;
@@ -3456,8 +3496,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                 } else if (command.action == .retire) {
                     // Never prune source-owned unit pointers from an incomplete
-                    // immutable copy; membership arrives atomically at admission.
-                    try @import("artifact_catalog_mutability.zig").requireMutable(group_alloc, &group_overlay, namespace, null);
+                    // immutable copy. A committed pin or range handoff can only
+                    // clear at a later log entry. Leave its GC cursor unchanged.
+                    if (timeline_group) @import("artifact_reconcile_intent.zig").requireAbsent(&group_overlay) catch |err| switch (err) {
+                        error.IntegrityTopologyBusy => return error.StorageOwnerAdmissionPending,
+                        else => return err,
+                    };
+                    @import("artifact_catalog_mutability.zig").requireMutable(group_alloc, &group_overlay, namespace, null) catch |err| switch (err) {
+                        error.IntegrityTopologyBusy, error.OnlineSourcePinPending => if (timeline_group) break :apply_group else return err,
+                        else => return err,
+                    };
                     // Reads already cache this digest by exact catalog bytes.
                     // Reuse the same content fence for each retirement page;
                     // unchanged large alias catalogs need no canonical rebuild.

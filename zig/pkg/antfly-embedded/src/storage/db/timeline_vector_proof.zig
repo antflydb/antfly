@@ -378,6 +378,10 @@ pub fn inspect(a: Allocator, reader: anytype, catalog: Catalog, cut: ?Cut, key: 
     var checksum: Digest = undefined;
     var encoded: []const u8 = &.{};
     if (cut) |expected| {
+        // Adoption writes the primary and receipt in one ordered page.
+        // An ordinary donor publication may legitimately lag its input.
+        const applied = proof.sources[0].input_position orelse return error.InvalidMergePage;
+        if (applied != .raft or applied.raft.index != receipt.sequence) return error.InvalidMergePage;
         const origin = proof.origin orelse return error.InvalidMergePage;
         if (!std.meta.eql(origin.source_pin, expected.pin) or !std.meta.eql(origin.namespace, expected.namespace) or
             !binding.compatible(origin.binding) or !std.mem.eql(u8, origin.selected_bitmap, &.{1}))
@@ -491,6 +495,7 @@ pub const Prepared = struct {
         const namespace = self.catalog.namespace;
         const position = try publication.Position.decode(encoded);
         try position.requireNamespace(publication.namespaceFromBytes(namespace));
+        if (position != .raft or position.raft.index != self.sequence) return error.InvalidMergePage;
         try inventory.requireReady(self.alloc, view, namespace, binding);
         _ = try @import("guarded_vector_merge.zig").authority(view, namespace, binding);
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -698,6 +703,8 @@ fn exerciseGeneratedReissue(sparse_model: bool) !void {
     try store.put(&publication.inputRevisionKey(receiver, document), &encoded);
     try store.put(key, value);
     const participant = prepared.participant();
+    const foreign_page = try (publication.Position{ .raft = .{ .term = 3, .index = 12 } }).encode();
+    try testing.expectError(error.InvalidMergePage, participant.stage(participant.ptr, view, &foreign_page));
     try testing.expectError(error.ArtifactCatalogDrift, participant.stage(participant.ptr, view, &encoded));
     try publication.stageAuthority(&store, .{
         .mode = .activate,
@@ -722,6 +729,18 @@ fn exerciseGeneratedReissue(sparse_model: bool) !void {
     try testing.expectEqualDeep(witness.checksum, adopted.proof.origin.?.proof_checksum);
     const verified = (try inspect(a, &store, prepared.catalog, prepared.cut, key, value, document, digest(json), 7)).?;
     try testing.expectEqualDeep(witness, verified.witness);
+    // A well-formed receipt with the same publication digest still cannot
+    // attest adoption at a different page index.
+    {
+        const accepted = adopted.proof.inputCommand();
+        var owners = std.StaticBitSet(publication.max_source_documents).empty;
+        owners.set(0);
+        try publication.stageSelectedReceipts(&store, accepted, adopted.proof.input_digest, owners, prepared.sequence + 1);
+        const later = (try publication.readReceipt(&store, accepted, adopted.proof.sources[0])).?;
+        try testing.expectEqualDeep(adopted.proof.publication_digest, later.publication_digest);
+        try testing.expectError(error.InvalidMergePage, inspect(a, &store, prepared.catalog, prepared.cut, key, value, document, digest(json), 7));
+        try publication.stageSelectedReceipts(&store, accepted, adopted.proof.input_digest, owners, prepared.sequence);
+    }
     // Bind rejection to evidence inside the pinned image, even when a valid
     // postimage and authority survive. Mutate one record at a time.
     {

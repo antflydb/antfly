@@ -1,12 +1,12 @@
 # Published search reads
 
-## Release acceptance checklist (both main and v0.3.x)
+## Release acceptance checklist for main
 
-Build and diagnose on main only until the main candidate passes the
-architecture and workload gates. Then backport the qualified changes
-together and independently qualify the release branch. Check a release gate only after **both** branches
-pass, with commands and revisions in the [evidence](#current-evidence). Historical
-results apply only to the tested revision. **Native visibility is mandatory for distributed document tables on main.**
+Qualify the native implementation on main. Record each command, revision
+and result in the [evidence](#current-evidence). Results apply only to the
+tested revision. Historical release-branch comparisons are controls and
+carry no rollout requirement. Distributed document tables require native
+visibility on both Raft and QuePaxa. Verify existing Lite files separately.
 
 ### Current acceptance criteria
 
@@ -27,7 +27,7 @@ to look up prior results and superseded designs.
 | Bounded lifetime | Sealed windows coalesce independently of active writes. Maintenance shares bounded worker capacity. | Require writer progress, release on cancellation or failure, and two independent zero-debt observations within 30 seconds after the last confirmed write. Check memory, WAL and compaction pressure. |
 | Diagnostics and speed | Query profiles and transaction timings feed the local qualification harness. | Correlate slow requests and their critical workers. Compare identical optimized 120k workloads without competing builds. Report cold and steady-state latency separately. |
 | Authorization and applications | Local native Sources checks cover scoped text and external vectors. | Require no results after revocation and no cross-user leakage through search or delivery. Verify Engineering, private Drive, Calendar, Gmail and delegated Slack with two consenting accounts. |
-| Rollout | The native-only build needs release qualification. | Qualify main before backporting. Independently test v0.3.x before merge and RC. Validate development and the managed deployment before promotion. |
+| Rollout | The native-only build needs release qualification. | Qualify the merged main candidate, then validate development and the managed deployment before promotion. |
 
 The [visibility protocol](statement-visibility.md) defines the read cut.
 
@@ -58,9 +58,10 @@ records all 12 range recovery passes, seven QuePaxa coordinator-loss
 passes and six disjoint-owner histories. The simulations still emitted
 internal errors on that build. [The next run](published-search-reads-evidence.md#main-run-2127m76)
 passed all 45 public simulation cases with no internal transition errors.
-The storage suite exposed an ordering error between graph cancellation
-and topology rollback. Both engines passed direct-vector cold restart and generated dense page
-refusal. The sparse generator needs separate end-to-end proof.
+[The following recovery run](published-search-reads-evidence.md#main-runs-2127m76-to-2127m79)
+passed the ten split scenarios and both backends' direct-vector, stale
+donor, lost-receipt and cross-table coordinator-loss cases. The remaining
+reproductions include generated sparse projection and DAG rejection.
 [Control ownership and replay](published-search-reads-evidence.md#ordered-catalog-and-graph-work)
 lists the negative controls to reproduce with the corrected drivers.
 The [storage and replay checks](published-search-reads-evidence.md#main-runs-2127m71-and-2127m72)
@@ -68,7 +69,7 @@ require a correctly labelled frozen packet and a follower with inference
 disabled. Recheck both live delivery and the complete public simulation
 target on the same build before release.
 
-Require the following on the complete candidate on both branches.
+Require the following on the complete main candidate.
 
 - [ ] Use one transition driver per range. Fail public lifecycle, split and merge simulations on internal 500s even when a later request succeeds. Distinguish a busy applied prefix from an invalid ownership proof.
 - [ ] Complete scoped DROP and document TRUNCATE with a fresh physical owner. Reopen both quorums, preserve unrelated scopes, reject stale fences and replay a refused position with the same decision. Validate cycle rejection and successful reparenting after DAG activation and coordinator replacement.
@@ -124,7 +125,7 @@ The following checks must pass together on one candidate.
 - [ ] Compare optimized main, disabled and activated builds. Measure
   acquisition, index execution, exact scan and write completion separately.
   Require all scheduled and completed work to be accounted for.
-- [ ] Qualify the default and the release backport independently. Run the
+- [ ] Qualify the default main build on both distributed engines. Run the
   two-account application checks and staged rollout only after qualification.
 
 ## Query contract
@@ -209,7 +210,7 @@ build flags. The fresh arm always uses the native production path.
 Compare unmodified, disabled and fresh results separately. Record failures, skipped arms, reader cadence,
 host contention, CPU time, queue wait and wall time alongside throughput,
 latency percentiles and retention. A failing baseline cannot establish a
-speedup. Include the release line when backport qualification begins.
+speedup.
 
 Use `--reuse PREVIOUS_RESULTS` with a fresh output directory to repeat a
 matrix cell or to change only runtime parameters. A release comparison
@@ -235,8 +236,7 @@ with 120,000 rows and 1,200 replacements. Require every decision to retire
 and two independent debt-free observations within 30 seconds of the last
 receipt. Exclude those probes from the timing comparison.
 
-Use the clean `origin/main` control by default. When qualifying the release
-backport, pass `--base-ref origin/v0.3.x` and its matching clean checkout.
+Use a clean `origin/main` checkout as the control.
 A commit ID is only a diagnostic control. Reuse requires a matching base
 ref, commit, platform and binary provenance.
 

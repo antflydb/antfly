@@ -232,6 +232,38 @@ def parse_owner_control(body, path):
             control = json.loads(control[1])
         except ValueError:
             return {}
+    # Keep only the identity of a producer-labelled PREPARE. The producer
+    # envelope can enclose one versioned intent, including row semantics.
+    if (
+        path.endswith("/txn-prepare")
+        and isinstance(control, list)
+        and len(control) == 3
+        and control[0] == "producer-prepare-v1"
+        and control[1] in ("ordinary", "legacy_cdc")
+    ):
+        payload = control[2]
+        if (
+            isinstance(payload, list)
+            and len(payload) == 2
+            and payload[0]
+            in (
+                "dag-prepare-v1",
+                "prepared-enrichments-prepare-v1",
+                "range-prepare-v1",
+                "row-policy-prepare-v1",
+                "row-policy-prepare-v2",
+                "row-semantics-prepare-v1",
+                "row-semantics-prepare-v2",
+            )
+        ):
+            payload = payload[1]
+        if (
+            not isinstance(payload, dict)
+            or payload.get("source_producer") != control[1]
+            or not isinstance(payload.get("txn_id"), str)
+        ):
+            return {}
+        control = {"txn_id": payload["txn_id"]}
     # Ordinary writes tag the begin request with the transaction producer.
     # The fault needs this coordinator's accepted decision before it can
     # intercept a participant's reply for the same transaction.
@@ -316,6 +348,7 @@ class ResolutionEvidence:
             event["probe"] = {
                 None: "decision",
                 "1": "participant",
+                "clock-1": "clock",
                 "handoff-1": "handoff",
             }.get(version, "unknown")
             if event["probe"] == "handoff":
@@ -324,7 +357,11 @@ class ResolutionEvidence:
             txn = {}
         if op == "batch-routed-v1":
             phase = txn.get("phase")
-            if phase in ("begin", "prepare", "resolve", "acknowledge"):
+            if phase in ("begin", "begin_ordinary_v1", "begin_legacy_v1"):
+                event["phase"] = "begin"
+            elif phase in ("prepare", "prepare_ordinary_v1", "prepare_legacy_v1"):
+                event["phase"] = "prepare"
+            elif phase in ("resolve", "acknowledge", "acknowledge_many"):
                 event["phase"] = phase
         if txn.get("status") in ("committed", "aborted"):
             event["requested"] = txn["status"]
@@ -349,7 +386,7 @@ class ResolutionEvidence:
             event["at_ms"] = round((time.monotonic() - self.start) * 1000)
             queue = (
                 self.probes
-                if event.get("probe") in ("decision", "participant")
+                if event.get("probe") in ("decision", "participant", "clock")
                 else self.writes
             )
             queue.append(event)
@@ -1164,6 +1201,31 @@ def test_owner_link_resolution_evidence_separates_transport_from_owner_outcome()
     assert body["txn_id"] not in repr(trace.snapshot())
 
 
+def test_owner_link_resolution_evidence_correlates_producer_prepare():
+    trace = ResolutionEvidence()
+    path = "/internal/v1/groups/73/tables/private/txn-prepare"
+    txn = "a" * 32
+    payload = {"txn_id": txn, "source_producer": "ordinary", "writes": ["private"]}
+    begin = trace.begin(0, path.replace("prepare", "begin"), {}, {"txn_id": txn})
+    for intent in (payload, ["row-semantics-prepare-v2", payload]):
+        wire = json.dumps(["producer-prepare-v1", "ordinary", intent]).encode()
+        control = parse_owner_control(wire, path)
+        assert control == {"txn_id": txn, "_fault_path": path}
+        event = trace.begin(1, path, {}, control)
+        assert event["txn"] is not None and event["txn"] == begin["txn"]
+    routed = path.replace("txn-prepare", "batch-routed-v1")
+    for phase in ("begin", "prepare", "acknowledge_many"):
+        tag = phase if phase == "acknowledge_many" else phase + "_ordinary_v1"
+        forwarded = {"_transaction": {"phase": tag, "txn_id": txn}}
+        event = trace.begin(1, routed, {}, forwarded)
+        assert event["phase"] == phase and event["txn"] == begin["txn"]
+    unknown = ["producer-prepare-v1", "ordinary", ["unknown-v1", payload]]
+    assert not parse_owner_control(json.dumps(unknown), path)
+    mismatch = ["producer-prepare-v1", "legacy_cdc", payload]
+    assert not parse_owner_control(json.dumps(mismatch), path)
+    assert "private" not in repr(trace.snapshot()) and txn not in repr(trace.snapshot())
+
+
 def test_owner_link_resolution_evidence_distinguishes_status_and_participant():
     trace = ResolutionEvidence()
     txn = "a" * 32
@@ -1200,6 +1262,12 @@ def test_owner_link_resolution_evidence_distinguishes_status_and_participant():
     snapshot = trace.snapshot()
     assert len(snapshot) == 33 and handoff in snapshot
     assert busy["cause"] == "participant_busy"
+    headers["X-Antfly-Statement-Participant"] = "clock-1"
+    for _ in range(40):
+        clock = trace.begin(2, path, headers, {"table": "private"})
+    assert clock["probe"] == "clock" and clock["txn"] is None
+    snapshot = trace.snapshot()
+    assert len(snapshot) == 33 and handoff in snapshot
     assert "private" not in repr(snapshot) and txn not in repr(snapshot)
 
 

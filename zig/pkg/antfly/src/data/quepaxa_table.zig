@@ -3096,7 +3096,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (check_owner) {
                 defer routing.deinit(alloc);
                 const predecessor = if (read.work) |work| work.predecessor else null;
-                _ = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, read.control != null or predecessor != null);
+                if (rows.group_source) |command| {
+                    // Only isolated, mounted work may order these non-row effects on a DAG table.
+                    if (read.work == null or read.control != null or predecessor != null) return error.ShardWorkChanged;
+                    try checkGroupSourceKey(alloc, &routing, read.fence, command);
+                }
+                const ordered_control = read.control != null or predecessor != null or rows.group_source != null;
+                _ = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control);
                 if (predecessor) |private| {
                     if (private.* != .rewrite or purpose != .proposal) return error.InvalidOnlineMergeCommand;
                     // Resample the current durable plan under the same gate
@@ -3119,7 +3125,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // replacement since observation requires a fresh proposal
                 // cut before ordering any of the old projection bytes.
                 const frozen_rows = rows.transaction == null and rows.prepared_enrichments_json != null;
-                if (read.control != null or predecessor != null or frozen_rows) {
+                if (ordered_control or frozen_rows) {
                     const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     var state = try projection.observeBatchAdmission(alloc, read.fence.route.group_id);
                     defer state.deinit(alloc);
@@ -4657,15 +4663,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else if (req.group_source) |command| {
                 if (self.binding.native_first or req.sync_level != .write or identity != null or
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
-                try local.storage_db_group_source_contract.validateRequest(req);
-                if (command.action != .invalidate and work_token == null) return error.ShardWorkChanged;
-                const namespace = local.storage_db_artifact_publication.namespaceFromBytes(command.namespace);
-                const expected = fence.route.identity_namespace;
-                if (command.definition.table_incarnation != fence.table_id or !namespace.eql(.{
-                    .table_id = expected.table_id,
-                    .shard_id = expected.shard_id,
-                    .range_id = expected.range_id,
-                })) return error.IdentityNamespaceMismatch;
+                if (!installed) {
+                    if (command.action != .invalidate and work_token == null) return error.ShardWorkChanged;
+                    try local.storage_db_group_source_contract.validateRequest(req);
+                    try @import("statement_entry.zig").checkGroupedOwner(&fence, command);
+                }
             } else if (req.leann_record != null) {
                 if (comptime !linked_storage) return error.UnsupportedTableCommand;
                 if (self.binding.native_first or identity != null) return error.UnsupportedTableCommand;
@@ -5084,11 +5086,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         defer a.free(key);
                         try checkKey(&routing, fence, key);
                     }
-                    if (req.group_source) |command| {
-                        const key = try command.routeAlloc(a);
-                        defer a.free(key);
-                        try checkKey(&routing, fence, key);
-                    }
+                    if (req.group_source) |command| try checkGroupSourceKey(a, &routing, fence, command);
                     if (self.binding.native_first) {
                         if (!plainDocumentProfile(record, true) or !std.mem.eql(u8, record.indexes_json, "{}"))
                             return error.UnsupportedTableCommand;
@@ -7251,6 +7249,8 @@ fn checkKey(routing: *const catalog.AuthoritativeTableRoutingSnapshot, fence: me
     if (!std.meta.eql(route, fence.route)) return error.TopologyChanged;
 }
 
+const checkGroupSourceKey = @import("statement_entry.zig").checkGroupSourceKey;
+
 fn isDagActivationCommand(req: types.BatchRequest) bool {
     return req.dag_source_fence != null or (if (req.artifact_catalog) |command| command.dag_activations != null else false);
 }
@@ -7452,12 +7452,16 @@ fn validateSqlLockRoute(command: sql_locks.Command, fence: metadata.CatalogRoute
 // isolated work before dispatch so a second control cannot select another arm.
 fn validateMaintenanceRoute(req: types.BatchRequest, fence: metadata.CatalogRouteFence, assignment: ?BatchWork) !void {
     const retirement = if (req.relational_topology) |control| control.fence.role == .document_retirement_source else false;
-    if (!retirement and req.leann_record == null and req.context_dependency == null and req.dag_source_fence == null) {
+    if (!retirement and req.leann_record == null and req.context_dependency == null and req.dag_source_fence == null and req.group_source == null) {
         if (req.artifact_catalog == null and req.artifact_publication == null and req.artifact_publication_transport == null)
             return error.TopologyChanged;
         return;
     }
     try validateMaintenanceAssignment(req, fence, assignment);
+    if (req.group_source) |command| {
+        try @import("statement_entry.zig").checkGroupedOwner(&fence, command);
+        return local.storage_db_apply_receipts.visibility.ArtifactEffect.requireOrderedGroupSource(req);
+    }
     if (retirement) return @import("statement_entry.zig").validateTopology(req, &fence);
     if (req.dag_source_fence) |command| {
         if (command.handoff_import != null or command.authority_handoff != null) return error.UnsupportedTableCommand;
@@ -7507,6 +7511,107 @@ fn validatePolicyControl(req: types.BatchRequest, fence: metadata.CatalogRouteFe
     const command = req.row_policy_publication orelse return error.InvalidBatchRequest;
     if (command.table_id != fence.table_id or command.owner_group_id != fence.route.group_id or
         fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.TopologyChanged;
+}
+
+test "QuePaxa installed maintenance binds grouped work to its receiving range and current topology" {
+    const a = std.testing.allocator;
+    const realm: metadata.MetadataClusterIncarnation = @splat('a');
+    const fence: metadata.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .catalog_revision = 1,
+        .table_id = 2,
+        .topology_epoch = 1,
+        .route = .{ .group_id = 3, .range_id = 4, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 4 } },
+        .requires_statement_timeline = true,
+        .statement_timeline = try local.common_topology_records.TableRecord.StatementTimeline.derive(realm, 2, 1),
+    };
+    var work: BatchWork = .{
+        .token = .{ .group = 3, .application = 42, .incarnation = @splat(1), .configuration = 2, .node = 4, .generation = 7, .decision = 1 },
+        .mount_generation = 8,
+    };
+    const receiver: table_manager.RangeRecord = .{ .table_id = 2, .group_id = 3, .range_id = 4, .start_key = "", .end_key = "m" };
+    const sender: table_manager.RangeRecord = .{ .table_id = 2, .group_id = 5, .range_id = 6, .start_key = "m" };
+    const routing: catalog.AuthoritativeTableRoutingSnapshot = .{
+        .snapshot = undefined, // The key check borrows only the range projection.
+        .table_id = 2,
+        .has_dag = true,
+        .ranges = &.{ &receiver, &sender },
+        .topology_epoch = 1,
+    };
+    const ns = local.storage_db_online_source_contract.namespaceBytes(.{ .table_id = 2, .shard_id = 3, .range_id = 4 });
+    const other = local.storage_db_online_source_contract.namespaceBytes(.{ .table_id = 2, .shard_id = 5, .range_id = 6 });
+    const definition: local.storage_db_group_source_index.Definition = .{ .table_incarnation = 2, .configuration = @splat(2) };
+    const delivery: local.storage_db_group_source_contract.Invalidate = .{
+        .owner = .{ .namespace = other, .incarnation = 1 },
+        .event = .{
+            .definition = definition,
+            .partition = .{ .group = "topic", .segment = "posts", .cell = 0 },
+            .document = "z-remote",
+            .source_revision = 3,
+            .ordinal = 1,
+        },
+    };
+    // The anchor starts with a hexadecimal digit. The originating document is in the other range.
+    const inbox: types.BatchRequest = .{ .group_source = .{
+        .action = .invalidate,
+        .artifact = "turns",
+        .definition = definition,
+        .namespace = ns,
+        .invalidate = delivery,
+    } };
+    try validateMaintenanceRoute(inbox, fence, work);
+    try checkGroupSourceKey(a, &routing, fence, inbox.group_source.?);
+    try std.testing.expectError(error.ShardWorkChanged, validateMaintenanceRoute(inbox, fence, null));
+    var partial = routing;
+    partial.ranges = routing.ranges[0..1];
+    try std.testing.expectError(error.TopologyChanged, checkGroupSourceKey(a, &partial, fence, inbox.group_source.?));
+    var mixed = inbox;
+    mixed.deletes = &.{"a"};
+    try std.testing.expectError(error.InvalidGroupedSourceCommand, validateMaintenanceRoute(mixed, fence, work));
+    var foreign = inbox;
+    foreign.group_source.?.namespace = other;
+    try std.testing.expectError(error.IdentityNamespaceMismatch, validateMaintenanceRoute(foreign, fence, work));
+    var retire: types.BatchRequest = .{ .group_source = .{
+        .action = .retire,
+        .artifact = "turns",
+        .definition = definition,
+        .namespace = ns,
+        .backfill = .{ .route = .{ .value = "a" }, .page = .{ .generation = 4, .phase = .retire, .cursor = "", .next = "", .done = true, .candidates = &.{} } },
+    } };
+    try validateMaintenanceRoute(retire, fence, work);
+    try checkGroupSourceKey(a, &routing, fence, retire.group_source.?);
+    retire.group_source.?.backfill.?.route.value = "z-remote";
+    try std.testing.expectError(error.TopologyChanged, checkGroupSourceKey(a, &routing, fence, retire.group_source.?));
+    retire.group_source.?.definition.table_incarnation = 7;
+    try std.testing.expectError(error.IdentityNamespaceMismatch, validateMaintenanceRoute(retire, fence, work));
+    var publish: types.BatchRequest = .{ .group_source = .{
+        .action = .publish,
+        .artifact = "turns",
+        .definition = definition,
+        .namespace = ns,
+        .publish = .{
+            .held = .{
+                .group = .{ .definition = definition, .key = "topic" },
+                .partition = delivery.event.partition,
+                .lease = .{ .owner = @splat(3), .token = 1, .revision = 2, .partition = @splat(4), .expires_ms = 2000 },
+                .now_ms = 1000,
+            },
+            .topology_epoch = 1,
+            .sources = &.{.{ .owner = delivery.owner, .revision = 3 }},
+            .units = &.{},
+            .input_digest = @splat(4),
+        },
+    } };
+    try validateMaintenanceRoute(publish, fence, work);
+    try checkGroupSourceKey(a, &routing, fence, publish.group_source.?);
+    publish.group_source.?.publish.?.topology_epoch += 1;
+    try std.testing.expectError(error.TopologyChanged, validateMaintenanceRoute(publish, fence, work));
+    work.token.group = 5;
+    try std.testing.expectError(error.ShardWorkChanged, validateMaintenanceRoute(inbox, fence, work));
+    work.token.group = 3;
+    work.mount_generation = null;
+    try std.testing.expectError(error.InvalidTimelineOwner, validateMaintenanceRoute(inbox, fence, work));
 }
 
 test "QuePaxa installed maintenance isolates commands under the selected mounted owner" {

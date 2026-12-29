@@ -95,6 +95,11 @@ if [[ "$stage" == release ]]; then
         "db ordered timeline merge authenticates sparse generated outputs and the replacement receipt"
         "db ordered timeline merge blocks direct ingress until the generated catalog has ordered authority"
         "db ordered timeline merge seed replay waits for a voter plan behind ordered authority"
+        "ordered artifact inventory generated sparse projection requires both the posting and the accepted producer"
+        "db ordered timeline grouped controls publish once inside the ordered prefix without assigning row time"
+        "db ordered timeline grouped retirement resumes a dropped source with no active group plan"
+        "QuePaxa installed maintenance binds grouped work to its receiving range and current topology"
+        "db ordered timeline rejects legacy publication capture and collection before receipt replay"
         "db ordered timeline DAG external ACK and DAG release keep terminal proof across retries"
         "db ordered timeline DAG external source seal preserves the source vote and verifies covered receipts"
         "docstore statement timeline external prepared commit keeps metadata version and logical time across restart"
@@ -336,6 +341,11 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="managed raft progress driver publishes source failure" \
     -Dtest-filter="managed raft progress driver coalesces request wakes" \
     2>&1 | tee "$reports/component.log"
+"${build[@]}" lsm-backend-test "${flags[@]}" \
+    -Dtest-filter="lsm ordered count threshold" \
+    -Dtest-filter="lsm ordered admission sends a full mutable" \
+    -Dtest-filter="lsm ordered pressure cycles" \
+    2>&1 | tee -a "$reports/component.log"
 "${build[@]}" antfly-data-storage-test "${flags[@]}" \
     -Dtest-filter="membership reducer" \
     -Dtest-filter="shard state snapshot recovers the installed statement route after owner replacement" \
@@ -351,6 +361,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="local raft admission leaves global metadata refresh to control" \
     -Dtest-filter="protocol preflight" \
     -Dtest-filter="raft DAG" \
+    -Dtest-filter="Raft logical publication rejects" \
     -Dtest-filter="system catalog read peer routing retains healthy relocation views" \
     -Dtest-filter="data raft apply completion notifications fence reuse deadlines and bounded ownership" \
     -Dtest-filter="data runtime hosted FK retirement shares one metadata deadline and cancellation" \
@@ -429,6 +440,9 @@ for required in \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
     "remote routing point reads retain restore identity and share a virtual deadline clock" \
     "system catalog read peer routing retains healthy relocation views across publication and invalidation" \
+    "lsm ordered count threshold delegates rotation without a deferred window" \
+    "raft DAG registry vote reports every durable rejection without stopping the apply prefix" \
+    "Raft logical publication rejects a marked or displaced owner before proposal" \
     "lsm monotone adjacent seeks preserve tombstones, skipped suffixes and namespace bounds" \
     "lsm merge cursor reuses leased block ordinals on adjacent seeks and next" \
     "lsm merge cursor falls back after a spill and keeps pinned precedence" \
@@ -861,6 +875,9 @@ run_case test_logged_execution_separates_delivery_and_reports_missing_clocks log
 run_case test_scan_projection_counts_cover_logged_interval_not_just_slowest scan-projections test_hourly_comparison
 run_case test_pending_create_waits_for_statement_readiness pending-create
 run_case test_activation_requires_a_complete_statement activation-proof
+run_case test_split_faults_recognize_tagged_statement_install_actions install-gates test_hourly_split
+run_case test_owner_link_resolution_evidence_correlates_producer_prepare prepare-trace test_online_merge_recovery
+run_case test_owner_link_resolution_evidence_distinguishes_status_and_participant probe-trace test_online_merge_recovery
 for retry in False True; do
     run_case "test_split_ack_fault_tracks_the_observed_write[$retry]" "seal-retry-$retry" test_hourly_split
 done
@@ -919,8 +936,9 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         ANTFLY_E2E_QUEPAXA=1 run_case test_published_restore_merges_online merge-restored test_backup_restore 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_document_truncate truncate-rejoined test_system_catalog 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sql_scope_retirement scope-retirement test_system_catalog 2
-        ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sql_scope_retirement sql-retire test_system_catalog 2
-        ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_document_truncate sql-truncate test_system_catalog 2
+        ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_cross_shard_dag_survives_authority_loss graph-reparent test_graph 2
+        ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_dag_transactions_across_replica_sets graph-delivery test_graph 4
+        ANTFLY_E2E_QUEPAXA=1 run_case test_identified_batch_replays_across_dag_index_activation graph-idempotent test_graph
         ANTFLY_E2E_QUEPAXA=1 run_case test_encrypted_five_voter_merge_recovers_full_text merge-five-voter test_backup_restore
         (
             export ANTFLY_E2E_QUEPAXA=1
@@ -942,6 +960,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
     ANTFLY_E2E_QUEPAXA=1 run_case test_statement_merge_survives_cold_quorums merge-cold test_statement_merge 4
     ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_HOLD_MERGE_PAGE=1 run_case test_statement_merge_resumes_after_metadata_owner_loss merge-interrupted test_statement_merge 4
     ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_INELIGIBLE_MERGE_PAGE=1 run_case test_statement_merge_rolls_back_ineligible_page merge-rollback test_statement_merge 2
+    ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_grouped_generation_survives_cold_data_quorum grouped-cold test_grouped_sources 2
     ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_HOLD_MERGE_RECEIPT=1 run_case test_statement_merge_recovers_split_receiver_before_publication merge-receipt test_statement_merge 2
     run_case 'test_single_range_hourly_activation[raft]' single-raft test_mounted_statement
     ANTFLY_E2E_QUEPAXA=1 run_case 'test_single_range_hourly_activation[quepaxa]' single-quepaxa test_mounted_statement

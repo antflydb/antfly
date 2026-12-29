@@ -15,6 +15,7 @@
 
 """Qualify an explicit Raft range split on an already activated hourly table."""
 
+import json
 import os
 import re
 import threading
@@ -118,6 +119,23 @@ def rollback_cluster(owner_link_fault, request):
     return request.getfixturevalue("split_cluster")
 
 
+def _install_action(body):
+    # StatementInstallRequest.action is a tagged union. A void payload is
+    # an empty object, so checking its truth value misses every split step.
+    action = body.get("action")
+    if isinstance(action, dict) and len(action) == 1:
+        name, payload = next(iter(action.items()))
+        if payload == {}:
+            return name
+    return None
+
+
+def _install_digest(body):
+    # Zig serializes a byte array as a string when it is valid UTF-8.
+    digest = body["digest"]
+    return digest.encode("utf-8") if isinstance(digest, str) else bytes(digest)
+
+
 class FreezeGate:
     """Hold only the source freeze, then observe the real signed reversal."""
 
@@ -147,10 +165,11 @@ class FreezeGate:
     def block(self, index, body):
         if not self.matches(body):
             return False
-        if body.get("successor"):
+        action = _install_action(body)
+        if action == "successor":
             self.successor.set()
         if (
-            body.get("parent") == "freeze"
+            action == "freeze"
             and int(body["group"]) == self.source
             and not self.release.is_set()
         ):
@@ -164,20 +183,17 @@ class FreezeGate:
             return
         group = int(body["group"])
         reply = response.json()
+        action = _install_action(body)
         with self.lock:
-            if body.get("copy") and group == self.source and "copy" in reply:
+            if action == "copy" and group == self.source and "copy" in reply:
                 self.copied_by = index
                 self.copied_sequence = int(reply["copy"]["sequence"])
-            if (
-                body.get("parent") == "freeze"
-                and group == self.source
-                and "advanced" in reply
-            ):
+            if action == "freeze" and group == self.source and "advanced" in reply:
                 self.advanced_sequence = int(reply["advanced"]["sequence"])
                 self.advanced.set()
-            if body.get("parent") == "freeze" and "moved" in reply:
+            if action == "freeze" and "moved" in reply:
                 self.moved.set()
-            if body.get("parent") == "restore_and_retire" and "retired" in reply:
+            if action == "retire" and "retired" in reply:
                 self.retired.add(group)
 
     def receipts(self):
@@ -499,8 +515,8 @@ class DecisionGate:
 
     def matches(self, body):
         return (
-            body.get("successor") is True
-            and body.get("_fault_path", "").endswith("/statement-install")
+            body.get("_fault_path", "").endswith("/statement-install")
+            and _install_action(body) == "successor"
             and int(body.get("table_id", 0)) == self.table
         )
 
@@ -508,7 +524,7 @@ class DecisionGate:
         if not self.matches(body):
             return False
         with self.lock:
-            self.digests.add(bytes(body["digest"]))
+            self.digests.add(_install_digest(body))
             if not self.release.is_set():
                 self.blocked.set()
                 return True
@@ -557,11 +573,11 @@ class ElectionFreezeGate(FreezeGate):
             return self.decision.block(index, body)
         if (
             self.matches(body)
-            and body.get("parent") == "freeze"
+            and _install_action(body) == "freeze"
             and int(body["group"]) == self.source
         ):
             with self.lock:
-                self.digests.add(bytes(body["digest"]))
+                self.digests.add(_install_digest(body))
         return super().block(index, body)
 
     def check_pending(self, snapshot, original, cover):
@@ -714,13 +730,10 @@ class DebtGate(FreezeGate):
 
     def block(self, index, body):
         if self.matches(body):
-            if (
-                body.get("successor")
-                or body.get("copy")
-                or body.get("parent") == "freeze"
-            ):
+            action = _install_action(body)
+            if action in ("successor", "copy", "freeze"):
                 self.successor.set()
-            if body.get("barrier"):
+            if action == "barrier":
                 with self.lock:
                     self.barriers.add(int(body["group"]))
             return False
@@ -735,7 +748,7 @@ class DebtGate(FreezeGate):
 
     def observe(self, index, body, response):
         super().observe(index, body, response)
-        if self.matches(body) and body.get("parent") == "restore_and_retire":
+        if self.matches(body) and _install_action(body) == "retire":
             key = (int(body["group"]), index, response.status_code)
             with self.lock:
                 self.retirement_responses[key] += 1
@@ -814,6 +827,73 @@ class DebtGate(FreezeGate):
             timeout_s=90,
             interval_s=0.25,
         ), (self.terminals(), split_errors(self.cluster))
+
+
+def test_split_faults_recognize_tagged_statement_install_actions():
+    def request(action, group=11, digest=None):
+        path = f"/internal/v1/groups/{group}/tables/docs/statement-install"
+        body = {
+            "group": group,
+            "table": "docs",
+            "table_id": 7,
+            "digest": [255] * 32 if digest is None else digest,
+            "action": {action: {}},
+        }
+        return recovery.parse_owner_control(json.dumps(body).encode(), path)
+
+    def reply(payload, status=200):
+        response = requests.Response()
+        response.status_code = status
+        response._content = json.dumps(payload).encode()
+        return response
+
+    fault = recovery.OwnerLinkFault("split_freeze_election")
+    gate = ElectionFreezeGate(fault, 7, 11)
+    freeze = request("freeze")
+    assert not fault.block(0, request("freeze", group=22))
+    assert not fault.block(0, {**freeze, "table_id": 8})
+    assert not fault.block(0, {**freeze, "action": {"freeze": {}, "retire": {}}})
+    assert not gate.blocked.is_set()
+
+    copy = request("copy")
+    assert not fault.block(1, copy)
+    fault.observe_response(1, copy, reply({"copy": {"sequence": 4}}))
+    assert fault.block(0, freeze)
+    assert gate.blocked.is_set() and gate.digests == {bytes([255] * 32)}
+    assert (gate.copied_by, gate.copied_sequence) == (1, 4)
+    gate.release.set()
+    assert not fault.block(2, freeze)
+    fault.observe_response(2, freeze, reply({"advanced": {"sequence": 5}}))
+    assert gate.advanced.is_set() and gate.advanced_sequence == 5
+    assert not gate.moved.is_set()
+    fault.observe_response(2, request("retire"), reply({"retired": {}}, 503))
+    assert not gate.receipts()
+    fault.observe_response(2, request("retire"), reply({"retired": {}}))
+    assert gate.receipts() == {11}
+
+    successor = request("successor", group=22, digest="d" * 32)
+    assert fault.block(2, successor)
+    gate.decision.release.set()
+    assert not fault.block(2, successor)
+    fault.observe_response(2, successor, reply({"successor": {}}))
+    assert gate.decision.state() == ({b"d" * 32}, {22})
+
+    rollback = recovery.OwnerLinkFault("split_freeze")
+    source = FreezeGate(rollback, 7, 11)
+    assert rollback.block(0, freeze)
+    source.release.set()
+    assert not rollback.block(2, freeze)
+    rollback.observe_response(2, freeze, reply({"moved": {}}))
+    assert source.moved.is_set() and not source.advanced.is_set()
+    assert not rollback.block(2, successor)
+    assert source.successor.is_set()
+
+    debt = recovery.OwnerLinkFault("transaction_resolve")
+    pending = DebtGate(None, debt, 7, 11)
+    assert not debt.block(0, request("barrier"))
+    assert pending.barriers == {11} and not pending.successor.is_set()
+    assert not debt.block(2, copy)
+    assert pending.successor.is_set()
 
 
 def run_split(

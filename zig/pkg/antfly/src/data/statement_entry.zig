@@ -1377,6 +1377,10 @@ pub const Owned = struct {
         const rows = self.rows orelse return false;
         // decodeRows required an isolated envelope for each of these.
         const req = &rows.req;
+        if (req.group_source) |command| return switch (command.action) {
+            .publish, .retire => true,
+            else => false,
+        };
         return req.dag_source_fence == null and req.artifact_catalog == null and
             req.context_dependency == null and req.leann_record == null;
     }
@@ -1415,13 +1419,34 @@ fn excludeMergeInputs(req: Request) !void {
     if (req.timeline_merge_timestamps.len != 0 or req.timeline_merge_vectors.len != 0) return error.InvalidBatchRequest;
 }
 
+/// Both consensus engines validate the logical key under the same
+/// catalog admission used to bind the descriptor in the proposed entry.
+pub fn checkGroupSourceKey(a: std.mem.Allocator, routing: anytype, fence: Fence, command: local.storage_db_group_source_contract.Command) !void {
+    if (routing.has_dag and !routing.coversKeyspace()) return error.TopologyChanged;
+    const key = try command.routeAlloc(a);
+    defer a.free(key);
+    const selected = routing.resolveRouteForKey(key) orelse return error.TopologyChanged;
+    if (!std.meta.eql(selected, fence.route)) return error.TopologyChanged;
+}
+
+pub fn checkGroupedOwner(fence: *const Fence, command: local.storage_db_group_source_contract.Command) !void {
+    if (command.definition.table_incarnation != fence.table_id) return error.IdentityNamespaceMismatch;
+    if (command.publish) |publication| if (publication.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
+    try checkArtifactNamespace(fence, command.namespace);
+}
+
 fn checkOwner(fence: *const Fence, rows: ?Request) !void {
     const req = rows orelse return;
     try excludeMergeInputs(req);
+    if (req.group_source) |command| return checkGroupedOwner(fence, command);
     const ns = visibility.ArtifactEffect.namespace(req) orelse return;
     // Pruning covers the whole physical range. Its canonical payload
     // requires the reserved zero namespace, and the stamp binds the range.
     if (req.artifact_publication_transport) |upload| if (upload.action == .prune) return;
+    try checkArtifactNamespace(fence, ns);
+}
+
+fn checkArtifactNamespace(fence: *const Fence, ns: [24]u8) !void {
     const identity = fence.route.identity_namespace;
     if (!local.storage_db_artifact_publication.namespaceFromBytes(ns).eql(.{
         .table_id = identity.table_id,
@@ -3089,6 +3114,31 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
     try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, public_req));
     try std.testing.expect(looksLikeEntry(encoded));
     const identities = @import("../replication/request_identity.zig");
+    {
+        const ns = fence.route.identity_namespace;
+        var notice: Request = .{ .group_source = .{
+            .action = .acknowledge_at_local_cut,
+            .artifact = "turns",
+            .namespace = local.storage_db_online_source_contract.namespaceBytes(.{
+                .table_id = ns.table_id,
+                .shard_id = ns.shard_id,
+                .range_id = ns.range_id,
+            }),
+            .definition = .{ .table_incarnation = fence.table_id, .configuration = @splat(2) },
+            .acknowledge = .{ .document = "doc", .key_base64 = "YQ==", .observed_base64 = "Yg==" },
+        } };
+        const command = try encode(a, target, payload, notice);
+        defer a.free(command);
+        var decoded = try decode(a, target, command);
+        defer decoded.deinit(a);
+        try std.testing.expectEqualDeep(notice.group_source, decoded.rows.?.req.group_source);
+        try std.testing.expect(!decoded.needsGraphReplayIndexes());
+        notice.group_source.?.namespace[23] ^= 1;
+        try std.testing.expectError(error.IdentityNamespaceMismatch, encode(a, target, payload, notice));
+        notice.group_source.?.namespace[23] ^= 1;
+        notice.group_source.?.action = .acknowledge;
+        try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, notice));
+    }
     {
         const plan: Request = .{ .context_dependency = .{ .reads = &.{.{ .key = "00" }} }, .sync_level = .write };
         const command = try encode(a, target, payload, plan);

@@ -7,6 +7,50 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m76 to 2127m79
+
+The loopback tests for df97e8d1cf passed all ten cases in
+`test_hourly_split.py`, four owner replacement and restore cases in
+`test_hourly_failover.py`, and four participant delivery and concurrent
+DDL cases in `test_hourly_participant_loss.py`. Three split tests
+initially timed out waiting for fault injection. The proxy still looked
+for the former top-level fields. The servers had already ordered freeze
+at 26 and successor at 27. The corrected proxy matches the tagged
+action and verifies injection. Rollback and both overtaking writes
+then passed on the same binary in 38, 32 and 34 seconds. Preserve the
+timeouts and prove the fault fired.
+
+53d74977a8 includes main through a41203f0dc. The serial stripped run
+passed the registry (22), participant (231), ranked (167), owner (70),
+mounted (71), statement apply (15), history recovery (9), protected
+storage (73), metadata transfer (2), membership (7) and I/O ABI (11)
+checks. The placement regression must be selected through the placement
+test owner rather than both runtime and placement targets. Storage passed
+275 of 277. The remaining controls were graph preparation conflicting with
+a pending LSM rotation on the direct test path and cancellation of a
+fenced source during rollback.
+
+Public loopback on 53d74977a8 passed both TRUNCATE tests, direct vector
+merges, recovery after losing a split receiver receipt, partial rollback,
+refusal and retry of a stale generated-vector page, and two-table
+coordinator replacement on Raft and QuePaxa. The page fixture changes a
+document version while retaining valid vector evidence. It requires both
+parents to serve unchanged after rollback, then retries with a fresh donor.
+
+Two negative controls remain on that build.
+
+* Both encrypted generated sparse merges failed before the receiver seal.
+  Each donor stopped at the fourth producer obligation. The physical
+  projection required an external vector and the certificate required
+  authored acceptance. Qualify generated acceptance against the current
+  input, producer, output, posting and durable references. Lose the seal,
+  restart data and metadata quorums and forbid inference during handoff.
+* A cyclic edge after DAG activation returned 503 twice. The registry
+  rejection has no ordinary row batch. Propagate the classified vote to
+  the matching term and index, advance the durable prefix and require
+  HTTP 409 followed by a successful reparenting write. Independently
+  exercise grouped-source maintenance, including the empty plan after GC.
+
 ## Ordered catalog and graph work
 
 With b2feec4f7f, the authenticated document TRUNCATE fixture returned

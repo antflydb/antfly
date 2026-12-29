@@ -327,10 +327,34 @@ pub const ArtifactEffect = struct {
 
     pub fn namespace(req: Request) ?[24]u8 {
         if (req.dag_source_fence) |command| return command.namespace;
+        if (req.group_source) |command| return command.namespace;
         if (req.artifact_catalog) |command| return command.namespace;
         if (req.artifact_publication) |command| return command.namespace;
         if (req.artifact_publication_transport) |command| return command.namespace;
         return null;
+    }
+
+    /// Distributed workers send the captured artifact catalog separately.
+    /// Acknowledgement and finish compare the receiver's own replay sequence.
+    pub fn requireOrderedGroupSource(req: Request) !void {
+        const contract = @import("db/group_source_contract.zig");
+        const command = req.group_source orelse return error.InvalidGroupedSourceCommand;
+        if (req.sync_level != .write or req.timestamp_ns != 0) return error.InvalidGroupedSourceCommand;
+        try contract.validateRequest(req);
+        if (command.definition.table_incarnation != std.mem.readInt(u64, command.namespace[0..8], .big))
+            return error.IdentityNamespaceMismatch;
+        switch (command.action) {
+            .activate, .activate_catalog, .acknowledge => return error.UnsupportedTimelineEffect,
+            .finish => if (command.finish.?.through_sequence != contract.Finish.receiver_local_sequence)
+                return error.UnsupportedTimelineEffect,
+            .invalidate => if (!std.mem.eql(u8, command.invalidate.?.owner.namespace[0..8], command.namespace[0..8]))
+                return error.IdentityNamespaceMismatch,
+            .publish => for (command.publish.?.sources) |cut| {
+                if (!std.mem.eql(u8, cut.owner.namespace[0..8], command.namespace[0..8]))
+                    return error.IdentityNamespaceMismatch;
+            },
+            .backfill, .retire, .claim, .heartbeat, .acknowledge_at_local_cut => {},
+        }
     }
 
     pub fn requireIsolated(alloc: std.mem.Allocator, req: Request, clock: RowClock) !void {
@@ -338,6 +362,10 @@ pub const ArtifactEffect = struct {
             req.source_producer != .unlabelled or req.transaction != null or req.online_source != null or
             req.merge_replication != null or req.merge_checkpoint != null)
             return error.UnsupportedTimelineEffect;
+        if (req.group_source != null) {
+            if (clock.physical == 0) return error.MissingTimelineClock;
+            return requireOrderedGroupSource(req);
+        }
         if (req.dag_source_fence) |command| {
             // Online handoffs require their own topology admission.
             if (command.handoff_import != null or command.authority_handoff != null) return error.UnsupportedTimelineEffect;

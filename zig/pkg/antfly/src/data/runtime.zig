@@ -1935,6 +1935,16 @@ pub const RaftTableApplyStateMachine = struct {
             };
         }
 
+        // A DAG vote can travel as a row batch or an ordered registry
+        // participant. Never classify a transient preflight error here.
+        fn fromDagRejection(err: anyerror) ?ExpectedApplyFailure {
+            const DagError = @import("../api/dag_errors.zig").Error;
+            inline for (@typeInfo(DagError).error_set.error_names.?) |field| {
+                if (err == @field(DagError, field)) return @field(ExpectedApplyFailure, field);
+            }
+            return null;
+        }
+
         fn forRequest(err: anyerror, req: antfly.db.types.BatchRequest) ?ExpectedApplyFailure {
             // An ordered control can race a different phase of the same job.
             // Persist the rejection so either engine can apply the next slot.
@@ -1989,9 +1999,7 @@ pub const RaftTableApplyStateMachine = struct {
                     error.EnrichmentSourceChanged, error.ArtifactCatalogDrift => return .GraphConstraintRevisionChanged,
                     else => {},
                 };
-                inline for (@typeInfo(@import("../api/dag_errors.zig").Error).error_set.error_names.?) |field| {
-                    if (err == @field(@import("../api/dag_errors.zig").Error, field)) return @field(ExpectedApplyFailure, field);
-                }
+                if (fromDagRejection(err)) |failure| return failure;
             };
             if (req.sql_lock != null) inline for (@typeInfo(@import("antfly_local_sources").storage_pessimistic_lock_control.Rejection).error_set.error_names.?) |name| {
                 if (err == @field(@import("antfly_local_sources").storage_pessimistic_lock_control.Rejection, name)) return @field(ExpectedApplyFailure, name);
@@ -2809,9 +2817,11 @@ pub const RaftTableApplyStateMachine = struct {
 
     fn finishStatementEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry, table: []const u8, table_id: u64, decoded: *const @import("statement_entry.zig").Owned) !void {
         if (decoded.control_rejection) |err| {
-            // Only the durable control outcome is terminal. A graph error
-            // raised during catalog preflight must still retry the same slot.
-            const outcome: ?ExpectedApplyFailure = switch (err) {
+            // Registry PREPARE owns a participant body, never an ordinary
+            // row batch. The owner already recorded its no-effect decision
+            // at this position. Deliver it to the waiter and let the next
+            // entry run. Unstamped preflight failures never reach this path.
+            const outcome: ?ExpectedApplyFailure = if (decoded.registry) ExpectedApplyFailure.fromDagRejection(err) else switch (err) {
                 error.GraphConstraintRevisionChanged => .GraphConstraintRevisionChanged,
                 error.GraphConstraintBusy => .GraphConstraintBusy,
                 else => if (decoded.rows) |batch|
@@ -2819,7 +2829,11 @@ pub const RaftTableApplyStateMachine = struct {
                 else
                     ExpectedApplyFailure.fromError(err),
             };
-            self.recordApplyFailure(group_id, entry.index, entry.term, outcome orelse return err);
+            const failure = outcome orelse {
+                std.log.warn("unhandled ordered rejection group_id={} term={} index={} registry={} err={s}", .{ group_id, entry.term, entry.index, decoded.registry, @errorName(err) });
+                return err;
+            };
+            self.recordApplyFailure(group_id, entry.index, entry.term, failure);
             return;
         }
         const invalidation_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
@@ -13283,12 +13297,9 @@ pub const DataServer = struct {
         const route = try catalog.routedGroupSnapshotUntil(a, job.server.write_source.catalog, job.table, logical, job.server.write_source.catalog.deadlineFrom(job.budget));
         const selected = route.route orelse return error.TopologyChanged;
         if (!groupSourceEligible(selected.execution)) return error.TopologyChanged;
-        var namespace: [24]u8 = undefined;
-        std.mem.writeInt(u64, namespace[0..8], selected.identity_namespace.table_id, .big);
-        std.mem.writeInt(u64, namespace[8..16], selected.identity_namespace.shard_id, .big);
-        std.mem.writeInt(u64, namespace[16..24], selected.identity_namespace.range_id, .big);
-        if (!std.mem.eql(u8, &namespace, &command.namespace) or command.definition.table_incarnation != selected.identity_namespace.table_id) return error.TopologyChanged;
-        if (command.publish) |publication| if (publication.topology_epoch != route.topology_epoch) return error.TopologyChanged;
+        var fence = route.fence() orelse return error.TopologyChanged;
+        try fence.requireStatementReady();
+        try @import("statement_entry.zig").checkGroupedOwner(&fence, command);
         const server = job.server;
         const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&server.background_jobs_shutdown);
         // The remote coordinator deduplicates invalidations by source and revision.
@@ -13302,7 +13313,6 @@ pub const DataServer = struct {
         const req: antfly.db.types.BatchRequest = if (command.action == .activate_catalog and authority.? != .standalone) activation: {
             // Apply one captured catalog on every replica. Local physical
             // index materialization can be at a different stage on each.
-            const fence = route.fence() orelse return error.TopologyChanged;
             const query = try std.json.Stringify.valueAlloc(a, @import("antfly_local_sources").storage_db_group_source_contract.Query{
                 .action = .activation_catalog,
                 .artifact = command.artifact,
@@ -13313,23 +13323,19 @@ pub const DataServer = struct {
             const planned = try std.json.parseFromSliceLeaky(?inventory.Command, a, raw, .{ .allocate = .alloc_always }) orelse return;
             break :activation .{ .artifact_catalog = planned, .sync_level = .write };
         } else .{ .group_source = command, .sync_level = .write };
+        try checkGroupSourceJob(job);
         const remaining_ns = job.budget.deadline_ns.? -| job.budget.nowNs();
         const ordered_req = orderedGroupSourceRequest(req);
         if (server.quepaxa_shards) |host| {
             const target = host.route(selected.group_id);
             if (target != .raft) {
-                var fence = route.fence() orelse return error.TopologyChanged;
+                try server.requireArtifactJournalStandbys(ordered_req);
                 catalog.narrowRouteFenceBudget(&fence, job.budget);
                 if (authority) |owner| {
                     if (target != .mounted or owner != .quepaxa) return error.NotLeader;
                     return target.mounted.batchOwned(a, fence, job.table, ordered_req, cancellation, owner.quepaxa);
                 }
-                _ = (try writeRoutedParticipantBatch(server, a, .{ .catalog = fence }, selected.group_id, job.table, ordered_req, .{
-                    .remaining_ms = @intCast(remaining_ns / std.time.ns_per_ms),
-                    .forwards_remaining = 2,
-                    .campaign_allowed = false,
-                }, .{ .deadline_ns = job.budget.deadline_ns, .deadline_io = job.budget.io, .cancellation = cancellation })) orelse return error.GroupLeaderUnavailable;
-                return;
+                return server.submitMountedInbox(a, if (target == .mounted) target.mounted else null, fence, job.table, ordered_req, job.budget, cancellation);
             }
         }
         if (server.data_raft == null) {
@@ -13344,7 +13350,9 @@ pub const DataServer = struct {
             .allow_remote_forward = authority == null,
             .required_local_work = if (authority) |owner| owner.raft else null,
             .admission_deadline_ns = server.dataRaftMonotonicNs() +| remaining_ns,
-            .write_route_fence = route.fence(),
+            .write_route_fence = fence,
+            .fail_on_remote_leader = authority != null,
+            .campaign_allowed = false,
             .visibility_cancellation = cancellation,
         }, remaining_ns);
     }
@@ -17539,6 +17547,71 @@ pub const DataServer = struct {
         return self.submitContextCommand(alloc, group_id, table_name, command, work, options.owner_cancellation);
     }
 
+    fn acquireInboxWork(mounted: *@import("quepaxa_table.zig").TableHost, group_id: u64, req: antfly.db.types.BatchRequest, cancellation: antfly.db.types.CancellationToken) !@import("quepaxa_table.zig").WorkToken {
+        if (req.context_dependency) |command| {
+            try antfly.db.types.validateContextDependencyCommand(req);
+            if (!command.isInbox()) return error.InvalidBatchRequest;
+            return mounted.acquireContextWork(group_id, cancellation);
+        }
+        const command = req.group_source orelse return error.InvalidBatchRequest;
+        if (command.action != .invalidate) return error.InvalidBatchRequest;
+        try @import("antfly_local_sources").storage_db_apply_receipts.visibility.ArtifactEffect.requireOrderedGroupSource(req);
+        return mounted.acquireAvailableWork(group_id, cancellation);
+    }
+
+    /// A mounted voter need not own work for this range. Redirect an inbox
+    /// only before proposal. The destination verifies placement and claims
+    /// its own work. Never redirect a plan, acknowledgement or work token.
+    fn submitMountedInbox(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        mounted_owner: ?*@import("quepaxa_table.zig").TableHost,
+        fence: antfly.metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        req: antfly.db.types.BatchRequest,
+        budget: antfly.public_api.table_catalog.RoutingBudget,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !void {
+        const group_id = fence.route.group_id;
+        try cancellation.check();
+        const until = budget.deadline_ns orelse return error.DeadlineExceeded;
+        if (budget.nowNs() >= until) return error.DeadlineExceeded;
+        if (mounted_owner) |mounted| {
+            const token = acquireInboxWork(mounted, group_id, req, cancellation) catch |err| {
+                if (err != error.ShardWorkChanged) return err;
+                const node = mounted.workOwnerHint(group_id) orelse return err;
+                const local = self.store_registration orelse return err;
+                if (node == local.node_id) return err;
+                const uri = (try dataPeerUriForGroup(self, alloc, group_id, node, .{
+                    .clock = budget,
+                    .cancellation = cancellation,
+                })) orelse return error.GroupLeaderUnavailable;
+                defer alloc.free(uri);
+                const remaining_ms = (budget.deadline_ns.? -| budget.nowNs()) / std.time.ns_per_ms;
+                if (remaining_ms == 0) return error.DeadlineExceeded;
+                var client = antfly.public_api.ApiHttpClient.init(alloc, try self.distributedReadExecutor());
+                _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+                var writer: @import("../api/completion_participant.zig").HttpWriter = .{ .client = &client, .base_uri = uri };
+                _ = (try writer.writer().write(alloc, .{ .catalog = fence }, group_id, table_name, req, .{
+                    .remaining_ms = @intCast(remaining_ms),
+                    .forwards_remaining = 0,
+                    .campaign_allowed = false,
+                }, .{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = cancellation })) orelse return error.GroupLeaderUnavailable;
+                return;
+            };
+            try cancellation.check();
+            if (budget.nowNs() >= until) return error.DeadlineExceeded;
+            return mounted.batchOwned(alloc, fence, table_name, req, cancellation, token);
+        }
+        const available_ms = (until -| budget.nowNs()) / std.time.ns_per_ms;
+        if (available_ms == 0) return error.DeadlineExceeded;
+        _ = (try writeRoutedParticipantBatch(self, alloc, .{ .catalog = fence }, group_id, table_name, req, .{
+            .remaining_ms = @intCast(available_ms),
+            .forwards_remaining = 1,
+            .campaign_allowed = false,
+        }, .{ .deadline_ns = until, .deadline_io = budget.io, .cancellation = cancellation })) orelse return error.GroupLeaderUnavailable;
+    }
+
     fn submitContextCommand(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, command: @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command, work: ?ShardWork, owner_cancellation: antfly.db.types.CancellationToken) !void {
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
@@ -17567,44 +17640,8 @@ pub const DataServer = struct {
                     if (route.? != .mounted or authority != .quepaxa) return error.NotLeader;
                     return route.?.mounted.batchOwned(alloc, fence, table_name, req, cancellation, authority.quepaxa);
                 }
-                if (route.? == .mounted) {
-                    const mounted = route.?.mounted;
-                    const token = mounted.acquireContextWork(group_id, cancellation) catch |err| {
-                        // A mounted replica need not own the destination's work.
-                        // Only redirect an inbox before proposing anything here.
-                        // The receiving voter rechecks the fence and obtains its
-                        // own quorum token. Never delegate a plan or an ack.
-                        if (err != error.ShardWorkChanged or !command.isInbox()) return err;
-                        const node = mounted.workOwnerHint(group_id) orelse return err;
-                        const local = self.store_registration orelse return err;
-                        if (node == local.node_id) return err;
-                        const uri = (try dataPeerUriForGroup(self, alloc, group_id, node, .{
-                            .clock = budget,
-                            .cancellation = cancellation,
-                        })) orelse return error.GroupLeaderUnavailable;
-                        defer alloc.free(uri);
-                        const remaining_ms = (budget.deadline_ns.? -| budget.nowNs()) / std.time.ns_per_ms;
-                        if (remaining_ms == 0) return error.DeadlineExceeded;
-                        var client = antfly.public_api.ApiHttpClient.init(alloc, try self.distributedReadExecutor());
-                        _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
-                        var writer: @import("../api/completion_participant.zig").HttpWriter = .{ .client = &client, .base_uri = uri };
-                        _ = (try writer.writer().write(alloc, .{ .catalog = fence }, group_id, table_name, req, .{
-                            .remaining_ms = @intCast(remaining_ms),
-                            .forwards_remaining = 0,
-                            .campaign_allowed = false,
-                        }, .{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = cancellation })) orelse return error.GroupLeaderUnavailable;
-                        return;
-                    };
-                    try cancellation.check();
-                    if (budget.nowNs() >= budget.deadline_ns.?) return error.DeadlineExceeded;
-                    return mounted.batchOwned(alloc, fence, table_name, req, cancellation, token);
-                }
-                _ = (try writeRoutedParticipantBatch(self, alloc, .{ .catalog = fence }, group_id, table_name, req, .{
-                    .remaining_ms = timeout / std.time.ns_per_ms,
-                    .forwards_remaining = 1,
-                    .campaign_allowed = false,
-                }, .{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = cancellation })) orelse return error.GroupLeaderUnavailable;
-                return;
+                if (!command.isInbox()) return error.ShardWorkChanged;
+                return self.submitMountedInbox(alloc, if (route.? == .mounted) route.?.mounted else null, fence, table_name, req, budget, cancellation);
             }
             route_fence = fence;
         }
@@ -35972,7 +36009,7 @@ pub const DataServer = struct {
                     return {};
                 }
                 const Mounted = @import("quepaxa_table.zig").TableHost;
-                if (authority == .catalog and authority.catalog.statement_timeline != null and req.context_dependency == null) {
+                if (authority == .catalog and authority.catalog.statement_timeline != null and req.context_dependency == null and req.group_source == null) {
                     const statement_fence = try Mounted.forwardedFence(authority, group_id, req, forwarding, bounded);
                     if (request.batch_identity) |key| if (key.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
                     const id = if (request.batch_identity) |identity| identity.id else null;
@@ -36008,20 +36045,25 @@ pub const DataServer = struct {
                     try self.submitQuePaxaCompletion(table_host, alloc, fence, table_name, req, bounded, null);
                     return {};
                 }
-                if (req.context_dependency) |command| {
+                if (req.context_dependency != null or req.group_source != null) {
                     const fence = switch (authority) {
                         .catalog => |value| value,
                         else => return error.InvalidCatalogRouteFence,
                     };
                     // Only a destination inbox accepts cross-shard messages.
                     // Plans and outbox acknowledgements stay on their owner.
-                    try antfly.db.types.validateContextDependencyCommand(req);
-                    if (!command.isInbox() or fence.route.group_id != group_id or request.batch_identity != null or
+                    try fence.validate();
+                    try fence.requireStatementReady();
+                    if (req.group_source) |grouped| try @import("statement_entry.zig").checkGroupedOwner(&fence, grouped);
+                    if (fence.route.group_id != group_id or request.batch_identity != null or
                         forwarding.forwards_remaining != 0 or forwarding.campaign_allowed or req.sync_level != .write) return error.InvalidBatchRequest;
                     if (forwarding.remaining_ms == 0) return error.DeadlineExceeded;
                     if (self.hotStandbyWriteGate()) |gate| try gate.check();
                     try self.requireArtifactJournalStandbys(req);
-                    const token = try table_host.acquireContextWork(group_id, bounded.cancellation);
+                    const token = acquireInboxWork(table_host, group_id, req, bounded.cancellation) catch |err| return switch (err) {
+                        error.ShardWorkChanged, error.NotLeader => error.StorageReadTemporarilyUnavailable,
+                        else => err,
+                    };
                     try bounded.ensureActive();
                     try table_host.batchOwned(alloc, fence, table_name, req, bounded.cancellation, token);
                     return {};
@@ -38708,6 +38750,21 @@ pub const DataServer = struct {
         return error.TopologyChanged;
     }
 
+    // Logical capture and collection operate on relational owners only.
+    // Neither command carries authority to consume a statement position.
+    fn requireLegacyPublicationRoute(fence: antfly.metadata_api.CatalogRouteFence, group: u64, namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace) !void {
+        try fence.validate();
+        try fence.requireStatementReady();
+        if (fence.statement_timeline != null or fence.protocol == antfly.metadata_api.CatalogRouteFence.decision_protocol or
+            fence.route.execution != .replicated) return error.UnsupportedTableCommand;
+        const identity = fence.route.identity_namespace;
+        if (fence.route.group_id != group or !namespace.eql(.{
+            .table_id = identity.table_id,
+            .shard_id = identity.shard_id,
+            .range_id = identity.range_id,
+        })) return error.IdentityNamespaceMismatch;
+    }
+
     fn requireMaintenanceWork(group_id: u64, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute) !void {
         const fence = route.write_route_fence orelse return error.InvalidCatalogRouteFence;
         try fence.validate();
@@ -38716,7 +38773,12 @@ pub const DataServer = struct {
         if (route.write_identity != null or route.initial_child_bootstrap != null) return error.ShardWorkChanged;
         // A remote source accepts only acquire/release. The accepting
         // leader verifies the durable job and rechecks its term at append.
-        const inbox = if (req.context_dependency) |command| command.isInbox() else false;
+        const inbox = if (req.context_dependency) |command|
+            command.isInbox()
+        else if (req.group_source) |command|
+            command.action == .invalidate and route.required_local_work == null
+        else
+            false;
         const source = if (req.dag_source_fence) |command|
             (command.action == .acquire or command.action == .release) and route.required_local_work == null
         else
@@ -38730,6 +38792,10 @@ pub const DataServer = struct {
             try DagAuthority.SourceFenceCommand.validateRequest(req);
             if (!std.meta.eql(command.namespace, activationRouteForFence(fence).namespace)) return error.IdentityNamespaceMismatch;
             return;
+        }
+        if (req.group_source) |command| {
+            try @import("statement_entry.zig").checkGroupedOwner(&fence, command);
+            return @import("antfly_local_sources").storage_db_apply_receipts.visibility.ArtifactEffect.requireOrderedGroupSource(req);
         }
         if (req.context_dependency != null) return antfly.db.types.validateContextDependencyCommand(req);
         try antfly.db.types.validateLeannRecordCommand(req);
@@ -38747,7 +38813,7 @@ pub const DataServer = struct {
         route: DataRaftBatchRoute,
         leader_wait_ns: u64,
     ) !void {
-        if (incoming_req.leann_record != null or incoming_req.context_dependency != null)
+        if (incoming_req.leann_record != null or incoming_req.context_dependency != null or incoming_req.group_source != null)
             try requireMaintenanceWork(group_id, incoming_req, route);
         if (incoming_req.dag_source_fence != null) {
             if (route.write_route_fence) |fence| {
@@ -39079,6 +39145,15 @@ pub const DataServer = struct {
         if (minimum_protocol_version > data_raft_batch.protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
         const deadline_ns = @min(route.admission_deadline_ns orelse std.math.maxInt(u64), self.dataRaftMonotonicNs() +| leader_wait_ns);
         seeds.deadline_ns = deadline_ns;
+        if (route.publication_capture_context != null) {
+            var budget = StatementBudget.initIo(deadline_ns, self.dataRaftIo());
+            budget.cancellation = route.visibility_cancellation;
+            const fence = route.write_route_fence orelse try self.projectStatementGroupFence(alloc, table_name, group_id, budget, null);
+            const namespace = if (req.logical_publication_control) |control| control.binding.namespace else req.logical_publication_gc.?.debt.reference.namespace;
+            try requireLegacyPublicationRoute(fence, group_id, namespace);
+            // Keep the checked catalog generation under proposal admission.
+            route.write_route_fence = fence;
+        }
         const completion_command = @import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req);
         if (completion_command) {
             if (!linked_storage or req.restore_staging_scope != null or route.initial_child_bootstrap != null) return error.ChangefeedCapabilityUnsupported;
@@ -39522,7 +39597,7 @@ pub const DataServer = struct {
                     proposal_fence.?.statement_timeline != null and
                     (paired_begin or req.prepared_enrichments_json != null or (req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
                         req.artifact_publication != null or req.artifact_publication_transport != null or req.leann_record != null or
-                        req.context_dependency != null or req.dag_source_fence != null);
+                        req.context_dependency != null or req.group_source != null or req.dag_source_fence != null);
                 var projection: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
                 defer if (projection) |*point| point.deinit(alloc);
                 if (req.restore_staging_scope) |scope| {
@@ -39579,6 +39654,8 @@ pub const DataServer = struct {
                             &point,
                         );
                         projection = point;
+                        if (req.group_source) |command|
+                            try @import("statement_entry.zig").checkGroupSourceKey(alloc, &point, fence, command);
                         const revision = point.snapshot.value.catalog_revision;
                         if (revision == 0 or revision < fence.catalog_revision) return error.StorageReadTemporarilyUnavailable;
                         proposal_fence.?.catalog_revision = revision;
@@ -78654,6 +78731,41 @@ fn consumerTests() type {
             ));
         }
 
+        test "raft DAG registry vote reports every durable rejection without stopping the apply prefix" {
+            const a = std.testing.allocator;
+            var machine = try RaftTableApplyStateMachine.init(a, "/unused-dag-rejection", antfly.public_api.table_catalog.emptyCatalogSource(), null);
+            defer machine.deinit();
+            const group = 77;
+            const DagError = @import("../api/dag_errors.zig").Error;
+            var decoded: @import("statement_entry.zig").Owned = .{
+                .stamp = @splat(0),
+                .rows = null,
+                .registry = true,
+                .operation_tag = "prepare",
+            };
+            inline for (@typeInfo(DagError).error_set.error_names.?, 1..) |name, index| {
+                const rejected = @field(DagError, name);
+                decoded.control_rejection = rejected;
+                try machine.registerApplyOutcomeWaiter(group, index, 2);
+                try machine.finishStatementEntry(group, .{ .term = 2, .index = index }, "docs", 1, &decoded);
+                const observed = machine.takeApplyOutcome(group, index).?;
+                try std.testing.expect(observed == .failed);
+                try std.testing.expectEqual(@as(anyerror, rejected), observed.failed.toError());
+            }
+
+            // Replacing the leader must not fulfill an old term's waiter.
+            decoded.control_rejection = error.GraphCycle;
+            try machine.registerApplyOutcomeWaiter(group, 21, 2);
+            try machine.finishStatementEntry(group, .{ .term = 3, .index = 21 }, "docs", 1, &decoded);
+            try std.testing.expectEqual(.unknown, machine.takeApplyOutcome(group, 21).?);
+
+            // A body-less, non-registry command cannot claim this outcome.
+            decoded.registry = false;
+            try machine.registerApplyOutcomeWaiter(group, 22, 3);
+            try std.testing.expectError(error.GraphCycle, machine.finishStatementEntry(group, .{ .term = 3, .index = 22 }, "docs", 1, &decoded));
+            try std.testing.expectEqual(.pending, machine.takeApplyOutcome(group, 22).?);
+        }
+
         test "raft DAG source and journal recovery bind the assigned instant to the committed member" {
             const realm: antfly.metadata_api.MetadataClusterIncarnation = @splat('a');
             var terminal: DataServer.DagEffects.PreparedSourceRequest.Terminal = .{
@@ -90095,6 +90207,28 @@ fn implementationTests() type {
             try std.testing.expectEqual(version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, .{ .deletes = &.{"hub"} }));
         }
 
+        test "Raft logical publication rejects a marked or displaced owner before proposal" {
+            const realm: antfly.metadata_api.MetadataClusterIncarnation = @splat('a');
+            const namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 4 };
+            var fence: antfly.metadata_api.CatalogRouteFence = .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = realm,
+                .catalog_revision = 1,
+                .table_id = 2,
+                .topology_epoch = 1,
+                .route = .{ .group_id = 3, .range_id = 4, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 4 } },
+            };
+            try DataServer.requireLegacyPublicationRoute(fence, 3, namespace);
+            try std.testing.expectError(error.IdentityNamespaceMismatch, DataServer.requireLegacyPublicationRoute(fence, 5, namespace));
+            var changed = namespace;
+            changed.range_id += 1;
+            try std.testing.expectError(error.IdentityNamespaceMismatch, DataServer.requireLegacyPublicationRoute(fence, 3, changed));
+            fence.requires_statement_timeline = true;
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, DataServer.requireLegacyPublicationRoute(fence, 3, namespace));
+            fence.statement_timeline = try antfly.metadata.table_manager.TableRecord.StatementTimeline.derive(realm, 2, 1);
+            try std.testing.expectError(error.UnsupportedTableCommand, DataServer.requireLegacyPublicationRoute(fence, 3, namespace));
+        }
+
         test "Raft LEANN work requires the planned route, current marker and exclusive local dispatch" {
             const realm: antfly.metadata_api.MetadataClusterIncarnation = @splat('a');
             const req: antfly.db.types.BatchRequest = .{ .leann_record = .{ .index_name = "idx", .record = "chunk" }, .sync_level = .write };
@@ -90131,6 +90265,38 @@ fn implementationTests() type {
             remote_source.required_local_work = null;
             remote_source.received_forwarded_request = true;
             try DataServer.requireMaintenanceWork(3, dag, remote_source);
+            const definition: @import("antfly_local_sources").storage_db_group_source_index.Definition = .{
+                .table_incarnation = 2,
+                .configuration = @splat(5),
+            };
+            const ns = DataServer.activationRouteForFence(route.write_route_fence.?).namespace;
+            var grouped: antfly.db.types.BatchRequest = .{ .group_source = .{
+                .action = .invalidate,
+                .artifact = "turns",
+                .namespace = ns,
+                .definition = definition,
+                .invalidate = .{
+                    .owner = .{ .namespace = ns, .incarnation = 7 },
+                    .event = .{
+                        .definition = definition,
+                        .partition = .{ .group = "topic", .segment = "posts", .cell = 0 },
+                        .document = "post",
+                        .source_revision = 9,
+                        .ordinal = 1,
+                    },
+                },
+            } };
+            try DataServer.requireMaintenanceWork(3, grouped, route);
+            try DataServer.requireMaintenanceWork(3, grouped, remote_source);
+            grouped.group_source.?.invalidate.?.owner.namespace[0] ^= 1;
+            try std.testing.expectError(error.IdentityNamespaceMismatch, DataServer.requireMaintenanceWork(3, grouped, remote_source));
+            grouped.group_source.?.invalidate = null;
+            grouped.group_source.?.action = .acknowledge_at_local_cut;
+            grouped.group_source.?.acknowledge = .{ .document = "post", .key_base64 = "YQ==", .observed_base64 = "Yg==" };
+            try DataServer.requireMaintenanceWork(3, grouped, route);
+            try std.testing.expectError(error.ShardWorkChanged, DataServer.requireMaintenanceWork(3, grouped, remote_source));
+            grouped.group_source.?.action = .acknowledge;
+            try std.testing.expectError(error.UnsupportedTimelineEffect, DataServer.requireMaintenanceWork(3, grouped, route));
             dag.dag_source_fence.?.action = .release;
             try DataServer.requireMaintenanceWork(3, dag, remote_source);
             dag.dag_source_fence.?.action = .scan;

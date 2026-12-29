@@ -301,7 +301,7 @@ pub fn validateSqlPredecessorBatch(request: anytype) !void {
 
 // The restore worker also binds graph retirement to this generation's
 // existing handoff. A prepared SQL session may never attach graph work.
-fn validatePredecessor(request: anytype, allow_graph: bool) !void {
+fn validatePredecessor(request: anytype, restore_worker: bool) !void {
     const groups = @import("../../../../common/group_ids.zig");
     const command = request.relational_topology orelse return error.InvalidBatchRequest;
     const fence = command.fence;
@@ -313,7 +313,7 @@ fn validatePredecessor(request: anytype, allow_graph: bool) !void {
     _ = fence.encode() catch return error.InvalidBatchRequest;
     var expected: Command = .{ .fence = fence, .action = command.action };
     if (command.graph_retirement) |scope| {
-        if (!allow_graph or (command.action != .begin and command.action != .seal_graph_retirement) or
+        if (!restore_worker or (command.action != .begin and command.action != .seal_graph_retirement) or
             !scope.fence.eql(fence) or std.mem.readInt(u64, scope.plan_id[0..8], .little) != fence.transition_id or
             std.mem.readInt(u64, scope.plan_id[8..16], .little) != fence.attempt) return error.InvalidBatchRequest;
         scope.validate() catch return error.InvalidBatchRequest;
@@ -337,6 +337,10 @@ fn validatePredecessor(request: anytype, allow_graph: bool) !void {
             expected.generation_handoff_seal = seal;
         },
         .cancel => {},
+        // A lost begin may require a durable abort tombstone before
+        // reopening graph admission. Only the restore worker owns that
+        // transition. SQL participants may cancel their exact fence.
+        .abort_transition => if (!restore_worker) return error.InvalidBatchRequest,
         else => return error.InvalidBatchRequest,
     }
     if (!std.meta.eql(command, expected)) return error.InvalidBatchRequest;
@@ -426,6 +430,12 @@ test "SQL predecessor controls isolate the exact source fence, intent and seal" 
     try std.testing.expectError(error.InvalidBatchRequest, validateSqlPredecessorBatch(Batch{ .relational_topology = invalid }));
     invalid.generation_handoff = null;
     try validateSqlPredecessorBatch(Batch{ .relational_topology = invalid });
+    invalid.action = .abort_transition;
+    try validateTimelineTopologyBatch(Batch{ .relational_topology = invalid });
+    try std.testing.expectError(error.InvalidBatchRequest, validateSqlPredecessorBatch(Batch{ .relational_topology = invalid }));
+    var mixed = invalid;
+    mixed.generation_handoff = begin.generation_handoff;
+    try std.testing.expectError(error.InvalidBatchRequest, validateTimelineTopologyBatch(Batch{ .relational_topology = mixed }));
     invalid.action = .release;
     try std.testing.expectError(error.InvalidBatchRequest, validateSqlPredecessorBatch(Batch{ .relational_topology = invalid }));
 

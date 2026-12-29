@@ -13623,6 +13623,9 @@ pub const DB = struct {
         defer arena.deinit();
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
+        // Publication controls consume only a relational apply receipt.
+        // A mounted timeline must reject even a replay of an earlier slot.
+        try apply_receipts.visibility.requireLegacyMutation(&txn);
         if (try orderedApplyDisposition(try apply_receipts.readOrderedApplyReceiptTxn(&txn), ordered) == .already_applied) {
             const state = try @import("logical_replication_outbox.zig").loadGuard(arena.allocator(), &txn);
             txn.abort();
@@ -13700,6 +13703,7 @@ pub const DB = struct {
         const a = arena.allocator();
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
+        try apply_receipts.visibility.requireLegacyMutation(&txn);
         if (try orderedApplyDisposition(try apply_receipts.readOrderedApplyReceiptTxn(&txn), ordered) == .already_applied) {
             const observed = switch (permission.action) {
                 .purge => try PublisherCollection.readObservation(a, &txn, permission),
@@ -14975,6 +14979,12 @@ pub const DB = struct {
         }
         try @import("group_source_contract.zig").validateRequest(req);
         if (req.group_source) |command| {
+            if (opts.timeline_clock) |clock| {
+                if (opts.ordered_apply_receipt == null) return error.InvalidTimelinePosition;
+                try apply_receipts.visibility.ArtifactEffect.requireIsolated(self.alloc, req, clock);
+                const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
+                if (!std.meta.eql(namespace, command.namespace)) return error.IdentityNamespaceMismatch;
+            }
             var control_opts = opts;
             control_opts.group_source_command = &command;
             control_opts.restore_replication_request = req;
@@ -207567,6 +207577,192 @@ test "grouped sources production visibility retains its publication cut across l
     try std.testing.expect(runtime.stats().retrying);
 }
 
+test "db ordered timeline grouped controls publish once inside the ordered prefix without assigning row time" {
+    const a = std.testing.allocator;
+    const vis = apply_receipts.visibility;
+    const groups = @import("group_sources.zig");
+    const state = @import("group_source_state.zig");
+    const contract = @import("group_source_contract.zig");
+    const source_index = @import("group_source_index.zig");
+    var directory = try TestDirectory.init("group-ordered-statement");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+        .executor = .{ .backend = .manual },
+    });
+    defer db.close();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    try db.setSchemaJson(a, "{}");
+    const cfg: groups.Config = .{ .group_by = "thread", .order_by = "ordinal", .segment_by = "turn", .field = "text" };
+    try db.addEnrichment(.{ .name = "turns", .kind = .group, .source = cfg });
+    const owner: vis.Owner = .{ .lineage = @splat(6), .incarnation = db.statementBinding().domain().? };
+    const range = db.core.byteRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+    const initial = (try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(1), bounds)).progress;
+    const clock: vis.RowClock = .{ .lineage = owner.lineage, .physical = 42 };
+    const catalog = (try db.artifactInventoryDesired(tmp, 16)).command;
+    try db.applyOrderedTimelineMutation(.{ .artifact_catalog = catalog }, .{ .term = 1, .index = 2 }, clock, true);
+
+    const definition: source_index.Definition = .{ .table_incarnation = 1, .configuration = groups.definitionDigest("turns", cfg) };
+    const group: state.Group = .{ .definition = definition, .key = "thread" };
+    const partition: source_index.Partition = .{ .group = group.key, .segment = "turn", .cell = 0 };
+    const source: state.Owner = .{ .namespace = catalog.namespace, .incarnation = 8 };
+    const event: source_index.Invalidation = .{ .definition = definition, .partition = partition, .document = "one", .source_revision = 1, .ordinal = 1 };
+    const invalidate: types.BatchRequest = .{ .group_source = .{ .namespace = catalog.namespace, .definition = definition, .artifact = "turns", .action = .invalidate, .invalidate = .{ .owner = source, .event = event } } };
+    const enrollment: OrderedApplyReceipt = .{ .term = 1, .index = 3 };
+    try std.testing.expectError(error.MissingTimelineClock, db.applyOrderedCommittedMutation(invalidate, enrollment, true));
+    try std.testing.expectError(error.MissingTimelineClock, db.applyOrderedTimelineMutation(invalidate, enrollment, .{ .lineage = owner.lineage, .physical = 0 }, true));
+    var mixed = invalidate;
+    mixed.writes = &.{.{ .key = "user", .value = "{}" }};
+    try std.testing.expectError(error.InvalidGroupedSourceCommand, db.applyOrderedTimelineMutation(mixed, enrollment, clock, true));
+    var foreign = invalidate;
+    foreign.group_source.?.namespace[23] ^= 1;
+    try std.testing.expectError(error.IdentityNamespaceMismatch, db.applyOrderedTimelineMutation(foreign, enrollment, clock, true));
+    for (0..2) |_| try db.applyOrderedTimelineMutation(invalidate, enrollment, clock, true);
+    const pending = blk: {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        break :blk (try state.pendingFor(tmp, &read, group, partition)).?;
+    };
+    const claim: contract.Claim = .{ .group = group, .pending = pending, .owner = groups.digest("worker"), .now_ms = 100, .ttl_ms = 1000 };
+    try db.applyOrderedTimelineMutation(.{ .group_source = .{ .namespace = catalog.namespace, .definition = definition, .artifact = "turns", .action = .claim, .claim = claim } }, .{ .term = 1, .index = 4 }, clock, true);
+    var prior = try db.core.store.beginReadTxn();
+    defer prior.abort();
+    const lease = (try state.currentLease(tmp, &prior, group)).?;
+    const members = [_]groups.Member{.{ .document = "one", .version = 1, .ordinal = 1, .segment = "turn", .text = "one" }};
+    const held: contract.Held = .{ .group = group, .partition = partition, .lease = lease, .now_ms = 101 };
+    const body: contract.Publish = .{
+        .held = held,
+        .topology_epoch = 1,
+        .sources = &.{.{ .owner = source, .revision = 1 }},
+        .units = try groups.units(tmp, cfg, group.key, &members),
+        .input_digest = groups.digest("initial"),
+    };
+    var finish: types.BatchRequest = .{ .group_source = .{
+        .namespace = catalog.namespace,
+        .definition = definition,
+        .artifact = "turns",
+        .action = .finish,
+        .finish = .{ .held = held, .input_digest = body.input_digest, .publication = groups.digest("finished"), .through_sequence = 71 },
+    } };
+    try std.testing.expectError(error.UnsupportedTimelineEffect, vis.ArtifactEffect.requireIsolated(a, finish, clock));
+    finish.group_source.?.finish.?.through_sequence = contract.Finish.receiver_local_sequence;
+    try vis.ArtifactEffect.requireIsolated(a, finish, clock);
+    const sender_ack: types.BatchRequest = .{ .group_source = .{
+        .namespace = catalog.namespace,
+        .definition = definition,
+        .artifact = "turns",
+        .action = .acknowledge,
+        .acknowledge = .{ .document = "one", .key_base64 = "YQ==", .observed_base64 = "Yg==" },
+    } };
+    try std.testing.expectError(error.UnsupportedTimelineEffect, vis.ArtifactEffect.requireIsolated(a, sender_ack, clock));
+    const publish: types.BatchRequest = .{ .group_source = .{ .namespace = catalog.namespace, .definition = definition, .artifact = "turns", .action = .publish, .publish = body } };
+    const position: OrderedApplyReceipt = .{ .term = 1, .index = 5 };
+    try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedTimelineMutation(publish, position, .{ .lineage = @splat(7), .physical = 42 }, true));
+    var before = try db.core.store.beginReadTxn();
+    defer before.abort();
+    try std.testing.expect((try state.readSnapshot(tmp, &before, group, partition)) == null);
+    try std.testing.expect((try db.applyOrderedTimelineMutationWithAdmission(publish, position, clock, true, false)) == null);
+    const sequence = db.core.nextDerivedSequence();
+    try db.applyOrderedTimelineMutation(publish, position, clock, true);
+    try std.testing.expectEqual(sequence, db.core.nextDerivedSequence());
+    try std.testing.expect((try state.readSnapshot(tmp, &prior, group, partition)) == null);
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    const snapshot = (try state.readSnapshot(tmp, &read, group, partition)).?;
+    try std.testing.expectEqual(@as(usize, 1), snapshot.units.len);
+    try std.testing.expectEqual(body.input_digest, snapshot.input_digest);
+    const current = try vis.Progress.load(&read, owner);
+    try std.testing.expectEqual(position, current.position);
+    try std.testing.expectEqual(initial.last, current.last);
+    try std.testing.expectEqual(initial.closed, current.closed);
+}
+
+test "db ordered timeline grouped retirement resumes a dropped source with no active group plan" {
+    const a = std.testing.allocator;
+    const vis = apply_receipts.visibility;
+    const contract = @import("group_source_contract.zig");
+    const retirement = @import("group_source_retirement.zig");
+    var directory = try TestDirectory.init("group-retire-statement");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+        .executor = .{ .backend = .manual },
+    });
+    defer db.close();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    try db.setSchemaJson(a, "{}");
+    try db.addEnrichment(.{ .name = "turns", .kind = .group, .source = .{ .group_by = "thread", .order_by = "ordinal", .segment_by = "turn", .field = "text" } });
+    try std.testing.expect(try db.deleteEnrichment(.group, "turns"));
+    try std.testing.expect(!db.core.index_manager.hasGroupSources());
+    const owner: vis.Owner = .{ .lineage = @splat(6), .incarnation = db.statementBinding().domain().? };
+    const range = db.core.byteRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+    const first = (try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(1), bounds)).progress;
+    const clock: vis.RowClock = .{ .lineage = owner.lineage, .physical = 90 };
+    const catalog = (try db.artifactInventoryDesired(tmp, 16)).command;
+    try db.applyOrderedTimelineMutation(.{ .artifact_catalog = catalog }, .{ .term = 1, .index = 2 }, clock, true);
+
+    // Read the same bounded page a distributed leader would propose.
+    const reply = (try db.lookupGroupSource(tmp, "{\"action\":\"definitions\"}")).?;
+    const definitions = try std.json.parseFromSliceLeaky([]@import("group_source_worker.zig").Definition, tmp, reply.json, .{});
+    try std.testing.expectEqual(@as(usize, 1), definitions.len);
+    const gc = definitions[0];
+    try std.testing.expect(gc.retirement);
+    try std.testing.expectEqualStrings("__group_source_gc", gc.artifact);
+    try std.testing.expectEqual(catalog.namespace, gc.namespace);
+    const query = try std.json.Stringify.valueAlloc(tmp, contract.Query{ .action = .retirement_page, .artifact = gc.artifact, .definition = gc.definition }, .{});
+    const raw = (try db.lookupGroupSource(tmp, query)).?;
+    const page = try std.json.parseFromSliceLeaky(@import("group_source_page.zig").Page, tmp, raw.json, .{});
+    try std.testing.expect(page.incarnation > 0);
+    try std.testing.expect(page.done or page.next.len > 0);
+    const control: types.BatchRequest = .{ .group_source = .{
+        .namespace = gc.namespace,
+        .definition = gc.definition,
+        .artifact = gc.artifact,
+        .action = .retire,
+        .backfill = .{ .route = gc.route, .cursor = page.cursor, .page = page },
+    } };
+    var stale = control;
+    stale.group_source.?.backfill.?.page.?.incarnation ^= 1;
+    const entry: OrderedApplyReceipt = .{ .term = 1, .index = 3 };
+    try db.applyOrderedTimelineMutation(stale, entry, clock, true);
+    var before = try db.core.store.beginReadTxn();
+    defer before.abort();
+    const pending = try retirement.load(tmp, &before, page.generation);
+    try std.testing.expect(!pending.done);
+    try std.testing.expectEqualStrings(page.cursor, pending.cursor);
+    try std.testing.expectEqual(entry, (try vis.Progress.load(&before, owner)).position);
+
+    const accepted: OrderedApplyReceipt = .{ .term = 1, .index = 4 };
+    for (0..2) |_| try std.testing.expect((try db.applyOrderedTimelineMutationWithAdmission(control, accepted, clock, true, false)) == null);
+    try std.testing.expectError(error.ConflictingOrderedApplyReceipt, db.applyOrderedTimelineMutation(control, .{ .term = 2, .index = 4 }, clock, true));
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    const progress = try retirement.load(tmp, &read, page.generation);
+    try std.testing.expectEqual(page.done, progress.done);
+    try std.testing.expectEqualStrings(page.next, progress.cursor);
+    try std.testing.expectEqualDeep(pending, try retirement.load(tmp, &before, page.generation));
+    const head = try vis.Progress.load(&read, owner);
+    try std.testing.expectEqual(accepted, head.position);
+    try std.testing.expectEqual(first.last, head.last);
+    try std.testing.expectEqual(first.closed, head.closed);
+}
+
 test "grouped sources production ordered transaction resolution never waits on derived publication" {
     const a = std.testing.allocator;
     var directory = try TestDirectory.init("group-ordered-resolution");
@@ -218967,6 +219163,83 @@ test "db standby DAG fence replays a durable ordered acquire and release" {
     try std.testing.expect(try release.dag_source_fence.?.alreadyReleased(&view));
 }
 
+test "db ordered timeline rejects legacy publication capture and collection before receipt replay" {
+    const a = std.testing.allocator;
+    const vis = apply_receipts.visibility;
+    const Time = @import("../statement_timeline.zig").Time;
+    var directory = try TestDirectory.init("timeline-legacy-publication");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    const owner: vis.Owner = .{ .lineage = @splat(6), .incarnation = db.statementBinding().domain().? };
+    const range = db.core.byteRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+    const baseline = (try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, Time.tick(1), bounds)).progress;
+    const ns = db.core.identity_namespace;
+    const capture: types.BatchRequest = .{ .logical_publication_control = .{
+        .action = .prepare,
+        .binding = .{
+            .scope = .{
+                .realm = .{ .group_id = 1, .incarnation = @splat('1'), .database_id = 2 },
+                .subject = .{ .publication = .{ .id = 10, .generation = 1 } },
+                .operation_id = @splat(1),
+                .change_digest = @splat(2),
+            },
+            .logical_relation_id = 40,
+            .physical_table_id = ns.table_id,
+            .owner_group_id = ns.shard_id,
+            .namespace = ns,
+            .schema_version = 1,
+            .schema_digest = @splat(3),
+            .catalog_digest = @splat(4),
+            .catalog_revision = 5,
+            .previous = .{},
+            .next = .{ .table = .{ .count = 1, .digest = @splat(6) } },
+        },
+    } };
+    const realm = capture.logical_publication_control.?.binding.scope.realm;
+    const collection: types.BatchRequest = .{ .logical_publication_gc = .{
+        .realm = realm,
+        .action = .purge,
+        .debt = .{
+            .table_name = "published",
+            .reason = .{ .aborted = 12 },
+            .decision_version = 12,
+            .reference = .{
+                .owner = .{ .metadata_incarnation = realm.incarnation, .operation_id = @splat(1), .admission_digest = @splat(2), .expires_at_unix_ns = 100 },
+                .transaction_id = @splat(3),
+                .participant = 0,
+                .group_id = ns.shard_id,
+                .namespace = ns,
+                .physical_root_incarnation = db.root_incarnation,
+                .position = .{ .raft = .{ .term = 1, .index = 1 } },
+                .roster_digest = @splat(4),
+                .guard_digest = @splat(5),
+                .pregrant_body_digest = @splat(6),
+                .changes_digest = @splat(7),
+                .capacity_digest = @splat(8),
+                .before_digest = @splat(9),
+                .change_count = 1,
+                .encoded_bytes = 99,
+            },
+        },
+    } };
+    for ([_]OrderedApplyReceipt{ baseline.position, .{ .term = 2, .index = 2 } }) |slot| {
+        try std.testing.expectError(error.MissingTimelineClock, db.applyOrderedCommittedMutation(capture, slot, false));
+        try std.testing.expectError(error.MissingTimelineClock, db.applyOrderedCommittedMutation(collection, slot, false));
+    }
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expectEqualDeep(baseline, try vis.Progress.load(&read, owner));
+}
+
 test "db ordered timeline DAG activation records stale plans and resumes without changing row visibility" {
     const a = std.testing.allocator;
     const dag = @import("../../graph/dag_authority.zig");
@@ -220474,6 +220747,9 @@ test "db DAG staged publication resolves remote authority votes and retries afte
     }
 }
 
+// These two fixtures call the transaction manager directly, without an
+// ordered apply worker to redeliver a command after pre-WAL backpressure.
+// Drive the real LSM rotation inline so each receipt is observable at once.
 test "db ordered timeline DAG external ACK and DAG release keep terminal proof across retries" {
     const a = std.testing.allocator;
     const visibility = apply_receipts.visibility;
@@ -220493,6 +220769,8 @@ test "db ordered timeline DAG external ACK and DAG release keep terminal proof a
         .primary_backend = .{ .lsm = .{} },
         .start_optional_runtimes = false,
         .start_index_workers = false,
+        .start_independent_maintenance = false,
+        .executor = .{ .backend = .manual },
     };
     const lineage: [16]u8 = @splat(21);
     const owner: transactions_mod.ExternalDecisionOwner = .{
@@ -220615,6 +220893,8 @@ test "db ordered timeline DAG external source seal preserves the source vote and
         .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
         .start_optional_runtimes = false,
         .start_index_workers = false,
+        .start_independent_maintenance = false,
+        .executor = .{ .backend = .manual },
     };
     const id: types.TxnId = @splat(83);
     const lineage: [16]u8 = @splat(21);
@@ -220625,8 +220905,6 @@ test "db ordered timeline DAG external source seal preserves the source vote and
         .expires_at_unix_ns = 1000,
     };
     const receipt: OrderedApplyReceipt = .{ .term = 2, .index = 4 };
-    var phase: []const u8 = "open";
-    errdefer std.debug.print("DAG seal stage={s}\n", .{phase});
     const expected = blk: {
         var db = try DB.open(a, directory.path(), options);
         defer db.close();
@@ -220636,7 +220914,6 @@ test "db ordered timeline DAG external source seal preserves the source vote and
             try doc_identity.writeNamespaceTxn(&writer, db.core.identity_namespace);
             try writer.commit();
         }
-        phase = "install";
         const binding = db.statementBinding();
         const identity: apply_receipts.visibility.Owner = .{ .lineage = lineage, .incarnation = binding.domain().? };
         const active = db.core.byteRange();
@@ -220645,13 +220922,11 @@ test "db ordered timeline DAG external source seal preserves the source vote and
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
         var manager = try db.core.initTxnManager();
         defer manager.deinit();
-        phase = "begin";
         try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(id, 10, 1, &.{"owner"}, true, true, .{
             .ordered_begin = true,
             .external_decision_owner = owner,
             .writes = (try metadata.prepareAt(db.core.store, .{ .term = 1, .index = 2 }, .{ .control = lineage }, binding)).?,
         });
-        phase = "prepare";
         try manager.writeIntentsExtraBatch(id, &.{.{ .key = "left", .value = "{}" }}, &.{}, .{
             .dag_source_provisional = true,
             .dag_source_input_digest = @splat(1),
@@ -220663,25 +220938,20 @@ test "db ordered timeline DAG external source seal preserves the source vote and
                 .external_binding = binding,
             },
         });
-        phase = "admission";
         const before = (try db.probeMountedTimeline(lineage, bounds)).?.progress;
         try std.testing.expectError(error.MissingTimelineStamp, db.sealReplicatedDagSource(id, owner, 20, receipt));
         try std.testing.expectError(error.IncompatibleTimeline, db.sealRegistryDagSource(id, owner, 20, receipt, null, @splat(22)));
         try std.testing.expectError(error.GraphConstraintNotReady, db.sealRegistryDagSource(id, owner, 20, before.position, null, lineage));
         try std.testing.expectEqualDeep(before, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
-        phase = "seal";
         try db.sealRegistryDagSource(id, owner, 20, receipt, null, lineage);
-        phase = "reservation";
         var after = before;
         after.position = receipt;
         try std.testing.expectEqualDeep(after, (try db.probeMountedTimeline(lineage, bounds)).?.progress);
         try std.testing.expectEqual(Instant.tick(11), (try manager.readExternalTimelineVote(id, owner, identity)).?);
         break :blk .{ .progress = after, .bounds = bounds };
     };
-    phase = "reopen";
     var db = try DB.open(a, directory.path(), options);
     defer db.close();
-    phase = "covered";
     var wrong = owner;
     wrong.admission_digest[0] ^= 1;
     try std.testing.expectError(error.ExternalTransactionDecisionChanged, db.sealRegistryDagSource(id, wrong, 20, receipt, null, lineage));
@@ -220689,7 +220959,6 @@ test "db ordered timeline DAG external source seal preserves the source vote and
     try std.testing.expectError(error.ConflictingOrderedApplyReceipt, db.sealRegistryDagSource(id, owner, 20, .{ .term = 3, .index = receipt.index }, null, lineage));
     try db.sealRegistryDagSource(id, owner, 20, receipt, null, lineage);
     try std.testing.expectEqualDeep(expected.progress, (try db.probeMountedTimeline(lineage, expected.bounds)).?.progress);
-    phase = "visibility";
     try std.testing.expect((try db.get(a, "left")) == null);
 }
 

@@ -1032,6 +1032,99 @@ fn checkProjectionCompletion(comptime adapter: type, comptime projection_kind: e
     try std.testing.expectEqual(@as(u64, 0), (try obligations.load(&read)).?.pending_documents);
 }
 
+test "ordered artifact inventory generated sparse projection requires both the posting and the accepted producer" {
+    const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
+    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
+    const certificates = @import("artifact_projection_certificate.zig");
+    const native = @import("artifact_native_stream.zig");
+    const provenance = @import("artifact_producer_provenance.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/generated-sparse-completion", .{tmp.sub_path});
+    defer alloc.free(path);
+    var db = try db_mod.DB.open(alloc, path, .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false, .start_independent_maintenance = false, .executor = .{ .backend = .manual } });
+    defer db.close();
+    try db.setSchemaJson(alloc, "{}");
+    try db.addIndex(.{ .name = "terms", .kind = .sparse_vector, .config_json = "{\"field\":\"sparse_embedding\",\"generator\":{\"kind\":\"sparse_embedding\",\"source_field\":\"body\"}}", .coverage_generation = 7 });
+    var catalog = try db.artifactInventoryCommand(alloc);
+    defer catalog.catalogs.deinit(alloc);
+    catalog.binding.effect_protocol = 15;
+    try adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = 1 });
+    var activate: publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
+    activate.publication_digest = activate.digest();
+    try adapter.applyOrdered(&db, .{ .artifact_publication = activate }, .{ .term = 1, .index = 2 });
+    try adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"first\"}" }}, .sync_level = .write, .timestamp_ns = 100 }, .{ .term = 1, .index = 3 });
+    const root = db.root_incarnation;
+    const manager = db.core.index_manager;
+    var pin = try manager.acquireWritePlanSnapshot();
+    defer pin.release();
+    const node = for (pin.plan().completion_plan.?.nodes) |*candidate| {
+        if (candidate.kind == .index_projection and candidate.index_kind == .sparse_vector) break candidate;
+    } else return error.TestExpectedProjectionRequirement;
+    const source = blk: {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        break :blk try publication.capturePrimarySource(alloc, &read, catalog.namespace, "doc");
+    };
+    defer alloc.free(source.document_key);
+    const output = try @import("../internal_keys.zig").embeddingArtifactKeyForDocumentAlloc(alloc, "doc", "terms");
+    defer alloc.free(output);
+    const value = try @import("enrichment/artifact_codec.zig").encodeSparseEmbeddingAlloc(alloc, 17, &.{ 7, 42 }, &.{ 1.5, 0.5 });
+    defer alloc.free(value);
+    var command: publication.Command = .{
+        .namespace = catalog.namespace,
+        .authority_epoch = catalog.binding.epoch,
+        .catalog_digest = catalog.binding.digest,
+        .producer_name = "terms",
+        .producer_generation = pin.plan().coverageGeneration("terms").?,
+        .producer_artifact_name = "terms",
+        .sources = (&source)[0..1],
+        .mutations = &.{.{ .family = .base_vector, .key = output, .value = value, .source_index = 0 }},
+        .publication_digest = @splat(0),
+    };
+    command.publication_digest = command.digest();
+    try adapter.applyOrdered(&db, .{ .artifact_publication = command }, .{ .term = 1, .index = 4 });
+    try db.runUntilIdle();
+    for (0..16) |_| {
+        if (try native.advance(alloc, db.core.store, root, "doc", pin.plan()) == .closed) break;
+    } else return error.TestExpectedNativeClosure;
+
+    {
+        var damaged = try db.core.store.beginWriteTxn();
+        defer damaged.abort();
+        try damaged.delete(output);
+        try std.testing.expectError(error.ArtifactPublicationPending, certificates.prepareSparse(alloc, &damaged, root, "doc", node, manager));
+    }
+    var proposal = blk: {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        const entry = manager.sparseIndex("terms").?;
+        {
+            try std.testing.expect(entry.apply_mutex.tryLock());
+            defer entry.apply_mutex.unlock();
+            try std.testing.expectError(error.ArtifactPublicationPending, certificates.prepareSparse(alloc, &read, root, "doc", node, manager));
+        }
+        break :blk (try discover(alloc, &read, root, "doc", pin.plan(), .{ .sparse_manager = manager, .time_budget_ns = null })) orelse return error.TestMissingProjectionCompletion;
+    };
+    defer proposal.deinit();
+    try std.testing.expect(proposal.atEnd());
+    // Remove one authenticated record at a time after the receiver released
+    // the physical lease. The posting, primary bytes and watermark survive.
+    const source_reference = provenance.referenceKey(command, source);
+    const receipt = publication.receiptKey(command, source);
+    for ([_][]const u8{ &source_reference, &receipt }) |evidence| {
+        var write = try db.core.store.beginWriteTxn();
+        defer write.abort();
+        try write.delete(evidence);
+        try std.testing.expectError(error.EnrichmentSourceChanged, proposal.stageCurrent(&write, root));
+    }
+    var write = try db.core.store.beginWriteTxn();
+    defer write.abort();
+    _ = try proposal.stageCurrent(&write, root);
+    try std.testing.expectEqual(@as(u64, 0), (try obligations.loadMetadata(&write)).?.pending_documents);
+}
+
 test "ordered artifact inventory sparse projection checks every receiver row and revalidates under the writer" {
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
