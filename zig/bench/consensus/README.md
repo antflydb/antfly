@@ -2596,6 +2596,17 @@ cannot safely replay the write or conclude it committed from that status.
 These runs used the same stripped Debug binary with local inference off
 (`e53d990205ae5305ad2736d70a1a972c0f80d11e78755872ed812cc45b64dd72`).
 
+A second stripped Debug build
+(`df5e2b55bbf229e21d90c4b6f30077b9f664a49c70d5f37d7b43a06c714be22d`)
+passed all four histories again. The checker ordered 100 acknowledged
+writes and 252 strong reads, including 183 that overlapped writes.
+The QuePaxa single-writer run recovered value 27 after a dropped HTTP 409.
+The two Raft runs recovered 26 after the same status. The QuePaxa
+two-writer run recovered 26 after a dropped HTTP 503. Marker 26 survived
+all four restarts. Retry decisions must use the admission and outcome
+information in the response when it is available. Clients that lose the
+reply must reconcile any operation that may have been submitted.
+
 #### Indexed inserts during a data writer crash
 
 Run the same public API workload against either full stack by setting

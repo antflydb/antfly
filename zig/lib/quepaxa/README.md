@@ -1884,6 +1884,43 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+### December 29 UTC checkpoint and backup recovery
+
+The [managed relational tests](../../e2e/antfly/test_managed_enrollment.py)
+ran 4,160 writes per configuration, forced checkpoint transfer to a lagging
+voter, then reopened the encrypted APFS volumes and checked the original
+receipt and selected rows using new SQL connections. Both runs used a
+QuePaxa catalog and Raft managed cohorts. The Raft data host passed in
+1,837 seconds and the QuePaxa data host in 1,859 seconds. The first key
+and the catch-up writes used pgwire. The bulk load used the data owner.
+
+A [session test](../../pkg/antfly/src/api/sql/testing/command_producer_test.zig)
+reproduced a command observing one completed lease renewal and a second
+pending renewal. The [producer](../../pkg/antfly/src/api/sql/session/command_producer.zig)
+checks the renewal chain and the rest of the durable session before
+retaining the original execution permit. The earlier failed checkpoint
+run lacked sufficient diagnostics to attribute it to that race.
+
+The same server passed 20 [cold catalog publication cases](../../e2e/antfly/test_backup_publication.py)
+and four standalone cases on private MinIO volumes. Both engines recovered
+native and portable backups after lost replies, failed conditional writes
+and replacement of a cleanup reservation. A stale cleanup must lose its
+conditional PUT. Some stores accept a stale conditional DELETE, so release
+writes a fresh vacant lease that changes the object's ETag. The server
+SHA-256 was
+`a908cdbc034fe4163fd33e0746dd335b13b5eb9f81fcc4baf01de1cf2602ddf9`.
+
+After merging `b0f31d975d`, the combined run passed all 24 cases on cold
+catalogs, 12 on each engine. Four additional cases rejected the initial
+marker PUT with HTTP 507 and verified that only the successor was listed.
+A separate 512 MiB APFS image reproduced MinIO's storage refusal with the
+public backup API. The log reported `InsufficientStorage`. After capacity
+was restored, a new backup completed and restored the original row.
+This build also passed all four TTL handoffs below. Both builds used
+macOS arm64 Debug, `-Dstrip=true` and `-Dlocal-inference=false`. The
+second server SHA-256 was
+`df5e2b55bbf229e21d90c4b6f30077b9f664a49c70d5f37d7b43a06c714be22d`.
+
 ### December 29 UTC worker handoff during TTL deletion
 
 All four [ownership handoff cases](../../e2e/antfly/test_relational_integrity_recovery.py)
