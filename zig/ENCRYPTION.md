@@ -19791,7 +19791,11 @@ version. A directly succeeding boot must name the published predecessor.
 The stripped Debug metadata suite reopened classical and hybrid images
 with a successor root enrolled. It rejected a different root's valid
 signature, a changed predecessor and a proof downgrade. The tests use
-durable enrollment records. Live voter rotation still needs a drill.
+durable enrollment records. The [local owner replacement drill](../docs/plans/encryption-follow-up.md#restoring-a-schema-only-unlogged-table)
+also checked the retained proof after replacing the native owner and
+restarting every metadata process. [Cancellation checks](../docs/plans/encryption-follow-up.md#cancelling-an-overwrite-at-the-old-owner)
+cover loss of the decision read and loss of the installed fence reply.
+This exercise keeps the metadata voter set fixed.
 
 SQL target retry and directory reads apply the same continuity checks.
 The 82 stripped Debug metadata tests included two hybrid adoptions of a

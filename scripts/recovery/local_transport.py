@@ -736,6 +736,14 @@ FOCUSED = {
                     "test_unlogged_restore_terminal_survives_root_succession",
                     "-overwrite",
                 ),
+                (
+                    "test_unlogged_restore_terminal_survives_root_succession",
+                    "-cancel-cutover",
+                ),
+                (
+                    "test_unlogged_restore_terminal_survives_root_succession",
+                    "-cancel-fenced",
+                ),
                 ("test_unlogged_restore_rejects_existing_primary_key_index", ""),
             )
         },

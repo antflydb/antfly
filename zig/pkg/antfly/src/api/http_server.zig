@@ -34898,6 +34898,77 @@ test "staged restore published metadata wins cancellation only after every owner
     try std.testing.expectEqual(@as(usize, 2), fixture.calls[128]);
 }
 
+test "staged restore native handoff retries published delivery with only the retained loss proof" {
+    const stages = @import("../metadata/restore_staging.zig");
+    const terminal = @import("../metadata/sql/relation_lifecycle/restore_terminal.zig");
+    const owners = @import("restore_owner.zig");
+    const Fixture = struct {
+        query: terminal.Query,
+        observed: ?terminal.Proof = null,
+        reads: usize = 0,
+        deliveries: usize = 0,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+
+        fn catalog(ptr: *anyopaque, a: std.mem.Allocator, context: api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try context.ensureActive();
+            try std.testing.expect(context.setting_admin);
+            try std.testing.expectEqual(.sql_relation_boot_read, std.meta.activeTag(call));
+            try call.sql_relation_boot_read.requireOnly(&.{.restore_terminal});
+            try std.testing.expectEqualDeep(self.query, call.sql_relation_boot_read.restore_terminal.?);
+            self.reads += 1;
+            const result: @import("../metadata/sql/relation_lifecycle/boots.zig").Observation = .{
+                .record = null,
+                .registration_current = false,
+                .restore_terminal = self.observed,
+            };
+            return std.json.Stringify.valueAlloc(a, result, .{});
+        }
+
+        fn execute(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, group: u64, request: owners.Request, context: api_operation.RequestContext) !owners.Response {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try context.ensureActive();
+            try std.testing.expectEqual(.publish, request.action);
+            try std.testing.expectEqual(self.query.group_id, group);
+            try std.testing.expect(request.native_execution != null);
+            try std.testing.expectEqualSlices(u8, &self.query.scope_digest, &request.scope.digest());
+            self.deliveries += 1;
+            return error.Timeout;
+        }
+
+        fn verify(job: stages.Job, expected: terminal.Query, proof: terminal.Proof, wrong_pin: terminal.Proof) !void {
+            var fixture: @This() = .{ .query = expected };
+            var server = ApiHttpServer.init(std.testing.allocator, .{
+                .deployment_mode = .standalone,
+                .restore_owner = .{ .ptr = &fixture, .execute_fn = execute },
+            }, .{ .ptr = &fixture, .vtable = &.{ .status = status, .system_catalog = catalog } }, null, null);
+            defer server.deinit();
+
+            // Before loss is confirmed, a lost publish reply keeps the same
+            // owner pending. A mismatched terminal read must never redeliver.
+            try std.testing.expectError(error.Timeout, server.publishRestoreOwnerWindow(job, 0, .{}));
+            fixture.observed = proof;
+            fixture.observed.?.scope_digest[0] ^= 1;
+            try std.testing.expectError(error.RestoreStagingScopeChanged, server.publishRestoreOwnerWindow(job, 0, .{}));
+            fixture.observed = wrong_pin;
+            try std.testing.expectError(error.ExternalTransactionDecisionChanged, server.publishRestoreOwnerWindow(job, 0, .{}));
+
+            // The retained proof after root succession advances only the
+            // delivery cursor. The retired owner never certifies publication.
+            fixture.observed = proof;
+            const advanced = try server.publishRestoreOwnerWindow(job, 0, .{});
+            try std.testing.expectEqual(@as(?usize, 1), advanced);
+            try std.testing.expectEqual(@as(?usize, null), try server.publishRestoreOwnerWindow(job, advanced.?, .{}));
+            try std.testing.expectEqual(@as(usize, 1), fixture.deliveries);
+            try std.testing.expectEqual(@as(usize, 4), fixture.reads);
+        }
+    };
+    try terminal.testing.withPublishedLoss(Fixture.verify);
+}
+
 test "staged restore native target progress bypasses unrelated catalog reconciliation across cold retry" {
     const a = std.testing.allocator;
     const stages = @import("../metadata/restore_staging.zig");

@@ -986,6 +986,8 @@ jobs:
             zig/e2e/antfly/test_backup_restore.py::test_frozen_checkpoint_unknown_requires_original_receipt_and_row \
             zig/e2e/antfly/test_backup_restore.py::test_frozen_commit_observes_only_original_decision \
             zig/e2e/antfly/test_sql_restore_successor.py::test_restore_owner_requires_selected_boot_and_current_source \
+            zig/e2e/antfly/test_sql_restore_successor.py::test_predecessor_gate_requires_exact_owner_and_newer_cancellation \
+            zig/e2e/antfly/test_sql_restore_successor.py::test_predecessor_gate_requires_matching_fence_and_release_receipts \
             zig/e2e/antfly/test_sql_restore_successor.py::test_scope_callback_keeps_only_the_schema_admission_digest \
             zig/e2e/antfly/test_sql_restore_successor.py::test_terminal_observation_matches_only_the_retired_image \
             zig/e2e/antfly/test_context_sources_auth.py::test_populated_projection_waits_for_all_skips_before_next_index \

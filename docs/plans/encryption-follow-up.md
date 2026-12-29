@@ -416,6 +416,29 @@ terminal proof with the original image and verified revocation on
 the replacement. A conflicting primary key index caused the third
 job to stop before any owner was admitted.
 
+### Cancelling an overwrite at the old owner
+
+Two additional [UNLOGGED restore cases](../../zig/e2e/antfly/test_sql_restore_successor.py)
+passed on encrypted APFS with stripped Debug CLI `246e66a5cdbb`. The
+first interrupted the old owner's metadata read before it could block
+writes. The second lost the owner's successful reply after it blocked
+writes. A proxy matched the original plan, table, owner and receipt.
+It discarded the reply and retained no request bodies.
+
+Both cases cancelled the accepted job once. They required a later
+cancellation revision, zero published tables, the original physical
+image, the same grants, a fresh write and cold recovery. The second
+also checked the owner's successful release receipt for that plan.
+The subsequent root replacement and restart recovered the terminal
+proof of the original restore.
+
+The focused Zig run passed eight tests in 76 build steps. A cold
+[terminal proof](../../zig/pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig)
+let the [delivery worker](../../zig/pkg/antfly/src/api/http_server.zig)
+advance past a retired owner without publishing again. A missing proof
+left a timed-out delivery pending. Changing the scope or supplying a
+separately signed image with a different physical root failed.
+
 ### Plaintext downloads and protected staging
 
 The stripped macOS arm64 Debug build of `antfly-api-restore-owner-test`

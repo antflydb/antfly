@@ -18,6 +18,7 @@
 import json
 import signal
 import subprocess
+import threading
 import uuid
 from contextlib import ExitStack
 from urllib.parse import urlsplit
@@ -54,22 +55,194 @@ def _schema_scope(path, status, body):
     return bytes(admission["scope_digest"])
 
 
+class _PredecessorGate:
+    """Lose cutover approval or the subsequent successful owner receipt."""
+
+    path = "/internal/v1/catalog/restore-staging-authority"
+
+    def __init__(self, operation="new"):
+        self.operation = operation
+        self.after_fence = operation == "cancel-fenced"
+        self.owner = None
+        self.table = None
+        self.plan = None
+        self.digest = None
+        self.reopened = threading.Event()
+        self.revision = 0
+        self.request = threading.local()
+        self.lock = threading.Lock()
+        self.cutover = threading.Event()
+        self.close_reply = threading.Event()
+        self.canceling = threading.Event()
+
+    def select(self, path, body):
+        # The proxy calls select and reply on the same handler thread. Keep
+        # only the plan ID for this one owner, never the request or response.
+        self.request.plan = None
+        if self.owner and path == self.path:
+            authority = json.loads(body)
+            if (
+                (authority.get("node_id"), authority.get("owner_group")) == self.owner
+                and authority.get("include_plan")
+                and authority.get("receipt") is None
+                and authority.get("rewrite_donor") is None
+            ):
+                self.request.plan = bytes(authority["plan_id"])
+        return False
+
+    def reply(self, path, status, payload):
+        if path != self.path or status != 200 or self.request.plan is None:
+            return
+        response = json.loads(payload)
+        progress = response.get("progress")
+        plan = self.request.plan
+        if (
+            not progress
+            or not response.get("job_json")
+            or response["node_id"] != self.owner[0]
+            or bytes(response["plan_id"]) != plan
+        ):
+            return
+        with self.lock:
+            if self.plan is None and progress["state"] == "cutover":
+                self.plan, self.revision = plan, progress["revision"]
+                if self.after_fence:
+                    job = json.loads(response["job_json"])
+                    self.digest = bytes(job["plan_digest"])
+                else:
+                    self.cutover.set()
+            if plan != self.plan:
+                return
+            if (
+                progress["state"] == "canceling"
+                and progress["revision"] > self.revision
+            ):
+                self.canceling.set()
+            if self.after_fence or progress["state"] != "cutover":
+                return
+        # Hold the approved read while the client cancels. Lose its reply
+        # on every metadata route, including a retry of that stale phase.
+        self.close_reply.wait(timeout=10)
+        raise ConnectionResetError
+
+    def select_owner(self, path, body):
+        self.request.delivery = None
+        if not self.owner:
+            return False
+        node, group = self.owner
+        # The routed name is physical. Match the logical destination by
+        # its immutable table ID in the fence below.
+        prefix = f"/internal/v1/groups/{group}/tables/"
+        suffix = "/restore-parent-activation"
+        if not path.startswith(prefix) or not path.endswith(suffix):
+            return False
+        name = path[len(prefix) : -len(suffix)]
+        if not name or "/" in name:
+            return False
+        request = json.loads(body)
+        native = request.get("native_owner") or {}
+        fence = request["fence"]
+        if (
+            request.get("preparation") in ("stage", "cancel")
+            and not request.get("acknowledge")
+            and native.get("kind") == "unlogged"
+            and native.get("owner_node_id") == node
+            and fence["role"] == "backup_snapshot"
+            and fence["peer_group_id"] == fence["owner_group_id"] == group
+            and fence["namespace"]["table_id"] == self.table
+        ):
+            self.request.delivery = bytes(request["plan_id"]), request["preparation"]
+        return False
+
+    def owner_reply(self, _path, status, payload):
+        if status != 200 or not self.request.delivery:
+            return
+        plan, action = self.request.delivery
+        receipt = bytes(json.loads(payload)["receipt"])
+        with self.lock:
+            if plan != self.plan or len(receipt) != 32 or receipt != self.digest:
+                return
+            if action == "cancel":
+                if self.canceling.is_set():
+                    self.reopened.set()
+                return
+            self.cutover.set()
+        # The owner has installed the fence. Lose the acknowledgement so
+        # metadata must cancel a write that may have reached the old root.
+        self.close_reply.wait(timeout=10)
+        raise ConnectionResetError
+
+    def cancel(self, control, accepted):
+        assert accepted.status_code == 202
+        job = accepted.json()
+        try:
+            assert self.cutover.wait(timeout=60), "no matching predecessor cutover"
+            # metadata.restore_staging.idForAttempt uses two little-endian u64s.
+            assert len(self.plan) == 16 and any(self.plan[8:]) and self.revision > 0
+            assert int.from_bytes(self.plan[:8], "little") == int(job["job_id"])
+            reply = control.s.delete(
+                f"{control.url}/restore/jobs/{job['job_id']}", timeout=10
+            )
+            assert reply.status_code == 200
+            requested = reply.json()
+            assert requested["cancel_requested"]
+        finally:
+            self.close_reply.set()
+        done = _wait_for_terminal_restore_job(control, accepted, timeout_s=90)
+        for name in (
+            "job_id",
+            "idempotency_key",
+            "created_at_ms",
+            "backup_id",
+            "scope",
+        ):
+            assert requested[name] == done[name] == job[name]
+        assert done["phase"] == "cancelled" and done["cancel_requested"]
+        assert done["scope"] == "cluster" and done["total_table_count"] == 1
+        assert done["published_table_count"] == done["completed_table_count"] == 0
+        assert self.canceling.is_set(), "no cancellation authority for predecessor"
+        if self.after_fence:
+            assert self.reopened.is_set(), "no matching owner cancellation receipt"
+
+
 @pytest.fixture
-def _restore_scopes(monkeypatch):
+def _predecessor_gate(request):
+    gate = _PredecessorGate(getattr(request, "param", "new"))
+    yield gate
+    gate.close_reply.set()
+
+
+@pytest.fixture
+def _restore_scopes(monkeypatch, _predecessor_gate):
     observed = set()
 
     def observe(path, status, payload):
+        _predecessor_gate.reply(path, status, payload)
         digest = _schema_scope(path, status, payload)
         if digest is not None:
             observed.add(digest)
 
-    # Only the spare owner needs this callback. Never record traffic.
+    # Only the spare owner needs these callbacks. Never record traffic.
     original = ThreeByThreeBackupCluster._data_command
     routes = {}
+    advertised = None
     with ExitStack() as cleanup:
 
         def command(cluster, index):
+            nonlocal advertised
             args = original(cluster, index)
+            if index == 0 and _predecessor_gate.after_fence:
+                if advertised is None:
+                    advertised, _ = record_traffic(
+                        cleanup,
+                        cluster.data_ports[index],
+                        None,
+                        deny=_predecessor_gate.select_owner,
+                        before_reply=_predecessor_gate.owner_reply,
+                        keep_alive=True,
+                        record=False,
+                    )
+                args.extend(["--api-advertise-url", advertised])
             if index == 0 and not observed:
                 for pos, arg in enumerate(args):
                     if arg != "--metadata-api":
@@ -80,6 +253,7 @@ def _restore_scopes(monkeypatch):
                             cleanup,
                             urlsplit(endpoint).port,
                             None,
+                            deny=_predecessor_gate.select,
                             before_reply=observe,
                             keep_alive=True,
                             record=False,
@@ -299,10 +473,7 @@ def _schema_overwrite(cluster, api, previous_table, *, after_backup):
         headers={"Idempotency-Key": "unlogged-terminal-overwrite"},
         timeout=30,
     )
-    done = _wait_for_terminal_restore_job(control, accepted, timeout_s=90)
-    assert done["phase"] == "succeeded", done["phase"]
-    assert done["scope"] == "cluster" and done["completed_table_count"] == 1
-    return int(api.get("/tables/recovered_cache")["table_id"])
+    return control, accepted
 
 
 _protected_raft = pytest.mark.parametrize(
@@ -366,11 +537,20 @@ def test_unlogged_restore_rejects_existing_primary_key_index(
     cluster.assert_processes_alive()
 
 
-@pytest.mark.parametrize("overwrite", [False, True], ids=["new", "overwrite"])
+@pytest.mark.parametrize(
+    "_predecessor_gate",
+    ["new", "overwrite", "cancel-cutover", "cancel-fenced"],
+    indirect=True,
+)
 @_protected_raft
 def test_unlogged_restore_terminal_survives_root_succession(
-    _restore_scopes, three_by_three_backup_cluster, replicated_api, overwrite
+    _restore_scopes,
+    _predecessor_gate,
+    three_by_three_backup_cluster,
+    replicated_api,
 ):
+    overwrite = _predecessor_gate.operation != "new"
+    cancelled = _predecessor_gate.operation.startswith("cancel-")
     cluster = three_by_three_backup_cluster
     api = replicated_api
     api.s.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -448,7 +628,7 @@ def test_unlogged_restore_terminal_survives_root_succession(
             assert response.json().get("code") == "42501"
         else:
             assert response.status_code == 200
-            assert response.json()["rows"] == expected
+            assert sorted(response.json()["rows"]) == expected
 
     def update_grant(statement):
         assert sql(statement)["catalog_receipt"]["kind"] == "authorization"
@@ -474,16 +654,43 @@ def test_unlogged_restore_terminal_survives_root_succession(
     check_reader("original_cache", [["11"]])
     check_reader("recovered_cache", None)
 
+    def group_for(table):
+        leader = cluster.metadata_stable_leader_id(timeout_s=30)
+        assert leader
+        snapshot = cluster.metadata_snapshot_response(leader - 1, request_timeout_s=5)
+        snapshot.raise_for_status()
+        (group,) = [
+            r["group_id"] for r in snapshot.json()["ranges"] if r["table_id"] == table
+        ]
+        return group
+
     def grant_destination():
         update_grant("GRANT SELECT ON recovered_cache TO cache_read")
         check_reader("recovered_cache", [["17"]])
+        if cancelled:
+            _predecessor_gate.table = target
+            _predecessor_gate.owner = (node, group_for(target))
 
     if overwrite:
         assert sql("INSERT INTO recovered_cache VALUES (17)")["rows_affected"] == 1
         prior_target, prior_image, prior_scope = target, first, scope
-        target = _schema_overwrite(
+        coordinator, accepted = _schema_overwrite(
             cluster, api, prior_target, after_backup=grant_destination
         )
+        if cancelled:
+            _predecessor_gate.cancel(coordinator, accepted)
+            assert int(api.get("/tables/recovered_cache")["table_id"]) == prior_target
+            assert observe(table=target)["initialized"] == prior_image
+            assert (node, group_for(target)) == _predecessor_gate.owner
+            assert sql("SELECT id FROM recovered_cache")["rows"] == [["17"]]
+            check_reader("recovered_cache", [["17"]])
+            check_reader("original_cache", [["11"]])
+        else:
+            done = _wait_for_terminal_restore_job(coordinator, accepted, timeout_s=90)
+            assert done["phase"] == "succeeded", done["phase"]
+            assert done["scope"] == "cluster" and done["completed_table_count"] == 1
+            target = int(api.get("/tables/recovered_cache")["table_id"])
+    if overwrite and not cancelled:
         check_reader("recovered_cache", [])
         assert target not in (source, prior_target)
         assert sql("SELECT id FROM original_cache")["rows"] == [["11"]]
@@ -501,16 +708,9 @@ def test_unlogged_restore_terminal_survives_root_succession(
         }
         (scope,) = _restore_scopes - {prior_scope}
         assert len(scope) == 32 and any(scope)
-    leader = cluster.metadata_stable_leader_id(timeout_s=30)
-    assert leader
-    snapshot = cluster.metadata_snapshot_response(leader - 1, request_timeout_s=5)
-    snapshot.raise_for_status()
-    (group,) = [
-        r["group_id"] for r in snapshot.json()["ranges"] if r["table_id"] == target
-    ]
     query = {
         "table_id": target,
-        "group_id": group,
+        "group_id": group_for(target),
         "creation_scope": first["creation_scope"],
         "scope_digest": list(scope),
     }
@@ -541,13 +741,14 @@ def test_unlogged_restore_terminal_survives_root_succession(
 
     assert terminal() is None
     assert sql("INSERT INTO recovered_cache VALUES (22)")["rows_affected"] == 1
-    check_reader("recovered_cache", [["22"]] if overwrite else None)
+    rows = [["17"], ["22"]] if cancelled else [["22"]]
+    check_reader("recovered_cache", rows if overwrite else None)
     close_owner(0)
     cluster.restart_crashed_node(metadata=False, index=0)
     warm = observe(after=boot["record"]["generation"])
     _require_signer(warm, previous)
     assert not warm["record"]["unclean_restart"]
-    assert sql("SELECT id FROM recovered_cache")["rows"] == [["22"]]
+    assert sorted(sql("SELECT id FROM recovered_cache")["rows"]) == rows
     adopted = observe(table=target)["initialized"]
     assert (
         adopted["kind"] == "adopted"
@@ -631,6 +832,110 @@ def test_restore_owner_requires_selected_boot_and_current_source():
         _require_restore_owner(ready, image, 11, other)
     with pytest.raises(AssertionError):
         _require_restore_owner(ready, {**image, "boot_generation": 1}, 11, selected)
+
+
+def test_predecessor_gate_requires_exact_owner_and_newer_cancellation():
+    gate = _PredecessorGate()
+    gate.owner = (4, 12)
+    gate.close_reply.set()
+    plan = [1] * 16
+    request = dict(node_id=4, owner_group=12, plan_id=plan, include_plan=True)
+    response = dict(
+        node_id=4,
+        plan_id=plan,
+        job_json="{}",
+        progress=dict(state="cutover", revision=4),
+    )
+
+    def deliver(query=request, reply=response, status=200):
+        assert gate.select(gate.path, json.dumps(query).encode()) is False
+        gate.reply(gate.path, status, json.dumps(reply).encode())
+
+    for change in (
+        dict(node_id=5),
+        dict(owner_group=13),
+        dict(include_plan=False),
+        dict(receipt={}),
+        dict(rewrite_donor={}),
+        dict(plan_id=[2] * 16),
+    ):
+        deliver({**request, **change})
+    deliver(status=503)
+    deliver(reply={**response, "job_json": None})
+    assert not gate.cutover.is_set()
+    with pytest.raises(ConnectionResetError):
+        deliver()
+    assert gate.cutover.is_set() and gate.plan == bytes(plan)
+    cancel = {**response, "progress": dict(state="canceling", revision=5)}
+    deliver(reply={**cancel, "progress": dict(state="canceling", revision=4)})
+    other = [2] * 16
+    deliver({**request, "plan_id": other}, {**cancel, "plan_id": other})
+    assert not gate.canceling.is_set()
+    deliver(reply=cancel)
+    assert gate.canceling.is_set()
+    # A delayed cutover approval is still lost after the cancellation read.
+    with pytest.raises(ConnectionResetError):
+        deliver()
+
+
+def test_predecessor_gate_requires_matching_fence_and_release_receipts():
+    gate = _PredecessorGate("cancel-fenced")
+    gate.owner = (4, 12)
+    gate.table = 33
+    gate.close_reply.set()
+    plan = [1] * 16
+    digest = [4] * 32
+
+    def authorize(phase, revision):
+        query = dict(node_id=4, owner_group=12, plan_id=plan, include_plan=True)
+        reply = dict(
+            node_id=4,
+            plan_id=plan,
+            job_json=json.dumps(dict(plan_digest=digest)),
+            progress=dict(state=phase, revision=revision),
+        )
+        gate.select(gate.path, json.dumps(query).encode())
+        gate.reply(gate.path, 200, json.dumps(reply).encode())
+
+    path = "/internal/v1/groups/12/tables/recovered_cache/restore-parent-activation"
+    fence = dict(
+        role="backup_snapshot",
+        owner_group_id=12,
+        peer_group_id=12,
+        namespace=dict(table_id=33),
+    )
+    request = dict(
+        plan_id=plan,
+        preparation="stage",
+        native_owner=dict(kind="unlogged", owner_node_id=4),
+        fence=fence,
+    )
+
+    def deliver(target=path, receipt=digest, status=200, **changes):
+        assert not gate.select_owner(
+            target, json.dumps({**request, **changes}).encode()
+        )
+        gate.owner_reply(target, status, json.dumps(dict(receipt=receipt)).encode())
+
+    authorize("cutover", 4)
+    deliver(status=503)
+    deliver(target=path.replace("12", "13"))
+    deliver(receipt=[5] * 32)
+    deliver(acknowledge=True)
+    deliver(plan_id=[2] * 16)
+    deliver(native_owner=dict(kind="unlogged", owner_node_id=5))
+    deliver(fence={**fence, "namespace": dict(table_id=34)})
+    deliver(fence={**fence, "role": "truncate_parent"})
+    assert not gate.cutover.is_set()
+    with pytest.raises(ConnectionResetError):
+        deliver()
+    assert gate.cutover.is_set()
+    deliver(preparation="cancel")
+    authorize("canceling", 5)
+    deliver(preparation="cancel", receipt=[5] * 32)
+    assert not gate.reopened.is_set()
+    deliver(preparation="cancel")
+    assert gate.reopened.is_set()
 
 
 def test_scope_callback_keeps_only_the_schema_admission_digest():
