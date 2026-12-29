@@ -855,6 +855,18 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         ANTFLY_E2E_QUEPAXA=1 run_case test_three_by_three_automatically_admits_online_document_merge merge-admission test_backup_restore 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_published_restore_merges_online merge-restored test_backup_restore 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_encrypted_five_voter_merge_recovers_full_text merge-five-voter test_backup_restore
+        (
+            export ANTFLY_E2E_QUEPAXA=1
+            # A storage-only run validates the engine contract. Encrypted
+            # volume qualification must use the isolated volume fixture.
+            if [[ -z "${ANTFLY_QUALIFY_ENCRYPTED_VOLUMES:-}" ]]; then
+                export ANTFLY_E2E_INDEX_STORAGE_ONLY=1
+            fi
+            run_case test_encrypted_direct_merge_cold_restart direct-vector-merge test_encrypted_direct_merge 2
+            run_case test_encrypted_mixed_merge_rejoin generated-vector-merge test_encrypted_mixed_merge 3
+            run_case test_encrypted_guarded_merge_adoption_restarts generated-vector-seal test_encrypted_mixed_merge
+            ANTFLY_TEST_INELIGIBLE_MERGE_PAGE=1 run_case test_encrypted_mixed_merge_retries_after_generated_page_refusal generated-vector-rollback test_encrypted_mixed_merge 2
+        )
     fi
     ANTFLY_E2E_QUEPAXA=1 run_case test_statement_merge_survives_cold_quorums merge-cold test_statement_merge 4
     ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_HOLD_MERGE_PAGE=1 run_case test_statement_merge_resumes_after_metadata_owner_loss merge-interrupted test_statement_merge 4

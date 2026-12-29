@@ -15,6 +15,7 @@
 
 """Recover generated and external vectors after guarded merges and QuePaxa rollback."""
 
+import base64
 import os
 import secrets
 import struct
@@ -43,7 +44,7 @@ from test_hourly_statement import (
 )
 from test_index_lifecycle import _leann_doc, _leann_index_definition, _leann_vector
 from test_online_merge_recovery import owner_link_fault as _owner_link_fault
-from test_statement_merge import _bounds, _definition
+from test_statement_merge import _bounds, _definition, _page_witness
 
 owner_link_fault = _owner_link_fault
 
@@ -104,6 +105,46 @@ def test_encrypted_guarded_merge_adoption_restarts(
         "quepaxa-atomic",
         fault=owner_link_fault,
         interrupt=True,
+    )
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.getenv("ANTFLY_TEST_INELIGIBLE_MERGE_PAGE") != "1",
+    reason="requires ANTFLY_TEST_INELIGIBLE_MERGE_PAGE=1 and -Dstatement-test-faults=true",
+)
+@pytest.mark.parametrize(
+    "backend, owner_link_fault",
+    [
+        ("raft", "statement_merge"),
+        pytest.param(
+            "quepaxa-atomic",
+            "statement_merge",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        ),
+    ],
+    indirect=["owner_link_fault"],
+)
+def test_encrypted_mixed_merge_retries_after_generated_page_refusal(
+    monkeypatch,
+    tmp_path,
+    protected_index_cluster,
+    rate_limited_openai_embedder,
+    backend,
+    owner_link_fault,
+):
+    marker = (tmp_path / "refuse-next-page").resolve()
+    monkeypatch.setenv("ANTFLY_TEST_INELIGIBLE_MERGE_PAGE", str(marker))
+    _run_mixed_merge(
+        monkeypatch,
+        protected_index_cluster,
+        rate_limited_openai_embedder,
+        backend,
+        fault=owner_link_fault,
+        refuse_page=marker,
     )
 
 
@@ -181,13 +222,17 @@ class _ParentReplies:
             self.epoch += 1
             self.fault.reply_dropped.clear()
 
-    def rejected(self):
+    def rejected(self, expected_group, backend):
         with self.fault.lock:
             if self.ineligible is None:
                 return False
             group, proof = self.ineligible
-        assert group == self.donor and proof["sequence"] == 0
-        assert any(proof["owner"]["signature"]) and proof["owner"]["quepaxa"]
+        assert group == expected_group and proof["sequence"] == 0
+        owner = proof["owner"]
+        assert any(owner["signature"])
+        assert bool(owner.get("quepaxa")) == (backend == "quepaxa")
+        if backend == "raft":
+            assert owner["term"] > 0
         return True
 
     def release(self, cluster):
@@ -196,7 +241,17 @@ class _ParentReplies:
         self.fault.heal(data_procs=cluster.data_procs)
 
 
-def _merge_ranges(cluster, table, initial, ranges, rollback, fault, interrupt, staged):
+def _merge_ranges(
+    cluster,
+    table,
+    initial,
+    ranges,
+    rollback,
+    fault,
+    interrupt,
+    staged,
+    refuse_page=None,
+):
     table_id, groups = initial
     donor, receiver, third = sorted(groups, key=lambda group: ranges[group][0])
     for group, key in (
@@ -273,6 +328,11 @@ def _merge_ranges(cluster, table, initial, ranges, rollback, fault, interrupt, s
             timeout=min(20, remaining),
         )
 
+    def rejected():
+        return replies.rejected(
+            receiver if refuse_page is not None else donor, cluster.backend
+        )
+
     def accepted(remaining):
         response = cluster.metadata_snapshot_response(
             next_route(), request_timeout_s=min(2, remaining)
@@ -280,7 +340,7 @@ def _merge_ranges(cluster, table, initial, ranges, rollback, fault, interrupt, s
         if response.status_code in (502, 503, 504):
             return False
         return observe(backups._check_response(response)) is not None or (
-            rollback and replies.rejected()
+            rollback and rejected()
         )
 
     def states():
@@ -297,8 +357,18 @@ def _merge_ranges(cluster, table, initial, ranges, rollback, fault, interrupt, s
         if fault is not None
         else None
     )
+    if refuse_page is not None:
+        # The durable cursor is the final generated key on page one.
+        # The fault fires on the following RPC, never on the initial fetch.
+        cursor_bytes = len(base64.b64encode(b"0:small"))
+        poll = _page_witness(
+            cluster, table_id, donor, cursor_bytes, event=b"ineligible"
+        )
+        refuse_page.touch(exist_ok=False)
     try:
         backups._admit_metadata_transition(submit, accepted)
+        if refuse_page is not None:
+            assert wait_until(poll, timeout_s=180), cluster.debug_logs()
         if interrupt:
 
             def held():
@@ -329,7 +399,10 @@ def _merge_ranges(cluster, table, initial, ranges, rollback, fault, interrupt, s
         if rollback:
             # A terminal record can be reclaimed between polls. Require a
             # signed refusal and the complete original roster on every voter.
-            return replies.rejected() and all(
+            if refuse_page is not None:
+                # A new nomination must never consume a previous terminal row.
+                return rejected() and all(state is None for state in current)
+            return rejected() and all(
                 state in (None, "rolled_back") for state in current
             )
         return all(state == "finalized" for state in current)
@@ -353,6 +426,7 @@ def _run_mixed_merge(
     fault=None,
     interrupt=False,
     row_access=None,
+    refuse_page=None,
 ):
     guarded = backend == "quepaxa-atomic"
     if guarded:
@@ -380,12 +454,21 @@ def _run_mixed_merge(
                 fault=fault,
                 interrupt=interrupt,
                 row_access=row_access,
+                refuse_page=refuse_page,
             )
     assert provider.stats() == cut
 
 
 def _merge_and_rejoin(
-    cluster, session, provider, *, guarded, fault, interrupt, row_access=None
+    cluster,
+    session,
+    provider,
+    *,
+    guarded,
+    fault,
+    interrupt,
+    row_access=None,
+    refuse_page=None,
 ):
     # Seed a unique winner in the donor, receiver and untouched range for
     # each index. The merge may remap internal row IDs on the receiver.
@@ -397,7 +480,10 @@ def _merge_and_rejoin(
     if row_access is not None:
         for document in documents.values():
             document["tier"] = secrets.token_hex(24)
-    documents["0:large"] = {"payload": "x" * (2 * 1024 * 1024)}
+    # The random hex key and 0:small fit in the first bounded page.
+    # Put the oversized row last for the partial-copy refusal.
+    large = "0:zzlarge" if refuse_page is not None else "0:large"
+    documents[large] = {"payload": "x" * (2 * 1024 * 1024)}
     profiles = {
         f"{prefix}:{secrets.token_hex(24)}": i
         for prefix, i in zip(("0", "8", "z"), (7, 31, 13), strict=True)
@@ -408,7 +494,7 @@ def _merge_and_rejoin(
     all_voters = (0, 1, 2)
 
     def coverage(api, ranges):
-        skipped = {*profiles, "0:large"}
+        skipped = {*profiles, large}
         by_shard = {
             str(group): {
                 "skipped": len(_owned(skipped, bounds)),
@@ -471,7 +557,7 @@ def _merge_and_rejoin(
     )
     assert original, cluster.debug_logs()
     before = _ranges(cluster, original)
-    first = {"0:large": documents["0:large"]}
+    first = {large: documents[large]}
     backups._seed_cluster_docs_when_writable(cluster, session, table, first)
     endpoint = cluster.data_api_urls[0]
     floor = backups._restored_split_statement(
@@ -561,6 +647,50 @@ def _merge_and_rejoin(
             assert [backups._source_id(hit) for hit in hits] == ["8:base"]
         assert provider.stats() == cut
         return inspect_stopped
+
+    if refuse_page is not None:
+        assert not rollback and not interrupt
+        recovered = _merge_ranges(
+            cluster, table, original, before, True, fault, False, staged, refuse_page
+        )
+        refuse_page.unlink()
+        assert recovered == original and _ranges(cluster, recovered) == before
+        backups._assert_group_local_rows(cluster, original, expected, voters=all_voters)
+        rankings(table, all_voters, before)
+        assert provider.stats() == cut
+
+        # Change a previously copied vector to move the donor cut. The retry
+        # must scrub the abandoned generated proof and serve the new cut.
+        profiles[old] = 23
+        changed = _leann_doc("profiles", profiles[old])
+        markers.extend(vector_markers(struct.pack("<8f", *_leann_vector(23))))
+        backups._batch_cluster_docs_when_writable(
+            cluster, session, table, inserts={old: changed}, sync_level="full_index"
+        )
+        previous = expected
+        expected = {**previous, old: {"body": changed["body"]}}
+        floor = backups._restored_split_statement(
+            session,
+            endpoint,
+            table,
+            original[1],
+            expected,
+            floor=floor,
+            previous=previous,
+        )
+        cluster.restart_cold_majority(metadata=True, voters=all_voters)
+        cluster.restart_cold_majority(
+            metadata=False, voters=all_voters, inspect_stopped=inspect_stopped
+        )
+        recovered = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=3),
+            timeout_s=90,
+        )
+        assert recovered == original, cluster.debug_logs()
+        assert _ranges(cluster, original) == before
+        rankings(table, all_voters, before)
+        assert provider.stats() == cut
+        fault = None
 
     topology = _merge_ranges(
         cluster, table, original, before, rollback, fault, interrupt, staged

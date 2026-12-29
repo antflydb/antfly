@@ -88135,7 +88135,12 @@ fn scanTimelineMergeRows(
         // A primary owns the contiguous run of its timestamp and exact
         // base vectors. Any other record here is orphaned or unsupported.
         if (!internal_keys.isPrimaryDocumentKey(row.key)) return error.UnsupportedTimelineEffect;
-        const document = (try internal_keys.decodeStoredDocumentRowKeyScratch(&scratch, alloc, row.key)) orelse return error.InvalidInternalUserKey;
+        // Decoding an unescaped ID returns a view into its input. Keep
+        // the key in row-owned scratch while advancing the physical cursor
+        // through the timestamp and every vector belonging to this primary.
+        timestamp_key.clearRetainingCapacity();
+        try timestamp_key.appendSlice(alloc, row.key);
+        const document = (try internal_keys.decodeStoredDocumentRowKeyScratch(&scratch, alloc, timestamp_key.items)) orelse return error.InvalidInternalUserKey;
         if (!TimelineDocument.validKey(document)) return error.InvalidMergePage;
         if (!range.contains(document)) return error.KeyOutOfRange;
         const include = after_key == null or std.mem.lessThan(u8, after_key.?, document);
@@ -88178,8 +88183,6 @@ fn scanTimelineMergeRows(
         const source_digest = if (vectors.root != null) TimelineVectorRead.digest(row.value) else @as([32]u8, @splat(0));
         // Primary and TTL keys differ only at the final record kind. Read
         // both before stopping at a page boundary, using one pinned cursor.
-        timestamp_key.clearRetainingCapacity();
-        try timestamp_key.appendSlice(alloc, row.key);
         timestamp_key.items[timestamp_key.items.len - 1] = internal_keys.ttl_kind;
         item = try cursor.next();
         var timestamp: ?@import("merge_contract.zig").TimelineTimestamp = null;
