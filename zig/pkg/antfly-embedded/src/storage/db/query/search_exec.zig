@@ -23103,7 +23103,7 @@ fn loadMissingProjectedHitDocuments(
     return profile;
 }
 
-fn requestNeedsNativeSortValues(req: types.SearchRequest) bool {
+pub fn requestNeedsNativeSortValues(req: types.SearchRequest) bool {
     for (req.order_by) |field| {
         if (sortFieldNeedsNativeValue(field)) return true;
     }

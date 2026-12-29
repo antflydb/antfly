@@ -1701,6 +1701,14 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         narrow.include_stored = include;
         narrow.fields = if (include) &.{"n"} else &.{};
         try Owner.verifyDelivery(&peer.revoke_at_delivery, &coordinator, alloc, narrow);
+        // The second result comes from the remote pin. Exercise the same
+        // delivery, revocation and release checks with an ordered prefix.
+        var ordered_page = narrow;
+        ordered_page.order_by = &.{.{ .field = "_id" }};
+        ordered_page.response_live_read = true;
+        ordered_page.offset = 1;
+        ordered_page.limit = 1;
+        try Owner.verifyDelivery(&peer.revoke_at_delivery, &coordinator, alloc, ordered_page);
         var reduced = narrow;
         reduced.aggregations_json =
             \\{"total":{"type":"sum","field":"n"}}

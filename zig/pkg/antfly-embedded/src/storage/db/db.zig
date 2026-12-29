@@ -70056,7 +70056,10 @@ pub const DB = struct {
         const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), req.aggregations_json);
         const constraints = if (fence != null) try temporal_contract.temporalStatementConstraintsWithRequests(arena.allocator(), req, aggregates) else null;
         const membership = fence != null and temporal_contract.primaryStatementRows(req) and RankedStatement.supportsReductionPage(req);
-        if (membership) shape.order_by = &.{};
+        const ordered = fence != null and !membership and temporal_contract.statementOrderedText(req);
+        // Normalize the capability probe only. The retained text request
+        // must sort its matching population before trimming the prefix.
+        if (membership or ordered) shape.order_by = &.{};
         if (constraints != null) {
             // This capability probe describes hits. A temporal-only statement
             // delivers buckets and has no per-hit projection to admit.
@@ -70080,11 +70083,11 @@ pub const DB = struct {
         // An explicitly bound match-all list still has a text reader.
         // Primary scans have no component statistics or index binding.
         const indexed_all = fence != null and constraints == null and selected != null and
-            req.full_text != null and req.full_text.? == .match_all;
+            ((req.full_text != null and req.full_text.? == .match_all) or (ordered and named != null and named.?.query == .match_all));
         const primary = !indexed_all and named == null and direct == null and (req.full_text == null or req.full_text.? == .match_all) and !hybrid and fence != null;
         const vector_only = fence != null and req.dense_queries.len != 0 and !@import("query/control_contract.zig").hasStatementText(req);
         const term: types.TextQuery = if (primary or vector_only) .{ .match_all = {} } else if (named) |list| list.query else direct orelse req.full_text orelse return error.UnsupportedQueryRequest;
-        if (primary and (req.list_filters.len != 0 or req.doc_filter_bindings.len != 0)) return error.UnsupportedQueryRequest;
+        if (primary and (ordered or req.list_filters.len != 0 or req.doc_filter_bindings.len != 0)) return error.UnsupportedQueryRequest;
         if (!primary and !vector_only and !statementTextSupported(term, indexed_all or (hybrid and fence != null), 32)) return error.UnsupportedQueryRequest;
         // Identify all required readers before acquiring the apply boundary.
         if (grouped_unit and !aggregations_mod.supportsStatementRows(aggregates)) return error.UnsupportedQueryRequest;
@@ -70209,6 +70212,13 @@ pub const DB = struct {
             break :blk try self.captureTextLists(a, &arena, req, false);
         } else try self.beginTextStatementLocked(a, &arena, req, selected, term, background);
         errdefer reader.release();
+        if (ordered and temporal_contract.statementSortNeedsSchema(req)) {
+            // During migration a historical analyzer can use a different
+            // mapping. The coordinator has only the primary schema proof.
+            const primary_schema = reader.schema orelse return error.UnsupportedQueryRequest;
+            const runtime = reader.source.?.runtime_schema orelse return error.UnsupportedQueryRequest;
+            if (runtime.version != primary_schema.version()) return error.CatalogGenerationChanged;
+        }
         var frontier = VectorFrontier{ .reader = &reader, .target = reader.target, .generation = reader.generation, .needs_visibility = reader.needs_visibility };
         const vectors: []VectorPin = if (hybrid) self.captureStatementVectors(a, &arena, req, selected, term, &frontier) catch |err| retry: {
             if (!multi_text or err != error.IndexRebuilding) return err;
@@ -70470,7 +70480,8 @@ pub const DB = struct {
         const unit = req.hierarchy_group_level == .unit;
         if (unit and !self.core.textIndexSupportsUnitGrouping(name)) return error.UnsupportedHierarchyGrouping;
         if (!try self.core.textIndexIsChunkBacked(a, name)) {
-            if ((req.list_filters.len != 0 or req.doc_filter_bindings.len != 0) and (!ranked.coversPrimaryDocuments() or ranked.isPrivacyProjection())) return error.UnsupportedQueryRequest;
+            if ((req.list_filters.len != 0 or req.doc_filter_bindings.len != 0 or (req.order_by.len != 0 and term == .match_all)) and
+                (!ranked.coversPrimaryDocuments() or ranked.isPrivacyProjection())) return error.UnsupportedQueryRequest;
             if (req.primary_text_index_name) |primary| if (!std.mem.eql(u8, name, primary)) return error.UnsupportedQueryRequest;
             return self.captureTextReaderLocked(a, arena, req, name, term, .primary);
         }
@@ -204017,6 +204028,63 @@ test "storage.db snapshot admission distinguishes abort and commit at identical 
         try std.testing.expectError(error.NotFound, pinned.?.get("row"));
         if (commit) try std.testing.expectEqualStrings("new", try current.get("row"));
     }
+}
+
+test "storage.db snapshot admission orders filtered text and afterimages on the frozen reader" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("ordered-statement");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"body":{"type":"string","x-antfly-field":{"type":"text"}},"tag":{"type":"string","x-antfly-field":{"type":"keyword","sortable":true}}}}}}}
+    );
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "a", .value = "{\"body\":\"archive alpha\",\"tag\":\"z\"}" },
+        .{ .key = "b", .value = "{\"body\":\"archive beta\",\"tag\":\"b\"}" },
+        .{ .key = "c", .value = "{\"body\":\"archive secret\",\"tag\":\"a\"}" },
+    } });
+    const req = types.SearchRequest{
+        .index_name = "text",
+        .primary_text_index_name = "text",
+        .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+        .order_by = &.{.{ .field = "tag" }},
+        .exclude_doc_ids = &.{"c"},
+        .fields = &.{"body"},
+        .include_stored = true,
+        .include_all_fields = false,
+        .limit = 1,
+    };
+    var pin = blk: {
+        var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+        defer fence.release();
+        var cursor = req;
+        cursor.search_after = &.{ .{ .string = "a" }, .{ .string = "c" } };
+        try std.testing.expectError(error.UnsupportedQueryRequest, db.captureRankedStatementAtFence(a, cursor, &fence));
+        break :blk try db.captureRankedStatementAtFence(a, req, &fence);
+    };
+    defer pin.deinit();
+    const stats = try pin.componentStats(a, 0);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "a", .value = "{\"body\":\"archive first\",\"tag\":\"a\"}" },
+        .{ .key = "b", .value = "{\"body\":\"archive replaced\",\"tag\":\"z\"}" },
+    } });
+    var page = try pin.searchShard(a, &.{stats});
+    defer page.result.deinit();
+    try std.testing.expectEqual(pin.revision(), page.result.read_revision.?);
+    try std.testing.expectEqual(2, page.result.total_hits);
+    try std.testing.expectEqual(1, page.result.hits.len);
+    const hit = page.result.hits[0];
+    try std.testing.expectEqualStrings("b", hit.id);
+    try std.testing.expectEqual(2, hit.sort_values.len);
+    try std.testing.expectEqualStrings("b", hit.sort_values[0].string);
+    try std.testing.expectEqualStrings("b", hit.sort_values[1].string);
+    var source = try std.json.parseFromSlice(std.json.Value, a, hit.stored_data.?, .{});
+    defer source.deinit();
+    try std.testing.expectEqual(1, source.value.object.count());
+    try std.testing.expectEqualStrings("archive beta", source.value.object.get("body").?.string);
 }
 
 test "storage.db snapshot admission binds primary graph membership before ordered paging" {

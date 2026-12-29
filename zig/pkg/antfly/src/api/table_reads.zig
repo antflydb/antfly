@@ -3621,6 +3621,7 @@ pub const ProvisionedTableReadSource = struct {
         return struct {
             const Owner = struct { handle: LocalQueryDbOwner, generation: u64 };
             pins: @import("search_cohort.zig").Cohort(if (local) db_mod.DB.RankedStatement else RoutedRankedPin),
+            sort_schema: ?storage_schema.TableSchema = null,
             direct: if (local) struct {
                 owners: []Owner,
                 origin: *ProvisionedTableReadSource,
@@ -3676,6 +3677,7 @@ pub const ProvisionedTableReadSource = struct {
 
             fn close(self: *@This(), cleanup: *@import("search_cohort.zig").LeaseCleanup) void {
                 self.pins.releasePinsUsing(cleanup);
+                if (self.sort_schema) |schema| storage_schema.freeSchema(self.pins.alloc, schema);
                 if (local) {
                     for (self.direct.owners) |*owner| owner.handle.deinit();
                     self.pins.alloc.free(self.direct.owners);
@@ -3895,10 +3897,26 @@ pub const ProvisionedTableReadSource = struct {
         // ID never participates in proof checks.
         span.statement_id = if (req.telemetry_statement_id != 0) req.telemetry_statement_id else query_contract.operation_trace.newStatementId(if (self.io_impl) |io_impl| io_impl.io() else null, span.start_ns);
         prepared.telemetry_statement_id = span.statement_id;
+        // Bind the merge mapping before capture. A newer catalog view
+        // cannot reinterpret sort tuples from already-frozen owners.
+        const sort_schema = if (local_query_contract.statementSortNeedsSchema(req)) schema: {
+            var budget = self.catalog.budget(queryRoutingDeadline(self.catalog, req));
+            budget.cancellation = req.cancellation orelse .none;
+            var snapshot = try self.catalog.adminSnapshotWithBudget(budget);
+            defer self.catalog.freeAdminSnapshot(&snapshot);
+            const definition = tables_api.findTableByName(&snapshot, table) orelse return error.CatalogGenerationChanged;
+            if (snapshot.status.metadata_group_id != prepared.metadata_group_id or
+                !std.meta.eql(snapshot.status.metadata_incarnation, prepared.metadata_incarnation) or
+                definition.table_id != prepared.table_id or !std.meta.eql(definition.statement_timeline, prepared.statement_timeline))
+                return error.CatalogGenerationChanged;
+            break :schema try tableMergeRuntimeSchemaAlloc(a, definition) orelse return error.UnsupportedQueryRequest;
+        } else null;
+        errdefer if (sort_schema) |schema| storage_schema.freeSchema(a, schema);
         var cohort = self.acquireStatementInner(local, ranges, a, table, prepared, req, minimum, logical_floor, consistency, &observation) catch |failure| {
             span.failure = failure;
             return failure;
         };
+        cohort.sort_schema = sort_schema;
         const pins = &cohort.pins;
         // The admission clock expires independently of a successfully
         // retained query. Keep its unspent allowance and the caller's clock.
@@ -6794,7 +6812,7 @@ pub const ProvisionedTableReadSource = struct {
         var adapter: ProvisionedTableReadSource = undefined;
         var borrowed: PreparedSpanRead = undefined;
         if (comptime hosted) {
-            if (isDocumentLookupBatch(req) and !primary) return null;
+            if (independentKeyLookup(span.statement_timeline != null, req)) return null;
             adapter = ProvisionedTableReadSource.init(origin.replica_root_dir, origin.catalog, origin.read_safety_barrier);
             adapter.local_read_source = origin.local_read_source;
             adapter.join_statement = origin.join_statement;
@@ -6922,7 +6940,7 @@ pub const ProvisionedTableReadSource = struct {
         var stats = query_contract.operation_trace.Execution{ .statement_id = if (pins.telemetry_statement_id != 0) pins.telemetry_statement_id else start_ns, .admission = pins.admission, .shards = groups.len, .preparation = req.telemetry_preparation, .before_execution_ns = before_execution_ns };
         defer telemetry.finish(stats);
 
-        var merged = executeRankedStatement(.{ .id = start_ns, .stats = &stats }, self.io_impl, alloc, groups, ranked, pins, &meta, if (relation != null) aggregationFullResultBudget() else std.math.maxInt(u32), relation) catch |failure| {
+        var merged = executeRankedStatement(.{ .id = start_ns, .stats = &stats }, self.io_impl, alloc, groups, ranked, pins, &meta, if (relation != null) aggregationFullResultBudget() else std.math.maxInt(u32), relation, handle.sort_schema) catch |failure| {
             telemetry.failure = failure;
             statementFailure("execution", failure);
             return failure;
@@ -10023,7 +10041,7 @@ pub const HostedProvisionedTableReadSource = struct {
         defer route_snapshot.deinit(alloc);
         var lookup_groups: ?[]u64 = null;
         defer if (lookup_groups) |groups| alloc.free(groups);
-        const keyed_lookup = isDocumentLookupBatch(req) and !tables_api.activePrimaryRows(route_snapshot.statement_timeline != null, req);
+        const keyed_lookup = independentKeyLookup(route_snapshot.statement_timeline != null, req);
         if (keyed_lookup and (req.native_query_cut == null or req.native_query_cut.?.cover.len == 0)) {
             var keyed = try routing_session.documentKeyRoutes(alloc, table_name, req.filter_doc_ids, queryRoutingDeadline(self.catalog, req));
             defer keyed.span.deinit(alloc);
@@ -12215,6 +12233,55 @@ test "retained read client search cohort keeps derived release at the coordinato
     try std.testing.expectError(error.Forbidden, request.derived_release.?.revalidate());
 }
 
+test "retained read client search cohort orders exact text prefixes and rejects independent cursors" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"full_text_search":{"match":"alpha","field":"body"},"order_by":[{"field":"_id"}],"limit":3,"offset":2}
+        ,
+        \\{"query":{"match_all":{}},"order_by":[{"field":"rank","desc":true}],"limit":3,"offset":2}
+        ,
+    }, 0..) |body, i| {
+        var parsed = try query_api.parsePublicQueryRequest(a, null, "docs", body);
+        defer parsed.deinit(a);
+        var req = parsed.req;
+        req.index_name = "text";
+        req.primary_text_index_name = "text";
+        req.response_live_read = true;
+        const shard = (try ownerRankedShardRequest(a, req)) orelse return error.MissingRankedPage;
+        try std.testing.expectEqual(0, shard.offset);
+        try std.testing.expectEqual(5, shard.limit);
+        try std.testing.expectEqualDeep(req.order_by, shard.order_by);
+        const wire = try local_query_contract.encodeQueryRequestWithOptions(a, shard, true, true);
+        defer a.free(wire);
+        var remote = try query_api.parseQueryRequest(a, null, "docs", wire);
+        defer remote.deinit(a);
+        try std.testing.expect(local_query_contract.statementOrderedText(remote.req));
+        try std.testing.expectEqual(i == 1, local_query_contract.statementSortNeedsSchema(remote.req));
+        try std.testing.expectEqualDeep(req.order_by, remote.req.order_by);
+        try std.testing.expectEqual(5, remote.req.limit);
+        try std.testing.expectEqualStrings("text", remote.req.index_name.?);
+        if (i == 1) try std.testing.expect(remote.req.full_text.? == .match_all);
+        req.remote_snapshot = "explicit";
+        try std.testing.expect(try ownerRankedShardRequest(a, req) == null);
+        req.remote_snapshot = null;
+        req.read_mode = .snapshot;
+        try std.testing.expect(try ownerRankedShardRequest(a, req) == null);
+        req.read_mode = .published;
+        req.search_after = &.{.{ .string = "a" }};
+        try std.testing.expect(try ownerRankedShardRequest(a, req) == null);
+        req.search_after = &.{};
+        req.search_before = &.{.{ .string = "x" }};
+        try std.testing.expect(try ownerRankedShardRequest(a, req) == null);
+    }
+    const lookup = db_mod.types.SearchRequest{
+        .order_by = &.{.{ .field = "rank" }},
+        .filter_doc_ids_positive = true,
+        .filter_doc_ids = &.{"a"},
+    };
+    try std.testing.expect(independentKeyLookup(false, lookup));
+    try std.testing.expect(!independentKeyLookup(true, lookup));
+}
+
 test "retained read client search cohort keeps typed count exclusions on the indexed owner" {
     const a = std.testing.allocator;
     var scratch = std.heap.ArenaAllocator.init(a);
@@ -12590,6 +12657,7 @@ pub fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchReq
     if (req.dense_queries.len != 0 or req.relation_aggregations_json.len != 0 or req.hierarchy_group_level == .unit)
         return planRankedShard(a, req, true);
     if (req.aggregations_json.len == 0 or primaryReduction(req) or try temporalReduction(a, req)) return rankedShardRequest(a, req);
+    if (req.order_by.len != 0) return null;
     const requests = try query_api.parseAggregationRequestsJson(a, req.aggregations_json);
     defer query_api.freeAggregationRequests(a, requests);
     if (!aggregation_contract.supportsStatementDomain(requests, queryNeedsDistributedTextStats(req)) or
@@ -12729,10 +12797,11 @@ fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, 
         return planRankedShard(alloc, window, false);
     }
     const temporal = try temporalReduction(alloc, req);
-    if ((!queryNeedsDistributedTextStats(req) and !statement_fusion.vectorOnly(req) and !primaryReduction(req) and !temporal and !membership) or req.native_query_cut != null or req.minimum_revision != null or
+    const ordered = !membership and local_query_contract.statementOrderedText(req);
+    if ((!queryNeedsDistributedTextStats(req) and !statement_fusion.vectorOnly(req) and !primaryReduction(req) and !temporal and !membership and !ordered) or req.native_query_cut != null or req.minimum_revision != null or
         req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
         req.document_authority_mode != .none or (!membership and (req.count_only or req.limit == 0) and req.aggregations_json.len == 0) or
-        (req.order_by.len != 0 and !membership and !statement_fusion.supportsOrder(req)) or req.search_after.len != 0 or req.search_before.len != 0 or
+        (req.order_by.len != 0 and !membership and !ordered and !statement_fusion.supportsOrder(req)) or req.search_after.len != 0 or req.search_before.len != 0 or
         (req.hierarchy_group_level == .unit and (req.limit == 0 or req.full_text_queries.len > 1 or req.highlight != null or
             (if (req.hierarchy_grouped_matches) req.return_mode != .unit_with_chunks else req.return_mode != .unit))) or
         (req.hierarchy_group_level == .source and req.hierarchy_grouped_matches and
@@ -12750,7 +12819,11 @@ fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, 
         };
     }
     var shard = req;
-    if (!membership) shard.order_by = &.{};
+    if (!membership and !ordered) shard.order_by = &.{};
+    // Route an implicit match-all through the selected text owner for
+    // field ordering. Its postings and doc values share the same cut.
+    if (ordered and req.query == .match_all and req.full_text == null and req.full_text_queries.len == 0)
+        shard.full_text = .{ .match_all = {} };
     shard.offset = 0;
     if (membership and (req.limit == 0 or req.count_only)) {
         // Count every visible row at this cut without retaining or fetching
@@ -13729,7 +13802,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     // private until every participant has authorized the completed result.
     var pending = query_api.QueryResponseMeta{ .aggregation_execution = out.aggregation_execution };
     errdefer pending.deinit(alloc);
-    var result = try executeRankedStatement(.{}, null, alloc, group_ids, req, ranked, &pending, requested_limit, null);
+    var result = try executeRankedStatement(.{}, null, alloc, group_ids, req, ranked, &pending, requested_limit, null, null);
     errdefer result.deinit();
     try validateStatementDelivery(try ranked.orderedReaders(group_ids), req);
     out.shard_count = pending.shard_count;
@@ -13837,7 +13910,7 @@ fn resolveRoutedUnits(
     }
 }
 
-fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32, relation: ?StatementRelations) !db_mod.types.SearchResult {
+fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32, relation: ?StatementRelations, sort_schema: ?storage_schema.TableSchema) !db_mod.types.SearchResult {
     // Winner expansion, projection and cancellation can still fail after
     // reduction. Publish the owned metadata only with a complete page.
     var meta = query_api.QueryResponseMeta{ .aggregation_execution = out.aggregation_execution };
@@ -13846,6 +13919,8 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
     if (group_ids.len == 0) return error.CatalogGenerationChanged;
     try checkQueryDeadline(req);
     const readers = try ranked.orderedReaders(group_ids);
+    // Admission already checked that every owner has this version.
+    if (sort_schema) |schema| if (readers[0].proof.schema_version != schema.version) return error.CatalogGenerationChanged;
     const trace_start = if (comptime trace_statement_phases) platform_time.monotonicNs() else 0;
     statementPhase(platform_time, trace_start, "reduce", 0);
     defer statementPhase(platform_time, trace_start, "reduced", 0);
@@ -13969,7 +14044,7 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
         else if (numeric and (req.count_only or req.limit == 0))
             db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = @intCast(total) }
         else
-            try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (full_rows) 0 else req.offset, if (full_rows) @intCast(@max(1, total)) else req.limit, null);
+            try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, results, if (full_rows) 0 else req.offset, if (full_rows) @intCast(@max(1, total)) else req.limit, sort_schema);
     };
     errdefer merged.deinit();
     if (comptime routed_pins) {
@@ -14151,6 +14226,10 @@ fn queryMergeRuntimeSchemaAlloc(
     var snapshot = try catalog.adminSnapshot();
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return null;
+    return tableMergeRuntimeSchemaAlloc(alloc, table);
+}
+
+fn tableMergeRuntimeSchemaAlloc(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord) !?storage_schema.TableSchema {
     const schema_json = if (table.read_schema_json.len > 0) table.read_schema_json else table.schema_json;
     if (schema_json.len == 0) return null;
 
@@ -16183,6 +16262,11 @@ fn queryProvisionedAcrossGroupsAtGenerations(
     return selected;
 }
 
+fn independentKeyLookup(active: bool, req: db_mod.types.SearchRequest) bool {
+    return isDocumentLookupBatch(req) and !(tables_api.liveDocumentStatement(active, req) and
+        (req.order_by.len != 0 or local_query_contract.primaryStatementRows(req)));
+}
+
 fn isDocumentLookupBatch(req: db_mod.types.SearchRequest) bool {
     return req.filter_doc_ids_positive and req.filter_doc_ids.len > 0 and req.filter_doc_ids.len <= 256 and req.query == .match_all and
         req.full_text == null and req.full_text_queries.len == 0 and req.dense == null and req.sparse == null and req.dense_queries.len == 0 and req.sparse_queries.len == 0 and req.graph_queries.len == 0 and req.graph_metric_queries.len == 0 and req.graph_metric_rerank == null and req.hierarchy_children == null and !req.hierarchy_grouped_matches and req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0 and req.filter_text == null and req.exclusion_text == null and req.aggregations_json.len == 0 and !searchRequestHasResolvedDocFilter(req);
@@ -16235,7 +16319,7 @@ fn requestRoutedSpanSnapshot(alloc: std.mem.Allocator, catalog: table_catalog.Ca
     };
     if (request == .search and from.len == 0 and to.len == 0 and isDocumentLookupBatch(request.search)) {
         var keyed = try table_catalog.routedDocumentKeysSnapshotUntil(alloc, catalog, table_name, request.search.filter_doc_ids, deadline);
-        if (!tables_api.activePrimaryRows(keyed.statement_timeline != null, request.search)) return keyed;
+        if (independentKeyLookup(keyed.statement_timeline != null, request.search)) return keyed;
         // Statement admission intersects an ordered cover. A key-ordered
         // subset cannot serve as that proof. Keep the IDs on each reader.
         keyed.deinit(alloc);
@@ -38276,6 +38360,12 @@ fn implementationTests() type {
                             try std.testing.expectEqual(@as(f64, if (req.dense_queries.len != 0) 10 else 5), if (sum == .integer) @as(f64, @floatFromInt(sum.integer)) else sum.float);
                         }
                         try std.testing.expectEqual(@min(req.limit, 2), hits.len);
+                        if (req.order_by.len != 0) {
+                            try std.testing.expect(entry.get("live_read").?.bool);
+                            try std.testing.expect(!entry.contains("remote_snapshot"));
+                            try std.testing.expectEqualStrings("x", hits[0].object.get("_id").?.string);
+                            try std.testing.expectEqualStrings("x", hits[0].object.get("_sort").?.array.items[0].string);
+                        }
                         for (hits) |hit| {
                             const row: std.json.Value = hit.object.get("_source") orelse .null;
                             if (req.include_stored) {

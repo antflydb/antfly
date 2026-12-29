@@ -2306,10 +2306,14 @@ pub fn primaryReachablePage(alloc: std.mem.Allocator, req: db_mod.types.SearchRe
         try @import("distributed_reachable.zig").hasPredicate(alloc, req);
 }
 
+pub fn timelineDocumentStatement(table: *const metadata_table_manager.TableRecord, req: db_mod.types.SearchRequest) bool {
+    return liveDocumentStatement(table.statement_timeline != null and table.storage.engine == .local, req);
+}
+
 /// A first ID page or count on an active timeline uses the primary reader.
 /// Explicit retained reads keep their original index and snapshot recipe.
 pub fn timelinePrimaryRows(table: *const metadata_table_manager.TableRecord, req: db_mod.types.SearchRequest) bool {
-    return activePrimaryRows(table.statement_timeline != null and table.storage.engine == .local, req);
+    return timelineDocumentStatement(table, req) and @import("antfly_local_sources").api_local_query_contract.primaryStatementRows(req);
 }
 
 /// The catalog selects the owner before planning. A planner declining a live

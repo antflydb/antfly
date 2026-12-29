@@ -456,7 +456,7 @@ func (w *SyncWriter) Finish(ctx context.Context) (MergeResult, error) {
 		w.finished = true
 		return MergeResult{Status: "success", Skipped: len(ids)}, nil
 	}
-	// Lite cannot prove absence through a lagging live index. Reconcile against
+	// A lagging live index cannot prove absence. Reconcile against
 	// primary storage even when its query is empty, and wait for index visibility
 	// before using a subsequent live read to confirm the cleanup.
 	page := ScopedMergePage{KeyRange: w.bounds, Records: map[string]any{}, RetainIDs: ids, LastMergedID: w.bounds.From, DeleteMissing: true, SyncLevel: "full_index"}

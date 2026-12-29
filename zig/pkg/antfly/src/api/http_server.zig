@@ -20024,15 +20024,16 @@ pub const ApiHttpServer = struct {
         // Hierarchy traversal owns its source-revision cursor. Capturing a
         // whole-table native cut here both bypasses its stale-revision check
         // and rejects Lite, whose storage cannot publish a directory snapshot.
-        // Producer member traversal has no unit-revision cursor: it pins a
-        // native cut from its first page, just like ordinary sorted search.
+        // Producer traversal retains its own cut. A document timeline
+        // already owns the live first page. Only an explicit preference
+        // creates a replayable cover for that page.
         if ((query_req.req.hierarchy_children == null or query_req.req.hierarchy_children.?.artifact_name != null) and query_req.req.remote_snapshot == null and (query_req.req.order_by.len != 0 or query_req.req.search_after.len != 0 or query_req.req.search_before.len != 0)) {
             if (query_req.req.search_after.len != 0 or query_req.req.search_before.len != 0) return error.RetainedQuerySnapshotUnavailable;
             const context: api_operation.RequestContext = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none };
             if (try self.queryTableDefinition(resolver.arena, resolver, table_name, context)) |table| {
                 const external = try @import("antfly_local_sources").serverless_external_source_schema_binding.externalBindingFromSchemaJsonAlloc(resolver.arena, table.schema_json);
                 if (external == null and table.storage.engine != .object and !resolver.prefer_retained_snapshot and
-                    (resolver.joined_statement or !self.cfg.native_retained_cuts or tables_api.timelinePrimaryRows(&table, query_req.req) or
+                    (resolver.joined_statement or !self.cfg.native_retained_cuts or tables_api.timelineDocumentStatement(&table, query_req.req) or
                         try tables_api.primaryReachablePage(resolver.arena, query_req.req)))
                 {
                     query_req.req.response_live_read = true;
@@ -42661,9 +42662,13 @@ test "api http plain public timeline counts and first ID pages use the cached pr
         fn query(ptr: *anyopaque, inner: std.mem.Allocator, _: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) anyerror!?query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqual(7, req.prepared_read_table_id);
-            try std.testing.expect(req.index_name == null and req.primary_text_index_name == null);
+            if (self.calls >= 3) {
+                try std.testing.expectEqualStrings(tables_api.default_full_text_index_name, req.index_name.?);
+                try std.testing.expectEqualStrings(tables_api.default_full_text_index_name, req.primary_text_index_name.?);
+                try std.testing.expectEqual(1, req.order_by.len);
+            } else try std.testing.expect(req.index_name == null and req.primary_text_index_name == null);
             try std.testing.expect(req.remote_snapshot == null and req.native_query_cut == null);
-            try std.testing.expectEqual(self.calls == 0, req.response_live_read);
+            try std.testing.expectEqual(self.calls == 0 or self.calls >= 3, req.response_live_read);
             try std.testing.expectEqual(self.calls == 1, req.count_only);
             if (self.calls == 2) try std.testing.expectEqual(0, req.limit);
             self.calls += 1;
@@ -42684,6 +42689,10 @@ test "api http plain public timeline counts and first ID pages use the cached pr
         ,
         \\{"query":{"match_all":{}},"limit":0}
         ,
+        \\{"full_text_search":{"match":"alpha","field":"body"},"order_by":[{"field":"_id"}],"limit":2}
+        ,
+        \\{"full_text_search":{"match":"alpha","field":"body"},"order_by":[{"field":"_score","desc":true}],"limit":2}
+        ,
     }) |body| {
         var result = try server.executePlainPublicTableQuery(alloc, reads, "docs", body, null, null, null, .{ .domain = .internal, .value = "test" }, null, null, &resolver);
         defer result.deinit(alloc);
@@ -42692,7 +42701,7 @@ test "api http plain public timeline counts and first ID pages use the cached pr
         \\{"query":{"match_all":{}},"order_by":[{"field":"_id"}],"search_after":["a"]}
     ;
     try std.testing.expectError(error.RetainedQuerySnapshotUnavailable, server.executePlainPublicTableQuery(alloc, reads, "docs", continuation, null, null, null, .{ .domain = .internal, .value = "test" }, null, null, &resolver));
-    try std.testing.expectEqual(3, probe.calls);
+    try std.testing.expectEqual(5, probe.calls);
 }
 
 test "api http authenticated hierarchy traversal keeps row and producer grants without a graph callback" {

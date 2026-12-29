@@ -7990,6 +7990,25 @@ pub fn validateInlineAuthority(a: std.mem.Allocator, req: db_mod.types.SearchReq
     if (user_filter.len != 0) a.free(user_filter);
 }
 
+/// One text owner can produce an exact ordered prefix from its pinned
+/// postings. Cursors belong to a retained cover, and composed rankings
+/// must impose their own order after fusion.
+pub fn statementOrderedText(req: db_mod.types.SearchRequest) bool {
+    return req.order_by.len != 0 and req.limit != 0 and !req.count_only and
+        req.search_after.len == 0 and req.search_before.len == 0 and
+        req.native_query_cut == null and req.remote_snapshot == null and req.read_mode != .snapshot and
+        req.aggregations_json.len == 0 and req.relation_aggregations_json.len == 0 and
+        (req.return_mode == .parent or req.return_mode == .member) and !req.hierarchy_grouped_matches and
+        req.hierarchy_group_level != .unit and req.hierarchy_children == null and
+        req.dense == null and req.dense_queries.len == 0 and req.sparse == null and req.sparse_queries.len == 0 and
+        req.graph_queries.len == 0 and req.graph_retrievers.len == 0 and req.graph_metric_queries.len == 0 and
+        req.graph_metric_rerank == null and req.full_text_queries.len <= 1 and
+        (@import("../storage/db/query/control_contract.zig").hasStatementText(req) or
+            (req.query == .match_all and req.index_name != null));
+}
+
+pub const statementSortNeedsSchema = @import("../storage/db/query/search_exec.zig").requestNeedsNativeSortValues;
+
 pub fn primaryMembershipPage(req: db_mod.types.SearchRequest) bool {
     return req.limit != 0 and !req.count_only and primaryStatementRows(req);
 }
