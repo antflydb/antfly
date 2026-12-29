@@ -820,7 +820,8 @@ test "quant kernel codegen CUDA dev matmul runtime region matches the checked-in
     const split = try splitCudaRuntimeDevMatmulRegion(contents);
     try std.testing.expectEqualStrings(expected, split.region);
     try quant_kernel_compiler.validateCudaRuntimeDevMatmulExternalHelpers(split.prefix);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, expected, "extern \"C\" __global__ void antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1("));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, expected, "extern \"C\" __global__ void antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1("));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, expected, "antfly_q4_0_"));
 }
 
 test "quant kernel codegen splits the Metal launch-shape region on marker lines" {

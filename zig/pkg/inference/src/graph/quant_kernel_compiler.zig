@@ -5323,21 +5323,26 @@ pub fn validateCudaRuntimeAttentionExternalHelpers(prefix: []const u8) !void {
     }
 }
 
+/// Runtime-wired dev CUDA candidates still rendered into the quant-owned
+/// region: the Q4_0 candidates (and the q8_1 row quantizer) are the lib/tile
+/// family quant_cuda.q4_0_q8_1_candidates.
+fn cudaDevRegionArtifact(artifact: GeneratedMatmulArtifact) bool {
+    if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact)) return false;
+    for (@import("antfly_tile").q4_0_projection_rows.candidates) |entry| {
+        if (std.mem.eql(u8, entry.kernel_id, artifact.kernel_id)) return false;
+    }
+    return true;
+}
+
 /// Renders runtime-wired CUDA matmul candidates that remain dev-only. These
 /// bodies live in their own bundle region after the shared Antfly Q4/Q8 helper
 /// definitions, so renderer output can reference those helpers directly.
 pub fn renderCudaRuntimeDevMatmulRegion(allocator: std.mem.Allocator) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "// Runtime-owned llama.cpp CUDA block_q8_1 support; generated, never hand-edited.\n");
-    const quantize_body = try cuda_renderer.renderGgmlQ8_1QuantizeRowsBodyAlloc(allocator);
-    defer allocator.free(quantize_body);
-    try out.append(allocator, '\n');
-    try out.appendSlice(allocator, quantize_body);
-    if (quantize_body.len == 0 or quantize_body[quantize_body.len - 1] != '\n') try out.append(allocator, '\n');
     var emitted: usize = 0;
     for (first_generated_matmul_artifacts) |artifact| {
-        if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact)) continue;
+        if (!cudaDevRegionArtifact(artifact)) continue;
         const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
         const plan_id = try cuda_renderer.planId(plan, allocator);
         defer allocator.free(plan_id);
@@ -5364,7 +5369,7 @@ pub fn renderCudaRuntimeDevMatmulRegion(allocator: std.mem.Allocator) ![]u8 {
 pub fn validateCudaRuntimeDevMatmulExternalHelpers(prefix: []const u8) !void {
     var checked_candidates: usize = 0;
     for (first_generated_matmul_artifacts) |artifact| {
-        if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact)) continue;
+        if (!cudaDevRegionArtifact(artifact)) continue;
         const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
         for (cuda_renderer.supportFor(plan.lowering).helpers) |helper| {
             var storage: [32768]u8 = undefined;
@@ -8115,6 +8120,27 @@ test "quant kernel compiler promoted CUDA artifacts are the lib/tile promoted Q4
     try std.testing.expectEqual(promoted.len, index);
 }
 
+test "quant kernel compiler runtime-wired Q4_0 CUDA candidates are the lib/tile candidates" {
+    const rows = @import("antfly_tile").q4_0_projection_rows;
+    var index: usize = 0;
+    for (first_generated_matmul_artifacts) |artifact| {
+        if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact) or cudaDevRegionArtifact(artifact)) continue;
+        try std.testing.expect(index < rows.candidates.len);
+        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
+        const plan_id = try cuda_renderer.planId(plan, std.testing.allocator);
+        defer std.testing.allocator.free(plan_id);
+        try std.testing.expectEqualStrings(rows.candidates[index].kernel_id, plan.kernel_id);
+        try std.testing.expectEqualStrings(rows.candidates[index].plan_id, plan_id);
+        const body = try cuda_renderer.renderBodyAlloc(std.testing.allocator, plan);
+        defer std.testing.allocator.free(body);
+        inline for (rows.candidates) |entry| if (std.mem.eql(u8, entry.kernel_id, plan.kernel_id)) {
+            try std.testing.expectEqualStrings(comptime rows.candidateSource(entry), body);
+        };
+        index += 1;
+    }
+    try std.testing.expectEqual(rows.candidates.len, index);
+}
+
 test "quant kernel compiler promoted CUDA renderer fragments stay in sync with the production bundle" {
     const bundle = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/ops/cuda/artifacts/inference_cuda_kernels.cu", std.testing.allocator, .limited(4 * 1024 * 1024));
     defer std.testing.allocator.free(bundle);
@@ -8243,7 +8269,7 @@ test "quant kernel compiler renders runtime-wired dev CUDA matmul candidates det
 
     var runtime_dev_count: usize = 0;
     for (first_generated_matmul_artifacts) |artifact| {
-        if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact)) continue;
+        if (!cudaDevRegionArtifact(artifact)) continue;
         runtime_dev_count += 1;
         const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
         const plan_id = try cuda_renderer.planId(plan, std.testing.allocator);
@@ -8259,8 +8285,9 @@ test "quant kernel compiler renders runtime-wired dev CUDA matmul candidates det
         defer std.testing.allocator.free(declaration);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, declaration));
     }
-    try std.testing.expectEqual(@as(usize, 15), runtime_dev_count);
-    try std.testing.expect(!std.mem.containsAtLeast(u8, first, 1, first_general_cuda_q4_0_mmv_kernel_id));
+    // The other 13 runtime-wired candidates are lib/tile quant_cuda.q4_0_q8_1_candidates.
+    try std.testing.expectEqual(@as(usize, 2), runtime_dev_count);
+    try std.testing.expect(!std.mem.containsAtLeast(u8, first, 1, "antfly_q4_0_"));
 }
 
 test "quant kernel compiler CUDA attention candidate stays in sync with the runtime bundle" {

@@ -17997,7 +17997,7 @@ extern "C" __global__ void antfly_q4_0_down_q8_1_mmv_v1(ANTFLY_Q4_Q8_DOWN_PARAMS
 
 // tile-codegen:end quant_cuda.q4_0_projection_rows family
 
-// quant-kernel-codegen:begin generated CUDA runtime-wired dev matmul candidates (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.q4_0_q8_1_candidates family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Runtime-owned llama.cpp CUDA block_q8_1 support; generated, never hand-edited.
 
 extern "C" __global__ void antfly_quantize_f32_ggml_q8_1_rows_v1(
@@ -18341,7 +18341,9 @@ extern "C" __global__ void antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1(
     partial_values[global_tile] = best_value;
     partial_indices[global_tile] = best_index;
 }
+// tile-codegen:end quant_cuda.q4_0_q8_1_candidates family
 
+// quant-kernel-codegen:begin generated CUDA runtime-wired dev matmul candidates (do not edit; run: zig build quant-kernel-codegen -- --write)
 // Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
 // kernel_id=antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1 plan_id=cuda/q6_k/rows_1/argmax/mmv
 static __device__ __forceinline__ int antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_pack4(

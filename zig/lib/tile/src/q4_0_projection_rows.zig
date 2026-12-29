@@ -442,9 +442,354 @@ pub const promoted_region = blk: {
     break :blk out;
 };
 
+// ---------------------------------------------------------------------------
+// Runtime-wired opt-in candidates: the llama.cpp block_q8_1 row quantizer, the
+// q8_1 gated pair / down shells at fixed widths, the exact F32 FFN pair and
+// down projections (the hand-written F32 activation boundary and warp order)
+// and the one-row Q4_0 x q8_1 argmax stage.
+
+/// llama.cpp CUDA's block_q8_1 layout: half2(d, raw f32 input sum) followed
+/// by 32 signed values; one warp per block.
+pub const ggml_q8_1_quantize_rows_kernel_id = "antfly_quantize_f32_ggml_q8_1_rows_v1";
+pub const ggml_q8_1_quantize_rows =
+    \\extern "C" __global__ void antfly_quantize_f32_ggml_q8_1_rows_v1(
+    \\    unsigned char *dst_q8,
+    \\    const float *input,
+    \\    unsigned int rows,
+    \\    unsigned int dim
+    \\) {
+    \\    if (blockDim.x != 32u || rows == 0u || dim == 0u || (dim & 31u) != 0u) return;
+    \\    const unsigned int blocks_per_row = dim >> 5;
+    \\    const unsigned int block = blockIdx.x;
+    \\    const unsigned int row = block / blocks_per_row;
+    \\    const unsigned int value_block = block - row * blocks_per_row;
+    \\    if (row >= rows) return;
+    \\    const unsigned int lane = threadIdx.x;
+    \\    const float x = input[(size_t)row * dim + value_block * 32u + lane];
+    \\    const float amax = antfly_warp_reduce_max_f32(fabsf(x));
+    \\    const float sum = antfly_warp_reduce_sum_f32(x);
+    \\    const float d = amax > 0.0f ? amax / 127.0f : 0.0f;
+    \\    int q = d > 0.0f ? __float2int_rn(x / d) : 0;
+    \\    q = max(-127, min(127, q));
+    \\    unsigned char *bp = dst_q8 + (size_t)block * 36u;
+    \\    bp[4u + lane] = (unsigned char)(signed char)q;
+    \\    if (lane == 0u) {
+    \\        const unsigned short d_bits = __half_as_ushort(__float2half(d));
+    \\        const unsigned short sum_bits = __half_as_ushort(__float2half(sum));
+    \\        bp[0] = (unsigned char)(d_bits & 0xffu);
+    \\        bp[1] = (unsigned char)(d_bits >> 8);
+    \\        bp[2] = (unsigned char)(sum_bits & 0xffu);
+    \\        bp[3] = (unsigned char)(sum_bits >> 8);
+    \\    }
+    \\}
+;
+
+const exact_input_traversal = "\n    for (unsigned int i = tid; i < in_dim; i += blockDim.x) {\n        const float x = input[row * in_dim + i];\n        const unsigned int block = i / 32u;\n        const unsigned int value_lane = i - block * 32u;\n        const unsigned int q_offset = 2u + (value_lane & 15u);\n        const unsigned int high_nibble = value_lane >> 4u;\n        #pragma unroll\n        for (unsigned int c = 0u; c < 4u; ++c) {\n            const unsigned int col = col_tile + c;\n            if (col < out_dim) {";
+
+pub const ExactFfn = enum { pair, down };
+
+pub fn exactParams(comptime ffn: ExactFfn) []const u8 {
+    return switch (ffn) {
+        .pair =>
+        \\    float* dst,
+        \\    const float* input,
+        \\    const unsigned char* weight_gate,
+        \\    const unsigned char* weight_up,
+        \\    unsigned int rows,
+        \\    unsigned int in_dim,
+        \\    unsigned int out_dim,
+        \\    unsigned int activation
+        ,
+        .down =>
+        \\    float* dst,
+        \\    const float* input,
+        \\    const unsigned char* weight,
+        \\    unsigned int rows,
+        \\    unsigned int in_dim,
+        \\    unsigned int out_dim
+        ,
+    };
+}
+
+fn exactArgs(comptime ffn: ExactFfn) []const u8 {
+    return switch (ffn) {
+        .pair => "dst, input, weight_gate, weight_up, rows, in_dim, out_dim, activation",
+        .down => "dst, input, weight, rows, in_dim, out_dim",
+    };
+}
+
+/// The parameter list and body after `void <name>(\n`. `in_dim` and `out_dim`
+/// are the admitted widths as CUDA expressions (`6144u`, or a template
+/// parameter in the shared body).
+pub fn exactTail(comptime ffn: ExactFfn, comptime in_dim: []const u8, comptime out_dim: []const u8, comptime threads: u16, comptime warps: u8) []const u8 {
+    const fmt = @import("std").fmt.comptimePrint;
+    return switch (ffn) {
+        .pair => exactParams(.pair) ++ "\n" ++
+            \\) {
+            \\    const unsigned int cols = 4u;
+            \\    const unsigned int tiles = (out_dim + cols - 1u) / cols;
+            \\    const unsigned int row = blockIdx.x / tiles;
+            \\    const unsigned int col_tile = (blockIdx.x - row * tiles) * cols;
+            \\    const unsigned int tid = threadIdx.x;
+            \\    const unsigned int lane = tid & 31u;
+            \\    const unsigned int warp = tid >> 5u;
+            \\    const unsigned int row_blocks = in_dim / 32u;
+        ++ fmt("\n    if (rows != 1u || in_dim != {s} || out_dim != {s} || blockDim.x != {d}u || row >= rows) return;\n\n", .{ in_dim, out_dim, threads }) ++
+            fmt("    __shared__ float gate_partial[4][{d}];\n    __shared__ float up_partial[4][{d}];\n", .{ warps, warps }) ++
+            \\    float gate_acc[4];
+            \\    float up_acc[4];
+            \\    #pragma unroll
+            \\    for (unsigned int c = 0u; c < 4u; ++c) {
+            \\        gate_acc[c] = 0.0f;
+            \\        up_acc[c] = 0.0f;
+            \\    }
+        ++ "\n" ++ exact_input_traversal ++ "\n" ++
+            \\                const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
+            \\                const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
+            \\                gate_acc[c] += x * antfly_q4_0_value_nibble(gate_bp, q_offset, high_nibble);
+            \\                up_acc[c] += x * antfly_q4_0_value_nibble(up_bp, q_offset, high_nibble);
+            \\            }
+            \\        }
+            \\    }
+            \\
+            \\    #pragma unroll
+            \\    for (unsigned int c = 0u; c < 4u; ++c) {
+            \\        const float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
+            \\        const float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
+            \\        if (lane == 0u && warp < 4u) {
+            \\            gate_partial[c][warp] = gate_sum;
+            \\            up_partial[c][warp] = up_sum;
+            \\        }
+            \\    }
+            \\    __syncthreads();
+            \\    if (tid == 0u) {
+            \\        #pragma unroll
+            \\        for (unsigned int c = 0u; c < 4u; ++c) {
+            \\            const unsigned int col = col_tile + c;
+            \\            if (col < out_dim) {
+            \\                float gate_y = 0.0f;
+            \\                float up_y = 0.0f;
+            \\                #pragma unroll
+            \\                for (unsigned int w = 0u; w < 4u; ++w) {
+            \\                    gate_y += gate_partial[c][w];
+            \\                    up_y += up_partial[c][w];
+            \\                }
+            \\                dst[row * out_dim + col] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
+            \\            }
+            \\        }
+            \\    }
+            \\}
+        ,
+        .down => exactParams(.down) ++ "\n" ++
+            \\) {
+            \\    const unsigned int cols = 4u;
+            \\    const unsigned int col_tile = blockIdx.x * cols;
+            \\    const unsigned int row = 0u;
+            \\    const unsigned int tid = threadIdx.x;
+            \\    const unsigned int lane = tid & 31u;
+            \\    const unsigned int warp = tid >> 5u;
+            \\    const unsigned int row_blocks = in_dim / 32u;
+        ++ fmt("\n    if (rows != 1u || in_dim != {s} || out_dim != {s} || blockDim.x != {d}u) return;\n\n", .{ in_dim, out_dim, threads }) ++
+            fmt("    __shared__ float warp_partial[4][{d}];\n", .{warps}) ++
+            \\    float acc[4];
+            \\    #pragma unroll
+            \\    for (unsigned int c = 0u; c < 4u; ++c) acc[c] = 0.0f;
+        ++ "\n" ++ exact_input_traversal ++ "\n" ++
+            \\                const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
+            \\                acc[c] += x * antfly_q4_0_value_nibble(bp, q_offset, high_nibble);
+            \\            }
+            \\        }
+            \\    }
+            \\
+            \\    #pragma unroll
+            \\    for (unsigned int c = 0u; c < 4u; ++c) {
+            \\        const float sum = antfly_device_warp_reduce_sum(acc[c]);
+            \\        if (lane == 0u && warp < 8u) warp_partial[c][warp] = sum;
+            \\    }
+            \\    __syncthreads();
+            \\    if (tid == 0u) {
+            \\        #pragma unroll
+            \\        for (unsigned int c = 0u; c < 4u; ++c) {
+            \\            const unsigned int col = col_tile + c;
+            \\            if (col < out_dim) {
+            \\                float y = 0.0f;
+            \\                #pragma unroll
+            \\                for (unsigned int w = 0u; w < 8u; ++w) y += warp_partial[c][w];
+            \\                dst[row * out_dim + col] = y;
+            \\            }
+            \\        }
+            \\    }
+            \\}
+        ,
+    };
+}
+
+/// The one-row Q4_0 x q8_1 argmax stage at K = 1536 over 262,144 columns:
+/// eight columns a block, three warps, warp sums then a serial argmax with
+/// suppressed tokens (lowest index on ties). Everything after `void <name>(\n`.
+pub const argmax_rows_stage1_kernel_id = "antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1";
+pub const argmax_rows_stage1_tail =
+    \\    float* partial_values,
+    \\    unsigned int* partial_indices,
+    \\    const unsigned char* q8_input,
+    \\    const unsigned char* weight,
+    \\    const int* suppress_token_ids,
+    \\    unsigned int rows,
+    \\    unsigned int in_dim,
+    \\    unsigned int out_dim,
+    \\    unsigned int suppress_count
+    \\) {
+    \\    const unsigned int cols = 8u;
+    \\    const unsigned int row_blocks = 48u;
+    \\    if (rows != 1u || in_dim != 1536u || out_dim != 262144u || blockDim.x != 96u) return;
+    \\
+    \\    const unsigned int global_tile = blockIdx.x;
+    \\    const unsigned int col_tile = global_tile * cols;
+    \\    const unsigned int tid = threadIdx.x;
+    \\    const unsigned int lane = tid & 31u;
+    \\    const unsigned int warp = tid >> 5u;
+    \\    __shared__ float warp_partial[8][3];
+    \\    float acc[8];
+    \\#pragma unroll
+    \\    for (unsigned int c = 0u; c < cols; ++c) acc[c] = 0.0f;
+    \\
+    \\    const unsigned int iqs = (tid & 1u) * 2u;
+    \\    const unsigned int block = tid >> 1u;
+    \\    if (block < row_blocks) {
+    \\        const unsigned char* q8_bp = q8_input + block * 36u;
+    \\        const float q8_d = antfly_half_bits_to_float(((const unsigned short*)q8_bp)[0]);
+    \\        const signed char* q8_values = (const signed char*)(q8_bp + 4u);
+    \\        const unsigned int q8_base0 = iqs * 4u;
+    \\        const unsigned int q8_base1 = q8_base0 + 4u;
+    \\        const int q8_low0 = *(const int*)(q8_values + q8_base0);
+    \\        const int q8_high0 = *(const int*)(q8_values + q8_base0 + 16u);
+    \\        const int q8_low1 = *(const int*)(q8_values + q8_base1);
+    \\        const int q8_high1 = *(const int*)(q8_values + q8_base1 + 16u);
+    \\#pragma unroll
+    \\        for (unsigned int c = 0u; c < cols; ++c) {
+    \\            const unsigned int col = col_tile + c;
+    \\            const unsigned char* bp = weight + ((size_t)col * row_blocks + block) * 18u;
+    \\            acc[c] = antfly_q4_0_q8_dot16(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+    \\        }
+    \\    }
+    \\
+    \\#pragma unroll
+    \\    for (unsigned int c = 0u; c < cols; ++c) {
+    \\        const float sum = antfly_warp_reduce_sum_f32(acc[c]);
+    \\        if (lane == 0u) warp_partial[c][warp] = sum;
+    \\    }
+    \\    __syncthreads();
+    \\    if (tid != 0u) return;
+    \\
+    \\    float best_value = -3.402823466e+38f;
+    \\    unsigned int best_index = 0xffffffffu;
+    \\#pragma unroll
+    \\    for (unsigned int c = 0u; c < cols; ++c) {
+    \\        const unsigned int col = col_tile + c;
+    \\        float value = 0.0f;
+    \\#pragma unroll
+    \\        for (unsigned int w = 0u; w < 3u; ++w) value += warp_partial[c][w];
+    \\        bool suppressed = false;
+    \\        for (unsigned int j = 0u; j < suppress_count; ++j) {
+    \\            const int token_id = suppress_token_ids[j];
+    \\            if (token_id >= 0 && (unsigned int)token_id == col) {
+    \\                suppressed = true;
+    \\                break;
+    \\            }
+    \\        }
+    \\        if (!suppressed && (value > best_value || (value == best_value && col < best_index))) {
+    \\            best_value = value;
+    \\            best_index = col;
+    \\        }
+    \\    }
+    \\    partial_values[global_tile] = best_value;
+    \\    partial_indices[global_tile] = best_index;
+    \\}
+;
+
+pub const CandidateKernel = union(enum) {
+    shell: Kernel,
+    /// Width-specialized exact FFN; `shared` names the body the widths share.
+    exact: struct { ffn: ExactFfn, in_dim: u32, out_dim: u32, threads: u16, warps: u8, shared: []const u8, first: bool },
+    argmax,
+};
+pub const Candidate = struct { kernel_id: []const u8, plan_id: []const u8, kernel: CandidateKernel };
+
+const pair_plan = "cuda/q4_0/rows_1/pair_activation/mmv";
+const down_plan = "cuda/q4_0/rows_1/gated_down/mmv";
+const exact_pair_shared = "antfly_q4_0_pair_activation_f32_e2b_exact_v1_impl";
+const exact_down_shared = "antfly_q4_0_down_f32_e2b_exact_v1_impl";
+/// The runtime-wired opt-in Q4_0 candidates, in bundle order. The quant
+/// compiler's runtime-wired dev CUDA Q4_0 artifacts must name exactly these.
+pub const candidates = [_]Candidate{
+    .{ .kernel_id = "antfly_q4_0_pair_activation_q8_1_e2b_6144_mmv_v1", .plan_id = pair_plan, .kernel = .{ .shell = .{ .pair = .{ .warps = 3, .decode = .legacy } } } },
+    .{ .kernel_id = "antfly_q4_0_pair_activation_q8_1_e2b_12288_mmv_v1", .plan_id = pair_plan, .kernel = .{ .shell = .{ .pair = .{ .warps = 3, .decode = .legacy } } } },
+    .{ .kernel_id = "antfly_q4_0_down_q8_1_e2b_6144_mmv_v1", .plan_id = down_plan, .kernel = .{ .shell = .{ .down = .{ .threads = 128, .columns = 4, .decode = .legacy } } } },
+    .{ .kernel_id = "antfly_q4_0_down_q8_1_e2b_12288_mmv_v1", .plan_id = down_plan, .kernel = .{ .shell = .{ .down = .{ .threads = 256, .columns = 4, .decode = .legacy } } } },
+    .{ .kernel_id = "antfly_q4_0_pair_activation_ggml_q8_1_e2b_6144_mmv_v1", .plan_id = pair_plan, .kernel = .{ .shell = .{ .pair = .{ .warps = 3, .decode = .ggml } } } },
+    .{ .kernel_id = "antfly_q4_0_pair_activation_ggml_q8_1_e2b_12288_mmv_v1", .plan_id = pair_plan, .kernel = .{ .shell = .{ .pair = .{ .warps = 3, .decode = .ggml } } } },
+    .{ .kernel_id = "antfly_q4_0_down_ggml_q8_1_e2b_6144_mmv_v1", .plan_id = down_plan, .kernel = .{ .shell = .{ .down = .{ .threads = 128, .columns = 1, .decode = .ggml } } } },
+    .{ .kernel_id = "antfly_q4_0_down_ggml_q8_1_e2b_12288_mmv_v1", .plan_id = down_plan, .kernel = .{ .shell = .{ .down = .{ .threads = 128, .columns = 1, .decode = .ggml } } } },
+    .{ .kernel_id = "antfly_q4_0_pair_activation_f32_e2b_6144_exact_v1", .plan_id = pair_plan, .kernel = .{ .exact = .{ .ffn = .pair, .in_dim = 1536, .out_dim = 6144, .threads = 128, .warps = 4, .shared = exact_pair_shared, .first = true } } },
+    .{ .kernel_id = "antfly_q4_0_pair_activation_f32_e2b_12288_exact_v1", .plan_id = pair_plan, .kernel = .{ .exact = .{ .ffn = .pair, .in_dim = 1536, .out_dim = 12288, .threads = 128, .warps = 4, .shared = exact_pair_shared, .first = false } } },
+    .{ .kernel_id = "antfly_q4_0_down_f32_e2b_6144_exact_v1", .plan_id = down_plan, .kernel = .{ .exact = .{ .ffn = .down, .in_dim = 6144, .out_dim = 1536, .threads = 256, .warps = 8, .shared = exact_down_shared, .first = true } } },
+    .{ .kernel_id = "antfly_q4_0_down_f32_e2b_12288_exact_v1", .plan_id = down_plan, .kernel = .{ .exact = .{ .ffn = .down, .in_dim = 12288, .out_dim = 1536, .threads = 256, .warps = 8, .shared = exact_down_shared, .first = false } } },
+    .{ .kernel_id = argmax_rows_stage1_kernel_id, .plan_id = "cuda/q4_0/rows_1/argmax/mmv", .kernel = .argmax },
+};
+
+/// The standalone (one kernel) source of a candidate.
+pub fn candidateSource(comptime entry: Candidate) []const u8 {
+    const fmt = @import("std").fmt.comptimePrint;
+    const head = "extern \"C\" __global__ void " ++ entry.kernel_id ++ "(\n";
+    return switch (entry.kernel) {
+        .shell => |kernel| kernelSource(entry.kernel_id, kernel, "unsigned char"),
+        .exact => |e| head ++ exactTail(e.ffn, fmt("{d}u", .{e.in_dim}), fmt("{d}u", .{e.out_dim}), e.threads, e.warps),
+        .argmax => head ++ argmax_rows_stage1_tail,
+    };
+}
+
+/// The runtime bundle region of the candidates: the q8_1 row quantizer, then
+/// each candidate; the exact widths share one templated body (the width that
+/// differs becomes `N0`) behind per-width wrappers.
+pub const candidate_region = blk: {
+    @setEvalBranchQuota(1_000_000);
+    const fmt = @import("std").fmt;
+    var out: []const u8 = "// Runtime-owned llama.cpp CUDA block_q8_1 support; generated, never hand-edited.\n\n" ++ ggml_q8_1_quantize_rows ++ "\n";
+    for (candidates, 0..) |entry, index| {
+        if (index != 0) out = out ++ "\n";
+        out = out ++ "// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.\n// kernel_id=" ++
+            entry.kernel_id ++ " plan_id=" ++ entry.plan_id ++ "\n";
+        switch (entry.kernel) {
+            .exact => |e| {
+                const varies_in = e.ffn == .down;
+                const width = if (varies_in) e.in_dim else e.out_dim;
+                if (e.first) {
+                    out = out ++ "// cuda-kernel-fold: shared body, instantiated by the wrappers below\ntemplate <unsigned int N0>\n__device__ __forceinline__ void " ++
+                        e.shared ++ "(\n" ++ exactTail(
+                        e.ffn,
+                        if (varies_in) "N0" else fmt.comptimePrint("{d}u", .{e.in_dim}),
+                        if (varies_in) fmt.comptimePrint("{d}u", .{e.out_dim}) else "N0",
+                        e.threads,
+                        e.warps,
+                    ) ++ "\n";
+                }
+                out = out ++ "extern \"C\" __global__ void " ++ entry.kernel_id ++ "(\n" ++ exactParams(e.ffn) ++
+                    fmt.comptimePrint("\n) {{ {s}<{d}u>({s}); }}\n", .{ e.shared, width, exactArgs(e.ffn) });
+            },
+            else => {
+                const source = candidateSource(entry);
+                out = out ++ source ++ (if (source[source.len - 1] == '\n') "" else "\n");
+            },
+        }
+    }
+    break :blk out;
+};
+
 test "promoted Q4_0 projection region names each kernel once" {
     const std = @import("std");
     try std.testing.expectEqual(@as(usize, promoted.len), std.mem.count(u8, promoted_region, "extern \"C\" __global__ void"));
     try std.testing.expect(std.mem.indexOf(u8, promoted_region, "uint8_t") == null);
     try std.testing.expect(std.mem.indexOf(u8, comptime projectionTail(.pair, "uint8_t"), "const uint8_t *weight = w == 0") != null);
+    try std.testing.expectEqual(@as(usize, candidates.len + 1), std.mem.count(u8, candidate_region, "extern \"C\" __global__ void"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, candidate_region, "template <unsigned int N0>"));
 }
