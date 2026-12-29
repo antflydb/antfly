@@ -7143,7 +7143,9 @@ pub const MetadataAdminVoprSource = struct {
     pub fn iface(self: *@This()) metadata_http_server.AdminSource {
         return .{
             .ptr = self,
-            .vtable = &.{
+            // statementGrant builds function pointers. Keep the table in
+            // static storage for the entire listener lifetime.
+            .vtable = &comptime metadata_http_server.AdminSource.VTable{
                 .system_catalog = systemCatalog,
                 .ensure_store_root_readiness = decoderReadiness,
                 .ensure_store_root_signing_readiness = decoderReadiness,
@@ -15963,7 +15965,7 @@ const PublicDocumentScenario = struct {
         var active: usize = 0;
         for (&self.fixture.data_servers, 0..) |*server, i| {
             const raft = server.data_raft orelse return null;
-            const host = &raft.host.http_host.host;
+            const host = raft.host.http_host.host;
             if (host.status(group) == .absent) continue;
             const status = host.raftStatus(group) orelse return null;
             if (host.status(group) != .active or status.conf_state.voters.len != replicas or
