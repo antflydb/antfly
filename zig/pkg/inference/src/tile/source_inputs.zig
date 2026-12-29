@@ -24,6 +24,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/bf16_rows_projection.zig",
     "../../lib/tile/src/block_decoder_bf16.zig",
     "../../lib/tile/src/block_scaled.zig",
+    "../../lib/tile/src/block_scaled_weight_decode.zig",
     "../../lib/tile/src/boundary_operators.zig",
     "../../lib/tile/src/causal_conv.zig",
     "../../lib/tile/src/cluster_screened_argmax.zig",
