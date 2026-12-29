@@ -73,20 +73,8 @@ class PairBenchmarkAccountingTest(unittest.TestCase):
                     "lm_head_argmax_q4_0_q8_1_fallbacks": int(os.environ.get("FAKE_LM_FALLBACKS", "0")),
                     "lm_head_argmax_generated_q6_k_q8_1_hits": int(os.environ.get("FAKE_GENERATED_Q6_LM_HITS", "0")),
                     "lm_head_argmax_generated_q6_k_q8_1_fallbacks": int(os.environ.get("FAKE_GENERATED_Q6_LM_FALLBACKS", "0")),
-                    "q4_0_generated_mmv_hits": 11,
-                    "q4_0_generated_mmv_fallbacks": 0,
-                    "q4_0_generated_mm_hits": 12,
-                    "q4_0_generated_mm_fallbacks": 0,
-                    "q4_0_generated_pair_hits": 13,
-                    "q4_0_generated_pair_fallbacks": 0,
-                    "q4_0_generated_pair_q8_hits": 14,
-                    "q4_0_generated_pair_q8_fallbacks": 0,
-                    "q4_0_generated_down_q8_hits": 15,
-                    "q4_0_generated_down_q8_fallbacks": 0,
-                    "q4_0_generated_e2b_pair_q8_hits": 1,
-                    "q4_0_generated_e2b_down_q8_hits": 1,
-                    "q4_0_generated_e2b_pair_q8_fallbacks": 0,
-                    "q4_0_generated_e2b_down_q8_fallbacks": 0,
+                    "q4_0_q8_1_prefill_pair_rows8_c2_hits": 11,
+                    "q4_0_q8_1_prefill_pair_rows16_c1_hits": 12,
                 },
             }
             json_path.write_text(json.dumps(payload))
@@ -176,21 +164,44 @@ class PairBenchmarkAccountingTest(unittest.TestCase):
         self.assertEqual([3], summary["actual_token_counts"]["llama_eval_runs"])
         self.assertEqual(3, summary["rows"][0]["antfly_generated_tokens"])
         self.assertTrue(summary["ok_lm_head_argmax"])
+        self.assertEqual(11, summary["rows"][0]["antfly_q8_1_prefill_pair_rows8_c2"])
+        self.assertEqual(12, summary["rows"][0]["antfly_q8_1_prefill_pair_rows16_c1"])
+        # The positional argv handed to the embedded summarizer must stay
+        # aligned: each comparison field reflects its own shell value.
+        comparison = summary["comparison"]
+        self.assertEqual("1", comparison["antfly_q4_0_linear_q8_1_rows8_c4"])
+        self.assertEqual("1", comparison["antfly_cuda_gemma_prefill_prewarm"])
+        self.assertEqual("1", comparison["antfly_cuda_prefill_first_token"])
         self.assertEqual(
-            "0", summary["comparison"]["antfly_generated_q4_0_e2b_ffn_exact"]
+            "2048", comparison["antfly_cuda_prefill_first_token_coalesce_tokens"]
         )
-        self.assertEqual(0, summary["rows"][0]["antfly_generated_e2b_exact_pair"])
-        self.assertEqual(11, summary["rows"][0]["antfly_generated_q4_0_mmv"])
-        self.assertEqual(12, summary["rows"][0]["antfly_generated_q4_0_mm"])
-        self.assertEqual(13, summary["rows"][0]["antfly_generated_q4_0_pair"])
-        self.assertEqual(14, summary["rows"][0]["antfly_generated_q4_0_pair_q8"])
-        self.assertEqual(15, summary["rows"][0]["antfly_generated_q4_0_down_q8"])
+        self.assertEqual("0", comparison["antfly_cuda_profile_prefill_ops"])
+        self.assertEqual("0", comparison["antfly_rms_norm_bf16_mirror"])
+        self.assertEqual("0", comparison["antfly_generated_attention_decode"])
+        self.assertEqual("1", comparison["antfly_q4_0_q8_1_lm_head_argmax"])
+        self.assertEqual("0", comparison["antfly_generated_q6_k_q8_1_lm_head_argmax"])
+        for removed in (
+            "antfly_q4_0_pair_activation_q8_1_rows8_c2",
+            "antfly_q4_0_pair_activation_q8_1_rows16_c1",
+        ):
+            self.assertNotIn(removed, comparison)
+        self.assertFalse(
+            any(key.startswith("antfly_generated_q4_0") for key in comparison)
+        )
+        self.assertNotIn("ok_qat_prefill_rows16_c1", summary)
+        self.assertFalse(any(key.startswith("ok_generated_e2b") for key in summary))
 
         header, row = (output_dir / "paired_summary.tsv").read_text().splitlines()
         fields = header.split("\t")
         self.assertEqual(len(fields), len(row.split("\t")))
         self.assertIn("antfly_generated_tokens", fields)
-        self.assertIn("antfly_generated_q4_0_mmv", fields)
+        self.assertIn("antfly_q8_1_prefill_pair_rows16_c1", fields)
+        self.assertFalse(
+            any(
+                field.startswith(("antfly_generated_q4_0", "antfly_generated_e2b"))
+                for field in fields
+            )
+        )
 
     def test_measurement_pairs_use_balanced_ab_ba_order(self) -> None:
         order_log = self.root / "order.log"
