@@ -4471,7 +4471,7 @@ def sample_parked_worker(server):
     os.getenv("ANTFLY_TEST_PARK_ORDERED_COMMIT") != "1"
     and os.getenv("ANTFLY_TEST_PARK_ORDERED_ROWS") != "1"
     and os.getenv("ANTFLY_TEST_PARK_ORDERED_PROJECTION") != "1",
-    reason="requires a local fresh timeline build with -Dstatement-test-faults=true",
+    reason="requires a local Raft server built with -Dstatement-terminal-trace=true -Dstatement-test-faults=true",
 )
 def test_ordered_storage_managed_isolation(stateful_api):
     """A sleeping storage worker must not stall unrelated table progress."""

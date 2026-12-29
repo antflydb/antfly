@@ -27704,7 +27704,7 @@ pub const DataServer = struct {
                 .cancellation = request.cancellation,
             }, installation, selected, verifier, signer);
             try installation.refresh(a, table, group);
-            return received;
+            return self.deliverSuccessorReceipt(&plan, received);
         }
         const before = raft_cut.?;
         const apply = raft_apply.?;
@@ -27747,7 +27747,19 @@ pub const DataServer = struct {
         if (!std.meta.eql(placement, try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
         try request.ensureActive();
         if (authority == .local and try authority.local.svc.statementLeaderTerm(request) != authority.local.term) return error.NotLeader;
-        return ack;
+        return self.deliverSuccessorReceipt(&plan, ack);
+    }
+
+    fn deliverSuccessorReceipt(self: *DataServer, plan: *const ActivationControl.Split.Prepared, receipt: ActivationControl.Split.Installed) !ActivationControl.Split.Installed {
+        if (comptime statement_test_faults) {
+            if (plan.kind == .merge and receipt.mounted.group == plan.destination) {
+                self.requireTestDelivery("ANTFLY_TEST_HOLD_MERGE_RECEIPT") catch |err| {
+                    if (err == error.ReadUnavailable) std.log.warn("ordered merge receipt held table={d} receiver={d} index={d}", .{ plan.prior.table, plan.destination, receipt.ack.index });
+                    return err;
+                };
+            }
+        }
+        return receipt;
     }
 
     fn applyStatementBarrier(self: *DataServer, a: std.mem.Allocator, group: u64, before: antfly.raft.ReadSafetyBarrier.FrozenProof, apply: *RaftTableApplyStateMachine, challenge: [32]u8, permit: SplitPermit, deadline: u64) !void {

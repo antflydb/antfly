@@ -31,7 +31,7 @@ for key in "${!ANTFLY_EXPERIMENT_@}" "${!ANTFLY_BENCH_@}" "${!ANTFLY_STATEMENT_@
     unset "$key"
 done
 unset ANTFLY_E2E_DATA_CONTROL_TICK_MS
-unset ANTFLY_TEST_HOLD_MERGE_PAGE ANTFLY_TEST_INELIGIBLE_MERGE_PAGE
+unset ANTFLY_TEST_HOLD_MERGE_PAGE ANTFLY_TEST_INELIGIBLE_MERGE_PAGE ANTFLY_TEST_HOLD_MERGE_RECEIPT
 unset ANTFLY_TEST_DISABLE_DECISION_HANDOFF ANTFLY_TEST_LOSE_RETIREMENT_HINT \
     ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY ANTFLY_TEST_HOLD_COORDINATOR_SEAL \
     ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_CONTROL ANTFLY_TEST_PARK_ORDERED_ROWS ANTFLY_TEST_PARK_ORDERED_PROJECTION \
@@ -824,6 +824,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
     ANTFLY_E2E_QUEPAXA=1 run_case test_statement_merge_survives_cold_quorums merge-cold test_statement_merge 4
     ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_HOLD_MERGE_PAGE=1 run_case test_statement_merge_resumes_after_metadata_owner_loss merge-interrupted test_statement_merge 4
     ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_INELIGIBLE_MERGE_PAGE=1 run_case test_statement_merge_rolls_back_ineligible_page merge-rollback test_statement_merge 2
+    ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_HOLD_MERGE_RECEIPT=1 run_case test_statement_merge_recovers_split_receiver_before_publication merge-receipt test_statement_merge 2
     run_case 'test_single_range_hourly_activation[raft]' single-raft test_mounted_statement
     ANTFLY_E2E_QUEPAXA=1 run_case 'test_single_range_hourly_activation[quepaxa]' single-quepaxa test_mounted_statement
     run_case test_raft_hourly_activation raft-voters test_mounted_statement

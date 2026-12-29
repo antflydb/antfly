@@ -354,18 +354,116 @@ def test_distributed_sorted_first_page_uses_typed_statement_window(
         "limit": 2,
         "profile": True,
     }
+
+    def rows(result):
+        return [
+            (hit["_id"], hit["_sort"], hit["_source"]) for hit in result["hits"]["hits"]
+        ]
+
+    original = [
+        ("b", [2, "b"], {"text": "beta Lovelace"}),
+        ("Ö", [2, "Ö"], {"text": "omega Lovelace"}),
+        ("a", [10, "a"], {"text": "alpha Lovelace"}),
+        ("愛", [20, "愛"], {"text": "delta Lovelace"}),
+    ]
     for predicate in ({"query": {"match_all": {}}}, QUERY):
         page = _query(api, table, {**predicate, **window})
         statement_read_time(page, 2, "published")
         assert page["live_read"] and not page.get("remote_snapshot")
-        hits = page["hits"]["hits"]
-        assert [hit["_sort"] for hit in hits] == [[2, "Ö"], [10, "a"]]
-        assert [hit["_source"] for hit in hits] == [
-            {"text": "omega Lovelace"},
-            {"text": "alpha Lovelace"},
-        ]
+        assert rows(page) == original[1:3]
 
     by_id = {"query": {"doc_id": {"ids": ["a", "b", "missing"]}}}
     page = _query(api, table, {**window, **by_id, "offset": 0})
     statement_read_time(page, 2, "published")
-    assert [hit["_sort"] for hit in page["hits"]["hits"]] == [[2, "b"], [10, "a"]]
+    assert rows(page) == [original[0], original[2]]
+
+    # Split the tie across shards. A default first page must work even when
+    # the shared object store cannot publish a new retained snapshot.
+    first_page = {**QUERY, **window, "offset": 0, "limit": 1}
+    artifacts = cluster.document_artifacts
+    artifacts.reject_artifact_uploads.set()
+    try:
+        live = _query(api, table, first_page)
+    finally:
+        artifacts.reject_artifact_uploads.clear()
+    statement_read_time(live, 2, "published")
+    assert live["live_read"] and not live.get("remote_snapshot")
+    assert rows(live) == original[:1]
+
+    first = _query(api, table, first_page, retain=True)
+    token = first["remote_snapshot"]
+    assert token.startswith("native2:") and not first.get("live_read")
+    assert rows(first) == original[:1]
+    cursor = first["hits"]["hits"][0]["_sort"]
+
+    # Move both tied rows, delete the next one and add a new match between
+    # the old boundaries. Verify the other coordinator sees the new data.
+    with requests.Session() as session:
+        _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={
+                "Ö": {"text": "replacement Lovelace", "rank": 1},
+                "b": {"text": "moved Lovelace", "rank": 4},
+                "c": {"text": "new Lovelace", "rank": 3},
+            },
+            deletes=("a",),
+            sync_level="full_index",
+        )
+    peer = cluster.data_api_urls[1]
+    updated = [
+        ("Ö", [1, "Ö"], {"text": "replacement Lovelace"}),
+        ("c", [3, "c"], {"text": "new Lovelace"}),
+        ("b", [4, "b"], {"text": "moved Lovelace"}),
+        original[-1],
+    ]
+    deadline = time.monotonic() + 30
+    while True:
+        fresh = _query(peer, table, {**first_page, "limit": 4})
+        statement_read_time(fresh, 2, "published")
+        assert fresh["live_read"] and not fresh.get("remote_snapshot")
+        if rows(fresh) == updated:
+            break
+        assert rows(fresh) == original
+        assert time.monotonic() < deadline, "Committed batch never became visible"
+        time.sleep(0.05)
+
+    pinned = {
+        **first_page,
+        "remote_snapshot": token,
+        "consistency": {"mode": "snapshot"},
+    }
+
+    # Hide only this descriptor in the fixture. A missing snapshot must
+    # fail closed even though the coordinator has a valid live page.
+    digest = token.split(":", 3)[2]
+    with artifacts.lock:
+        (key,) = [k for k in artifacts.objects if k.endswith(f"/{digest}")]
+        descriptor = artifacts.objects.pop(key)
+    try:
+        lost = requests.post(
+            f"{peer}/tables/{table}/query",
+            json={**pinned, "search_after": cursor, "limit": 2},
+            timeout=30,
+        )
+        assert lost.status_code == 409, lost.text
+        assert lost.json()["error"] == "retained_query_snapshot_unavailable"
+    finally:
+        with artifacts.lock:
+            artifacts.objects[key] = descriptor
+
+    def replay(**window_options):
+        result = _query(peer, table, {**pinned, **window_options})
+        assert result["remote_snapshot"] == token and not result.get("live_read")
+        assert result["hits"]["total"]["value"] == len(original)
+        return result
+
+    middle = replay(search_after=cursor, limit=2)
+    assert rows(middle) == original[1:3]
+    hits = middle["hits"]["hits"]
+    assert rows(replay(search_before=hits[0]["_sort"])) == original[:1]
+    tail = replay(search_after=hits[-1]["_sort"], limit=2)
+    assert rows(tail) == original[3:]
+    assert rows(replay(search_after=tail["hits"]["hits"][0]["_sort"])) == []
+    assert rows(replay(limit=4)) == original

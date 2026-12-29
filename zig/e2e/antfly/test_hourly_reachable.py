@@ -67,7 +67,7 @@ def membership(start, direction, kind):
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the opt-in hourly timeline qualification binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 def test_hourly_ranked_reachable_replacements(replicated_cluster):
     cluster = replicated_cluster

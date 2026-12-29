@@ -62,7 +62,7 @@ def sellers(version):
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the hourly timeline qualification binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("same_table", [True, False], ids=["self", "distinct"])
 def test_hourly_pinned_ranked_join(replicated_cluster, same_table):
@@ -71,7 +71,7 @@ def test_hourly_pinned_ranked_join(replicated_cluster, same_table):
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the hourly timeline qualification binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["join_delivery"], indirect=True)
 def test_revoke_during_remote_join(owner_link_fault, request):
@@ -81,7 +81,7 @@ def test_revoke_during_remote_join(owner_link_fault, request):
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the hourly timeline qualification binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["join_delivery"], indirect=True)
 def test_displaced_join_admission(owner_link_fault, request):

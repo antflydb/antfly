@@ -100,7 +100,7 @@ def split_cluster(request):
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the opt-in timeline qualification binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("seed", ["distributed", "individual"])
 def test_hourly_activated_raft_split(split_cluster, seed):
@@ -242,7 +242,7 @@ def interrupt_freeze(cluster, gate, groups):
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the opt-in timeline qualification binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["split_freeze"], indirect=True)
 def test_hourly_signed_split_rollback(rollback_cluster, owner_link_fault):
@@ -251,7 +251,7 @@ def test_hourly_signed_split_rollback(rollback_cluster, owner_link_fault):
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the opt-in timeline qualification binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["split_advance"], indirect=True)
 @pytest.mark.parametrize("replace_leader", [False, True], ids=["same", "election"])
@@ -304,7 +304,7 @@ def replace_before_seal(cluster, gate, original, cover):
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the opt-in timeline qualification binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["split_lost_successor"], indirect=True)
 def test_hourly_split_successor_reply_loss(rollback_cluster, owner_link_fault):
@@ -313,7 +313,7 @@ def test_hourly_split_successor_reply_loss(rollback_cluster, owner_link_fault):
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the opt-in timeline qualification binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["split_ack"], indirect=True)
 def test_hourly_split_completion_rediscovery(rollback_cluster, owner_link_fault):
@@ -660,7 +660,7 @@ def interrupt_decision(cluster, gate, original, cover, *, freeze=None):
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the opt-in timeline qualification binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["split_decision"], indirect=True)
 def test_hourly_split_metadata_decision_recovery(rollback_cluster, owner_link_fault):
@@ -669,7 +669,7 @@ def test_hourly_split_metadata_decision_recovery(rollback_cluster, owner_link_fa
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the opt-in timeline qualification binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["split_freeze_election"], indirect=True)
 def test_hourly_split_metadata_freeze_recovery(rollback_cluster, owner_link_fault):
@@ -687,7 +687,7 @@ def debt_cluster(owner_link_fault, monkeypatch, request):
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the opt-in timeline qualification binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
 def test_hourly_split_outstanding_commit(debt_cluster, owner_link_fault):

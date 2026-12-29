@@ -523,7 +523,7 @@ def test_seed_retirement_tracks_aborted_attempts(tmp_path):
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the opt-in timeline qualification binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
 def test_hourly_committed_participant_loss(
@@ -543,7 +543,7 @@ def test_hourly_committed_participant_loss(
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the fresh distributed timeline binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
 def test_hourly_remote_proposal(request, owner_link_fault, tmp_path, monkeypatch):
@@ -552,7 +552,7 @@ def test_hourly_remote_proposal(request, owner_link_fault, tmp_path, monkeypatch
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the fresh distributed timeline binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
 def test_hourly_lost_receipt_proposal(request, owner_link_fault, tmp_path, monkeypatch):
@@ -561,7 +561,7 @@ def test_hourly_lost_receipt_proposal(request, owner_link_fault, tmp_path, monke
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the fresh distributed timeline binary",
+    reason="requires the isolated Raft qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
 @pytest.mark.parametrize("transition", ["unchanged", "index_ddl"])
@@ -602,7 +602,7 @@ def terminal_events(monkeypatch, tmp_path, cut):
 @pytest.mark.skipif(
     os.getenv("ANTFLY_E2E_QUEPAXA") != "1"
     or not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the opt-in mounted timeline qualification binary",
+    reason="requires the isolated QuePaxa qualification cluster",
 )
 @pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
 @pytest.mark.parametrize(

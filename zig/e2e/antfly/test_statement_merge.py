@@ -98,8 +98,11 @@ def merge_page_faults(tmp_path, monkeypatch):
     # The cluster fixture copies the environment at startup. Even when both
     # cases are enabled, each test creates only its own marker at admission.
     markers = {}
-    for fault in ("hold", "ineligible"):
-        flag = f"ANTFLY_TEST_{fault.upper()}_MERGE_PAGE"
+    for fault, flag in (
+        ("hold", "ANTFLY_TEST_HOLD_MERGE_PAGE"),
+        ("ineligible", "ANTFLY_TEST_INELIGIBLE_MERGE_PAGE"),
+        ("receipt", "ANTFLY_TEST_HOLD_MERGE_RECEIPT"),
+    ):
         if os.getenv(flag) == "1":
             markers[fault] = (tmp_path / f"{fault}-merge-page").resolve()
             monkeypatch.setenv(flag, str(markers[fault]))
@@ -116,6 +119,17 @@ _PAGE_FAULT = re.compile(
 
 
 def _page_witness(cluster, table_id, donor, cursor_bytes, *, event=b"held", index=None):
+    return _merge_event(
+        cluster, _PAGE_FAULT, event, table_id, donor, index, (cursor_bytes,)
+    )
+
+
+_RECEIPT_FAULT = re.compile(
+    rb"ordered merge receipt (held) table=(\d+) receiver=(\d+) index=(\d+)\b"
+)
+
+
+def _merge_event(cluster, pattern, event, table_id, group, index=None, suffix=()):
     # Start at the current end of each log so that a new metadata owner
     # cannot pass on the previous owner's observations.
     offsets = {path: path.stat().st_size for path in cluster.data_log_paths}
@@ -130,15 +144,15 @@ def _page_witness(cluster, table_id, donor, cursor_bytes, *, event=b"held", inde
                     if not line.endswith(b"\n"):
                         break
                     offsets[path] += len(line)
-                    match = _PAGE_FAULT.search(line)
+                    match = pattern.search(line)
                     if not match:
                         continue
                     assert match[1] == event, match[1]
-                    page = tuple(map(int, match.groups()[1:]))
+                    evidence = tuple(map(int, match.groups()[1:]))
                     if index is None:
-                        index = page[2]
+                        index = evidence[2]
                     assert index > 0
-                    assert page == (table_id, donor, index, cursor_bytes), page
+                    assert evidence == (table_id, group, index, *suffix), evidence
                     seen = True
         return index if seen else None
 
@@ -182,14 +196,46 @@ def test_statement_merge_rolls_back_ineligible_page(
     )
 
 
-def _exercise_merge(cluster, donor_left, *, hold=None, ineligible=None):
+@pytest.mark.skipif(
+    os.getenv("ANTFLY_TEST_HOLD_MERGE_RECEIPT") != "1",
+    reason="requires a server built with statement test faults",
+)
+@backups.both_replication_backends
+def test_statement_merge_recovers_split_receiver_before_publication(
+    three_by_three_backup_cluster, merge_page_faults
+):
+    _exercise_merge(
+        three_by_three_backup_cluster,
+        donor_left=True,
+        receipt=merge_page_faults["receipt"],
+    )
+
+
+def _exercise_merge(cluster, donor_left, *, hold=None, ineligible=None, receipt=None):
     fault = hold or ineligible
     lost_ack = fault is None and not donor_left
     table = f"timeline_merge_{time.time_ns()}"
     with requests.Session() as session:
         backups._create_cluster_table_when_admitted(
-            cluster, session, table, {"num_shards": 3}
+            cluster, session, table, {"num_shards": 3 if receipt is None else 2}
         )
+        if receipt is not None:
+            # The middle range must reopen with a split reservation and
+            # the old catalog bounds after installing the expanded interval.
+            initial_pair = wait_until(
+                lambda: cluster.fully_replicated_topology(table, shard_count=2),
+                timeout_s=90,
+            )
+            assert initial_pair, cluster.debug_logs()
+            backups._admit_table_split(
+                session,
+                cluster.metadata_admin_urls,
+                cluster.metadata_snapshot_response,
+                cluster.last_metadata_snapshots[0],
+                initial_pair[0],
+                "3",
+                route=cluster.wait_for_metadata_work_owner(),
+            )
         original = wait_until(
             lambda: cluster.fully_replicated_topology(table), timeout_s=90
         )
@@ -201,17 +247,20 @@ def _exercise_merge(cluster, donor_left, *, hold=None, ineligible=None):
         left, right, third = sorted(groups, key=lambda group: before[group][0])
         donor, receiver = (left, right) if donor_left else (right, left)
         assert before[left][1] == before[right][0]
+        if receipt is not None:
+            assert receiver not in initial_pair[1] and before[receiver][0] == "3"
         after = {
             receiver: (before[left][0], before[right][1]),
             third: before[third],
         }
         # Put live rows in each parent and a nonparticipant. A missing or
         # duplicated text projection must also be visible after recovery.
+        right_prefix = "8" if receipt is None else "4"
         rows = {
             "0:left": {"title": "bridge left"},
             "0:remove": {"title": "bridge remove left"},
-            "8:right": {"title": "bridge right"},
-            "8:remove": {"title": "bridge remove right"},
+            f"{right_prefix}:right": {"title": "bridge right"},
+            f"{right_prefix}:remove": {"title": "bridge remove right"},
             "z:other": {"title": "bridge unrelated"},
         }
         for key, group in zip(rows, (left, left, right, right, third), strict=True):
@@ -335,6 +384,11 @@ def _exercise_merge(cluster, donor_left, *, hold=None, ineligible=None):
                 event=b"ineligible" if ineligible is not None else b"held",
             )
             fault.touch(exist_ok=False)
+        if receipt is not None:
+            poll_receipt = _merge_event(
+                cluster, _RECEIPT_FAULT, b"held", table_id, receiver
+            )
+            receipt.touch(exist_ok=False)
         backups._admit_metadata_transition(submit, accepted)
         if lost_ack:
             assert discarded
@@ -357,6 +411,22 @@ def _exercise_merge(cluster, donor_left, *, hold=None, ineligible=None):
         def published_everywhere(offline=None):
             states = observations(offline)
             return all(state == "finalized" for state in states)
+
+        if receipt is not None:
+            installed_at = wait_until(poll_receipt, timeout_s=180, interval_s=0.25)
+            assert installed_at, cluster.debug_logs()
+            assert "finalized" not in observations()
+            # Crash every data voter before returning the receipt. Neither
+            # cached public-serving state nor an existing leader can help.
+            cluster.restart_cold_majority(metadata=False, voters=(0, 1, 2))
+            replay = _merge_event(
+                cluster, _RECEIPT_FAULT, b"held", table_id, receiver, installed_at
+            )
+            assert wait_until(replay, timeout_s=180, interval_s=0.25), (
+                cluster.debug_logs()
+            )
+            assert "finalized" not in observations()
+            receipt.unlink()
 
         if ineligible is not None:
             rejected_index = None
@@ -517,6 +587,9 @@ def _exercise_merge(cluster, donor_left, *, hold=None, ineligible=None):
         )
         _check_ranked(session, cluster.data_api_urls[1], table, surviving, rows, floor)
 
+        backups._verify_voter_ranges(
+            cluster, (table_id, surviving), rows, {group: voters for group in surviving}
+        )
         cluster.restart_cold_majority(metadata=True, voters=(1, 2))
         cluster.restart_cold_majority(metadata=False, voters=(0, 1))
 
@@ -543,12 +616,12 @@ def _exercise_merge(cluster, donor_left, *, hold=None, ineligible=None):
 
         changes = {
             "0:left": {"title": "bridge updated left"},
-            "8:right": {"title": "bridge updated right"},
+            f"{right_prefix}:right": {"title": "bridge updated right"},
             "z:other": {"title": "bridge updated other"},
         }
         if fault is not None and not donor_left:
             changes[boundary] = {"title": "bridge updated copied boundary"}
-        deleted = ("0:remove", "8:remove")
+        deleted = ("0:remove", f"{right_prefix}:remove")
         updated = {**rows, **changes}
         for key in deleted:
             del updated[key]

@@ -79,8 +79,10 @@ pub fn processWriteTotals() Process.Totals {
 // A simulation must keep WAL completion, clocks and I/O on the same
 // scheduler as the storage fault model. The process owner deliberately
 // rejects caller-supplied clocks and storage backends.
-const provider = if (@import("builtin").is_test and @hasDecl(@import("root"), "simulation_wal"))
-    @import("root").simulation_wal
+// Zig test executables use the runner as root. Select the source module
+// so traced and ordinary runners bind the same filesystem.
+const provider = if (@import("builtin").is_test and @hasDecl(@import("antfly_source_root"), "simulation_wal"))
+    @import("antfly_source_root").simulation_wal
 else if (storage_source_options.control_only) client else native;
 pub const WAL = provider.WAL;
 pub const WalOptions = provider.WalOptions;

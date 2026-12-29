@@ -421,7 +421,7 @@ def assert_foreign_timeline_rejected(response):
 
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires an isolated fresh timeline build",
+    reason="requires the isolated Raft qualification cluster",
 )
 def test_hourly_catalog_activation(replicated_cluster):
     """CREATE activates every eligible table regardless of its name or catalog order."""

@@ -3935,7 +3935,8 @@ pub const ProvisionedTableReadSource = struct {
 
     fn acquireStatementInner(self: *ProvisionedTableReadSource, comptime local: bool, ranges: []const *const metadata_table_manager.RangeRecord, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, logical_floor: ?db_mod.types.StatementMinimum, consistency: raft_mod.ReadConsistency, observation: *?query_contract.operation_trace.Admission) !RankedRead(local) {
         const deadline = @min(req.execution_deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
-        const budget = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
+        var budget = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
+        budget.cancellation = req.cancellation orelse .none;
         if (req.prepared_read_table_id != 0 and req.prepared_read_table_id != prepared.table_id)
             return error.CatalogGenerationChanged;
         // A gap or overlap in the pinned catalog cannot heal by waiting
@@ -4070,6 +4071,7 @@ pub const ProvisionedTableReadSource = struct {
         var jitter = std.Random.DefaultPrng.init(start ^ @intFromPtr(prepared));
         var delay: u64 = std.time.ns_per_ms;
         var admission_error: anyerror = error.Timeout;
+        var next_route_check: u64 = 0;
         while (true) {
             try checkQueryDeadline(req);
             if (platform_time.monotonicNs() >= deadline) return admission_error;
@@ -4122,6 +4124,24 @@ pub const ProvisionedTableReadSource = struct {
                 } else turn.leave();
                 last_retry = err;
                 if (remaining == 0) return exhausted;
+                // A retired group will never elect another leader. Repeated
+                // lookups against the same captured routes cannot distinguish
+                // that case from a remount. After releasing the whole failed
+                // acquisition, check the table epoch once on displacement
+                // and at most once per quarter second during a long election.
+                // Never reopen a published reader or a retained cut.
+                if (displaced and prepared.statement_timeline != null and req.native_query_cut == null and
+                    prepared.routes.len != 0 and attempt_start >= next_route_check and
+                    (turn.phase == .route or delay >= 4 * std.time.ns_per_ms))
+                {
+                    const fence = prepared.fenceAt(0, budget.deadline_ns, req.cancellation);
+                    confirmDisplacedStatementRoute(a, self.catalog, table, fence, budget) catch |refresh_err| switch (refresh_err) {
+                        error.CatalogRoutingSnapshotTimeout => return error.Timeout,
+                        error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader => {},
+                        else => return refresh_err,
+                    };
+                    next_route_check = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms;
+                }
                 // A failed nonblocking fence and a pending index have
                 // different wakeup conditions. Do not phase-lock concurrent
                 // captures to the replay polling interval. There may be
@@ -14857,6 +14877,28 @@ fn selectorHasQualifiedIdentity(selector: graph_query_mod.NodeSelector) bool {
 // A positive cached route can still describe the parent after a split.
 // Once admission rejects it, reacquire from the authority after unwinding
 // the entire attempt. Never refresh individual owners inside a statement.
+// Every range fence includes the epoch of the entire table cover. A
+// surviving range detects a merge elsewhere just as a missing donor does.
+// Return to the existing bounded topology loop with no readers attached.
+fn confirmDisplacedStatementRoute(
+    a: std.mem.Allocator,
+    catalog: table_catalog.CatalogSource,
+    table: []const u8,
+    expected: metadata_api.CatalogRouteFence,
+    budget: table_catalog.RoutingBudget,
+) !void {
+    var live = try table_catalog.RoutingSession.initWithBudget(a, table_catalog.decisionCatalog(catalog), budget);
+    defer live.deinit();
+    const view = live.tableRoutingView(table, budget) catch |err| switch (err) {
+        error.TableNotFound => return error.TopologyChanged,
+        else => return err,
+    };
+    if (view.table_id != expected.table_id or view.topology_epoch != expected.topology_epoch)
+        return error.TopologyChanged;
+    const observed = (try live.groupFence(expected.route.group_id)) orelse return error.TopologyChanged;
+    if (!table_catalog.routeMatchesFence(observed, expected)) return error.TopologyChanged;
+}
+
 fn queryRoutingSession(
     alloc: std.mem.Allocator,
     catalog: table_catalog.CatalogSource,
@@ -14871,6 +14913,44 @@ fn queryRoutingSession(
     if (req.minimum_statement) |floor|
         return table_catalog.RoutingSession.initForStatementWithBudget(alloc, catalog, table_name, floor.table_id, floor.lineage, budget);
     return table_catalog.RoutingSession.initForRouteWithBudget(alloc, catalog, table_name, .all_ranges, budget);
+}
+
+test "retained read client search cohort rechecks displacement outside the captured generation on merge" {
+    const Fixture = struct {
+        current: *table_catalog.RoutingGeneration,
+        fn acquire(raw: *anyopaque, budget: table_catalog.RoutingBudget, authoritative: bool) !*table_catalog.RoutingGeneration {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try budget.checkpoint();
+            if (!authoritative) return error.StaleRoutingRead;
+            self.current.retain();
+            return self.current;
+        }
+    };
+    const a = std.testing.allocator;
+    const incarnation: [32]u8 = @splat('m');
+    const timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(incarnation, 7, 1);
+    var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .requires_statement_timeline = true, .statement_timeline = timeline }};
+    var ranges = [_]metadata_table_manager.RangeRecord{
+        .{ .table_id = 7, .group_id = 11, .range_id = 11, .start_key = "", .end_key = "m" },
+        .{ .table_id = 7, .group_id = 12, .range_id = 12, .start_key = "m" },
+    };
+    const previous = try table_catalog.RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 16, .tables = &tables, .ranges = &ranges }, .{});
+    var fixture = Fixture{ .current = previous };
+    var callbacks = table_catalog.emptyCatalogSource().vtable.*;
+    callbacks.acquire_routing_generation = Fixture.acquire;
+    var pinned = previous.session(a, .{ .ptr = &fixture, .vtable = &callbacks }, false);
+    defer pinned.deinit();
+    const receiver = try pinned.fenceForGroup(7, 11, .{});
+    const donor = try pinned.fenceForGroup(7, 12, .{});
+    try confirmDisplacedStatementRoute(a, pinned.catalog(), "docs", receiver, .{});
+    ranges[0].end_key = null;
+    fixture.current = try table_catalog.RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 17, .tables = &tables, .ranges = ranges[0..1] }, .{});
+    defer fixture.current.release();
+    for ([_]metadata_api.CatalogRouteFence{ receiver, donor }) |old| {
+        try std.testing.expectError(error.TopologyChanged, confirmDisplacedStatementRoute(a, pinned.catalog(), "docs", old, .{}));
+    }
+    try std.testing.expectEqual(1, fixture.current.refs.load(.acquire));
+    try std.testing.expectEqual(1, previous.refs.load(.acquire));
 }
 
 test "retained read client search cohort cancels routing on the first lookup, refresh and retry" {
