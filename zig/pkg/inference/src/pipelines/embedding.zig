@@ -1976,7 +1976,7 @@ pub const EmbeddingPipeline = struct {
                 defer alloc.free(mask);
                 for (mask, all_mask) |*dest, source| dest.* = source;
                 const embeddings = if (@import("../architectures/embedding_gemma2.zig").compactRowsEnabled(managed.backend.kind() == .metal) or batch * effective_len <= 8192)
-                    try @import("embedding_gemma2.zig").preparedTexts(&managed.backend, alloc, cfg, ids_i64, mask, batch, effective_len, dimensions)
+                    try @import("embedding_gemma2.zig").preparedTextsPlanned(&managed.backend, alloc, cfg, ids_i64, mask, batch, effective_len, dimensions, try session_factory.getEmbeddingGemma2PlanCache(self.session))
                 else blk: {
                     const vectors = try alloc.alloc([]f32, batch);
                     var initialized: usize = 0;

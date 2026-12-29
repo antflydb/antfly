@@ -7502,6 +7502,16 @@ pub fn getGlinerBoundaryPlanCache(session: Session) !?*plan_mod.Cache {
     return cache;
 }
 
+/// EmbeddingGemma 2's text plans, kept between requests; null when plans
+/// are off (`ANTFLY_INFERENCE_PLAN=0`) or a forward needed an entry plans
+/// cannot represent.
+pub fn getEmbeddingGemma2PlanCache(session: Session) !?*plan_mod.Cache {
+    if (session.vtable != &arch_vtable) return null;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (self.arch_config != .embedding_gemma2 or self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return null;
+    return try planCache(self);
+}
+
 pub fn getGlinerBoundaryIdentity(session: Session) !boundary_bundle.Identity {
     if (session.vtable != &arch_vtable) return error.NotArchSession;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));

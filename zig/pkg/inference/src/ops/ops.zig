@@ -7498,8 +7498,12 @@ pub const ComputeBackend = struct {
     pub fn embeddingFFN(self: *const ComputeBackend, layer: usize, input: CT, rows: usize, hidden: usize, intermediate: usize, streamed: bool) !?CT {
         const run = (if (streamed) self.vtable.embeddingStreamedFFN else self.vtable.embeddingGatedFFN) orelse return null;
         try self.checkExecutionControl();
-        const previous = if (self.vtable.regions.audio_execution.setControl) |set| set(self.ptr, self.execution_control) else null;
-        defer if (self.vtable.regions.audio_execution.setControl) |set| {
+        // A wrapping backend (a plan) records the FFN as one entry and runs
+        // it under the wrapped backend's own control; installing a control
+        // is a host call it cannot defer.
+        const set_control = if (self.vtable.wraps) null else self.vtable.regions.audio_execution.setControl;
+        const previous = if (set_control) |set| set(self.ptr, self.execution_control) else null;
+        defer if (set_control) |set| {
             _ = set(self.ptr, previous);
         };
         const output = try run(self.ptr, layer, input, rows, hidden, intermediate);

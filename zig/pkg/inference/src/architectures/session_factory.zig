@@ -142,6 +142,7 @@ pub const GlinerSpanConfig = implementation.GlinerSpanConfig;
 pub const getGlinerSpanConfig = implementation.getGlinerSpanConfig;
 pub const getGlinerBoundaryIdentity = implementation.getGlinerBoundaryIdentity;
 pub const getGlinerBoundaryPlanCache = implementation.getGlinerBoundaryPlanCache;
+pub const getEmbeddingGemma2PlanCache = implementation.getEmbeddingGemma2PlanCache;
 pub const sealGlinerDecisionTokenizerDigest = implementation.sealGlinerDecisionTokenizerDigest;
 pub const getGlinerDecisionIdentity = implementation.getGlinerDecisionIdentity;
 pub const TestGlinerBoundaryMetalOwner = implementation.TestGlinerBoundaryMetalOwner;

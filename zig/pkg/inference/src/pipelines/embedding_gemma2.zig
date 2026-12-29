@@ -26,6 +26,7 @@ const Tokenizer = @import("inference_tokenizer").Tokenizer;
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const media_admission = @import("antfly_media").admission;
 const scoring = @import("antfly_decisions").scoring;
+const plan_mod = @import("../plan/root.zig");
 
 const Scheduler = @import("../runtime/embedding_scheduler.zig").Scheduler;
 fn enterModel(session: Session, lock: ?*std.atomic.Mutex, control: Control, waiter: *Scheduler.Waiter) !void {
@@ -4538,9 +4539,15 @@ pub fn preparedText(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encode
 /// Shared compact output path for flat text and ordered media groups. Caller
 /// admission covers the physical batch; large padded inputs split upstream.
 pub fn preparedTexts(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, batch: usize, sequence: usize, dimensions: usize) ![][]f32 {
+    return preparedTextsPlanned(cb, a, cfg, ids, mask, batch, sequence, dimensions, null);
+}
+
+/// `preparedTexts` through the model's plans when `cache` is set: the
+/// forward is recorded once per cohort shape and later cohorts replay it.
+pub fn preparedTextsPlanned(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, batch: usize, sequence: usize, dimensions: usize, cache: ?*plan_mod.Cache) ![][]f32 {
     if (!encoder.validDimension(dimensions)) return error.InvalidEmbeddingDimensions;
     const rows = std.math.mul(usize, batch, sequence) catch return error.InvalidEmbeddingInputLength;
-    var compact_input = encoder.compactRowsEnabled(cb.kind() == .metal);
+    var compact_input = encoder.compactRowsEnabled(cb.kind() == .metal) or (cb.kind() == .cuda and encoder.compactRowsOn(cb));
     if (batch == 0 or (compact_input and batch > 64) or sequence == 0 or sequence > 8192 or (!compact_input and rows > 8192) or ids.len != rows or mask.len != rows) return error.InvalidEmbeddingInputLength;
     var active: usize = 0;
     for (mask) |value| {
@@ -4560,16 +4567,60 @@ pub fn preparedTexts(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encod
         };
     }
     for (ids) |id| if (id < 0 or id >= cfg.vocab_size) return error.InvalidTokenId;
-    const ew = try cb.getWeight("language_model.embed_tokens.weight");
-    defer cb.free(ew);
-    const raw = try cb.embeddingLookup(ew, selected orelse ids, if (compact_input) active else rows, 512);
-    defer cb.free(raw);
-    const input = (try cb.multiplyScalar(raw, @sqrt(@as(f32, 512)))) orelse return error.EmbeddingGemma2OperationUnavailable;
-    defer cb.free(input);
-    const output = try encoder.forwardPackedPooledEmbeddingsCT(cb, a, cfg, input, mask, batch, sequence, dimensions, compact_input);
+    var scalars: [encoder.Config.max_layers]f32 = undefined;
+    var planned_cfg = cfg;
+    if (cache != null) {
+        try encoder.prepareBackend(cb, cfg, if (compact_input) active else rows, &scalars);
+        planned_cfg.layer_scalars = &scalars;
+    }
+    const text = PooledText{ .a = a, .cfg = planned_cfg, .ids = selected orelse ids, .mask = mask, .batch = batch, .sequence = sequence, .dimensions = dimensions, .compact_input = compact_input };
+    const planned = if (cache) |plans| try plan_mod.runDetachedWith(cb.*, plans, text.planKey(), PooledText.options(cb), PooledText, text) else null;
+    const output = planned orelse try (PooledText{ .a = a, .cfg = cfg, .ids = text.ids, .mask = mask, .batch = batch, .sequence = sequence, .dimensions = dimensions, .compact_input = compact_input }).run(cb);
     defer cb.free(output);
     return readPooledBatch(a, a, cb, output, batch, dimensions);
 }
+
+/// One pooled text cohort's forward: token lookup through the normalized,
+/// truncated embeddings, the rows `preparedTexts` reads back.
+const PooledText = struct {
+    a: std.mem.Allocator,
+    cfg: encoder.Config,
+    /// The active ids when `compact_input`, otherwise every slot's.
+    ids: []const i64,
+    mask: []const i64,
+    batch: usize,
+    sequence: usize,
+    dimensions: usize,
+    compact_input: bool,
+
+    /// The call sequence depends on the cohort's shape and its active row
+    /// count; masks of one shape differ only in host metadata.
+    fn planKey(self: PooledText) u64 {
+        return plan_mod.key("embedding_gemma2:pooled_text", &.{ self.batch, self.sequence, self.ids.len, self.dimensions, @intFromBool(self.compact_input) });
+    }
+
+    /// The executor options: the eager forward's row kernels, its regions
+    /// marking the forward unsupported, and on a backend whose frames only
+    /// batch submissions (Metal) one frame carried across the attention
+    /// calls instead of a submit and wait around each of the 24.
+    fn options(cb: *const ComputeBackend) plan_mod.Options {
+        var result = plan_mod.optionsFor(cb);
+        result.regions = .fallback;
+        result.parallel_row_kernels = false;
+        if (result.frames and cb.vtable.regions.plan_segment.begin == null) result.carry_frames = true;
+        return result;
+    }
+
+    pub fn run(self: PooledText, cb: *const ComputeBackend) !CT {
+        const ew = try cb.getWeight("language_model.embed_tokens.weight");
+        defer cb.free(ew);
+        const raw = try cb.embeddingLookup(ew, self.ids, self.ids.len, 512);
+        defer cb.free(raw);
+        const input = (try cb.multiplyScalar(raw, @sqrt(@as(f32, 512)))) orelse return error.EmbeddingGemma2OperationUnavailable;
+        defer cb.free(input);
+        return encoder.forwardPackedPooledEmbeddingsCT(cb, self.a, self.cfg, input, self.mask, self.batch, self.sequence, self.dimensions, self.compact_input);
+    }
+};
 
 test "embeddinggemma2 grouped tokenization rejects overflow without truncating" {
     const Mock = struct {
