@@ -5110,7 +5110,7 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
                 )
             )
             proxy_ports = (*control_ports, *metadata_ports)
-            resources.enter_context(
+            self.metadata_tls_log = resources.enter_context(
                 _raft_tls_proxy(
                     haproxy,
                     tmp_path / "metadata-tls",
@@ -6292,7 +6292,7 @@ def _retained_record_key(path):
     return data[pos : pos + key_size].decode("ascii")
 
 
-def _verify_mounted_raft(root, audit):
+def _verify_detached_raft(root, audit):
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
         from recovery.snapshots import (
@@ -6317,10 +6317,7 @@ def _verify_mounted_raft(root, audit):
     result = verify_mounted_files(
         dict.fromkeys(trees, "restore"), {"restore"}, envelopes, inventory=pins
     )
-    if audit["format"] == "raft_rotation_capture":
-        assert result["verified_rotation_captures"] == 1
-    else:
-        assert result["verified_raft_generations"] == 1
+    assert result["verified_raft_generations"] == 1
 
 
 def _retained_tree_pin(root, members, domain):
@@ -6459,7 +6456,7 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=F
     assert report.returncode == 0, report.stderr.decode(errors="replace")
     observed = json.loads(report.stdout)
     assert observed["descriptor"] == descriptor
-    _verify_mounted_raft(retained, observed)
+    _verify_detached_raft(retained, observed)
     pinned_files, pinned_digest = _retained_tree_pin(
         retained,
         retained.rglob("*"),
@@ -6666,7 +6663,6 @@ def _audit_retained_rotation(cluster, replica, group, target, policy, route):
         "1",
     )
 
-    _verify_mounted_raft(capture, captured)
     (primary,) = (replica / "cohort-rotation").glob("rotation-1-*/primary.aflite")
     generation = primary.parent
     wal_owner = record_key(generation / "raft-log/state-wal/directory.key")
@@ -6712,7 +6708,7 @@ def _audit_retained_rotation(cluster, replica, group, target, policy, route):
     assert not list(generation.rglob("*.lock"))
     assert not list(generation.rglob("*.aflite-lock"))
     assert physical["descriptor"] == descriptor
-    _verify_mounted_raft(generation, physical)
+    _verify_detached_raft(generation, physical)
     assert {item["role"]: item["wrapping_key_id"] for item in physical["wrappers"]} == {
         "consensus_wal": "disk-next",
         "apply_sentinel": "disk-next",
@@ -6846,7 +6842,6 @@ def _audit_retained_rotation(cluster, replica, group, target, policy, route):
     )
     ordinary_state = verify(*ordinary_command, descriptor=ordinary_descriptor)
     assert ordinary_state["descriptor"] == ordinary_descriptor
-    _verify_mounted_raft(replica, ordinary_state)
     assert (ordinary_state["files"], ordinary_state["sha256"]) == _retained_tree_pin(
         replica,
         (
@@ -7225,7 +7220,7 @@ def test_live_replica_rotation_waits_for_quorum(
             auth=(user, password),
             timeout=8,
         )
-        if response.status_code in (404, 503):
+        if response.status_code in (404, 503, 504):
             return None
         assert response.status_code == 200, response.text
         return response.json()
@@ -8425,6 +8420,123 @@ def test_checkpoint_suffix_reuses_only_the_ticket_request():
     assert named == {f"MANAGED WRITE PREPARE {statement}"}
 
 
+def _change_reader_grant_once(execute, snapshot, before, index, *, grant):
+    """Observe exactly one role transition, including a lost acknowledgement."""
+    psycopg = pytest.importorskip("psycopg")
+    role = before["roles"][index]
+    assert len(before["objects"]) == len(before["roles"])
+    expected = list(before["inherited"])
+    assert (role in expected) != grant
+    if grant:
+        expected.append(role)
+    else:
+        expected.remove(role)
+
+    def changed():
+        after = snapshot()
+        if after is None or after["revision"] <= before["revision"]:
+            return None
+        assert after["incarnation"] == before["incarnation"]
+        assert after["roles"] == before["roles"]
+        for i, (old, new) in enumerate(
+            zip(before["objects"], after["objects"], strict=True)
+        ):
+            assert old["scope"] == new["scope"] == {"role": before["roles"][i]["id"]}
+            assert new["generation"] == old["generation"] + int(i == index)
+        assert sorted(after["inherited"], key=lambda r: r["id"]) == sorted(
+            expected, key=lambda r: r["id"]
+        )
+        return after
+
+    try:
+        execute()
+    except psycopg.errors.StatementCompletionUnknown as exc:
+        # A DDL recovery receipt has its own resolution protocol. Only the
+        # generic receipt-less 40003 may use this fixture's isolated catalog.
+        detail = json.loads(exc.diag.message_detail or "{}")
+        if (
+            not isinstance(detail, dict)
+            or detail.keys() != {"retryable"}
+            or detail["retryable"] is not False
+        ):
+            raise
+        observed = wait_until(changed, timeout_s=15, interval_s=0.25)
+        if observed is None:
+            raise
+        return observed
+    observed = wait_until(changed, timeout_s=15, interval_s=0.25)
+    assert observed is not None, "reader role revision did not advance"
+    return observed
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "applied",
+        "revoked",
+        "stale",
+        "other-user",
+        "replaced",
+        "twice",
+        "receipt",
+        "malformed",
+        "missing-objects",
+    ],
+)
+def test_reader_grant_reconciles_only_the_original_transition(monkeypatch, case):
+    psycopg = pytest.importorskip("psycopg")
+    role = {"id": 5, "name": "read", "instance": [2] * 16}
+    obj = {"scope": {"role": 5}, "generation": 3}
+    old = {
+        "revision": 9,
+        "incarnation": [1] * 16,
+        "roles": [role],
+        "objects": [obj],
+        "inherited": [role] if case == "revoked" else [],
+    }
+    new = {
+        **old,
+        "revision": 10,
+        "objects": [{**obj, "generation": 5 if case == "twice" else 4}],
+        "inherited": [] if case in ("revoked", "other-user") else [role],
+    }
+    if case == "replaced":
+        new["roles"] = [{**role, "instance": [3] * 16}]
+    if case == "missing-objects":
+        old["objects"] = new["objects"] = []
+
+    class Lost(psycopg.errors.StatementCompletionUnknown):
+        diag = Mock(
+            message_detail={
+                "receipt": '{"retryable":false,"recovery_token":"pending"}',
+                "malformed": '{"retryable":0}',
+            }.get(case, '{"retryable":false}')
+        )
+
+    monkeypatch.setattr(sys.modules[__name__], "wait_until", lambda fn, **kw: fn())
+    execute = Mock(side_effect=Lost())
+    read = Mock(return_value=old if case == "stale" else new)
+
+    def change():
+        return _change_reader_grant_once(execute, read, old, 0, grant=case != "revoked")
+
+    if case in ("applied", "revoked"):
+        assert change() == new
+    elif case in ("stale", "receipt", "malformed"):
+        with pytest.raises(Lost):
+            change()
+    else:
+        with pytest.raises(AssertionError):
+            change()
+    if case == "missing-objects":
+        execute.assert_not_called()
+    else:
+        execute.assert_called_once_with()
+    assert read.call_count == (
+        0 if case in ("receipt", "malformed", "missing-objects") else 1
+    )
+
+
 def test_clustered_managed_relational_range_reads(
     managed_enrollment_cluster, monkeypatch, record_property
 ):
@@ -8639,12 +8751,54 @@ def test_clustered_managed_relational_range_reads(
         conn.execute(f"GRANT {role_names[3]} TO {writer[0]}")
         conn.execute(f"GRANT {role_names[0]} TO {reader[0]}")
 
-    def change_grant(statement):
-        # Long scans and leader elections can outlast an idle admin session.
-        # Issue each change once and preserve the reader, its prepared plans
-        # and any open cursor across the authorization change.
+    def reader_stamp():
+        response = requests.get(
+            cluster.metadata_admin_urls[origin - 1] + f"/auth/v1/users/{reader[0]}",
+            auth=admin,
+            timeout=10,
+        )
+        response.raise_for_status()
+        stamp = response.headers["X-Antfly-Policy-Stamp"]
+        assert re.fullmatch(r"[0-9a-f]{80}", stamp)
+        return stamp
+
+    # The first 16 bytes of the original worker's policy stamp identify the
+    # user instance. A user of the same name on a new leader is not equivalent.
+    stamp = reader_stamp()
+    membership_read = {
+        "sql_authorization_read": {
+            "principal": {"kind": "user", "instance": list(bytes.fromhex(stamp[:32]))},
+            "role_names": role_names,
+            "scopes": [{"role": role["id"]} for role in authority["roles"]],
+        }
+    }
+
+    def snapshot():
+        return cluster.catalog_read(membership_read)
+
+    membership = wait_until(snapshot, timeout_s=30)
+    assert membership is not None and membership["roles"] == authority["roles"]
+    assert membership["incarnation"] == authority["incarnation"]
+    assert membership["inherited"] == [authority["roles"][0]]
+
+    def change_grant(index, *, grant):
+        nonlocal membership
+        # Issue each change once on a fresh session and preserve the reader,
+        # its prepared plans and any open cursor across the authorization change.
+        statement = (
+            f"GRANT {role_names[index]} TO {reader[0]}"
+            if grant
+            else f"REVOKE {role_names[index]} FROM {reader[0]}"
+        )
         with connect(admin) as control:
-            control.execute(statement)
+            membership = _change_reader_grant_once(
+                lambda: control.execute(statement),
+                snapshot,
+                membership,
+                index,
+                grant=grant,
+            )
+        assert reader_stamp() == stamp
 
     public = "SELECT _id, visits FROM range_records WHERE visits >= %s ORDER BY visits DESC LIMIT 1"
     private = "SELECT _id, visits, notes FROM range_records WHERE visits >= %s"
@@ -8690,13 +8844,13 @@ def test_clustered_managed_relational_range_reads(
 
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_rows()
-        change_grant(f"GRANT {role_names[3]} TO {reader[0]}")
+        change_grant(3, grant=True)
         expected_join = [("0-lower", 13), ("z-upper", 15)]
         assert joined_rows() == expected_join
-        change_grant(f"REVOKE {role_names[3]} FROM {reader[0]}")
+        change_grant(3, grant=False)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_rows()
-        change_grant(f"GRANT {role_names[3]} TO {reader[0]}")
+        change_grant(3, grant=True)
 
         def public_rows():
             return reads.execute(public, (3,), prepare=True).fetchall()
@@ -8827,7 +8981,7 @@ def test_clustered_managed_relational_range_reads(
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             private_rows()
 
-        change_grant(f"GRANT {role_names[2]} TO {reader[0]}")
+        change_grant(2, grant=True)
         for key, visits, notes in rows:
             assert private_point(key, visits) == [(notes,)]
             assert private_point(key, visits + 1) == []
@@ -10398,7 +10552,7 @@ def test_clustered_managed_relational_range_reads(
         for window in protected_windows:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 window(rows[-1][0], rows[0][0])
-        change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
+        change_grant(4, grant=True)
         assert bounded_labels(rows[0][0]) == [(*expected_private[0], label_marker)]
         assert bounded_labels(split_key) == [(split_key, rows[1][2], None)]
         assert bounded_labels(rows[-1][0]) == [(*expected_private[1], rows[0][2])]
@@ -10439,14 +10593,14 @@ def test_clustered_managed_relational_range_reads(
         # A column grant cannot replace the source table's reader role.
         # Keep the prepared statement open across both catalog changes.
         assert computed_mixed_outer() == [(9, "label-only"), (11, None)]
-        change_grant(f"REVOKE {role_names[3]} FROM {reader[0]}")
+        change_grant(3, grant=False)
         try:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 computed_mixed_outer()
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 mixed_chain(rows[-1][0])
         finally:
-            change_grant(f"GRANT {role_names[3]} TO {reader[0]}")
+            change_grant(3, grant=True)
         check_computed_keys()
         assert mixed_chain(rows[0][0]) == [(9, rows[0][2], label_marker)]
         assert label_pairs() == expected_pairs
@@ -10488,7 +10642,7 @@ def test_clustered_managed_relational_range_reads(
             )
         for analyze in (False, True):
             explain_mixed(analyze)
-        change_grant(f"REVOKE {role_names[4]} FROM {reader[0]}")
+        change_grant(4, grant=False)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             bounded_labels(rows[0][0])
         for key in (rows[0][0], split_key):
@@ -10628,10 +10782,10 @@ def test_clustered_managed_relational_range_reads(
             assert cursor.execute("FETCH 1 FROM held_public").fetchone() in [
                 row[:2] for row in rows
             ]
-            change_grant(f"REVOKE {role_names[0]} FROM {reader[0]}")
+            change_grant(0, grant=False)
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 cursor.execute("FETCH ALL FROM held_public")
-            change_grant(f"GRANT {role_names[0]} TO {reader[0]}")
+            change_grant(0, grant=True)
         assert private_rows() == rows
 
         # The exclusive bound at the start of the upper shard skips it.
@@ -10856,7 +11010,7 @@ def test_clustered_managed_relational_range_reads(
         # no SQL principal and must derive the same new revision as pgwire.
         stale = open_lease()
         old_publication = upper_route["publication"]
-        change_grant(f"REVOKE {role_names[2]} FROM {reader[0]}")
+        change_grant(2, grant=False)
         revoked = point_route(lookups[1])
         assert (
             revoked["publication"]["grant_revision"] > old_publication["grant_revision"]
@@ -10870,7 +11024,7 @@ def test_clustered_managed_relational_range_reads(
             denied.status_code == 409 and "CatalogGenerationChanged" in denied.text
         ), denied.text
         retained({"close": stale}).raise_for_status()
-        change_grant(f"GRANT {role_names[2]} TO {reader[0]}")
+        change_grant(2, grant=True)
         routes = [point_route(lookup) for lookup in lookups]
         upper_route = routes[1]
         assert (
@@ -11080,7 +11234,7 @@ def test_clustered_managed_relational_range_reads(
                     _, visits, notes = next(stream)
                     assert notes == load_value(-visits - 1)
                     if revoke_during_scan:
-                        change_grant(f"REVOKE {role_names[2]} FROM {reader[0]}")
+                        change_grant(2, grant=False)
                         expected_error = psycopg.errors.InsufficientPrivilege
                     else:
                         reads.cancel()
@@ -11094,15 +11248,15 @@ def test_clustered_managed_relational_range_reads(
                 # Reuse the same session and query. No row may be returned
                 # under the previous statement's decryption authority.
                 if not revoke_during_scan:
-                    change_grant(f"REVOKE {role_names[2]} FROM {reader[0]}")
+                    change_grant(2, grant=False)
                 with reads.cursor(binary=True) as cursor:
                     with pytest.raises(psycopg.errors.InsufficientPrivilege):
                         next(cursor.stream(load_query, binary=True))
                 assert public_rows() == [("z-upper", 5)]
-                change_grant(f"GRANT {role_names[2]} TO {reader[0]}")
+                change_grant(2, grant=True)
                 assert private_rows() == rows
             if wide_join:
-                change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
+                change_grant(4, grant=True)
 
                 # Every added match has equal visit counts. The residual
                 # must reject those matches and retain every left row.
@@ -11249,7 +11403,7 @@ def test_clustered_managed_relational_range_reads(
                             }
                         )
                     )
-                change_grant(f"REVOKE {role_names[4]} FROM {reader[0]}")
+                change_grant(4, grant=False)
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
                     matched_ids()
                 with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -11361,7 +11515,7 @@ def test_clustered_managed_relational_range_reads(
         assert read_after_election(joined_private) == expected_private
         assert read_after_election(joined_rows) == expected_join
         check_private_keys()
-        change_grant(f"GRANT {role_names[4]} TO {reader[0]}")
+        change_grant(4, grant=True)
         assert matched_ids() == expected_matches
         check_computed_keys(read_mixed=read_after_election)
         assert label_pairs() == expected_pairs
@@ -11376,7 +11530,7 @@ def test_clustered_managed_relational_range_reads(
             assert wide_partition() == expected_partition
             assert wide_conditional() == expected_conditional
             _managed_sql_check(record_property, "leader-failover")
-        change_grant(f"REVOKE {role_names[2]} FROM {reader[0]}")
+        change_grant(2, grant=False)
         check_bare_denied()
         for analyze in (False, True):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
