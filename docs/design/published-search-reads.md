@@ -49,11 +49,13 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Public replication and mutation checks](published-search-reads-evidence.md#main-runs-2127m87-through-2127m92)
-at e732fb63eb passed the four public scenarios on all four adapters,
-including both constraint changes on distributed groups. The newer
-unified submission path still requires a clean rerun with the split and
-handoff checks. The baseline does not qualify the subsequent refactor.
+[Mutation admission and handoff](published-search-reads-evidence.md#main-runs-2127m93-onward)
+at 850ede6a1e passed 26 public cases, including all 16 shared scenarios
+and four split recoveries. The follow-up probes reproduced two additional
+failures on that binary. The revised build must also honor a previous key
+after a validation change, replay independently acknowledged standby keys,
+and preserve bounded key expiry and scope through recovery. Qualify the
+current owner binding and handoff tests on the same candidate.
 
 [The preceding regression cases](published-search-reads-evidence.md#main-runs-2127m85-and-2127m86)
 require independently versioned vector receipts, one retry owner per

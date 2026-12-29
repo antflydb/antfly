@@ -7,6 +7,31 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m93 onward
+
+Use the bounded wrapper in the Zig directory. Each build uses
+`-Dstrip=true -j1`. Synthetic public tests use loopback only with
+`ANTFLY_E2E_WORKERS=1`. Enable `ANTFLY_E2E_QUEPAXA=1` for distributed
+fixtures. Retain the server revision independently of the test checkout
+when a new regression runs on a prior binary.
+
+* 850ede6a1e passed 26 public checks in one run. They comprise four
+  scenarios across four backends, two independent single-primary cases,
+  four distributed DAG activation or removal cases and four split cases.
+  In particular, a complete set of delivery acknowledgements now permits
+  a retired metadata decision to drain without a local ordinal. The
+  statement, owner recovery and ABI runs passed.
+* Two controls then failed on that server. In `test_replication_recovery.py`,
+  `test_windowed_batch_replays_through_nonvoter_after_cold_quorums` issued
+  a valid key but received 400 on the first use. In
+  `test_replication_conformance.py`, `test_identified_insert_replays_after_schema_change`
+  received 400 instead of the original 201 after changing type enforcement.
+* 7ccb774cf2 passed 309 statement-admission checks and 15 statement-apply
+  checks with no skipped or leaking tests. Unknown forwarded 409 responses
+  produced `UnexpectedHttpStatus` instead of an unknown submission outcome.
+  The data-runtime and Raft selections also failed test inventory checks.
+  Do not count successful compilation as proof those tests executed.
+
 ## Main runs 2127m87 through 2127m92
 
 Use the bounded Zig build wrapper on one host with `-Dstrip=true -j1`.

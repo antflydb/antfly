@@ -437,7 +437,6 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     });
     receipt_module.addImport("replication_checkpoint", antfly_imports.replication_checkpoint);
     receipt_module.addImport("quepaxa", quepaxa_mod);
-    receipt_module.addImport("antfly_local_sources", antfly_mod.import_table.get("antfly_local_sources").?);
     receipt_module.addImport("raft_engine", raft_engine_mod);
     const receipt_tests = b.addTest(.{ .root_module = receipt_module });
     handoff_step.dependOn(&b.addRunArtifact(receipt_tests).step);

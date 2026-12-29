@@ -16,7 +16,7 @@
 //! Identity of a cold Raft-to-QuePaxa handoff. The host pins the source
 //! incarnation and application snapshot and authenticates receipt provenance.
 const std = @import("std");
-const request_identity = @import("request_identity.zig");
+const request_envelope = @import("request_envelope.zig");
 const return_image = @import("return_image.zig");
 const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
 
@@ -481,7 +481,7 @@ pub const ReplayReceipt = struct {
     request: u128,
     value: u256,
     outcome: []const u8,
-    request_digest: ?request_identity.Digest = null,
+    request_digest: ?request_envelope.Digest = null,
 };
 
 /// The log authenticates each command's digest domain before returning it.
@@ -494,7 +494,7 @@ pub const ScopedOutcomes = struct {
     pub fn observe(self: *ScopedOutcomes, entry: anytype, outcome: *const [4]u8) !?ReplayReceipt {
         const request = entry.content.request;
         const bytes = entry.content.bytes();
-        const fingerprint = try request_identity.fromAdmitted(bytes);
+        const fingerprint = try request_envelope.fromAdmitted(bytes);
         if (entry.request_class == .control) return error.ConflictingHandoff;
         if (entry.request_class == .command) return .{
             .index = entry.slot.index,
@@ -753,10 +753,10 @@ test "QuePaxa return keeps only opaque IDs but witnesses every scoped outcome" {
 
     const request = Log.slotBoundRequest(1, 9);
     try std.testing.expectEqual(request, Log.windowedRequest(1, 9));
-    const windowed = try request_identity.Statement.encodeWindowed(a, @splat(13), "{\"row\":1}");
+    const windowed = try request_envelope.Statement.encodeWindowed(a, @splat(13), "{\"row\":1}");
     defer a.free(windowed);
-    const fingerprint: request_identity.Digest = @splat(42);
-    const command = try request_identity.Statement.encode(a, request, fingerprint, "{\"row\":2}");
+    const fingerprint: request_envelope.Digest = @splat(42);
+    const command = try request_envelope.Statement.encode(a, request, fingerprint, "{\"row\":2}");
     defer a.free(command);
     const destination: returns.Destination = .{
         .migration = 92,

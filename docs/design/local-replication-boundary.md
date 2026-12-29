@@ -100,6 +100,14 @@ its original receipt and required outgoing records together. A second
 host callback must never append those records. Inbound replication advances
 the applied LSN without publishing the same row back to its source.
 
+The public write path checks the current credential, physical table grant
+and owner before probing a receipt. A match returns its original outcome
+before evaluating present-day schema checks, defaults or triggers. Only
+an explicit miss on a primary accepting new writes permits preparation.
+The ordered storage operation still checks the key atomically with the
+mutation, so concurrent misses cannot apply twice. An unavailable owner
+or ambiguous lookup never becomes a fresh write.
+
 A role change fences the former primary and checks the promoted prefix.
 If the standby received the mutation and receipt, retry returns the stored
 outcome even if a graph constraint became active or replay still lags.

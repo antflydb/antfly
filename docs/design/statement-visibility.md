@@ -136,6 +136,26 @@ of the prior prefix for the same logical key. The handoff permit and
 incarnation fence still apply to the first new proposal. Return history
 cannot authorize a different command or a new durable identity.
 
+For a time-limited key the authoritative history is the issuing quorum
+log. Both local and forwarded writes use the same stamped statement
+admission. Check group, incarnation, expiry and the original fingerprint
+against the recovered prefix before freezing rows. Recheck the prefix
+and configuration atomically when ordering the command. The log owns
+the result for its retry window. Applying this stamp creates no permanent
+client marker and cannot reserve graph authority.
+
+### Return to Raft
+
+A slot-bound nonce, windowed key and durable request can all have the
+same numeric ID. Export only durable commands into the destination's
+request namespace. Bind the ordered positions, values and outcomes of
+the other commands to the return plan. Every voter checks the complete
+prefix and the outcomes against its own application journal. A conflicting
+voter cannot authorize the image. An old nonempty return authorization
+cannot establish the class of its exported requests on remount. Reject
+it and require a newly verified return. Empty plans remain compatible.
+This pre-release cutover is confined to distributed returns.
+
 A historical graph replay can use an old physical owner only for the
 exact applied receipt. An incomplete proof must not authorize serving
 traffic. A split can drain a metadata-owned transaction without a native
