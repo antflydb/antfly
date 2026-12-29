@@ -2544,16 +2544,6 @@ pub const first_e2b_cuda_q4_0_q8_1_argmax_kernel_id = "antfly_q4_0_q8_1_argmax_r
 pub const first_e2b_cuda_q4_0_q8_1_argmax_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_q8_1_argmax_e2b_tile8.cu";
 pub const first_e2b_cuda_q4_0_q8_1_argmax_ptx_path = "/tmp/antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1.fatbin";
 pub const first_e2b_cuda_q4_0_q8_1_argmax_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_q8_1_argmax_source_path ++ " -o " ++ first_e2b_cuda_q4_0_q8_1_argmax_ptx_path;
-pub const first_cuda_q6_k_q8_1_argmax_k2560_kernel_id = "antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1";
-pub const first_cuda_q6_k_q8_1_argmax_k2560_source_path = "src/ops/cuda/generated/quant_kernel_q6_k_q8_1_argmax_k2560_tile8.cu";
-pub const first_cuda_q6_k_q8_1_argmax_k2560_ptx_path = "/tmp/antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1.fatbin";
-pub const first_cuda_q6_k_q8_1_argmax_k2560_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_cuda_q6_k_q8_1_argmax_k2560_source_path ++ " -o " ++ first_cuda_q6_k_q8_1_argmax_k2560_ptx_path;
-pub const first_cuda_q6_k_q8_1_argmax_k2560_source_fingerprint = sourceFingerprint(first_cuda_q6_k_q8_1_argmax_k2560_source);
-pub const first_cuda_q6_k_q8_1_argmax_k3840_kernel_id = "antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1";
-pub const first_cuda_q6_k_q8_1_argmax_k3840_source_path = "src/ops/cuda/generated/quant_kernel_q6_k_q8_1_argmax_k3840_tile8.cu";
-pub const first_cuda_q6_k_q8_1_argmax_k3840_ptx_path = "/tmp/antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1.fatbin";
-pub const first_cuda_q6_k_q8_1_argmax_k3840_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_cuda_q6_k_q8_1_argmax_k3840_source_path ++ " -o " ++ first_cuda_q6_k_q8_1_argmax_k3840_ptx_path;
-pub const first_cuda_q6_k_q8_1_argmax_k3840_source_fingerprint = sourceFingerprint(first_cuda_q6_k_q8_1_argmax_k3840_source);
 pub const first_lazy_metal_kernel_id = "antfly_q4_k_small_batch_bias_gelu_msl_v1";
 pub const first_lazy_metal_source_path = "src/ops/metal/generated/quant_kernel_q4_k_small_batch_bias_gelu.metal";
 pub const first_lazy_metal_air_path = "/tmp/antfly_q4_k_small_batch_bias_gelu_msl_v1.air";
@@ -3485,36 +3475,6 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
         .cuda_kernel = .q4_0_q8_1_argmax_e2b_tile8,
     },
     .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q6_k,
-            .row_bucket = .rows_1,
-            .epilogue = .argmax,
-            .activation = .q8_1,
-            .output = .i32,
-        } },
-        .kernel_id = first_cuda_q6_k_q8_1_argmax_k2560_kernel_id,
-        .source_path = first_cuda_q6_k_q8_1_argmax_k2560_source_path,
-        .check_command = first_cuda_q6_k_q8_1_argmax_k2560_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q6_k_q8_1_argmax_k2560_tile8,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q6_k,
-            .row_bucket = .rows_1,
-            .epilogue = .argmax,
-            .activation = .q8_1,
-            .output = .i32,
-        } },
-        .kernel_id = first_cuda_q6_k_q8_1_argmax_k3840_kernel_id,
-        .source_path = first_cuda_q6_k_q8_1_argmax_k3840_source_path,
-        .check_command = first_cuda_q6_k_q8_1_argmax_k3840_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q6_k_q8_1_argmax_k3840_tile8,
-    },
-    .{
         .backend = .metal,
         .op = .{ .microkernel = .{
             .kind = .rms_norm,
@@ -4424,8 +4384,6 @@ const first_lazy_cuda_source = renderCudaKernelSource(.q4_k_small_batch_bias_gel
 const first_general_cuda_q4_k_mmv_source = renderCudaKernelSource(.q4_k_mmv);
 const first_general_cuda_q4_0_down_q8_source = renderCudaKernelSource(.q4_0_down_q8_1);
 const first_e2b_cuda_q4_0_q8_1_argmax_source = renderCudaKernelSource(.q4_0_q8_1_argmax_e2b_tile8);
-const first_cuda_q6_k_q8_1_argmax_k2560_source = renderCudaKernelSource(.q6_k_q8_1_argmax_k2560_tile8);
-const first_cuda_q6_k_q8_1_argmax_k3840_source = renderCudaKernelSource(.q6_k_q8_1_argmax_k3840_tile8);
 const first_decode_attention_1x_cuda_source = renderCudaAttentionSource(.gqa_decode_split_kv_hd256_f32);
 const first_decode_attention_1x_cuda_hd512_source = renderCudaAttentionSource(.gqa_decode_split_kv_hd512_f32);
 const first_decode_attention_1x_cuda_split2_hd256_source = renderCudaAttentionSource(.gqa_decode_split2_kv_hd256_f32);
@@ -4575,65 +4533,6 @@ pub fn validateCudaRuntimeAttentionExternalHelpers(prefix: []const u8) !void {
             return error.CudaRuntimeAttentionExternalHelperDrift;
         }
     }
-}
-
-/// Runtime-wired dev CUDA candidates still rendered into the quant-owned
-/// region: the Q4_0 candidates (and the q8_1 row quantizer) are the lib/tile
-/// family quant_cuda.q4_0_q8_1_candidates.
-fn cudaDevRegionArtifact(artifact: GeneratedMatmulArtifact) bool {
-    if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact)) return false;
-    for (@import("antfly_tile").q4_0_projection_rows.candidates) |entry| {
-        if (std.mem.eql(u8, entry.kernel_id, artifact.kernel_id)) return false;
-    }
-    return true;
-}
-
-/// Renders runtime-wired CUDA matmul candidates that remain dev-only. These
-/// bodies live in their own bundle region after the shared Antfly Q4/Q8 helper
-/// definitions, so renderer output can reference those helpers directly.
-pub fn renderCudaRuntimeDevMatmulRegion(allocator: std.mem.Allocator) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(allocator);
-    var emitted: usize = 0;
-    for (first_generated_matmul_artifacts) |artifact| {
-        if (!cudaDevRegionArtifact(artifact)) continue;
-        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-        const plan_id = try cuda_renderer.planId(plan, allocator);
-        defer allocator.free(plan_id);
-        const body = try cuda_renderer.renderBodyAlloc(allocator, plan);
-        defer allocator.free(body);
-
-        if (emitted != 0) try out.append(allocator, '\n');
-        try out.appendSlice(allocator, "// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.\n");
-        try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
-        try out.appendSlice(allocator, body);
-        if (body.len == 0 or body[body.len - 1] != '\n') try out.append(allocator, '\n');
-        emitted += 1;
-    }
-    if (emitted == 0) return error.MissingCudaRenderPlan;
-    // Plans bake their shape constants in; share each repeated body.
-    const raw = try out.toOwnedSlice(allocator);
-    defer allocator.free(raw);
-    return cuda_kernel_fold.fold(allocator, raw);
-}
-
-/// Verifies that renderer helpers intentionally kept outside the owned dev
-/// matmul region are defined exactly once before it. This prevents a fresh
-/// region from compiling against stale or reordered helper implementations.
-pub fn validateCudaRuntimeDevMatmulExternalHelpers(prefix: []const u8) !void {
-    var checked_candidates: usize = 0;
-    for (first_generated_matmul_artifacts) |artifact| {
-        if (!cudaDevRegionArtifact(artifact)) continue;
-        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-        for (cuda_renderer.supportFor(plan.lowering).helpers) |helper| {
-            var storage: [32768]u8 = undefined;
-            var fixed = std.heap.FixedBufferAllocator.init(&storage);
-            const rendered = try helper.renderRuntimeAlloc(fixed.allocator());
-            if (std.mem.count(u8, prefix, rendered) != 1) return error.CudaRuntimeDevMatmulExternalHelperDrift;
-        }
-        checked_candidates += 1;
-    }
-    if (checked_candidates == 0) return error.MissingCudaRenderPlan;
 }
 
 // Renders the runtime-embedded quant kernel region of
@@ -5986,8 +5885,6 @@ pub fn artifactRuntimeWired(artifact: GeneratedMatmulArtifact) bool {
         return switch (kind) {
             .q4_0_down_q8_1,
             .q4_0_q8_1_argmax_e2b_tile8,
-            .q6_k_q8_1_argmax_k2560_tile8,
-            .q6_k_q8_1_argmax_k3840_tile8,
             => true,
             .q4_k_small_batch_bias_gelu,
             .q4_k_mmv,
@@ -6057,13 +5954,7 @@ fn artifactRuntimeGateEnvText(artifact: GeneratedMatmulArtifact) []const u8 {
 fn artifactCandidateOptInGateEnv(artifact: GeneratedMatmulArtifact) ?[*:0]const u8 {
     if (!artifactRuntimeWired(artifact)) return null;
     if (artifact.backend == .cuda) {
-        const kind = artifact.cuda_kernel orelse return null;
-        switch (kind) {
-            .q6_k_q8_1_argmax_k2560_tile8,
-            .q6_k_q8_1_argmax_k3840_tile8,
-            => return "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX",
-            else => {},
-        }
+        _ = artifact.cuda_kernel orelse return null;
         return switch (artifact.row_bucket) {
             .rows_1 => switch (artifact.epilogue) {
                 .argmax => "ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX",
@@ -7274,7 +7165,7 @@ test "quant kernel compiler runtime-wired Q4_0 CUDA candidates are the lib/tile 
     const rows = @import("antfly_tile").q4_0_projection_rows;
     var index: usize = 0;
     for (first_generated_matmul_artifacts) |artifact| {
-        if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact) or cudaDevRegionArtifact(artifact)) continue;
+        if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact)) continue;
         try std.testing.expect(index < rows.candidates.len);
         const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
         const plan_id = try cuda_renderer.planId(plan, std.testing.allocator);
@@ -7406,38 +7297,6 @@ test "quant kernel compiler renders the runtime-wired CUDA attention region dete
     for (cuda_renderer.attention_runtime_external_helpers) |helper| {
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, first, helper.source));
     }
-}
-
-test "quant kernel compiler renders runtime-wired dev CUDA matmul candidates deterministically" {
-    const first = try renderCudaRuntimeDevMatmulRegion(std.testing.allocator);
-    defer std.testing.allocator.free(first);
-    const second = try renderCudaRuntimeDevMatmulRegion(std.testing.allocator);
-    defer std.testing.allocator.free(second);
-    try std.testing.expectEqualStrings(first, second);
-    const unfolded = try cuda_kernel_fold.unfold(std.testing.allocator, first);
-    defer std.testing.allocator.free(unfolded);
-
-    var runtime_dev_count: usize = 0;
-    for (first_generated_matmul_artifacts) |artifact| {
-        if (!cudaDevRegionArtifact(artifact)) continue;
-        runtime_dev_count += 1;
-        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-        const plan_id = try cuda_renderer.planId(plan, std.testing.allocator);
-        defer std.testing.allocator.free(plan_id);
-        const metadata = try std.fmt.allocPrint(std.testing.allocator, "kernel_id={s} plan_id={s}", .{ plan.kernel_id, plan_id });
-        defer std.testing.allocator.free(metadata);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, metadata));
-
-        const body = try cuda_renderer.renderBodyAlloc(std.testing.allocator, plan);
-        defer std.testing.allocator.free(body);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, unfolded, body));
-        const declaration = try std.fmt.allocPrint(std.testing.allocator, "extern \"C\" __global__ void {s}(", .{plan.kernel_id});
-        defer std.testing.allocator.free(declaration);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, declaration));
-    }
-    // The other runtime-wired candidate (the Q4_0 LM-head argmax) is lib/tile quant_cuda.q4_0_q8_1_candidates.
-    try std.testing.expectEqual(@as(usize, 2), runtime_dev_count);
-    try std.testing.expect(!std.mem.containsAtLeast(u8, first, 1, "antfly_q4_0_"));
 }
 
 test "quant kernel compiler CUDA attention candidate stays in sync with the runtime bundle" {
@@ -7627,12 +7486,8 @@ fn cudaEpilogueFor(epilogue: Epilogue) ?cuda_renderer.EpilogueKind {
 }
 
 fn cudaProductionBaselineForArtifact(artifact: anytype, op: MatmulArtifactOp) []const u8 {
-    const kind = artifact.cuda_kernel orelse
-        return productionKernelId(.cuda, op.format, op.row_bucket, op.epilogue);
-    return switch (kind) {
-        .q6_k_q8_1_argmax_k3840_tile8 => "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8+antfly_argmax_reduce_rows_pairs_f32_w16",
-        else => productionKernelId(.cuda, op.format, op.row_bucket, op.epilogue),
-    };
+    _ = artifact;
+    return productionKernelId(.cuda, op.format, op.row_bucket, op.epilogue);
 }
 
 /// Builds the canonical CUDA backend plan from the authoritative artifact
@@ -7777,8 +7632,6 @@ fn cudaSourceForKind(kind: cuda_renderer.KernelKind) []const u8 {
         .q4_k_mmv => first_general_cuda_q4_k_mmv_source,
         .q4_0_down_q8_1 => first_general_cuda_q4_0_down_q8_source,
         .q4_0_q8_1_argmax_e2b_tile8 => first_e2b_cuda_q4_0_q8_1_argmax_source,
-        .q6_k_q8_1_argmax_k2560_tile8 => first_cuda_q6_k_q8_1_argmax_k2560_source,
-        .q6_k_q8_1_argmax_k3840_tile8 => first_cuda_q6_k_q8_1_argmax_k3840_source,
     };
 }
 
@@ -9278,8 +9131,8 @@ test "quant kernel compiler artifact manifest serializes generated candidates" {
             if (!artifact.production_enabled) cuda_runtime_wired_dev_count += 1;
         }
     }
-    try std.testing.expectEqual(@as(usize, 20), cuda_runtime_wired_count);
-    try std.testing.expectEqual(@as(usize, 15), cuda_runtime_wired_dev_count);
+    try std.testing.expectEqual(@as(usize, 18), cuda_runtime_wired_count);
+    try std.testing.expectEqual(@as(usize, 13), cuda_runtime_wired_dev_count);
     const awaiting_metal_promotion_count = runtime_wired_artifacts - first_metal_runtime_evidence_count - blocked_metal_promotion_count;
     const blocked_speedup_count = metalPromotionBlockerEvidenceCount("speedup_gate_missing");
     const blocked_evidence_path_count = metalPromotionBlockerEvidencePathCount();
@@ -9304,7 +9157,6 @@ test "quant kernel compiler artifact manifest serializes generated candidates" {
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_DOWN_Q8\""));
     try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_"));
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 2, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH\""));
     try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_DISABLE_ANTFLY_Q8_0_SMALL_BATCH\""));
     try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_RELU\""));
@@ -11180,75 +11032,6 @@ test "quant kernel compiler carries runtime-wired E2B Q8 LM argmax candidate" {
     try std.testing.expectEqual(FallbackReason.generated_runtime_not_wired, route.fallback_reason);
     try std.testing.expectEqual(IROp.write_argmax_pair, compiled.ir.ops[compiled.ir.ops.len - 1]);
     try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "value == best_value && col < best_index"));
-}
-
-test "quant kernel compiler carries standalone K2560 Q6_K Q8_1 argmax candidate" {
-    const artifact = generatedArtifactForKernel(.cuda, first_cuda_q6_k_q8_1_argmax_k2560_kernel_id) orelse
-        return error.MissingGeneratedArtifact;
-    try std.testing.expect(!artifact.production_enabled);
-    try std.testing.expect(artifactRuntimeWired(artifact));
-    try std.testing.expectEqualStrings(
-        "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX",
-        std.mem.span(artifactRuntimeGateEnv(artifact).?),
-    );
-    try std.testing.expectEqualStrings("awaiting_cuda_promotion_evidence", artifactPromotionBlocker(artifact));
-
-    const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-    try std.testing.expectEqual(cuda_renderer.KernelKind.q6_k_q8_1_argmax_k2560_tile8, plan.kind);
-    try std.testing.expectEqual(@as(u32, 2560), plan.launch.input_dim.fixed);
-    try std.testing.expectEqual(@as(u32, 262144), plan.launch.output_dim.fixed);
-    try std.testing.expectEqual(@as(u16, 160), plan.launch.threads_per_block);
-    try std.testing.expectEqualStrings(
-        "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b+antfly_argmax_reduce_rows_pairs_f32_w16",
-        plan.production_baseline,
-    );
-
-    const compiled = compileQuantKernelArtifactSource(artifact) orelse return error.MissingCompiledQuantKernelSource;
-    try std.testing.expectEqual(LoweringRoute.handwritten_production, compiled.lowering.production_route);
-    try std.testing.expectEqual(LoweringRoute.generated_dev_candidate, compiled.lowering.candidate_route);
-    try std.testing.expectEqual(FallbackReason.generated_runtime_not_wired, compiled.lowering.fallback_reason);
-    try std.testing.expectEqual(IROp.write_argmax_pair, compiled.ir.ops[compiled.ir.ops.len - 1]);
-    try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, first_cuda_q6_k_q8_1_argmax_k2560_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_q8_1_dot16_sub"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "sumi = __dp4a(antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_pack4"));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, compiled.source, 1, "sumi = __dp4a(antfly_pack_q6_k_i8x4_sub"));
-    try std.testing.expect(first_cuda_q6_k_q8_1_argmax_k2560_source_fingerprint != 0);
-}
-
-test "quant kernel compiler carries standalone K3840 Q6_K Q8_1 argmax candidate" {
-    const artifact = generatedArtifactForKernel(.cuda, first_cuda_q6_k_q8_1_argmax_k3840_kernel_id) orelse
-        return error.MissingGeneratedArtifact;
-    try std.testing.expect(!artifact.production_enabled);
-    try std.testing.expect(artifactRuntimeWired(artifact));
-    try std.testing.expectEqualStrings(
-        "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX",
-        std.mem.span(artifactRuntimeGateEnv(artifact).?),
-    );
-    try std.testing.expectEqual(ActivationEncoding.q8_1, artifact.activation);
-    try std.testing.expectEqual(OutputEncoding.i32, artifact.output);
-
-    const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-    try std.testing.expectEqual(cuda_renderer.KernelKind.q6_k_q8_1_argmax_k3840_tile8, plan.kind);
-    try std.testing.expectEqual(@as(u32, 3840), plan.launch.input_dim.fixed);
-    try std.testing.expectEqual(@as(u32, 262144), plan.launch.output_dim.fixed);
-    try std.testing.expectEqual(@as(u16, 256), plan.launch.threads_per_block);
-    try std.testing.expectEqual(@as(u32, 256), plan.launch.static_shared_memory_bytes);
-    try std.testing.expectEqualStrings(
-        "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8+antfly_argmax_reduce_rows_pairs_f32_w16",
-        plan.production_baseline,
-    );
-
-    const compiled = compileQuantKernelArtifactSource(artifact) orelse return error.MissingCompiledQuantKernelSource;
-    try std.testing.expectEqual(LoweringRoute.handwritten_production, compiled.lowering.production_route);
-    try std.testing.expectEqual(LoweringRoute.generated_dev_candidate, compiled.lowering.candidate_route);
-    try std.testing.expectEqual(FallbackReason.generated_runtime_not_wired, compiled.lowering.fallback_reason);
-    try std.testing.expectEqualStrings(plan.production_baseline, compiled.lowering.production_kernel_id);
-    try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "const unsigned int task_threads = 240u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "if (tid < task_threads)"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1_q6_k_q8_1_dot16_sub"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "sumi = __dp4a(antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1_q6_k_pack4"));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, compiled.source, 1, "sumi = __dp4a(antfly_pack_q6_k_i8x4_sub"));
-    try std.testing.expect(first_cuda_q6_k_q8_1_argmax_k3840_source_fingerprint != 0);
 }
 
 test "quant kernel compiler runtime region embeds the RMSNorm microkernel body" {

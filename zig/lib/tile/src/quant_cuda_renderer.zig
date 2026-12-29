@@ -36,8 +36,6 @@ pub const KernelKind = enum {
     q4_k_mmv,
     q4_0_down_q8_1,
     q4_0_q8_1_argmax_e2b_tile8,
-    q6_k_q8_1_argmax_k2560_tile8,
-    q6_k_q8_1_argmax_k3840_tile8,
 };
 
 pub const GridMapping = enum {
@@ -119,7 +117,6 @@ pub const QuantDecodePrimitive = enum {
     /// Historical Antfly 36-byte activation block. Bytes 2..3 are zero and
     /// Q4 nibbles are centered before DP4A.
     q4_0_q8_zp_dp4a,
-    q6_k_q8_1_dp4a,
 };
 
 pub const ReductionPrimitive = enum {
@@ -150,20 +147,11 @@ pub const Q4Q8ArgmaxLowering = struct {
     warps_per_block: u8,
 };
 
-pub const Q6KQ8ArgmaxLowering = struct {
-    decode: QuantDecodePrimitive = .q6_k_q8_1_dp4a,
-    reduction: ReductionPrimitive = .warp_sum_then_argmax_pairs,
-    input_blocks: u16,
-    columns_per_block: u8,
-    warps_per_block: u8,
-};
-
 pub const KernelLowering = union(enum) {
     q4_k_small_batch: Q4KSmallBatchLowering,
     q4_k_projection: Q4KSmallBatchLowering,
     q4_0_down_q8_1: DownQ8Lowering,
     q4_0_q8_1_argmax: Q4Q8ArgmaxLowering,
-    q6_k_q8_1_argmax: Q6KQ8ArgmaxLowering,
 
     pub fn validate(self: KernelLowering) !void {
         switch (self) {
@@ -192,15 +180,6 @@ pub const KernelLowering = union(enum) {
                     lowering.warps_per_block == 0)
                 {
                     return error.InvalidQ4Q8ArgmaxLowering;
-                }
-            },
-            .q6_k_q8_1_argmax => |lowering| {
-                if (lowering.decode != .q6_k_q8_1_dp4a or
-                    lowering.reduction != .warp_sum_then_argmax_pairs or
-                    lowering.input_blocks == 0 or lowering.columns_per_block != 8 or
-                    lowering.warps_per_block == 0)
-                {
-                    return error.InvalidQ6KQ8ArgmaxLowering;
                 }
             },
         }
@@ -266,26 +245,6 @@ fn validatePlanOwnedLowering(launch: LaunchMetadata, lowering: KernelLowering) !
                 launch.static_shared_memory_bytes != expected_shared)
             {
                 return error.Q4Q8ArgmaxTopologyDoesNotMatchLowering;
-            }
-        },
-        .q6_k_q8_1_argmax => |argmax| {
-            if (launch.rows.fixed != 1 or launch.rows.min > 1 or
-                (launch.rows.max != 0 and launch.rows.max != 1) or
-                launch.input_dim.fixed == 0 or launch.output_dim.fixed == 0 or
-                launch.input_dim.fixed % 256 != 0 or
-                launch.input_dim.fixed / 256 != argmax.input_blocks or
-                launch.output_cols_per_block != argmax.columns_per_block)
-            {
-                return error.Q6KQ8ArgmaxShapeDoesNotMatchLowering;
-            }
-            const expected_threads = @as(u32, argmax.warps_per_block) * 32;
-            const task_threads = @as(u32, argmax.input_blocks) * 16;
-            const expected_shared = @as(u32, argmax.columns_per_block) * argmax.warps_per_block * @sizeOf(f32);
-            if (task_threads > expected_threads or expected_threads - task_threads >= 32 or
-                launch.threads_per_block != expected_threads or
-                launch.static_shared_memory_bytes != expected_shared)
-            {
-                return error.Q6KQ8ArgmaxTopologyDoesNotMatchLowering;
             }
         },
         else => {},
@@ -978,50 +937,6 @@ pub fn planFor(kind: KernelKind) RenderPlan {
                 .warps_per_block = 3,
             } },
         },
-        .q6_k_q8_1_argmax_k2560_tile8 => .{
-            .kind = kind,
-            .route = .{ .format = .q6_k, .row_bucket = .rows_1, .epilogue = .argmax, .dispatch = .mmv },
-            .kernel_id = "antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1",
-            .production_baseline = "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b+antfly_argmax_reduce_rows_pairs_f32_w16",
-            .production_enabled = false,
-            .launch = .{
-                .grid = .flattened_rows_by_output_blocks,
-                .threads_per_block = 160,
-                .output_rows_per_block = 1,
-                .output_cols_per_block = 8,
-                .static_shared_memory_bytes = 160,
-                .rows = .{ .min = 1, .max = 1, .fixed = 1 },
-                .input_dim = .{ .multiple_of = 256, .fixed = 2560 },
-                .output_dim = .{ .multiple_of = 8, .fixed = 262144 },
-            },
-            .lowering = .{ .q6_k_q8_1_argmax = .{
-                .input_blocks = 10,
-                .columns_per_block = 8,
-                .warps_per_block = 5,
-            } },
-        },
-        .q6_k_q8_1_argmax_k3840_tile8 => .{
-            .kind = kind,
-            .route = .{ .format = .q6_k, .row_bucket = .rows_1, .epilogue = .argmax, .dispatch = .mmv },
-            .kernel_id = "antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1",
-            .production_baseline = "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8+antfly_argmax_reduce_rows_pairs_f32_w16",
-            .production_enabled = false,
-            .launch = .{
-                .grid = .flattened_rows_by_output_blocks,
-                .threads_per_block = 256,
-                .output_rows_per_block = 1,
-                .output_cols_per_block = 8,
-                .static_shared_memory_bytes = 256,
-                .rows = .{ .min = 1, .max = 1, .fixed = 1 },
-                .input_dim = .{ .multiple_of = 256, .fixed = 3840 },
-                .output_dim = .{ .multiple_of = 8, .fixed = 262144 },
-            },
-            .lowering = .{ .q6_k_q8_1_argmax = .{
-                .input_blocks = 15,
-                .columns_per_block = 8,
-                .warps_per_block = 8,
-            } },
-        },
     };
 }
 
@@ -1491,12 +1406,6 @@ fn promotionComment(kind: KernelKind) []const u8 {
         .q4_0_q8_1_argmax_e2b_tile8 =>
         \\// Runtime-wired E2B candidate behind ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX;
         \\// production stays disabled until exact-token and full-chain benchmark gates pass.
-        ,
-        .q6_k_q8_1_argmax_k2560_tile8,
-        .q6_k_q8_1_argmax_k3840_tile8,
-        =>
-        \\// Standalone shape candidates. The handwritten Q6_K x Q8_1 LM-head route
-        \\// remains authoritative until exact-token and target-specific speed gates pass.
         ,
         .q4_0_down_q8_1 =>
         \\// Qualified on sequential benchmark evidence vs the handwritten CUDA baseline;
@@ -2194,13 +2103,6 @@ const helper_antfly_q6k_sub_scale_f32 = SourceFragment{
     .recipe = quant_recipe.q6SubblockScale(),
 };
 
-const q6_k_q8_helpers = [_]SourceFragment{
-    helper_half_le_to_float,
-    helper_half_bits_to_float,
-    helper_warp_reduce_sum_f32,
-    helper_q6_k_sub_scale_f32,
-};
-
 /// One definition per helper in the runtime bundle. Standalone artifacts use
 /// these same fragments; the code generator owns the runtime copies as well.
 pub const runtime_shared_helpers = [_]SourceFragment{
@@ -2561,7 +2463,6 @@ pub fn supportFor(lowering: KernelLowering) KernelSupport {
         .q4_k_projection => .{ .includes = &includes_cuda_fp16_stdint, .helpers = &q4_k_projection_helpers },
         .q4_0_down_q8_1 => .{ .includes = &includes_cuda_fp16, .helpers = &q4_0_down_q8_helpers },
         .q4_0_q8_1_argmax => .{ .includes = &includes_cuda_fp16, .helpers = &q4_0_down_q8_helpers },
-        .q6_k_q8_1_argmax => .{ .includes = &includes_cuda_fp16, .helpers = &q6_k_q8_helpers },
     };
 }
 
@@ -2579,7 +2480,6 @@ fn renderBody(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), pl
         .q4_k_projection => try out.appendSlice(allocator, body_q4_k_mmv.source),
         .q4_0_down_q8_1 => try renderDownQ8Body(allocator, out, plan),
         .q4_0_q8_1_argmax => try renderTileCandidateBody(allocator, out, plan),
-        .q6_k_q8_1_argmax => try renderQ6KQ8ArgmaxBody(allocator, out, plan),
     }
 }
 
@@ -2603,172 +2503,6 @@ fn renderTileCandidateBody(allocator: std.mem.Allocator, out: *std.ArrayListUnma
     return error.MissingTileCandidateSource;
 }
 
-fn renderQ6KQ8ArgmaxBody(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayListUnmanaged(u8),
-    plan: RenderPlan,
-) !void {
-    const lowering = switch (plan.lowering) {
-        .q6_k_q8_1_argmax => |value| value,
-        else => return error.InvalidQ6KQ8ArgmaxLowering,
-    };
-    const rows = plan.launch.rows.fixed;
-    const input_dim = plan.launch.input_dim.fixed;
-    const output_dim = plan.launch.output_dim.fixed;
-    const threads = plan.launch.threads_per_block;
-    const task_threads = @as(u32, lowering.input_blocks) * 16;
-
-    // Keep this helper in the renderer-owned body rather than the runtime
-    // bundle's shared helper prefix: each candidate gets a unique name and the
-    // codegen marker region can regenerate it without hand-maintained copies.
-    const pack4_helper = try std.fmt.allocPrint(allocator, "{s}_q6_k_pack4", .{plan.kernel_id});
-    defer allocator.free(pack4_helper);
-    const dot16_helper = try std.fmt.allocPrint(allocator, "{s}_q6_k_q8_1_dot16_sub", .{plan.kernel_id});
-    defer allocator.free(dot16_helper);
-
-    try appendFmt(
-        allocator,
-        out,
-        \\static __device__ __forceinline__ int {s}(
-        \\    const unsigned char* ql,
-        \\    const unsigned char* qh,
-        \\    unsigned int nibble_shift,
-        \\    unsigned int qh_shift,
-        \\    unsigned int offset
-        \\) {{
-        \\    const unsigned int q0 = ((unsigned int)(ql[offset + 0u] >> nibble_shift) & 0x0fu) | (((unsigned int)(qh[offset + 0u] >> qh_shift) & 0x03u) << 4u);
-        \\    const unsigned int q1 = ((unsigned int)(ql[offset + 1u] >> nibble_shift) & 0x0fu) | (((unsigned int)(qh[offset + 1u] >> qh_shift) & 0x03u) << 4u);
-        \\    const unsigned int q2 = ((unsigned int)(ql[offset + 2u] >> nibble_shift) & 0x0fu) | (((unsigned int)(qh[offset + 2u] >> qh_shift) & 0x03u) << 4u);
-        \\    const unsigned int q3 = ((unsigned int)(ql[offset + 3u] >> nibble_shift) & 0x0fu) | (((unsigned int)(qh[offset + 3u] >> qh_shift) & 0x03u) << 4u);
-        \\    const unsigned int p0 = (q0 - 32u) & 0xffu;
-        \\    const unsigned int p1 = (q1 - 32u) & 0xffu;
-        \\    const unsigned int p2 = (q2 - 32u) & 0xffu;
-        \\    const unsigned int p3 = (q3 - 32u) & 0xffu;
-        \\    return (int)(p0 | (p1 << 8u) | (p2 << 16u) | (p3 << 24u));
-        \\}}
-        \\
-        \\static __device__ __forceinline__ int {s}(
-        \\    const unsigned char* block,
-        \\    unsigned int sub,
-        \\    int q8_pack0,
-        \\    int q8_pack1,
-        \\    int q8_pack2,
-        \\    int q8_pack3
-        \\) {{
-        \\    const unsigned int half = sub >> 3u;
-        \\    const unsigned int group = (sub & 7u) >> 1u;
-        \\    const unsigned int l_base = (sub & 1u) * 16u;
-        \\    const unsigned int ql_off = half * 64u + (group & 1u) * 32u;
-        \\    const unsigned int qh_off = half * 32u;
-        \\    const unsigned int qh_shift = group << 1u;
-        \\    const unsigned int nibble_shift = (group >> 1u) << 2u;
-        \\    const unsigned char* ql = block + ql_off + l_base;
-        \\    const unsigned char* qh = block + 128u + qh_off + l_base;
-        \\    int sumi = 0;
-        \\    sumi = __dp4a({s}(ql, qh, nibble_shift, qh_shift, 0u), q8_pack0, sumi);
-        \\    sumi = __dp4a({s}(ql, qh, nibble_shift, qh_shift, 4u), q8_pack1, sumi);
-        \\    sumi = __dp4a({s}(ql, qh, nibble_shift, qh_shift, 8u), q8_pack2, sumi);
-        \\    sumi = __dp4a({s}(ql, qh, nibble_shift, qh_shift, 12u), q8_pack3, sumi);
-        \\    return sumi;
-        \\}}
-        \\
-    ,
-        .{ pack4_helper, dot16_helper, pack4_helper, pack4_helper, pack4_helper, pack4_helper },
-    );
-
-    try appendFmt(allocator, out, "extern \"C\" __global__ void {s}(\n", .{plan.kernel_id});
-    try out.appendSlice(allocator,
-        \\    float* partial_values,
-        \\    unsigned int* partial_indices,
-        \\    const unsigned char* q8_input,
-        \\    const unsigned char* weight,
-        \\    const int* suppress_token_ids,
-        \\    unsigned int rows,
-        \\    unsigned int in_dim,
-        \\    unsigned int out_dim,
-        \\    unsigned int suppress_count
-        \\) {
-        \\    (void)suppress_token_ids;
-    );
-    try appendFmt(
-        allocator,
-        out,
-        "\n    const unsigned int cols = {d}u;\n" ++
-            "    const unsigned int row_blocks = {d}u;\n" ++
-            "    const unsigned int task_threads = {d}u;\n" ++
-            "    if (rows != {d}u || in_dim != {d}u || out_dim != {d}u || suppress_count != 0u || blockDim.x != {d}u) return;\n",
-        .{ lowering.columns_per_block, lowering.input_blocks, task_threads, rows, input_dim, output_dim, threads },
-    );
-    try out.appendSlice(allocator,
-        \\
-        \\    const unsigned int global_tile = blockIdx.x;
-        \\    const unsigned int col_tile = global_tile * cols;
-        \\    const unsigned int tid = threadIdx.x;
-        \\    const unsigned int lane = tid & 31u;
-        \\    const unsigned int warp = tid >> 5u;
-    );
-    try appendFmt(allocator, out, "\n    __shared__ float warp_partial[{d}][{d}];\n", .{ lowering.columns_per_block, lowering.warps_per_block });
-    try appendFmt(allocator, out, "    float acc[{d}];\n", .{lowering.columns_per_block});
-    try out.appendSlice(allocator,
-        \\#pragma unroll
-        \\    for (unsigned int c = 0u; c < cols; ++c) acc[c] = 0.0f;
-        \\
-        \\    if (tid < task_threads) {
-        \\        const unsigned int block = tid >> 4u;
-        \\        const unsigned int sub = tid & 15u;
-        \\        const unsigned int q8_sub_block = sub >> 1u;
-        \\        const unsigned int q8_lane_base = (sub & 1u) * 16u;
-        \\        const unsigned char* q8_bp = q8_input + (block * 8u + q8_sub_block) * 36u;
-        \\        const float q8_d = antfly_half_bits_to_float(((const unsigned short*)q8_bp)[0]);
-        \\        const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-        \\        const int q8_pack0 = *(const int*)(q8_values + q8_lane_base + 0u);
-        \\        const int q8_pack1 = *(const int*)(q8_values + q8_lane_base + 4u);
-        \\        const int q8_pack2 = *(const int*)(q8_values + q8_lane_base + 8u);
-        \\        const int q8_pack3 = *(const int*)(q8_values + q8_lane_base + 12u);
-        \\#pragma unroll
-        \\        for (unsigned int c = 0u; c < cols; ++c) {
-        \\            const unsigned char* bp = weight + ((col_tile + c) * row_blocks + block) * 210u;
-    );
-    try appendFmt(
-        allocator,
-        out,
-        "\n            const int sumi = {s}(bp, sub, q8_pack0, q8_pack1, q8_pack2, q8_pack3);\n",
-        .{dot16_helper},
-    );
-    try out.appendSlice(allocator,
-        \\            acc[c] = (q8_d * antfly_q6_k_sub_scale_f32(bp, sub)) * (float)sumi;
-        \\        }
-        \\    }
-        \\
-        \\#pragma unroll
-        \\    for (unsigned int c = 0u; c < cols; ++c) {
-        \\        const float sum = antfly_warp_reduce_sum_f32(acc[c]);
-        \\        if (lane == 0u) warp_partial[c][warp] = sum;
-        \\    }
-        \\    __syncthreads();
-        \\    if (tid != 0u) return;
-        \\
-        \\    float best_value = -3.402823466e+38f;
-        \\    unsigned int best_index = 0xffffffffu;
-        \\#pragma unroll
-        \\    for (unsigned int c = 0u; c < cols; ++c) {
-        \\        float value = 0.0f;
-        \\#pragma unroll
-    );
-    try appendFmt(allocator, out, "\n        for (unsigned int w = 0u; w < {d}u; ++w) value += warp_partial[c][w];\n", .{lowering.warps_per_block});
-    try out.appendSlice(allocator,
-        \\        const unsigned int col = col_tile + c;
-        \\        if (value > best_value || (value == best_value && col < best_index)) {
-        \\            best_value = value;
-        \\            best_index = col;
-        \\        }
-        \\    }
-        \\    partial_values[global_tile] = best_value;
-        \\    partial_indices[global_tile] = best_index;
-        \\}
-    );
-}
-
 test "cuda renderer exposes exact launch metadata for every kernel family" {
     const expected = [_]struct {
         kind: KernelKind,
@@ -2781,8 +2515,6 @@ test "cuda renderer exposes exact launch metadata for every kernel family" {
         .{ .kind = .q4_k_mmv, .threads = 256, .rows = 1, .cols = 1, .shared = 1024 },
         .{ .kind = .q4_0_down_q8_1, .threads = 256, .rows = 1, .cols = 4, .shared = 128 },
         .{ .kind = .q4_0_q8_1_argmax_e2b_tile8, .threads = 96, .rows = 1, .cols = 8, .shared = 96 },
-        .{ .kind = .q6_k_q8_1_argmax_k2560_tile8, .threads = 160, .rows = 1, .cols = 8, .shared = 160 },
-        .{ .kind = .q6_k_q8_1_argmax_k3840_tile8, .threads = 256, .rows = 1, .cols = 8, .shared = 256 },
     };
     for (expected) |item| {
         const plan = planFor(item.kind);
@@ -2862,80 +2594,6 @@ test "cuda renderer owns the E2B Q4_0 Q8_1 argmax contract" {
     var bad_topology = plan;
     bad_topology.launch.threads_per_block = 128;
     try std.testing.expectError(error.Q4Q8ArgmaxTopologyDoesNotMatchLowering, bad_topology.validate());
-}
-
-test "cuda renderer owns the K2560 Q6_K Q8_1 argmax candidate contract" {
-    const plan = planFor(.q6_k_q8_1_argmax_k2560_tile8);
-    try plan.validate();
-    try std.testing.expectEqual(@as(u32, 2560), plan.launch.input_dim.fixed);
-    try std.testing.expectEqual(@as(u32, 262144), plan.launch.output_dim.fixed);
-    try std.testing.expectEqual(@as(u16, 10), plan.lowering.q6_k_q8_1_argmax.input_blocks);
-    try std.testing.expectEqual(@as(u8, 8), plan.lowering.q6_k_q8_1_argmax.columns_per_block);
-    try std.testing.expectEqual(@as(u8, 5), plan.lowering.q6_k_q8_1_argmax.warps_per_block);
-    try std.testing.expect(!plan.production_enabled);
-
-    const source = try renderKernel(std.testing.allocator, plan);
-    defer std.testing.allocator.free(source);
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "void antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1("));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "float antfly_q6_k_sub_scale_f32("));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const signed char *"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "q8_bp + 4u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_pack4"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_q8_1_dot16_sub"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const unsigned char* ql = block + ql_off + l_base"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const unsigned char* qh = block + 128u + qh_off + l_base"));
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, source, "sumi = __dp4a("));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "sumi = __dp4a(antfly_pack_q6_k_i8x4_sub"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "__shared__ float warp_partial[8][5]"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const unsigned int task_threads = 160u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "if (tid < task_threads)"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "suppress_count != 0u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "(void)suppress_token_ids;\n    const unsigned int cols"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const unsigned int warp = tid >> 5u;\n    __shared__ float"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "#pragma unroll\n        for (unsigned int w"));
-
-    var bad_shape = plan;
-    bad_shape.launch.input_dim.fixed = 3840;
-    try std.testing.expectError(error.Q6KQ8ArgmaxShapeDoesNotMatchLowering, bad_shape.validate());
-    var bad_topology = plan;
-    bad_topology.launch.threads_per_block = 192;
-    try std.testing.expectError(error.Q6KQ8ArgmaxTopologyDoesNotMatchLowering, bad_topology.validate());
-}
-
-test "cuda renderer keeps inactive K3840 argmax lanes in bounds and zeroed" {
-    const plan = planFor(.q6_k_q8_1_argmax_k3840_tile8);
-    try plan.validate();
-    try std.testing.expectEqual(@as(u32, 3840), plan.launch.input_dim.fixed);
-    try std.testing.expectEqual(@as(u32, 262144), plan.launch.output_dim.fixed);
-    try std.testing.expectEqual(@as(u16, 15), plan.lowering.q6_k_q8_1_argmax.input_blocks);
-    try std.testing.expectEqual(@as(u8, 8), plan.lowering.q6_k_q8_1_argmax.warps_per_block);
-    try std.testing.expectEqual(@as(u16, 256), plan.launch.threads_per_block);
-    try std.testing.expectEqual(@as(u32, 256), plan.launch.static_shared_memory_bytes);
-    try std.testing.expect(!plan.production_enabled);
-
-    const source = try renderKernel(std.testing.allocator, plan);
-    defer std.testing.allocator.free(source);
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "void antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1("));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const unsigned int task_threads = 240u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "__shared__ float warp_partial[8][8]"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1_q6_k_pack4"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1_q6_k_q8_1_dot16_sub"));
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, source, "sumi = __dp4a("));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "sumi = __dp4a(antfly_pack_q6_k_i8x4_sub"));
-    const inactive_guard = std.mem.indexOf(u8, source, "if (tid < task_threads)") orelse return error.MissingInactiveLaneGuard;
-    const q8_read = std.mem.indexOf(u8, source, "const unsigned char* q8_bp") orelse return error.MissingQ8Read;
-    const weight_read = std.mem.indexOf(u8, source, "const unsigned char* bp = weight") orelse return error.MissingWeightRead;
-    try std.testing.expect(inactive_guard < q8_read);
-    try std.testing.expect(inactive_guard < weight_read);
-
-    var too_few_threads = plan;
-    too_few_threads.launch.threads_per_block = 224;
-    try std.testing.expectError(error.Q6KQ8ArgmaxTopologyDoesNotMatchLowering, too_few_threads.validate());
-
-    var more_than_one_inactive_warp = plan;
-    more_than_one_inactive_warp.launch.input_dim.fixed = 3328;
-    more_than_one_inactive_warp.lowering.q6_k_q8_1_argmax.input_blocks = 13;
-    try std.testing.expectError(error.Q6KQ8ArgmaxTopologyDoesNotMatchLowering, more_than_one_inactive_warp.validate());
 }
 
 test "cuda renderer emits each helper once" {
@@ -3414,7 +3072,7 @@ pub const CudaExecutionContract = @import("cuda_execution_contract.zig").CudaExe
 
 pub fn kernelExecutionContract(kind: KernelKind) CudaExecutionContract {
     return switch (kind) {
-        .q4_k_small_batch_bias_gelu, .q4_k_mmv, .q4_0_down_q8_1, .q4_0_q8_1_argmax_e2b_tile8, .q6_k_q8_1_argmax_k2560_tile8, .q6_k_q8_1_argmax_k3840_tile8 => .portable_simt_sm75,
+        .q4_k_small_batch_bias_gelu, .q4_k_mmv, .q4_0_down_q8_1, .q4_0_q8_1_argmax_e2b_tile8 => .portable_simt_sm75,
     };
 }
 

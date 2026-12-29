@@ -1537,8 +1537,6 @@ pub const RuntimeStats = struct {
     lm_head_argmax_q4_0_q8_1_fallbacks: usize = 0,
     lm_head_argmax_fused_q4: usize = 0,
     lm_head_argmax_fused_q6: usize = 0,
-    lm_head_argmax_generated_q6_k_q8_1_hits: usize = 0,
-    lm_head_argmax_generated_q6_k_q8_1_fallbacks: usize = 0,
     lm_head_argmax_fallbacks: usize = 0,
     bf16_cublaslt_linear_calls: usize = 0,
     bf16_bucketed_linear_calls: usize = 0,
@@ -8043,7 +8041,7 @@ pub const CudaCompute = struct {
 
         // These switches are read at launch, outside the cached route gates.
         const env = platform.env;
-        return !cudaGeneratedQ6KQ8_1LmHeadArgmaxEnabled() and !cudaDisableFusedQkv() and
+        return !cudaDisableFusedQkv() and
             !cudaQ4_0LinearQ8_1Tile8Enabled() and !cudaQ4_0QkvQ8_1Tile8W8Enabled(2048) and
             !cudaQ4_0PairQ8_1Tile8Enabled() and !cudaQ4_0PairActivationQ8_1Tile8Enabled() and
             cudaQ4_0PairActivationQ8_1Tile4W8Enabled(2048) and
@@ -13650,14 +13648,6 @@ fn cudaQ4_0LinearQ8_1Tile4W8Enabled(self: *const CudaCompute, in_dim: usize) boo
 
 fn cudaQ6KLmHeadQ8_1Enabled(self: *const CudaCompute) bool {
     return self.tuned_route_gates.q6_k_lm_head_q8_1;
-}
-
-fn cudaGeneratedQ6KQ8_1LmHeadArgmaxEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX", false);
-}
-
-fn generatedQ6KQ8_1LmHeadArgmaxEligible(rows: usize, in_dim: usize, out_dim: usize, suppress_count: usize) bool {
-    return suppress_count == 0 and kernels_mod.linearQ6KQ8_1GeneratedArgmaxShapeEligible(rows, in_dim, out_dim);
 }
 
 fn cudaQ6KLmHeadTile16Enabled() bool {
@@ -27703,14 +27693,6 @@ test "CUDA suppressed argmax defers host upload during graph capture" {
     try std.testing.expect(suppressedArgmaxRequiresEagerRetry(true, 2));
 }
 
-test "generated Q6_K Q8_1 LM head excludes suppression and non-exact shapes" {
-    try std.testing.expect(generatedQ6KQ8_1LmHeadArgmaxEligible(1, 2560, 262144, 0));
-    try std.testing.expect(generatedQ6KQ8_1LmHeadArgmaxEligible(1, 3840, 262144, 0));
-    try std.testing.expect(!generatedQ6KQ8_1LmHeadArgmaxEligible(1, 2560, 262144, 1));
-    try std.testing.expect(!generatedQ6KQ8_1LmHeadArgmaxEligible(2, 2560, 262144, 0));
-    try std.testing.expect(!generatedQ6KQ8_1LmHeadArgmaxEligible(1, 4096, 262144, 0));
-}
-
 fn tryLinearQ4_0Q8_1ArgmaxE2BDevice(
     self: *CudaCompute,
     input_tensor: *const CudaTensor,
@@ -28319,70 +28301,39 @@ pub fn linearNoBiasArgmaxRowsSuppressDevice(
         };
         self.stats.lm_head_argmax_fused_q4 += 1;
     } else {
-        // The generated candidates own only their two exact greedy shapes and
-        // have no suppression loop. All other Q6 paths retain the existing
-        // handwritten dispatch, including suppressed-token requests.
-        const generated_q8_1_candidate = cudaGeneratedQ6KQ8_1LmHeadArgmaxEnabled() and
-            generatedQ6KQ8_1LmHeadArgmaxEligible(rows, in_dim, out_dim, suppress_token_ids.len);
         const a4b_exact_candidate = self.gemma4.a4b_runtime != null and rows == 1 and
             in_dim == a4b_qualification.hidden_size and
             out_dim % 8 == 0 and suppress_token_ids.len == 0;
         const prefer_a4b_exact = a4b_exact_candidate and
             self.kernels.hasGemma4A4BExactLmHeadPrimitive();
-        const launched_q8_1 = if (cudaQ6KLmHeadQ8_1Enabled(self) or generated_q8_1_candidate) blk: {
+        const launched_q8_1 = if (cudaQ6KLmHeadQ8_1Enabled(self)) blk: {
             if (!cudaQuantizedDecodeRowsEligible(rows, self.causal_decode_rows) or in_dim % 256 != 0) break :blk false;
             const q8_blocks = checkedMul(rows, in_dim / 32) catch break :blk false;
             _ = checkedMul(q8_blocks, 36) catch break :blk false;
             var prepared = prepareQ8Input(self, input_tensor, rows, in_dim) catch |err| switch (err) {
-                error.CudaGraphCaptureUnsafeTempAlloc, error.CudaKernelUnavailable, error.InvalidCudaState => {
-                    if (generated_q8_1_candidate) self.stats.lm_head_argmax_generated_q6_k_q8_1_fallbacks += 1;
-                    break :blk false;
-                },
+                error.CudaGraphCaptureUnsafeTempAlloc, error.CudaKernelUnavailable, error.InvalidCudaState => break :blk false,
                 else => return err,
             };
             defer prepared.deinit(self);
             const q8_input = prepared.buffer;
 
-            const launched_generated = if (generated_q8_1_candidate) generated: {
-                self.kernels.launchLinearQ6KQ8_1GeneratedArgmaxRowsTile8F32(
-                    &self.ctx,
-                    token_device.buffer,
-                    scratch.partial_values,
-                    scratch.partial_indices,
-                    q8_input,
-                    weight_tensor.buffer,
-                    rows,
-                    in_dim,
-                    out_dim,
-                ) catch |err| switch (err) {
-                    error.CudaKernelUnavailable, error.InvalidCudaState => {
-                        self.stats.lm_head_argmax_generated_q6_k_q8_1_fallbacks += 1;
-                        break :generated false;
-                    },
-                    else => return err,
-                };
-                self.stats.lm_head_argmax_generated_q6_k_q8_1_hits += 1;
-                break :generated true;
-            } else false;
-            if (!launched_generated) {
-                self.kernels.launchLinearQ6KQ8_1ArgmaxRowsTile8F32(
-                    &self.ctx,
-                    token_device.buffer,
-                    scratch.partial_values,
-                    scratch.partial_indices,
-                    q8_input,
-                    weight_tensor.buffer,
-                    scratch.suppression,
-                    rows,
-                    in_dim,
-                    out_dim,
-                    suppress_token_ids.len,
-                    prefer_a4b_exact,
-                ) catch |err| switch (err) {
-                    error.CudaKernelUnavailable, error.InvalidCudaState => break :blk false,
-                    else => return err,
-                };
-            }
+            self.kernels.launchLinearQ6KQ8_1ArgmaxRowsTile8F32(
+                &self.ctx,
+                token_device.buffer,
+                scratch.partial_values,
+                scratch.partial_indices,
+                q8_input,
+                weight_tensor.buffer,
+                scratch.suppression,
+                rows,
+                in_dim,
+                out_dim,
+                suppress_token_ids.len,
+                prefer_a4b_exact,
+            ) catch |err| switch (err) {
+                error.CudaKernelUnavailable, error.InvalidCudaState => break :blk false,
+                else => return err,
+            };
             break :blk true;
         } else false;
         if (a4b_exact_candidate) {

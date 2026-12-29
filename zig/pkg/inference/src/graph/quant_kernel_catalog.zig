@@ -116,37 +116,6 @@ fn q4KMmvEntry(input_dim: u32, output_dim: u32) compiler.CatalogEntry {
     };
 }
 
-fn q6KQ8ArgmaxEntry(
-    input_dim: u32,
-    output_dim: u32,
-    threads: u16,
-    comptime kernel_id: []const u8,
-) compiler.CatalogEntry {
-    const binding = registryBinding(kernel_id);
-    return .{
-        .signature = .{ .small_batch_matmul = .{
-            .format = .q6_k,
-            .row_bucket = .rows_1,
-            .dispatch = .mmv,
-            .epilogue = .argmax,
-            .activation = .q8_1,
-            .output = .i32,
-        } },
-        .runtime = .exactMatmul(1, input_dim, output_dim),
-        .target = cuda_sm89_target,
-        .schedule = .{
-            .family = "q6_k_q8_1_argmax_tile8",
-            .threads_per_block = threads,
-            .cols_per_block = 8,
-            .vector_width = 4,
-            .resources = .{ .static_shared_memory_bytes = threads },
-        },
-        .kernel_id = kernel_id,
-        .source_fingerprint = binding.source_fingerprint,
-        .production_enabled = binding.production_enabled,
-    };
-}
-
 fn q4Q8ArgmaxEntry(input_dim: u32, output_dim: u32) compiler.CatalogEntry {
     const binding = registryBinding(compiler.first_e2b_cuda_q4_0_q8_1_argmax_kernel_id);
     return .{
@@ -403,8 +372,6 @@ pub const entries = [_]compiler.CatalogEntry{
     // Greedy LM-head stage 1. Semantic keys record Q8_1 input and argmax output
     // so neither candidate can resolve as a general logits projection.
     q4Q8ArgmaxEntry(1536, 262_144),
-    q6KQ8ArgmaxEntry(2560, 262_144, 160, compiler.first_cuda_q6_k_q8_1_argmax_k2560_kernel_id),
-    q6KQ8ArgmaxEntry(3840, 262_144, 256, compiler.first_cuda_q6_k_q8_1_argmax_k3840_kernel_id),
 
     // Fused FFN down signature for the E4B 2560x10240 FFN.
     downQ8Entry(10_240, 2560, 256, compiler.first_general_cuda_q4_0_down_q8_kernel_id),
@@ -460,7 +427,6 @@ fn expectedCudaVectorWidth(plan: anytype) u8 {
         .q4_k_small_batch, .q4_k_projection => 1,
         .q4_0_down_q8_1,
         .q4_0_q8_1_argmax,
-        .q6_k_q8_1_argmax,
         => 4,
     };
 }
@@ -1047,7 +1013,7 @@ test "catalog validates Q8_1 activation and output ABI from typed artifacts" {
     var argmax_entry: ?compiler.CatalogEntry = null;
     for (entries) |entry| {
         if (std.mem.eql(u8, entry.kernel_id, compiler.first_general_cuda_q4_0_down_q8_kernel_id)) pair_entry = entry;
-        if (std.mem.eql(u8, entry.kernel_id, compiler.first_cuda_q6_k_q8_1_argmax_k2560_kernel_id)) argmax_entry = entry;
+        if (std.mem.eql(u8, entry.kernel_id, compiler.first_e2b_cuda_q4_0_q8_1_argmax_kernel_id)) argmax_entry = entry;
     }
 
     const pair = pair_entry orelse return error.MissingCatalogEntry;
@@ -1357,66 +1323,6 @@ test "catalog inventories tiled64 score-prework consumers as composite candidate
         try std.testing.expect(!candidate.production_enabled);
         try std.testing.expect(std.mem.containsAtLeast(u8, candidate.consumer_kernel_id, 1, "score_prework_tiled64"));
     }
-}
-
-test "catalog resolves exact SM89 Q6_K Q8_1 argmax family shapes" {
-    const signature = op.SpecializationSignature{ .small_batch_matmul = .{
-        .format = .q6_k,
-        .row_bucket = .rows_1,
-        .dispatch = .mmv,
-        .epilogue = .argmax,
-        .activation = .q8_1,
-        .output = .i32,
-    } };
-    const resolved = (try resolve(signature, .{
-        .rows = 1,
-        .input_dim = 2560,
-        .output_dim = 262_144,
-    }, 8, 9)) orelse return error.MissingCatalogEntry;
-    try std.testing.expectEqualStrings(compiler.first_cuda_q6_k_q8_1_argmax_k2560_kernel_id, resolved.kernel_id);
-    try std.testing.expectEqual(@as(u16, 160), resolved.schedule.threads_per_block);
-    try std.testing.expect(!resolved.production_enabled);
-
-    const resolved_k3840 = (try resolve(signature, .{
-        .rows = 1,
-        .input_dim = 3840,
-        .output_dim = 262_144,
-    }, 8, 9)) orelse return error.MissingCatalogEntry;
-    try std.testing.expectEqualStrings(compiler.first_cuda_q6_k_q8_1_argmax_k3840_kernel_id, resolved_k3840.kernel_id);
-    try std.testing.expectEqual(@as(u16, 256), resolved_k3840.schedule.threads_per_block);
-    try std.testing.expectEqual(@as(u32, 256), resolved_k3840.schedule.resources.static_shared_memory_bytes);
-    try std.testing.expect(!resolved_k3840.production_enabled);
-
-    try std.testing.expect((try resolve(signature, .{
-        .rows = 1,
-        .input_dim = 4096,
-        .output_dim = 262_144,
-    }, 8, 9)) == null);
-    // Execution eligibility follows the actual portable artifact contract;
-    // its immutable benchmark evidence remains scoped to SM89.
-    const portable = (try resolve(signature, .{
-        .rows = 1,
-        .input_dim = 2560,
-        .output_dim = 262_144,
-    }, 8, 0)) orelse return error.MissingPortableCatalogEntry;
-    try std.testing.expectEqualStrings(resolved.kernel_id, portable.kernel_id);
-    try std.testing.expectEqual(resolved.fingerprint(), portable.fingerprint());
-    try std.testing.expectEqualStrings("sm_89", portable.target.architecture);
-    try std.testing.expect(!portable.production_enabled);
-    try std.testing.expect((try resolve(signature, .{
-        .rows = 1,
-        .input_dim = 2560,
-        .output_dim = 262_144,
-    }, 7, 0)) == null);
-
-    var f32_signature = signature;
-    f32_signature.small_batch_matmul.activation = .f32;
-    f32_signature.small_batch_matmul.output = .f32;
-    try std.testing.expect((try resolve(f32_signature, .{
-        .rows = 1,
-        .input_dim = 2560,
-        .output_dim = 262_144,
-    }, 8, 9)) == null);
 }
 
 test "CUDA catalog separates portable matmul execution from immutable benchmark evidence" {

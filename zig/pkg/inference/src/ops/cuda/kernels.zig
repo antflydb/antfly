@@ -2525,8 +2525,6 @@ pub const KernelModule = struct {
     linear_q6_k_q8_1_argmax_rows_stage1_staged_rb10: driver_mod.CUfunction = null,
     linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b: driver_mod.CUfunction = null,
     linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b: driver_mod.CUfunction = null,
-    linear_q6_k_q8_1_argmax_generated_k2560: driver_mod.CUfunction = null,
-    linear_q6_k_q8_1_argmax_generated_k3840: driver_mod.CUfunction = null,
     linear_q6_k_q8_1_f32_tile8_e4b: driver_mod.CUfunction = null,
     linear_q6_k_q8_1_f32_rows_staged_rb10: driver_mod.CUfunction = null,
     argmax_reduce_rows_pairs_f32: driver_mod.CUfunction = null,
@@ -3150,8 +3148,6 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "linear_q4_0_bf16_staged")) return "antfly_linear_q4_0_bf16_staged";
         if (std.mem.eql(u8, field, "linear_q4_0_bf16_staged_64x64")) return "antfly_linear_q4_0_bf16_staged_64x64";
         if (std.mem.eql(u8, field, "linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b")) return quant_kernel_compiler.first_e2b_cuda_q4_0_q8_1_argmax_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q6_k_q8_1_argmax_generated_k2560")) return quant_kernel_compiler.first_cuda_q6_k_q8_1_argmax_k2560_kernel_id;
-        if (std.mem.eql(u8, field, "linear_q6_k_q8_1_argmax_generated_k3840")) return quant_kernel_compiler.first_cuda_q6_k_q8_1_argmax_k3840_kernel_id;
         if (std.mem.eql(u8, field, "gqa_attention_decode_scalars_generated_hd256_f32")) return cuda_kernel_renderer.generated_attention_hd256_serial_kernel_id;
         if (std.mem.eql(u8, field, "gqa_attention_decode_split_kv_hd256_stage1_f32")) return cuda_kernel_renderer.generated_attention_hd256_stage1_kernel_id;
         if (std.mem.eql(u8, field, "gqa_attention_decode_split_kv_hd256_stage2_f32")) return cuda_kernel_renderer.generated_attention_hd256_stage2_kernel_id;
@@ -3337,8 +3333,6 @@ pub const KernelModule = struct {
                 .q4_k_mmv => &self.linear_q4_k_generated_mmv,
                 .q4_0_down_q8_1 => &self.linear_q4_0_generated_down_q8,
                 .q4_0_q8_1_argmax_e2b_tile8 => &self.linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b,
-                .q6_k_q8_1_argmax_k2560_tile8 => &self.linear_q6_k_q8_1_argmax_generated_k2560,
-                .q6_k_q8_1_argmax_k3840_tile8 => &self.linear_q6_k_q8_1_argmax_generated_k3840,
             };
             return RuntimeJitFunctionMapping.one(slot, artifact.kernel_id);
         }
@@ -6189,73 +6183,6 @@ pub const KernelModule = struct {
         var reduce_params = launch_abi.addresses(.{ &dst_ptr, &arguments.partial_values, &arguments.partial_indices, &arguments.rows, &col_tiles_u32 });
         const reduce_threads: usize = if (self.argmax_reduce_rows_pairs_f32_w16 != null) 512 else f32_tiled_threads;
         try launchBlocks(reduce, ctx, rows, reduce_threads, &reduce_params);
-    }
-
-    /// Launches a shape-specialized generated Q6_K x Q8_1 greedy LM-head
-    /// stage 1. Suppression stays on the handwritten path because these
-    /// candidates intentionally omit its per-token filter.
-    pub fn launchLinearQ6KQ8_1GeneratedArgmaxRowsTile8F32(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst: buffer_mod.DeviceBuffer,
-        partial_values: buffer_mod.DeviceBuffer,
-        partial_indices: buffer_mod.DeviceBuffer,
-        input_q8_1: buffer_mod.DeviceBuffer,
-        weight_raw: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-    ) driver_mod.Error!void {
-        if (!linearQ6KQ8_1GeneratedArgmaxShapeEligible(rows, in_dim, out_dim)) return error.InvalidCudaState;
-        const stage1 = switch (in_dim) {
-            generated_q6_k_q8_1_argmax_k2560_in_dim => self.linear_q6_k_q8_1_argmax_generated_k2560 orelse return error.CudaKernelUnavailable,
-            generated_q6_k_q8_1_argmax_k3840_in_dim => self.linear_q6_k_q8_1_argmax_generated_k3840 orelse return error.CudaKernelUnavailable,
-            else => return error.InvalidCudaState,
-        };
-        const stage1_threads = generatedQ6KQ8_1ArgmaxStage1Threads(in_dim);
-        const reduce = self.argmax_reduce_rows_pairs_f32_w16 orelse return error.CudaKernelUnavailable;
-        const row_blocks = in_dim / q6_k_values_per_block;
-        const q8_row_blocks = in_dim / q8_1_values_per_block;
-        const col_tiles = (out_dim + q6_k_col_tile8 - 1) / q6_k_col_tile8;
-        const partial_count = try checkedTensorElements(rows, col_tiles);
-        try checkRawBytes(dst, try checkedTensorElements(rows, @sizeOf(u32)));
-        try checkBytes(partial_values, partial_count);
-        try checkRawBytes(partial_indices, try checkedTensorElements(partial_count, @sizeOf(u32)));
-        try checkRawBytes(input_q8_1, try checkedTensorElements(try checkedTensorElements(rows, q8_row_blocks), q8_1_block_bytes));
-        try checkRawBytes(weight_raw, try checkedTensorElements(try checkedTensorElements(out_dim, row_blocks), q6_k_block_bytes));
-
-        var partial_values_ptr = partial_values.ptr;
-        var partial_indices_ptr = partial_indices.ptr;
-        var input_ptr = input_q8_1.ptr;
-        var weight_ptr = weight_raw.ptr;
-        var suppress_ptr: u64 = 0;
-        var rows_u32 = try toU32(rows);
-        var in_dim_u32 = try toU32(in_dim);
-        var out_dim_u32 = try toU32(out_dim);
-        var suppress_count_u32: u32 = 0;
-        var stage1_params = [_]?*anyopaque{
-            @ptrCast(&partial_values_ptr),
-            @ptrCast(&partial_indices_ptr),
-            @ptrCast(&input_ptr),
-            @ptrCast(&weight_ptr),
-            @ptrCast(&suppress_ptr),
-            @ptrCast(&rows_u32),
-            @ptrCast(&in_dim_u32),
-            @ptrCast(&out_dim_u32),
-            @ptrCast(&suppress_count_u32),
-        };
-        try launchBlocks(stage1, ctx, partial_count, stage1_threads, &stage1_params);
-
-        var dst_ptr = dst.ptr;
-        var col_tiles_u32 = try toU32(col_tiles);
-        var reduce_params = [_]?*anyopaque{
-            @ptrCast(&dst_ptr),
-            @ptrCast(&partial_values_ptr),
-            @ptrCast(&partial_indices_ptr),
-            @ptrCast(&rows_u32),
-            @ptrCast(&col_tiles_u32),
-        };
-        try launchBlocks(reduce, ctx, rows, generated_q6_k_q8_1_argmax_reduce_threads, &reduce_params);
     }
 
     pub fn launchGemma4MtpPreprojectF32(
@@ -16318,14 +16245,6 @@ const generated_q4_0_q8_1_argmax_tile8_cols: usize = 8;
 const generated_q4_0_q8_1_argmax_tile8_threads: usize = 96;
 const generated_q4_0_q8_1_argmax_reduce_threads: usize = 512;
 
-const generated_q6_k_q8_1_argmax_rows: usize = 1;
-const generated_q6_k_q8_1_argmax_out_dim: usize = 262144;
-const generated_q6_k_q8_1_argmax_k2560_in_dim: usize = 2560;
-const generated_q6_k_q8_1_argmax_k3840_in_dim: usize = 3840;
-const generated_q6_k_q8_1_argmax_k2560_threads: usize = 160;
-const generated_q6_k_q8_1_argmax_k3840_threads: usize = 256;
-const generated_q6_k_q8_1_argmax_reduce_threads: usize = 512;
-
 const GeneratedQ4_0Q8_1ArgmaxLaunchBounds = struct {
     row_blocks: usize,
     col_tiles: usize,
@@ -16340,21 +16259,6 @@ pub fn linearQ4_0Q8_1ArgmaxE2BShapeEligible(rows: usize, in_dim: usize, out_dim:
     return rows == generated_q4_0_q8_1_argmax_e2b_rows and
         in_dim == generated_q4_0_q8_1_argmax_e2b_in_dim and
         out_dim == generated_q4_0_q8_1_argmax_e2b_out_dim;
-}
-
-pub fn linearQ6KQ8_1GeneratedArgmaxShapeEligible(rows: usize, in_dim: usize, out_dim: usize) bool {
-    return rows == generated_q6_k_q8_1_argmax_rows and
-        out_dim == generated_q6_k_q8_1_argmax_out_dim and
-        (in_dim == generated_q6_k_q8_1_argmax_k2560_in_dim or
-            in_dim == generated_q6_k_q8_1_argmax_k3840_in_dim);
-}
-
-fn generatedQ6KQ8_1ArgmaxStage1Threads(in_dim: usize) usize {
-    return switch (in_dim) {
-        generated_q6_k_q8_1_argmax_k2560_in_dim => generated_q6_k_q8_1_argmax_k2560_threads,
-        generated_q6_k_q8_1_argmax_k3840_in_dim => generated_q6_k_q8_1_argmax_k3840_threads,
-        else => unreachable,
-    };
 }
 
 pub fn generatedQ4_0Q8_1ArgmaxLaunchBounds(rows: usize, in_dim: usize, out_dim: usize) driver_mod.Error!GeneratedQ4_0Q8_1ArgmaxLaunchBounds {
@@ -22612,65 +22516,6 @@ test "generated CUDA Q4_0 Q8_1 E2B argmax launch contract is exact" {
             1536,
             262144,
             0,
-        ),
-    );
-}
-
-test "generated CUDA Q6_K Q8_1 argmax launch contracts are exact" {
-    try std.testing.expect(linearQ6KQ8_1GeneratedArgmaxShapeEligible(1, 2560, 262144));
-    try std.testing.expect(linearQ6KQ8_1GeneratedArgmaxShapeEligible(1, 3840, 262144));
-    try std.testing.expect(!linearQ6KQ8_1GeneratedArgmaxShapeEligible(2, 2560, 262144));
-    try std.testing.expect(!linearQ6KQ8_1GeneratedArgmaxShapeEligible(1, 4096, 262144));
-    try std.testing.expect(!linearQ6KQ8_1GeneratedArgmaxShapeEligible(1, 2560, 256000));
-    try std.testing.expectEqual(@as(usize, 160), generatedQ6KQ8_1ArgmaxStage1Threads(2560));
-    try std.testing.expectEqual(@as(usize, 256), generatedQ6KQ8_1ArgmaxStage1Threads(3840));
-    try std.testing.expectEqual(@as(usize, 512), generated_q6_k_q8_1_argmax_reduce_threads);
-
-    var module: KernelModule = .{};
-    var ctx: context_mod.CudaContext = undefined;
-    ctx.observation.store(null, .release);
-    ctx.observation_enable_failed.store(false, .release);
-    const empty_buffer: buffer_mod.DeviceBuffer = .{};
-    try std.testing.expectError(
-        error.InvalidCudaState,
-        module.launchLinearQ6KQ8_1GeneratedArgmaxRowsTile8F32(
-            &ctx,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            1,
-            2560,
-            256000,
-        ),
-    );
-    try std.testing.expectError(
-        error.CudaKernelUnavailable,
-        module.launchLinearQ6KQ8_1GeneratedArgmaxRowsTile8F32(
-            &ctx,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            1,
-            2560,
-            262144,
-        ),
-    );
-    try std.testing.expectError(
-        error.CudaKernelUnavailable,
-        module.launchLinearQ6KQ8_1GeneratedArgmaxRowsTile8F32(
-            &ctx,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            empty_buffer,
-            1,
-            3840,
-            262144,
         ),
     );
 }

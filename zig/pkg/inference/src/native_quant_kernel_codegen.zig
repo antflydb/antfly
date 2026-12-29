@@ -181,14 +181,7 @@ fn nativeSourceOwners(comptime owner_types: anytype) [owner_types.len]NativeSour
 const metal_source_owners = [_]NativeSourceOwner{
     .{ .begin = metal_runtime_region_begin_marker, .render = quant_kernel_compiler.renderMetalRuntimeQuantRegion, .split = splitMetalRuntimeRegion, .validate = checkMetalRuntimeExternalHelpers },
 };
-fn validateCudaDevMatmulHelpers(_: std.mem.Allocator, split: SourceRegion) !void {
-    try quant_kernel_compiler.validateCudaRuntimeDevMatmulExternalHelpers(split.prefix);
-}
-const cuda_runtime_source_owners = [_]NativeSourceOwner{
-    .{ .begin = cuda_runtime_dev_matmul_region_begin_marker, .render = quant_kernel_compiler.renderCudaRuntimeDevMatmulRegion, .split = splitCudaRuntimeDevMatmulRegion, .validate = validateCudaDevMatmulHelpers },
-};
 const native_source_files = [_]struct { path: []const u8, owners: []const NativeSourceOwner }{
-    .{ .path = "src/ops/cuda/artifacts/inference_cuda_kernels.cu", .owners = &cuda_runtime_source_owners },
     .{ .path = "src/backends/metal_kernels.m", .owners = &metal_source_owners },
 };
 fn nativeOwnedRegionCount() usize {
@@ -316,23 +309,6 @@ fn readCudaRuntimeSource(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
     const path = try existingSourcePath(allocator, io, cuda_runtime_source_path);
     defer if (path.owned) allocator.free(path.value);
     return std.Io.Dir.cwd().readFileAlloc(io, path.value, allocator, .limited(8 * 1024 * 1024));
-}
-
-const cuda_runtime_dev_matmul_region_begin_marker = "// quant-kernel-codegen:begin generated CUDA runtime-wired dev matmul candidates (do not edit; run: zig build quant-kernel-codegen -- --write)";
-const cuda_runtime_dev_matmul_region_end_marker = "// quant-kernel-codegen:end generated CUDA runtime-wired dev matmul candidates";
-
-const CudaRuntimeDevMatmulRegionSplit = SourceRegion;
-
-fn splitCudaRuntimeDevMatmulRegion(contents: []const u8) !SourceRegion {
-    return splitSourceRegion(contents, cuda_runtime_dev_matmul_region_begin_marker, cuda_runtime_dev_matmul_region_end_marker) catch |err| switch (err) {
-        error.SourceRegionMarkerDuplicate => error.CudaRuntimeDevMatmulRegionMarkerDuplicate,
-        else => error.CudaRuntimeDevMatmulRegionMarkerMissing,
-    };
-}
-
-fn cudaRuntimeDevMatmulRegionIsCurrent(contents: []const u8, expected: []const u8) !bool {
-    const split = try splitCudaRuntimeDevMatmulRegion(contents);
-    return std.mem.eql(u8, split.region, expected);
 }
 
 fn parseMode(args: []const []const u8) !Mode {
@@ -664,59 +640,6 @@ test "quant kernel codegen Metal runtime region matches the checked-in runtime s
     const split = try splitMetalRuntimeRegion(contents);
     try std.testing.expectEqualStrings(expected, split.region);
     try checkMetalRuntimeExternalHelpers(std.testing.allocator, split);
-}
-
-test "quant kernel codegen splits the CUDA dev matmul runtime region on exactly one marker pair" {
-    const contents = "prefix\n" ++
-        cuda_runtime_dev_matmul_region_begin_marker ++ "\n" ++
-        "generated kernel\n" ++
-        cuda_runtime_dev_matmul_region_end_marker ++ "\n" ++
-        "suffix\n";
-    const split = try splitCudaRuntimeDevMatmulRegion(contents);
-    try std.testing.expectEqualStrings("generated kernel\n", split.region);
-    try std.testing.expect(std.mem.startsWith(u8, split.prefix, "prefix\n"));
-    try std.testing.expect(std.mem.startsWith(u8, split.suffix, cuda_runtime_dev_matmul_region_end_marker));
-    try std.testing.expectError(error.CudaRuntimeDevMatmulRegionMarkerMissing, splitCudaRuntimeDevMatmulRegion("no markers"));
-    try std.testing.expectError(
-        error.CudaRuntimeDevMatmulRegionMarkerMissing,
-        splitCudaRuntimeDevMatmulRegion(cuda_runtime_dev_matmul_region_begin_marker ++ "\nbody\n"),
-    );
-    try std.testing.expectError(
-        error.CudaRuntimeDevMatmulRegionMarkerMissing,
-        splitCudaRuntimeDevMatmulRegion("body\n" ++ cuda_runtime_dev_matmul_region_end_marker ++ "\n"),
-    );
-    const reversed = cuda_runtime_dev_matmul_region_end_marker ++ "\nbody\n" ++ cuda_runtime_dev_matmul_region_begin_marker ++ "\n";
-    try std.testing.expectError(error.CudaRuntimeDevMatmulRegionMarkerMissing, splitCudaRuntimeDevMatmulRegion(reversed));
-
-    const duplicate_begin = contents ++ cuda_runtime_dev_matmul_region_begin_marker ++ "\n";
-    try std.testing.expectError(error.CudaRuntimeDevMatmulRegionMarkerDuplicate, splitCudaRuntimeDevMatmulRegion(duplicate_begin));
-    const duplicate_end = contents ++ cuda_runtime_dev_matmul_region_end_marker ++ "\n";
-    try std.testing.expectError(error.CudaRuntimeDevMatmulRegionMarkerDuplicate, splitCudaRuntimeDevMatmulRegion(duplicate_end));
-    const orphan_end_before = cuda_runtime_dev_matmul_region_end_marker ++ "\n" ++ contents;
-    try std.testing.expectError(error.CudaRuntimeDevMatmulRegionMarkerDuplicate, splitCudaRuntimeDevMatmulRegion(orphan_end_before));
-}
-
-test "quant kernel codegen checks CUDA dev matmul runtime region contents" {
-    const expected = "generated kernel\n";
-    const current = "prefix\n" ++
-        cuda_runtime_dev_matmul_region_begin_marker ++ "\n" ++
-        expected ++
-        cuda_runtime_dev_matmul_region_end_marker ++ "\n" ++
-        "suffix\n";
-    try std.testing.expect(try cudaRuntimeDevMatmulRegionIsCurrent(current, expected));
-    try std.testing.expect(!try cudaRuntimeDevMatmulRegionIsCurrent(current, "stale kernel\n"));
-}
-
-test "quant kernel codegen CUDA dev matmul runtime region matches the checked-in bundle" {
-    const expected = try quant_kernel_compiler.renderCudaRuntimeDevMatmulRegion(std.testing.allocator);
-    defer std.testing.allocator.free(expected);
-    const contents = try readCudaRuntimeSource(std.testing.allocator, std.testing.io);
-    defer std.testing.allocator.free(contents);
-    const split = try splitCudaRuntimeDevMatmulRegion(contents);
-    try std.testing.expectEqualStrings(expected, split.region);
-    try quant_kernel_compiler.validateCudaRuntimeDevMatmulExternalHelpers(split.prefix);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, expected, "extern \"C\" __global__ void antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1("));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, expected, "antfly_q4_0_"));
 }
 
 test "quant kernel codegen defaults to check mode" {

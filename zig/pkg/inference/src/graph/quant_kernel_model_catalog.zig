@@ -1528,7 +1528,7 @@ test "quant kernel model catalog preserves mixed-format gated-down candidates" {
     try std.testing.expect(saw_q6_down);
 }
 
-test "quant kernel model catalog infers tied Q6 LM head and greedy candidate" {
+test "quant kernel model catalog infers tied Q6 LM head and its greedy operation" {
     const allocator = std.testing.allocator;
     var embedding_dims = [_]u64{ 2560, 262_144 };
     var tensors = [_]gguf_format.TensorInfo{.{
@@ -1561,12 +1561,7 @@ test "quant kernel model catalog infers tied Q6 LM head and greedy candidate" {
             try std.testing.expectEqual(AotResolutionStatus.aot_missing, operation.aot_resolutions[0].status);
             saw_logits = true;
         } else if (std.mem.eql(u8, operation.operation, "tied_lm_head_argmax")) {
-            try std.testing.expectEqual(AotResolutionStatus.aot_resolved, operation.aot_resolutions[0].status);
-            try std.testing.expectEqualStrings(
-                compiler.first_cuda_q6_k_q8_1_argmax_k2560_kernel_id,
-                operation.aot_resolutions[0].kernel_id,
-            );
-            try std.testing.expect(!operation.aot_resolutions[0].production_enabled);
+            try std.testing.expectEqual(AotResolutionStatus.aot_missing, operation.aot_resolutions[0].status);
             saw_argmax = true;
         }
     }
@@ -1616,7 +1611,7 @@ test "quant kernel model catalog derives tied heads across operation list growth
     try std.testing.expectEqualStrings("tied_lm_head_argmax", operations.items[3].operation);
 }
 
-test "quant kernel model catalog derives greedy candidate from explicit LM head" {
+test "quant kernel model catalog derives the greedy operation from explicit LM head" {
     const allocator = std.testing.allocator;
     var head_dims = [_]u64{ 2560, 262_144 };
     var tensors = [_]gguf_format.TensorInfo{.{
@@ -1650,11 +1645,7 @@ test "quant kernel model catalog derives greedy candidate from explicit LM head"
             saw_explicit_head = true;
         } else if (std.mem.eql(u8, operation.operation, "lm_head_argmax")) {
             try std.testing.expect(operation.derived);
-            try std.testing.expectEqual(AotResolutionStatus.aot_resolved, operation.aot_resolutions[0].status);
-            try std.testing.expectEqualStrings(
-                compiler.first_cuda_q6_k_q8_1_argmax_k2560_kernel_id,
-                operation.aot_resolutions[0].kernel_id,
-            );
+            try std.testing.expectEqual(AotResolutionStatus.aot_missing, operation.aot_resolutions[0].status);
             saw_argmax = true;
         }
     }

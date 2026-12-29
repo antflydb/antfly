@@ -127,41 +127,6 @@ const activation_multiply_strided_activation: u32 = @backingInt(backend_contract
 
 const q6_k_values_per_block: usize = 256;
 const q6_k_block_bytes: usize = 210;
-const q6_k_q8_1_lm_argmax_rows: usize = 1;
-const q6_k_q8_1_lm_argmax_out_dim: usize = 262144;
-const q6_k_q8_1_lm_argmax_tile8: usize = 8;
-const q6_k_q8_1_lm_argmax_reduce_threads: usize = 512;
-const q6_k_q8_1_lm_argmax_default_warmups: usize = 20;
-const q6_k_q8_1_lm_argmax_default_iterations: usize = 200;
-const q6_k_q8_1_lm_argmax_default_repeats: usize = 5;
-
-const Q6KQ8_1LmArgmaxBaseline = enum {
-    e4b,
-    generic,
-};
-
-const Q6KQ8_1LmArgmaxVariant = struct {
-    in_dim: usize,
-    candidate_symbol: [:0]const u8,
-    candidate_threads: usize,
-    baseline: Q6KQ8_1LmArgmaxBaseline,
-};
-
-const q6_k_q8_1_lm_argmax_variants = [_]Q6KQ8_1LmArgmaxVariant{
-    .{
-        .in_dim = 2560,
-        .candidate_symbol = "antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1",
-        .candidate_threads = 160,
-        .baseline = .e4b,
-    },
-    .{
-        .in_dim = 3840,
-        .candidate_symbol = "antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1",
-        .candidate_threads = 256,
-        .baseline = .generic,
-    },
-};
-
 const TimingRunSummary = struct {
     median_ns: u64,
     mean_ns: f64,
@@ -202,7 +167,6 @@ const Config = struct {
     q4_0_tc_hmma_e2b: bool = false,
     activation_multiply_strided_e2b: bool = false,
     q4_0_q8_1_lm_argmax_e2b: bool = false,
-    q6_k_q8_1_lm_argmax: bool = false,
     quant_compiler_lazy_target: bool = false,
     quant_compiler_generated_ptx_path: ?[]const u8 = null,
     quant_compiler_q4_0_down_q8_ptx_path: ?[]const u8 = null,
@@ -246,10 +210,6 @@ const BenchModule = if (build_options.enable_cuda) struct {
     argmax_last_row_f32: cuda_driver.CUfunction = null,
     argmax_reduce_rows_pairs_f32_w16: cuda_driver.CUfunction = null,
     linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b: cuda_driver.CUfunction = null,
-    linear_q6_k_q8_1_argmax_rows_stage1_tile8: cuda_driver.CUfunction = null,
-    linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b: cuda_driver.CUfunction = null,
-    linear_q6_k_q8_1_argmax_generated_k2560: cuda_driver.CUfunction = null,
-    linear_q6_k_q8_1_argmax_generated_k3840: cuda_driver.CUfunction = null,
 
     fn loadOptional(ctx: *cuda_context.CudaContext, module: cuda_driver.CUmodule, name: [*:0]const u8) cuda_driver.CUfunction {
         var function: cuda_driver.CUfunction = null;
@@ -317,10 +277,6 @@ const BenchModule = if (build_options.enable_cuda) struct {
         var argmax_reduce_rows_pairs_f32_w16: cuda_driver.CUfunction = null;
         try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&argmax_reduce_rows_pairs_f32_w16, module, "antfly_argmax_reduce_rows_pairs_f32_w16"));
         const linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b = loadOptional(ctx, module, q4_0_q8_1_lm_argmax_candidate_symbol);
-        const linear_q6_k_q8_1_argmax_rows_stage1_tile8 = loadOptional(ctx, module, "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8");
-        const linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b = loadOptional(ctx, module, "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b");
-        const linear_q6_k_q8_1_argmax_generated_k2560 = loadOptional(ctx, module, q6_k_q8_1_lm_argmax_variants[0].candidate_symbol);
-        const linear_q6_k_q8_1_argmax_generated_k3840 = loadOptional(ctx, module, q6_k_q8_1_lm_argmax_variants[1].candidate_symbol);
 
         return .{
             .module = module,
@@ -353,10 +309,6 @@ const BenchModule = if (build_options.enable_cuda) struct {
             .argmax_last_row_f32 = argmax_last_row_f32,
             .argmax_reduce_rows_pairs_f32_w16 = argmax_reduce_rows_pairs_f32_w16,
             .linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b = linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b,
-            .linear_q6_k_q8_1_argmax_rows_stage1_tile8 = linear_q6_k_q8_1_argmax_rows_stage1_tile8,
-            .linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b = linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b,
-            .linear_q6_k_q8_1_argmax_generated_k2560 = linear_q6_k_q8_1_argmax_generated_k2560,
-            .linear_q6_k_q8_1_argmax_generated_k3840 = linear_q6_k_q8_1_argmax_generated_k3840,
         };
     }
 
@@ -394,10 +346,6 @@ const BenchModule = if (build_options.enable_cuda) struct {
             self.argmax_last_row_f32 = null;
             self.argmax_reduce_rows_pairs_f32_w16 = null;
             self.linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b = null;
-            self.linear_q6_k_q8_1_argmax_rows_stage1_tile8 = null;
-            self.linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b = null;
-            self.linear_q6_k_q8_1_argmax_generated_k2560 = null;
-            self.linear_q6_k_q8_1_argmax_generated_k3840 = null;
         }
     }
 } else struct {};
@@ -481,10 +429,6 @@ fn parseArgs(args: []const []const u8) !Config {
             if (cfg.q4_0_q8_1_lm_argmax_e2b) return error.DuplicateQ4_0Q8_1LmArgmaxE2B;
             seen_benchmark_option = true;
             cfg.q4_0_q8_1_lm_argmax_e2b = true;
-        } else if (std.mem.eql(u8, arg, "--q6-k-q8-1-lm-argmax")) {
-            if (cfg.q6_k_q8_1_lm_argmax) return error.DuplicateQ6KQ8_1LmArgmax;
-            seen_benchmark_option = true;
-            cfg.q6_k_q8_1_lm_argmax = true;
         } else if (std.mem.eql(u8, arg, "--quant-compiler-lazy-target")) {
             if (seen_quant_compiler_lazy_target) return error.DuplicateQuantCompilerLazyTarget;
             seen_quant_compiler_lazy_target = true;
@@ -551,20 +495,14 @@ fn parseArgs(args: []const []const u8) !Config {
         if (!seen_measure_iters) cfg.measure_iters = q4_0_tc_hmma_default_iterations;
         if (!seen_repeat_runs) cfg.quant_compiler_repeat_runs = q4_0_tc_hmma_default_repeats;
     }
-    if (cfg.q6_k_q8_1_lm_argmax) {
-        if (!seen_warmup_iters) cfg.warmup_iters = q6_k_q8_1_lm_argmax_default_warmups;
-        if (!seen_measure_iters) cfg.measure_iters = q6_k_q8_1_lm_argmax_default_iterations;
-        if (!seen_repeat_runs) cfg.quant_compiler_repeat_runs = q6_k_q8_1_lm_argmax_default_repeats;
-    }
     if (cfg.measure_iters == 0) return error.InvalidArgument;
     if (cfg.full_iters == 0) return error.InvalidArgument;
     if (cfg.quant_compiler_lazy_target and cfg.quant_compiler_generated_ptx_path == null) return error.MissingGeneratedPtxPath;
     if (cfg.quant_compiler_lazy_target and cfg.quant_compiler_q4_0_down_q8_ptx_path != null) return error.QuantCompilerQ4_0ConflictsWithLazyTarget;
     const q4_0_target_count: usize = @intFromBool(cfg.quant_compiler_q4_0_down_q8_ptx_path != null);
-    if (cfg.q4_0_tc_hmma_e2b and (cfg.activation_multiply_strided_e2b or cfg.q4_0_q8_1_lm_argmax_e2b or cfg.q6_k_q8_1_lm_argmax or cfg.quant_compiler_lazy_target or q4_0_target_count != 0 or cfg.quant_compiler_evidence_out_path != null or seen_standard_benchmark_option)) return error.Q4_0TcHmmaE2BConflictsWithOtherBenchmark;
-    if (cfg.activation_multiply_strided_e2b and (cfg.q4_0_q8_1_lm_argmax_e2b or cfg.q6_k_q8_1_lm_argmax or cfg.quant_compiler_lazy_target or q4_0_target_count != 0 or cfg.quant_compiler_evidence_out_path != null or seen_standard_benchmark_option)) return error.ActivationMultiplyStridedE2BConflictsWithOtherBenchmark;
-    if (cfg.q4_0_q8_1_lm_argmax_e2b and (cfg.q6_k_q8_1_lm_argmax or cfg.quant_compiler_lazy_target or q4_0_target_count != 0 or cfg.quant_compiler_evidence_out_path != null or cfg.gemma4_shapes or cfg.model_path != null or cfg.json_out_path != null)) return error.Q4_0Q8_1LmArgmaxE2BConflictsWithOtherBenchmark;
-    if (cfg.q6_k_q8_1_lm_argmax and (cfg.quant_compiler_lazy_target or q4_0_target_count != 0 or cfg.quant_compiler_evidence_out_path != null or seen_standard_benchmark_option)) return error.Q6KQ8_1LmArgmaxConflictsWithOtherBenchmark;
+    if (cfg.q4_0_tc_hmma_e2b and (cfg.activation_multiply_strided_e2b or cfg.q4_0_q8_1_lm_argmax_e2b or cfg.quant_compiler_lazy_target or q4_0_target_count != 0 or cfg.quant_compiler_evidence_out_path != null or seen_standard_benchmark_option)) return error.Q4_0TcHmmaE2BConflictsWithOtherBenchmark;
+    if (cfg.activation_multiply_strided_e2b and (cfg.q4_0_q8_1_lm_argmax_e2b or cfg.quant_compiler_lazy_target or q4_0_target_count != 0 or cfg.quant_compiler_evidence_out_path != null or seen_standard_benchmark_option)) return error.ActivationMultiplyStridedE2BConflictsWithOtherBenchmark;
+    if (cfg.q4_0_q8_1_lm_argmax_e2b and (cfg.quant_compiler_lazy_target or q4_0_target_count != 0 or cfg.quant_compiler_evidence_out_path != null or cfg.gemma4_shapes or cfg.model_path != null or cfg.json_out_path != null)) return error.Q4_0Q8_1LmArgmaxE2BConflictsWithOtherBenchmark;
     if (cfg.quant_compiler_evidence_out_path != null and !cfg.quant_compiler_lazy_target and q4_0_target_count == 0) return error.QuantCompilerEvidenceRequiresLazyTarget;
     if (cfg.quant_compiler_evidence_out_path != null and q4_0_target_count > 1) return error.QuantCompilerEvidenceRequiresSingleQ4_0Target;
     if (cfg.quant_compiler_evidence_out_path != null and (cfg.warmup_iters != 5 or cfg.measure_iters != 50)) return error.QuantCompilerEvidenceRequiresManifestIterations;
@@ -704,29 +642,6 @@ test "cuda microbench q4_0 tc_hmma pack separates scales and quants" {
     try std.testing.expectError(error.InvalidArgument, packQ4_0TcHmmaWeights(allocator, raw, in_dim + 1, out_dim));
 }
 
-test "cuda microbench Q6_K Q8_1 LM argmax mode defaults and gate are exact" {
-    const defaults = try parseArgs(&.{"--q6-k-q8-1-lm-argmax"});
-    try std.testing.expect(defaults.q6_k_q8_1_lm_argmax);
-    try std.testing.expectEqual(q6_k_q8_1_lm_argmax_default_warmups, defaults.warmup_iters);
-    try std.testing.expectEqual(q6_k_q8_1_lm_argmax_default_iterations, defaults.measure_iters);
-    try std.testing.expectEqual(q6_k_q8_1_lm_argmax_default_repeats, defaults.quant_compiler_repeat_runs);
-
-    const overridden = try parseArgs(&.{ "--q6-k-q8-1-lm-argmax", "--warmup-iters", "7", "--measure-iters", "11", "--repeat-runs", "3" });
-    try std.testing.expectEqual(@as(usize, 7), overridden.warmup_iters);
-    try std.testing.expectEqual(@as(usize, 11), overridden.measure_iters);
-    try std.testing.expectEqual(@as(usize, 3), overridden.quant_compiler_repeat_runs);
-    try std.testing.expectError(error.DuplicateQ6KQ8_1LmArgmax, parseArgs(&.{ "--q6-k-q8-1-lm-argmax", "--q6-k-q8-1-lm-argmax" }));
-    try std.testing.expectError(error.DuplicateQuantCompilerRepeatRuns, parseArgs(&.{ "--q6-k-q8-1-lm-argmax", "--repeat-runs", "3", "--quant-compiler-repeat-runs", "5" }));
-    try std.testing.expectError(error.Q6KQ8_1LmArgmaxConflictsWithOtherBenchmark, parseArgs(&.{ "--q6-k-q8-1-lm-argmax", "--gemma4-shapes" }));
-
-    for (q6_k_q8_1_lm_argmax_variants) |variant| {
-        try validateQ6KQ8_1LmArgmaxVariant(variant);
-    }
-    try validateQ6KQ8_1LmArgmaxBenchmarkGate(false, false);
-    try validateQ6KQ8_1LmArgmaxBenchmarkGate(true, true);
-    try std.testing.expectError(error.CudaKernelUnavailable, validateQ6KQ8_1LmArgmaxBenchmarkGate(true, false));
-}
-
 test "cuda microbench timing summary reports median and CV" {
     const summary = try summarizeTimingRuns(&.{ 90, 100, 100, 100, 110 });
     try std.testing.expectEqual(@as(u64, 100), summary.median_ns);
@@ -756,7 +671,6 @@ fn printUsage() void {
         \\                         [--q4-0-tc-hmma-e2b]
         \\                         [--activation-multiply-strided-e2b]
         \\                         [--q4-0-q8-1-lm-argmax-e2b] [--repeat-runs N]
-        \\                         [--q6-k-q8-1-lm-argmax]
         \\                         [--quant-compiler-lazy-target --quant-compiler-generated-ptx PATH]
         \\                         [--quant-compiler-q4-0-down-q8-ptx PATH]
         \\                         [--quant-compiler-evidence-out PATH]
@@ -774,8 +688,6 @@ fn printUsage() void {
         \\fused gate/up activation multiply against the contiguous kernel.
         \\With --q4-0-q8-1-lm-argmax-e2b, compares complete E2B Q8_1 LM-head
         \\chains at 1536->262144. Defaults: 20 warmups, 200 iterations, 5 repeats.
-        \\With --q6-k-q8-1-lm-argmax, compares complete Q6_K x Q8_1 LM-head
-        \\chains at 2560->262144 and 3840->262144. Defaults: 20 warmups, 200 iterations, 5 repeats.
         \\With --quant-compiler-generated-ptx, compares the dev generated Q4_K rows 2..8 bias_gelu
         \\candidate against the checked-in handwritten CUDA baseline and CPU quant reference.
         \\With --quant-compiler-q4-0-down-q8-ptx, compares the generated q8_1/DP4A
@@ -794,10 +706,6 @@ fn validateQ4_0TcHmmaBenchmarkGate(enabled: bool, candidate_available: bool) !vo
 }
 
 fn validateActivationMultiplyStridedBenchmarkGate(enabled: bool, candidate_available: bool) !void {
-    if (enabled and !candidate_available) return error.CudaKernelUnavailable;
-}
-
-fn validateQ6KQ8_1LmArgmaxBenchmarkGate(enabled: bool, candidate_available: bool) !void {
     if (enabled and !candidate_available) return error.CudaKernelUnavailable;
 }
 
@@ -841,11 +749,6 @@ fn runKernelBench(allocator: std.mem.Allocator, io: std.Io, cfg: Config) !void {
             return err;
         };
         try benchQ4_0Q8_1LmArgmaxE2B(allocator, &ctx, &module, cfg);
-        return;
-    }
-
-    if (cfg.q6_k_q8_1_lm_argmax) {
-        try benchQ6KQ8_1LmArgmax(allocator, &ctx, &module, cfg);
         return;
     }
 
@@ -1372,199 +1275,6 @@ fn benchQ4_0Q8_1LmArgmaxE2B(
     );
 }
 
-fn q6KQ8_1LmArgmaxCandidateFunction(module: *const BenchModule, variant: Q6KQ8_1LmArgmaxVariant) cuda_driver.CUfunction {
-    return switch (variant.in_dim) {
-        2560 => module.linear_q6_k_q8_1_argmax_generated_k2560,
-        3840 => module.linear_q6_k_q8_1_argmax_generated_k3840,
-        else => null,
-    };
-}
-
-fn q6KQ8_1LmArgmaxBaselineFunction(module: *const BenchModule, variant: Q6KQ8_1LmArgmaxVariant) cuda_driver.CUfunction {
-    return switch (variant.baseline) {
-        .e4b => module.linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b,
-        .generic => module.linear_q6_k_q8_1_argmax_rows_stage1_tile8,
-    };
-}
-
-fn q6KQ8_1LmArgmaxBaselineName(variant: Q6KQ8_1LmArgmaxVariant) []const u8 {
-    return switch (variant.baseline) {
-        .e4b => "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b",
-        .generic => "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8",
-    };
-}
-
-fn q6KQ8_1LmArgmaxBaselineThreads(variant: Q6KQ8_1LmArgmaxVariant) usize {
-    return switch (variant.baseline) {
-        .e4b => 160,
-        .generic => 256,
-    };
-}
-
-fn benchQ6KQ8_1LmArgmax(
-    allocator: std.mem.Allocator,
-    ctx: *cuda_context.CudaContext,
-    module: *BenchModule,
-    cfg: Config,
-) !void {
-    for (q6_k_q8_1_lm_argmax_variants) |variant| {
-        try validateQ6KQ8_1LmArgmaxVariant(variant);
-        validateQ6KQ8_1LmArgmaxBenchmarkGate(true, q6KQ8_1LmArgmaxCandidateFunction(module, variant) != null) catch |err| {
-            print(
-                "CUDA Q6_K x Q8_1 LM argmax benchmark unavailable: missing candidate symbol={s} in={d} artifact={s}\n",
-                .{ variant.candidate_symbol, variant.in_dim, cuda_artifact.target },
-            );
-            return err;
-        };
-        if (q6KQ8_1LmArgmaxBaselineFunction(module, variant) == null) {
-            print(
-                "CUDA Q6_K x Q8_1 LM argmax benchmark unavailable: missing baseline stage1={s} in={d} artifact={s}\n",
-                .{ q6KQ8_1LmArgmaxBaselineName(variant), variant.in_dim, cuda_artifact.target },
-            );
-            return error.CudaKernelUnavailable;
-        }
-    }
-
-    print(
-        "CUDA Q6_K x Q8_1 LM argmax: device={s} rows={d} out={d} warmup={d} measure={d} repeats={d}\n",
-        .{ ctx.info.nameSlice(), q6_k_q8_1_lm_argmax_rows, q6_k_q8_1_lm_argmax_out_dim, cfg.warmup_iters, cfg.measure_iters, cfg.quant_compiler_repeat_runs },
-    );
-    for (q6_k_q8_1_lm_argmax_variants) |variant| {
-        const baseline_function = q6KQ8_1LmArgmaxBaselineFunction(module, variant) orelse return error.CudaKernelUnavailable;
-        const candidate_function = q6KQ8_1LmArgmaxCandidateFunction(module, variant) orelse return error.CudaKernelUnavailable;
-        try benchQ6KQ8_1LmArgmaxVariant(allocator, ctx, module, cfg, variant, baseline_function, candidate_function);
-    }
-}
-
-fn benchQ6KQ8_1LmArgmaxVariant(
-    allocator: std.mem.Allocator,
-    ctx: *cuda_context.CudaContext,
-    module: *BenchModule,
-    cfg: Config,
-    variant: Q6KQ8_1LmArgmaxVariant,
-    baseline_function: cuda_driver.CUfunction,
-    candidate_function: cuda_driver.CUfunction,
-) !void {
-    const rows = q6_k_q8_1_lm_argmax_rows;
-    const in_dim = variant.in_dim;
-    const out_dim = q6_k_q8_1_lm_argmax_out_dim;
-    const row_blocks = in_dim / q6_k_values_per_block;
-    const q8_bytes = try checkedMul(try checkedMul(rows, in_dim / q8_1_values_per_block), q8_1_block_bytes);
-    const weight_bytes = try checkedMul(try checkedMul(out_dim, row_blocks), q6_k_block_bytes);
-    const partial_count = try checkedMul(rows, (out_dim + q6_k_q8_1_lm_argmax_tile8 - 1) / q6_k_q8_1_lm_argmax_tile8);
-
-    const input_host = try allocator.alloc(f32, rows * in_dim);
-    defer allocator.free(input_host);
-    const weight_host = try allocator.alloc(u8, weight_bytes);
-    defer allocator.free(weight_host);
-    fillInput(input_host);
-    fillQ6_KLmArgmaxWeights(weight_host);
-
-    var input = try cuda_buffer.DeviceBuffer.alloc(ctx, input_host.len * @sizeOf(f32));
-    defer input.free(ctx);
-    var input_q8_1 = try cuda_buffer.DeviceBuffer.alloc(ctx, q8_bytes);
-    defer input_q8_1.free(ctx);
-    var weight = try cuda_buffer.DeviceBuffer.alloc(ctx, weight_bytes);
-    defer weight.free(ctx);
-    var baseline_token = try cuda_buffer.DeviceBuffer.alloc(ctx, @sizeOf(u32));
-    defer baseline_token.free(ctx);
-    var candidate_token = try cuda_buffer.DeviceBuffer.alloc(ctx, @sizeOf(u32));
-    defer candidate_token.free(ctx);
-    var baseline_partial_values = try cuda_buffer.DeviceBuffer.alloc(ctx, partial_count * @sizeOf(f32));
-    defer baseline_partial_values.free(ctx);
-    var baseline_partial_indices = try cuda_buffer.DeviceBuffer.alloc(ctx, partial_count * @sizeOf(u32));
-    defer baseline_partial_indices.free(ctx);
-    var candidate_partial_values = try cuda_buffer.DeviceBuffer.alloc(ctx, partial_count * @sizeOf(f32));
-    defer candidate_partial_values.free(ctx);
-    var candidate_partial_indices = try cuda_buffer.DeviceBuffer.alloc(ctx, partial_count * @sizeOf(u32));
-    defer candidate_partial_indices.free(ctx);
-    const baseline_partial_values_host = try allocator.alloc(f32, partial_count);
-    defer allocator.free(baseline_partial_values_host);
-    const candidate_partial_values_host = try allocator.alloc(f32, partial_count);
-    defer allocator.free(candidate_partial_values_host);
-    const baseline_partial_indices_host = try allocator.alloc(u32, partial_count);
-    defer allocator.free(baseline_partial_indices_host);
-    const candidate_partial_indices_host = try allocator.alloc(u32, partial_count);
-    defer allocator.free(candidate_partial_indices_host);
-
-    try input.copyFromHost(ctx, std.mem.sliceAsBytes(input_host));
-    try weight.copyFromHost(ctx, weight_host);
-    try ctx.synchronize();
-
-    try launchQ6KQ8_1LmArgmaxBaseline(baseline_function, module, ctx, baseline_token, baseline_partial_values, baseline_partial_indices, input_q8_1, input, weight, rows, in_dim, out_dim, q6KQ8_1LmArgmaxBaselineThreads(variant));
-    try launchQ6KQ8_1LmArgmaxCandidate(candidate_function, module, ctx, candidate_token, candidate_partial_values, candidate_partial_indices, input_q8_1, input, weight, rows, in_dim, out_dim, variant.candidate_threads);
-    try ctx.synchronize();
-    var baseline_token_host: u32 = undefined;
-    var candidate_token_host: u32 = undefined;
-    try baseline_token.copyToHost(ctx, std.mem.asBytes(&baseline_token_host));
-    try candidate_token.copyToHost(ctx, std.mem.asBytes(&candidate_token_host));
-    // The reducer only reads these buffers, so their contents are the stage-one outputs.
-    try baseline_partial_values.copyToHost(ctx, std.mem.sliceAsBytes(baseline_partial_values_host));
-    try candidate_partial_values.copyToHost(ctx, std.mem.sliceAsBytes(candidate_partial_values_host));
-    try baseline_partial_indices.copyToHost(ctx, std.mem.sliceAsBytes(baseline_partial_indices_host));
-    try candidate_partial_indices.copyToHost(ctx, std.mem.sliceAsBytes(candidate_partial_indices_host));
-    try ctx.synchronize();
-    if (try firstByteMismatch(std.mem.sliceAsBytes(baseline_partial_indices_host), std.mem.sliceAsBytes(candidate_partial_indices_host))) |byte_index| {
-        const partial_index = byte_index / @sizeOf(u32);
-        print(
-            "CUDA Q6_K x Q8_1 LM argmax stage1 index mismatch: in={d} partial={d} baseline={d} candidate={d}\n",
-            .{ in_dim, partial_index, baseline_partial_indices_host[partial_index], candidate_partial_indices_host[partial_index] },
-        );
-        return error.CudaSmokeMismatch;
-    }
-    if (try firstByteMismatch(std.mem.sliceAsBytes(baseline_partial_values_host), std.mem.sliceAsBytes(candidate_partial_values_host))) |byte_index| {
-        const partial_index = byte_index / @sizeOf(f32);
-        const baseline_bits: u32 = @bitCast(baseline_partial_values_host[partial_index]);
-        const candidate_bits: u32 = @bitCast(candidate_partial_values_host[partial_index]);
-        print(
-            "CUDA Q6_K x Q8_1 LM argmax stage1 value mismatch: in={d} partial={d} baseline_bits=0x{x:0>8} candidate_bits=0x{x:0>8}\n",
-            .{ in_dim, partial_index, baseline_bits, candidate_bits },
-        );
-        return error.CudaSmokeMismatch;
-    }
-    if (baseline_token_host != candidate_token_host) {
-        print(
-            "CUDA Q6_K x Q8_1 LM argmax token mismatch: in={d} baseline={d} candidate={d}\n",
-            .{ in_dim, baseline_token_host, candidate_token_host },
-        );
-        return error.CudaSmokeMismatch;
-    }
-
-    var baseline_runs: [31]u64 = undefined;
-    var candidate_runs: [31]u64 = undefined;
-    const repeat_runs = cfg.quant_compiler_repeat_runs;
-    for (0..repeat_runs) |run| {
-        if (run % 2 == 0) {
-            baseline_runs[run] = try timeCudaStep(ctx, cfg, launchQ6KQ8_1LmArgmaxBaseline, .{ baseline_function, module, ctx, baseline_token, baseline_partial_values, baseline_partial_indices, input_q8_1, input, weight, rows, in_dim, out_dim, q6KQ8_1LmArgmaxBaselineThreads(variant) });
-            candidate_runs[run] = try timeCudaStep(ctx, cfg, launchQ6KQ8_1LmArgmaxCandidate, .{ candidate_function, module, ctx, candidate_token, candidate_partial_values, candidate_partial_indices, input_q8_1, input, weight, rows, in_dim, out_dim, variant.candidate_threads });
-        } else {
-            candidate_runs[run] = try timeCudaStep(ctx, cfg, launchQ6KQ8_1LmArgmaxCandidate, .{ candidate_function, module, ctx, candidate_token, candidate_partial_values, candidate_partial_indices, input_q8_1, input, weight, rows, in_dim, out_dim, variant.candidate_threads });
-            baseline_runs[run] = try timeCudaStep(ctx, cfg, launchQ6KQ8_1LmArgmaxBaseline, .{ baseline_function, module, ctx, baseline_token, baseline_partial_values, baseline_partial_indices, input_q8_1, input, weight, rows, in_dim, out_dim, q6KQ8_1LmArgmaxBaselineThreads(variant) });
-        }
-    }
-    const baseline_summary = try summarizeTimingRuns(baseline_runs[0..repeat_runs]);
-    const candidate_summary = try summarizeTimingRuns(candidate_runs[0..repeat_runs]);
-    print("CUDA Q6_K x Q8_1 LM argmax runs: in={d} baseline_ns={any} candidate_ns={any}\n", .{ in_dim, baseline_runs[0..repeat_runs], candidate_runs[0..repeat_runs] });
-    print(
-        "CUDA Q6_K x Q8_1 LM argmax summary: in={d} baseline={s} candidate={s} token={d} exact=true baseline_median_ns={d} baseline_mean_ns={d:.3} baseline_stddev_ns={d:.3} baseline_cv_pct={d:.4} candidate_median_ns={d} candidate_mean_ns={d:.3} candidate_stddev_ns={d:.3} candidate_cv_pct={d:.4} speedup={d:.6}\n",
-        .{
-            in_dim,
-            q6KQ8_1LmArgmaxBaselineName(variant),
-            variant.candidate_symbol,
-            baseline_token_host,
-            baseline_summary.median_ns,
-            baseline_summary.mean_ns,
-            baseline_summary.stddev_ns,
-            baseline_summary.cv_percent,
-            candidate_summary.median_ns,
-            candidate_summary.mean_ns,
-            candidate_summary.stddev_ns,
-            candidate_summary.cv_percent,
-            speedup(baseline_summary.median_ns, candidate_summary.median_ns),
-        },
-    );
-}
-
 fn benchShape(
     allocator: std.mem.Allocator,
     ctx: *cuda_context.CudaContext,
@@ -2041,150 +1751,6 @@ fn launchQ4_0Q8_1LmArgmaxCandidate(
         @ptrCast(&col_tiles_u32),
     };
     try launchBlocks(ctx, module.argmax_reduce_rows_pairs_f32_w16, rows, q4_0_q8_1_lm_argmax_reduce_threads, &reduce_params);
-}
-
-fn validateQ6KQ8_1LmArgmaxVariant(variant: Q6KQ8_1LmArgmaxVariant) !void {
-    if (variant.in_dim != 2560 and variant.in_dim != 3840) return error.InvalidQ6KQ8_1LmArgmaxVariant;
-    const expected_candidate_threads: usize = if (variant.in_dim == 2560) 160 else 256;
-    if (variant.candidate_threads != expected_candidate_threads) return error.InvalidQ6KQ8_1LmArgmaxVariant;
-    if (variant.candidate_symbol.len == 0) return error.InvalidQ6KQ8_1LmArgmaxVariant;
-    const expected_baseline: Q6KQ8_1LmArgmaxBaseline = if (variant.in_dim == 2560) .e4b else .generic;
-    if (variant.baseline != expected_baseline) return error.InvalidQ6KQ8_1LmArgmaxVariant;
-}
-
-fn validateQ6KQ8_1LmArgmaxShape(rows: usize, in_dim: usize, out_dim: usize) cuda_driver.Error!void {
-    if (rows != q6_k_q8_1_lm_argmax_rows or
-        (in_dim != 2560 and in_dim != 3840) or
-        out_dim != q6_k_q8_1_lm_argmax_out_dim)
-    {
-        return error.InvalidCudaState;
-    }
-}
-
-fn launchQ6KQ8_1LmArgmaxBaseline(
-    baseline_function: cuda_driver.CUfunction,
-    module: *BenchModule,
-    ctx: *cuda_context.CudaContext,
-    token: cuda_buffer.DeviceBuffer,
-    partial_values: cuda_buffer.DeviceBuffer,
-    partial_indices: cuda_buffer.DeviceBuffer,
-    input_q8_1: cuda_buffer.DeviceBuffer,
-    input: cuda_buffer.DeviceBuffer,
-    weight: cuda_buffer.DeviceBuffer,
-    rows: usize,
-    in_dim: usize,
-    out_dim: usize,
-    stage_threads: usize,
-) cuda_driver.Error!void {
-    try validateQ6KQ8_1LmArgmaxShape(rows, in_dim, out_dim);
-    const row_blocks = in_dim / q6_k_values_per_block;
-    const q8_blocks = in_dim / q8_1_values_per_block;
-    const col_tiles = (out_dim + q6_k_q8_1_lm_argmax_tile8 - 1) / q6_k_q8_1_lm_argmax_tile8;
-    const partial_count = try checkedMul(rows, col_tiles);
-    try checkRawBytes(token, try checkedMul(rows, @sizeOf(u32)));
-    try checkF32Bytes(partial_values, partial_count);
-    try checkRawBytes(partial_indices, try checkedMul(partial_count, @sizeOf(u32)));
-    try checkRawBytes(input_q8_1, try checkedMul(try checkedMul(rows, q8_blocks), q8_1_block_bytes));
-    try checkF32Bytes(input, try checkedMul(rows, in_dim));
-    try checkRawBytes(weight, try checkedMul(try checkedMul(out_dim, row_blocks), q6_k_block_bytes));
-    try launchQ4_0Q8_1LmQuantize(module, ctx, input_q8_1, input, rows, in_dim);
-
-    var partial_values_ptr = partial_values.ptr;
-    var partial_indices_ptr = partial_indices.ptr;
-    var input_ptr = input_q8_1.ptr;
-    var weight_ptr = weight.ptr;
-    var suppress_ptr: cuda_driver.CUdeviceptr = 0;
-    var rows_u32 = try toU32(rows);
-    var in_dim_u32 = try toU32(in_dim);
-    var out_dim_u32 = try toU32(out_dim);
-    var suppress_count_u32: u32 = 0;
-    var stage_params = [_]?*anyopaque{
-        @ptrCast(&partial_values_ptr),
-        @ptrCast(&partial_indices_ptr),
-        @ptrCast(&input_ptr),
-        @ptrCast(&weight_ptr),
-        @ptrCast(&suppress_ptr),
-        @ptrCast(&rows_u32),
-        @ptrCast(&in_dim_u32),
-        @ptrCast(&out_dim_u32),
-        @ptrCast(&suppress_count_u32),
-    };
-    try launchBlocks(ctx, baseline_function, partial_count, stage_threads, &stage_params);
-
-    var token_ptr = token.ptr;
-    var col_tiles_u32 = try toU32(col_tiles);
-    var reduce_params = [_]?*anyopaque{
-        @ptrCast(&token_ptr),
-        @ptrCast(&partial_values_ptr),
-        @ptrCast(&partial_indices_ptr),
-        @ptrCast(&rows_u32),
-        @ptrCast(&col_tiles_u32),
-    };
-    try launchBlocks(ctx, module.argmax_reduce_rows_pairs_f32_w16, rows, q6_k_q8_1_lm_argmax_reduce_threads, &reduce_params);
-}
-
-fn launchQ6KQ8_1LmArgmaxCandidate(
-    candidate_function: cuda_driver.CUfunction,
-    module: *BenchModule,
-    ctx: *cuda_context.CudaContext,
-    token: cuda_buffer.DeviceBuffer,
-    partial_values: cuda_buffer.DeviceBuffer,
-    partial_indices: cuda_buffer.DeviceBuffer,
-    input_q8_1: cuda_buffer.DeviceBuffer,
-    input: cuda_buffer.DeviceBuffer,
-    weight: cuda_buffer.DeviceBuffer,
-    rows: usize,
-    in_dim: usize,
-    out_dim: usize,
-    stage_threads: usize,
-) cuda_driver.Error!void {
-    try validateQ6KQ8_1LmArgmaxShape(rows, in_dim, out_dim);
-    const expected_stage_threads: usize = if (in_dim == 2560) 160 else 256;
-    if (stage_threads != expected_stage_threads) return error.InvalidCudaState;
-    const row_blocks = in_dim / q6_k_values_per_block;
-    const q8_blocks = in_dim / q8_1_values_per_block;
-    const col_tiles = (out_dim + q6_k_q8_1_lm_argmax_tile8 - 1) / q6_k_q8_1_lm_argmax_tile8;
-    const partial_count = try checkedMul(rows, col_tiles);
-    try checkRawBytes(token, try checkedMul(rows, @sizeOf(u32)));
-    try checkF32Bytes(partial_values, partial_count);
-    try checkRawBytes(partial_indices, try checkedMul(partial_count, @sizeOf(u32)));
-    try checkRawBytes(input_q8_1, try checkedMul(try checkedMul(rows, q8_blocks), q8_1_block_bytes));
-    try checkF32Bytes(input, try checkedMul(rows, in_dim));
-    try checkRawBytes(weight, try checkedMul(try checkedMul(out_dim, row_blocks), q6_k_block_bytes));
-    try launchQ4_0Q8_1LmQuantize(module, ctx, input_q8_1, input, rows, in_dim);
-
-    var partial_values_ptr = partial_values.ptr;
-    var partial_indices_ptr = partial_indices.ptr;
-    var input_ptr = input_q8_1.ptr;
-    var weight_ptr = weight.ptr;
-    var suppress_ptr: cuda_driver.CUdeviceptr = 0;
-    var rows_u32 = try toU32(rows);
-    var in_dim_u32 = try toU32(in_dim);
-    var out_dim_u32 = try toU32(out_dim);
-    var suppress_count_u32: u32 = 0;
-    var stage_params = [_]?*anyopaque{
-        @ptrCast(&partial_values_ptr),
-        @ptrCast(&partial_indices_ptr),
-        @ptrCast(&input_ptr),
-        @ptrCast(&weight_ptr),
-        @ptrCast(&suppress_ptr),
-        @ptrCast(&rows_u32),
-        @ptrCast(&in_dim_u32),
-        @ptrCast(&out_dim_u32),
-        @ptrCast(&suppress_count_u32),
-    };
-    try launchBlocks(ctx, candidate_function, partial_count, stage_threads, &stage_params);
-
-    var token_ptr = token.ptr;
-    var col_tiles_u32 = try toU32(col_tiles);
-    var reduce_params = [_]?*anyopaque{
-        @ptrCast(&token_ptr),
-        @ptrCast(&partial_values_ptr),
-        @ptrCast(&partial_indices_ptr),
-        @ptrCast(&rows_u32),
-        @ptrCast(&col_tiles_u32),
-    };
-    try launchBlocks(ctx, module.argmax_reduce_rows_pairs_f32_w16, rows, q6_k_q8_1_lm_argmax_reduce_threads, &reduce_params);
 }
 
 fn firstByteMismatch(expected: []const u8, actual: []const u8) !?usize {
