@@ -7270,8 +7270,10 @@ pub const HostedProvisionedTableReadSource = struct {
                         ack = header.value;
                         break;
                     };
-                    if (ack == null or !std.mem.eql(u8, ack.?, metadata_api.catalog_route_fence_ack_value))
+                    if (ack == null or !std.mem.eql(u8, ack.?, metadata_api.catalog_route_fence_ack_value)) {
+                        if (response.status == 401 or response.status == 403) return error.Forbidden;
                         return error.StorageReadTemporarilyUnavailable;
+                    }
                 }
                 try adapter.downstream.start(response_alloc, response);
             }
@@ -9393,7 +9395,7 @@ pub const HostedProvisionedTableReadSource = struct {
             .local => (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation)).graphHydrateGroupLocal(alloc, group_id, table_name, req, consistency),
             .remote => |remote| blk: {
                 try table_catalog.validateTopologyEpoch(alloc, self.catalog, table_name, req.topology_epoch);
-                break :blk try graphHydrateRemote(self.executor, alloc, remote.base_uri, group_id, table_name, req);
+                break :blk try hostedGraphHydrateRemote(self, alloc, remote.base_uri, group_id, table_name, req);
             },
         };
     }
@@ -13113,22 +13115,31 @@ fn executeHostedGraphHydrate(
 
     return switch (route) {
         .local => (try self.groupLocalSource().graphHydrateGroupLocal(alloc, group_id, table_name, req, consistency)) orelse return error.TableNotFound,
-        .remote => |remote| blk: {
-            if (req.resolved_doc_filter != null) {
-                const ctx = req.resolved_doc_filter_wire_context orelse return error.UnsupportedQueryRequest;
-                try table_catalog.validateResolvedDocFilterContextForGroups(
-                    alloc,
-                    self.catalog,
-                    table_name,
-                    &.{group_id},
-                    ctx.namespace.table_id,
-                    ctx.namespace.shard_id,
-                    ctx.namespace.range_id,
-                );
-            }
-            break :blk try graphHydrateRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, req);
-        },
+        .remote => |remote| try hostedGraphHydrateRemote(self, alloc, remote.base_uri, group_id, table_name, req),
     };
+}
+
+fn hostedGraphHydrateRemote(
+    self: *HostedProvisionedTableReadSource,
+    alloc: std.mem.Allocator,
+    base_uri: []const u8,
+    group_id: u64,
+    table_name: []const u8,
+    req: distributed_graph.GraphHydrateRequest,
+) !distributed_graph.GraphHydrateResponse {
+    if (req.resolved_doc_filter != null) {
+        const ctx = req.resolved_doc_filter_wire_context orelse return error.UnsupportedQueryRequest;
+        try table_catalog.validateResolvedDocFilterContextForGroups(
+            alloc,
+            self.catalog,
+            table_name,
+            &.{group_id},
+            ctx.namespace.table_id,
+            ctx.namespace.shard_id,
+            ctx.namespace.range_id,
+        );
+    }
+    return graphHydrateRemote(self.internalExecutor(), alloc, base_uri, group_id, table_name, req);
 }
 
 fn executeProvisionedGraphGetEdges(
@@ -30086,9 +30097,21 @@ fn consumerTests() type {
 
             const Executor = struct {
                 acknowledge: bool,
+                status: u16 = 200,
+                denied_calls: usize = 0,
+                const key = "fixture-routed-internal-read-key";
 
                 fn iface(self: *@This()) http_common.RequestExecutor {
-                    return .{ .ptr = self, .vtable = &.{ .execute = execute } };
+                    return .{ .ptr = self, .vtable = &.{ .execute = execute, .execute_stream = executeStream } };
+                }
+
+                fn executeStream(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest, writer: http_common.StreamWriter) !bool {
+                    var reply = try execute(ptr, alloc, req);
+                    defer reply.deinit(alloc);
+                    const headers = [_]http_common.RequestHeader{.{ .name = metadata_api.catalog_route_fence_ack_header, .value = metadata_api.catalog_route_fence_ack_value }};
+                    try writer.start(alloc, .{ .status = reply.status, .headers = headers[0..reply.headers.len] });
+                    try writer.writeAll(reply.body);
+                    return true;
                 }
 
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
@@ -30098,6 +30121,18 @@ fn consumerTests() type {
                         if (std.ascii.eqlIgnoreCase(header.name, metadata_api.catalog_route_fence_header)) carried_fence = true;
                     }
                     try std.testing.expect(carried_fence);
+                    if (self.status != 200) {
+                        self.denied_calls += 1;
+                        try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://peer.test/internal/v1/groups/7001/tables/docs/"));
+                        const auth = @import("internal_service_auth.zig");
+                        const token = req.header(auth.header_name) orelse return error.MissingServiceToken;
+                        try auth.verifyToken(alloc, token, .{ .secret = key, .issuer = "antfly-node" }, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+                        const fence = try std.json.parseFromSlice(metadata_api.CatalogRouteFence, alloc, req.header(metadata_api.catalog_route_fence_header).?, .{});
+                        defer fence.deinit();
+                        try std.testing.expectEqual(@as(u64, 7001), fence.value.route.group_id);
+                        try std.testing.expectEqual(@as(u64, 7), fence.value.table_id);
+                        try std.testing.expectEqual(@as(u64, 3), fence.value.topology_epoch);
+                    }
                     const headers = try alloc.alloc(http_common.Header, if (self.acknowledge) 1 else 0);
                     errdefer alloc.free(headers);
                     if (self.acknowledge) {
@@ -30107,7 +30142,7 @@ fn consumerTests() type {
                         headers[0] = .{ .name = name, .value = value };
                     }
                     return .{
-                        .status = 200,
+                        .status = self.status,
                         .headers = headers,
                         .body = try alloc.dupe(u8, "{}"),
                     };
@@ -30194,6 +30229,40 @@ fn consumerTests() type {
                 defer worker_response.deinit(std.testing.allocator);
                 try std.testing.expectEqualStrings("{}", worker_response.json);
                 try std.testing.expectEqual(before_calls + 2, route_calls);
+            }
+
+            // A peer can refuse before or after route admission. Neither permits
+            // a legacy stored-document retry, an unavailable row or a new scan.
+            const a = std.testing.allocator;
+            hosted.router = provisioned.distributed_router.?;
+            hosted.internal_service_secret = Executor.key;
+            hosted.internal_service_issuer = "antfly-node";
+            var hydrate = distributed_graph.GraphHydrateRequest{ .keys = try a.alloc([]u8, 0) };
+            defer hydrate.deinit(a);
+            var capture = ScanResponseCapture.initProtected(a);
+            defer capture.deinit();
+            for ([_]u16{ 401, 403 }) |status| {
+                executor.status = status;
+                for ([_]bool{ false, true }) |acknowledge| {
+                    executor.acknowledge = acknowledge;
+                    const before = executor.denied_calls;
+                    try std.testing.expectError(error.Forbidden, HostedProvisionedTableReadSource.graphHydrateGroupLocal(&hosted, a, 7001, "docs", hydrate, .read_index));
+                    try std.testing.expectError(error.Forbidden, queryRemoteWithScratch(hosted.internalExecutor(), a, a, "http://peer.test", 7001, "docs", .{
+                        .include_stored = false,
+                        .document_authority_mode = .candidates,
+                        .document_authority_group = 7001,
+                    }));
+                    try std.testing.expectError(error.Forbidden, queryRemoteWithScratch(hosted.internalExecutor(), a, a, "http://peer.test", 7001, "docs", .{
+                        .document_authority_mode = .lookup,
+                        .document_authority_group = 7001,
+                        .filter_doc_ids_positive = true,
+                        .filter_doc_ids = &.{"doc:a"},
+                        .limit = 1,
+                    }));
+                    try std.testing.expectError(error.Forbidden, scanRemoteToSink(hosted.internalExecutor(), a, "http://peer.test", 7001, "docs", "", "", .{ .privacy_status = true, .limit = 1 }, capture.sink()));
+                    try std.testing.expectEqual(before + 4, executor.denied_calls);
+                    try std.testing.expectEqual(@as(usize, 0), capture.bytes.items.len);
+                }
             }
         }
 

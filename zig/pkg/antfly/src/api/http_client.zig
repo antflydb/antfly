@@ -1813,7 +1813,7 @@ pub const ApiHttpClient = struct {
             .cancellation = cancellation,
         });
         defer resp.deinit(self.alloc);
-        if (remoteRelationalRowError(resp.status, resp.body)) |err| return err;
+        if (remoteGroupScanError(resp.status, resp.body)) |err| return err;
         switch (resp.status) {
             200 => try requirePrivacyAck(resp, try privacyVersionFromBody(self.alloc, body)),
             409 => return remoteGroupConflictError(resp.body),
@@ -1919,7 +1919,7 @@ pub const ApiHttpClient = struct {
         };
         var status_writer = StatusWriter{ .protected = proof.len != 0, .alloc = self.alloc, .downstream = downstream, .privacy_version = try privacyVersionFromBody(self.alloc, body) };
         defer status_writer.deinit();
-        const handled = (try self.executeRequestStream(.{
+        const handled = self.executeRequestStream(.{
             .method = .POST,
             .headers = if (proof.len != 0) &policy_headers else &.{},
             .uri = uri,
@@ -1927,9 +1927,16 @@ pub const ApiHttpClient = struct {
             .body = body orelse "",
             .timeout_ms = timeout_ms,
             .cancellation = cancellation,
-        }, status_writer.writer())) orelse return null;
-        if (!handled) return false;
-        if (remoteRelationalRowError(status_writer.status, status_writer.error_body.items)) |err| return err;
+        }, status_writer.writer()) catch |err| {
+            // A truncated denial must not fall back to another scan.
+            if (status_writer.status == 401 or status_writer.status == 403) return error.Forbidden;
+            return err;
+        };
+        if (handled != true) {
+            if (status_writer.status == 401 or status_writer.status == 403) return error.Forbidden;
+            return handled;
+        }
+        if (remoteGroupScanError(status_writer.status, status_writer.error_body.items)) |err| return err;
         switch (status_writer.status) {
             200 => return true,
             408 => return error.Canceled,
@@ -2082,7 +2089,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => try requireQueryScopeAcks(self.alloc, resp, body),
-            403 => return error.Forbidden,
+            401, 403 => return error.Forbidden,
             400 => return remotePreflightError(resp.body),
             408, 504 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
@@ -2154,7 +2161,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => try requireQueryScopeAcks(self.alloc, resp, body),
-            403 => return error.Forbidden,
+            401, 403 => return error.Forbidden,
             408, 504 => return error.Timeout,
             400 => return remotePreflightError(resp.body),
             404 => return remotePreflightError(resp.body),
@@ -2273,6 +2280,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
+            401, 403 => return error.Forbidden,
             404 => return error.UnknownGroup,
             408, 504 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
@@ -2321,6 +2329,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
+            401, 403 => return error.Forbidden,
             404 => return error.UnknownGroup,
             408, 504 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
@@ -2369,6 +2378,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
+            401, 403 => return error.Forbidden,
             404 => return error.UnknownGroup,
             408, 504 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
@@ -2420,7 +2430,7 @@ pub const ApiHttpClient = struct {
         switch (resp.status) {
             200 => try requireQueryScopeAcks(self.alloc, resp, body),
             400 => return if (std.mem.eql(u8, resp.body, "invalid text stats request")) error.InvalidQueryRequest else remotePreflightError(resp.body),
-            403 => return error.Forbidden,
+            401, 403 => return error.Forbidden,
             408 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
             503 => return remoteStorageReadUnavailableError(resp.body),
@@ -2475,6 +2485,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
+            401, 403 => return error.Forbidden,
             // Older servers used this diagnostic for both unsupported and invalid partial plans.
             400 => return if (std.mem.eql(u8, resp.body, "invalid algebraic partials request")) error.UnsupportedQueryRequest else error.InvalidQueryRequest,
             // The group handler returns this exact body for a missing table.
@@ -2531,6 +2542,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
+            401, 403 => return error.Forbidden,
             404 => return error.UnknownGroup,
             408, 504 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
@@ -2567,6 +2579,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
+            401, 403 => return error.Forbidden,
             404 => return error.NotFound,
             409 => return remoteGroupConflictError(resp.body),
             503 => return error.DistributedQueryUnavailable,
@@ -2616,6 +2629,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
+            401, 403 => return error.Forbidden,
             400 => return error.InvalidGraphExpandWireRequest,
             408, 504 => return error.Timeout,
             404 => return error.UnknownGroup,
@@ -2667,6 +2681,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
+            401, 403 => return error.Forbidden,
             400 => return error.InvalidGraphHydrateWireRequest,
             408, 504 => return error.Timeout,
             404 => return error.UnknownGroup,
@@ -2718,6 +2733,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
+            401, 403 => return error.Forbidden,
             400 => return error.InvalidGraphEdgesWireRequest,
             408, 504 => return error.Timeout,
             404 => return error.UnknownGroup,
@@ -2760,6 +2776,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
+            401, 403 => return error.Forbidden,
             400 => return error.InvalidGraphEdgesWireRequest,
             408, 504 => return error.Timeout,
             404 => return error.GraphEdgesBatchUnsupported,
@@ -2990,6 +3007,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
+            401, 403 => return error.Forbidden,
             408 => return error.Timeout,
             404 => return error.UnknownGroup,
             409 => return remoteGroupConflictError(resp.body),
@@ -4755,6 +4773,7 @@ pub const ApiHttpClient = struct {
                 response.body = &.{};
                 return result;
             },
+            401, 403 => return error.Forbidden,
             404 => return error.NotFound,
             413 => return error.ResourceBudgetExceeded,
             408, 504 => return error.Timeout,
@@ -6510,6 +6529,14 @@ fn remoteGroupConflictError(body: []const u8) anyerror {
     return error.UnexpectedHttpStatus;
 }
 
+fn remoteGroupScanError(status: u16, body: []const u8) ?anyerror {
+    const reported = remoteRelationalRowError(status, body);
+    if (status != 401 and status != 403) return reported;
+    // Preserve a matching row-policy reason, never an unrelated error body.
+    const reason = reported orelse return error.Forbidden;
+    return if (reason == error.InvalidRemoteResponse) error.Forbidden else reason;
+}
+
 fn remoteRelationalRowError(status: u16, body: []const u8) ?anyerror {
     const errors = @import("relational_row_errors.zig");
     const reason = errors.decode(body) orelse return null;
@@ -7202,6 +7229,7 @@ fn consumerTests() type {
             const Stream = struct {
                 status: u16,
                 body: []const u8,
+                interrupted: bool = false,
 
                 fn execute(_: *anyopaque, _: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
                     return error.TestUnexpectedResult;
@@ -7210,6 +7238,7 @@ fn consumerTests() type {
                 fn executeStream(raw: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest, writer: http_common.StreamWriter) !bool {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     try writer.start(alloc, .{ .status = self.status });
+                    if (self.interrupted) return error.ConnectionResetByPeer;
                     try writer.writeAll(self.body);
                     return true;
                 }
@@ -7230,6 +7259,17 @@ fn consumerTests() type {
             var client = ApiHttpClient.init(std.testing.allocator, .{ .ptr = &remote, .vtable = &.{ .execute = Stream.execute, .execute_stream = Stream.executeStream } });
             const sink = http_common.StreamWriter{ .ptr = &remote, .vtable = &.{ .start = Stream.unexpectedStart, .write_all = Stream.unexpectedWrite, .flush = Stream.unexpectedFlush } };
             try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupScanStream("http://owner", 7, "rows", "{}", null, null, sink));
+            remote.interrupted = true;
+            try std.testing.expectError(error.ConnectionResetByPeer, client.fetchGroupScanStream("http://owner", 7, "rows", "{}", null, null, sink));
+            remote.status = 401;
+            try std.testing.expectError(error.Forbidden, client.fetchGroupScanStream("http://owner", 7, "rows", "{}", null, null, sink));
+            remote.interrupted = false;
+            try std.testing.expectError(error.Forbidden, client.fetchGroupScanStream("http://owner", 7, "rows", "{}", null, null, sink));
+            remote.status = 403;
+            remote.body = "RelationalIndexNotReady";
+            try std.testing.expectError(error.Forbidden, client.fetchGroupScanStream("http://owner", 7, "rows", "{}", null, null, sink));
+            remote.body = "RowPolicyDenied";
+            try std.testing.expectError(error.RowPolicyDenied, client.fetchGroupScanStream("http://owner", 7, "rows", "{}", null, null, sink));
             remote.status = 500;
             remote.body = "internal server error";
             try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupScanStream("http://owner", 7, "rows", "{}", null, null, sink));
@@ -7277,18 +7317,33 @@ fn consumerTests() type {
             var executor = UnavailableExecutor{};
             var client = ApiHttpClient.init(alloc, executor.executor());
             const base_uri = "http://127.0.0.1:1";
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupLookup(base_uri, 7, "docs", "doc:a", null));
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupDocumentArtifactManifest(base_uri, 7, "docs", "doc:a", "chunks"));
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupDocumentArtifactManifests(base_uri, 7, "docs", "doc:a"));
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupScan(base_uri, 7, "docs", null));
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupQuery(base_uri, 7, "docs", "{}"));
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupQueryPreflight(base_uri, 7, "docs", "{}", 0));
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupTextStats(base_uri, 7, "docs", "{}"));
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupAlgebraicPartials(base_uri, 7, "docs", "{}"));
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupGraphExpand(base_uri, 7, "docs", "{}"));
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupGraphHydrate(base_uri, 7, "docs", "{}"));
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupGraphEdges(base_uri, 7, "docs", "{}"));
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupVectorWorker(base_uri, 7, "docs", "{}"));
+            // A denial can arrive with a stale availability message from the peer.
+            for ([_]u16{ 503, 401, 403 }) |status| {
+                executor.status = status;
+                const expected: anyerror = if (status == 503) error.StorageReadTemporarilyUnavailable else error.Forbidden;
+                try std.testing.expectError(expected, client.fetchGroupLookup(base_uri, 7, "docs", "doc:a", null));
+                try std.testing.expectError(expected, client.fetchGroupDocumentArtifactManifest(base_uri, 7, "docs", "doc:a", "chunks"));
+                try std.testing.expectError(expected, client.fetchGroupDocumentArtifactManifests(base_uri, 7, "docs", "doc:a"));
+                try std.testing.expectError(expected, client.fetchGroupScan(base_uri, 7, "docs", null));
+                try std.testing.expectError(expected, client.fetchGroupQuery(base_uri, 7, "docs", "{}"));
+                try std.testing.expectError(expected, client.fetchGroupQueryPreflight(base_uri, 7, "docs", "{}", 0));
+                try std.testing.expectError(expected, client.fetchGroupTextStats(base_uri, 7, "docs", "{}"));
+                try std.testing.expectError(expected, client.fetchGroupAlgebraicPartials(base_uri, 7, "docs", "{}"));
+                try std.testing.expectError(expected, client.fetchGroupGraphExpand(base_uri, 7, "docs", "{}"));
+                try std.testing.expectError(expected, client.fetchGroupGraphHydrate(base_uri, 7, "docs", "{}"));
+                try std.testing.expectError(expected, client.fetchGroupGraphEdges(base_uri, 7, "docs", "{}"));
+                try std.testing.expectError(expected, client.fetchGroupVectorWorker(base_uri, 7, "docs", "{}"));
+                if (status == 503) continue;
+                try std.testing.expectError(error.Forbidden, client.fetchGroupGraphEdgesBatchWithControl(base_uri, 7, "docs", "{}", null, null));
+                try std.testing.expectError(error.Forbidden, client.fetchGroupJoinPartition(base_uri, 7, "docs", "{}"));
+                try std.testing.expectError(error.Forbidden, client.fetchGroupJoinRows(base_uri, 7, "docs", "{}"));
+                try std.testing.expectError(error.Forbidden, client.fetchGroupJoinUnmatched(base_uri, 7, "docs", "{}"));
+                try std.testing.expectError(error.Forbidden, client.fetchGroupJoinFinalize(base_uri, 7, "docs", "{}"));
+                try std.testing.expectError(error.Forbidden, client.fetchGroupJoinJobState(base_uri, 7, "docs", "{}"));
+            }
+            executor.body = "RowPolicyAuthenticationRequired";
+            try std.testing.expectError(error.RowPolicyAuthenticationRequired, client.fetchGroupScan(base_uri, 7, "docs", null));
+            executor.status = 503;
             for ([_]anyerror{ error.CapacityUnavailable, error.IndexRebuilding, error.IncompletePublishedSnapshot, error.MetricNotReady, error.MetricStale }) |failure| {
                 executor.body = @errorName(failure);
                 try std.testing.expectError(failure, client.fetchGroupQuery(base_uri, 7, "docs", "{}"));

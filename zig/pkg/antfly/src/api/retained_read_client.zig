@@ -212,8 +212,7 @@ pub const Client = struct {
         // Normalization and retained graph reads do not advance a row cursor
         // or commit. An authenticated, protocol-acknowledged, canonical negative
         // result must preserve validation/cancellation/resource identity.
-        // Unknown names, mismatched status, missing ACK and other operations
-        // retain the fail-closed restart path; never replay this RPC.
+        // Unknown names cannot select a typed failure. Never replay this RPC.
         if ((request.operation == .normalize or request.operation == .graph_page) and response.status >= 400 and response.status < 600 and
             std.mem.eql(u8, response.header(metadata.catalog_route_fence_ack_header) orelse "", metadata.catalog_route_fence_ack_value))
         {
@@ -223,6 +222,19 @@ pub const Client = struct {
                     return err;
                 }
             }
+        }
+        const graph_operation = request.operation == .graph_invoke or request.operation == .graph_snapshot or request.operation == .graph_open or request.operation == .admit_graph;
+        // The owner may reject a service credential before route admission.
+        // Keep canonical graph policy failures, but never interpret a denial
+        // as a cursor restart, a vector fallback or a retryable graph error.
+        if (response.status == 401 or response.status == 403) {
+            self.poisoned.store(true, .release);
+            if (graph_operation) {
+                if (rpc.graph_errors.get(response.body)) |err| {
+                    if (rpc.errorStatus(err) == response.status) return err;
+                }
+            }
+            return error.Forbidden;
         }
         // Preserve the local owner's narrow vector fallback contract. Only
         // an acknowledged rejection before cursor creation qualifies.
@@ -243,7 +255,7 @@ pub const Client = struct {
         // These canonical failures never authorize cursor reuse. Preserve the
         // Cypher owner error identity while poisoning this handle, without
         // requiring a success acknowledgement on a rejected operation.
-        if (request.operation == .graph_invoke or request.operation == .graph_snapshot or request.operation == .graph_open or request.operation == .admit_graph) {
+        if (graph_operation) {
             if (response.status == 503 and std.mem.eql(u8, response.body, "NotLeader")) {
                 self.poisoned.store(true, .release);
                 return error.NotLeader;
@@ -680,7 +692,15 @@ fn consumerTests() type {
                 .{ .operation = .graph_page, .status = 403, .body = "Forbidden", .expected = error.Forbidden },
                 .{ .operation = .graph_page, .status = 503, .body = "ReadUnavailable", .expected = error.ReadUnavailable },
                 .{ .operation = .graph_page, .status = 500, .body = "OutOfMemory", .expected = error.OutOfMemory },
-                .{ .operation = .graph_page, .status = 403, .body = "Forbidden", .ack = false },
+                .{ .operation = .graph_page, .status = 403, .body = "Forbidden", .ack = false, .expected = error.Forbidden },
+                .{ .operation = .graph_page, .status = 401, .body = "ReadUnavailable", .expected = error.Forbidden },
+                .{ .operation = .graph_open, .status = 403, .body = "CypherSearchUnavailable", .expected = error.Forbidden },
+                .{ .operation = .graph_open, .status = 503, .body = "CypherSearchUnavailable", .expected = error.CypherSearchUnavailable },
+                .{ .operation = .graph_snapshot, .status = 401, .body = "ReadUnavailable", .ack = false, .expected = error.Forbidden },
+                .{ .operation = .graph_invoke, .status = 403, .body = "RowPolicyDenied", .ack = false, .expected = error.RowPolicyDenied },
+                .{ .operation = .admit_graph, .status = 403, .body = "RowPolicyAuthenticationRequired", .expected = error.RowPolicyAuthenticationRequired },
+                .{ .operation = .open, .vector = true, .status = 403, .body = "IndexRebuilding", .expected = error.Forbidden },
+                .{ .operation = .next, .status = 401, .body = "", .ack = false, .expected = error.Forbidden },
                 .{ .operation = .graph_page, .status = 409, .body = "Forbidden" },
                 .{ .operation = .next },
                 .{ .operation = .open },
