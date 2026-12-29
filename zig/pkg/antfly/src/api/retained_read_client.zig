@@ -32,6 +32,7 @@ fn unpublishedAdmissionError(operation: @FieldType(rpc.Request, "operation"), st
     // the same failure as a local reader, without treating an ambiguous
     // transport response or a failure after evaluation as a new admission.
     if (operation == .ranked_prepare or operation == .ranked_pin) {
+        if (status == 422) if (@import("query_capability_errors.zig").decode(body)) |reason| return reason;
         inline for (.{ error.InvalidQueryRequest, error.UnsupportedQueryRequest }) |failure| {
             if (status == rpc.errorStatus(failure) and std.mem.eql(u8, body, @errorName(failure))) return failure;
         }
@@ -1971,6 +1972,11 @@ fn consumerTests() type {
                 .{ .operation = .ranked_prepare, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
                 .{ .operation = .ranked_fence, .mode = .published, .status = 503, .body = "PublishedOwnerDisplaced" },
                 .{ .operation = .ranked_pin, .mode = .published, .status = 422, .body = "UnsupportedQueryRequest", .expected = error.UnsupportedQueryRequest },
+                .{ .operation = .ranked_pin, .mode = .published, .status = rpc.errorStatus(error.UnsupportedHierarchyGrouping), .body = "UnsupportedHierarchyGrouping", .expected = error.UnsupportedHierarchyGrouping },
+                .{ .operation = .ranked_prepare, .mode = .fenced, .status = rpc.errorStatus(error.ValueSearchLimitExceeded), .body = "ValueSearchLimitExceeded", .expected = error.ValueSearchLimitExceeded },
+                .{ .operation = .ranked_pin, .mode = .published, .status = rpc.errorStatus(error.ValueSearchRequiresScan), .body = "ValueSearchRequiresScan", .expected = error.ValueSearchRequiresScan },
+                .{ .operation = .ranked_pin, .mode = .published, .status = 422, .body = "UnsupportedHierarchyGrouping", .ack = false },
+                .{ .operation = .ranked_search, .mode = .published, .status = 422, .body = "UnsupportedHierarchyGrouping" },
                 .{ .operation = .ranked_prepare, .mode = .fenced, .status = 400, .body = "InvalidQueryRequest", .expected = error.InvalidQueryRequest },
                 .{ .operation = .ranked_pin, .mode = .published, .status = 422, .body = "UnsupportedQueryRequest", .ack = false },
                 .{ .operation = .ranked_pin, .mode = .published, .status = 503, .body = "UnsupportedQueryRequest" },

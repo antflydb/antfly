@@ -130,6 +130,7 @@ pub const graph_errors = std.StaticStringMap(anyerror).initComptime(.{
 });
 
 pub fn errorStatus(err: anyerror) u16 {
+    if (@import("query_capability_errors.zig").contains(err)) return 422;
     if (graph_errors.has(@errorName(err))) return @import("graph_execution.zig").httpStatus(err);
     return switch (err) {
         error.UnsupportedQueryRequest => 422,

@@ -43,7 +43,7 @@ fi
 # Keep the broad storage suite out of the short feedback stages.
 release_checks=()
 if [[ "$stage" == release ]]; then
-    targets+=(grepaf sparse-incarnation-test lake-integration-test antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test quepaxa-successor-reconciliation-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
+    targets+=(grepaf sparse-incarnation-test lite-query-reader-test lake-integration-test antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test quepaxa-successor-reconciliation-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
@@ -54,7 +54,8 @@ if [[ "$stage" == release ]]; then
         history-control-entry-test changefeed-http-test antfly-usermgr-test
         "-Dstorage-owner-test-filter=selected owner readiness compiled"
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
-        "-Dstorage-owner-source-test-filter=compiled timeline owner")
+        "-Dstorage-owner-source-test-filter=compiled timeline owner"
+        "-Dstorage-owner-source-test-filter=committed owner apply")
     release_checks+=(
         "db dense and sparse vector searches apply stored symbolic filters before final paging"
         "db dense stored symbolic filter candidate window covers offset pagination"

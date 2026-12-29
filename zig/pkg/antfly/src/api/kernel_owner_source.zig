@@ -7507,7 +7507,16 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn preflightGroupedSourceBatch(lease: *Lease, alloc: std.mem.Allocator, table_name: []const u8, req: db_types.BatchRequest) !void {
-        if (!try lease.owner().preflightDocumentAdmission(table_name)) return;
+        // No row has been proposed. The ordinary pre-dispatch classifier
+        // can retry a fresh identity, while a resumed decision stays
+        // uncertain. Preserve the raw pending signal on ordered apply.
+        // A follower may also defer a catalog activation proposal to
+        // its leader. This says nothing about leadership of the user batch.
+        const grouped = lease.owner().preflightDocumentAdmission(table_name) catch |err| switch (err) {
+            error.StorageOwnerAdmissionPending, error.NotLeader => return error.StorageReadTemporarilyUnavailable,
+            else => return err,
+        };
+        if (!grouped) return;
         const encoded = try table_writes.encodeStorageKernelBatchRequest(alloc, req);
         defer alloc.free(encoded);
         _ = try lease.owner().preflightWriteAdmissionJson(table_name, encoded);

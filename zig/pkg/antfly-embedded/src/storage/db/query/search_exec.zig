@@ -8411,13 +8411,24 @@ fn sortWindowHeapSiftDown(req: types.SearchRequest, window: []DecoratedSortHit, 
 fn admitDecoratedSortHitIntoWindow(
     alloc: Allocator,
     req: types.SearchRequest,
-    window: []DecoratedSortHit,
+    storage: *[]DecoratedSortHit,
     window_len: *usize,
     keep_previous_page: bool,
     profile: ?*SortCollectorProfile,
     decorated: DecoratedSortHit,
     allowed_by_cursor: bool,
-) void {
+) !void {
+    // A full-domain reduction can request a very wide page from a small
+    // shard. Only cursor-eligible rows need heap storage. Keep the logical
+    // window for stopping and replacement even while the buffer grows.
+    if (allowed_by_cursor and window_len.* == storage.*.len) {
+        const bound = sortWindowCapacity(req);
+        if (storage.*.len < bound) {
+            const capacity = @min(bound, @max(8, storage.*.len *| 2));
+            storage.* = try alloc.realloc(storage.*, capacity);
+        }
+    }
+    const window = storage.*;
     if (!allowed_by_cursor or window.len == 0) {
         if (profile) |p| {
             if (!allowed_by_cursor) {
@@ -8479,6 +8490,36 @@ fn testDecoratedSortHitAlloc(alloc: Allocator, id: []const u8, rank: i64) !Decor
     };
 }
 
+test "text doc values sort releases an expanding aggregate window after allocation failure" {
+    const Trial = struct {
+        fn run(alloc: Allocator) !void {
+            const req = types.SearchRequest{
+                .order_by = &.{ .{ .field = "rank" }, .{ .field = "_id" } },
+                .limit = 17,
+            };
+            var heap: []DecoratedSortHit = &.{};
+            var len: usize = 0;
+            defer {
+                for (heap[0..len]) |*item| item.deinit(alloc);
+                alloc.free(heap);
+            }
+            var profile = SortCollectorProfile{};
+            for (0..21) |i| {
+                var next = try testDecoratedSortHitAlloc(alloc, "k", @intCast(21 - i));
+                errdefer next.deinit(alloc);
+                try admitDecoratedSortHitIntoWindow(alloc, req, &heap, &len, false, &profile, next, i != 0);
+                if (i == 0) try std.testing.expectEqual(0, heap.len);
+            }
+            try std.testing.expectEqual(17, heap.len);
+            try std.testing.expectEqual(17, len);
+            try std.testing.expectEqual(17, heap[0].keys[0].integer);
+            try std.testing.expectEqual(3, profile.replaced_count);
+            try std.testing.expectEqual(1, profile.cursor_rejected_count);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Trial.run, .{});
+}
+
 test "sort collector window uses bounded heap replacement for next and previous pages" {
     const alloc = std.testing.allocator;
     const order_by = [_]types.SortField{
@@ -8490,7 +8531,7 @@ test "sort collector window uses bounded heap replacement for next and previous 
         .limit = 2,
     };
 
-    var next_window = try alloc.alloc(DecoratedSortHit, 2);
+    var next_window: []DecoratedSortHit = &.{};
     defer alloc.free(next_window);
     var next_len: usize = 0;
     var next_profile = SortCollectorProfile{};
@@ -8501,10 +8542,10 @@ test "sort collector window uses bounded heap replacement for next and previous 
         .{ .id = "doc:2", .rank = 2 },
     };
     for (next_inputs) |input| {
-        admitDecoratedSortHitIntoWindow(
+        try admitDecoratedSortHitIntoWindow(
             alloc,
             req,
-            next_window,
+            &next_window,
             &next_len,
             false,
             &next_profile,
@@ -8522,15 +8563,15 @@ test "sort collector window uses bounded heap replacement for next and previous 
     try std.testing.expectEqual(@as(u64, 2), next_profile.replaced_count);
     try std.testing.expectEqual(@as(u64, 0), next_profile.discarded_count);
 
-    var previous_window = try alloc.alloc(DecoratedSortHit, 2);
+    var previous_window: []DecoratedSortHit = &.{};
     defer alloc.free(previous_window);
     var previous_len: usize = 0;
     var previous_profile = SortCollectorProfile{};
     for (next_inputs) |input| {
-        admitDecoratedSortHitIntoWindow(
+        try admitDecoratedSortHitIntoWindow(
             alloc,
             req,
-            previous_window,
+            &previous_window,
             &previous_len,
             true,
             &previous_profile,
@@ -8931,10 +8972,10 @@ fn sortAndPageSearchResultInPlace(
         if (collect_sort_profile) profile.decorate_ns += platform_time.monotonicNs() - decorate_start_ns;
 
         const allowed_by_cursor = try decoratedHitAllowedByCursor(effective_req, plan, decorated);
-        admitDecoratedSortHitIntoWindow(
+        try admitDecoratedSortHitIntoWindow(
             alloc,
             effective_req,
-            window,
+            &window,
             &window_len,
             keep_previous_page,
             if (collect_sort_profile) &profile else null,
@@ -9089,10 +9130,7 @@ fn sortAndPageMatchAllCandidatesAlloc(
     const window_capacity = sortWindowCapacity(effective_req);
     if (collect_sort_profile) profile.window_capacity = window_capacity;
     const keep_previous_page = effective_req.search_before.len > 0;
-    var window: []DecoratedSortHit = if (window_capacity > 0)
-        try alloc.alloc(DecoratedSortHit, window_capacity)
-    else
-        &.{};
+    var window: []DecoratedSortHit = &.{};
     var window_len: usize = 0;
     var window_drained_prefix: usize = 0;
     errdefer {
@@ -9128,10 +9166,10 @@ fn sortAndPageMatchAllCandidatesAlloc(
         if (collect_sort_profile) profile.decorate_ns += platform_time.monotonicNs() - decorate_start_ns;
 
         const allowed_by_cursor = try decoratedHitAllowedByCursor(effective_req, plan, decorated);
-        admitDecoratedSortHitIntoWindow(
+        try admitDecoratedSortHitIntoWindow(
             alloc,
             effective_req,
-            window,
+            &window,
             &window_len,
             keep_previous_page,
             if (collect_sort_profile) &profile else null,
@@ -9281,10 +9319,10 @@ fn consumeMatchAllSortCandidate(ctx: ?*anyopaque, candidate: *MatchAllCandidate)
     if (stream_ctx.profile) |profile| profile.decorate_ns += platform_time.monotonicNs() - decorate_start_ns;
 
     const allowed_by_cursor = try decoratedHitAllowedByCursor(stream_ctx.req, stream_ctx.plan, decorated);
-    admitDecoratedSortHitIntoWindow(
+    try admitDecoratedSortHitIntoWindow(
         alloc,
         stream_ctx.req,
-        stream_ctx.window,
+        &stream_ctx.window,
         &stream_ctx.window_len,
         stream_ctx.keep_previous_page,
         stream_ctx.profile,
@@ -9359,10 +9397,6 @@ fn sortAndPageMatchAllCandidateStreamAlloc(
     const window_capacity = sortWindowCapacity(effective_req);
     if (collect_sort_profile) profile.window_capacity = window_capacity;
     const keep_previous_page = effective_req.search_before.len > 0;
-    var window: []DecoratedSortHit = if (window_capacity > 0)
-        try alloc.alloc(DecoratedSortHit, window_capacity)
-    else
-        &.{};
     var stream_ctx = MatchAllSortStreamContext{
         .alloc = alloc,
         .req = effective_req,
@@ -9370,15 +9404,15 @@ fn sortAndPageMatchAllCandidateStreamAlloc(
         .load_ctx = executor.ctx,
         .load_stored = executor.load_stored,
         .native_loader = native_loader,
-        .window = window,
+        .window = &.{},
         .keep_previous_page = keep_previous_page,
         .profile = if (collect_sort_profile) &profile else null,
         .exact_candidate_budget = lateVisibilityExactCandidateBudget(),
     };
     var window_drained_prefix: usize = 0;
     errdefer {
-        for (window[window_drained_prefix..stream_ctx.window_len]) |*item| item.deinit(alloc);
-        if (window.len > 0) alloc.free(window);
+        for (stream_ctx.window[window_drained_prefix..stream_ctx.window_len]) |*item| item.deinit(alloc);
+        if (stream_ctx.window.len > 0) alloc.free(stream_ctx.window);
     }
 
     const stream_stats = try collect_stream(executor.ctx, alloc, req, options, &stream_ctx, consumeMatchAllSortCandidate);
@@ -9415,7 +9449,7 @@ fn sortAndPageMatchAllCandidateStreamAlloc(
         freeSortValues(alloc, item.keys);
         window_drained_prefix = i + 1;
     }
-    if (window.len > 0) alloc.free(window);
+    if (stream_ctx.window.len > 0) alloc.free(stream_ctx.window);
     if (collect_sort_profile) {
         profile.window_len = stream_ctx.window_len;
         profile.total_ns = platform_time.monotonicNs() - sort_start_ns;
@@ -17193,10 +17227,7 @@ fn sortAndPageTextDocValueCandidatesAlloc(
     const window_capacity = sortWindowCapacity(effective_req);
     if (collect_sort_profile) profile.window_capacity = window_capacity;
     const keep_previous_page = effective_req.search_before.len > 0;
-    var window: []DecoratedSortHit = if (window_capacity > 0)
-        try alloc.alloc(DecoratedSortHit, window_capacity)
-    else
-        &.{};
+    var window: []DecoratedSortHit = &.{};
     var window_len: usize = 0;
     var window_drained_prefix: usize = 0;
     errdefer {
@@ -17338,10 +17369,10 @@ fn sortAndPageTextDocValueCandidatesAlloc(
         }
         const allowed_by_cursor = try decoratedHitAllowedByCursor(effective_req, plan, decorated);
         if (effective_req.limit == 0 and !allowed_by_cursor) visible_candidate_count -= 1;
-        admitDecoratedSortHitIntoWindow(
+        try admitDecoratedSortHitIntoWindow(
             alloc,
             effective_req,
-            window,
+            &window,
             &window_len,
             keep_previous_page,
             if (collect_sort_profile) &profile else null,
@@ -24950,10 +24981,7 @@ fn sortAndPageMatchAllOrdinalDocValueCandidatesAlloc(
     const window_capacity = sortWindowCapacity(effective_req);
     if (collect_sort_profile) profile.window_capacity = window_capacity;
     const keep_previous_page = effective_req.search_before.len > 0;
-    var window: []DecoratedSortHit = if (window_capacity > 0)
-        try alloc.alloc(DecoratedSortHit, window_capacity)
-    else
-        &.{};
+    var window: []DecoratedSortHit = &.{};
     var window_len: usize = 0;
     var window_drained_prefix: usize = 0;
     errdefer {
@@ -25021,10 +25049,10 @@ fn sortAndPageMatchAllOrdinalDocValueCandidatesAlloc(
         if (collect_sort_profile) profile.decorate_ns += platform_time.monotonicNs() - decorate_start_ns;
 
         const allowed_by_cursor = try decoratedHitAllowedByCursor(effective_req, plan, decorated);
-        admitDecoratedSortHitIntoWindow(
+        try admitDecoratedSortHitIntoWindow(
             alloc,
             effective_req,
-            window,
+            &window,
             &window_len,
             keep_previous_page,
             if (collect_sort_profile) &profile else null,
@@ -38161,6 +38189,52 @@ test "match_all native ordinal doc values path enforces exact candidate budget" 
     try std.testing.expectEqualStrings("ft", diagnostic.field);
     try std.testing.expectEqualStrings("candidate_budget_exceeded", diagnostic.reason);
     try std.testing.expectEqualStrings("match_all_exact_candidate_window", diagnostic.detail);
+}
+
+test "text doc values sort grows a wide aggregate window from actual hits" {
+    const a = std.testing.allocator;
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    const docs = [_]TestSortedPriceDoc{
+        .{ .id = "b", .price = 2.0, .ordinal = 1 },
+        .{ .id = "a", .price = 10.0, .ordinal = 2 },
+        .{ .id = "c", .price = 2.0, .ordinal = 3 },
+        .{ .id = "d", .price = 20.0, .ordinal = 4 },
+    };
+    for (0..2) |i| {
+        const segment = try buildTestSortedPriceSegmentAlloc(a, docs[2 * i ..][0..2]);
+        defer a.free(segment);
+        try writer.addSegment(segment);
+    }
+    const executor: SearchTextQueryExecutor = .{
+        .ctx = null,
+        .text_index_entry = undefined,
+        .text_index_is_chunk_backed = undefined,
+        .search_match_all = undefined,
+        .project_stored_search = undefined,
+        .load_stored = testUnexpectedLoadStoredCallback,
+        .postprocess = undefined,
+    };
+    const req: types.SearchRequest = .{
+        .limit = @import("paging_plan.zig").default_aggregation_full_result_budget,
+        .order_by = &.{ .{ .field = "price" }, .{ .field = "_id" } },
+        .include_stored = false,
+        .profile = true,
+    };
+    const plan: SortExecutionPlan = .{ .kind = .native_doc_values_top_n, .require_native = true, .runtime_schema = testSortedPriceSchema() };
+    var budget: @import("../../../sql/memory_budget.zig") = .{ .backing = a, .limit = 4 << 20 };
+    {
+        var page = try sortAndPageTextDocValueFilterAlloc(budget.allocator(), req, writer.snapshot(), .{ .match_all = {} }, executor, plan);
+        defer page.deinit();
+        try std.testing.expectEqual(@as(u32, 4), page.total_hits);
+        try std.testing.expectEqual(.exact, page.total_hits_relation);
+        try std.testing.expect(page.ordered_window_complete);
+        try std.testing.expectEqual(@as(usize, 4), page.hits.len);
+        for (page.hits, [_][]const u8{ "b", "c", "a", "d" }) |hit, id| try std.testing.expectEqualStrings(id, hit.id);
+        try std.testing.expectEqual(@as(usize, 4), page.sort_profile.?.collector_heap_peak);
+        try std.testing.expect(!budget.exhausted);
+    }
+    try std.testing.expectEqual(@as(usize, 0), budget.live);
 }
 
 test "text doc values sort zero limit avoids budget and decoration" {

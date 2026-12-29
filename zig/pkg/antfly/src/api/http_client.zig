@@ -6635,10 +6635,7 @@ fn isDocIdentityNamespaceMismatchConflictMessage(body: []const u8) bool {
 // Both group query encodings reach the same owner operation. Preserve
 // only its explicit public capability errors across the private HTTP hop.
 fn remoteGroupQueryRejection(body: []const u8) anyerror {
-    inline for (.{ error.UnsupportedHierarchyGrouping, error.ValueSearchLimitExceeded, error.ValueSearchRequiresScan }) |reason| {
-        if (std.mem.eql(u8, body, @errorName(reason))) return reason;
-    }
-    return error.UnexpectedHttpStatus;
+    return @import("query_capability_errors.zig").decode(body) orelse error.UnexpectedHttpStatus;
 }
 
 fn remoteGroupConflictError(body: []const u8) anyerror {
