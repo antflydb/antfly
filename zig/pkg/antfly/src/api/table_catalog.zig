@@ -425,6 +425,25 @@ pub const CatalogSource = struct {
         return try identity(self.ptr);
     }
 
+    /// Decide whether a write needs the graph coordinator from one
+    /// authoritative cut. Cache hits for every route cannot rule out a
+    /// newly installed graph, or confirm a later table is still pending.
+    pub fn batchHasDag(
+        self: CatalogSource,
+        alloc: std.mem.Allocator,
+        tables: []const @import("antfly_local_sources").api_local_transaction_contract.TableCommitRequest,
+        budget: RoutingBudget,
+    ) !bool {
+        var routes = try RoutingSession.initWithBudget(alloc, self, budget);
+        defer routes.deinit();
+        var found = false;
+        for (tables) |table| {
+            const view = try routes.tableRoutingView(table.table_name, budget);
+            found = found or view.has_dag;
+        }
+        return found;
+    }
+
     /// Produce the complete routing capability carried by this catalog. A
     /// partial implementation is never exposed as a routing source: callers
     /// either receive capture, authoritative confirmation, and release as one
@@ -854,24 +873,34 @@ test "retained read client search cohort direct route misses pending projections
     };
     const a = std.testing.allocator;
     const realm: [32]u8 = @splat('a');
-    var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .requires_statement_timeline = true }};
-    var ranges = [_]metadata_table_manager.RangeRecord{.{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" }};
+    var tables = [_]metadata_table_manager.TableRecord{
+        .{ .table_id = 7, .name = "docs", .requires_statement_timeline = true },
+        .{ .table_id = 8, .name = "orders", .requires_statement_timeline = true, .statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(realm, 8, 1) },
+    };
+    var ranges = [_]metadata_table_manager.RangeRecord{
+        .{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" },
+        .{ .group_id = 8001, .range_id = 12, .table_id = 8, .start_key = "" },
+    };
     const pending = try RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 16, .tables = &tables, .ranges = &ranges }, .{});
     defer pending.release();
     tables[0].statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(realm, 7, 1);
-    const live = try RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 17, .tables = &tables, .ranges = &ranges }, .{});
+    const no_graph = try RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 17, .tables = &tables, .ranges = &ranges }, .{});
+    defer no_graph.release();
+    tables[0].routing_has_dag = true;
+    const live = try RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = realm, .catalog_revision = 18, .tables = &tables, .ranges = &ranges }, .{});
     defer live.release();
     for ([_]bool{ true, false }) |indexed| {
         var fixture = Fixture{ .pending = pending, .current = live };
-        const base = CatalogSource{ .ptr = &fixture, .vtable = &.{
+        var callbacks = CatalogSource.VTable{
             .admin_snapshot = emptyAdminSnapshot,
             .free_admin_snapshot = emptyFreeAdminSnapshot,
             .routing_snapshot = Fixture.eventual,
             .linearizable_routing_snapshot = Fixture.authoritativeSnapshot,
             .free_routing_snapshot = Fixture.free,
-        } };
-        var routing = try base.routingSource();
-        if (indexed) routing.acquire_generation = Fixture.acquire;
+        };
+        if (indexed) callbacks.acquire_routing_generation = Fixture.acquire;
+        const base = CatalogSource{ .ptr = &fixture, .vtable = &callbacks };
+        const routing = try base.routingSource();
         var result = try resolveRoute(a, routing, "docs", .all_ranges, null);
         defer result.deinit(a);
         try std.testing.expect(result == .found);
@@ -881,6 +910,29 @@ test "retained read client search cohort direct route misses pending projections
         fixture.current = pending;
         try std.testing.expectError(error.StorageReadTemporarilyUnavailable, resolveRoute(a, routing, "docs", .all_ranges, null));
         try std.testing.expectEqual(2, fixture.confirmations);
+
+        // The cached route for orders is healthy. Only the second table is
+        // missing its timeline, and activation also enables graph ownership.
+        const batch: []const @import("antfly_local_sources").api_local_transaction_contract.TableCommitRequest = &.{
+            .{ .table_name = "orders" }, .{ .table_name = "docs" },
+        };
+        var pinned = try RoutingSession.initWithBudget(a, base, .{});
+        defer pinned.deinit();
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, base.batchHasDag(a, batch, .{}));
+        try std.testing.expectEqual(4, fixture.confirmations);
+        fixture.current = live;
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, pinned.catalog().batchHasDag(a, batch, .{}));
+        try std.testing.expectEqual(4, fixture.confirmations);
+        try std.testing.expect(try base.batchHasDag(a, batch, .{}));
+        try std.testing.expectEqual(5, fixture.confirmations);
+        // Both cached routes are now active, but the second route still
+        // predates the graph declaration. A positive hit is insufficient.
+        fixture.pending = no_graph;
+        try std.testing.expect(try base.batchHasDag(a, batch, .{}));
+        try std.testing.expectEqual(6, fixture.confirmations);
+        fixture.current = no_graph;
+        try std.testing.expect(!try base.batchHasDag(a, batch, .{}));
+        try std.testing.expectEqual(7, fixture.confirmations);
     }
 }
 

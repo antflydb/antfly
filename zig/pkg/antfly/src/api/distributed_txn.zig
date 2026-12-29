@@ -4891,10 +4891,11 @@ fn executeMultiTableCommitOnce(
         for (participants.items) |participant| if (participant.source_producer != .unlabelled) return error.ChangefeedCapabilityUnsupported;
     }
 
-    // Older leaders cannot validate the decision fence. Reject a fresh
-    // stateless batch before BEGIN, without changing producer or retry identity.
+    // Installing the timeline already required every voter to accept the
+    // mounted decoder, including producer-labelled BEGIN and PREPARE. A
+    // separate legacy producer probe is useful only without that proof.
     if (options.transaction_protocol) |protocol| {
-        if (!options.retain_terminal and participants.items.len > 1) {
+        if (!native_timeline and !options.retain_terminal and participants.items.len > 1) {
             defer setup.lap("protocol_preflight", participants.items.len);
             for (participants.items) |participant| {
                 try options.completion_context.cancellation.check();

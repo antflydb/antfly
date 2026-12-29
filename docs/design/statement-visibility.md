@@ -123,13 +123,25 @@ derived from its physical table ID, catalog incarnation and activation
 epoch. Only a complete roster from the same authoritative catalog
 generation can enter BEGIN. Each receiving owner verifies its own slot.
 
+Batch admission uses one authoritative view of all tables under the
+original deadline when choosing a graph coordinator. A cached route
+can still show a pending second table, or miss a graph added after
+activation. A child of a pinned catalog cannot refresh independently.
+A mounted timeline proves support for producer-labelled BEGIN and
+PREPARE through its installation barrier. Omit the separate producer
+version probe for that roster. Each owner still checks placement,
+catalog identity and the mounted decoder before admitting a command.
+
 Commands, participant probes and compact retirement receipts carry the
 same ordered membership through failover. Replay reconstructs the exact
 roster without reading mutable catalog names. For delivery a new coordinator
 selects current physical names and fences from one routing generation.
 An absent participant can establish purge only at its original lineage.
 Changing leaders preserves authority. A restore with a new lineage cannot
-complete or discard a previous transaction.
+complete or discard a previous transaction. A read-only recovery probe
+divides its remaining budget across eligible QuePaxa voters. A stalled
+endpoint cannot consume the entire window when other voters can serve.
+A timeout never licenses resubmission of an ambiguous mutation.
 
 A one-table receipt only describes one table. Cross-table proposals wait
 for participant application and take the ordinary seal and retirement path.
@@ -1956,9 +1968,19 @@ Under the same catalog fence, replay the receiver's mapping over each
 incoming row, even when its sidecar list is empty. Active authored fields
 and external vectors must reproduce the exact set of artifact keys and
 bytes. Where the store issues publication receipts, require a positive
-source version for those outputs. Preserve historical artifacts outside
-the active plan. A replica that has yet to open its ordered index plan
+source version for those outputs. Before ordered apply can advance the
+copy cursor, every active authored vector must have a prepared acceptance
+bound to its primary row, timestamp and artifact. Preserve historical
+artifacts outside the active plan. A replica that has yet to open its ordered index plan
 cannot attest that the donor is incompatible.
+
+One index incarnation has the same coverage generation on all voters.
+An unchanged producer refresh may submit a subset of definitions.
+Compare the **complete** installed set, including producers declared
+inline by indexes, against the ordered inventory. Reorder only an exact
+permutation of the same recipes under the current source authority and
+transfer fences. A different generation or definition stays fenced.
+An observer cannot synthesize producer evidence by running inference.
 
 Each row carries the exact authored vector bytes and, for a generated
 base vector, a producer proof bound to that source revision, definition,

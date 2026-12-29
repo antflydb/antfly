@@ -1575,25 +1575,12 @@ pub fn commitGraphMutation(
     if (tables.len == 0 or server.cfg.dag_preparation == null) return null;
     const catalog = server.catalogSource();
     if (context.batch_identity == null) {
-        const catalog_mod = @import("../../table_catalog.zig");
         const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
         try context.ensureActive();
-        var routes = catalog_mod.RoutingSession.initForRoute(a, catalog, tables[0].table_name, .table, deadline) catch |err|
-            return distributed.preDispatchRoutingError(err, .{});
-        defer routes.deinit();
         var route_budget = catalog.budget(deadline);
         route_budget.cancellation = context.cancellation;
-        var has_dag = false;
-        for (tables) |table| {
-            const view = routes.tableRoutingView(table.table_name, route_budget) catch |err| switch (err) {
-                error.TableNotFound => continue,
-                else => return distributed.preDispatchRoutingError(err, .{}),
-            };
-            if (view.has_dag) {
-                has_dag = true;
-                break;
-            }
-        }
+        const has_dag = catalog.batchHasDag(a, tables, route_budget) catch |err|
+            return distributed.preDispatchRoutingError(err, .{});
         if (!has_dag) return null;
     }
 

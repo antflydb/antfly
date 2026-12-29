@@ -4338,6 +4338,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 write_buffers.store_writes.items,
             );
             defer authored_acceptance.deinit();
+            // Ordinary ingress may omit an authored receipt when the batch
+            // lacks a complete source postimage. An ordered copy cannot move
+            // the durable cursor past any such vector. Its page and rows have
+            // already rejected duplicate keys and excluded historical bytes.
+            if (timeline_merge and authored_root != 0 and
+                authored_acceptance.vectors.len != write_buffers.explicit_embedding_artifact_writes.items.len)
+                return error.InvalidMergePage;
             if (@import("builtin").mode == .debug and write_buffers.explicit_embedding_artifact_writes.items.len != 0 and types.write_stall_trace.enabled()) {
                 std.log.debug("authored vector preparation shard={d} bound={} direct={d} accepted={d} resolution={} ordered={} transfer={}", .{
                     S.ownerField(self, "core").*.identity_namespace.shard_id,   authored_root != 0,

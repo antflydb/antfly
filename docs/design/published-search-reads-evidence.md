@@ -7,6 +7,42 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main run 2127m73
+
+On b2feec4f7f, with origin/main at a41203f0dc, 28 writer, 167 ranked
+and 43 history and admission checks passed. Four public simulations
+covered remote median selection, a metadata leader restart during merge,
+a missing receipt across two leadership transfers and forwarding through
+a non-owner after merge. Both partitioned split simulations passed,
+as did four public HTTP tests for non-host lifecycle, split, merge and
+delayed automatic split. The split test required HTTP 201 and four
+inserts, then fetched a key from the successor. The ten cases reported
+zero failures and zero leaked allocations.
+
+Two live commit-requirement cases, two online restore-and-merge cases,
+the QuePaxa incompatible sparse-vector test and the one-table and
+two-table Raft coordinator-loss cases passed. The six disjoint QuePaxa
+tests passed in 401.86 seconds. The orphaned prepare was aborted and
+retired after 58 exact reads. The lost acknowledgment required recovery
+of the committed version. These checks are separate from the cold
+two-table test below.
+
+- Storage passed 268 of 269 checks. The lagging voter now returned
+  `StorageReadTemporarilyUnavailable`. Two independently created dense
+  indexes default to distinct coverage generations. Also, the two
+  explicit definitions omit the generator declared by the index itself.
+  Reuse the leader's index identity in the fixture and verify the entire
+  installed catalog converges after one partial no-op refresh.
+- The seven-node QuePaxa cross-table test failed at the first stateless
+  write with HTTP 503 and `transaction_precommit_aborted` before any
+  owner transaction RPC or placement timer. One of six additional runs
+  on b06fd1042a failed at the same point. The graph preflight chose a
+  cached view using only the first table. A pending second table can
+  therefore reject admission before the transaction writer runs.
+  Even two serving timelines do not prove a cached graph definition is
+  current. Require a deterministic regression on both catalog transports
+  and repeat the cold test without retrying its initial write.
+
 ## Main runs 2127m71 and 2127m72
 
 Both include upstream through a41203f0dc. Use the stripped, serial

@@ -51,7 +51,9 @@ covers the 12 cold, interrupted, refused-page and lost-receipt cases,
 six disjoint QuePaxa cases and Raft coordinator replacement. The
 [public simulation reruns](published-search-reads-evidence.md#main-runs-2127m67-and-2127m68)
 cover split, restart, leader partition, remote median selection and merge.
-The current [storage and replay checks](published-search-reads-evidence.md#main-runs-2127m71-and-2127m72)
+The [follow-up runs](published-search-reads-evidence.md#main-run-2127m73)
+cover two-table Raft recovery and expose a cold QuePaxa admission failure.
+The [storage and replay checks](published-search-reads-evidence.md#main-runs-2127m71-and-2127m72)
 require a correctly labelled frozen packet and a follower with inference
 disabled. Recheck both live delivery and the complete public simulation
 target on the same build before release.

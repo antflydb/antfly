@@ -1126,6 +1126,8 @@ const availability_messages = std.StaticStringMap([]const u8).initComptime(.{
     .{ "statement participant unavailable", "statement_participant_unavailable" },
     .{ "storage read temporarily unavailable", "storage_read_unavailable" },
     .{ "storage maintenance unavailable", "storage_maintenance_unavailable" },
+    .{ "catalog validation unavailable", "catalog_validation_unavailable" },
+    .{ "transaction coordinator is temporarily unavailable", "transaction_coordinator_unavailable" },
     .{ "transaction unavailable", "transaction_unavailable" },
     .{ "transaction owner unavailable before dispatch", "transaction_owner_unavailable" },
     .{ "transaction ownership changed; retry this transaction id", "transaction_owner_changed" },
@@ -1159,6 +1161,11 @@ pub fn availabilityCause(comptime UnavailableReason: type, status: u16, body: []
         if (std.mem.startsWith(u8, body, "{\"code\":\"" ++ name ++ "\",") or
             std.mem.eql(u8, body, "{\"error\":\"" ++ name ++ "\"}")) return name;
     }
+    // Public stateless batches put status before the two error fields.
+    // Match those fixed fields only, never user-controlled message text.
+    inline for (.{ "transaction_precommit_aborted", "graph_constraint_capacity", "graph_constraint_not_ready" }) |name| {
+        if (std.mem.startsWith(u8, body, "{\"status\":\"aborted\",\"error\":\"" ++ name ++ "\",\"code\":\"" ++ name ++ "\",")) return name;
+    }
     if (availability_messages.get(body)) |cause| return cause;
     return if (status == 504) "unclassified_timeout" else "unclassified_unavailable";
 }
@@ -1170,6 +1177,9 @@ pub fn observeResponse(comptime UnavailableReason: type, surface: enum { direct,
 }
 
 test "execution separates queue diagnostics from redacted availability causes" {
+    try std.testing.expectEqualStrings("transaction_precommit_aborted", availabilityCause(enum { index_rebuilding }, 503, "{\"status\":\"aborted\",\"error\":\"transaction_precommit_aborted\",\"code\":\"transaction_precommit_aborted\",\"message\":\"private\"}"));
+    try std.testing.expectEqualStrings("unclassified_unavailable", availabilityCause(enum { index_rebuilding }, 503, "{\"status\":\"aborted\",\"error\":\"transaction_precommit_aborted\",\"code\":\"private\",\"message\":\"private\"}"));
+    try std.testing.expectEqualStrings("catalog_validation_unavailable", availabilityCause(enum { index_rebuilding }, 503, "catalog validation unavailable"));
     try std.testing.expectEqualStrings("index_rebuilding", availabilityCause(enum { index_rebuilding }, 503, "{\"code\":\"index_rebuilding\",\"message\":\"untrusted\"}"));
     try std.testing.expectEqualStrings("query_timeout", availabilityCause(enum { index_rebuilding }, 504, "{\"code\":\"query_timeout\",\"retryable\":true}"));
     try std.testing.expectEqualStrings("unclassified_unavailable", availabilityCause(enum { index_rebuilding }, 503, "{\"code\":\"index_rebuilding_private\",\"query\":\"secret\"}"));

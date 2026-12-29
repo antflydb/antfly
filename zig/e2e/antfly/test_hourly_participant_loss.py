@@ -613,7 +613,16 @@ def exercise_cross_table_loss(cluster, owner_link_fault, marker, *, disjoint=Fal
             },
             timeout=60,
         )
-        assert response.status_code == code, response.status_code
+        if response.status_code != code:
+            try:
+                parsed = response.json()
+            except ValueError:
+                parsed = {}
+            pytest.fail(
+                f"version={version} HTTP {response.status_code} "
+                f"code={parsed.get('code')} status={parsed.get('status')} "
+                f"owner_rpcs={len(owner_link_fault.transaction_observations)}"
+            )
         body = response.json()
         assert body["status"] == status, body
         assert all(body["tables"][name]["inserted"] == len(PAIRS) for name in inserts)

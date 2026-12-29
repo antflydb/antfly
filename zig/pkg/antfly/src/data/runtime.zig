@@ -14711,10 +14711,22 @@ pub const DataServer = struct {
             defer if (serving) |nodes| self.alloc.free(nodes);
             const candidates = serving orelse group.forward_candidates.items;
             const preferred = if (quepaxa) null else route.raft orelse group.forward_leader;
+            // QuePaxa starts each recovery scan at the same voter. One
+            // stalled read must leave time for the other serving owners.
+            // Raft still gives its known leader the full observation budget.
+            var remaining: usize = 0;
+            if (quepaxa) {
+                for (candidates) |node| {
+                    if (node == local_node) continue;
+                    const url = peers.nodes.get(node) orelse continue;
+                    if (url.len != 0) remaining += 1;
+                }
+            }
             var busy = false;
             for (0..candidates.len + 1) |i| {
                 try self.cancellation.check();
-                if (platform_time.monotonicNs() >= self.deadline) return error.Timeout;
+                const now = platform_time.monotonicNs();
+                if (now >= self.deadline) return error.Timeout;
                 const node = if (i == 0) blk: {
                     const hint = preferred orelse continue;
                     if (std.mem.indexOfScalar(u64, candidates, hint) == null) continue;
@@ -14723,7 +14735,12 @@ pub const DataServer = struct {
                 if (node == local_node or (i != 0 and preferred == node)) continue;
                 const url = (if (quepaxa) peers.nodes.get(node) else peers.forwarding_nodes.get(node)) orelse continue;
                 if (url.len == 0) continue;
-                const value = rpc.fetch(url, try self.nameFor(peer), peer, id, self.deadline, self.cancellation) catch |err| {
+                const until = if (quepaxa) blk: {
+                    const deadline = catalogRoutingAttemptDeadline(now, self.deadline, remaining);
+                    remaining -= 1;
+                    break :blk deadline;
+                } else self.deadline;
+                const value = rpc.fetch(url, try self.nameFor(peer), peer, id, until, self.cancellation) catch |err| {
                     try self.cancellation.check();
                     if (err == error.ReadUnavailable) {
                         busy = true;
@@ -81434,18 +81451,25 @@ fn consumerTests() type {
             const Reader = struct {
                 calls: usize = 0,
                 visited: [3]u8 = @splat(0),
-                mode: enum { success, busy, conflict, lost } = .success,
+                mode: enum { success, busy, conflict, lost, stalled } = .success,
                 expected: Fence,
                 until: u64,
+                previous: u64 = 0,
 
                 fn fetch(self: *@This(), url: []const u8, table: []const u8, peer: Fence, id: [16]u8, deadline: u64, _: antfly.db.types.CancellationToken) !Probe {
                     try std.testing.expectEqualStrings("docs", table);
                     try std.testing.expectEqualDeep(self.expected, peer);
                     try std.testing.expectEqual(@as([16]u8, @splat(7)), id);
-                    try std.testing.expectEqual(self.until, deadline);
                     try std.testing.expect(self.calls < self.visited.len);
                     self.visited[self.calls] = url[0];
                     self.calls += 1;
+                    if (self.mode == .stalled and self.calls < self.visited.len) {
+                        try std.testing.expect(self.previous < deadline and deadline < self.until);
+                        self.previous = deadline;
+                        return error.Timeout;
+                    }
+                    try std.testing.expectEqual(self.until, deadline);
+                    if (self.mode == .stalled) return .{ .phase = .prepared, .ordinal = 1, .count = 2 };
                     if (self.mode == .lost) return error.NotLeader;
                     if (self.mode == .conflict) return error.TopologyChanged;
                     if (self.mode == .busy or url[0] != 'c') return error.ReadUnavailable;
@@ -81509,6 +81533,21 @@ fn consumerTests() type {
             _ = try peers.readVoters(&roster, 4, .quepaxa, fence, @splat(7), &reader);
             try std.testing.expectEqual(1, reader.calls);
             try std.testing.expectEqual(@as(u8, 'c'), reader.visited[0]);
+            // A disjoint placement has three remote owners. The first two
+            // use their read slots and time out. The last owner still gets
+            // the original deadline, fence and transaction identity.
+            try roster.nodes.put(a, 5, names[0..1]);
+            try roster.nodes.put(a, 6, names[1..2]);
+            moved.clearRetainingCapacity();
+            try moved.appendSlice(a, &.{ 5, 6, 9 });
+            placement.nodes = moved;
+            placement.quepaxa_readable_count = 3;
+            reader.calls = 0;
+            reader.mode = .stalled;
+            const vote = try peers.readVoters(&roster, 4, .quepaxa, fence, @splat(7), &reader);
+            try std.testing.expect(vote.phase == .prepared);
+            try std.testing.expectEqual(3, reader.calls);
+            for (names) |name| try std.testing.expect(std.mem.indexOfScalar(u8, &reader.visited, name) != null);
             reader.calls = 0;
             var stop = std.atomic.Value(bool).init(true);
             peers.cancellation = .fromAtomic(&stop);

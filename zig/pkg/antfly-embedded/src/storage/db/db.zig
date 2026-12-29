@@ -47654,14 +47654,14 @@ pub const DB = struct {
             return .{};
         };
         const summary = try self.core.index_manager.upsertEnrichments(self.core.store, configs);
-        if (!summary.changed() and configs.len > 1) try self.alignOrderedProducerLayout(configs.len);
+        if (!summary.changed()) try self.alignOrderedProducerLayout();
         return summary;
     }
 
     /// A serving refresh may install producers individually or as a dependency-
     /// sorted batch. A no-op upsert must still converge on the exact order of
     /// an already committed catalog. Never introduce a definition from replay.
-    fn alignOrderedProducerLayout(self: *DB, count: usize) !void {
+    fn alignOrderedProducerLayout(self: *DB) !void {
         const inventory = @import("artifact_inventory.zig");
         const publication = @import("artifact_publication.zig");
         const catalog = @import("catalog/enrichment_catalog.zig");
@@ -47678,7 +47678,10 @@ pub const DB = struct {
         manager.catalog_mutex.lockExclusive();
         defer manager.catalog_mutex.unlockExclusive();
         const entries = manager.enrichments.items;
-        if (entries.len != count) return;
+        // A refresh can submit only the explicit definitions. Inline index
+        // generators also own producer entries. Compare the complete installed
+        // and ordered catalogs below, independent of the upsert batch size.
+        if (entries.len < 2) return;
         var txn = try self.core.store.beginWriteTxn();
         var txn_open = true;
         defer if (txn_open) txn.abort();
@@ -186017,13 +186020,26 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
     // The seed targets a real dense producer. Only the order of the
     // auxiliary producers differs across replicas at the initial cut.
     try addSeededDenseTestIndex(&leader);
-    try addSeededDenseTestIndex(&voter);
+    // Replica admission receives the same index incarnation from metadata.
+    // Creating a second local index would mint a different coverage generation.
+    const index = leader.core.index_manager.get("dv_v1") orelse return error.TestUnexpectedResult;
+    try voter.addIndex(index.*);
     try leader.addEnrichment(configs[1]);
     try leader.addEnrichment(configs[0]);
     _ = try voter.upsertEnrichments(&configs);
+    const inventory = @import("artifact_inventory.zig");
     var catalog = try leader.artifactInventoryCommand(a);
     defer catalog.catalogs.deinit(a);
-    catalog.binding.effect_protocol = @import("artifact_inventory.zig").model_rotation_protocol;
+    catalog.binding.effect_protocol = inventory.model_rotation_protocol;
+    {
+        var read = try voter.core.store.beginReadTxn();
+        defer read.abort();
+        const local = try inventory.catalogs(&read);
+        try std.testing.expectEqual(configs.len + 1, voter.core.index_manager.enrichments.items.len);
+        try std.testing.expectEqualSlices(u8, catalog.catalogs.indexes, local.indexes);
+        try std.testing.expectEqualSlices(u8, catalog.catalogs.resolvers, local.resolvers);
+        try std.testing.expect(!std.mem.eql(u8, catalog.catalogs.enrichments, local.enrichments));
+    }
     const lineage: [16]u8 = @splat(6);
     for ([_]*DB{ &leader, &voter }) |db| {
         const range = db.core.byteRange();
@@ -186065,7 +186081,13 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true));
     try std.testing.expectEqual(@as(u64, 2), (try voter.orderedApplyReceipt()).?.index);
     try std.testing.expect(try voter.timelineRejection(entry, lineage) == null);
-    try std.testing.expect(!(try voter.upsertEnrichments(&configs)).changed());
+    // A partial no-op refresh still reconciles the complete installed set.
+    try std.testing.expect(!(try voter.upsertEnrichments(configs[0..1])).changed());
+    {
+        var read = try voter.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqualDeep(catalog.binding.digest, (try inventory.local(&read)).digest);
+    }
     const result = (try voter.applyOrderedTimelineMutationWithAdmission(req, entry, clock, false, true)).?;
     try std.testing.expectEqual(expected, result);
     try expectSeededDenseVector(a, &leader, "doc", "shared", &.{ 1, 2, 3 });
@@ -187273,6 +187295,13 @@ test "db ordered timeline merge rejects a different producer after a mixed page 
         unversioned.vectors = first.vectors[0..1];
         unversioned.timestamp = null;
         try std.testing.expectError(error.InvalidMergePage, db.checkTimelineMergeVectors(a, group, &.{unversioned}));
+        // A follower replays the ordered page without the leader's preflight.
+        // A missing timestamp must not silently drop just the local receipt.
+        try std.testing.expectError(error.InvalidMergePage, Case.apply(&db, f, 4, unversioned));
+        try std.testing.expectEqual(@as(u64, 3), (try db.orderedApplyReceipt()).?.index);
+        try std.testing.expect((try db.timelineMergeProgress(scratch, group)).?.last_key == null);
+        try std.testing.expectError(error.NotFound, db.core.store.get(a, try internal_keys.documentKeyAlloc(scratch, unversioned.key)));
+        try std.testing.expectError(error.NotFound, db.core.store.get(a, unversioned.vectors[0].key));
         unversioned.timestamp = contract.TimelineTimestamp.init(0, 0);
         try std.testing.expectError(error.InvalidMergePage, db.checkTimelineMergeVectors(a, group, &.{unversioned}));
         try db.checkTimelineMergeVectors(a, group, &.{ discarded, first });
