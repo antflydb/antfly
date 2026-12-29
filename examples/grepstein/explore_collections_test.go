@@ -60,6 +60,20 @@ func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
 	if got := full.reviewCandidates(); got == nil || !got.WholePage {
 		t.Fatal("missing valid full-page review")
 	}
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"OPEN EFTA00000027", true}, {"![An open door] EFTA00000027", false},
+		{"OPEN EFTA00000028", false}, {"<td>![image](image_1.png)</td> EFTA00000027", false},
+	} {
+		v := full
+		v.Grounding = strings.Replace(full.Grounding, `"version":1`, `"version":1,"draftable":true`, 1)
+		v.Grounding = strings.Replace(v.Grounding, `"text":"OPEN"`, fmt.Sprintf(`"text":%q`, tc.text), 1)
+		if got := v.reviewSuggestions("doj-01:EFTA00000027.pdf:p0000001", 1); got == nil || !got.WholePage || got.Draftable != tc.want {
+			t.Fatalf("incorrect full-page draft for %q: %+v", tc.text, got)
+		}
+	}
 	detected := full
 	detected.Recovery.Route = "detected"
 	detected.Grounding = strings.Replace(full.Grounding, `"version":1`, `"version":1,"whole_page":true`, 1)

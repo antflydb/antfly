@@ -97,6 +97,7 @@ type reviewCandidate struct {
 	Text   string        `json:"text"`
 }
 type reviewCandidates struct {
+	Draftable bool              `json:"draftable,omitempty"`
 	WholePage bool              `json:"whole_page,omitempty"`
 	Width     int               `json:"width"`
 	Height    int               `json:"height"`
@@ -126,6 +127,17 @@ func containsBarcode(text, code string) bool {
 		start = i + 1
 	}
 	return false
+}
+
+// Only the authenticated page comparison knows the original page identity.
+// Keep crops, generated descriptions and unbound alternatives visible for
+// inspection, but do not offer them as literal transcript drafts.
+func (g alternateEvidence) reviewSuggestions(id string, page int) *reviewCandidates {
+	suggestions := g.reviewCandidates()
+	if suggestions != nil && suggestions.WholePage {
+		suggestions.Draftable = candidateEvidence(id, page, suggestions.Items[0].Text) == nil
+	}
+	return suggestions
 }
 
 func (g alternateEvidence) reviewCandidates() *reviewCandidates {
@@ -167,6 +179,8 @@ func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 	// A detector crop can span the raster. Derive this from the validated
 	// receipt and geometry, never a flag embedded in the reader output.
 	page.WholePage = plain && page.Items[0].Detail == nil
+	// The embedded frame is model output. It cannot authorize a draft.
+	page.Draftable = false
 	return &page.reviewCandidates
 }
 

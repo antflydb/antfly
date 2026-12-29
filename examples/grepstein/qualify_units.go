@@ -434,7 +434,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 								proof.Detection = p.reviewDetection()
 							}
 							geometry := reviewGeometry{alternateEvidence: p.alternateEvidence, Method: p.Method, Quality: p.Receipt}
-							proof.Suggestions, proof.Retained = geometry.reviewCandidates(), geometry.retainedReading()
+							proof.Suggestions, proof.Retained = geometry.reviewSuggestions(id, units+1), geometry.retainedReading()
 							if proof.Retained != nil && geometry.alternateDisagrees(text) {
 								proof.Retained.Disputed = true
 							}
@@ -451,7 +451,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							report.preview.comparison, report.preview.change = binding, change
 							report.preview.SolidPanel = solidPanelHint(p.Trigger, text)
 							report.preview.Text = text
-							report.preview.Suggestions = p.reviewCandidates()
+							report.preview.Suggestions = p.reviewSuggestions(id, units+1)
 							if report.includes(units+1) || !report.canVerifySibling {
 								units++
 								continue
@@ -796,8 +796,28 @@ func solidPanelHint(trigger, text string) bool {
 	return box[0] == 0 && box[1] > 0 && box[2] >= 512 && box[3] >= 512 && box[1]+(box[2]+3)/4 == box[3] && box[2]*box[3] <= 4*1024*1024
 }
 
+func standaloneDescription(text string) bool {
+	if !strings.Contains(text, "![") {
+		return false
+	}
+	for len(text) > 0 {
+		line := text
+		text = ""
+		if i := strings.IndexAny(line, "\r\n"); i >= 0 {
+			line, text = line[:i], line[i+1:]
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), "![") {
+			return true
+		}
+	}
+	return false
+}
+
 func candidateEvidence(id string, page int, text string) error {
-	if figureMarkup.MatchString(text) {
+	// Grounded readers also emit bare ![description] lines without a
+	// Markdown target or an "Image" prefix. These cannot supply literal
+	// evidence. Keep inline punctuation and legacy source readings intact.
+	if figureMarkup.MatchString(text) || standaloneDescription(text) {
 		return fmt.Errorf("%s: generated figure in literal PDF text on page %d", id, page)
 	}
 	parts := stampedWindow.FindStringSubmatch(id)
