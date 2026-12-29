@@ -1910,6 +1910,29 @@ consensus engines use this protocol and check their own leadership or
 quorum prefix. A fresh metadata leader recovers the work from the
 replicated transition, freeze, decision and per-owner progress.
 
+Each row carries the exact authored vector bytes and, for a generated
+base vector, a producer proof bound to that source revision, definition,
+generation and output. Vector bytes contribute to the same ordered image
+digest as the primary row. Transfer pages preserve binary keys and version
+clocks. Ordinary writes cannot supply these fields. A receiver checks the
+producer catalog and donor pin before proposal and repeats validation on
+ordered apply. The receiver issues a local proof at the new receipt and
+keeps the donor evidence as provenance. Private copy pages do not count
+toward public coverage. The successor credits a verified output once in
+the range expansion transaction. Missing outputs go through ordinary
+producer classification. Cleanup outside the active range discards
+retained markers without decrementing already narrowed live counts.
+
+QuePaxa requires atomic publication for generated vectors. Check this
+on the donor before the first seal, even with no output rows. Direct
+vectors are independent of the producer policy. Raft can also transfer
+progressive base vectors. Neither engine may treat a stale cursor as an
+incompatible row. Before signing a deterministic refusal the owner
+revalidates the exact observed prefix. An overtaken page resumes from
+durable progress. On streamed snapshot install, copy the bounded route,
+lineage and original split bounds before replaying another control block.
+Verify the primary against that route before sealing the generation.
+
 A transient failure leaves the attempt resumable. Unsupported auxiliary
 rows cannot be dropped to make a copy fit. A verified incompatible-image
 reply from a selected parent can start rollback before the decision.

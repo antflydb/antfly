@@ -2425,7 +2425,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
             const entries = @import("statement_entry.zig");
             const transfer = @import("statement_merge.zig");
-            const step = if (plan) |*change| transfer.prepare(a, server, input, grant, verifier, admission, point, change, route, request) catch |err| {
+            const step = if (plan) |*change| transfer.prepare(a, store, .{ .term = epoch, .index = before.point.index + 1, .publication = .atomic_only }, server, input, grant, verifier, admission, point, change, route, request) catch |err| {
                 if (input.retire or change.kind != .merge or !transfer.incompatible(err)) return err;
                 try self.confirmSplitPrefix(group, quorum, before);
                 try request.ensureActive();
@@ -2451,7 +2451,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     const still = try input.load(server, a, group, request);
                     if (!std.meta.eql(grant.retirement, still.retirement) or !std.mem.eql(u8, encoded_grant, try still.descriptor.encode(a))) return error.InvalidTableTransitionFence;
                 }
-                if (step.stage != null or source_abort or point.seal != null or !input.retire)
+                if (step.stage == null and (source_abort or point.seal != null or !input.retire))
                     try store.checkStatementHandoff(a, group, epoch, before.point.index + 1, bytes);
                 try request.ensureActive();
                 const entropy: std.Random.IoSource = .{ .io = self.peer.io };

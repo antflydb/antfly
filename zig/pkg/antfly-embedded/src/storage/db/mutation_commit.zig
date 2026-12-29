@@ -480,6 +480,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 prepared_row_allocator.captureIoDomain();
                 return @import("antfly_source_root").antfly_sources.storage_engine.call("batchPrepared", .{ self, incoming_req, profile, opts, generated_memo, prepared_row_allocator });
             }
+            const timeline_merge = opts.timeline_clock != null and incoming_req.merge_replication != null;
+            if (!timeline_merge and (incoming_req.timeline_merge_vectors.len != 0 or incoming_req.timeline_merge_timestamps.len != 0))
+                return error.InvalidBatchRequest;
+            if (timeline_merge) {
+                // Structural controls have a separate ordered transaction.
+                if (incoming_req.merge_checkpoint != null) return error.InvalidBatchRequest;
+                try incoming_req.requireTimelineMerge();
+            }
             var decoded_prepared = if (incoming_req.prepared_enrichments_json) |json|
                 try std.json.parseFromSlice(execution_resources.PreparedEnrichments, S.ownerField(self, "alloc").*, json, .{ .allocate = .alloc_always })
             else
@@ -1136,7 +1144,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     (effective_req.sync_level == .full_text or effective_req.sync_level == .enrichments or effective_req.sync_level == .full_index or effective_req.commit_requires == .direct_enrichments) or
                     opts.force_generated_artifact_names.len != 0 or
                     splitShadowRequiresMaterializedDerivedBatch(self);
-                if (requires_inline_generated and effective_req.writes.len > 0) {
+                if (!timeline_merge and requires_inline_generated and effective_req.writes.len > 0) {
                     const precompute_generated_start_ns = monotonicTimeNs();
                     preparation.generated_snapshot = try self.captureGeneratedWriteReadSnapshot(preparation_alloc, effective_req.writes);
                     // Every catalog-derived input this loop needs (dense/sparse
@@ -1388,12 +1396,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
 
             const Receipt = @import("../statement_range.zig").MetadataReceipt;
-            const timeline_merge = opts.timeline_clock != null and incoming_req.merge_replication != null;
-            if (timeline_merge) {
-                // Structural controls have a separate ordered transaction.
-                if (incoming_req.merge_checkpoint != null) return error.InvalidBatchRequest;
-                try incoming_req.requireTimelineMerge();
-            }
             var timeline_receipt: Receipt = .{};
             var ordered_writes: []const docstore_mod.KVPair = &.{};
             if (opts.timeline_clock != null and (opts.timeline_assignment != null or opts.ordered_apply_receipt == null or opts.transaction_resolution != null))
@@ -1468,6 +1470,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
 
             var dag_merge_copy: ?@import("../artifact_input_capture.zig").DagMergeCopy = null;
+            const vector_proof = @import("timeline_vector_proof.zig");
+            var timeline_producers = vector_proof.Prepared{ .alloc = S.ownerField(self, "alloc").* };
             var timeline_cursor: ?[]u8 = null;
             defer if (timeline_cursor) |value| S.ownerField(self, "alloc").*.free(value);
             var merge_page_value: ?[]u8 = null;
@@ -1485,6 +1489,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 var read = try core.store.beginProbeTxn();
                 defer read.abort();
                 timeline_cursor = try @import("merge_contract.zig").TimelineCopy.advancePageAlloc(S.ownerField(self, "alloc").*, &read, core.byteRange(), core.identity_namespace, incoming_req);
+                if (incoming_req.timeline_merge_vectors.len != 0) {
+                    var copy = (try @import("merge_contract.zig").TimelineCopy.load(S.ownerField(self, "alloc").*, &read)) orelse return error.MergeCopyFenced;
+                    defer copy.deinit(S.ownerField(self, "alloc").*);
+                    const namespace = @import("online_source_contract.zig").namespaceBytes(core.identity_namespace);
+                    try timeline_producers.init(preparation.effects_arena.allocator(), core.index_manager, &read, namespace, copy, opts.ordered_apply_receipt.?.index);
+                }
             } else if (req.merge_replication) |replication| if (req.merge_checkpoint == null) {
                 const raw = try merge_state_mod.loadRawAlloc(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store);
                 defer if (raw) |value| S.ownerField(self, "alloc").*.free(value);
@@ -2221,6 +2231,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const group_alloc = preparation.effects_arena.allocator();
             const group_changes: []?[]const group_mutations.Plan.Change = if (group_plan != null) try group_alloc.alloc(?[]const group_mutations.Plan.Change, effective_req.writes.len) else &.{};
             @memset(group_changes, null);
+            const timeline_catalog = if (timeline_merge and incoming_req.timeline_merge_vectors.len != 0)
+                try @import("merge_contract.zig").TimelineVectorCatalog.capture(group_alloc, S.ownerField(self, "core").*.index_manager)
+            else
+                @import("merge_contract.zig").TimelineVectorCatalog{};
+            var expected_vectors: std.StringHashMapUnmanaged([]const u8) = .empty;
+            if (timeline_merge and (use_preprepared_rows or effective_req.writes.len != incoming_req.writes.len)) return error.InvalidBatchRequest;
             for (effective_req.writes, 0..) |write, i| {
                 if (isMetadataKey(write.key)) {
                     extracted[i] = .{
@@ -2322,6 +2338,38 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         row,
                     );
                 }
+                const first_timeline_vector = write_buffers.explicit_embedding_artifact_writes.items.len;
+                if (timeline_merge) {
+                    const source = incoming_req.timelineDocument(i);
+                    if (!std.mem.eql(u8, source.key, write.key) or !std.mem.eql(u8, source.value, write.value))
+                        return error.InvalidMergePage;
+                    for (source.vectors) |sidecar| {
+                        if (vector_proof.Frame.tagged(sidecar.value)) {
+                            const exact = try timeline_producers.add(group_alloc, source, sidecar);
+                            try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = sidecar.key, .value = exact });
+                            continue;
+                        }
+                        if (!try timeline_catalog.authored(group_alloc, sidecar)) {
+                            // Historical bytes have no current consumer. The
+                            // raw postimage participates in the same transaction,
+                            // but must never acquire an authored acceptance.
+                            try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = sidecar.key, .value = sidecar.value });
+                            continue;
+                        }
+                        try expected_vectors.put(group_alloc, sidecar.key, sidecar.value);
+                        types.SplitReplicationContext.embeddings.attachAuthoredVector(
+                            S.ownerField(self, "alloc").*,
+                            S.ownerField(self, "core").*.index_manager,
+                            write.key,
+                            &extracted[i],
+                            sidecar,
+                            .timeline,
+                        ) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            else => return error.InvalidMergePage,
+                        };
+                    }
+                }
                 const embedding_artifacts_start_ns = monotonicTimeNs();
                 if (use_preprepared_rows) {
                     const effects = &preparation.effects.?[i];
@@ -2359,6 +2407,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             embedding.values,
                         );
                     }
+                }
+                if (timeline_merge) {
+                    // The mapper may see a retained direct field and the
+                    // same explicit vector. Require a byte-exact bijection.
+                    for (write_buffers.explicit_embedding_artifact_writes.items[first_timeline_vector..]) |artifact| {
+                        const expected = expected_vectors.fetchRemove(artifact.key) orelse return error.InvalidMergePage;
+                        if (!std.mem.eql(u8, artifact.value, expected.value)) return error.InvalidMergePage;
+                    }
+                    if (expected_vectors.count() != 0) return error.InvalidMergePage;
                 }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_embedding_artifacts_ns, embedding_artifacts_start_ns);
                 const graph_artifacts_start_ns = monotonicTimeNs();
@@ -2441,7 +2498,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             try write_buffers.owned_store_values.append(S.ownerField(self, "alloc").*, packed_row);
                         }
                         break :blk packed_row;
-                    } else try strippedStoredDocumentValueAlloc(
+                    } else if (timeline_merge) write.value else try strippedStoredDocumentValueAlloc(
                         S.ownerField(self, "alloc").*,
                         cleaned,
                         vector_fields,
@@ -3087,8 +3144,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             } else false;
             // Capture must return before staging even if the leader observed
             // a seed mapping that is no longer in this catalog generation.
-            const prepare_generated = opts.seed_preparation != null or opts.seed_plan != null or
-                !use_thin_replay_fast_path or effective_req.commit_requires == .direct_enrichments or carries_artifact_seeds;
+            // Hidden merge pages contain the accepted postimage. Never run a
+            // local producer or infer a replacement from the stripped primary.
+            const prepare_generated = !timeline_merge and (opts.seed_preparation != null or opts.seed_plan != null or
+                !use_thin_replay_fast_path or effective_req.commit_requires == .direct_enrichments or carries_artifact_seeds);
 
             var ordered_repair_index: ?u64 = null;
             var precomputed_generated: PrecomputedGeneratedBatch = .{};
@@ -3249,7 +3308,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             const include_generated_enrichment_hint = use_thin_replay_fast_path and
                 (if (prepare_generated) precomputed_generated.generated_enrichment_refs.len != 0 or precomputed_generated.pending_child_work or precomputed_generated.pending_catalog_work else S.ownerField(self, "core").*.hasGeneratedEnrichmentTargets());
-            if (effective_req.merge_artifacts.len > 0 or (if (req.merge_page) |page| page.artifact_effects.len != 0 else false) or write_buffers.explicit_embedding_artifact_writes.items.len > 0 or
+            if (incoming_req.timeline_merge_vectors.len > 0 or effective_req.merge_artifacts.len > 0 or
+                (if (req.merge_page) |page| page.artifact_effects.len != 0 else false) or write_buffers.explicit_embedding_artifact_writes.items.len > 0 or
                 write_buffers.explicit_graph_artifact_writes.items.len > 0 or
                 precomputed_generated.artifact_writes.len > 0)
             {
@@ -4817,6 +4877,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             } else null;
             defer if (generated_acceptance) |*acceptance| acceptance.deinit();
             var commit_participants: @import("../commit_participant.zig").List = .{};
+            if (timeline_producers.records.items.len != 0) try commit_participants.append(timeline_producers.participant());
             if (coverage_rollback) |*rollback| try commit_participants.append(rollback.participant());
             // `generated_acceptance` wraps `authored_acceptance` as its inner
             // participant, so append whichever is outermost.

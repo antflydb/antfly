@@ -60,31 +60,39 @@ fn namespace(table: u64, route: activation.Range) Namespace {
     return .{ .table_id = table, .shard_id = route.shard, .range_id = route.range };
 }
 
-fn checkPage(rows: []const TimelineDocument, range: types.ByteRange, after: ?[]const u8) !void {
+fn checkPage(a: std.mem.Allocator, rows: []const TimelineDocument, range: types.ByteRange, after: ?[]const u8) !usize {
     if (rows.len > TimelineDocument.max_rows) return error.InvalidMergeCheckpoint;
     var total: usize = 0;
+    var vectors: usize = 0;
     var last = after;
     for (rows) |row| {
         if (!TimelineDocument.validKey(row.key) or !range.contains(row.key) or
             (last != null and !std.mem.lessThan(u8, last.?, row.key)))
             return error.InvalidMergeCheckpoint;
-        total +|= TimelineDocument.size(row.key, row.value);
+        vectors +|= row.vectors.len;
+        if (vectors > TimelineDocument.max_vectors) return error.InvalidMergeCheckpoint;
+        total +|= row.transferSize();
+        try row.validateVectors(a);
         last = row.key;
     }
     if (total > TimelineDocument.max_row_bytes or (rows.len > 1 and total > TimelineDocument.max_bytes))
         return error.InvalidMergeCheckpoint;
+    return vectors;
 }
 
 /// Preserve logical bytes, including binary keys and the donor's source
 /// timestamp. The wire frame is private to the bounded installation RPC.
 pub fn encodePage(a: std.mem.Allocator, page: Page, range: types.ByteRange, after: ?[]const u8) ![]u8 {
-    try checkPage(page.rows, range, after);
+    const vectors = try checkPage(a, page.rows, range, after);
     var buf: std.Io.Writer.Allocating = .init(a);
     errdefer buf.deinit();
     const w = &buf.writer;
-    try w.writeAll("AMP1");
+    // AMP2 carries a bounded, row-aligned sequence of binary index keys
+    // and values. A document with no vectors has an explicit zero count.
+    try w.writeAll("AMP2");
     try w.writeInt(u64, page.version_floor, .big);
     try w.writeInt(u16, @intCast(page.rows.len), .big);
+    try w.writeInt(u16, @intCast(vectors), .big);
     for (page.rows) |row| {
         try w.writeInt(u32, @intCast(row.key.len), .big);
         try w.writeInt(u32, @intCast(row.value.len), .big);
@@ -95,16 +103,28 @@ pub fn encodePage(a: std.mem.Allocator, page: Page, range: types.ByteRange, afte
             try w.writeInt(u64, ts.version, .big);
             try w.writeAll(&ts.source);
         }
+        try w.writeInt(u16, @intCast(row.vectors.len), .big);
+        for (row.vectors) |vector| {
+            try w.writeInt(u32, @intCast(vector.key.len), .big);
+            try w.writeInt(u32, @intCast(vector.value.len), .big);
+            try w.writeAll(vector.key);
+            try w.writeAll(vector.value);
+        }
     }
     return buf.toOwnedSlice();
 }
 
 fn decodePage(a: std.mem.Allocator, bytes: []const u8, range: types.ByteRange, after: ?[]const u8) !Page {
     var in = std.Io.Reader.fixed(bytes);
-    if (!std.mem.eql(u8, try in.take(4), "AMP1")) return error.InvalidMergeCheckpoint;
+    if (!std.mem.eql(u8, try in.take(4), "AMP2")) return error.InvalidMergeCheckpoint;
     const floor = try in.takeInt(u64, .big);
     const count = try in.takeInt(u16, .big);
     if (count > TimelineDocument.max_rows) return error.InvalidMergeCheckpoint;
+    const total = try in.takeInt(u16, .big);
+    if (total > TimelineDocument.max_vectors) return error.InvalidMergeCheckpoint;
+    const vectors = try a.alloc(contract.TimelineVector, total);
+    errdefer a.free(vectors);
+    var remaining = vectors;
     const rows = try a.alloc(TimelineDocument, count);
     errdefer a.free(rows);
     for (rows) |*row| {
@@ -120,9 +140,19 @@ fn decodePage(a: std.mem.Allocator, bytes: []const u8, range: types.ByteRange, a
                 else => return error.InvalidMergeCheckpoint,
             },
         };
+        const n = try in.takeInt(u16, .big);
+        if (n > remaining.len) return error.InvalidMergeCheckpoint;
+        for (remaining[0..n]) |*vector| {
+            const key = try in.takeInt(u32, .big);
+            const value = try in.takeInt(u32, .big);
+            if (key +| value > TimelineDocument.max_row_bytes) return error.InvalidMergeCheckpoint;
+            vector.* = .{ .key = try in.take(key), .value = try in.take(value) };
+        }
+        row.vectors = remaining[0..n];
+        remaining = remaining[n..];
     }
-    if (in.seek != bytes.len) return error.InvalidMergeCheckpoint;
-    try checkPage(rows, range, after);
+    if (in.seek != bytes.len or remaining.len != 0) return error.InvalidMergeCheckpoint;
+    _ = try checkPage(a, rows, range, after);
     return .{ .rows = rows, .version_floor = floor };
 }
 
@@ -145,7 +175,10 @@ pub fn serve(a: std.mem.Allocator, verifier: anytype, freeze: Split.Freeze, grou
     const page = try verifier.mergePage(a, range, after);
     try request.ensureActive();
     if (!std.meta.eql(before, try verifier.drainedParent(lineage, donor.bounds))) return error.InvalidTimelinePosition;
-    return encodePage(a, page, range, after);
+    const encoded = try encodePage(a, page, range, after);
+    errdefer a.free(encoded);
+    try request.ensureActive();
+    return encoded;
 }
 
 const Transfer = struct {
@@ -199,7 +232,10 @@ const Transfer = struct {
         const cursor = if (after) |key| codec.encode(try a.alloc(u8, codec.calcSize(key.len)), key) else "";
         const read = rpc.MergePageRead{ .copy = self.copy, .index = self.sequence, .after_base64 = cursor };
         const raw = try server.readMergePage(a, input, self.donor, endpoint, read, request);
-        return decodePage(a, raw, interval(self.cut, true), after);
+        try request.ensureActive();
+        const page = try decodePage(a, raw, interval(self.cut, true), after);
+        try request.ensureActive();
+        return page;
     }
 };
 
@@ -207,13 +243,51 @@ const Transfer = struct {
 /// lock. Return at most one bounded, predecessor-checked ordered mutation.
 /// The caller reacquires consensus and the metadata grant before the next
 /// step. A lost acknowledgement cannot create an independent copy cursor.
-pub fn prepare(a: std.mem.Allocator, server: anytype, input: anytype, grant: Split.ParentGrant, verifier: anytype, target: entries.Target, point: visibility.Progress, plan: *const Split.Prepared, route: activation.Range, request: Request) !Step {
+const CopyAdmission = struct {
+    term: u64,
+    index: u64,
+    publication: contract.VectorPublication,
+};
+
+pub fn prepare(a: std.mem.Allocator, store: anytype, admission: CopyAdmission, server: anytype, input: anytype, grant: Split.ParentGrant, verifier: anytype, target: entries.Target, point: visibility.Progress, plan: *const Split.Prepared, route: activation.Range, request: Request) !Step {
+    try request.ensureActive();
+    const step = prepareStep(a, admission.publication, server, input, grant, verifier, target, point, plan, route, request) catch |err| {
+        if (input.retire or plan.kind != .merge) return err;
+        return copyFailure(err, verifier, point, route.bounds, request);
+    };
+    errdefer if (step.stage) |bytes| a.free(bytes);
+    try request.ensureActive();
+    // Use the follower decoder before proposing a copy. Only a refusal at
+    // this exact prefix can vote to roll back an unsealed handoff.
+    if (step.stage) |bytes| {
+        store.checkStatementHandoff(a, route.group, admission.term, admission.index, bytes) catch |err| {
+            if (input.retire) return err;
+            return copyFailure(err, verifier, point, route.bounds, request);
+        };
+        try request.ensureActive();
+    }
+    return step;
+}
+
+// A concurrent attempt can commit this exact page during a donor RPC.
+// Only a failure observed at the original ordered prefix can authorize
+// retirement. A new cursor or seal requires a fresh metadata grant.
+fn copyFailure(cause: anyerror, verifier: anytype, point: visibility.Progress, bounds: [32]u8, request: Request) anyerror {
+    if (!incompatible(cause)) return cause;
+    request.ensureActive() catch |err| return err;
+    const current = verifier.drainedParent(point.owner.lineage, bounds) catch |err|
+        return if (incompatible(err)) error.InvalidTimelinePosition else err;
+    request.ensureActive() catch |err| return err;
+    return if (std.meta.eql(point, current)) cause else error.InvalidTimelinePosition;
+}
+
+fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublication, server: anytype, input: anytype, grant: Split.ParentGrant, verifier: anytype, target: entries.Target, point: visibility.Progress, plan: *const Split.Prepared, route: activation.Range, request: Request) !Step {
     const freeze = grant.descriptor.frozen;
     if (plan.kind != .merge) return .{ .sequence = freeze.sequence };
     const cut = freeze.split;
     if (route.group == plan.source) {
         if (input.retire) return .{};
-        const copy = if (point.seal) |seal| seal.copy else try verifier.mergeDigest(a, interval(cut, true), null);
+        const copy = if (point.seal) |seal| seal.copy else try verifier.mergeDigest(a, interval(cut, true), null, publication_mode);
         if (!std.meta.eql(point, try verifier.drainedParent(point.owner.lineage, route.bounds)))
             return error.InvalidTimelinePosition;
         return .{ .copy = copy };
@@ -260,7 +334,7 @@ pub fn prepare(a: std.mem.Allocator, server: anytype, input: anytype, grant: Spl
         // ordinary queries. Scrub them before writing the first new row.
         const stale = try verifier.mergePage(a, source, null);
         if (stale.rows.len != 0) {
-            try checkPage(stale.rows, source, null);
+            _ = try checkPage(a, stale.rows, source, null);
             const deletes = try a.alloc([]const u8, stale.rows.len);
             for (stale.rows, deletes) |row, *key| key.* = row.key;
             batch.deletes = deletes;
@@ -269,13 +343,50 @@ pub fn prepare(a: std.mem.Allocator, server: anytype, input: anytype, grant: Spl
     }
     const page = try transfer.fetch(a, server, input, grant.donor orelse return error.InvalidTimelineOwner, prior.last_key, request);
     if (page.version_floor != transfer.floor) return error.InvalidTimelinePosition;
-    if (page.rows.len != 0)
-        return .{ .stage = try entries.MergeCopy.encodeDocuments(a, target, point, route.bounds, batch, page.rows) };
+    if (page.rows.len != 0) {
+        const staged = try entries.MergeCopy.encodeDocuments(a, target, point, route.bounds, batch, page.rows);
+        errdefer a.free(staged);
+        var has_vectors = false;
+        for (page.rows) |row| for (row.vectors) |sidecar| {
+            if (publication_mode == .atomic_only and try sidecar.progressive()) return error.UnsupportedTimelineEffect;
+            has_vectors = true;
+        };
+        if (has_vectors) try verifier.checkMergeVectors(a, page.rows);
+        return .{ .stage = staged };
+    }
     // Detect an incomplete or corrupt image before submitting the final
     // checkpoint. Every replica also verifies it during ordered apply.
-    const actual = try verifier.mergeDigest(a, source, transfer.floor);
+    const actual = try verifier.mergeDigest(a, source, transfer.floor, publication_mode);
     if (!std.meta.eql(actual, transfer.copy)) return error.InvalidMergeCheckpoint;
     return .{ .stage = try entries.MergeCopy.encode(a, target, point, route.bounds, transfer.checkpoint(.bootstrap_complete)) };
+}
+
+test "ordered merge refusal must still belong to the observed parent prefix" {
+    const Time = @FieldType(visibility.Progress, "last");
+    const before = visibility.Progress{
+        .owner = .{ .lineage = @splat(2), .incarnation = @splat(3) },
+        .position = .{ .term = 4, .index = 5 },
+        .last = Time.tick(7),
+        .closed = Time.tick(10),
+    };
+    const Fixture = struct {
+        point: visibility.Progress,
+        reads: usize = 0,
+
+        pub fn drainedParent(self: *@This(), lineage: [16]u8, bounds: [32]u8) !visibility.Progress {
+            try std.testing.expectEqualDeep(self.point.owner.lineage, lineage);
+            try std.testing.expectEqualDeep(@as([32]u8, @splat(1)), bounds);
+            self.reads += 1;
+            return self.point;
+        }
+    };
+    var current = Fixture{ .point = before };
+    try std.testing.expect(copyFailure(error.InvalidMergePage, &current, before, @splat(1), .{}) == error.InvalidMergePage);
+    current.point.position.index += 1;
+    try std.testing.expect(copyFailure(error.InvalidMergePage, &current, before, @splat(1), .{}) == error.InvalidTimelinePosition);
+    try std.testing.expect(copyFailure(error.InvalidMergePage, &current, before, @splat(1), .{ .deadline_ns = 0 }) == error.DeadlineExceeded);
+    try std.testing.expect(copyFailure(error.OutOfMemory, &current, before, @splat(1), .{}) == error.OutOfMemory);
+    try std.testing.expectEqual(@as(usize, 2), current.reads);
 }
 
 test "ordered merge pages bind bounds, ordering, versions and binary values" {
@@ -289,10 +400,29 @@ test "ordered merge pages bind bounds, ordering, versions and binary values" {
     };
     const page = Page{ .rows = &rows, .version_floor = 79 };
     const frame = try encodePage(a, page, range, "a");
+    try std.testing.expectEqualStrings("AMP2", frame[0..4]);
     try std.testing.expectEqualDeep(page, try decodePage(a, frame, range, "a"));
     try std.testing.expectError(error.InvalidMergeCheckpoint, decodePage(a, frame, range, "c"));
     try std.testing.expectError(error.InvalidMergeCheckpoint, decodePage(a, frame, .{ .start = "", .end = "c" }, null));
     try std.testing.expectError(error.InvalidMergeCheckpoint, decodePage(a, try std.mem.concat(a, u8, &.{ frame, "!" }), range, null));
     const empty = Page{ .rows = &.{}, .version_floor = 108 };
     try std.testing.expectEqualDeep(empty, try decodePage(a, try encodePage(a, empty, range, "d"), range, "d"));
+
+    var indexed = rows;
+    const vectors = [_]contract.TimelineVector{.{
+        .key = try local.storage_internal_keys.embeddingArtifactKeyForDocumentAlloc(a, "c", "dense"),
+        .value = try local.storage_db_enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(a, &.{ 1, 0 }),
+    }};
+    indexed[1].vectors = &vectors;
+    const with_vectors = Page{ .rows = &indexed, .version_floor = 79 };
+    const payload = try encodePage(a, with_vectors, range, "a");
+    try std.testing.expectEqualDeep(with_vectors, try decodePage(a, payload, range, "a"));
+    // An inconsistent total cannot move a vector to the preceding row,
+    // leave unused entries or allocate beyond the bounded page.
+    for ([_]u16{ 0, 2, TimelineDocument.max_vectors + 1 }) |invalid| {
+        std.mem.writeInt(u16, payload[14..16], invalid, .big);
+        try std.testing.expectError(error.InvalidMergeCheckpoint, decodePage(a, payload, range, "a"));
+    }
+    frame[3] = '1';
+    try std.testing.expectError(error.InvalidMergeCheckpoint, decodePage(a, frame, range, "a"));
 }

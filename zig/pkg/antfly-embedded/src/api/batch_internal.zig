@@ -2650,6 +2650,8 @@ pub fn encodeOwnerBatchRequest(alloc: std.mem.Allocator, req: db_types.BatchRequ
 }
 
 fn encodeProducerBatchRequest(alloc: std.mem.Allocator, req: db_types.BatchRequest, local_owner: bool) ![]u8 {
+    // Only a frozen successor may transfer the donor's row clocks and proofs.
+    if (req.timeline_merge_timestamps.len != 0 or req.timeline_merge_vectors.len != 0) return error.InvalidBatchRequest;
     // Scoped source authority is intrinsic to validated transaction resolution;
     // a generic row envelope cannot manufacture that authority.
     if (req.source_producer == .scoped_source or (req.source_producer != .unlabelled and req.transaction != null)) return error.InvalidBatchRequest;

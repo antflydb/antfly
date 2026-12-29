@@ -1200,8 +1200,13 @@ fn exportBackupCohortPortable(self: *DB, handle: @import("db/native_backup_seal.
     return .{ .value = {} };
 }
 
-fn timelineMergeDigest(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, version_floor: ?u64, deadline_ns: u64) engine.Outcome([32]u8) {
-    return .{ .value = self.timelineMergeDigest(alloc, group, range, version_floor, deadline_ns) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn checkTimelineMergeVectors(self: *DB, alloc: Allocator, group: u64, rows: []const @import("db/merge_contract.zig").TimelineDocument) engine.Outcome(void) {
+    self.checkTimelineMergeVectors(alloc, group, rows) catch |err| return .{ .failure = .init(@errorName(err)) };
+    return .{ .value = {} };
+}
+
+fn timelineMergeDigest(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, version_floor: ?u64, publication_mode: @import("db/merge_contract.zig").VectorPublication, deadline_ns: u64) engine.Outcome([32]u8) {
+    return .{ .value = self.timelineMergeDigest(alloc, group, range, version_floor, publication_mode, deadline_ns) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn timelineMergeDocumentsPage(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, after_key: ?[]const u8) engine.Outcome(@import("db/merge_contract.zig").TimelinePage) {

@@ -28424,7 +28424,7 @@ pub const DataServer = struct {
             }
         }
         const transfer = @import("statement_merge.zig");
-        const step = if (plan) |*change| transfer.prepare(a, self, input, grant, verifier, target, point, change, route, request) catch |err| {
+        const step = if (plan) |*change| transfer.prepare(a, store, .{ .term = before.term, .index = before.applied_index + 1, .publication = .progressive }, self, input, grant, verifier, target, point, change, route, request) catch |err| {
             if (input.retire or change.kind != .merge or !transfer.incompatible(err)) return err;
             if (!std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner))
                 return error.InvalidTimelineOwner;
@@ -28432,7 +28432,6 @@ pub const DataServer = struct {
             return .{ .ineligible = try ActivationControl.Split.CopyProof.sign(.ineligible, 0, request_id, table_id, group, placement, binding.root, before.term, signer) };
         } else transfer.Step{};
         if (step.stage) |bytes| {
-            try store.checkStatementHandoff(a, group, before.term, before.applied_index + 1, bytes);
             const still = try input.load(self, a, group, request);
             if (!std.meta.eql(still.retirement, grant.retirement) or !std.mem.eql(u8, try still.descriptor.encode(a), try authorization.encode(a))) return error.InvalidTableTransitionFence;
             try request.ensureActive();

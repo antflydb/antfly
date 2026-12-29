@@ -19,7 +19,7 @@ import os
 import secrets
 import struct
 import time
-from functools import partial
+from urllib.parse import quote
 
 import pytest
 import requests
@@ -28,50 +28,56 @@ from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from recovery_files import assert_voter_no_cleartext, vector_markers
 from test_encrypted_mixed_rejoin import (
+    _POSTING_UNAVAILABLE,
     _check_generated_coverage,
     _interrupt_journal_publication,
     _check_local_postings,
+    _owned,
     _ranges,
     _recover_placement_indexes,
 )
+from test_hourly_statement import (
+    exact_hourly_total,
+    hourly_read_response,
+    statement_read_time,
+)
 from test_index_lifecycle import _leann_doc, _leann_index_definition, _leann_vector
 from test_online_merge_recovery import owner_link_fault as _owner_link_fault
+from test_statement_merge import _bounds, _definition
 
 owner_link_fault = _owner_link_fault
 
 
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize(
-    "backend",
+    "backend, owner_link_fault",
     [
         pytest.param(
-            "quepaxa-atomic",
+            backend,
+            "statement_merge",
+            id=backend,
             marks=pytest.mark.skipif(
-                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                backend != "raft" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
                 reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
             ),
-        ),
-        "raft",
-        pytest.param(
-            "quepaxa",
-            marks=pytest.mark.skipif(
-                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
-                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
-            ),
-        ),
+        )
+        for backend in ("quepaxa-atomic", "raft", "quepaxa")
     ],
+    indirect=["owner_link_fault"],
 )
 def test_encrypted_mixed_merge_rejoin(
     monkeypatch,
     protected_index_cluster,
     rate_limited_openai_embedder,
     backend,
+    owner_link_fault,
 ):
     _run_mixed_merge(
         monkeypatch,
         protected_index_cluster,
         rate_limited_openai_embedder,
         backend,
+        fault=owner_link_fault,
     )
 
 
@@ -80,7 +86,11 @@ def test_encrypted_mixed_merge_rejoin(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
-@pytest.mark.parametrize("owner_link_fault", ["guarded_adoption"], indirect=True)
+@pytest.mark.parametrize(
+    "owner_link_fault",
+    [pytest.param("statement_merge", id="guarded_adoption")],
+    indirect=True,
+)
 def test_encrypted_guarded_merge_adoption_restarts(
     monkeypatch,
     protected_index_cluster,
@@ -92,77 +102,246 @@ def test_encrypted_guarded_merge_adoption_restarts(
         protected_index_cluster,
         rate_limited_openai_embedder,
         "quepaxa-atomic",
-        after_accept=partial(_interrupt_adoption, owner_link_fault),
+        fault=owner_link_fault,
+        interrupt=True,
     )
 
 
-def _interrupt_adoption(fault, cluster, table_id, donor, receiver, _table, documents):
-    def final_tail():
-        for snapshot in cluster.metadata_snapshots(
-            request_timeout_s=3, annotate_names=False
+class _ParentReplies:
+    """Observe signed parent outcomes and lose a receiver seal after apply."""
+
+    def __init__(self, fault, table_id, donor, receiver, interrupt):
+        self.fault = fault
+        self.table_id = table_id
+        self.donor = donor
+        self.receiver = receiver
+        self.hold = interrupt
+        self.epoch = 0
+        self.proofs = {}
+        self.changed = False
+        self.ineligible = None
+        self.observe_owner = fault.observe_response
+        fault.block = self.begin
+        fault.observe_response = self.observe
+        fault.drop_reply = self.drop
+
+    def begin(self, index, body):
+        # This dictionary belongs to the proxy. The original wire bytes go
+        # to the actual owner. Never count an old in-flight RPC after restart.
+        if (
+            body.get("_fault_path", "").endswith("/statement-install")
+            and body.get("table_id") == self.table_id
+            and body.get("group") in (self.donor, self.receiver)
         ):
-            if snapshot is None:
-                continue
-            for record in snapshot["merge_transitions"]:
-                if (
-                    int(record["donor_group_id"]),
-                    int(record["receiver_group_id"]),
-                ) != (donor, receiver):
-                    continue
-                assert record.get("rollback_reason") is None, record
-                state = record["online"]
-                if state["phase"] != "final_tail":
-                    continue
-                live = {
-                    int(row["group_id"])
-                    for row in snapshot["ranges"]
-                    if int(row["table_id"]) == table_id
-                }
-                assert {donor, receiver} <= live and len(live) == 3
-                return state
-        return None
+            with self.fault.lock:
+                body["_round"] = self.epoch
+        return False
 
-    def inspect_stopped():
-        markers = backups._retained_row_markers(documents["0:small"])
-        for member in cluster.data_node_ids:
-            assert_voter_no_cleartext(cluster._data_volume(member), member, markers)
+    def observe(self, index, body, response):
+        self.observe_owner(index, body, response)
+        if "_round" not in body or response.status_code != 200:
+            return
+        reply = response.json()
+        group = body["group"]
+        with self.fault.lock:
+            if "ineligible" in reply:
+                self.ineligible = (group, reply["ineligible"])
+            if "frozen" in reply and self.hold:
+                proof = (body["digest"], reply["frozen"])
+                key = (body["_round"], group)
+                self.changed |= self.proofs.setdefault(key, proof) != proof
+                body["_drop_seal"] = group == self.receiver
 
-    try:
-        # A lost 204 is ambiguous. Wait for the receiver's certified finish
-        # before crashing, with that final write still blocked on every owner.
-        page = wait_until(fault.held_finish, timeout_s=120, interval_s=0.1)
-        assert page and fault.reply_dropped.is_set(), cluster.debug_logs()
-        _, adoption = fault.accepted_request
-        state = wait_until(final_tail, timeout_s=30, interval_s=0.25)
-        assert state and state["version"] == 2, cluster.debug_logs()
-        assert state["certificate"]["provenance_required"]
-        assert adoption["transition_id"] == state["scope"]["fence"]["transition_id"]
-        assert adoption["attempt"] == state["scope"]["copy_attempt"]
-        assert adoption["source_pin"] == page["source"]["pin_digest"]
-        assert any(adoption["proof_digest"]) and any(adoption["record_digest"])
-        assert not adoption.get("graph_rebinding")
-        assert state["artifact_catalog"]["effect_protocol"] >= 17
-        assert page["source"]["artifact_catalog"] == state["artifact_catalog"]
-        finish = page["tail"]["finish"]
-        assert any(finish["adoption_end"])
-        assert finish["through_sequence"] == state["final_sequence"]
-        assert finish["applied_index"] == state["final_applied_index"]
-        assert finish["cut_digest"] == state["final_cut_digest"]
+    def drop(self, index, body):
+        if not body.get("_drop_seal"):
+            return False
+        self.fault.reply_dropped.set()
+        return True
 
-        # Discard both the in-memory receiver and any prepared coordinator
-        # command. Require a new finish under the original immutable cut.
-        voters = (0, 1, 2)
-        cluster.restart_cold_majority(
-            metadata=False, voters=voters, inspect_stopped=inspect_stopped
+    def captured(self):
+        with self.fault.lock:
+            assert not self.changed, "different seal for the same parent"
+            proofs = [
+                self.proofs.get((self.epoch, g)) for g in (self.donor, self.receiver)
+            ]
+            if not all(proofs) or not self.fault.reply_dropped.is_set():
+                return None
+        (first, left), (second, right) = proofs
+        assert first == second and len(first) == 32 and any(first)
+        assert left["plan"] == right["plan"] and left["lineage"] == right["lineage"]
+        assert left["bounds"] != right["bounds"] and left["copy"] != right["copy"]
+        for proof in (left, right):
+            assert proof["index"] > 0 and proof["term"] > 0
+            for field in ("plan", "copy", "prefix_hash", "signature"):
+                assert any(proof[field])
+        return proofs
+
+    def resumed(self):
+        with self.fault.lock:
+            self.epoch += 1
+            self.fault.reply_dropped.clear()
+
+    def rejected(self):
+        with self.fault.lock:
+            if self.ineligible is None:
+                return False
+            group, proof = self.ineligible
+        assert group == self.donor and proof["sequence"] == 0
+        assert any(proof["owner"]["signature"]) and proof["owner"]["quepaxa"]
+        return True
+
+    def release(self, cluster):
+        with self.fault.lock:
+            self.hold = False
+        self.fault.heal(data_procs=cluster.data_procs)
+
+
+def _merge_ranges(cluster, table, initial, ranges, rollback, fault, interrupt, staged):
+    table_id, groups = initial
+    donor, receiver, third = sorted(groups, key=lambda group: ranges[group][0])
+    for group, key in (
+        (donor, "0:small"),
+        (receiver, "8:base"),
+        (third, "z:untouched"),
+    ):
+        assert _owned([key], ranges[group]) == {key}
+    original = cluster.last_metadata_snapshots[0]
+    definition = _definition(original, table_id)
+    physical = quote(definition["name"], safe="")
+    nomination = {
+        "transition_id": time.time_ns(),
+        "donor_group_id": donor,
+        "receiver_group_id": receiver,
+        "allow_doc_identity_reassignment": True,
+    }
+    phase = backups._statement_merge_observer(
+        original,
+        table_id,
+        donor,
+        receiver,
+        cluster.data_node_ids,
+        transition_id=nomination["transition_id"],
+    )
+
+    def observe(snapshot):
+        if not rollback:
+            return phase(snapshot)
+        assert (
+            _definition(snapshot, table_id)["statement_timeline"]
+            == (definition["statement_timeline"])
         )
-        cluster.restart_cold_majority(metadata=True, voters=voters)
-        fault.forget_finish()
-        replay = wait_until(fault.held_finish, timeout_s=90, interval_s=0.1)
-        assert replay == page, cluster.debug_logs()
-        assert wait_until(final_tail, timeout_s=30, interval_s=0.25) == state
-        return state
+        assert _bounds(snapshot, table_id) == ranges
+        assert backups._placement_rosters(snapshot, groups) == {
+            group: set(cluster.data_node_ids) for group in groups
+        }
+        matching = [
+            row
+            for row in snapshot["merge_transitions"]
+            if row["transition_id"] == nomination["transition_id"]
+            or row["donor_group_id"] in groups
+            or row["receiver_group_id"] in groups
+        ]
+        if not matching:
+            return None
+        (record,) = matching
+        assert all(record[key] == value for key, value in nomination.items())
+        assert record.get("online") is None
+        if record["phase"] in ("rolling_back", "rolled_back"):
+            assert record["rollback_reason"] == "statement merge cancelled"
+        else:
+            assert record["phase"] in ("prepare", "cutover_pending")
+            assert record.get("rollback_reason") is None
+        return record["phase"]
+
+    route = cluster.wait_for_metadata_work_owner()
+
+    def next_route():
+        nonlocal route
+        cluster.assert_processes_alive()
+        index = route
+        route = (route + 1) % len(cluster.metadata_admin_urls)
+        return index
+
+    def submit(remaining):
+        # Metadata receives only service credentials, including in the row
+        # grant case where the document session authenticates as admin.
+        url = cluster.metadata_admin_urls[next_route()]
+        return requests.post(
+            f"{url}/internal/v1/tables/{physical}/merge",
+            headers=backups.internal_service_headers(),
+            json=nomination,
+            timeout=min(20, remaining),
+        )
+
+    def accepted(remaining):
+        response = cluster.metadata_snapshot_response(
+            next_route(), request_timeout_s=min(2, remaining)
+        )
+        if response.status_code in (502, 503, 504):
+            return False
+        return observe(backups._check_response(response)) is not None or (
+            rollback and replies.rejected()
+        )
+
+    def states():
+        cluster.assert_processes_alive()
+        return [
+            observe(snapshot) if snapshot is not None else "unavailable"
+            for snapshot in cluster.metadata_snapshots(
+                request_timeout_s=3, annotate_names=False
+            )
+        ]
+
+    replies = (
+        _ParentReplies(fault, table_id, donor, receiver, interrupt)
+        if fault is not None
+        else None
+    )
+    try:
+        backups._admit_metadata_transition(submit, accepted)
+        if interrupt:
+
+            def held():
+                current = states()
+                assert "finalized" not in current
+                if all(state == "cutover_pending" for state in current):
+                    return replies.captured()
+                return None
+
+            seal = wait_until(held, timeout_s=180, interval_s=0.25)
+            assert seal, cluster.debug_logs()
+            inspect_stopped = staged(physical, receiver)
+            voters = (0, 1, 2)
+            cluster.restart_cold_majority(
+                metadata=False, voters=voters, inspect_stopped=inspect_stopped
+            )
+            cluster.restart_cold_majority(metadata=True, voters=voters)
+            replies.resumed()
+            replay = wait_until(held, timeout_s=180, interval_s=0.25)
+            assert replay == seal, cluster.debug_logs()
+            staged(physical, receiver)
     finally:
-        fault.heal(data_procs=cluster.data_procs)
+        if replies is not None:
+            replies.release(cluster)
+
+    def settled():
+        current = states()
+        if rollback:
+            # A terminal record can be reclaimed between polls. Require a
+            # signed refusal and the complete original roster on every voter.
+            return replies.rejected() and all(
+                state in (None, "rolled_back") for state in current
+            )
+        return all(state == "finalized" for state in current)
+
+    assert wait_until(settled, timeout_s=180, interval_s=0.25), cluster.debug_logs()
+    expected = groups if rollback else groups - {donor}
+    result = wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=len(expected)),
+        timeout_s=90,
+    )
+    assert result == (table_id, expected), cluster.debug_logs()
+    return result
 
 
 def _run_mixed_merge(
@@ -171,7 +350,8 @@ def _run_mixed_merge(
     rate_limited_openai_embedder,
     backend,
     *,
-    after_accept=None,
+    fault=None,
+    interrupt=False,
     row_access=None,
 ):
     guarded = backend == "quepaxa-atomic"
@@ -197,22 +377,15 @@ def _run_mixed_merge(
                 session,
                 provider,
                 guarded=guarded,
-                after_accept=after_accept,
+                fault=fault,
+                interrupt=interrupt,
                 row_access=row_access,
             )
     assert provider.stats() == cut
 
 
-def _merge_setup_auth(authorization, request):
-    # The admin session seeds and verifies rows. Metadata admission already
-    # has its own service principal and must never receive the caller's Basic auth.
-    if "X-Antfly-Trusted-Principal" not in request.headers:
-        request.headers["Authorization"] = authorization
-    return request
-
-
 def _merge_and_rejoin(
-    cluster, session, provider, *, guarded, after_accept=None, row_access=None
+    cluster, session, provider, *, guarded, fault, interrupt, row_access=None
 ):
     # Seed a unique winner in the donor, receiver and untouched range for
     # each index. The merge may remap internal row IDs on the receiver.
@@ -234,7 +407,25 @@ def _merge_and_rejoin(
     retired = set()
     all_voters = (0, 1, 2)
 
-    def rankings(table, voters):
+    def coverage(api, ranges):
+        skipped = {*profiles, "0:large"}
+        by_shard = {
+            str(group): {
+                "skipped": len(_owned(skipped, bounds)),
+                "produced": len(_owned(generated, bounds)),
+            }
+            for group, bounds in ranges.items()
+        }
+        _check_generated_coverage(
+            session,
+            api,
+            table,
+            len(skipped),
+            len(generated),
+            expected_by_shard=by_shard,
+        )
+
+    def rankings(table, voters, ranges):
         probes = [("profiles", _leann_vector(i), key) for key, i in profiles.items()]
         probes.extend(
             ("generated", vector, key)
@@ -249,88 +440,148 @@ def _merge_and_rejoin(
             cluster, session, table, probes, apis=apis, retired_sources=retired
         )
         for api in apis:
-            _check_generated_coverage(
-                session, api, table, len(profiles) + 1, len(generated)
-            )
+            coverage(api, ranges)
 
         if row_access is not None:
             row_access(cluster, table, documents, voters)
 
-    seeded_cut = None
-
-    def seed(cluster, client, table, _documents):
-        nonlocal seeded_cut
-        for key, i in profiles.items():
-            backups._seed_cluster_docs_when_writable(
-                cluster, client, table, {key: _leann_doc("profiles", i)}
-            )
-        rankings(table, all_voters)
-        if after_accept is not None:
-            provider.deny_requests()
-            seeded_cut = provider.stats()
-
-    # Progressive producers have no atomic publication boundary. Their
-    # QuePaxa merge must roll back without retiring the donor. The atomic
-    # case must see a v2 sealed transition and actual receiver cutover.
+    # Progressive producers have no atomic publication boundary on QuePaxa.
+    # Require a signed refusal and the original cover. Both successful modes
+    # must publish the receiver and remove the donor in one metadata cut.
     rollback = cluster.backend == "quepaxa" and not guarded
     shard_count = 3 if rollback else 2
-    table = backups._exercise_online_document_merge(
+    table = f"encrypted_statement_merge_{time.time_ns()}"
+    backups._create_full_roster_table(
         cluster,
-        request_auth=(
-            partial(_merge_setup_auth, session.headers["Authorization"])
-            if row_access is not None
-            else None
-        ),
-        expect_online=guarded,
-        expected_online_version=2 if guarded else None,
-        expect_quepaxa_ineligible=rollback,
-        documents=documents,
-        indexes={
-            "profiles": _leann_index_definition(),
-            "generated": {
-                **backups._generated_index_definition(provider, chunked=False),
-                "publication_policy": "atomic" if guarded else "progressive",
+        session,
+        table,
+        {
+            "num_shards": 3,
+            "indexes": {
+                "profiles": _leann_index_definition(),
+                "generated": {
+                    **backups._generated_index_definition(provider, chunked=False),
+                    "publication_policy": "atomic" if guarded else "progressive",
+                },
             },
         },
-        before_merge=seed,
-        after_accept=after_accept,
     )
-    topology = wait_until(
-        lambda: cluster.fully_replicated_topology(table, shard_count=shard_count),
-        timeout_s=90,
+    original = wait_until(
+        lambda: cluster.fully_replicated_topology(table), timeout_s=90
     )
-    assert topology, cluster.debug_logs()
-    _, groups = topology
-
-    ranges = _ranges(cluster, topology)
-    (profile_group,) = [
-        group
-        for group, (start, end) in ranges.items()
-        if start <= old and (end is None or old < end)
-    ]
+    assert original, cluster.debug_logs()
+    before = _ranges(cluster, original)
+    first = {"0:large": documents["0:large"]}
+    backups._seed_cluster_docs_when_writable(cluster, session, table, first)
+    endpoint = cluster.data_api_urls[0]
+    floor = backups._restored_split_statement(
+        session, endpoint, table, original[1], first, previous={}
+    )
+    backups._seed_online_merge_setup_docs(
+        cluster, session, table, {key: documents[key] for key in generated}
+    )
+    expected = dict(documents)
+    floor = backups._restored_split_statement(
+        session, endpoint, table, original[1], expected, floor=floor, previous=first
+    )
+    for key, i in profiles.items():
+        profile = _leann_doc("profiles", i)
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, table, {key: profile}
+        )
+        previous = expected
+        expected = {**previous, key: {"body": profile["body"]}}
+        floor = backups._restored_split_statement(
+            session,
+            endpoint,
+            table,
+            original[1],
+            expected,
+            floor=floor,
+            previous=previous,
+        )
+    rankings(table, all_voters, before)
+    # Carry a paginated read's actual token across the physical cover change.
+    page, issue = hourly_read_response(
+        session,
+        f"{endpoint}/tables/{table}/query",
+        {
+            "profile": True,
+            "order_by": [{"field": "_id"}],
+            "limit": 1,
+            "consistency": {"mode": "at_least", "minimum_revision_token": floor[1]},
+        },
+    )
+    assert issue is None, issue
+    instant = statement_read_time(page, len(original[1]), "at_least", minimum=floor[0])
+    assert {read["group_id"] for read in page["shard_reads"]} == original[1]
+    assert exact_hourly_total(page, len(expected))
+    (hit,) = page["hits"]["hits"]
+    assert hit["_id"] == min(expected) and hit["_source"] == expected[hit["_id"]]
+    floor = instant, page["revision_token"]
+    provider.deny_requests()
+    cut = provider.stats()
+    assert cut["successful_requests"] > 0
     markers = backups._retained_row_markers(dict(enumerate([*profiles, new])))
     for key in generated:
         markers.extend(backups._retained_row_markers(documents[key]))
     for i in profiles.values():
         markers.extend(vector_markers(struct.pack("<8f", *_leann_vector(i))))
-    rankings(table, all_voters)
-    provider.deny_requests()
-    cut = provider.stats()
-    assert cut["successful_requests"] > 0
-    if seeded_cut is not None:
-        assert cut == seeded_cut
 
-    expected = {
-        key: {"body": _leann_doc("profiles", i)["body"]} for key, i in profiles.items()
-    }
-    expected.update(documents)
+    def inspect_stopped():
+        for node in cluster.data_node_ids:
+            assert_voter_no_cleartext(cluster._data_volume(node), node, markers)
+
+    def staged(physical, receiver):
+        # The receiver has already attested the complete private image.
+        # Its generated index must still expose only its original source.
+        for api, url in zip(cluster.data_api_urls, cluster.data_urls, strict=True):
+            coverage(api, before)
+            response = session.post(
+                f"{url}/internal/v1/groups/{receiver}/tables/{physical}/query",
+                headers={"Authorization": None, **backups.internal_service_headers()},
+                json={
+                    "embeddings": {"generated": [1.0, 0.5, 0.25]},
+                    "indexes": ["generated"],
+                    "limit": 4,
+                },
+                timeout=10,
+                allow_redirects=False,
+            )
+            if response.status_code == 503:
+                # A sealed reader may refuse the read. No partial hits,
+                # document bytes or revision may accompany that refusal.
+                if response.content not in _POSTING_UNAVAILABLE:
+                    pytest.fail("unexpected sealed receiver query refusal")
+                continue
+            assert response.status_code == 200
+            (result,) = response.json()["responses"]
+            assert not result.get("error")
+            hits = result["hits"]["hits"]
+            assert [backups._source_id(hit) for hit in hits] == ["8:base"]
+        assert provider.stats() == cut
+        return inspect_stopped
+
+    topology = _merge_ranges(
+        cluster, table, original, before, rollback, fault, interrupt, staged
+    )
+    _, groups = topology
+    ranges = _ranges(cluster, topology)
+    floor = backups._restored_split_statement(
+        session, endpoint, table, groups, expected, floor=floor
+    )
+    (profile_group,) = [
+        group for group, bounds in ranges.items() if _owned([old], bounds)
+    ]
+    rankings(table, all_voters, ranges)
+    assert provider.stats() == cut
 
     def check(voters):
         assert {
             i for i, proc in enumerate(cluster.data_procs) if proc.poll() is None
         } == set(voters)
         backups._assert_group_local_rows(cluster, topology, expected, voters=voters)
-        rankings(table, voters)
+        rankings(table, voters, ranges)
         postings = _check_local_postings(
             cluster,
             session,
@@ -377,11 +628,21 @@ def _merge_and_rejoin(
         timeout_s=60,
     )
     assert batch is not None and batch["inserted"] == 1
+    previous = expected.copy()
     expected[new] = expected[old]
     expected[old] = None
     check((0, 1))
     cluster.restart_cold_majority(metadata=False, voters=(1, 2))
     quorum = check((1, 2))
+    backups._restored_split_statement(
+        session,
+        cluster.data_api_urls[2],
+        table,
+        groups,
+        {key: value for key, value in expected.items() if value is not None},
+        floor=floor,
+        previous=previous,
+    )
     assert all(not path.exists() for path in staged)
     recovery = _recover_placement_indexes(cluster, groups, markers, check)
     restored = wait_until(

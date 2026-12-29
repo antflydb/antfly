@@ -21,6 +21,7 @@
 const std = @import("std");
 const db_types = @import("types.zig");
 const doc_identity = @import("doc_identity_namespace.zig");
+const generated_vectors = @import("timeline_vector_proof.zig");
 
 /// Hash the full frozen donor interval in logical key order. Lengths make
 /// the proof independent of page boundaries, including an empty interval.
@@ -37,10 +38,33 @@ pub const CopyHasher = struct {
     pub fn update(self: *CopyHasher, row: TimelineDocument) void {
         self.document(row.key, row.value);
         self.timestamp(row.timestamp);
+        for (row.vectors) |sidecar| self.vector(sidecar);
     }
 
-    /// The native verifier consumes adjacent physical records in one pass,
-    /// without copying row bodies or doing point reads under the apply lock.
+    /// An impossible next document length separates every sidecar from
+    /// primary bytes. Vector-free images keep their existing v2 digest.
+    pub fn vector(self: *CopyHasher, sidecar: TimelineVector) void {
+        if (generated_vectors.Frame.tagged(sidecar.value)) {
+            const frame = generated_vectors.Frame.parse(sidecar.value) catch {
+                // Invalid frames have a separate, impossible record prefix.
+                // Every ingress rejects them before any mutation or receipt.
+                self.hash.update(&(@as([8]u8, @splat(0xfd))));
+                return;
+            };
+            return self.generated(sidecar.key, frame.value, frame.witness);
+        }
+        self.hash.update(&(@as([8]u8, @splat(0xff))));
+        self.document(sidecar.key, sidecar.value);
+    }
+
+    pub fn generated(self: *CopyHasher, key: []const u8, value: []const u8, witness: generated_vectors.Witness) void {
+        self.hash.update(&(@as([8]u8, @splat(0xfe))));
+        self.document(key, value);
+        witness.hash(&self.hash);
+    }
+
+    /// The native verifier consumes adjacent records in physical order.
+    /// External vectors are resolved from this same pinned transaction.
     pub fn document(self: *CopyHasher, key: []const u8, value: []const u8) void {
         for ([_][]const u8{ key, value }) |bytes| {
             var length: [8]u8 = undefined;
@@ -127,10 +151,115 @@ pub const TimelineTimestamp = struct {
     }
 };
 
+/// Capability of the replication path for generated base vectors. Authored
+/// direct vectors carry no generation and do not require producer support.
+pub const VectorPublication = enum { atomic_only, progressive };
+
 pub const TimelinePage = struct {
     rows: []const TimelineDocument,
     /// Covers deleted documents too. Present on the terminal empty page.
     version_floor: u64,
+};
+
+/// Canonical base-document sidecar. References, coverage and local
+/// acceptance records are never portable. Only exact vector bytes are.
+pub const TimelineVector = struct {
+    key: []const u8,
+    value: []const u8,
+
+    pub fn deinit(self: TimelineVector, a: std.mem.Allocator) void {
+        a.free(self.key);
+        a.free(self.value);
+    }
+
+    pub fn jsonStringify(self: TimelineVector, writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("relational/integrity/json.zig").writeCompact(self, writer);
+    }
+
+    /// The host applies its backend policy after full row validation.
+    pub fn progressive(self: TimelineVector) !bool {
+        if (generated_vectors.Frame.tagged(self.value))
+            return (try generated_vectors.Frame.parse(self.value)).witness.progressive;
+        _ = @import("enrichment/artifact_codec.zig").decodeHeader(self.value) catch return error.InvalidMergePage;
+        return false;
+    }
+
+    pub fn validate(self: TimelineVector, a: std.mem.Allocator, document: []const u8) !void {
+        const keys = @import("../internal_keys.zig");
+        const privacy = @import("../../privacy/document.zig");
+        const codec = @import("enrichment/artifact_codec.zig");
+        if (self.key.len +| self.value.len > TimelineDocument.max_row_bytes) return error.InvalidMergePage;
+        const owner = (try keys.parseEmbeddingArtifactKeyAlloc(a, self.key)) orelse return error.InvalidMergePage;
+        defer a.free(owner.doc_key);
+        defer a.free(owner.artifact_name);
+        if (!std.mem.eql(u8, document, owner.doc_key) or owner.artifact_name.len == 0 or
+            privacy.isManagedArtifactName(owner.artifact_name) or privacy.consumerPolicyVersion(owner.artifact_name) != null)
+            return error.InvalidMergePage;
+        const canonical = try keys.embeddingArtifactKeyForDocumentAlloc(a, document, owner.artifact_name);
+        defer a.free(canonical);
+        if (!std.mem.eql(u8, canonical, self.key)) return error.InvalidMergePage;
+        const raw = if (generated_vectors.Frame.tagged(self.value)) (try generated_vectors.Frame.parse(self.value)).value else self.value;
+        const header = codec.decodeHeader(raw) catch return error.InvalidMergePage;
+        if (header.flags.vector_elided or header.flags.int8_payload or header.flags.seeded or
+            (!header.flags.has_source_hash and (header.flags.text_input or header.source_hash != 0)) or
+            (header.kind == .dense_embedding and header.payload_len <= 4)) return error.InvalidMergePage;
+        try @import("online_vector_artifacts.zig").validatePayload(raw);
+    }
+};
+
+/// Capture ownership under the catalog fence. Never borrow the mutable
+/// index manager while walking a pinned read snapshot. The operation arena
+/// holds only names and the fields needed to classify source artifacts.
+pub const TimelineVectorCatalog = struct {
+    const Target = union(enum) { guarded, dense: u32, sparse };
+    targets: std.StringHashMapUnmanaged(Target) = .empty,
+
+    pub fn capture(a: std.mem.Allocator, manager: anytype) !TimelineVectorCatalog {
+        var result = TimelineVectorCatalog{};
+        inline for (.{ "dense_indexes", "sparse_indexes" }, 0..) |field, i| {
+            for (@field(manager.*, field).items) |entry| {
+                const target: Target = if (!entry.external and !entry.managed_direct_field)
+                    .guarded
+                else if (i == 0)
+                    .{ .dense = entry.dims }
+                else
+                    .sparse;
+                try result.targets.put(a, try a.dupe(u8, entry.config.name), target);
+            }
+        }
+        // A producer or a named producer reference cannot be adopted as an
+        // authored input. It needs its own authenticated publication proof.
+        for (manager.enrichments.items) |entry| if (entry.kind == .embedding)
+            try result.targets.put(a, try a.dupe(u8, entry.name), .guarded);
+        inline for (.{ "dense_indexes", "sparse_indexes" }) |field| {
+            for (@field(manager.*, field).items) |entry| {
+                if (entry.embedding_name) |name| if (!std.mem.eql(u8, entry.config.name, name))
+                    try result.targets.put(a, try a.dupe(u8, name), .guarded);
+                for (entry.embedding_names) |name|
+                    try result.targets.put(a, try a.dupe(u8, name), .guarded);
+            }
+        }
+        return result;
+    }
+
+    /// Historical keys have no live consumer. Preserve their bytes without
+    /// fabricating a receipt. Every active authored value must be reattached.
+    pub fn authored(self: TimelineVectorCatalog, a: std.mem.Allocator, sidecar: TimelineVector) !bool {
+        const owner = (try @import("../internal_keys.zig").parseEmbeddingArtifactKeyAlloc(a, sidecar.key)) orelse return error.InvalidMergePage;
+        defer a.free(owner.doc_key);
+        defer a.free(owner.artifact_name);
+        const target = self.targets.get(owner.artifact_name) orelse return false;
+        const codec = @import("enrichment/artifact_codec.zig");
+        const header = codec.decodeHeader(sidecar.value) catch return error.InvalidMergePage;
+        if (!header.flags.authored) return error.UnsupportedTimelineEffect;
+        switch (target) {
+            .guarded => return error.UnsupportedTimelineEffect,
+            .dense => |dims| if (header.kind != .dense_embedding or
+                (codec.decodeDenseEmbeddingDims(sidecar.value) catch return error.InvalidMergePage) != dims) return error.InvalidMergePage,
+            .sparse => if (header.kind != .sparse_embedding) return error.InvalidMergePage,
+        }
+        return true;
+    }
 };
 
 /// Exact primary afterimage without mapper or projection fields.
@@ -138,6 +267,46 @@ pub const TimelineDocument = struct {
     key: []const u8,
     value: []const u8,
     timestamp: ?TimelineTimestamp,
+    vectors: []const TimelineVector = &.{},
+
+    pub const max_vectors = @import("split_embeddings.zig").max_vectors;
+
+    /// For owned page rows only. Decoded command rows borrow the command.
+    pub fn deinit(self: TimelineDocument, a: std.mem.Allocator) void {
+        a.free(self.key);
+        a.free(self.value);
+        for (self.vectors) |sidecar| sidecar.deinit(a);
+        a.free(self.vectors);
+    }
+
+    pub fn nativeJsonSkipField(self: TimelineDocument, comptime name: []const u8) bool {
+        return std.mem.eql(u8, name, "vectors") and self.vectors.len == 0;
+    }
+
+    pub fn jsonStringify(self: TimelineDocument, writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("relational/integrity/json.zig").writeCompact(self, writer);
+    }
+
+    pub fn transferSize(self: TimelineDocument) usize {
+        var bytes = size(self.key, self.value);
+        for (self.vectors) |sidecar| bytes +|= 8 +| sidecar.key.len +| sidecar.value.len;
+        return bytes;
+    }
+
+    pub fn validateVectors(self: TimelineDocument, a: std.mem.Allocator) !void {
+        if (self.vectors.len > max_vectors or self.transferSize() > max_row_bytes) return error.InvalidMergePage;
+        var source: ?[32]u8 = null;
+        for (self.vectors, 0..) |sidecar, i| {
+            if (i != 0 and !std.mem.lessThan(u8, self.vectors[i - 1].key, sidecar.key)) return error.InvalidMergePage;
+            try sidecar.validate(a, self.key);
+            if (generated_vectors.Frame.tagged(sidecar.value)) {
+                const frame = try generated_vectors.Frame.parse(sidecar.value);
+                const version = (self.timestamp orelse return error.InvalidMergePage).version;
+                if (source == null) source = @import("split_embeddings.zig").Source.init(self.key, self.value).digest;
+                try frame.validate(a, sidecar.key, self.key, source.?, version);
+            }
+        }
+    }
 
     /// Transfer keys are logical document IDs. The mutation pipeline treats
     /// the user namespace as already encoded, including physical primary keys
@@ -149,8 +318,9 @@ pub const TimelineDocument = struct {
     }
 
     pub fn size(key: []const u8, value: []const u8) usize {
-        // Reserve the largest timestamp before consuming its physical record.
-        return key.len +| value.len +| 25;
+        // Two length words, the largest optional timestamp and AMP2's
+        // vector count are reserved before consuming adjacent records.
+        return key.len +| value.len +| 8 +| 25 +| 2;
     }
 
     pub const max_rows = @import("merge_page_contract.zig").max_rows;
@@ -330,9 +500,10 @@ pub const TimelineCopy = struct {
             return null;
         }
         if (req.writes.len == 0) return error.InvalidBatchRequest;
-        for (req.writes) |row| {
+        for (req.writes, 0..) |row, i| {
             if (!TimelineDocument.validKey(row.key)) return error.InvalidMergePage;
             if (!donor.contains(row.key)) return error.KeyOutOfRange;
+            if (req.timeline_merge_vectors.len != 0) try req.timelineDocument(i).validateVectors(alloc);
         }
         if (copy.last_key) |last| if (!std.mem.lessThan(u8, last, req.writes[0].key)) return error.MergeCopyFenced;
         var next = copy;

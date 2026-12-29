@@ -770,6 +770,7 @@ pub fn applySeal(a: std.mem.Allocator, db: anytype, fence: *const Fence, receipt
 /// transaction. Bind it to the same physical owner before proposal and at
 /// ordered replay, even when it crossed a mounted routing boundary.
 pub fn validateBackup(req: Request, route: *const Fence) !void {
+    try excludeMergeInputs(req);
     if (req.sync_level != .write) return error.InvalidBatchRequest;
     try BackupControl.topology.validateBackupControlBatch(req);
     const backup = req.relational_topology.?.fence;
@@ -889,6 +890,7 @@ pub const MergeCopy = struct {
     const types = local.storage_db_selected_root.db.types;
     const Position = local.storage_db_apply_receipts.OrderedApplyReceipt;
     const Document = local.storage_db_merge_contract.TimelineDocument;
+    const Vector = local.storage_db_merge_contract.TimelineVector;
     const Timestamp = local.storage_db_merge_contract.TimelineTimestamp;
     const max_rows = Document.max_rows;
     const page_bytes = Document.max_bytes;
@@ -952,12 +954,19 @@ pub const MergeCopy = struct {
         if (rows.len == 0 or rows.len > max_rows) return error.InvalidReplicatedBatch;
         const writes = try arena.alloc(types.BatchWrite, rows.len);
         const timestamps = try arena.alloc(?Timestamp, rows.len);
-        for (rows, writes, timestamps) |row, *write, *at| {
+        var vectors: usize = 0;
+        const aligned = try arena.alloc([]const Vector, rows.len);
+        for (rows, writes, timestamps, aligned) |row, *write, *at, *sidecars| {
+            vectors +|= row.vectors.len;
+            if (vectors > Document.max_vectors) return error.InvalidReplicatedBatch;
+            try row.validateVectors(arena);
             write.* = .{ .key = row.key, .value = row.value };
             at.* = row.timestamp;
+            sidecars.* = row.vectors;
         }
         req.writes = writes;
         req.timeline_merge_timestamps = timestamps;
+        if (vectors != 0) req.timeline_merge_vectors = aligned;
     }
 
     fn encodeBatch(a: std.mem.Allocator, target: Target, prior: visibility.Progress, bounds: [32]u8, base: Request, rows: []const Document) ![]u8 {
@@ -966,8 +975,9 @@ pub const MergeCopy = struct {
         if (prior.seal != null) return error.TimelineSealed;
         if (!std.meta.eql(prior.owner.lineage, timeline.lineage) or std.mem.allEqual(u8, &prior.owner.incarnation, 0))
             return error.InvalidTimelineOwner;
-        // No path may implicitly drop or invent the source timestamps.
-        if (base.writes.len != 0 or base.timeline_merge_timestamps.len != 0) return error.InvalidBatchRequest;
+        // Only the checked donor documents can supply timestamps and vectors.
+        if (base.writes.len != 0) return error.InvalidBatchRequest;
+        try excludeMergeInputs(base);
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
         const arena = scratch.allocator();
@@ -1046,7 +1056,7 @@ pub const MergeCopy = struct {
             .writes => |rows| {
                 try bindDocuments(arena, req, rows);
                 for (rows) |row| {
-                    size +|= Document.size(row.key, row.value);
+                    size +|= row.transferSize();
                     if (size > max_body or !try std.json.validate(arena, row.value)) return error.InvalidReplicatedBatch;
                 }
             },
@@ -1183,8 +1193,15 @@ pub const Owned = struct {
     }
 };
 
+// These fields exist only on the request reconstructed from a stamped
+// MergeCopy body. Ordinary rows and participant commands cannot supply them.
+fn excludeMergeInputs(req: Request) !void {
+    if (req.timeline_merge_timestamps.len != 0 or req.timeline_merge_vectors.len != 0) return error.InvalidBatchRequest;
+}
+
 fn checkOwner(fence: *const Fence, rows: ?Request) !void {
     const req = rows orelse return;
+    try excludeMergeInputs(req);
     const ns = visibility.ArtifactEffect.namespace(req) orelse return;
     // Pruning covers the whole physical range. Its canonical payload
     // requires the reserved zero namespace, and the stamp binds the range.
@@ -1559,6 +1576,7 @@ fn admitMutation(target: Target, before: Proof, probe: visibility.TimelineProbe,
 }
 
 fn literalEnvelope(rows: Request) !Request {
+    try excludeMergeInputs(rows);
     var ordinary = rows;
     ordinary.transaction = null;
     if (comptime @hasField(Request, "source_producer")) {
@@ -2315,6 +2333,27 @@ fn checkMergeCopy(a: std.mem.Allocator, target: Target) !void {
     const body = decoded.merge_copy_body.?;
     const hash = (try Stamp.decode(&decoded.stamp, target.fence)).merge_copy;
     try std.testing.expectError(error.InvalidTimelineRecord, MergeCopy.parse(temp, target.fence, hash, deletion.merge_copy_body.?));
+    var indexed = documents;
+    const vectors = [_]MergeCopy.Vector{.{
+        .key = try local.storage_internal_keys.embeddingArtifactKeyForDocumentAlloc(temp, "z", "dense"),
+        .value = try local.storage_db_enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(temp, &.{ 1, 0 }),
+    }};
+    indexed[1].vectors = &vectors;
+    var copied = try decode(a, target, try MergeCopy.encodeDocuments(temp, target, prior, bounds, request, &indexed));
+    defer copied.deinit(a);
+    const indexed_hash = (try Stamp.decode(&copied.stamp, target.fence)).merge_copy;
+    const indexed_body = copied.merge_copy_body.?;
+    try std.testing.expectError(error.InvalidTimelineRecord, MergeCopy.parse(temp, target.fence, hash, indexed_body));
+    const checked = try MergeCopy.parse(temp, target.fence, indexed_hash, indexed_body);
+    const aligned = checked.request.timeline_merge_vectors;
+    try std.testing.expectEqual(@as(usize, 2), aligned.len);
+    try std.testing.expectEqual(@as(usize, 0), aligned[0].len);
+    try std.testing.expectEqualDeep(indexed[1].vectors, aligned[1]);
+    var forged = request;
+    forged.timeline_merge_vectors = aligned;
+    try std.testing.expectError(error.InvalidBatchRequest, MergeCopy.encodeDocuments(temp, target, prior, bounds, forged, &documents));
+    try std.testing.expectError(error.InvalidBatchRequest, checkOwner(target.fence, forged));
+    try std.testing.expectError(error.InvalidBatchRequest, literalEnvelope(forged));
     const unwrapped = try std.json.parseFromSliceLeaky(MergeCopy.Envelope, temp, page, .{});
     const bare = try std.json.Stringify.valueAlloc(temp, unwrapped.statement_merge_copy, .{ .emit_null_optional_fields = true });
     try std.testing.expectError(error.InvalidTimelineRecord, decode(a, target, bare));

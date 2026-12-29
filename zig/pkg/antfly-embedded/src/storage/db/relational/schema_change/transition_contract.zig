@@ -47,7 +47,12 @@ pub const Request = union(enum) {
         range: @import("../../../byte_range.zig").ByteRange,
         after_key: ?[]const u8,
     },
+    timeline_merge_validate: struct {
+        group: u64,
+        rows: []const @import("../../merge_contract.zig").TimelineDocument,
+    },
     timeline_merge_digest: struct {
+        publication: @import("../../merge_contract.zig").VectorPublication,
         group: u64,
         range: @import("../../../byte_range.zig").ByteRange,
         version_floor: ?u64,

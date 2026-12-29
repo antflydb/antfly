@@ -7080,6 +7080,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = production_cluster_mod,
         .filters = &.{
             "ordered merge pages bind bounds",
+            "ordered merge refusal must still belong",
             "metadata VOPR statement activation requires the exact stable voter roster",
             "metadata VOPR canceled statement read stops before entering Raft",
             "metadata-only cluster preserves external data placements without shadow replicas",

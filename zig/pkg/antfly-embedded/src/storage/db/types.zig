@@ -580,6 +580,9 @@ pub const BatchRequest = struct {
     /// One exact timestamp (or explicit absence) per ordered merge write.
     /// Only the typed merge envelope can populate these during replay.
     timeline_merge_timestamps: []const ?@import("merge_contract.zig").TimelineTimestamp = &.{},
+    /// Optional parallel array, one complete set per ordered merge write.
+    /// Generic ingress and publication channels never populate this field.
+    timeline_merge_vectors: []const []const @import("merge_contract.zig").TimelineVector = &.{},
     /// Separate effect-bearing command; never combined with a checkpoint.
     merge_page: ?@import("merge_page_contract.zig").Command = null,
     /// Private ordered receiver-local certification of one imported proof.
@@ -672,6 +675,15 @@ pub const BatchRequest = struct {
         return owner;
     }
 
+    pub fn timelineDocument(self: *const @This(), i: usize) @import("merge_contract.zig").TimelineDocument {
+        return .{
+            .key = self.writes[i].key,
+            .value = self.writes[i].value,
+            .timestamp = self.timeline_merge_timestamps[i],
+            .vectors = if (self.timeline_merge_vectors.len == 0) &.{} else self.timeline_merge_vectors[i],
+        };
+    }
+
     /// An ordered range copy is not an ordinary document write. Permit only
     /// a checkpoint or one kind of raw page under the explicit copy fence.
     pub fn requireTimelineMerge(self: @This()) !void {
@@ -685,6 +697,8 @@ pub const BatchRequest = struct {
         rest.merge_replication = null;
         if (self.timeline_merge_timestamps.len != self.writes.len) return error.InvalidBatchRequest;
         rest.timeline_merge_timestamps = &.{};
+        if (self.timeline_merge_vectors.len != 0 and self.timeline_merge_vectors.len != self.writes.len) return error.InvalidBatchRequest;
+        rest.timeline_merge_vectors = &.{};
         rest.writes = &.{};
         rest.deletes = &.{};
         if (rest.source_producer == .ordinary) rest.source_producer = .unlabelled;
@@ -706,12 +720,20 @@ pub const BatchRequest = struct {
                 keys.isMutationMetadataKey(document) or keys.isControlRecordKey(document) or
                 (i != 0 and !std.mem.lessThan(u8, self.deletes[i - 1], document))) return error.InvalidBatchRequest;
         }
+        var vector_count: usize = 0;
+        var bytes: usize = 0;
         for (self.writes, 0..) |row, i| {
+            const document = self.timelineDocument(i);
+            vector_count +|= document.vectors.len;
+            if (vector_count > limits.max_vectors) return error.InvalidBatchRequest;
+            bytes +|= document.transferSize();
+            if (bytes > limits.max_row_bytes or (self.writes.len > 1 and bytes > limits.max_bytes)) return error.InvalidBatchRequest;
             if (row.key.len == 0 or row.key.len > limits.max_cursor_bytes or
                 keys.isMutationMetadataKey(row.key) or keys.isControlRecordKey(row.key) or
                 row.prepared_domain != null or row.json_null_fields.len != 0 or
                 (i != 0 and !std.mem.lessThan(u8, self.writes[i - 1].key, row.key))) return error.InvalidBatchRequest;
         }
+        if (self.timeline_merge_vectors.len != 0 and vector_count == 0) return error.InvalidBatchRequest;
     }
 
     /// Only an ordinary participant ACK can enter the local transaction
@@ -796,10 +818,10 @@ pub const BatchRequest = struct {
         inline for (comptime std.meta.fieldNames(@This())) |reflected_name| {
             // Process-local; the wire carries no field for it.
             if (comptime std.mem.eql(u8, reflected_name, "seed_report")) continue;
-            if (comptime std.mem.eql(u8, reflected_name, "timeline_merge_timestamps")) {
-                if (self.timeline_merge_timestamps.len != 0) {
+            if (comptime std.mem.eql(u8, reflected_name, "timeline_merge_timestamps") or std.mem.eql(u8, reflected_name, "timeline_merge_vectors")) {
+                if (@field(self, reflected_name).len != 0) {
                     try jw.objectField(reflected_name);
-                    try jw.write(self.timeline_merge_timestamps);
+                    try jw.write(@field(self, reflected_name));
                 }
                 continue;
             }

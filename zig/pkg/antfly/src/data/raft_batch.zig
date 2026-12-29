@@ -184,6 +184,9 @@ fn encodeWithStorageOwnerDescriptorOwned(
     descriptor: ?descriptor_contract.Descriptor,
     purpose: EnvelopePurpose,
 ) ![]u8 {
+    // Only statement_entry.MergeCopy can bind donor-local data to a
+    // receiver namespace and an authorized, ordered copy attempt.
+    if (req.timeline_merge_timestamps.len != 0 or req.timeline_merge_vectors.len != 0) return error.InvalidBatchRequest;
     if (descriptor) |owner| if (owner.table_storage) |settings| try settings.requireServerPrimaryAvailable();
     if (internal_batch_forwarding.graphTransactionProtocol(req)) |required| {
         if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
@@ -883,6 +886,14 @@ fn consumerTests() type {
             var metadata = req;
             metadata.merge_artifacts = &.{.{ .key = "\x00\x00__metadata__:unsafe", .value = "{}" }};
             try std.testing.expectError(error.InvalidBatchRequest, encode(alloc, "docs", metadata));
+        }
+
+        test "raft batch never forwards private statement merge inputs" {
+            const a = std.testing.allocator;
+            const rows = db_mod.types.BatchRequest{ .timeline_merge_vectors = &.{&.{}} };
+            try std.testing.expectError(error.InvalidBatchRequest, encode(a, "docs", rows));
+            try std.testing.expectError(error.InvalidBatchRequest, encodeIdentifiedRows(a, "docs", rows));
+            try std.testing.expectError(error.InvalidBatchRequest, encode(a, "docs", .{ .timeline_merge_timestamps = &.{null} }));
         }
 
         test "raft batch round trips merge source transition" {

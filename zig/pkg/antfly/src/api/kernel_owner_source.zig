@@ -4333,7 +4333,11 @@ pub const ProvisionedKernelOwnerSource = struct {
             var encoded: std.Io.Writer.Allocating = .init(alloc);
             defer encoded.deinit();
             var json: std.json.Stringify = .{ .writer = &encoded.writer };
-            try @import("antfly_local_sources").storage_db_relational_integrity_json.write(request, &json);
+            const wire = @import("antfly_local_sources").storage_db_relational_integrity_json;
+            if (request == .timeline_merge_validate) {
+                try wire.writeCompact(request, &json);
+                if (encoded.written().len > 16 * 1024 * 1024) return error.InvalidMergePage;
+            } else try wire.write(request, &json);
             var response: abi.OwnedBytes = .{};
             try kernel_error_identity.statusToError(abi.antfly_storage_owner_relational_transition_read(self.lease.owner().handle, &.{
                 .table_name = .fromSlice(self.lease.entry.table_name),
@@ -12596,17 +12600,27 @@ pub const ProvisionedKernelOwnerSource = struct {
             return true;
         }
 
-        pub fn mergeDigest(self: StatementVerifier, a: std.mem.Allocator, range: db_types.ByteRange, version_floor: ?u64) ![32]u8 {
+        pub fn mergeDigest(self: StatementVerifier, a: std.mem.Allocator, range: db_types.ByteRange, version_floor: ?u64, publication_mode: @import("antfly_local_sources").storage_db_merge_contract.VectorPublication) ![32]u8 {
             var held = TransitionLease{ .lease = try self.acquireOwner() };
             defer held.deinit();
             const image = try held.relationalRead(?[32]u8, a, .{ .timeline_merge_digest = .{
                 .group = self.group,
                 .range = range,
                 .version_floor = version_floor,
+                .publication = publication_mode,
                 .deadline_ns = table_catalog.RoutingBudget.init(null).deadlineFrom(self.budget) orelse return error.Timeout,
             } });
             try self.readControls().check();
             return image orelse error.UnsupportedTimelineEffect;
+        }
+
+        pub fn checkMergeVectors(self: StatementVerifier, a: std.mem.Allocator, rows: []const @import("antfly_local_sources").storage_db_merge_contract.TimelineDocument) !void {
+            try self.readControls().check();
+            var held = TransitionLease{ .lease = try self.acquireOwner() };
+            defer held.deinit();
+            const accepted = try held.relationalRead(bool, a, .{ .timeline_merge_validate = .{ .group = self.group, .rows = rows } });
+            try self.readControls().check();
+            if (!accepted) return error.UnsupportedTimelineEffect;
         }
 
         pub fn mergePage(self: StatementVerifier, a: std.mem.Allocator, range: db_types.ByteRange, after: ?[]const u8) !@import("antfly_local_sources").storage_db_merge_contract.TimelinePage {

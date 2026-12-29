@@ -64,7 +64,10 @@ if [[ "$stage" == release ]]; then
         "db ordered timeline merge resumes only beyond the durable cursor and restarts cleanup on a new attempt"
         "db ordered timeline merge preserves the floor of a fully deleted donor at successor publication"
         "db ordered timeline merge admission retains unresolved vote debt"
+        "db ordered timeline merge successor credits only verified generated outputs"
+        "db ordered timeline merge reissues generated proofs at the local commit and rejects incomplete evidence"
         "ordered merge pages bind bounds, ordering, versions and binary values"
+        "ordered merge refusal must still belong to the observed parent prefix"
         "metadata VOPR statement activation requires the exact stable voter roster"
         "metadata VOPR canceled statement read stops before entering Raft"
         "metadata-only cluster preserves external data placements without shadow replicas"
@@ -280,6 +283,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
 "${build[@]}" antfly-data-storage-test "${flags[@]}" \
     -Dtest-filter="membership reducer" \
     -Dtest-filter="shard state snapshot recovers the installed statement route after owner replacement" \
+    -Dtest-filter="shard state native replay preserves split bounds and statement lineage across control refills" \
     -Dtest-filter="projection wire rejects truncation and trailing bytes" \
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" antfly-data-runtime-test "${flags[@]}" \
@@ -538,6 +542,9 @@ for required in \
     "statement recovery verifies mounted voters in the entire durable cover" \
     "metadata split admission keeps an active retry and rotates the destination after a merge" \
     "metadata reconciler plans an automatic split from fresh group status" \
+    "metadata reconciler keeps primary placement while a requested split awaits statement activation" \
+    "QuePaxa split planning reuses only a matching mounted activation and enrollment" \
+    "QuePaxa split planning rejects fresh unmarked documents without blocking recovery or relational owners" \
     "metadata split admission rejects a duplicate after rollback is latched" \
     "metadata split admission recaptures a lost CAS once and never replays an ambiguous outcome" \
     "transition service invalidates completed observations only on resubmit" \
@@ -551,6 +558,7 @@ for required in \
     "data raft read safety barrier tracker failure cannot unlock the next publication owner" \
     "data raft ordered history local submission confirms through real Raft and ReadIndex" \
     "shard state snapshot recovers the installed statement route after owner replacement" \
+    "shard state native replay preserves split bounds and statement lineage across control refills" \
     "projection wire rejects truncation and trailing bytes" \
     "data raft read safety barrier preserves unknown outcomes for replay below a successor" \
     "data raft read safety barrier observes publication after a write without earlier subscribers" \

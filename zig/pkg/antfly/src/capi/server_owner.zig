@@ -11077,6 +11077,7 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
     const result = try alloc.create(StorageSnapshot);
     errdefer alloc.destroy(result);
     const io = std.Options.debug_io;
+    var db: db_mod.DB = undefined;
     {
         // Replaying control pages invalidates the previous block. Keep only
         // the admission evidence and document bounds across staging.
@@ -11093,16 +11094,19 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
             .root_generation = request.lsm_root_generation,
             .replicated_leann = replicated_leann,
         };
-        var db = switch (projection) {
+        db = switch (projection) {
             .ordinary => try snapshot_receiver.prepare(alloc, io, state.native_primary.?, receipt, &preparation, &staged, managed, .none),
             .streamed => |transfer| try snapshot_receiver.prepareStream(alloc, io, transfer.reader, receipt, &preparation, &staged, managed, .none),
         };
-        var primary: NativePrimaryStage = .{ .db = &db, .staged = &staged };
-        defer primary.close();
+        errdefer db.close();
         const statement_route = @import("../data/statement_route.zig");
         var installed = if (incoming) |cut| try statement_route.decode(alloc, request.group_id, cut.route) else null;
         defer if (installed) |*record| record.deinit();
         try statement_route.verifyPrimary(if (installed) |*record| &record.value else null, request.group_id, expected.through_index, &db);
+    }
+    {
+        var primary: NativePrimaryStage = .{ .db = &db, .staged = &staged };
+        defer primary.close();
         if (origin) |approved| try persistNativeImportOrigin(alloc, io, &db, approved);
         const seal: data_raft_apply.RaftApplyStore.PrimarySeal = .{ .context = &primary, .finish = NativePrimaryStage.seal };
         switch (projection) {
@@ -13136,10 +13140,22 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
             };
             antfly.capi_dependencies.storage_db_relational_integrity_json.writeCompact(rows, &stream) catch |err| return storageOwnerStatusFromError(err);
         },
+        .timeline_merge_validate => |page| {
+            if (page.group == 0 or page.group != handle.storage_owner_group_id)
+                return storageOwnerStatusFromError(error.IdentityNamespaceMismatch);
+            const accepted = if (handle.db.checkTimelineMergeVectors(alloc, page.group, page.rows)) |_| true else |err| switch (err) {
+                error.UnsupportedTimelineEffect, error.InvalidMergePage, error.InvalidTimestamp, error.InvalidInternalUserKey => false,
+                // An advanced or retired copy is a new observation, never a
+                // vote against the bytes of a delayed predecessor page.
+                error.MergeCopyFenced => return storageOwnerStatusFromError(error.InvalidTimelinePosition),
+                else => return storageOwnerStatusFromError(err),
+            };
+            stream.write(accepted) catch |err| return storageOwnerStatusFromError(err);
+        },
         .timeline_merge_digest => |query| {
             if (query.group == 0 or query.group != handle.storage_owner_group_id)
                 return storageOwnerStatusFromError(error.IdentityNamespaceMismatch);
-            const result = handle.db.timelineMergeDigest(alloc, query.group, query.range, query.version_floor, query.deadline_ns) catch |err| switch (err) {
+            const result = handle.db.timelineMergeDigest(alloc, query.group, query.range, query.version_floor, query.publication, query.deadline_ns) catch |err| switch (err) {
                 error.UnsupportedTimelineEffect, error.InvalidMergePage, error.InvalidTimestamp, error.InvalidInternalUserKey => null,
                 else => return storageOwnerStatusFromError(err),
             };

@@ -7,6 +7,36 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m41 through 2127m45
+
+All builds used `-Dstrip=true -j1` serially. The application fixtures use
+the corresponding debug binary and synthetic local clusters.
+
+- `a5471a826f` passed all 19 public query, pagination, handoff and
+  histogram checks. Seven of eight additional document recovery cases
+  passed. The online restored Raft merge returned 503 on an unsent owner
+  request. Retain ambiguous-delivery failures and recheck the operation
+  after classifying only confirmed, unsent admission refusals. Four
+  encrypted restart cases, six backup checks and the encrypted APFS Raft
+  majority merge passed. Both direct-vector tests crashed on ranged files.
+- `95b6d6681d` passed ten component groups. Public lifecycle, restart,
+  delayed split and exact replay stayed open. The first divergent reply
+  after 4,585 identical frames returned a metadata routing deadline error.
+  Repeat with the same replay choices and no wall-clock conversions in
+  executor-scoped reads, including response encoding.
+- `718b4ee0bc` passed the two filtered `statement-admission-test` cases
+  for encrypted retained files and idle dense replacement. With
+  `ANTFLY_E2E_INDEX_STORAGE_ONLY=1` the Raft and QuePaxa cases of
+  `test_encrypted_direct_merge.py` reached a deterministic merge rollback.
+  They remain negative controls for donor vector support.
+- `ef3d3fbc07` stopped compiling on a duplicate replay prefix, ambiguous
+  local names and an invalid carried-segment reference. `42c9385ae9`
+  merged main through `a41203f0dc`. On `68aa694b5f`,
+  `antfly-statement-frontier-worker-test`, `antfly-api-ranked-cohort-test`
+  and `antfly-api-execution-budget-test` passed. The last includes an
+  executor-only expiry test at 125 ms. Rerun public simulation and the
+  complete recovery matrix before closing any release gate.
+
 ## Main run 2127m40
 
 The integration branch merged upstream main at f433cd56dd. On e88c14575d,

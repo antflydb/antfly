@@ -349,7 +349,8 @@ pub const VTable = struct {
     sealBackupCohort: *const fn (self: *DB, id: []const u8, expected: @import("db/relational/integrity/topology.zig").Fence, cancellation: types.CancellationToken) Outcome(@import("db/native_backup_seal_contract.zig").Handle),
     exportBackupCohort: *const fn (self: *DB, handle: @import("db/native_backup_seal_contract.zig").Handle, id: []const u8, cancellation: types.CancellationToken) Outcome(u64),
     exportBackupCohortPortable: *const fn (self: *DB, handle: @import("db/native_backup_seal_contract.zig").Handle, writer: WriterBorrow, options: PortableExportOptions, cancellation: types.CancellationToken) Outcome(void),
-    timelineMergeDigest: *const fn (*DB, Allocator, u64, types.ByteRange, ?u64, u64) Outcome([32]u8),
+    checkTimelineMergeVectors: *const fn (*DB, Allocator, u64, []const @import("db/merge_contract.zig").TimelineDocument) Outcome(void),
+    timelineMergeDigest: *const fn (*DB, Allocator, u64, types.ByteRange, ?u64, @import("db/merge_contract.zig").VectorPublication, u64) Outcome([32]u8),
     timelineMergeDocumentsPage: *const fn (*DB, Allocator, u64, types.ByteRange, ?[]const u8) Outcome(@import("db/merge_contract.zig").TimelinePage),
     timelineMergeProgress: *const fn (*DB, Allocator, u64) Outcome(?@import("db/merge_contract.zig").TimelineCopy),
     mergeDocumentsPage: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) Outcome([]types.BatchWrite),
@@ -724,7 +725,7 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 106 resolves grouped unit evidence on the captured ranked reader.
 /// Version 107 adds bounded timeline merge pages and receiver progress.
 /// Version 108 preserves the ordered merge write versions and TTL sources.
-pub const descriptor_version: u32 = 109;
+pub const descriptor_version: u32 = 110;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

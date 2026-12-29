@@ -46,13 +46,13 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Main run 2127m39](published-search-reads-evidence.md#main-run-2127m39)
-passed 19 public cases on an earlier candidate. The
-[merged build](published-search-reads-evidence.md#main-run-2127m40)
-passed owner and placement checks but stopped during server compilation.
-Repeat the full matrix with the exact ordered decoder, including encrypted
-Raft, the narrow reranker window, generated vector transfer and deterministic
-replay. Keep the following gates open on both branches.
+[Runs 2127m41 through 2127m45](published-search-reads-evidence.md#main-runs-2127m41-through-2127m45)
+separate publication, simulated failover and protected vector transfer.
+The merged main build includes upstream through `a41203f0dc`. Worker,
+ranked cohort and routing deadline checks passed on `68aa694b5f`. The
+encrypted accounting fix removed a reader crash. Both backends still
+refused vector copies on the build preceding the vector transfer change.
+Require the following on the complete candidate on both branches.
 
 - [ ] Reject an unmarked document table on every CREATE, schema and restore path, including physically indexed SQL and memory owners. Reject a stale decoder vote, incompatible transport, stale route marker or incomplete split receipt. Exercise the first write under protected Raft and both backup paths on a cold majority.
 - [ ] Prove a common instant across all owners before exposing a retained cursor. Preserve order, projection, reranking and authorization through updates, deletes and coordinator replacement. Reject expired leases.

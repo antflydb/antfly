@@ -474,6 +474,14 @@ pub fn intentKey(id: Id) [intent_prefix.len + 16]u8 {
     return intent_prefix ++ id;
 }
 
+/// Scope probe for a document outside the durable serving interval. It
+/// confers no read authority and must not suppress a corrupt timeline.
+pub fn hasInstalledTimeline(txn: anytype) !bool {
+    const bytes = try raw(txn, &state_key) orelse return false;
+    _ = try decodeHead(bytes, null);
+    return true;
+}
+
 pub fn requireLegacyMutation(txn: anytype) !void {
     if (try raw(txn, &state_key) != null) return error.MissingTimelineClock;
 }

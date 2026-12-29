@@ -1017,15 +1017,20 @@ pub const ApplyStore = struct {
         shard.generation_preparations.putAssumeCapacity(group_id, .replace);
     }
 
+    const SnapshotPreparation = union(enum) {
+        skip,
+        fresh,
+        replace: struct { store: *docstore.DocStore, last_entry_index: u64, has_manifest: bool },
+    };
+
     fn beginSnapshotGenerationPreparation(
         self: *ApplyStore,
         group_id: u64,
         snapshot_index: u64,
-        incoming_route: ?shard_state_store.StatementCut,
         handoff_hash: ?[32]u8,
         incoming_return: ?[]const u8,
-        snapshot: shard_state_store.GroupStateSnapshotStream,
-    ) !bool {
+    ) !SnapshotPreparation {
+        var preparation: SnapshotPreparation = .fresh;
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
@@ -1045,7 +1050,7 @@ pub const ApplyStore = struct {
                 const path = try self.groupPathAlloc(group_id);
                 defer self.alloc.free(path);
                 try fs_paths.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
-                return false;
+                return .skip;
             }
             const previous = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
             const retained: ?[]u8 = previous.store.get(self.alloc, return_receipts.manifest_key) catch |err| switch (err) {
@@ -1058,14 +1063,15 @@ pub const ApplyStore = struct {
                     return error.ConflictingHandoff;
             }
             if (current.commit_index > snapshot_index or current.last_entry_index > snapshot_index)
-                return false;
-            try shard_state_store.requireRetainedStatementCut(self.alloc, &previous.store, group_id, current.last_entry_index, try shard_state_store.snapshotStatementDrain(group_id, snapshot), incoming_route);
-            if (retained != null) try shard_state_store.verifyRetainedRaftReceipts(&previous.store, snapshot);
+                return .skip;
+            // The replacement pins the store. Copy the index because another
+            // group can grow the batch map while the mutex is released.
+            preparation = .{ .replace = .{ .store = &previous.store, .last_entry_index = current.last_entry_index, .has_manifest = retained != null } };
         }
         try shard.reservePreparation(self.alloc);
         if (shard.batches.getPtr(group_id) == null) try shard.reserveSummary(self.alloc);
         shard.generation_preparations.putAssumeCapacity(group_id, .replace);
-        return true;
+        return preparation;
     }
 
     fn finishGenerationPreparationLocked(self: *ApplyStore, shard: *BatchShard, group_id: u64) void {
@@ -1798,14 +1804,25 @@ pub const ApplyStore = struct {
         var coverage_value: [8]u8 = undefined;
         std.mem.writeInt(u64, &coverage_value, coverage_start, .little);
 
-        const incoming_route = try shard_state_store.snapshotStatementCut(alloc, group_id, snapshot, commit_index);
-        defer if (incoming_route) |cut| cut.deinit();
-        if (!try self.beginSnapshotGenerationPreparation(group_id, commit_index, incoming_route, handoff_hash, manifest_bytes, snapshot)) {
-            if (install.seal) |seal| try seal.run();
-            return;
-        }
-        var preparation_active = true;
+        var preparation_active = false;
         defer if (preparation_active) self.cancelGenerationPreparation(group_id);
+        {
+            const incoming_route = try shard_state_store.snapshotStatementCut(alloc, group_id, snapshot, commit_index);
+            defer if (incoming_route) |cut| cut.deinit();
+            const base = try self.beginSnapshotGenerationPreparation(group_id, commit_index, handoff_hash, manifest_bytes);
+            if (base == .skip) {
+                if (install.seal) |seal| try seal.run();
+                return;
+            }
+            preparation_active = true;
+            // Replay authenticated controls under the group reservation only.
+            if (base == .replace) {
+                const previous = base.replace;
+                const drain = try shard_state_store.snapshotStatementDrain(group_id, snapshot);
+                try shard_state_store.requireRetainedStatementCut(self.alloc, previous.store, group_id, previous.last_entry_index, drain, incoming_route);
+                if (previous.has_manifest) try shard_state_store.verifyRetainedRaftReceipts(previous.store, snapshot);
+            }
+        }
         if (builtin.is_test and test_block_snapshot_staging.load(.acquire)) {
             test_snapshot_staging_started.store(true, .release);
             while (test_block_snapshot_staging.load(.acquire)) platform.time.yieldBriefly();

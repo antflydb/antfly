@@ -107,7 +107,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 163 binds retained capture results to their sealed visibility windows.
 // Version 164 binds cold FK inspection to the terminal ticket. A provider
 // expecting just a namespace must fail before reporting an absent table.
-pub const abi_version: u32 = 164;
+// Version 165 requires the receiving owner to verify vector adoption before a copy is proposed.
+pub const abi_version: u32 = 165;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
