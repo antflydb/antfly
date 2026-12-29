@@ -13555,6 +13555,14 @@ fn searchQueryCanUseSnapshotWithControl(
     return searchQueryCanUseSnapshotWithCoverage(snapshot, query, text_analysis, runtime_schema, allow_analyzed_terms, control, false);
 }
 
+threadlocal var test_numeric_coverage_checks: ?*usize = null;
+
+fn numericRangeCoverageMode(range: search_mod.NumericRangeQuery) ?MappedCoverageMode {
+    if (range.exact_bounds != null) return .standard_numeric_range;
+    if (range.stored_standard_range != null) return null;
+    return .numeric_range;
+}
+
 fn searchQueryCanUseSnapshotWithCoverage(
     snapshot: *const index_mod.IndexSnapshot,
     query: search_mod.SearchQuery,
@@ -13581,10 +13589,7 @@ fn searchQueryCanUseSnapshotWithCoverage(
             try queryFieldUsesKeywordAnalyzer(item.field, text_analysis, runtime_schema)) and
             (snapshot.liveDocCount() == 0 or try snapshot.hasInvertedField(item.field)),
         .fuzzy => |item| try snapshot.hasInvertedField(item.field),
-        .numeric_range => |item| if (item.stored_standard_range != null and item.exact_bounds == null)
-            false
-        else
-            try searchQueryCanUseMappedDocValues(snapshot, item.field, runtime_schema, .numeric, if (item.exact_bounds == null) .numeric_range else .standard_numeric_range, control),
+        .numeric_range => |item| try searchQueryCanUseMappedDocValues(snapshot, item.field, runtime_schema, .numeric, numericRangeCoverageMode(item) orelse return false, control),
         .date_range => |item| try searchQueryCanUseMappedDocValues(snapshot, item.field, runtime_schema, .datetime, .sort_or_legacy_filter, control),
         .bool_field => |item| try searchQueryCanUseMappedDocValues(snapshot, item.field, runtime_schema, .boolean, .sort_or_legacy_filter, control),
         .geo_distance => |item| try searchQueryCanUseMappedGeoDocValues(snapshot, item.field, runtime_schema),
@@ -13598,14 +13603,22 @@ fn searchQueryCanUseSnapshotWithCoverage(
         .wildcard => |item| try snapshot.hasInvertedField(item.field),
         .regexp => |item| try snapshot.hasInvertedField(item.field),
         .bool_query => |item| {
-            for (item.must) |child| {
-                if (!(try searchQueryCanUseSnapshotWithCoverage(snapshot, child, text_analysis, runtime_schema, allow_analyzed_terms, control, empty_analyzed_fields_authoritative))) return false;
-            }
-            for (item.should) |child| {
-                if (!(try searchQueryCanUseSnapshotWithCoverage(snapshot, child, text_analysis, runtime_schema, allow_analyzed_terms, control, empty_analyzed_fields_authoritative))) return false;
-            }
-            for (item.must_not) |child| {
-                if (!(try searchQueryCanUseSnapshotWithCoverage(snapshot, child, text_analysis, runtime_schema, allow_analyzed_terms, control, empty_analyzed_fields_authoritative))) return false;
+            // Coverage walks every segment. In a list of numeric points only
+            // the field and coverage mode affect that proof, never the bounds.
+            var proven: ?struct { field: []const u8, mode: MappedCoverageMode } = null;
+            for ([_][]const search_mod.SearchQuery{ item.must, item.should, item.must_not }) |clauses| {
+                for (clauses) |child| {
+                    if (child == .numeric_range) {
+                        try control.check();
+                        const range = child.numeric_range;
+                        const mode = numericRangeCoverageMode(range) orelse return false;
+                        if (proven) |last| {
+                            if (last.mode == mode and std.mem.eql(u8, last.field, range.field)) continue;
+                        }
+                        if (!try searchQueryCanUseMappedDocValues(snapshot, range.field, runtime_schema, .numeric, mode, control)) return false;
+                        proven = .{ .field = range.field, .mode = mode };
+                    } else if (!try searchQueryCanUseSnapshotWithCoverage(snapshot, child, text_analysis, runtime_schema, allow_analyzed_terms, control, empty_analyzed_fields_authoritative)) return false;
+                }
             }
             return true;
         },
@@ -13646,6 +13659,9 @@ fn searchQueryCanUseMappedDocValues(
     numeric_range_mode: MappedCoverageMode,
     control: query_mod.ExecutionControl,
 ) !bool {
+    if (builtin.is_test and expected_type == .numeric) if (test_numeric_coverage_checks) |n| {
+        n.* += 1;
+    };
     const schema = runtime_schema orelse return false;
     const mapping = runtime_schema_mod.resolveDeclaredFieldType(schema, field) orelse blk: {
         if (!schemaInfersDynamicFieldType(schema, field)) return false;
@@ -44204,6 +44220,18 @@ test "optional numeric range disjunction compiles one scan and preserves scoped 
         clause.* = .{ .numeric_range = .{ .field = "rank", .min = point, .max = point, .inclusive_max = true } };
     }
     var boolean: search_mod.BoolQuery = .{ .should = &clauses, .min_should = 1 };
+    var proofs: usize = 0;
+    test_numeric_coverage_checks = &proofs;
+    defer test_numeric_coverage_checks = null;
+    try std.testing.expect(try searchQueryCanUseSnapshot(snapshot, .{ .bool_query = boolean }, .{}, schema, false));
+    try std.testing.expectEqual(@as(usize, 1), proofs);
+    clauses[1].numeric_range.field = "missing_field";
+    try std.testing.expect(!try searchQueryCanUseSnapshot(snapshot, .{ .bool_query = boolean }, .{}, schema, false));
+    clauses[1].numeric_range.field = "rank";
+    const residual: std.json.Value = .null;
+    clauses[1].numeric_range.stored_standard_range = &residual;
+    try std.testing.expect(!try searchQueryCanUseSnapshot(snapshot, .{ .bool_query = boolean }, .{}, schema, false));
+    clauses[1].numeric_range.stored_standard_range = null;
     const compiled = try search_mod.searchQueryToFilterArena(scratch, .{ .bool_query = boolean });
     try std.testing.expectEqual(@as(usize, 1), compiled.bool_filter.should.len);
     try std.testing.expectEqual(@as(usize, 39), compiled.bool_filter.should[0].range.points.len);
