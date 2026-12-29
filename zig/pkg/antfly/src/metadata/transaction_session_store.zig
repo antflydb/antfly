@@ -117,10 +117,10 @@ pub const Store = struct {
         return .{ .reverse_ranges = true, .max_atomic_compare_write_bytes = cast(ptr).max_compare_bytes };
     }
     fn beginRead(a: A, ptr: *anyopaque) !erased.ReadTxn {
-        return readControlled(ptr, a, .{});
+        return readControlled(ptr, a, .{}, &.{});
     }
-    pub fn readControlled(ptr: *anyopaque, a: A, context: RoutingContext) !erased.ReadTxn {
-        const read = try Read.createControlled(a, cast(ptr), context, &.{});
+    pub fn readControlled(ptr: *anyopaque, a: A, context: RoutingContext, keys: []const []const u8) !erased.ReadTxn {
+        const read = try Read.createControlled(a, cast(ptr), context, keys);
         return .{ .allocator = a, .ptr = read, .vtable = &.{ .abort = Read.abort, .get = Read.get, .open_cursor = Read.cursor, .open_read_scope = Read.scope, .count_prefix = Read.countPrefix, .read_prefix_page = Read.prefixPage } };
     }
     fn beginProbe(a: A, ptr: *anyopaque) !erased.ProbeTxn {

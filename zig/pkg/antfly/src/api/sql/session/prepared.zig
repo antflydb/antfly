@@ -486,7 +486,7 @@ test "SQL prepared resources follow journal ownership without transferring issue
         reads: usize = 0,
         writes: usize = 0,
 
-        fn read(raw: *anyopaque, _: std.mem.Allocator, ctx: RequestContext) !Erased.ReadTxn {
+        fn read(raw: *anyopaque, _: std.mem.Allocator, ctx: RequestContext, _: []const []const u8) !Erased.ReadTxn {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), ctx.deadline_ns);
             self.reads += 1;

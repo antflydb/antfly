@@ -66,7 +66,7 @@ pub const Controller = struct {
     }
     fn validateConnection(self: Controller, a: A, database: ?[]const u8) !?@import("../catalog/relation_lifetimes.zig").Owner {
         if (self.request_context) |context| context.sql_relation_owner = null;
-        var connection = try @import("connections.zig").load(self.store, a, self.connection, self.principal, self.node, self.now());
+        var connection = try @import("connections.zig").loadControlled(self.store, a, self.connection, self.principal, self.node, self.now(), null, if (self.request_context) |context| context.* else .{});
         defer connection.deinit();
         if (database) |name| if (!std.mem.eql(u8, connection.value.database, name)) return error.SqlConnectionChanged;
         if (connection.value.state == .beginning or connection.value.state == .uncertain) return error.SqlConnectionBusy;
@@ -273,7 +273,7 @@ pub const Controller = struct {
             });
         }
         try self.check();
-        var connection = try @import("connections.zig").load(self.store, a, self.connection, self.principal, self.node, self.now());
+        var connection = try @import("connections.zig").loadControlled(self.store, a, self.connection, self.principal, self.node, self.now(), null, if (self.request_context) |context| context.* else .{});
         defer connection.deinit();
         if (connection.value.state != .idle) return error.SqlConnectionBusy;
         var attempted_temporary_revision: ?u64 = null;
@@ -568,7 +568,7 @@ pub const Request = struct {
         self.native = .{ .server = server, .context = context };
         const owner = try self.native.controllerForRegistration(lease.key.connection, identity, if (enrolled) |value| value.value.registration.standalone else server.cfg.deployment_mode == .standalone);
         if (enrolled == null or enrolled.?.value.phase == .registering or enrolled.?.value.phase == .retired or enrolled.?.value.registration.lease.expires_at_ms <= owner.now()) {
-            var connection = try @import("connections.zig").load(store, server.alloc, lease.key.connection, owner.principal, server.localSessionNodeId(), owner.now());
+            var connection = try @import("connections.zig").loadControlled(store, server.alloc, lease.key.connection, owner.principal, server.localSessionNodeId(), owner.now(), null, context);
             defer connection.deinit();
             // Publish registration before taking a body. Lost registration
             // replies may resume only native control, never execute SQL twice.

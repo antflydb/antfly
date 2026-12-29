@@ -1650,7 +1650,7 @@ pub const DurableSessionStore = struct {
         boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
 
         pub const VTable = struct {
-            read: *const fn (*anyopaque, std.mem.Allocator, RoutingContext) anyerror!backend_erased.ReadTxn,
+            read: *const fn (*anyopaque, std.mem.Allocator, RoutingContext, []const []const u8) anyerror!backend_erased.ReadTxn,
             write: *const fn (*anyopaque, std.mem.Allocator, RoutingContext, []const []const u8) anyerror!backend_erased.WriteTxn,
             get_owned: ?*const fn (*anyopaque, std.mem.Allocator, RoutingContext, []const u8) anyerror!?[]u8 = null,
         };
@@ -1662,7 +1662,7 @@ pub const DurableSessionStore = struct {
             try context.ensureActive();
             if (self.vtable.get_owned) |get|
                 return Boundary.call("get_owned", self.boundary_dispatch, get, .{ self.ptr, alloc, context, key });
-            var txn = try self.read(alloc, context);
+            var txn = try self.read(alloc, context, &.{key});
             defer txn.abort();
             const bytes = txn.get(key) catch |err| switch (err) {
                 error.NotFound => return null,
@@ -1670,8 +1670,8 @@ pub const DurableSessionStore = struct {
             };
             return try alloc.dupe(u8, bytes);
         }
-        fn read(self: RoutingAccess, alloc: std.mem.Allocator, context: RoutingContext) !backend_erased.ReadTxn {
-            return Boundary.call("read", self.boundary_dispatch, self.vtable.read, .{ self.ptr, alloc, context });
+        fn read(self: RoutingAccess, alloc: std.mem.Allocator, context: RoutingContext, keys: []const []const u8) !backend_erased.ReadTxn {
+            return Boundary.call("read", self.boundary_dispatch, self.vtable.read, .{ self.ptr, alloc, context, keys });
         }
         fn write(self: RoutingAccess, alloc: std.mem.Allocator, context: RoutingContext, keys: []const []const u8) !backend_erased.WriteTxn {
             return Boundary.call("write", self.boundary_dispatch, self.vtable.write, .{ self.ptr, alloc, context, keys });
@@ -1679,8 +1679,15 @@ pub const DurableSessionStore = struct {
     };
 
     pub fn beginRoutingRead(self: *DurableSessionStore, store: *backend_erased.Store, context: RoutingContext) !backend_erased.ReadTxn {
+        return self.beginRoutingReadForKeys(store, context, &.{});
+    }
+
+    /// Fetch known inputs at the opening quorum cut. Later reads on the
+    /// transaction still have to prove that exact cut. Local stores already
+    /// pin a view and can ignore the keys.
+    pub fn beginRoutingReadForKeys(self: *DurableSessionStore, store: *backend_erased.Store, context: RoutingContext, keys: []const []const u8) !backend_erased.ReadTxn {
         try context.ensureActive();
-        if (self.routing_access) |access| return access.read(store.allocator, context);
+        if (self.routing_access) |access| return access.read(store.allocator, context, keys);
         return store.beginRead();
     }
 

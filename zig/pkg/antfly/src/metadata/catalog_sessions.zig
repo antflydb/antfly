@@ -81,12 +81,12 @@ pub const Owned = struct {
         };
     }
 
-    fn read(raw: *anyopaque, a: std.mem.Allocator, context: Context) !Erased.ReadTxn {
+    fn read(raw: *anyopaque, a: std.mem.Allocator, context: Context, keys: []const []const u8) !Erased.ReadTxn {
         const self: *@This() = @ptrCast(@alignCast(raw));
         const selected = try self.journal(context);
-        return Adapter.Store.readControlled(selected, a, context) catch |err| {
+        return Adapter.Store.readControlled(selected, a, context, keys) catch |err| {
             if (!self.redirect(selected, context, err)) return err;
-            return Adapter.Store.readControlled(&self.routed.adapter_store, a, context);
+            return Adapter.Store.readControlled(&self.routed.adapter_store, a, context, keys);
         };
     }
 

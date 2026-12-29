@@ -545,7 +545,7 @@ test "SQL command producer native scoped rollback checks the routed connection b
         current: *Erased.Store,
         reads: usize = 0,
 
-        fn read(raw: *anyopaque, _: A, ctx: RequestContext) !Erased.ReadTxn {
+        fn read(raw: *anyopaque, _: A, ctx: RequestContext, _: []const []const u8) !Erased.ReadTxn {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), ctx.deadline_ns);
             self.reads += 1;

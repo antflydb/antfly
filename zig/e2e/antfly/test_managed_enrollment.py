@@ -1323,6 +1323,8 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
         before
         + b"SQL command busy stage=begin phase=idle pending=none principal=private\n"
         + b"managed SQL deferred action=prepare stage=admission err=SqlConnectionBusy ticket=private\n"
+        + b"pgwire enrollment unresolved phase=notification class=DeadlineExceeded principal=private\n"
+        + b"pgwire enrollment unresolved phase=other class=private\n"
         + b"managed SQL deferred action=other stage=unexpected err=private\n"
     )
     live = SimpleNamespace(poll=lambda: None)
@@ -1331,6 +1333,7 @@ def test_managed_checkpoint_diagnostics_preserve_scope_and_redact_values(tmp_pat
     result = _managed_checkpoint_diagnostics(cluster, {log: len(before)})
     assert "metadata-2" in result and "data-4" in result and "-9" in result
     assert "phase=idle pending=none" in result and "err=SqlConnectionBusy" in result
+    assert "phase=notification class=DeadlineExceeded" in result
     assert "private" not in result and "PreviousError" not in result
 
 

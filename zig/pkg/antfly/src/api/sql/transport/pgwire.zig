@@ -4268,7 +4268,9 @@ const Job = struct {
             var phase: EnrollmentPhase = .discovery;
             self.runNotificationConnect(&phase) catch |err| {
                 const failure = @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
-                if (!@import("builtin").is_test and failure == error.SqlMutationOutcomeUnknown and
+                // A startup deadline can expire before the first statement,
+                // including during receipt recovery on a new connection.
+                if (!@import("builtin").is_test and (failure == error.SqlMutationOutcomeUnknown or failure == error.DeadlineExceeded) and
                     enrollment_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
                     std.log.warn("pgwire enrollment unresolved phase={s} class={s}", .{ @tagName(phase), @errorName(err) });
                 return failure;
