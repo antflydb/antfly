@@ -1526,6 +1526,7 @@ const WirePeer = struct {
 };
 
 fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) !void {
+    errdefer std.debug.print("ranked owner pair reopen={} missing_projection={}\n", .{ reopen, missing_projection });
     const alloc = std.testing.allocator;
     var left_path = try TestDirectory.init("ranked-cohort-left");
     defer left_path.cleanup();
@@ -1967,6 +1968,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     // Both owners have changed since capture. Neither post-processing nor
     // a failed scoring stage may reopen storage to obtain candidate bodies.
     try Owner.verifyScoringWindow(&coordinator, alloc, shard, &mixed);
+    try std.testing.expectError(error.CatalogGenerationChanged, mixed.pins.reader(ids[1]));
     const held_stats = try retained.componentStats(alloc, 0);
     defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(alloc, held_stats);
     try std.testing.expectEqual(1, held_stats.len);
@@ -2278,6 +2280,13 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
             try std.testing.expectEqual(0, workspace.live);
         }
     }
+    // Scoring handed off and released the earlier routed readers. Hold a
+    // separate live remote reader across the policy change, and prove the
+    // same handle was valid before revocation.
+    var delivery = try Owner.acquire(&coordinator, alloc, shard, false);
+    defer delivery.deinit();
+    const remote = &(try delivery.reader(ids[1])).owner.remote;
+    try remote.validateCurrent();
     {
         var lease = try left.beginQueryReadLease();
         defer lease.release();
@@ -2297,7 +2306,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     }
     try std.testing.expectError(error.RowPolicyCatalogChanged, (try ranked.reader(ids[1])).componentStats(alloc, 0));
     try std.testing.expectError(error.RowPolicyCatalogChanged, (try ranked.reader(ids[1])).searchShard(alloc, &.{right_stats}));
-    try std.testing.expectError(error.RowPolicyCatalogChanged, (try mixed.pins.reader(ids[1])).owner.remote.validateCurrent());
+    try std.testing.expectError(error.RowPolicyCatalogChanged, remote.validateCurrent());
 }
 
 fn namedTextLists() !void {
