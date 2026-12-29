@@ -44587,13 +44587,11 @@ pub const DB = struct {
                 }
                 if (command.fence.role == .child_generation_dual)
                     try txn.delete(@import("relational/integrity/generation_admission.zig").dual_acknowledged_fence_key);
-                try topology.stageCancel(&txn, command.fence);
+                open_graph_after_commit = try topology.stageCancel(&txn, command.fence);
                 if (command.fence.role == .child_generation_dual) {
                     const encoded_fence = try command.fence.encode();
                     try txn.put(@import("relational/integrity/generation_admission.zig").dual_canceled_fence_key, &encoded_fence);
                 }
-                if (command.fence.role == .rewrite_source)
-                    open_graph_after_commit = try @import("graph_retirement_seal.zig").stageCancel(&txn, command.fence);
             },
             .abort_transition => {
                 if (command.fence.role == .merge_destination and try topology.current(&txn) != null) {
@@ -44622,9 +44620,7 @@ pub const DB = struct {
                         try txn.delete(handoff.prune_key);
                     }
                 }
-                try topology.stageAbortTransition(&txn, command.fence);
-                if (command.fence.role == .rewrite_source)
-                    open_graph_after_commit = try @import("graph_retirement_seal.zig").stageCancel(&txn, command.fence);
+                open_graph_after_commit = try topology.stageAbortTransition(&txn, command.fence);
             },
             .transfer => {
                 var manager = try self.core.initTxnManager();
@@ -44727,7 +44723,7 @@ pub const DB = struct {
                     try txn.delete(@import("relational/integrity/generation_admission.zig").dual_acknowledged_fence_key);
                     try txn.delete(@import("relational/integrity/generation_admission.zig").dual_canceled_fence_key);
                 }
-                try topology.stageCancel(&txn, command.fence);
+                _ = try topology.stageCancel(&txn, command.fence);
                 try @import("relational/integrity/generation_admission.zig").stageCanceledReceipt(&txn, command.fence, null, if (receipt_entry) |entry| entry.term else 0, if (receipt_entry) |entry| entry.index else 0);
             },
             .install_child_schema => unreachable, // Handled before generic topology transaction.
@@ -103245,7 +103241,7 @@ test "db portable restore reconciles producer changes after a fenced catalog wri
     {
         var txn = try db.core.store.beginWriteTxn();
         errdefer txn.abort();
-        try topology.stageCancel(&txn, fence);
+        try std.testing.expect(!try topology.stageCancel(&txn, fence));
         try txn.commit();
     }
     const result = try db.upsertEnrichments(&configs);
@@ -131248,7 +131244,7 @@ fn expectRejectedCatalogRemoval(db: *DB, name: []const u8) !void {
     {
         var txn = try db.core.store.beginWriteTxn();
         errdefer txn.abort();
-        try topology.stageCancel(&txn, fence);
+        try std.testing.expect(!try topology.stageCancel(&txn, fence));
         try txn.commit();
     }
 }
@@ -205143,7 +205139,7 @@ test "capi resolver topology busy leaves pending replacement and resolver config
     {
         var txn = try db.core.store.beginWriteTxn();
         errdefer txn.abort();
-        try topology.stageCancel(&txn, fence);
+        try std.testing.expect(!try topology.stageCancel(&txn, fence));
         try txn.commit();
     }
     _ = try db.upsertResolverWithResultOptions(resolver, .{ .drain_backfill = false });
@@ -210401,6 +210397,11 @@ test "storage.db snapshot admission orders document retirement and preserves the
 }
 
 test "storage.db snapshot admission orders document truncate cancellation and durable handoff seals" {
+    try testTimelineTruncateRollback(.cancel);
+    try testTimelineTruncateRollback(.abort_transition);
+}
+
+fn testTimelineTruncateRollback(action: @FieldType(@import("relational/integrity/topology_contract.zig").Command, "action")) !void {
     const a = std.testing.allocator;
     const handoff = @import("empty_generation_handoff.zig");
     const contract = @import("relational/integrity/topology_contract.zig");
@@ -210440,7 +210441,7 @@ test "storage.db snapshot admission orders document truncate cancellation and du
         try db.applyOrderedTimelineTopology(begin, .{ .term = 1, .index = 2 }, lineage, true);
         try std.testing.expect(!db.core.index_manager.graphRetirementAdmissionOpen());
         const canceled: OrderedApplyReceipt = .{ .term = 1, .index = 3 };
-        try db.applyOrderedTimelineTopology(.{ .relational_topology = .{ .fence = fence, .action = .cancel } }, canceled, lineage, true);
+        try db.applyOrderedTimelineTopology(.{ .relational_topology = .{ .fence = fence, .action = action } }, canceled, lineage, true);
         try std.testing.expectError(error.IntegrityTopologyCompleted, db.applyOrderedTimelineTopology(begin, .{ .term = 1, .index = 4 }, lineage, true));
         try std.testing.expect((try db.relationalTopologyStatus()).fence == null);
         try std.testing.expect(db.core.index_manager.graphRetirementAdmissionOpen());
@@ -210475,7 +210476,7 @@ test "storage.db snapshot admission orders document truncate cancellation and du
     var db = try DB.open(a, directory.path(), options);
     defer db.close();
     const late: OrderedApplyReceipt = .{ .term = 2, .index = 8 };
-    try std.testing.expectError(error.GenerationHandoffSealed, db.applyOrderedTimelineTopology(.{ .relational_topology = .{ .fence = recovered.fence, .action = .cancel } }, late, lineage, true));
+    try std.testing.expectError(error.GenerationHandoffSealed, db.applyOrderedTimelineTopology(.{ .relational_topology = .{ .fence = recovered.fence, .action = action } }, late, lineage, true));
     var refused = recovered.progress;
     refused.position = late;
     try std.testing.expectEqualDeep(refused, (try db.probeMountedTimeline(lineage, recovered.bounds)).?.progress);
