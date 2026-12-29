@@ -9209,6 +9209,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "time series pinned numeric ",
             "dense query bundle ",
             "db ordered timeline merge ",
+            "ordered artifact inventory authored ",
             "db ordered timeline grouped ",
             "db ordered timeline rejects legacy publication ",
             "db ordered timeline DAG ",

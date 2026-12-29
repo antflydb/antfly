@@ -187708,7 +187708,7 @@ test "db ordered timeline merge retains authenticated external siblings across s
             }, .{ .term = 1, .index = index }, .{ .lineage = F.clock.lineage, .physical = index * 10 }, false);
         }
 
-        fn verify(owner: *DB, fixture: F, index: u64, expected: []const TimelineVector) ![32]u8 {
+        fn verify(owner: *DB, fixture: F, index: u64, expected: []const TimelineVector, outputs: []const u64) ![32]u8 {
             const publication = @import("artifact_publication.zig");
             const acceptance = @import("artifact_authored_acceptance.zig");
             const namespace = @import("online_source_contract.zig").namespaceBytes(F.namespace);
@@ -187720,10 +187720,11 @@ test "db ordered timeline merge retains authenticated external siblings across s
                 defer txn.abort();
                 const current = try publication.capturePrimarySource(alloc, &txn, namespace, "doc");
                 try std.testing.expectEqual(index, current.input_position.?.raft.index);
-                for (expected) |sidecar| {
+                for (expected, outputs) |sidecar, output| {
                     const found = try acceptance.lookup(&txn, owner.root_incarnation, "doc", sidecar.key);
                     try std.testing.expectEqual(acceptance.Lookup.Status.accepted, found.status);
                     try std.testing.expect(found.accepted.?.matchesSource(current));
+                    try std.testing.expectEqual(output, found.accepted.?.output_position.raft.index);
                     try std.testing.expectEqualDeep(TimelineVectorRead.digest(sidecar.value), found.accepted.?.output_digest);
                 }
             }
@@ -187769,14 +187770,14 @@ test "db ordered timeline merge retains authenticated external siblings across s
         catalog.binding.effect_protocol = @import("artifact_inventory.zig").model_rotation_protocol;
         try db.applyOrderedTimelineMutation(.{ .artifact_catalog = catalog }, .{ .term = 1, .index = 2 }, .{ .lineage = F.clock.lineage, .physical = 20 }, false);
         try Case.write(&db, 3, "{\"title\":\"first\",\"_embeddings\":{\"dense\":[1,2],\"terms\":{\"indices\":[7],\"values\":[3]}}}");
-        _ = try Case.verify(&db, f, 3, &vectors);
+        _ = try Case.verify(&db, f, 3, &vectors, &.{ 3, 3 });
         // The source changes, but both externally supplied outputs survive.
         try Case.write(&db, 4, "{\"title\":\"second\"}");
-        _ = try Case.verify(&db, f, 4, &vectors);
+        _ = try Case.verify(&db, f, 4, &vectors, &.{ 3, 3 });
         // The stripped source is identical. Only the dense output changes.
         try Case.write(&db, 5, "{\"title\":\"second\",\"_embeddings\":{\"dense\":[4,5]}}");
         vectors[0].value = try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(scratch, &.{ 4, 5 });
-        break :blk try Case.verify(&db, f, 5, &vectors);
+        break :blk try Case.verify(&db, f, 5, &vectors, &.{ 5, 3 });
     };
     {
         defer index_manager_mod.test_inject_index_open_error = null;
@@ -187790,28 +187791,33 @@ test "db ordered timeline merge retains authenticated external siblings across s
             if (cold.core.index_manager.loadFailure(name) != null)
                 try std.testing.expectEqual(1, (try cold.retryQuarantinedIndexLoad(name, true)).recovered);
         }
-        const next = try Case.verify(&cold, f, 6, &vectors);
+        const next = try Case.verify(&cold, f, 6, &vectors, &.{ 5, 3 });
         try std.testing.expect(!std.meta.eql(sealed, next));
         sealed = next;
     }
+    {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        try std.testing.expectEqualDeep(sealed, try Case.verify(&db, f, 6, &vectors, &.{ 5, 3 }));
+        // Explicit null retires one sibling. An omitted value must never revive it.
+        try Case.write(&db, 7, "{\"title\":\"third\",\"_embeddings\":{\"terms\":null}}");
+        try Case.write(&db, 8, "{\"title\":\"last\"}");
+        _ = try Case.verify(&db, f, 8, vectors[0..1], &.{5});
+        // Even an unchanged primary may acquire a new timestamp and input revision.
+        try Case.write(&db, 9, "{\"title\":\"last\"}");
+        _ = try Case.verify(&db, f, 9, vectors[0..1], &.{5});
+
+        // An output-only edit leaves the primary document and its version
+        // untouched. Export must still prove the new output and its binding.
+        try Case.write(&db, 10, "{\"_embeddings\":{\"dense\":[7,9]}}");
+        vectors[0].value = try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(scratch, &.{ 7, 9 });
+        sealed = try Case.verify(&db, f, 9, vectors[0..1], &.{10});
+    }
     var db = try DB.open(a, dir.path(), F.options);
     defer db.close();
-    try std.testing.expectEqualDeep(sealed, try Case.verify(&db, f, 6, &vectors));
-    // Explicit null retires one sibling. An omitted value must never revive it.
-    try Case.write(&db, 7, "{\"title\":\"third\",\"_embeddings\":{\"terms\":null}}");
-    try Case.write(&db, 8, "{\"title\":\"last\"}");
-    _ = try Case.verify(&db, f, 8, vectors[0..1]);
-    // Even an unchanged primary may acquire a new timestamp and input revision.
-    try Case.write(&db, 9, "{\"title\":\"last\"}");
-    _ = try Case.verify(&db, f, 9, vectors[0..1]);
-
-    // An output-only edit leaves the primary document and its version
-    // untouched. Export must still prove the new output and its binding.
-    try Case.write(&db, 10, "{\"_embeddings\":{\"dense\":[7,9]}}");
-    vectors[0].value = try enrichment_artifact_codec.encodeAuthoredDenseEmbeddingAlloc(scratch, &.{ 7, 9 });
-    _ = try Case.verify(&db, f, 9, vectors[0..1]);
+    try std.testing.expectEqualDeep(sealed, try Case.verify(&db, f, 9, vectors[0..1], &.{10}));
     try Case.write(&db, 11, "{\"title\":\"retained\"}");
-    _ = try Case.verify(&db, f, 11, vectors[0..1]);
+    _ = try Case.verify(&db, f, 11, vectors[0..1], &.{10});
 
     // A surviving authored flag cannot replace missing acceptance.
     const acceptance = @import("artifact_authored_acceptance.zig");

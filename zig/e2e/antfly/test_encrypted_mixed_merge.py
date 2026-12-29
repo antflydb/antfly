@@ -749,9 +749,10 @@ def _merge_and_rejoin(
     markers = backups._retained_row_markers(dict(enumerate([*profiles, new])))
 
     retired_terms = set()
+    term_seeds = {new: 41}
 
     def term_ids(key):
-        base = 100 * (41 if key == new else profiles[key])
+        base = 100 * term_seeds.get(key, profiles[key])
         return [base + j for j in (1, 4, 9, 16)]
 
     def profile_doc(key):
@@ -855,6 +856,8 @@ def _merge_and_rejoin(
     )
     for key in profiles:
         profile = profile_doc(key)
+        if sparse and key == old:
+            profile["body"] = "before primary edit"
         backups._seed_cluster_docs_when_writable(
             cluster, session, table, {key: profile}
         )
@@ -870,6 +873,42 @@ def _merge_and_rejoin(
             previous=previous,
         )
     rankings(table, all_voters, before)
+    if sparse:
+        # Split the donor's three physical versions. Its original dense
+        # output survives a primary-only edit and a subsequent sparse-only
+        # edit. Neither inherited slot may be regenerated during transfer.
+        previous = expected
+        expected = {
+            **previous,
+            old: {"body": _leann_doc("profiles", profiles[old])["body"]},
+        }
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, table, {old: expected[old]}, sync_level="full_index"
+        )
+        floor = backups._restored_split_statement(
+            session,
+            endpoint,
+            table,
+            original[1],
+            expected,
+            floor=floor,
+            previous=previous,
+        )
+        rankings(table, all_voters, before)
+        retired_terms.update(term_ids(old))
+        term_seeds[old] = 53
+        replacement = profile_doc(old)["_embeddings"]["terms"]
+        backups._seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {old: {"_embeddings": {"terms": replacement}}},
+            sync_level="full_index",
+        )
+        floor = backups._restored_split_statement(
+            session, endpoint, table, original[1], expected, floor=floor
+        )
+        rankings(table, all_voters, before)
     # Carry a paginated read's actual token across the physical cover change.
     page, issue = hourly_read_response(
         session,

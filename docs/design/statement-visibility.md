@@ -2060,9 +2060,19 @@ An edit to a source row can retain an external vector. Validate the
 existing receipt, source version, catalog and output bytes on the writing
 owner, including when the local reader is quarantined. Revalidate the
 receipt and output revision at commit before binding it to the actual
-source postimage. An explicit replacement or deletion wins. The header
-alone never confers authorship. A generated vector still requires the
-producer proof for its exact input.
+source postimage. Conversely a vector-only write retains the pinned
+input position and checks it again inside the output transaction. A
+change of input aborts the edit even if the document bytes are identical.
+Require the explicit writer's bytes to equal the final output. A later
+replacement or deletion wins.
+
+Keep both physical positions independent. ANA2 receipts still describe
+an input and output written together. For a partial edit, ANA3 binds the
+document key and input position together and keeps the output position
+in the retirement slot. Both use the same bounded record and compare
+against the current pinned revision keys. The unchanged stream gets no
+synthetic revision or replay work. A header alone never confers authorship.
+A generated vector still requires the producer proof for its exact input.
 
 Each row carries the exact authored vector bytes and, for a generated
 base vector, a producer proof bound to that source revision, definition,

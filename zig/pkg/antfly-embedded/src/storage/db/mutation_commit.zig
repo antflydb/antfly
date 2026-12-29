@@ -2661,7 +2661,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     opts.restore_staging != null or effective_req.restore_staging_scope != null or
                     effective_req.merge_replication != null or effective_req.split_replication != null or
                     effective_req.merge_page != null or effective_req.merge_artifacts.len != 0 or
-                    std.mem.indexOfScalar(bool, overwritten_flags, true) == null) break :retained &.{};
+                    (write_buffers.explicit_embedding_artifact_writes.items.len == 0 and
+                        std.mem.indexOfScalar(bool, overwritten_flags, true) == null)) break :retained &.{};
                 const names = try S.ownerField(self, "core").*.index_manager.externalVectorNames(commit_alloc);
                 if (names.len == 0 or try @import("artifact_publication.zig").authority(try batchProbe(&batch_probe, self)) == null)
                     break :retained &.{};
@@ -4422,6 +4423,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 external_names,
                 effective_req.writes,
                 overwritten_flags,
+                write_buffers.explicit_embedding_artifact_writes.items,
                 write_buffers.store_writes.items,
                 write_buffers.delete_keys.items,
             );
