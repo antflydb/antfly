@@ -16267,8 +16267,8 @@ llama.cpp 0.55, 1.1 and 2.3 GB with a 10.4 GB RSS (it maps its GGUF).
 
 #### Short requests: projection slots kept on the provider
 
-A traced 152-token request (`ANTFLY_GLIDE_TRACE=1`,
-`ANTFLY_METAL_TRACE_TEARDOWN=1`) spent about 10 ms recording, 120 ms
+A traced 152-token request (trace marks around the planned forward and
+the Metal backend teardown, measured on a diagnostic build and not kept) spent about 10 ms recording, 120 ms
 waiting on one carried frame, and 17.5 ms in backend teardown, 17.4 ms of
 it freeing 248 dynamic linear slots: one per projection, prepared on each
 request from the checkpoint's mapped BF16 weights and released at its end
@@ -16281,8 +16281,8 @@ calls `MetalCompute.keepMappedModelSlotsOnProvider`, so the Decider's and
 GLiDE's slots over mapped weights are keyed on the provider
 (`projector_linear_slots`) and the next request reuses them: 0 dynamic slots
 at teardown, peak footprint unchanged (713 against 718 MB, the slots read
-the mapping). `ANTFLY_METAL_DISABLE_PROVIDER_MAPPED_SLOTS=1` restores
-request slots. Same wolfspider session, alternated, median ms, every row
+the mapping). The request-slots column is the same build with the
+preference off (measurement build only). Same wolfspider session, alternated, median ms, every row
 plan:
 
 | Tokens | Plan | Request slots | llama.cpp |
@@ -16326,6 +16326,14 @@ CUTLASS F16 products (10%), the chunked delta recurrence (5.1%), the
 prefix convolution (3.7%, 22 ms a layer, about 150 GB/s) and head RMS-SiLU
 (2.0%, 12 ms a layer). Getting ahead of PyTorch at 131,072 rests on the
 attention kernel: a 3% faster attention layer covers the gap.
+
+The tile-move branch's flash changes (`219061fb2f`: ldmatrix key operands,
+CTAs grouped by KV head, no mask on interior tiles, no rescale by exactly
+one; output bits unchanged) measured in one session, interleaved: flash
+41,978 and 42,198 ms, PyTorch's graph 42,358 and 42,128 ms, the previous
+kernel 43,547 ms (its second sample, 84 s, was disturbed and is dropped).
+Level with PyTorch (0.4% ahead on the means, inside the spread), with
+28,325 against 32,008 MiB.
 
 ### GLiDE qualification
 
