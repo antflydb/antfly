@@ -83,12 +83,25 @@ pub fn extract(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anye
     }
 }
 
+/// The server reads a request without `schema_version` for a boundary model as
+/// version 2 (`nativeUpgradeRequestJsonIfNeeded`); so does this command.
+fn versioned(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidExtractionRequest;
+    if (parsed.value.object.get("schema_version") != null) return allocator.dupe(u8, bytes);
+    try parsed.value.object.put(parsed.arena.allocator(), "schema_version", .{ .integer = 2 });
+    return std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
+}
+
 fn extractRequest(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, common: direct.Common, path: []const u8, unqualified: bool) !void {
     if (common.positional_count != 0) {
         std.debug.print("gliner extract --request takes no positional arguments\n", .{});
         return error.InvalidArguments;
     }
-    const bytes = try c_file.readFileMax(allocator, path, 64 * 1024 * 1024);
+    const file_bytes = try c_file.readFileMax(allocator, path, 64 * 1024 * 1024);
+    defer allocator.free(file_bytes);
+    const bytes = try versioned(allocator, file_bytes);
     defer allocator.free(bytes);
     const model = try direct.Model.open(allocator, io, dir, common.backend);
     defer model.deinit();
@@ -99,7 +112,7 @@ fn extractRequest(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, com
     const backend = model.session.backend();
     // The model manager prepares the resident Metal state before it publishes
     // a boundary model; requests then run under the resident policy.
-    if (backend == .metal) try session_factory.prepareGlinerBoundaryResident(model.session, null);
+    if (backend == .metal) try session_factory.prepareGlinerBoundaryResident(model.session, .{ .native_call_policy = .in_process, .io = io });
 
     var validators = regex.Context.init(allocator, .{});
     defer validators.deinit();
@@ -118,17 +131,21 @@ fn extractRequest(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, com
     options.plan_cache = try session_factory.getGlinerBoundaryPlanCache(model.session);
     if (backend == .metal and session_factory.isGlinerBoundaryResidentReady(model.session))
         options.metal_execution_policy = .optimized_v2;
-    var managed = try session_factory.getManagedComputeBackend(model.session, allocator, null, null);
-    defer managed.deinit();
+    // The server's managed backend arms process isolation; this process runs
+    // the calls in process, as the other dev commands do.
+    var cb = try session_factory.getComputeBackend(model.session, allocator);
+    defer cb.deinit();
+    cb.execution_control = .{ .native_call_policy = .in_process, .io = io };
+    options.control = cb.execution_control;
     std.debug.print("gliner: backend={s} load_ms={d:.1} items={d} policy={s}\n", .{ @tagName(backend), @as(f64, @floatFromInt(model.load_ns)) / std.time.ns_per_ms, request.items.len, @tagName(options.metal_execution_policy) });
     var stdout_buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
     for (0..common.repeat) |pass| {
         const started = std.Io.Clock.awake.now(io);
         const json = (if (unqualified)
-            boundary_executor.execute(&managed.backend, allocator, &config, model.tokenizer(), &request, options)
+            boundary_executor.execute(&cb, allocator, &config, model.tokenizer(), &request, options)
         else
-            boundary_executor.executeQualified(&managed.backend, allocator, &config, model.tokenizer(), &request, options)) catch |err| {
+            boundary_executor.executeQualified(&cb, allocator, &config, model.tokenizer(), &request, options)) catch |err| {
             std.debug.print("gliner: pass={d} failed: {s} (stage {s})\n", .{ pass, @errorName(err), failure.stage });
             return err;
         };
