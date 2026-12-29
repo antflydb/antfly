@@ -117,7 +117,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const decodeDurableReplicationOutbox = D.decodeDurableReplicationOutbox;
         const durableReplicationOutboxKeyAlloc = D.durableReplicationOutboxKeyAlloc;
         const durableReplicationOutboxKindFromKey = D.durableReplicationOutboxKindFromKey;
-        const encodeDurableReplicationOutboxAlloc = D.encodeDurableReplicationOutboxAlloc;
         const enforceReplicationWriteGateOptional = D.enforceReplicationWriteGateOptional;
         const graph_merge_import_recovery_key = D.graph_merge_import_recovery_key;
         const orderedApplyDisposition = D.orderedApplyDisposition;
@@ -129,8 +128,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const replicationMirrorSyncEnabled = D.replicationMirrorSyncEnabled;
         const replication_applied_lsn_value_len = D.replication_applied_lsn_value_len;
         const replication_batch_outbox_key = D.replication_batch_outbox_key;
-        const replication_outbox_checksum_len = D.replication_outbox_checksum_len;
-        const replication_outbox_header_len = D.replication_outbox_header_len;
         const replication_replay_outbox_key = D.replication_replay_outbox_key;
         const replication_schema_outbox_key = D.replication_schema_outbox_key;
         const saveAppliedSequencesBatchLockedContext = D.saveAppliedSequencesBatchLockedContext;
@@ -3996,7 +3993,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (S.ownerField(self, "local_execution").*.replication_async_batch_mirror) |mirror| if (scoped_replication or replicationMirrorRequiresDurableOutbox(mirror)) {
                     const payload = preencoded_replication_batch_payload orelse return error.ReplicationPublisherUnavailable;
                     const from_lsn = mirror.publisher.nextLsn();
-                    const outbox = try encodeDurableReplicationOutboxAlloc(S.ownerField(self, "alloc").*, from_lsn, payload);
+                    const pending = try mirror.pending(S.ownerField(self, "alloc").*, from_lsn, payload);
+                    const outbox = pending.value;
                     write_buffers.owned_store_values.append(S.ownerField(self, "alloc").*, outbox) catch |err| {
                         S.ownerField(self, "alloc").*.free(outbox);
                         return err;
@@ -4006,19 +4004,20 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         if (scoped_replication) .restore_batch else .batch,
                         from_lsn,
                         S.ownerField(self, "core").*.root_generation,
-                        outbox[replication_outbox_header_len .. outbox.len - replication_outbox_checksum_len],
+                        pending.payload,
                     );
                     var outbox_key_owned = true;
                     errdefer if (outbox_key_owned) S.ownerField(self, "alloc").*.free(outbox_key);
                     try write_buffers.owned_store_keys.append(S.ownerField(self, "alloc").*, outbox_key);
                     outbox_key_owned = false;
                     try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = outbox_key, .value = outbox });
-                    durable_replication_batch_payload = outbox[replication_outbox_header_len .. outbox.len - replication_outbox_checksum_len];
+                    durable_replication_batch_payload = pending.payload;
                     durable_replication_batch_outbox_key = outbox_key;
                 };
                 if (append_derived_replay and !scoped_replication) if (S.ownerField(self, "local_execution").*.replication_async_effect_mirror) |mirror| if (replicationMirrorRequiresDurableOutbox(mirror)) {
                     const from_lsn = mirror.publisher.nextLsn();
-                    const outbox = try encodeDurableReplicationOutboxAlloc(S.ownerField(self, "alloc").*, from_lsn, replay_payload);
+                    const pending = try mirror.pending(S.ownerField(self, "alloc").*, from_lsn, replay_payload);
+                    const outbox = pending.value;
                     write_buffers.owned_store_values.append(S.ownerField(self, "alloc").*, outbox) catch |err| {
                         S.ownerField(self, "alloc").*.free(outbox);
                         return err;
@@ -4028,14 +4027,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .replay,
                         from_lsn,
                         S.ownerField(self, "core").*.root_generation,
-                        outbox[replication_outbox_header_len .. outbox.len - replication_outbox_checksum_len],
+                        pending.payload,
                     );
                     var outbox_key_owned = true;
                     errdefer if (outbox_key_owned) S.ownerField(self, "alloc").*.free(outbox_key);
                     try write_buffers.owned_store_keys.append(S.ownerField(self, "alloc").*, outbox_key);
                     outbox_key_owned = false;
                     try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = outbox_key, .value = outbox });
-                    durable_replication_replay_payload = outbox[replication_outbox_header_len .. outbox.len - replication_outbox_checksum_len];
+                    durable_replication_replay_payload = pending.payload;
                     durable_replication_replay_outbox_key = outbox_key;
                 };
             }
@@ -5625,6 +5624,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (!opts.bypass_replication_write_gate) {
                 var replication_ctx = self.batchContext();
                 deferred_replication_gates = ReplicationDeferredCommitGates.begin(replicationTransitionMutexFromContext(&replication_ctx));
+                // Publish an append failure before releasing apply ownership.
+                // No later mutation may overtake this durable afterimage. Once
+                // both appends succeed, a slow acknowledgement alone does not
+                // hold subsequent writers behind the remote wait.
+                errdefer if (schedule_replication_recovery_on_exit)
+                    S.ownerField(self, "async_context").*.primary_replication_append_pending.store(true, .release);
                 if (transaction_replication_batch_payload) |payload| {
                     deferred_replication_gates.append(try appendReplicationEncodedBatchMutationCommitLockedContext(&replication_ctx, payload));
                 } else if (durable_replication_batch_payload) |payload| {

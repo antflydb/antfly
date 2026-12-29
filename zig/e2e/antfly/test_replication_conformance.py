@@ -20,7 +20,10 @@ Table-scoped HA rejects online index DDL, and a promoted standby without a
 replacement can recover existing receipts but cannot accept fresh mutations.
 """
 
+import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -268,14 +271,17 @@ def _committed(response):
     return response.json()
 
 
+def _assert_payload_conflict(response):
+    assert response.status_code == 409, response.text
+    assert response.text == "Idempotency-Key was already used for a different batch"
+
+
 def _assert_replay(backend, key, receipt, expected):
     before = backend.lookup("source")
     assert before[0] == expected
     assert _committed(backend.batch(_increment(), key=key)) == receipt
     assert backend.lookup("source") == before
-    collision = backend.batch(_increment(8), key=key)
-    assert collision.status_code == 409, collision.text
-    assert collision.text == "Idempotency-Key was already used for a different batch"
+    _assert_payload_conflict(backend.batch(_increment(8), key=key))
     assert backend.lookup("source") == before
 
 
@@ -289,10 +295,84 @@ def test_identified_increment_survives_lost_reply_and_restart(replication_backen
     # Same transform, distinct key. Only the harness observes its response.
     # The first client retry occurs after a cold restart or safe promotion.
     lost = _committed(backend.batch(_increment(), key="lost", lose_reply=True))
-    assert backend.lookup("source")[0] == {"counter": 2}
+    before_restart = backend.lookup("source")
+    assert before_restart[0] == {"counter": 2}
     backend.restart()
+    assert backend.lookup("source") == before_restart
     _assert_replay(backend, "lost", lost, {"counter": 2})
     _assert_replay(backend, "acknowledged", first, {"counter": 2})
+
+
+class _ConcurrentBatch:
+    """Keep both HTTP requests in flight before either body can complete."""
+
+    def __init__(self, payload, barrier):
+        self.body = json.dumps(payload).encode()
+        self.barrier = barrier
+
+    def __len__(self):
+        # Preserve normal Content-Length framing despite streaming the body.
+        return len(self.body)
+
+    def __iter__(self):
+        yield self.body[:-1]
+        self.barrier.wait(timeout=15)
+        yield self.body[-1:]
+
+
+def _race_increments(backend, key, other_amount):
+    peer = backend.api_url
+    if backend.name in ("raft", "quepaxa"):
+        peer = backend.owner.data_api_urls[2]
+        assert peer != backend.api_url
+        assert _public_group(backend.session, peer, backend.table) == backend.group
+    barrier = threading.Barrier(2)
+
+    def submit(url, amount):
+        with requests.Session() as client:
+            client.headers.update(backend.session.headers)
+            client.auth = backend.session.auth
+            client.cookies.update(backend.session.cookies)
+            return client.post(
+                f"{url}/tables/{backend.table}/batch",
+                headers={
+                    "Idempotency-Key": f"{backend.group}:{key}",
+                    "Content-Type": "application/json",
+                },
+                data=_ConcurrentBatch(_increment(amount), barrier),
+                allow_redirects=False,
+                timeout=30,
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(submit, backend.api_url, 1)
+        second = pool.submit(submit, peer, other_amount)
+        return first.result(), second.result()
+
+
+@all_backends
+def test_concurrent_identified_increment_survives_recovery(replication_backend):
+    backend = replication_backend
+    backend.seed({"source": {"counter": 0}})
+    _, seed_version = backend.lookup("source")
+    key = "concurrent-increment"
+    first, duplicate = _race_increments(backend, key, 1)
+    receipt = _committed(first)
+    assert _committed(duplicate) == receipt
+    committed = backend.lookup("source")
+    assert committed[0] == {"counter": 1}
+    assert committed[1] != seed_version
+
+    replay, collision = _race_increments(backend, key, 8)
+    assert _committed(replay) == receipt
+    _assert_payload_conflict(collision)
+    assert backend.lookup("source") == committed
+
+    # Compare the exact row and version before any recovery request can
+    # reconstruct a receipt or accidentally apply another increment.
+    backend.restart()
+    assert backend.lookup("source") == committed
+    _assert_replay(backend, key, receipt, committed[0])
 
 
 @all_backends

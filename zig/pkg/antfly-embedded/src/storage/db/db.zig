@@ -51,7 +51,6 @@ const MutationDependencies = struct {
     pub const document_extraction_range_target_text_bytes = DBModule.document_extraction_range_target_text_bytes;
     pub const durableReplicationOutboxKeyAlloc = DBModule.durableReplicationOutboxKeyAlloc;
     pub const durableReplicationOutboxKindFromKey = DBModule.durableReplicationOutboxKindFromKey;
-    pub const encodeDurableReplicationOutboxAlloc = DBModule.encodeDurableReplicationOutboxAlloc;
     pub const enforceReplicationWriteGateOptional = DBModule.enforceReplicationWriteGateOptional;
     pub const freeChunkEmbeddingSources = DBModule.freeChunkEmbeddingSources;
     pub const freeDocumentArtifactChildRanges = DBModule.freeDocumentArtifactChildRanges;
@@ -74,8 +73,6 @@ const MutationDependencies = struct {
     pub const replicationMirrorSyncEnabled = DBModule.replicationMirrorSyncEnabled;
     pub const replication_applied_lsn_value_len = DBModule.replication_applied_lsn_value_len;
     pub const replication_batch_outbox_key = DBModule.replication_batch_outbox_key;
-    pub const replication_outbox_checksum_len = DBModule.replication_outbox_checksum_len;
-    pub const replication_outbox_header_len = DBModule.replication_outbox_header_len;
     pub const replication_replay_outbox_key = DBModule.replication_replay_outbox_key;
     pub const replication_schema_outbox_key = DBModule.replication_schema_outbox_key;
     pub const saveAppliedSequencesBatchLockedContext = DBModule.saveAppliedSequencesBatchLockedContext;
@@ -586,8 +583,6 @@ const replication_batch_outbox_key = durable_outbox.replication_batch_outbox_key
 const replication_replay_outbox_key = durable_outbox.replication_replay_outbox_key;
 const replication_schema_outbox_key = durable_outbox.replication_schema_outbox_key;
 const replication_outbox_v2_prefix = durable_outbox.replication_outbox_v2_prefix;
-const replication_outbox_header_len = durable_outbox.replication_outbox_header_len;
-const replication_outbox_checksum_len = durable_outbox.replication_outbox_checksum_len;
 
 const DurableReplicationOutbox = execution_resources.DurableReplicationOutbox;
 
@@ -10658,7 +10653,7 @@ pub const DB = struct {
         if (replication_payload) |payload| {
             const mirror = self.local_execution.replication_async_batch_mirror orelse return error.ReplicationPublisherUnavailable;
             const from_lsn = mirror.publisher.nextLsn();
-            outbox_value = try encodeDurableReplicationOutboxAlloc(self.alloc, from_lsn, payload);
+            outbox_value = (try mirror.pending(self.alloc, from_lsn, payload)).value;
             outbox_key = try durableReplicationOutboxKeyAlloc(self.alloc, .restore_batch, from_lsn, self.core.root_generation, payload);
             try metadata_writes.append(self.alloc, .{ .key = outbox_key.?, .value = outbox_value.? });
             self.local_execution.durable_replication_outbox_maybe.store(true, .release);
@@ -11366,8 +11361,9 @@ pub const DB = struct {
             // This is a WAL search lower bound, not an LSN reservation.
             // Recovery matches the exact payload and owner identity under the
             // transition/log locks even if another publisher appended first.
-            const from_lsn = self.local_execution.replication_async_metadata_mirror.?.publisher.nextLsn();
-            const encoded = try encodeDurableReplicationOutboxAlloc(self.alloc, from_lsn, payload);
+            const mirror = self.local_execution.replication_async_metadata_mirror.?;
+            const from_lsn = mirror.publisher.nextLsn();
+            const encoded = (try mirror.pending(self.alloc, from_lsn, payload)).value;
             errdefer self.alloc.free(encoded);
             const key = try durableReplicationOutboxKeyAlloc(self.alloc, .row_policy, from_lsn, self.core.root_generation, payload);
             break :blk .{ .key = key, .value = encoded };
@@ -14529,12 +14525,24 @@ pub const DB = struct {
         return sequence;
     }
 
+    fn clientReceiptDurabilityError(err: anyerror) anyerror {
+        // Only for a verified committed receipt. A fresh mutation cannot
+        // claim local commit when its publisher is missing or incompatible.
+        return switch (err) {
+            error.ReplicationPublisherUnavailable, error.SyncPolicyUnsatisfied, error.WalNoLongerRetained => error.HASyncCommitWouldBlock,
+            else => err,
+        };
+    }
+
     /// A replay is still a write-gated operation. A promoted primary can
     /// acknowledge only the receipts actually present in its durable prefix.
     fn replayClientReceipt(self: *DB, client: types.ClientReceipt, opts: BatchExecutionOptions) !bool {
         var transition = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
         defer if (transition) |*lease| lease.release();
-        if (!opts.bypass_replication_write_gate) try self.enforceReplicationWriteGate();
+        if (!opts.bypass_replication_write_gate) {
+            try self.enforcePortableRuntimeGate();
+            try enforceReplicationWriteGateOptional(self.local_execution.replication_write_gate);
+        }
         const history = try apply_receipts.clientHistory(self.alloc, self.core.store, client);
         switch (types.mutation_admission.decide(client.digest, history, .{})) {
             .ordinary => return false,
@@ -14546,12 +14554,12 @@ pub const DB = struct {
         if (opts.ordered_apply_receipt == null and opts.replication_applied_lsn_marker == null) {
             // The persisted obligation survives a restart even if the new
             // role has a different policy. Absence of a publisher is not proof.
-            try self.ensureDurableReplicationStartupBarrier();
+            self.ensureDurableReplicationStartupBarrier() catch |err| return clientReceiptDurabilityError(err);
             // A failed synchronous publish can leave a committed local row.
             // Recover its durability obligation before reporting success.
             if (self.local_execution.replication_async_batch_mirror) |mirror| {
                 if (replicationMirrorSyncEnabled(mirror)) {
-                    try self.flushDurableReplicationOutboxes();
+                    self.flushDurableReplicationOutboxes() catch |err| return clientReceiptDurabilityError(err);
                     // The recovery hint is conservative and can remain set
                     // after the last page has been acknowledged.
                     var read = try self.core.store.beginReadTxn();
@@ -14559,6 +14567,10 @@ pub const DB = struct {
                     if (try durable_outbox_store.hasPendingTxn(&read)) return error.CommitDecisionUnknown;
                 }
             }
+            // An append fence must allow the drain above to run on owners
+            // without workers. Recheck role and fence before acknowledging.
+            if (!opts.bypass_replication_write_gate)
+                self.enforceReplicationWriteGate() catch |err| return clientReceiptDurabilityError(err);
             return true;
         }
         // A duplicate at a later log position consumes the position without
@@ -35541,7 +35553,7 @@ pub const DB = struct {
         else
             null;
         const durable_replication_schema_outbox = if (durable_replication_schema_payload) |payload|
-            try encodeDurableReplicationOutboxAlloc(self.alloc, durable_replication_schema_lsn.?, payload)
+            (try self.local_execution.replication_async_metadata_mirror.?.pending(self.alloc, durable_replication_schema_lsn.?, payload)).value
         else
             null;
         defer if (durable_replication_schema_outbox) |outbox| self.alloc.free(outbox);
@@ -35965,7 +35977,7 @@ pub const DB = struct {
         const replication_outbox = if (replication_payload) |payload| blk: {
             const mirror = self.local_execution.replication_async_batch_mirror orelse return error.ReplicationPublisherUnavailable;
             const from_lsn = mirror.publisher.nextLsn();
-            const encoded = try encodeDurableReplicationOutboxAlloc(self.alloc, from_lsn, payload);
+            const encoded = (try mirror.pending(self.alloc, from_lsn, payload)).value;
             const key = try durableReplicationOutboxKeyAlloc(self.alloc, .restore_batch, from_lsn, self.core.root_generation, payload);
             break :blk .{ .key = key, .value = encoded };
         } else null;
@@ -36309,7 +36321,7 @@ pub const DB = struct {
         else
             null;
         const durable_replication_schema_outbox = if (durable_replication_schema_payload) |payload|
-            try encodeDurableReplicationOutboxAlloc(self.alloc, durable_replication_schema_lsn.?, payload)
+            (try self.local_execution.replication_async_metadata_mirror.?.pending(self.alloc, durable_replication_schema_lsn.?, payload)).value
         else
             null;
         defer if (durable_replication_schema_outbox) |outbox| self.alloc.free(outbox);
@@ -58428,7 +58440,7 @@ pub const DB = struct {
     fn stageSchemaOwnerReplicationOutbox(self: *DB, txn: anytype, payload: []const u8) !void {
         const mirror = self.local_execution.replication_async_metadata_mirror orelse return error.ReplicationPublisherUnavailable;
         const from_lsn = mirror.publisher.nextLsn();
-        const encoded = try encodeDurableReplicationOutboxAlloc(self.alloc, from_lsn, payload);
+        const encoded = (try mirror.pending(self.alloc, from_lsn, payload)).value;
         defer self.alloc.free(encoded);
         const outbox_key = try durableReplicationOutboxKeyAlloc(self.alloc, .metadata_control, from_lsn, self.core.root_generation, payload);
         defer self.alloc.free(outbox_key);
@@ -58440,7 +58452,7 @@ pub const DB = struct {
         const bytes = payload orelse return;
         const mirror = self.local_execution.replication_async_batch_mirror orelse return error.ReplicationPublisherUnavailable;
         const from_lsn = mirror.publisher.nextLsn();
-        const encoded = try encodeDurableReplicationOutboxAlloc(self.alloc, from_lsn, bytes);
+        const encoded = (try mirror.pending(self.alloc, from_lsn, bytes)).value;
         defer self.alloc.free(encoded);
         const outbox_key = try durableReplicationOutboxKeyAlloc(self.alloc, .restore_batch, from_lsn, self.core.root_generation, bytes);
         defer self.alloc.free(outbox_key);
@@ -82334,7 +82346,7 @@ const PrimaryReplicationEffect = struct {
         const from_lsn = mirror.publisher.nextLsn();
         const key = try durableReplicationOutboxKeyAlloc(ctx.alloc, .primary_effect, from_lsn, ctx.root_generation, payload);
         errdefer ctx.alloc.free(key);
-        const value = try encodeDurableReplicationOutboxAlloc(ctx.alloc, from_lsn, payload);
+        const value = (try mirror.pending(ctx.alloc, from_lsn, payload)).value;
         return .{ .payload = payload, .key = key, .value = value };
     }
 
@@ -220082,6 +220094,7 @@ test "storage.hot_standby client receipt fences lost acknowledgements and surviv
     const ingress = @import("replication_ingress.zig");
     const Mirror = struct {
         published: ?[32]u8 = null,
+        recovered: usize = 0,
 
         fn next(_: *anyopaque) u64 {
             return 1;
@@ -220100,6 +220113,7 @@ test "storage.hot_standby client receipt fences lost acknowledgements and surviv
         fn recover(mirror: contract.AsyncEffectMirror, kind: outbox.Kind, pending: outbox.DurableReplicationOutbox, _: doc_identity.Namespace) !u64 {
             const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
             try t.expectEqual(outbox.Kind.batch, kind);
+            self.recovered += 1;
             try t.expectEqual(self.published.?, types.mutation_admission.fingerprintOf(pending.payload));
             return pending.from_lsn;
         }
@@ -220111,7 +220125,11 @@ test "storage.hot_standby client receipt fences lost acknowledgements and surviv
         fn bind(self: *@This()) contract.AsyncEffectMirror {
             return .{
                 .publisher = .{ .ptr = self, .vtable = &.{ .next_lsn = next, .identity = identity, .publish = publish, .recover = recover, .preflight = preflight, .complete = complete } },
-                .requirements = .{ .synchronous = true, .durable_outbox = true },
+                .requirements = .{
+                    .synchronous = true,
+                    .durable_outbox = true,
+                    .acknowledgement = .{ .level = .applied, .required = 1, .electorate = @splat(1) },
+                },
             };
         }
         fn deny(_: *const anyopaque) anyerror!void {
@@ -220130,12 +220148,31 @@ test "storage.hot_standby client receipt fences lost acknowledgements and surviv
     const receipt = try C.receipt(7, C.increment);
     const changed = try C.receipt(7, C.changed);
     const fresh = try C.receipt(8, C.increment);
+    {
+        var writer = try DB.open(a, primary_dir.path(), C.options);
+        defer writer.close();
+        try writer.batch(C.seed);
+        writer.local_execution.replication_async_batch_mirror = mirror.bind();
+        defer writer.local_execution.replication_async_batch_mirror = null;
+        try t.expectError(error.TestAcknowledgementFailed, writer.batchIdentified(C.increment, receipt, .none));
+        try t.expect(!writer.async_context.primary_replication_append_pending.load(.acquire));
+    }
+
+    // Losing a reply followed by a policy change must not acknowledge the
+    // local receipt on transport receipt alone. Exercise the background and
+    // foreground drains before making the original publisher available.
     var primary = try DB.open(a, primary_dir.path(), C.options);
     defer primary.close();
-    try primary.batch(C.seed);
-    primary.local_execution.replication_async_batch_mirror = mirror.bind();
+    const recovery_count = mirror.recovered;
+    try t.expectError(error.HASyncCommitWouldBlock, primary.batchIdentified(C.increment, receipt, .none));
+    var weaker = mirror.bind();
+    weaker.requirements.acknowledgement.?.level = .received;
+    primary.local_execution.replication_async_batch_mirror = weaker;
     defer primary.local_execution.replication_async_batch_mirror = null;
-    try t.expectError(error.TestAcknowledgementFailed, primary.batchIdentified(C.increment, receipt, .none));
+    try t.expectError(error.SyncPolicyUnsatisfied, primary.flushDurableReplicationOutboxes());
+    try t.expectError(error.HASyncCommitWouldBlock, primary.applyDocumentBatch(C.increment, null, receipt, true, .none));
+    try t.expectEqual(recovery_count, mirror.recovered);
+    primary.local_execution.replication_async_batch_mirror = mirror.bind();
     try C.expectCounter(&primary, 2, false);
     var page = try durable_outbox_store.readPending(a, primary.core.store);
     defer page.deinit(a);

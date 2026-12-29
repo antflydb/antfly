@@ -555,15 +555,9 @@ pub const Owner = struct {
     }
 
     pub fn prepareEnrichments(self: *Owner, table_name: []const u8, request_json: []const u8, deadline: ?u64, cancellation: @import("antfly_cancellation").CancellationToken) !Response {
-        const Callback = struct {
-            fn canceled(ptr: ?*anyopaque) callconv(.c) u8 {
-                const token: *const @import("antfly_cancellation").CancellationToken = @ptrCast(@alignCast(ptr.?));
-                return @intFromBool(token.isCancelled());
-            }
-        };
         var token = cancellation;
         var response = Response{};
-        try statusToError(abi.antfly_storage_owner_prepare_enrichments(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(request_json), .execution_deadline_ns = deadline orelse 0, .has_execution_deadline = @intFromBool(deadline != null), .cancellation_ctx = &token, .cancellation_fn = Callback.canceled }, &response.buffer));
+        try statusToError(abi.antfly_storage_owner_prepare_enrichments(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(request_json), .execution_deadline_ns = deadline orelse 0, .has_execution_deadline = @intFromBool(deadline != null), .cancellation_ctx = &token, .cancellation_fn = checkCancellation }, &response.buffer));
         return response;
     }
 
@@ -733,7 +727,12 @@ pub const Owner = struct {
         dispatch_ctx: ?*anyopaque,
         dispatch_fn: ?abi.DocumentChildRangeDispatchFn,
     ) !Response {
-        return self.applyDocumentBatch(table_name, request_json, dispatch_ctx, dispatch_fn, null, false);
+        return self.applyDocumentBatch(table_name, request_json, dispatch_ctx, dispatch_fn, null, false, .none);
+    }
+
+    fn checkCancellation(ptr: ?*anyopaque) callconv(.c) u8 {
+        const token: *const @import("antfly_cancellation").CancellationToken = @ptrCast(@alignCast(ptr.?));
+        return @intFromBool(token.isCancelled());
     }
 
     pub fn applyDocumentBatch(
@@ -744,7 +743,9 @@ pub const Owner = struct {
         dispatch_fn: ?abi.DocumentChildRangeDispatchFn,
         receipt: ?*const abi.StatementAtRaftEntryRequest.ClientReceipt,
         receipt_only: bool,
+        cancellation: @import("antfly_cancellation").CancellationToken,
     ) !Response {
+        var token = cancellation;
         var response: Response = .{};
         if ((dispatch_ctx == null) != (dispatch_fn == null)) return error.InvalidArgument;
         try statusToError(abi.antfly_storage_owner_batch_json(
@@ -756,6 +757,8 @@ pub const Owner = struct {
                 .document_child_range_dispatch_fn = dispatch_fn,
                 .client = receipt,
                 .receipt_only = @intFromBool(receipt_only),
+                .cancellation_ctx = if (token.ptr == null) null else &token,
+                .cancellation_fn = if (token.ptr == null) null else checkCancellation,
             },
             &response.buffer,
         ));

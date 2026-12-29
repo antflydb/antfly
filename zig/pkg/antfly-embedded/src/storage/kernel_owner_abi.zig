@@ -114,7 +114,7 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // exact probed progress or ordered command.
 // Version 169 binds local document receipts to the provider commit.
 // Publication uses the pinned replication contract and the storage outbox.
-pub const abi_version: u32 = 169;
+pub const abi_version: u32 = 170;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -2327,6 +2327,8 @@ pub const BatchJsonOperationRequest = extern struct {
     document_child_range_dispatch_ctx: ?*anyopaque = null,
     document_child_range_dispatch_fn: ?DocumentChildRangeDispatchFn = null,
     client: ?*const StatementAtRaftEntryRequest.ClientReceipt = null,
+    cancellation_ctx: ?*anyopaque = null,
+    cancellation_fn: ?CancellationCheckFn = null,
 };
 
 /// Synchronous ordinary-document transport. Payload bytes stay with the

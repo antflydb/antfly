@@ -63,6 +63,7 @@ pub const BorrowedCapture = struct {
 pub const CommitRequirements = struct {
     synchronous: bool = false,
     durable_outbox: bool = false,
+    acknowledgement: ?outbox.Acknowledgement = null,
     preflight: bool = false,
 };
 
@@ -79,6 +80,10 @@ pub const AsyncEffectMirror = struct {
         return self.publisher.ptr == other.publisher.ptr and self.publisher.vtable == other.publisher.vtable and
             self.mutation_barrier == other.mutation_barrier and self.transition_mutex == other.transition_mutex and
             std.meta.eql(self.requirements, other.requirements) and self.publisher.vtable.equal_capture(self, other);
+    }
+
+    pub fn pending(self: AsyncEffectMirror, alloc: std.mem.Allocator, from_lsn: u64, payload: []const u8) !outbox.Encoded {
+        return outbox.encodePending(alloc, from_lsn, payload, self.requirements.acknowledgement);
     }
 
     pub fn notePublished(self: AsyncEffectMirror, lsn: u64) void {

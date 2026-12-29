@@ -124,8 +124,14 @@ The assertions belong to the workload. Every backend must pass each row.
 | Contract | Observable result |
 | --- | --- |
 | Acknowledged increment and lost response | Two keys produce two increments. Replaying either key returns its original response without changing the document version. Changing its payload returns 409. |
+| Simultaneous retries | Two open HTTP requests race to apply one increment. Both report the original result. A conflicting retry fails, and the exact row version survives recovery. |
 | Constraint change | A committed key retains its result. A fresh key obeys the current schema and admission rules. |
 | Concurrent statement | A sorted page, projected fields, full aggregation and page aggregation all come from the same replacement. Every successful full-index replacement becomes visible. |
+
+The concurrent workload uses separate connections and, on distributed
+deployments, separate gateways. Each connection sends all but the last byte
+of its request before either body can finish. The assertion covers competing
+clients even when the database correctly serializes execution internally.
 
 For standalone recovery, reopen the local files. For hot standby, verify
 remote apply, restart the standby and promote it with a verified fence.

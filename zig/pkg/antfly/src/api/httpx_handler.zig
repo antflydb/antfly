@@ -1997,7 +1997,7 @@ pub const AntflyApiHandler = struct {
                 if (!std.mem.startsWith(u8, key, "issue:") and !std.mem.startsWith(u8, key, @import("windowed_batch_token.zig").prefix)) return null;
             }
         }
-        return rejectUnreplicatedMutation(ctx, mutation);
+        return try rejectUnreplicatedMutation(ctx, mutation);
     }
 
     fn rejectUnreplicatedMutation(ctx: *httpx.Context, mutation: hot_standby_mutation_inventory.Classification) !httpx.Response {
@@ -14250,14 +14250,19 @@ pub const AntflyApiHandler = struct {
         }
 
         const principal = batchPrincipal(identity) orelse "";
+        const instance = if (identity) |user| user.user_instance_id else null;
         var stamp: [17]u8 = undefined;
-        stamp[0] = @intFromBool(identity != null);
+        // Tags 0 and 1 retain anonymous and external credential keys.
+        // A local account keeps its instance through password changes, but
+        // a replacement account with the same name gets a new namespace.
+        stamp[0] = if (instance != null) 2 else if (identity != null) 1 else 0;
         std.mem.writeInt(u64, stamp[1..9], group, .little);
         std.mem.writeInt(u64, stamp[9..17], @intCast(principal.len), .little);
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("Antfly HTTP shard batch idempotency v1");
         hash.update(&stamp);
         hash.update(principal);
+        if (instance) |id_bytes| hash.update(&id_bytes);
         hash.update(key);
         const digest = hash.finalResult();
         const id = std.mem.readInt(u128, digest[0..16], .little);
@@ -14359,6 +14364,10 @@ pub const AntflyApiHandler = struct {
         const decoded_table_name = switch (selection) {
             .ordinary => |binding| binding.physical,
             .encrypted_batch => |batch| {
+                // This adapter cannot atomically store the client identity.
+                // Never execute a requested conditional operation unkeyed.
+                if (ctx.header("Idempotency-Key") != null)
+                    return jsonErrorResponse(ctx, 400, "encrypted batches do not support Idempotency-Key");
                 return self.batchEncryptedDocuments(ctx, batch.logical, batch.routing, &authenticated_identity, body_data);
             },
             .managed, .native, .native_drop => unreachable,
@@ -28174,6 +28183,58 @@ test "httpx source legacy inventory refuses missing and invalid authority in leg
             try std.testing.expectEqual(@as(u16, 401), response.status.code);
         }
     }
+}
+
+test "ordinary batch keys follow the authenticated account through password rotation and stop at deletion" {
+    const a = std.testing.allocator;
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var writer = try auth.manager.createUser("writer", "original", &.{});
+    defer writer.deinit(a);
+    var source = AuthStatusSource{};
+    var server = ApiHttpServer.init(a, .{ .auth_enabled = true, .user_manager = &auth.manager }, source.iface(), null, null);
+    defer server.deinit();
+    const basic = try encodeBasicAuthorization(a, "writer", "original");
+    defer a.free(basic);
+    var admitted = try server.authenticateRequest(.{ .authorization = basic });
+    defer admitted.deinit(a);
+    const key = "37:lost-reply";
+    const original = try AntflyApiHandler.parseBatchIdentity(key, admitted);
+
+    try auth.manager.updatePassword("writer", "rotated");
+    const rotated = try encodeBasicAuthorization(a, "writer", "rotated");
+    defer a.free(rotated);
+    var retry = try server.authenticateRequest(.{ .authorization = rotated });
+    defer retry.deinit(a);
+    try std.testing.expectEqualDeep(original, try AntflyApiHandler.parseBatchIdentity(key, retry));
+
+    try auth.manager.deleteUser("writer");
+    var replacement = try auth.manager.createUser("writer", "original", &.{});
+    defer replacement.deinit(a);
+    var fresh = try server.authenticateRequest(.{ .authorization = basic });
+    defer fresh.deinit(a);
+    try std.testing.expectEqualStrings(admitted.credential_principal, fresh.credential_principal);
+    try std.testing.expect(original.id != (try AntflyApiHandler.parseBatchIdentity(key, fresh)).id);
+}
+
+test "ordinary batch keys distinguish credentials even on the same local account" {
+    const key = "37:lost-reply";
+    var user: AuthenticatedIdentity = .{
+        .username = @constCast("writer"),
+        .credential_principal = @constCast("api-key:first"),
+        .user_instance_id = @as([16]u8, @splat(1)),
+    };
+    const first = try AntflyApiHandler.parseBatchIdentity(key, user);
+    user.credential_principal = @constCast("api-key:second");
+    try std.testing.expect(first.id != (try AntflyApiHandler.parseBatchIdentity(key, user)).id);
+    user.credential_principal = @constCast("basic:writer");
+    try std.testing.expect(first.id != (try AntflyApiHandler.parseBatchIdentity(key, user)).id);
+    user.credential_principal = @constCast("api-key:first");
+    user.user_instance_id = null;
+    try std.testing.expect(first.id != (try AntflyApiHandler.parseBatchIdentity(key, user)).id);
 }
 
 test "httpx changefeed enrollment checks the original password admission against live authority" {

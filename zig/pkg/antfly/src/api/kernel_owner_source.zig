@@ -16962,12 +16962,13 @@ pub const ProvisionedKernelOwnerSource = struct {
                 else => return err,
             };
         defer lease.deinit();
+        const cancellation = input_controls.cancellation orelse db_types.CancellationToken.none;
         if (identified) |id| {
             if (lease.entry.sql_persistence != null or descriptor != null) return error.IdentifiedBatchUnsupported;
-            try input_controls.cancellation.check();
+            try cancellation.check();
             // Look up the original decision before preflighting current
             // indexes. The actual write rechecks absence under its stripe.
-            if (lease.owner().applyDocumentBatch(table_name, request_json, null, null, &id.value, true)) |answer| {
+            if (lease.owner().applyDocumentBatch(table_name, request_json, null, null, &id.value, true, cancellation)) |answer| {
                 var outcome = answer;
                 defer outcome.deinit();
                 return {};
@@ -16995,7 +16996,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             }
         else
             null;
-        try input_controls.cancellation.check();
+        try cancellation.check();
         var response = try lease.owner().applyDocumentBatch(
             table_name,
             request_json,
@@ -17003,6 +17004,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (dispatch_context != null) dispatchDocumentChildRange else null,
             if (identified) |*id| &id.value else null,
             false,
+            cancellation,
         );
         defer response.deinit();
         return {};

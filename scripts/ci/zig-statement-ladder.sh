@@ -953,6 +953,7 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         # turn a partial matrix into passing release evidence.
         unset ANTFLY_STATEFUL_URL
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_increment_survives_lost_reply_and_restart receipt-recovery test_replication_conformance 4
+        ANTFLY_E2E_QUEPAXA=1 run_case test_concurrent_identified_increment_survives_recovery concurrent-receipts test_replication_conformance 4
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_increment_across_graph_admission receipt-constraints test_replication_conformance 4
         ANTFLY_E2E_QUEPAXA=1 run_case test_concurrent_statement_consistency concurrent-statements test_replication_conformance 4
         run_case test_standalone_identified_increment_recovers_after_restart local-reopen test_standalone_identified_batch

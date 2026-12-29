@@ -48,9 +48,49 @@ pub const replication_outbox_checksum_len: usize = 4;
 
 pub const replication_outbox_recovery_batch_size: usize = 16;
 
+/// Persist the minimum acknowledgement independently of the publisher
+/// attached after restart. The adapter identifies its eligible voter set
+/// and selection rule. Storage never interprets slot names or membership.
+pub const Acknowledgement = struct {
+    pub const Level = enum(u8) { received = 1, applied = 2 };
+    level: Level,
+    required: u64,
+    electorate: [16]u8,
+
+    const wire_len = 1 + 8 + 16;
+
+    pub fn satisfiedBy(self: @This(), active: ?@This()) bool {
+        const current = active orelse return false;
+        return @backingInt(current.level) >= @backingInt(self.level) and
+            current.required >= self.required and
+            std.mem.eql(u8, &current.electorate, &self.electorate);
+    }
+
+    fn encode(self: @This(), buffer: *[wire_len]u8) void {
+        buffer[0] = @backingInt(self.level);
+        std.mem.writeInt(u64, buffer[1..9], self.required, .little);
+        @memcpy(buffer[9..], &self.electorate);
+    }
+
+    fn decode(buffer: *const [wire_len]u8) !@This() {
+        const required = std.mem.readInt(u64, buffer[1..9], .little);
+        if (required == 0) return error.InvalidHAOutbox;
+        return .{
+            .level = switch (buffer[0]) {
+                1 => .received,
+                2 => .applied,
+                else => return error.InvalidHAOutbox,
+            },
+            .required = required,
+            .electorate = buffer[9..].*,
+        };
+    }
+};
+
 pub const DurableReplicationOutbox = struct {
     from_lsn: u64,
     payload: []const u8,
+    acknowledgement: ?Acknowledgement = null,
 };
 
 pub fn durableReplicationOutboxKeyAlloc(
@@ -98,30 +138,76 @@ pub fn durableReplicationOutboxKindFromKey(key: []const u8) !Kind {
     };
 }
 
+/// The payload aliases the owned encoded value. Never transmit the local
+/// recovery policy as part of the replicated mutation or its receipt key.
+pub const Encoded = struct {
+    value: []u8,
+    payload: []u8,
+};
+
 pub fn encodeDurableReplicationOutboxAlloc(alloc: Allocator, from_lsn: u64, payload: []const u8) ![]u8 {
+    return (try encodePending(alloc, from_lsn, payload, null)).value;
+}
+
+pub fn encodePending(alloc: Allocator, from_lsn: u64, payload: []const u8, acknowledgement: ?Acknowledgement) !Encoded {
     if (from_lsn == 0) return error.InvalidHAOutbox;
     const payload_len = std.math.cast(u32, payload.len) orelse return error.InvalidHAOutbox;
-    const out = try alloc.alloc(u8, replication_outbox_header_len + payload.len + replication_outbox_checksum_len);
-    errdefer alloc.free(out);
-    @memcpy(out[0..4], replication_outbox_magic);
+    if (acknowledgement) |ack| if (ack.required == 0) return error.InvalidHAOutbox;
+    const start = replication_outbox_header_len + if (acknowledgement != null) @as(usize, Acknowledgement.wire_len) else 0;
+    const out = try alloc.alloc(u8, start + payload.len + replication_outbox_checksum_len);
+    @memcpy(out[0..4], if (acknowledgement != null) "AHO2" else replication_outbox_magic);
     std.mem.writeInt(u64, out[4..12], from_lsn, .little);
     std.mem.writeInt(u32, out[12..16], payload_len, .little);
-    @memcpy(out[replication_outbox_header_len..][0..payload.len], payload);
-    const checksum = @import("antfly_hash").Crc32.hash(out[0 .. out.len - replication_outbox_checksum_len]);
-    std.mem.writeInt(u32, out[out.len - replication_outbox_checksum_len ..][0..replication_outbox_checksum_len], checksum, .little);
-    return out;
+    if (acknowledgement) |ack| ack.encode(out[replication_outbox_header_len..][0..Acknowledgement.wire_len]);
+    const body = out[start..][0..payload.len];
+    @memcpy(body, payload);
+    const checksum = @import("antfly_hash").Crc32.hash(out[0 .. start + payload.len]);
+    std.mem.writeInt(u32, out[start + payload.len ..][0..replication_outbox_checksum_len], checksum, .little);
+    return .{ .value = out, .payload = body };
 }
 
 pub fn decodeDurableReplicationOutbox(raw: []const u8) !DurableReplicationOutbox {
-    if (raw.len < replication_outbox_header_len + replication_outbox_checksum_len or !std.mem.eql(u8, raw[0..4], replication_outbox_magic))
-        return error.InvalidHAOutbox;
-    const payload_len: usize = @intCast(std.mem.readInt(u32, raw[12..16], .little));
-    if (payload_len != raw.len - replication_outbox_header_len - replication_outbox_checksum_len) return error.InvalidHAOutbox;
-    const checksum = std.mem.readInt(u32, raw[raw.len - replication_outbox_checksum_len ..][0..replication_outbox_checksum_len], .little);
-    if (@import("antfly_hash").Crc32.hash(raw[0 .. raw.len - replication_outbox_checksum_len]) != checksum) return error.InvalidHAOutbox;
+    if (raw.len < replication_outbox_header_len + replication_outbox_checksum_len) return error.InvalidHAOutbox;
+    const sealed = std.mem.eql(u8, raw[0..4], "AHO2");
+    if (!sealed and !std.mem.eql(u8, raw[0..4], replication_outbox_magic)) return error.InvalidHAOutbox;
+    const start = replication_outbox_header_len + if (sealed) @as(usize, Acknowledgement.wire_len) else 0;
+    const end = raw.len - replication_outbox_checksum_len;
+    if (end < start or std.mem.readInt(u32, raw[12..16], .little) != end - start) return error.InvalidHAOutbox;
+    const checksum = std.mem.readInt(u32, raw[end..][0..replication_outbox_checksum_len], .little);
+    if (@import("antfly_hash").Crc32.hash(raw[0..end]) != checksum) return error.InvalidHAOutbox;
     const from_lsn = std.mem.readInt(u64, raw[4..12], .little);
     if (from_lsn == 0) return error.InvalidHAOutbox;
-    return .{ .from_lsn = from_lsn, .payload = raw[replication_outbox_header_len .. raw.len - replication_outbox_checksum_len] };
+    return .{
+        .from_lsn = from_lsn,
+        .payload = raw[start..end],
+        .acknowledgement = if (sealed) try Acknowledgement.decode(raw[replication_outbox_header_len..][0..Acknowledgement.wire_len]) else null,
+    };
+}
+
+test "storage.hot_standby durable outbox binds the acknowledgement without changing the mutation" {
+    const t = std.testing;
+    const original = Acknowledgement{ .level = .applied, .required = 2, .electorate = @splat(7) };
+    const encoded = try encodePending(t.allocator, 17, "write", original);
+    defer t.allocator.free(encoded.value);
+    const parsed = try decodeDurableReplicationOutbox(encoded.value);
+    try t.expectEqualDeep(original, parsed.acknowledgement.?);
+    try t.expectEqualStrings("write", parsed.payload);
+    try t.expect(encoded.payload.ptr == parsed.payload.ptr);
+    try t.expect(!original.satisfiedBy(null));
+    var weaker = original;
+    weaker.required = 1;
+    try t.expect(!original.satisfiedBy(weaker));
+    try t.expect(weaker.satisfiedBy(original));
+    weaker = original;
+    weaker.level = .received;
+    try t.expect(!original.satisfiedBy(weaker));
+    try t.expect(weaker.satisfiedBy(original));
+    weaker = original;
+    weaker.electorate[0] ^= 1;
+    try t.expect(!original.satisfiedBy(weaker));
+    for (0..encoded.value.len) |end| try t.expectError(error.InvalidHAOutbox, decodeDurableReplicationOutbox(encoded.value[0..end]));
+    encoded.value[replication_outbox_header_len] = @backingInt(Acknowledgement.Level.received);
+    try t.expectError(error.InvalidHAOutbox, decodeDurableReplicationOutbox(encoded.value));
 }
 
 test "storage.hot_standby durable outbox codec preserves pre-extraction persisted bytes" {

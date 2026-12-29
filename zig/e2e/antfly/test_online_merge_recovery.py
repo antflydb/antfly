@@ -831,6 +831,15 @@ class OwnerLinkFault:
                 self.committed_decisions.add(txn_id)
 
     def matches(self, body):
+        if self.window == "identified_graph_admission":
+            if not body.get("_fault_path", "").endswith("/system-catalog"):
+                return False
+            operation = body.get("sql_prepared_mutate", {}).get("operation", {})
+            identity = operation.get("admit", {}).get("identity", {})
+            return (
+                identity.get("kind") == "graph_commit"
+                and identity.get("graph_request") is not None
+            )
         if self.window == "truncate_parent_activation":
             return body.get("_fault_path", "").endswith(
                 "/restore-parent-activation"
@@ -2261,6 +2270,7 @@ def owner_link_fault(request, monkeypatch):
         "ocr_stage",
     )
     proxy_catalog = request.param in (
+        "identified_graph_admission",
         "partition_child_receipt",
         "initial_fk_parent_receipt",
         "initial_fk_child_provision",

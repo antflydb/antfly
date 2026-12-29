@@ -1981,8 +1981,11 @@ def test_identified_dag_receipt_survives_online_merge(
 
 
 @both_replication_backends
+@pytest.mark.parametrize(
+    "owner_link_fault", ["identified_graph_admission"], indirect=True
+)
 def test_identified_dag_reservation_rejects_after_index_removal(
-    three_by_three_backup_cluster,
+    owner_link_fault, three_by_three_backup_cluster
 ):
     cluster = three_by_three_backup_cluster
     table = "unadmitted_identified_dag"
@@ -2010,20 +2013,40 @@ def test_identified_dag_reservation_rejects_after_index_removal(
                 }
             ],
         }
+        changed = {
+            **batch,
+            "transforms": [
+                {
+                    "key": "source",
+                    "operations": [{"op": "$inc", "path": "counter", "value": 2}],
+                }
+            ],
+        }
 
-        # A live majority can reserve the shard key. Activating the receipt
-        # decoder for the first graph admission requires every metadata voter.
-        offline = cluster.metadata_procs[0]
-        offline.kill()
-        offline.wait(timeout=10)
+        def assert_conflict(origin):
+            conflict = session.post(
+                f"{origin}{path}/batch", headers=headers, json=changed, timeout=20
+            )
+            assert conflict.status_code == 409, conflict.text
+            assert (
+                conflict.text
+                == "Idempotency-Key was already used for a different batch"
+            )
+
+        # The shard has accepted the reservation when the coordinator submits
+        # the graph admission. Stop only that submission on every catalog route.
+        assert not owner_link_fault.observed()
         pending = session.post(
             f"{base}{path}/batch", headers=headers, json=batch, timeout=30
         )
-        assert pending.status_code in (409, 503), (pending.text, cluster.debug_logs())
-        if pending.status_code == 409:
-            assert pending.json()["code"] == "transaction_outcome_unknown", pending.text
-            assert pending.json()["retryable"] is True, pending.text
-        cluster.restart_crashed_node(metadata=True, index=0)
+        assert owner_link_fault.observed(), (pending.text, cluster.debug_logs())
+        assert pending.status_code == 409, (pending.text, cluster.debug_logs())
+        assert pending.json()["code"] == "transaction_outcome_unknown", pending.text
+        assert pending.json()["retryable"] is True, pending.text
+        # No registry record can account for this collision. The applied
+        # shard reservation itself must already own the original fingerprint.
+        assert_conflict(base)
+        owner_link_fault.heal()
         _remove_hosted_taxonomy(cluster, session, base, table)
 
         def rejection(origin):
@@ -2046,20 +2069,7 @@ def test_identified_dag_reservation_rejects_after_index_removal(
         cluster.restart_cold_majority(metadata=False)
         base = cluster.data_api_urls[2]
         assert rejection(base) == original
-        changed = {
-            **batch,
-            "transforms": [
-                {
-                    "key": "source",
-                    "operations": [{"op": "$inc", "path": "counter", "value": 2}],
-                }
-            ],
-        }
-        conflict = session.post(
-            f"{base}{path}/batch", headers=headers, json=changed, timeout=20
-        )
-        assert conflict.status_code == 409, conflict.text
-        assert conflict.text == "Idempotency-Key was already used for a different batch"
+        assert_conflict(base)
         response = session.get(
             f"{base}{path}/documents/source",
             params={"consistency": "read_index"},

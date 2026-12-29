@@ -7134,7 +7134,9 @@ fn storageOwnerOpenImpl(
     if (private_bootstrap) {
         handle.db.installReplicatedOwnerAdmission(replication.gate.?);
     }
-    if (logged and restore_bootstrap != null and request.restore_ha_replay == 0 and replication.mirror != null) {
+    if (logged and restore_bootstrap != null and request.restore_ha_replay == 0 and replication.mirror != null and
+        handle.db.local_execution.restore_staging_required.load(.acquire))
+    {
         handle.db.attachRestoreStagingReplicationMirror(replication.mirror) catch |err| return storageOwnerStatusFromError(err);
     }
     handle.db.enqueueGeneratedArtifactCatalog() catch |err| switch (err) {
@@ -7687,7 +7689,7 @@ pub fn storageOwnerBatchJson(
     }, if (dispatch) |*value| value.dispatcher() else null, if (request.client) |receipt|
         .{ .key = receipt.key, .digest = receipt.digest }
     else
-        null, request.receipt_only != 0, &response);
+        null, request.receipt_only != 0, ownerCancellation(request), &response);
     if (status != .ok) return status;
     out_response.* = .{
         .ptr = response.ptr,
@@ -11405,6 +11407,7 @@ pub fn batchStorageKernelJson(
     document_child_range_dispatcher: ?db_mod.DocumentArtifactChildRangeDispatcher,
     receipt: ?db_mod.types.ClientReceipt,
     receipt_only: bool,
+    cancellation: db_mod.types.CancellationToken,
     out_buf: *capi.Buffer,
 ) kernel_owner_abi.Status {
     // The group-local owner accepts the internal batch dialect so split
@@ -11423,7 +11426,7 @@ pub fn batchStorageKernelJson(
     if (owned.req.row_policy_publication != null) return .invalid_argument;
     if (owned.req.relational_index_maintenance) |command| if (command.owner_group_id != handle.storage_owner_group_id) return storageOwnerStatusFromError(error.PreparedGenerationChanged);
 
-    handle.db.applyDocumentBatch(owned.req, document_child_range_dispatcher, receipt, receipt_only, .none) catch |err|
+    handle.db.applyDocumentBatch(owned.req, document_child_range_dispatcher, receipt, receipt_only, cancellation) catch |err|
         return storageOwnerStatusFromError(err);
     const response = batch_api.encodeBatchResponse(std.heap.c_allocator, owned.result()) catch |err|
         return storageOwnerStatusFromError(err);
@@ -13009,10 +13012,15 @@ pub fn searchStorageKernelQueryJson(
 }
 
 pub fn ownerQueryCancellation(request: *const kernel_owner_abi.ControlledJsonOperationRequest) db_mod.types.CancellationToken {
+    return ownerCancellation(request);
+}
+
+fn ownerCancellation(request: anytype) db_mod.types.CancellationToken {
+    const Request = @TypeOf(request);
     if (request.cancellation_fn == null) return .none;
     return .{ .ptr = request, .is_cancelled_fn = struct {
         pub fn requested(ptr: *const anyopaque) bool {
-            const control: *const kernel_owner_abi.ControlledJsonOperationRequest = @ptrCast(@alignCast(ptr));
+            const control: Request = @ptrCast(@alignCast(ptr));
             return control.cancellation_fn.?(control.cancellation_ctx) != 0;
         }
     }.requested };
