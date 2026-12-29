@@ -7659,6 +7659,10 @@ def test_clustered_relational_column_replacement(
             },
             timeout=10,
         ).raise_for_status()
+    # Prepare both application packets outside the managed write session.
+    source_text = "import 雪 " + secrets.token_hex(16)
+    source_bytes = b"column-import\x00\xff" + secrets.token_bytes(20)
+    passphrase = secrets.token_hex(24)
     with connect(admin) as conn:
         for role, user in (
             (role_names[0], writer),
@@ -7667,6 +7671,13 @@ def test_clustered_relational_column_replacement(
             (role_names[2], reader),
         ):
             conn.execute(f"GRANT {role} TO {user[0]}")
+        text_packet, armored = conn.execute(
+            "SELECT pgp_sym_encrypt(%s::text, %s::text, 'cipher-algo=aes256'), "
+            "armor(pgp_sym_encrypt_bytea(%s::bytea, %s::text, 'cipher-algo=aes256'))",
+            (source_text, passphrase, source_bytes, passphrase),
+            binary=True,
+            prepare=True,
+        ).fetchone()
 
     row_key = "multi-fields"
     attachment_marker = b"column-attachment-" + secrets.token_bytes(20)
@@ -7839,23 +7850,69 @@ def test_clustered_relational_column_replacement(
 
         # Writers can transform supplied values without reading an existing
         # protected cell. A ticket replay must not overwrite the next write.
+        import_text = (
+            "UPDATE column_records SET notes = "
+            "convert_to(pgp_sym_decrypt(%s::bytea, %s::text), 'UTF8') WHERE _id = %s"
+        )
+        wrong_password = secrets.token_hex(24)
+        with pytest.raises(psycopg.Error) as rejected:
+            writes.execute(
+                import_text, (text_packet, wrong_password, row_key), prepare=True
+            )
+        assert rejected.value.sqlstate == "39000"
+        assert wrong_password not in str(rejected.value)
+        assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
+            (notes_marker, attachment, 2)
+        ]
+        assert (
+            writes.execute(
+                import_text, (text_packet, passphrase, row_key), prepare=True
+            ).statusmessage
+            == "UPDATE 1"
+        )
+        assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
+            (source_text.encode(), attachment, 2)
+        ]
+
+        import_binary = (
+            "UPDATE column_records SET notes = "
+            "pgp_sym_decrypt_bytea(dearmor($1::text), $2::text, 'cipher-algo=aes256') "
+            "WHERE _id = $3"
+        )
         digest_statement = (
             "UPDATE column_records SET notes = digest($1::bytea, 'sha256') "
             "WHERE _id = $2"
         )
 
-        def digest_write(action, ticket=None):
-            response = sql(
-                action,
-                ticket,
-                statement=digest_statement,
-                parameters=["\\x" + notes_marker.hex(), row_key],
-            )
-            assert response.status_code == 200, response.text
-            return response.json()
+        def tracked_update(statement, parameters):
+            """Prepare once and reuse the same operation ticket on every call."""
 
-        digest_ticket = digest_write("prepare")["managed_write"]["ticket"]
-        assert digest_write("execute", digest_ticket)["rows_affected"] == 1
+            def submit(action, ticket=None):
+                response = sql(
+                    action, ticket, statement=statement, parameters=parameters
+                )
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            token = submit("prepare")["managed_write"]["ticket"]
+
+            def execute():
+                assert submit("execute", token)["rows_affected"] == 1
+
+            return execute
+
+        import_write = tracked_update(import_binary, [armored, passphrase, row_key])
+        import_write()
+        assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
+            (source_bytes, attachment, 2)
+        ]
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            writes.execute(readback, (row_key,), prepare=True)
+        digest_write = tracked_update(
+            digest_statement, ["\\x" + notes_marker.hex(), row_key]
+        )
+        digest_write()
+        import_write()
         assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
             (hashlib.sha256(notes_marker).digest(), attachment, 2)
         ]
@@ -7870,7 +7927,7 @@ def test_clustered_relational_column_replacement(
             ).statusmessage
             == "UPDATE 1"
         )
-        assert digest_write("execute", digest_ticket)["rows_affected"] == 1
+        digest_write()
         assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
             (hmac.digest(secret, "private 雪".encode(), "sha256"), attachment, 2)
         ]
@@ -7955,6 +8012,7 @@ def test_clustered_relational_column_replacement(
         _managed_sql_check(
             record_property, "separate-roles" if independent_roles else "shared-role"
         )
+        _managed_sql_check(record_property, "openpgp-import-replay")
         # Give the reader both roles. Only the signed mask should limit
         # which protected bytes leave the owner, before SQL sees the row.
         for mask, name, value in (
@@ -8072,10 +8130,17 @@ def test_clustered_relational_column_replacement(
             (
                 notes_marker,
                 attachment_marker,
+                source_text.encode(),
+                source_bytes,
+                passphrase.encode(),
+                wrong_password.encode(),
                 base64.b64encode(notes_marker),
                 base64.b64encode(attachment_marker),
+                base64.b64encode(source_text.encode()),
+                base64.b64encode(source_bytes),
             ),
         )
+    _managed_sql_check(record_property, "import-markers-absent")
 
 
 def _verified_managed_write(

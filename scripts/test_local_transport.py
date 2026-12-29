@@ -63,9 +63,11 @@ MANAGED_SQL_GRANTS = {
     **{
         f"test_managed_enrollment.py::test_clustered_relational_column_replacement[{role}]": [
             role,
+            "openpgp-import-replay",
             "cold-reopen",
             "decrypt-revoked",
             "public-retained",
+            "import-markers-absent",
         ]
         for role in ("shared-role", "separate-roles")
     },
@@ -165,6 +167,18 @@ def replacement_evidence(catalog):
         "cold_revisions": [88, 88],
         "revoked": [4, 5, 7],
         "rows": 4,
+    }
+
+
+def supersession_evidence(catalog):
+    return {
+        "catalog": catalog,
+        "group": (1 << 63) + 41,
+        "successors": [4, 6, 7],
+        "terms": [7, 9],
+        "published_revision": 127,
+        "cold_revision": 127,
+        "cold_applied": 43,
     }
 
 
@@ -328,6 +342,13 @@ def results(path, names, *, volume=False):
                 name="managed_checkpoint_replacement",
                 value=json.dumps(replacement_evidence(catalog)),
             )
+        if catalog := local.SUPERSESSION_CASES.get(name):
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="managed_checkpoint_supersession",
+                value=json.dumps(supersession_evidence(catalog)),
+            )
         for focus, backend in (
             (local.RAFT_DERIVED_FOCUS, "raft"),
             (local.QUEPAXA_DERIVED_FOCUS, "quepaxa"),
@@ -373,7 +394,7 @@ def results(path, names, *, volume=False):
             )
         if volume:
             marker = "encrypted_checkpoint_volume"
-            if name in local.expected_cases(local.FOCUSED[local.NATIVE_FOCUS]):
+            if name in local.ARCHIVE_REMOUNT_CASES:
                 marker = "encrypted_archive_destination_remount"
             elif name == f"test_standby.py::{local.STANDBY_METADATA_CASE}":
                 marker = "encrypted_standby_metadata_key_remount"
@@ -387,6 +408,19 @@ def results(path, names, *, volume=False):
                 "property",
                 name=marker,
                 value=local.volume_profile(),
+            )
+        if name in local.RELEASE_TRANSFER_CASES:
+            observed = local.RELEASE_TRANSFER_CASES[name]
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="released_transfer",
+                value=json.dumps(
+                    dict(
+                        observed,
+                        unchanged_envelopes=observed["verified_data_stores"] + 3,
+                    )
+                ),
             )
         if volume and name in MANAGED_SQL_GRANTS:
             case.set("time", str(MANAGED_SQL_TIMES[name]))
@@ -1225,6 +1259,18 @@ def test_released_proof_inventory_matches_pytest_collection(module):
     assert cases == sorted(local.expected_cases(matrix))
 
 
+def test_released_transfer_inventory_matches_pytest_collection():
+    matrix = local.FOCUSED[local.TRANSFER_UPGRADE_FOCUS]
+    cases = collected_ids(
+        *(f"test_backup_restore.py::{name}" for name in matrix["test_backup_restore"])
+    )
+    assert len(cases) == 28
+    assert cases == sorted(local.expected_cases(matrix))
+    assert set(cases).isdisjoint(
+        local.expected_cases(local.FOCUSED[local.INDEX_UPGRADE_FOCUS])
+    )
+
+
 def test_managed_checkpoint_inventory_pairs_both_catalogs():
     cases = local.expected_cases(local.MANAGED_CHECKPOINTS)
     enrollment = {
@@ -1253,7 +1299,7 @@ def test_managed_checkpoint_inventory_pairs_both_catalogs():
     }
     replacement = cases - enrollment
     raft = {case for case in replacement if case.endswith("[raft]")}
-    assert len(raft) == 2
+    assert len(raft) == 3
     assert replacement - raft == {
         case.removesuffix("[raft]") + "[quepaxa]" for case in raft
     }
@@ -1263,7 +1309,7 @@ def test_managed_checkpoint_inventory_pairs_both_catalogs():
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
-        (local.SERVER, 89),
+        (local.SERVER, 91),
         (local.SIGNED_NATIVE, 6),
         (local.ARCHIVE, 1),
         (local.SDK_RECOVERY, 18),
@@ -1283,6 +1329,10 @@ def test_exact_inventory(tmp_path):
             assert metrics.pop("loopback_s3_tls") == loopback_s3.verify(s3_events())
             assert metrics.pop("managed_checkpoint_replacement") == {
                 catalog: replacement_evidence(catalog)
+                for catalog in ("raft", "quepaxa")
+            }
+            assert metrics.pop("managed_checkpoint_supersession") == {
+                catalog: supersession_evidence(catalog)
                 for catalog in ("raft", "quepaxa")
             }
         assert (cases, metrics) == (names, expected)
@@ -1344,6 +1394,9 @@ def test_cutover_measurements_ignore_unrelated_properties(tmp_path):
     assert measurements.pop("loopback_s3_tls") == loopback_s3.verify(s3_events())
     assert measurements.pop("managed_checkpoint_replacement") == {
         catalog: replacement_evidence(catalog) for catalog in ("raft", "quepaxa")
+    }
+    assert measurements.pop("managed_checkpoint_supersession") == {
+        catalog: supersession_evidence(catalog) for catalog in ("raft", "quepaxa")
     }
     assert measurements.pop("native_manifests") == {
         name: manifest_observations(name) for name in NATIVE_CASES
@@ -1427,6 +1480,7 @@ def tools(tmp_path, monkeypatch):
         local.REPLICA_FOCUS,
         local.SECONDARY_FOCUS,
         local.TENANT_VOLUME_FOCUS,
+        "managed-checkpoints",
         "managed-encrypted-checkpoints",
         *local.DERIVED_BACKENDS,
     ],
@@ -1435,8 +1489,14 @@ def test_exact_rerun_keeps_original_evidence_and_scope(tools, monkeypatch, focus
     monkeypatch.setenv("ANTFLY_TENANT_SDK_PROBE", "probe")
     all_cases = local.expected_cases(local.FOCUSED[focus])
     selection = sorted(all_cases)[-1:]
-    if focus == "managed-encrypted-checkpoints":
-        selection = sorted(local.REPLACEMENT_CASES, reverse=True)
+    if focus == "managed-checkpoints":
+        selection = [
+            name for name in local.SUPERSESSION_CASES if name.endswith("[quepaxa]")
+        ]
+    elif focus == "managed-encrypted-checkpoints":
+        selection = sorted(
+            (*local.REPLACEMENT_CASES, *local.SUPERSESSION_CASES), reverse=True
+        )
     elif focus == local.REPLICA_FOCUS:
         selection = sorted(local.MIXED_INDEX_CASES, reverse=True)[:2]
         selection.extend(local.MAINTENANCE_JOB_CASES)
@@ -1466,8 +1526,15 @@ def test_exact_rerun_keeps_original_evidence_and_scope(tools, monkeypatch, focus
         assert report["volume_recovery"]["verified_cases"] == len(selection)
     if focus == local.TENANT_VOLUME_FOCUS:
         assert report["volume_recovery"]["verified_remounts"] == 3
+    elif focus == "managed-checkpoints":
+        assert report["managed_checkpoint_supersession"] == {
+            "quepaxa": supersession_evidence("quepaxa")
+        }
+        assert "managed_checkpoint_replacement" not in report
+        assert "volume_recovery" not in report
     elif focus == "managed-encrypted-checkpoints":
         assert set(report["managed_checkpoint_replacement"]) == {"raft", "quepaxa"}
+        assert set(report["managed_checkpoint_supersession"]) == {"raft", "quepaxa"}
     elif focus == local.REPLICA_FOCUS:
         assert set(report["mixed_index_recovery"]) == set(selection).intersection(
             local.MIXED_INDEX_CASES
@@ -1810,7 +1877,7 @@ def test_sdk_recovery_requires_stable_library(
     [
         ("managed-grants", 5, {"antfly"}),
         ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
-        ("managed-checkpoints", 16, {"antfly", "haproxy", "openssl"}),
+        ("managed-checkpoints", 18, {"antfly", "haproxy", "openssl"}),
         ("encrypted-peer-recovery", 5, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 7, {"antfly", "haproxy", "openssl"}),
         ("encrypted-quepaxa-derived-grants", 48, {"antfly"}),
@@ -1838,8 +1905,9 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-native-archives", 4, {"antfly"}),
         ("encrypted-managed-rotation", 2, {"antfly"}),
         ("encrypted-managed-sql", 3, {"antfly"}),
-        ("encrypted-standby-recovery", 4, {"antfly"}),
-        ("managed-encrypted-checkpoints", 16, {"antfly", "haproxy", "openssl"}),
+        ("statement-selector-grants", 3, {"antfly"}),
+        ("encrypted-standby-recovery", 6, {"antfly"}),
+        ("managed-encrypted-checkpoints", 18, {"antfly", "haproxy", "openssl"}),
     ],
 )
 def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
@@ -1927,6 +1995,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             ]
         else:
             whole_test = focus in (
+                local.SELECTOR_FOCUS,
                 local.VERIFIER_FOCUS,
                 local.DATA_ACCOUNT_FOCUS,
                 local.RESTORE_FOCUS,
@@ -2043,8 +2112,12 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         assert report["managed_checkpoint_replacement"] == {
             catalog: replacement_evidence(catalog) for catalog in ("raft", "quepaxa")
         }
+        assert report["managed_checkpoint_supersession"] == {
+            catalog: supersession_evidence(catalog) for catalog in ("raft", "quepaxa")
+        }
     else:
         assert "managed_checkpoint_replacement" not in report
+        assert "managed_checkpoint_supersession" not in report
     if focus == local.MANAGED_SQL_FOCUS:
         assert report["managed_sql_grants"] == {
             name: dict(checks=steps, elapsed_seconds=MANAGED_SQL_TIMES[name])
@@ -2053,7 +2126,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     else:
         assert "managed_sql_grants" not in report
     if focus == local.ROTATION_FOCUS:
-        assert report["local_managed_rotation"] == {
+        expected_rotation = {
             "group": 17,
             "recovered_prefix": 64,
             "voters": [
@@ -2062,6 +2135,9 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 dict(voter=4, cut_term=3, cut_index=32, applied=128),
             ],
         }
+        assert report["local_managed_rotation"] == dict.fromkeys(
+            ("raft", "quepaxa"), expected_rotation
+        )
     if focus == local.REMOTE_DOCUMENT_FOCUS:
         assert report["remote_document_grants"] == {
             backend: {
@@ -2427,6 +2503,7 @@ def test_managed_rotation_receipts_do_not_qualify_other_voters(tmp_path):
     (
         "test_managed_checkpoint_owner_seals_surviving_voter",
         "test_managed_checkpoint_replacement_cold_reopen",
+        "test_managed_checkpoint_supersede_cold_reopen",
     ),
 )
 @pytest.mark.parametrize("catalog", ("raft", "quepaxa"))
@@ -2513,6 +2590,72 @@ def test_replacement_requires_both_cold_reads_and_exact_successors(tmp_path, cha
         local.verify_results(path, matrix, require_volume=True)
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing",
+        "duplicate",
+        "duplicate-field",
+        "suite",
+        "sibling",
+        "replacement",
+        "missing-revision",
+        {"group": 0},
+        {"group": True},
+        {"group": 2**64},
+        {"catalog": "quepaxa"},
+        {"successors": [4, 4, 7]},
+        {"successors": [7, 6, 4]},
+        {"successors": [4, 5, 8]},
+        {"successors": [4, 6]},
+        {"successors": [4, 6, 7.0]},
+        {"terms": [7]},
+        {"terms": [7, 7]},
+        {"terms": [9, 7]},
+        {"terms": [False, 2]},
+        {"terms": [7, 2**64]},
+        {"cold_applied": 0},
+        {"cold_applied": "43"},
+        {"cold_revision": 126},
+        {"cold_revision": 128},
+        {"cold_revision": 127.0},
+        {"published_revision": 0, "cold_revision": 0},
+        {"published_revision": 2**64, "cold_revision": 2**64},
+        {"unexpected": True},
+    ],
+)
+def test_checkpoint_supersession_requires_higher_term_and_cold_floor(tmp_path, change):
+    path = tmp_path / "report.xml"
+    selection = sorted((*local.SUPERSESSION_CASES, *local.REPLACEMENT_CASES))
+    suite = results(path, selection, volume=True)
+    case = suite.find(f"./testcase[@name='{local.SUPERSESSION_TEST}[raft]']")
+    prop = case.find("./properties/property[@name='managed_checkpoint_supersession']")
+    if change == "missing":
+        case.find("properties").remove(prop)
+    elif change == "duplicate":
+        ET.SubElement(case.find("properties"), "property", prop.attrib)
+    elif change == "duplicate-field":
+        prop.set("value", '{"cold_revision": 127, ' + prop.get("value")[1:])
+    elif change == "suite":
+        ET.SubElement(ET.SubElement(suite, "properties"), "property", prop.attrib)
+    elif change == "sibling":
+        sibling = suite.find(f"./testcase[@name='{local.REPLACEMENT_TEST}[raft]']")
+        ET.SubElement(sibling.find("properties"), "property", prop.attrib)
+    elif change == "replacement":
+        prop.set("value", json.dumps(replacement_evidence("raft")))
+    elif change == "missing-revision":
+        row = supersession_evidence("raft")
+        del row["cold_revision"]
+        prop.set("value", json.dumps(row))
+    else:
+        prop.set("value", json.dumps(supersession_evidence("raft") | change))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="managed checkpoint supersession evidence"):
+        local.verify_results(
+            path, local.MANAGED_CHECKPOINTS, require_volume=True, selection=selection
+        )
+
+
 def volume_evidence(case):
     # Rotation, disconnect and session evidence can precede the volume
     # marker. Mutate only the property under test, regardless of case order.
@@ -2596,6 +2739,7 @@ def test_cold_account_recovery_requires_each_voter_and_provider(tmp_path, change
         (local.RAFT_DERIVED_FOCUS, "raft_derived_storage", "misplaced"),
         (local.REPLICA_FOCUS, "encrypted_checkpoint_volume", "misplaced"),
         (local.NATIVE_FOCUS, "encrypted_archive_destination_remount", "misplaced"),
+        (local.TRANSFER_UPGRADE_FOCUS, "released_transfer", "misplaced"),
         (local.STANDBY_FOCUS, "encrypted_standby_metadata_key_remount", "misplaced"),
         (
             local.STANDBY_UPGRADE_FOCUS,
@@ -2673,12 +2817,12 @@ def test_peer_recovery_requires_each_voter_store(tmp_path, case_name, change):
 
 
 @pytest.mark.parametrize("require_volume", [False, True])
-def test_standby_rerun_still_requires_a_verifier_remount(tmp_path, require_volume):
-    matrix = {
-        "test_standby": {
-            "test_standby_promotion_preserves_ranked_graph_grants": (None,),
-        }
-    }
+@pytest.mark.parametrize("scenario", ["ranked_graph", "statement", "cypher_statement"])
+def test_standby_rerun_still_requires_a_verifier_remount(
+    tmp_path, require_volume, scenario
+):
+    name = f"test_standby_promotion_preserves_{scenario}_grants"
+    matrix = {"test_standby": {name: (None,)}}
     path = tmp_path / "results.xml"
     suite = results(path, local.expected_cases(matrix), volume=True)
     local.verify_results(path, matrix, require_volume=require_volume)
@@ -2706,7 +2850,13 @@ def test_standby_seed_needs_its_own_metadata_key_remount(tmp_path):
     ["checkpoint-only", "unverified", "duplicate", "conflicting", "other-archive"],
 )
 @pytest.mark.parametrize(
-    "focus", [local.NATIVE_FOCUS, local.STANDBY_FOCUS, local.STANDBY_UPGRADE_FOCUS]
+    "focus",
+    [
+        local.NATIVE_FOCUS,
+        local.TRANSFER_UPGRADE_FOCUS,
+        local.STANDBY_FOCUS,
+        local.STANDBY_UPGRADE_FOCUS,
+    ],
 )
 def test_archive_requires_one_remount_per_case(tmp_path, change, focus):
     path = tmp_path / "results.xml"
@@ -2720,7 +2870,7 @@ def test_archive_requires_one_remount_per_case(tmp_path, change, focus):
         marker.set(
             "name",
             "encrypted_archive_destination_remount"
-            if focus != local.NATIVE_FOCUS
+            if focus not in (local.NATIVE_FOCUS, local.TRANSFER_UPGRADE_FOCUS)
             else "encrypted_standby_verifier_remount",
         )
     elif change == "unverified":
@@ -3396,7 +3546,7 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         assert env["ANTFLY_BIN"] == str(binary)
         assert env["ANTFLY_RELEASED_RAFT_BIN"] == str(old)
         assert env["ANTFLY_RELEASED_RAFT_SHA256"] == pin
-        if focus == local.INDEX_UPGRADE_FOCUS:
+        if focus in (local.INDEX_UPGRADE_FOCUS, local.TRANSFER_UPGRADE_FOCUS):
             assert env["ANTFLY_E2E_QUEPAXA"] == "1"
         if focus in (local.AUTH_UPGRADE_FOCUS, local.DIRECTORY_UPGRADE_FOCUS):
             assert "ANTFLY_QUALIFY_ENCRYPTED_VOLUMES" not in env
@@ -3426,12 +3576,94 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
             4 if focus == local.DIRECTORY_UPGRADE_FOCUS else 1
         )
         return
+    if focus == local.TRANSFER_UPGRADE_FOCUS:
+        assert report["volume_recovery"]["verified_cases"] == 28
+        assert report["volume_recovery"]["verified_remounts"] == 28
+        return
     assert report["volume_recovery"]["verified_cases"] == (
         1 if focus == local.STANDBY_UPGRADE_FOCUS else 4
     )
     assert report["volume_recovery"].get("verified_remounts", 0) == int(
         focus == local.STANDBY_UPGRADE_FOCUS
     )
+
+
+def test_released_transfer_reconciles_cold_roster_and_rows(tmp_path):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.TRANSFER_UPGRADE_FOCUS]
+    cases = local.expected_cases(matrix)
+    results(path, cases, volume=True)
+    _, report = local.verify_results(path, matrix)
+    receipts = report["released_transfers"]
+    assert set(receipts) == cases
+    rolling = [r for r in receipts.values() if r["roll_order"] != "direct"]
+    assert len(rolling) == 16
+    assert {r["cold_rows_per_voter"] for r in rolling} == {31}
+    assert {r["plaintext_primaries"] for r in rolling} == {9}
+    assert {r["verified_data_stores"] for r in rolling} == {42}
+    for row in rolling:
+        assert row["rejected_rows_per_voter"] == (
+            9 if row["roll_order"] == "data-first" else 6
+        )
+    assert {
+        (
+            r["backup_format"],
+            r["protection"],
+            r["verified_data_stores"],
+            r["cold_rows_per_voter"],
+        )
+        for r in receipts.values()
+        if r["roll_order"] == "direct"
+    } == {
+        ("native", "primary", 9, 2),
+        ("native", "transfer", 18, 2),
+        ("encrypted-portable", "primary", 21, 4),
+        ("encrypted-portable", "transfer", 42, 4),
+    }
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "duplicate",
+        "duplicate-key",
+        {"backend": "raft"},
+        {"roll_order": "metadata-first"},
+        {"protection": "primary"},
+        {"backup_format": "native"},
+        {"plaintext_primaries": 3},
+        {"verified_data_stores": 21},
+        {"unchanged_envelopes": 41},
+        {"restarted_processes": 3},
+        {"cold_rows_per_voter": 30},
+        {"rejected_rows_per_voter": 6},
+        {"shards": 3.0},
+    ],
+)
+def test_released_transfer_subset_requires_exact_evidence(tmp_path, fault):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.TRANSFER_UPGRADE_FOCUS]
+    name = (
+        "test_backup_restore.py::test_released_plaintext_raft_rolling_encrypted_transfer"
+        "[data-first-quepaxa-document]"
+    )
+    suite = results(path, [name], volume=True)
+    _, report = local.verify_results(path, matrix, selection=[name])
+    assert set(report["released_transfers"]) == {name}
+    prop = suite[0].find("./properties/property[@name='released_transfer']")
+    props = suite[0].find("./properties/property[@name='released_transfer']/..")
+    if fault == "missing":
+        props.remove(prop)
+    elif fault == "duplicate":
+        props.append(prop)
+    elif fault == "duplicate-key":
+        prop.set("value", '{"shards":3,' + prop.get("value")[1:])
+    else:
+        prop.set("value", json.dumps(json.loads(prop.get("value")) | fault))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="released transfer evidence"):
+        local.verify_results(path, matrix, selection=[name])
 
 
 @pytest.mark.parametrize(
@@ -3779,6 +4011,63 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
             "standby_promotion_preserves_ranked_graph_grants",
             "promoted-research-resume",
             [401, 401, 400, 200],
+        ),
+        (
+            local.STANDBY_FOCUS,
+            "standby_promotion_preserves_statement_grants",
+            "selector-regrant",
+            [200, 403, 200],
+        ),
+        (
+            local.STANDBY_FOCUS,
+            "standby_promotion_preserves_statement_grants",
+            "primary-statement",
+            [200, 200, 403, 403, 401],
+        ),
+        (
+            local.STANDBY_FOCUS,
+            "standby_promotion_preserves_statement_grants",
+            "promoted-statement",
+            [200, 200, 403, 403, 401],
+        ),
+        *(
+            (
+                local.STANDBY_FOCUS,
+                "standby_promotion_preserves_cypher_statement_grants",
+                step,
+                codes,
+            )
+            for step, codes in (
+                ("graph-regrant", [200, 403, 200]),
+                ("graph-withdrawal", [200, 403]),
+                ("primary-cypher", [200, 200, 403, 403, 401]),
+                ("promoted-cypher", [200, 200, 403, 403, 401]),
+                ("primary-cypher-index", [200, 200, 403, 403]),
+                ("promoted-cypher-index", [200, 200, 403, 403]),
+            )
+        ),
+        *(
+            (local.STANDBY_FOCUS, scenario, step, [200, 200, 403, 403])
+            for scenario in (
+                "standby_promotion_preserves_statement_grants",
+                "standby_promotion_preserves_cypher_statement_grants",
+            )
+            for step in ("primary-digest-index", "promoted-digest-index")
+        ),
+        *(
+            (local.SELECTOR_FOCUS, scenario, step, codes)
+            for scenario in (
+                "statement_selector_grants_follow_downstream_full_text[table]",
+                "statement_selector_grants_follow_downstream_full_text[graph]",
+                "statement_selector_native_policy_rechecks_published_membership",
+            )
+            for step, codes in (
+                ("selector-initial", [200, 200, 200]),
+                ("selector-withdrawn", [200, 403, 403]),
+                ("selector-cold-withdrawn", [200, 403, 403]),
+                ("selector-restored", [200, 200, 200]),
+                ("selector-cold-restored", [200, 200, 200]),
+            )
         ),
         (
             local.STANDBY_FOCUS,

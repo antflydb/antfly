@@ -23627,22 +23627,20 @@ def _rolled_plaintext_raft(
 
 
 @e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
-    reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
-)
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize("target_backend", ["raft", "quepaxa"])
 @pytest.mark.parametrize("roll_order", _RAFT_ROLL_ORDERS)
 def test_released_plaintext_raft_rolling_encrypted_transfer(
-    monkeypatch, storage_mode, target_backend, roll_order
+    monkeypatch,
+    request,
+    pinned_plaintext_writer,
+    storage_mode,
+    target_backend,
+    roll_order,
 ):
     """Export the actual post-upgrade roots, including the mixed-version writes."""
     from encrypted_volumes import encrypted_disk
 
-    released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
-    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    assert not os.path.samefile(released, current)
     with encrypted_disk("rolled-to-keyed") as (work, volume_offline):
         _cross_backend_table_recovery(
             work,
@@ -23656,27 +23654,21 @@ def test_released_plaintext_raft_rolling_encrypted_transfer(
             raft_recipient=target_backend == "raft",
             protect_raft_replica=target_backend == "raft",
             evolve_index=storage_mode == "document",
-            released_raft_binary=released,
+            released_raft_binary=pinned_plaintext_writer,
             roll_order=roll_order,
+            transfer_request=request,
         )
 
 
 @e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
-    reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
-)
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize("backup_format", ["encrypted-portable", "native"])
 def test_released_plaintext_raft_to_encrypted_quepaxa(
-    monkeypatch, storage_mode, backup_format
+    monkeypatch, request, pinned_plaintext_writer, storage_mode, backup_format
 ):
-    from encrypted_volumes import encrypted_image
+    from encrypted_volumes import encrypted_disk
 
-    released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
-    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    assert not os.path.samefile(released, current)
-    with encrypted_image("released-raft") as work:
+    with encrypted_disk("released-raft") as (work, volume_offline):
         _cross_backend_table_recovery(
             work,
             monkeypatch,
@@ -23685,27 +23677,26 @@ def test_released_plaintext_raft_to_encrypted_quepaxa(
             backup_format,
             False,
             storage_mode,
-            None,
-            released_raft_binary=released,
+            volume_offline,
+            released_raft_binary=pinned_plaintext_writer,
+            transfer_request=request,
         )
 
 
 @e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
-    reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
-)
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize("backup_format", ["encrypted-portable", "native"])
 @pytest.mark.parametrize("protection", ["primary", "transfer"])
 def test_released_plaintext_raft_to_keyed_raft(
-    monkeypatch, storage_mode, backup_format, protection
+    monkeypatch,
+    request,
+    pinned_plaintext_writer,
+    storage_mode,
+    backup_format,
+    protection,
 ):
     from encrypted_volumes import encrypted_disk
 
-    released = resolve_binary_path(os.environ["ANTFLY_RELEASED_RAFT_BIN"])
-    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    assert not os.path.samefile(released, current)
     with encrypted_disk("released-to-keyed-raft") as (work, volume_offline):
         _cross_backend_table_recovery(
             work,
@@ -23719,7 +23710,8 @@ def test_released_plaintext_raft_to_keyed_raft(
             raft_recipient=True,
             protect_raft_replica=protection == "transfer",
             evolve_index=storage_mode == "document",
-            released_raft_binary=released,
+            released_raft_binary=pinned_plaintext_writer,
+            transfer_request=request,
         )
 
 
@@ -24497,6 +24489,7 @@ def _cross_backend_table_recovery(
     released_raft_binary=None,
     roll_order=None,
     lose_source_volume=False,
+    transfer_request=None,
 ):
     from test_encrypted_volume_recovery import keyring, recovery_cli
 
@@ -25218,6 +25211,38 @@ def _cross_backend_table_recovery(
             # Allow new artifacts created by index repair during recovery.
             for path, digest in recovery_envelopes.items():
                 assert file_sha256(path) == digest, path
+            if transfer_request is not None:
+                assert released_raft_binary and plaintext_migration
+                assert volume_offline is not None and (
+                    raft_recipient or target.backend == "quepaxa"
+                )
+                target.assert_processes_alive()
+                restarted = {*target.metadata_procs, *target.data_procs}
+                assert len(restarted) == len(stopping) and restarted.isdisjoint(
+                    stopping
+                )
+                verified_stores = len(store_ids) if raft_recipient else len(stores)
+                assert len(recovery_envelopes) >= verified_stores
+                observed = {
+                    "roll_order": roll_order or "direct",
+                    "backend": target.backend,
+                    "storage_mode": storage_mode,
+                    "backup_format": backup_format,
+                    "protection": "primary"
+                    if raft_recipient and not protect_raft_replica
+                    else "transfer",
+                    "shards": len(topology[1]),
+                    "plaintext_primaries": len(source_primaries),
+                    "verified_data_stores": verified_stores,
+                    "unchanged_envelopes": len(recovery_envelopes),
+                    "restarted_processes": len(restarted),
+                    "cold_rows_per_voter": len(documents) + 1,
+                    "rejected_rows_per_voter": len(rejected_rows),
+                }
+                transfer_request.node.user_properties.append(
+                    ("released_transfer", json.dumps(observed, sort_keys=True))
+                )
+                record_volume_evidence(transfer_request, archive_remount=True)
             if rejoin_relational_index:
                 _rejoin_migrated_relational_index(
                     target,

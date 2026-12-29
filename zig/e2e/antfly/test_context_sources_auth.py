@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
 import os
 import secrets
@@ -626,23 +627,14 @@ def _artifact_row_manifest(owner_url: str, key: str, name: str) -> dict | None:
     return manifest if manifest and manifest["format"] in (3, 4) else None
 
 
-def _artifact_publication_manifest(owner_url: str, key: str, name: str) -> dict | None:
+def _artifact_owner_read(owner_url: str, context: dict) -> dict | list | None:
     response = requests.get(
         owner_url,
         headers=internal_service_headers(),
         params={
             "read_consistency": "read_index",
             "_relational_topology": json.dumps(
-                {
-                    "mode": "context_read",
-                    "context": {
-                        "op": "artifact_projection_evidence",
-                        "key": key,
-                        "names": [name],
-                        "fields": ["_artifacts"],
-                        "include_all_fields": False,
-                    },
-                },
+                {"mode": "context_read", "context": context},
                 separators=(",", ":"),
             ),
         },
@@ -651,7 +643,28 @@ def _artifact_publication_manifest(owner_url: str, key: str, name: str) -> dict 
     if response.status_code == 503:
         return None
     assert response.status_code == 200, response.text
-    evidence = response.json()[0]
+    return response.json()
+
+
+def _artifact_projection_evidence(owner_url: str, key: str, name: str) -> dict | None:
+    result = _artifact_owner_read(
+        owner_url,
+        {
+            "op": "artifact_projection_evidence",
+            "key": key,
+            "names": [name],
+            "fields": ["_artifacts"],
+            "include_all_fields": False,
+        },
+    )
+    if result is None:
+        return None
+    (evidence,) = result
+    return evidence
+
+
+def _artifact_publication_manifest(owner_url: str, key: str, name: str) -> dict | None:
+    evidence = _artifact_projection_evidence(owner_url, key, name)
     if not isinstance(evidence, dict) or "bound" not in evidence:
         return None
     return json.loads(evidence["bound"]["manifest"])
@@ -3620,12 +3633,150 @@ def _statement_recipient(cluster, prefer_remote_from):
     return owner, prefix, worker_generation
 
 
-def _statement_on_listeners(listeners, key, language, expected, denied):
+def _statement_projection(value, expected_key):
+    # EchoGenerator preserves the producer input. Parse the final context
+    # block so a title repeated inside a summary cannot hide a dropped field.
+    source = json.loads(value.rsplit("\n", 1)[-1])["context"]["orgs"]
+    assert source["count"] == len(source["members"]) == 1
+    member = source["members"][0]
+    matches = member["key"] == expected_key
+    assert matches, "statement hydrated another source row"
+    return member["value"]
+
+
+def _withheld_statement_manifest(owner_url: str, key: str, name: str) -> dict | None:
+    # The private dependency report retains the publication even when the
+    # projection reader cannot qualify it for release.
+    result = _artifact_owner_read(
+        owner_url, {"op": "artifact_dependency_evidence", "key": key, "names": [name]}
+    )
+    if result is None or not result["report"]["versions"]:
+        return None
+    report = result["report"]
+    manifest = report["versions"][0]
+    fresh = report["freshness"]
+    assert manifest["version"] == fresh["version"] > 0, name
+    assert manifest["generation"] == fresh["published_generation"] > 0, name
+    assert manifest["input_fingerprint"] == fresh["input_fingerprint"], name
+    assert manifest["output_digest"].startswith("sha256:"), name
+    evidence = _artifact_projection_evidence(owner_url, key, name)
+    if evidence is None:
+        return None
+    assert set(evidence) == {"unavailable"}, name
+    return manifest
+
+
+def _check_statement_publications(
+    api,
+    key,
+    expected_key,
+    expected,
+    people_id,
+    orgs_id,
+    memberships_id,
+    generator,
+    start,
+):
+    # A complete document source can still be served, including after restart.
+    summary = _wait_until(
+        _statement_containing(
+            api, "orgs", expected_key, "summary", f"Captured {expected}"
+        )
+    )
+    assert summary, "expected an authorized upstream publication"
+    generated = {"_artifacts.summary.statement": summary}
+    projections = {
+        "org_sql_generated": {**generated, "profile.badge": f"Stored {expected}"},
+        "org_cypher_generated": generated,
+    }
+    owner = _artifact_owner_url(api, people_id, key)
+    # Read a current graph identity independently of the stored publication.
+    graph = api.post("/graphs/org_graph/query", {"query": "RETURN 1"})
+    orgs = int(orgs_id).to_bytes(8, "big")
+    markers = {}
+    for name in ("org_sql", "org_sql_membership", "org_cypher"):
+        manifest = _wait_until(
+            lambda name=name: _artifact_publication_manifest(owner, key, name),
+            timeout=60,
+        )
+        assert manifest is not None, name
+        inherited = set(manifest["inherited_source_table_ids"])
+        corpus = f"srv:{orgs_id}"
+        assert corpus in inherited and len(inherited) == 2, name
+        (marker,) = inherited - {corpus}
+        assert marker.startswith("statement:v1:"), name
+        payload = marker.removeprefix("statement:v1:")
+        frame = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+        assert base64.urlsafe_b64encode(frame).rstrip(b"=").decode() == payload, name
+        if name == "org_cypher":
+            assert frame[:9] == orgs + b"\x02", name
+            assert int.from_bytes(frame[9:17], "big") == int(graph["graph_incarnation"])
+            assert int.from_bytes(frame[17:25], "big") == int(graph["graph_revision"])
+            assert any(frame[25:57]), "missing graph binding digest"
+            assert frame[57:] == b"\x01" + orgs + b"org_graph", name
+        else:
+            selector = orgs_id if name == "org_sql" else memberships_id
+            assert frame == orgs + b"\x01" + int(selector).to_bytes(8, "big"), name
+        assert "inherited_rows" not in manifest, name
+        markers[name] = marker
+
+    for name, projection in projections.items():
+        manifest = _wait_until(
+            lambda name=name: _withheld_statement_manifest(owner, key, name),
+            timeout=60,
+        )
+        assert manifest is not None, name
+        # The selector evidence does not grant a generated projection.
+        inherited = set(manifest["inherited_source_table_ids"])
+        assert {
+            "restore:inherited",
+            f"srv:{memberships_id}",
+            f"srv:{orgs_id}",
+            markers[name.removesuffix("_generated")],
+        } <= inherited, name
+        assert "inherited_rows" not in manifest, name
+        # Match the owner's ConsumedInput.revision to the exact projection
+        # expected at the provider. The two statements use the same row key.
+        digest = hashlib.sha256()
+        canonical = json.dumps(projection, sort_keys=True, separators=(",", ":"))
+        for part in (expected_key.encode(), canonical.encode()):
+            digest.update(len(part).to_bytes(8, "little"))
+            digest.update(part)
+        (source,) = manifest["inputs"]
+        bound = (
+            source["key"] == expected_key
+            and source["revision"] == f"sha256:{digest.hexdigest()}"
+        )
+        assert bound, name
+
+    with generator.lock:
+        prompts = generator.inputs[start:]
+    seen = set()
+    for prompt in prompts:
+        if prompt.partition("\n")[0] != key:
+            continue
+        projection = _statement_projection(prompt, expected_key)
+        if projection == {"title": expected}:
+            continue
+        for name, fields in projections.items():
+            if projection == fields:
+                seen.add(name)
+                break
+        else:
+            pytest.fail("statement provider received an undeclared projection")
+    assert seen == projections.keys()
+
+
+def _statement_on_listeners(listeners, key, language, expected_key, expected, denied):
     # One deadline per language, including followers. A listener that serves
     # the row but cannot prove the artifact must never satisfy this check.
     pending = dict(enumerate(listeners))
     artifact = f"org_{language}"
-    path = f"/tables/people/documents/{key}?fields=_artifacts.{artifact}&consistency=read_index"
+    path = (
+        f"/tables/people/documents/{key}?fields=body,_artifacts.{artifact},"
+        "_artifacts.org_sql_generated,_artifacts.org_cypher_generated"
+        "&consistency=read_index"
+    )
 
     def ready():
         for voter, listener in list(pending.items()):
@@ -3636,7 +3787,12 @@ def _statement_on_listeners(listeners, key, language, expected, denied):
                 continue
             assert response.status_code == 200, (language, voter, response.status_code)
             row = response.json()
-            if artifact not in row.get("_artifacts", {}):
+            # Both generated publications exist at the owner. Their incomplete
+            # audience must suppress only those values on every listener.
+            assert row["body"] == key, voter
+            names = set(row.get("_artifacts", {}))
+            assert names <= {artifact}, (language, voter)
+            if artifact not in names:
                 continue
             value = _statement_from_row(row, artifact)
             permitted = (
@@ -3646,10 +3802,124 @@ def _statement_on_listeners(listeners, key, language, expected, denied):
                 and "Beta" not in value
             )
             assert permitted, (language, voter)
+            exact = _statement_projection(value, expected_key) == {"title": expected}
+            assert exact, (language, voter)
             del pending[voter]
         return not pending
 
     return ready, pending
+
+
+def _statement_readers(listeners):
+    # Auth state is local to each listener. Reuse its credentials across the
+    # restart so a cold read cannot switch to the issuing user's authority.
+    readers = []
+    root = [("people", "read")]
+    hydrated = root + [("orgs", "read")]
+    selectors = [("memberships", "read"), ("org_graph", "read", "graph")]
+    for voter, listener in enumerate(listeners):
+        limited = f"statement_limited_{voter}"
+        missing = f"statement_unhydrated_{voter}"
+        reader = f"statement_reader_{voter}"
+        _create_user(listener, limited, hydrated)
+        _create_user(listener, missing, root + selectors)
+        _create_user(listener, reader, hydrated + selectors)
+        token = listener.post(f"/auth/v1/users/{reader}/api-keys", {"name": "audience"})
+        readers.append(
+            (
+                listener,
+                reader,
+                _basic_auth(limited, limited),
+                _basic_auth(missing, missing),
+                f"Bearer {token['encoded']}",
+            )
+        )
+    return readers
+
+
+def _check_statement_readers(readers, key, expected_key, expected):
+    # An authorized primary row and the org_sql control stay readable when
+    # one of the *other* selectors loses a grant. Both generated projections
+    # exist on the owner, but must stay absent even for the broadest reader.
+    path = (
+        f"/tables/people/documents/{key}?fields=body,_artifacts&consistency=read_index"
+    )
+    all_primary = {"org_sql", "org_cypher", "org_sql_membership"}
+    for voter, (listener, reader, limited, missing, bearer) in enumerate(readers):
+
+        def get(target, credential, stage):
+            def read():
+                response = listener.request_raw(
+                    "GET",
+                    target,
+                    headers={"Authorization": credential},
+                    allow_redirects=False,
+                    timeout=10,
+                )
+                if (
+                    _setup_unavailable(response)
+                    == "storage_read_temporarily_unavailable"
+                ):
+                    return None
+                assert response.status_code == 200, (
+                    voter,
+                    stage,
+                    response.status_code,
+                    round(response.elapsed.total_seconds(), 3),
+                    "deadline" if b"deadline exceeded" in response.content else "other",
+                )
+                return response.json()
+
+            row = _wait_until(read, timeout=30)
+            assert row is not None, (voter, stage, "read unavailable")
+            return row
+
+        def visible(stage, credential, allowed):
+            row = get(path, credential, stage)
+            assert row["body"] == key, (voter, stage, "root")
+            names = set(row.get("_artifacts", {}))
+            assert names == allowed, (voter, stage, names, allowed)
+            for artifact in names:
+                value = _statement_from_row(row, artifact)
+                assert isinstance(value, str), (voter, stage, artifact)
+                matches = _statement_projection(value, expected_key) == {
+                    "title": expected
+                }
+                assert matches, (voter, stage, artifact)
+
+        visible("hydration only", limited, {"org_sql"})
+        visible("selectors only", missing, set())
+        visible("both selectors", bearer, all_primary)
+        permissions = f"/auth/v1/users/{reader}/permissions"
+        for resource, kind, removed in (
+            ("org_graph", "graph", "org_cypher"),
+            ("memberships", "table", "org_sql_membership"),
+        ):
+            revoked = listener.request_raw(
+                "DELETE", f"{permissions}?resource={resource}&resourceType={kind}"
+            )
+            assert revoked.status_code == 204, (voter, resource, revoked.status_code)
+            visible(f"revoked {kind}", bearer, all_primary - {removed})
+            listener.post(
+                permissions,
+                {"resource": resource, "resource_type": kind, "type": "read"},
+            )
+            visible(f"restored {kind}", bearer, all_primary)
+
+        # Every member matches. Visible rows still cannot prove that a
+        # restricted reader may observe the result of a corpus-wide SELECT.
+        policy = f"/auth/v1/users/{reader}/row-filters/memberships"
+        listener.put(policy, {"term": {"active": True}})
+        row = get(
+            f"/tables/memberships/documents/{expected_key}?fields=active",
+            bearer,
+            "matching member",
+        )
+        assert row["active"] is True, voter
+        visible("matching filter", bearer, all_primary - {"org_sql_membership"})
+        unfiltered = listener.request_raw("DELETE", policy)
+        assert unfiltered.status_code in (200, 204), (voter, unfiltered.status_code)
+        visible("filter removed", bearer, all_primary)
 
 
 def _check_statement_artifact_withdrawal(
@@ -3803,6 +4073,12 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
             "title": f"{org.title()} {tier.title()}",
             "body": f"summary {org} {tier}",
             "membership": f"org:{org}:{tier}",
+            # Keep the input large enough for selective path hydration.
+            # Only the badge is granted alongside the generated subfield.
+            "profile": {
+                "badge": f"Stored {org.title()} {tier.title()}",
+                "embedding": [0.125, 0.5, -0.625] * 12,
+            },
         }
         for org in ("alpha", "beta")
         for tier in ("gold", "silver")
@@ -3895,6 +4171,9 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
             if name.endswith("_generated")
             else ["title"]
         )
+        if name == "sql_generated":
+            # Deliberately submit the mixed projection in noncanonical order.
+            fields.insert(0, "profile.badge")
         source = {"query": {"table": "orgs", **statement}, "fields": fields}
         registered = issuer.put(
             f"/tables/people/artifacts/org_{name}/enrichment",
@@ -3919,25 +4198,33 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
             _as(listener, "admin", AUTH_BOOTSTRAP_PASSWORD)
             listeners.append(listener)
 
+    people_id = api.get("/tables/people")["table_id"]
+    orgs_id = api.get("/tables/orgs")["table_id"]
+    memberships_id = api.get("/tables/memberships")["table_id"]
+    readers = _statement_readers(listeners)
+
     def check(key, expected, denied):
         start = len(echo_generator.inputs)
         api.batch_write(
             "people",
             {"inserts": {key: {"body": key}}, "sync_level": "enrichments"},
         )
-        for language in statements:
-            required = (
-                f"Captured {expected}" if language.endswith("_generated") else expected
+        expected_key = next(k for k, row in orgs.items() if row["title"] == expected)
+        _check_statement_publications(
+            api,
+            key,
+            expected_key,
+            expected,
+            people_id,
+            orgs_id,
+            memberships_id,
+            echo_generator,
+            start,
+        )
+        for language in ("sql", "cypher", "sql_membership"):
+            ready, pending = _statement_on_listeners(
+                listeners, key, language, expected_key, expected, denied
             )
-            if isinstance(api, _QuePaxaArtifactApi):
-                ready, pending = _statement_on_listeners(
-                    listeners, key, language, required, denied
-                )
-            else:
-                ready = _statement_containing(
-                    api, "people", key, f"org_{language}", required
-                )
-                pending = {0: api}
             if _wait_until(ready, timeout=60):
                 continue
             # Summarize the read and generation stage without including source data.
@@ -3976,6 +4263,7 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
         for prompt in echo_generator.inputs[start:]:
             assert denied not in prompt and "Beta" not in prompt
         assert not echo_generator.errors
+        _check_statement_readers(readers, key, expected_key, expected)
 
     check(prefix + "1", "Alpha Gold", "Alpha Silver")
     if isinstance(api, _QuePaxaArtifactApi):
@@ -4009,6 +4297,259 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
         request.node.user_properties.append(
             ("quepaxa_statement_grants", "remote-warm-current-cold-both-revoked")
         )
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("selector", ["table", "graph"])
+def test_statement_selector_grants_follow_downstream_full_text(
+    request,
+    selector,
+    stateful_auth_api: AuthApi,  # noqa: F811
+    echo_generator,  # noqa: F811
+):
+    _check_statement_selector_reads(
+        request, stateful_auth_api, echo_generator, selector
+    )
+
+
+@pytest.fixture
+def _statement_policy_credentials(monkeypatch):
+    monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secrets.token_hex(32))
+    monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", "statement-policy-e2e")
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.usefixtures("_statement_policy_credentials")
+def test_statement_selector_native_policy_rechecks_published_membership(
+    request,
+    stateful_auth_api: AuthApi,  # noqa: F811
+    echo_generator,  # noqa: F811
+):
+    _check_statement_selector_reads(
+        request, stateful_auth_api, echo_generator, "table", native_policy=True
+    )
+
+
+def _check_statement_selector_reads(
+    request, api, generator, selector, *, native_policy=False
+):
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    for table in ("orgs", "notes"):
+        _ProjectionTable(api, table, 1, populated=False)
+    reports = _ProjectionTable(api, "reports", 1, populated=False)
+    marker = "celadon archive"
+    api.batch_write(
+        "orgs",
+        {"inserts": {"org": {"title": marker}}, "sync_level": "full_index"},
+    )
+    if selector == "table":
+        resource = "memberships"
+        if native_policy:
+            schema = {
+                "storage_mode": "document",
+                "default_type": "row",
+                "document_schemas": {
+                    "row": {
+                        "schema": {
+                            "type": "object",
+                            "properties": {"tenant": {"type": "keyword"}},
+                            "required": ["tenant"],
+                            "additionalProperties": False,
+                        }
+                    }
+                },
+            }
+            api.create_table(resource, {"num_shards": 1, "schema": schema})
+        else:
+            _ProjectionTable(api, resource, 1, populated=False)
+        membership = {"tenant": "hidden"} if native_policy else {"active": True}
+        api.batch_write(
+            resource,
+            {"inserts": {"org": membership}, "sync_level": "full_index"},
+        )
+        statement = {"sql": {"statement": "SELECT _id FROM memberships ORDER BY _id"}}
+    else:
+        resource = "org_graph"
+        api.post(
+            f"/graphs/{resource}",
+            {"labels": [{"name": "Org", "table": "orgs"}], "relationships": []},
+        )
+        statement = {"cypher": {"graph": resource, "query": "MATCH (o:Org) RETURN o"}}
+    api.put(
+        "/tables/notes/artifacts/brief/enrichment",
+        _enrichment(
+            generator,
+            {"org": {"query": {"table": "orgs", **statement}, "fields": ["title"]}},
+        ),
+    )
+    api.batch_write(
+        "notes",
+        {"inserts": {"note": {"body": "public note"}}, "sync_level": "enrichments"},
+    )
+    assert _wait_until(_statement_containing(api, "notes", "note", "brief", marker))
+    # The report knows only the note key. Its generated input carries the
+    # selector grant even though the report itself runs no statement.
+    api.put(
+        "/tables/reports/artifacts/digest/enrichment",
+        _enrichment(
+            generator,
+            {
+                "brief": {
+                    "document": {"table": "notes", "key_from": "/note"},
+                    "fields": ["_artifacts.brief"],
+                    "required": True,
+                }
+            },
+        ),
+    )
+    reports.create_index(
+        "digest_search",
+        {
+            "type": "full_text",
+            "sources": [{"artifact": "digest", "field": "statement"}],
+        },
+    )
+    api.batch_write(
+        "reports",
+        {
+            "inserts": {"report": {"body": "public report", "note": "note"}},
+            "sync_level": "enrichments",
+        },
+    )
+    assert _wait_until(
+        _statement_containing(api, "reports", "report", "digest", marker)
+    )
+
+    def publication(table, key, artifact):
+        owner = _artifact_owner_url(api, api.get(f"/tables/{table}")["table_id"], key)
+        manifest = _wait_until(
+            lambda: _artifact_publication_manifest(owner, key, artifact)
+        )
+        assert manifest is not None, table
+        inherited = manifest["inherited_source_table_ids"]
+        assert "restore:inherited" not in inherited
+        (evidence,) = [item for item in inherited if item.startswith("statement:v1:")]
+        return evidence, manifest
+
+    note = ("notes", "note", "brief")
+    report = ("reports", "report", "digest")
+    original = {item: publication(*item) for item in (note, report)}
+    assert original[note][0] == original[report][0]
+
+    reader = "report_reader"
+    _create_user(
+        api,
+        reader,
+        [
+            ("reports", "read"),
+            ("notes", "read"),
+            ("orgs", "read"),
+            (resource, "read", selector),
+        ],
+    )
+    auth = {"Authorization": _basic_auth(reader, reader)}
+    path = "/tables/reports/query"
+    search = {
+        "full_text_index": "digest_search",
+        "full_text_search": {"field": "statement", "match": "celadon"},
+        "highlight": {"fields": ["statement"]},
+        "limit": 1,
+    }
+    count = {**search, "count": True, "limit": 0}
+
+    def indexed():
+        response = api.request_raw("POST", path, headers=auth, json=search)
+        if _setup_unavailable(response):
+            return None
+        assert response.status_code == 200, (selector, response.status_code)
+        result = response.json()
+        return response if result["responses"][0]["hits"]["hits"] else None
+
+    def check(allowed, step):
+        response = api.request_raw(
+            "GET",
+            "/tables/reports/documents/report?fields=body,_artifacts",
+            headers=auth,
+        )
+        assert response.status_code == 200, (selector, response.status_code)
+        report = response.json()
+        assert report["body"] == "public report"
+        if allowed:
+            value = _statement_from_row(report, "digest")
+            assert isinstance(value, str) and marker in value, selector
+            ranked = _wait_until(indexed)
+            assert ranked is not None, selector
+            _assert_artifact_highlight(ranked.json(), "report", "digest", "archive")
+            counted = api.request_raw("POST", path, headers=auth, json=count)
+            assert counted.status_code == 200, (selector, counted.status_code)
+            assert counted.json()["responses"][0]["hits"]["total"]["value"] == 1
+            _record_revocation(request, step, response, ranked, counted)
+            return
+        assert "digest" not in report.get("_artifacts", {})
+        assert marker not in response.text and "statement:v1:" not in response.text
+        withheld = []
+        for query in (search, count):
+            denied = api.request_raw("POST", path, headers=auth, json=query)
+            _assert_query_withheld(denied, (marker, "af1:asset:", "public report"))
+            withheld.append(denied)
+        _record_revocation(request, step, response, *withheld)
+
+    def check_transition(visible, serving_policy=None):
+        phase = "restored" if visible else "withdrawn"
+        for cold in (False, True):
+            if cold:
+                _restart_artifact_cluster(api)
+            if serving_policy is not None:
+                assert _wait_until(lambda: serving_policy(visible), timeout=60)
+            for item, retained in original.items():
+                assert publication(*item) == retained, item
+            step = f"selector-cold-{phase}" if cold else f"selector-{phase}"
+            check(visible, step)
+
+    check(True, "selector-initial")
+    # Both restarts must serve the original publication and index with the
+    # generator offline. A fresh run could mask a lost selector dependency.
+    generator.stop()
+    if native_policy:
+        # Confirm the selector owner's serving policy independently. Neither
+        # the reader's permissions nor the stored selector change here.
+        def membership_visible(visible):
+            response = api.request_raw(
+                "GET",
+                "/tables/memberships/documents/org?consistency=read_index",
+                headers=auth,
+            )
+            if response.status_code in (403, 409, 503):
+                return False
+            assert response.status_code in (200, 404), response.status_code
+            if response.status_code == 200:
+                assert response.json()["tenant"] == "hidden"
+            return response.status_code == (200 if visible else 404)
+
+        assert _wait_until(lambda: membership_visible(True))
+        api.post(
+            "/sql",
+            {
+                "statement": "CREATE POLICY visible ON memberships "
+                "USING (tenant = 'visible') WITH CHECK (tenant = 'visible')"
+            },
+        )
+        for action, visible in (("ENABLE", False), ("DISABLE", True)):
+            api.post(
+                "/sql",
+                {"statement": f"ALTER TABLE memberships {action} ROW LEVEL SECURITY"},
+            )
+            check_transition(visible, membership_visible)
+        assert not generator.errors
+        return
+    permissions = f"/auth/v1/users/{reader}/permissions"
+    api.delete(f"{permissions}?resource={resource}&resourceType={selector}")
+    check_transition(False)
+    api.post(
+        permissions, {"resource": resource, "resource_type": selector, "type": "read"}
+    )
+    check_transition(True)
+    assert not generator.errors
 
 
 @pytest.mark.e2e_resource("antfly_process")

@@ -46,9 +46,11 @@ MANAGED_SQL_CHECKS = {
     **{
         f"{MANAGED_COLUMN_CASE}[{role}]": [
             role,
+            "openpgp-import-replay",
             "cold-reopen",
             "decrypt-revoked",
             "public-retained",
+            "import-markers-absent",
         ]
         for role in MANAGED_COLUMN_ROLES
     },
@@ -92,14 +94,20 @@ MANAGED_CHECKPOINTS = managed_cases(
 )
 
 REPLACEMENT_TEST = "test_managed_checkpoint_replacement_cold_reopen"
+SUPERSESSION_TEST = "test_managed_checkpoint_supersede_cold_reopen"
 REPLACEMENT_CATALOGS = ("raft", "quepaxa")
 REPLACEMENT_CASES = {
     f"test_managed_checkpoint_replacement.py::{REPLACEMENT_TEST}[{catalog}]": catalog
     for catalog in REPLACEMENT_CATALOGS
 }
+SUPERSESSION_CASES = {
+    f"test_managed_checkpoint_replacement.py::{SUPERSESSION_TEST}[{catalog}]": catalog
+    for catalog in REPLACEMENT_CATALOGS
+}
 MANAGED_CHECKPOINTS["test_managed_checkpoint_replacement"] = {
     "test_managed_checkpoint_owner_seals_surviving_voter": REPLACEMENT_CATALOGS,
     REPLACEMENT_TEST: REPLACEMENT_CATALOGS,
+    SUPERSESSION_TEST: REPLACEMENT_CATALOGS,
 }
 SNAPSHOT_FOCUS = "managed-snapshot-tls"
 RESTORE_FOCUS = "encrypted-quepaxa-restore"
@@ -262,10 +270,12 @@ RAFT_UPGRADE_FOCUS = "released-raft-verifiers"
 AUTH_UPGRADE_FOCUS = "released-auth-upgrade"
 DIRECTORY_UPGRADE_FOCUS = "released-directory-upgrade"
 INDEX_UPGRADE_FOCUS = "released-indexed-upgrade"
+TRANSFER_UPGRADE_FOCUS = "released-encrypted-transfer"
 RELEASE_VOLUME_FOCUSES = (
     STANDBY_UPGRADE_FOCUS,
     RAFT_UPGRADE_FOCUS,
     INDEX_UPGRADE_FOCUS,
+    TRANSFER_UPGRADE_FOCUS,
 )
 RELEASE_FOCUSES = (*RELEASE_VOLUME_FOCUSES, AUTH_UPGRADE_FOCUS, DIRECTORY_UPGRADE_FOCUS)
 PEER_FOCUS = "consensus-peer-tls"
@@ -304,6 +314,7 @@ REMOTE_DOCUMENT_STATUS = {
     "ranked_reply_unfiltered": 200,
 }
 DERIVED_FOCUS = "encrypted-derived-grants"
+SELECTOR_FOCUS = "statement-selector-grants"
 RAFT_DERIVED_FOCUS = "encrypted-raft-derived-grants"
 QUEPAXA_DERIVED_FOCUS = "encrypted-quepaxa-derived-grants"
 DERIVED_BACKENDS = {
@@ -540,6 +551,63 @@ def derived_matrix(backend):
     }
 
 
+def released_transfer_profile(
+    backend,
+    kind,
+    archive="encrypted-portable",
+    *,
+    order="direct",
+    protection="transfer",
+):
+    shards = 3 if archive == "encrypted-portable" else 1
+    # Each voter owns a session and two stores per shard. Full transfer
+    # protection also verifies the root projection and each shard's WAL and apply.
+    stores = 3 * (1 + 2 * shards)
+    rolling = order != "direct"
+    # Rolling retains two seeds, six distinct writes, one overwritten progress
+    # row and a final write per shard. Each restore adds one more before restart.
+    return {
+        "roll_order": order,
+        "backend": backend,
+        "storage_mode": kind,
+        "backup_format": archive,
+        "protection": protection,
+        "shards": shards,
+        "plaintext_primaries": 3 * shards,
+        "verified_data_stores": stores if protection == "primary" else 2 * stores,
+        "restarted_processes": 6,
+        "cold_rows_per_voter": (10 if rolling else 1) * shards + 1,
+        # All three data voters must reject precommit while every metadata
+        # voter is still on the release. Otherwise only the first two do.
+        "rejected_rows_per_voter": shards * (3 if order == "data-first" else 2)
+        if rolling
+        else 0,
+    }
+
+
+RELEASE_TRANSFERS = {
+    "test_released_plaintext_raft_to_encrypted_quepaxa": {
+        f"{archive}-{kind}": released_transfer_profile("quepaxa", kind, archive)
+        for archive in ("encrypted-portable", "native")
+        for kind in ("document", "relational")
+    },
+    "test_released_plaintext_raft_to_keyed_raft": {
+        f"{profile}-{archive}-{kind}": released_transfer_profile(
+            "raft", kind, archive, protection=profile
+        )
+        for profile in ("primary", "transfer")
+        for archive in ("encrypted-portable", "native")
+        for kind in ("document", "relational")
+    },
+    "test_released_plaintext_raft_rolling_encrypted_transfer": {
+        f"{order}-{backend}-{kind}": released_transfer_profile(
+            backend, kind, order=order
+        )
+        for order in ("metadata-first", "data-first", "node-order", "leader-first")
+        for backend in ("raft", "quepaxa")
+        for kind in ("document", "relational")
+    },
+}
 TENANT_STORAGE_ROUTES = {
     "raft-protected": ("raft", "raft"),
     "quepaxa-protected": ("quepaxa", "quepaxa"),
@@ -572,6 +640,11 @@ FOCUSED = {
             )
         },
     },
+    TRANSFER_UPGRADE_FOCUS: {
+        "test_backup_restore": {
+            name: tuple(variants) for name, variants in RELEASE_TRANSFERS.items()
+        }
+    },
     AUTH_UPGRADE_FOCUS: {
         "test_standby": {"test_released_auth_store_upgrade": (None,)},
     },
@@ -586,12 +659,25 @@ FOCUSED = {
     STANDBY_UPGRADE_FOCUS: {
         "test_standby": {"test_released_plaintext_standby_verifier_upgrade": (None,)},
     },
+    SELECTOR_FOCUS: {
+        "test_context_sources_auth": {
+            "test_statement_selector_grants_follow_downstream_full_text": (
+                "table",
+                "graph",
+            ),
+            "test_statement_selector_native_policy_rechecks_published_membership": (
+                None,
+            ),
+        },
+    },
     STANDBY_FOCUS: {
         "test_standby": {
             STANDBY_METADATA_CASE: (None,),
             "test_standby_promotion_preserves_context_vectors": (None,),
             "test_standby_promotion_preserves_artifact_source_access": (None,),
             "test_standby_promotion_preserves_ranked_graph_grants": (None,),
+            "test_standby_promotion_preserves_statement_grants": (None,),
+            "test_standby_promotion_preserves_cypher_statement_grants": (None,),
         },
     },
     ROTATION_FOCUS: {
@@ -966,10 +1052,20 @@ DERIVED_STORAGE_CASES = {
 DATA_ACCOUNT_CASES = expected_cases(FOCUSED[DATA_ACCOUNT_FOCUS])
 PEER_DISK_CASES = expected_cases(FOCUSED[PEER_DISK_FOCUS])
 MANAGED_SQL_CASES = expected_cases(FOCUSED[MANAGED_SQL_FOCUS])
-ROTATION_CASES = expected_cases(FOCUSED[ROTATION_FOCUS])
+ROTATION_CASES = {
+    f"test_managed_enrollment.py::test_live_replica_rotation_waits_for_quorum[{catalog}]": catalog
+    for catalog in ("raft", "quepaxa")
+}
 RANKED_CASES = expected_cases(FOCUSED[RANKED_FOCUS])
 REMOTE_DOCUMENT_CASES = expected_cases(FOCUSED[REMOTE_DOCUMENT_FOCUS])
-ARCHIVE_REMOUNT_CASES = expected_cases(FOCUSED[NATIVE_FOCUS])
+RELEASE_TRANSFER_CASES = {
+    f"test_backup_restore.py::{name}[{variant}]": profile
+    for name, variants in RELEASE_TRANSFERS.items()
+    for variant, profile in variants.items()
+}
+ARCHIVE_REMOUNT_CASES = (
+    expected_cases(FOCUSED[NATIVE_FOCUS]) | RELEASE_TRANSFER_CASES.keys()
+)
 STANDBY_REMOUNT_CASES = expected_cases(FOCUSED[STANDBY_FOCUS]) | expected_cases(
     FOCUSED[STANDBY_UPGRADE_FOCUS]
 )
@@ -1401,6 +1497,19 @@ def query_revocation_steps(test):
     variant = variant.removesuffix("]")
     denied = ("403",)
     withdrawn = ("401:401", "403:401")
+    if name in (
+        "test_statement_selector_grants_follow_downstream_full_text",
+        "test_statement_selector_native_policy_rechecks_published_membership",
+    ):
+        # The public row stays readable. The test checks that withdrawal
+        # removes its artifact and withholds both ranked search and count.
+        return {
+            "selector-initial": ("200:200:200",),
+            "selector-withdrawn": ("200:403:403",),
+            "selector-cold-withdrawn": ("200:403:403",),
+            "selector-restored": ("200:200:200",),
+            "selector-cold-restored": ("200:200:200",),
+        }
     if name == "test_remote_document_grant_revocation":
         # Each completed owner response is withheld, then the same key
         # must see the narrowed and restored rows on fresh owner reads.
@@ -1470,6 +1579,27 @@ def query_revocation_steps(test):
         }
     if name == "test_query_builder_coordinated_revocation":
         return dict.fromkeys(("describe_table", "submit_query"), ("403:403:403:403",))
+    if name == "test_standby_promotion_preserves_cypher_statement_grants":
+        return {
+            "graph-regrant": ("200:403:200",),
+            "graph-withdrawal": ("200:403",),
+            "primary-cypher": ("200:200:403:403:401",),
+            "promoted-cypher": ("200:200:403:403:401",),
+            "primary-cypher-index": ("200:200:403:403",),
+            "promoted-cypher-index": ("200:200:403:403",),
+            "primary-digest-index": ("200:200:403:403",),
+            "promoted-digest-index": ("200:200:403:403",),
+        }
+    if name == "test_standby_promotion_preserves_statement_grants":
+        # Both seeded and streamed manifests require a selector grant. The
+        # credential withdrawn in the live stream cannot read either table.
+        return {
+            "selector-regrant": ("200:403:200",),
+            "primary-statement": ("200:200:403:403:401",),
+            "promoted-statement": ("200:200:403:403:401",),
+            "primary-digest-index": ("200:200:403:403",),
+            "promoted-digest-index": ("200:200:403:403",),
+        }
     if name in (
         "test_standby_promotion_preserves_context_vectors",
         "test_standby_promotion_preserves_ranked_graph_grants",
@@ -1573,6 +1703,29 @@ def managed_sql_grants(case, unmatched):
     if not math.isfinite(elapsed) or elapsed <= 0:
         raise ValueError(f"invalid managed SQL elapsed time: {test}")
     return {"checks": checks, "elapsed_seconds": elapsed}
+
+
+def released_transfer(case, name, unmatched):
+    error = f"invalid released transfer evidence: {name}"
+    props = case.findall("./properties/property[@name='released_transfer']")
+    if len(props) != 1:
+        raise ValueError(error)
+    try:
+        row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(error) from exc
+    expected = RELEASE_TRANSFER_CASES[name]
+    # Includes any additional catalog or index envelopes on the exact cold cut.
+    envelopes = row.get("unchanged_envelopes") if isinstance(row, dict) else None
+    if (
+        type(envelopes) is not int
+        or envelopes < expected["verified_data_stores"]
+        or row != dict(expected, unchanged_envelopes=envelopes)
+        or any(type(row[key]) is not type(value) for key, value in expected.items())
+    ):
+        raise ValueError(error)
+    unmatched.remove(props[0])
+    return row
 
 
 def maintenance_job_recovery(case, name, unmatched):
@@ -1845,45 +1998,50 @@ def quepaxa_successors(case, restore, unmatched):
     return report
 
 
-def checkpoint_replacement(case, catalog, unmatched):
-    """Reconcile the sealed prefix, voter slot and live policy on both cold reads."""
-    message = f"invalid managed checkpoint replacement evidence for {catalog}"
-    props = case.findall(
-        "./properties/property[@name='managed_checkpoint_replacement']"
-    )
+def _checkpoint_record(case, catalog, family, positions, vectors):
+    """Read one catalog-bound case property with exact unsigned positions."""
+    message = f"invalid managed checkpoint {family} evidence for {catalog}"
+    props = case.findall(f"./properties/property[@name='managed_checkpoint_{family}']")
     if len(props) != 1:
         raise ValueError(message)
     try:
         row = json.loads(props[0].get("value", ""), object_pairs_hook=unique_fields)
     except (ValueError, RecursionError) as exc:
         raise ValueError(message) from exc
-    positions = (
-        "group",
-        "source",
-        "alternate",
-        "sealed",
-        "rows",
-        "previous_revision",
-        "successor_revision",
-    )
-    rosters = ("previous", "successors", "revoked")
-    observations = ("cold_applied", "cold_revisions")
     if (
         not isinstance(row, dict)
-        or row.keys() != {"catalog", *observations, *positions, *rosters}
+        or row.keys() != {"catalog", *positions, *vectors}
         or row["catalog"] != catalog
     ):
         raise ValueError(message)
-    for field in (*rosters, *observations):
+    for field, length in vectors.items():
         values = row[field]
-        if not isinstance(values, list) or len(values) != (
-            2 if field in observations else 3
-        ):
+        if not isinstance(values, list) or len(values) != length:
             raise ValueError(message)
         if any(type(n) is not int or not 0 < n < 2**64 for n in values):
             raise ValueError(message)
     if any(type(row[k]) is not int or not 0 < row[k] < 2**64 for k in positions):
         raise ValueError(message)
+    return props[0], row, message
+
+
+def checkpoint_replacement(case, catalog, unmatched):
+    """Reconcile the sealed prefix, voter slot and live policy on both cold reads."""
+    prop, row, message = _checkpoint_record(
+        case,
+        catalog,
+        "replacement",
+        (
+            "group",
+            "source",
+            "alternate",
+            "sealed",
+            "rows",
+            "previous_revision",
+            "successor_revision",
+        ),
+        dict(previous=3, successors=3, revoked=3, cold_applied=2, cold_revisions=2),
+    )
     before, after = row["previous"], row["successors"]
     first, second = row["cold_applied"]
     if (
@@ -1902,7 +2060,29 @@ def checkpoint_replacement(case, catalog, unmatched):
         or row["rows"] != 4
     ):
         raise ValueError(message)
-    unmatched.remove(props[0])
+    unmatched.remove(prop)
+    return row
+
+
+def checkpoint_supersession(case, catalog, unmatched):
+    """Require a strictly higher election term and the same cold publication."""
+    prop, row, message = _checkpoint_record(
+        case,
+        catalog,
+        "supersession",
+        ("group", "published_revision", "cold_revision", "cold_applied"),
+        dict(successors=3, terms=2),
+    )
+    voters = row["successors"]
+    old, new = row["terms"]
+    if (
+        voters != sorted(set(voters))
+        or not set(voters) <= {4, 5, 6, 7}
+        or old >= new
+        or row["published_revision"] != row["cold_revision"]
+    ):
+        raise ValueError(message)
+    unmatched.remove(prop)
     return row
 
 
@@ -1949,6 +2129,7 @@ def managed_rotation_progress(receipts):
 # entire report so duplicate or misplaced evidence cannot hide alongside
 # a complete set of passing cases, including in a selected rerun.
 CASE_EVIDENCE = {
+    "released_transfer": "released transfer",
     "relay_": "relay",
     "native_manifest_": "native manifest",
     "loopback_s3_": "loopback S3 TLS",
@@ -1958,6 +2139,7 @@ CASE_EVIDENCE = {
     "quepaxa_restore": "QuePaxa restore",
     "quepaxa_statement_grants": "QuePaxa statement grant",
     "managed_checkpoint_replacement": "managed checkpoint replacement",
+    "managed_checkpoint_supersession": "managed checkpoint supersession",
     "secondary_index_recovery": "secondary index",
     "cold_data_account": "cold data account recovery",
     "query_revocation": "query revocation",
@@ -2108,6 +2290,10 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                 )
         elif markers:
             raise ValueError(f"misplaced encrypted volume evidence: {name}")
+        if name in RELEASE_TRANSFER_CASES:
+            timings.setdefault("released_transfers", {})[name] = released_transfer(
+                case, name, pending["released_transfer"]
+            )
         if name in SECONDARY_CASES:
             backend, voters, profile = SECONDARY_CASES[name]
             facts = case.findall(
@@ -2199,12 +2385,21 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
                     case, catalog, pending["managed_checkpoint_replacement"]
                 )
             )
+        if catalog := SUPERSESSION_CASES.get(name):
+            timings.setdefault("managed_checkpoint_supersession", {})[catalog] = (
+                checkpoint_supersession(
+                    case, catalog, pending["managed_checkpoint_supersession"]
+                )
+            )
         if expected_marker and name in MANAGED_SQL_CASES:
             timings.setdefault("managed_sql_grants", {})[name] = managed_sql_grants(
                 case, pending["managed_sql_grant"]
             )
         if name in ROTATION_CASES:
-            timings["local_managed_rotation"] = managed_rotation_progress(managed)
+            catalog = ROTATION_CASES[name]
+            timings.setdefault("local_managed_rotation", {})[catalog] = (
+                managed_rotation_progress(managed)
+            )
         elif managed:
             raise ValueError("misplaced local managed rotation evidence")
         if name in CATALOG_CASES or rotations:
@@ -2512,6 +2707,7 @@ def qualify_focused(
         QUEPAXA_DERIVED_FOCUS,
         REMOTE_DOCUMENT_FOCUS,
         INDEX_UPGRADE_FOCUS,
+        TRANSFER_UPGRADE_FOCUS,
         TENANT_STORAGE_FOCUS,
         TENANT_CHAIN_FOCUS,
         TENANT_FLEET_FOCUS,
@@ -2557,6 +2753,7 @@ def qualify_focused(
         }
         if focus in (
             NATIVE_FOCUS,
+            TRANSFER_UPGRADE_FOCUS,
             STANDBY_FOCUS,
             STANDBY_UPGRADE_FOCUS,
             PEER_DISK_FOCUS,
