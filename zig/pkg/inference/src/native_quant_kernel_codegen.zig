@@ -159,8 +159,6 @@ fn checkMetalRuntimeExternalHelpers(allocator: std.mem.Allocator, split: MetalRu
 // this marker-delimited region. The standalone candidate sources and embedded
 // bundle are both rendered from the compiler registry.
 const cuda_runtime_source_path = "src/ops/cuda/artifacts/inference_cuda_kernels.cu";
-const cuda_shared_helpers_begin = "// quant-kernel-codegen:begin shared CUDA helpers (do not edit; run: zig build quant-kernel-codegen -- --write)";
-const cuda_shared_helpers_end = "// quant-kernel-codegen:end shared CUDA helpers";
 
 const NativeSourceOwner = struct {
     begin: []const u8,
@@ -182,7 +180,6 @@ fn nativeSourceOwners(comptime owner_types: anytype) [owner_types.len]NativeSour
 }
 const metal_source_owners = [_]NativeSourceOwner{
     .{ .begin = metal_runtime_region_begin_marker, .render = quant_kernel_compiler.renderMetalRuntimeQuantRegion, .split = splitMetalRuntimeRegion, .validate = checkMetalRuntimeExternalHelpers },
-    nativeSourceOwner("           // quant-kernel-codegen:begin compatibility Metal attention (do not edit; run: zig build quant-kernel-codegen -- --write)", "           // quant-kernel-codegen:end compatibility Metal attention", quant_kernel_compiler.renderMetalRuntimeCompatibilityAttentionRegion),
 };
 fn validateCudaAttentionHelpers(_: std.mem.Allocator, split: SourceRegion) !void {
     try quant_kernel_compiler.validateCudaRuntimeAttentionExternalHelpers(split.prefix);
@@ -191,7 +188,6 @@ fn validateCudaDevMatmulHelpers(_: std.mem.Allocator, split: SourceRegion) !void
     try quant_kernel_compiler.validateCudaRuntimeDevMatmulExternalHelpers(split.prefix);
 }
 const cuda_runtime_source_owners = [_]NativeSourceOwner{
-    nativeSourceOwner(cuda_shared_helpers_begin, cuda_shared_helpers_end, cuda_renderer.renderRuntimeSharedHelpers),
     .{ .begin = cuda_runtime_attention_region_begin_marker, .render = quant_kernel_compiler.renderCudaRuntimeAttentionRegion, .split = splitCudaRuntimeAttentionRegion, .validate = validateCudaAttentionHelpers },
     .{ .begin = cuda_runtime_dev_matmul_region_begin_marker, .render = quant_kernel_compiler.renderCudaRuntimeDevMatmulRegion, .split = splitCudaRuntimeDevMatmulRegion, .validate = validateCudaDevMatmulHelpers },
 };
@@ -1035,27 +1031,4 @@ test "quant kernel codegen write creates parent directories" {
     const actual = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(64));
     defer std.testing.allocator.free(actual);
     try std.testing.expectEqualStrings("generated", actual);
-}
-
-test "quant kernel codegen shared CUDA helper region fails closed and owns each definition once" {
-    const begin = cuda_shared_helpers_begin ++ "\n";
-    const end = cuda_shared_helpers_end ++ "\n";
-    const split = try splitSourceRegion("prefix\n" ++ begin ++ "body\n" ++ end ++ "suffix", cuda_shared_helpers_begin, cuda_shared_helpers_end);
-    try std.testing.expectEqualStrings("body\n", split.region);
-    try std.testing.expectError(error.SourceRegionMarkerMissing, splitSourceRegion(begin, cuda_shared_helpers_begin, cuda_shared_helpers_end));
-    try std.testing.expectError(error.SourceRegionMarkerDuplicate, splitSourceRegion(begin ++ begin ++ end, cuda_shared_helpers_begin, cuda_shared_helpers_end));
-    try std.testing.expectError(error.SourceRegionMarkerDuplicate, splitSourceRegion(begin ++ end ++ end, cuda_shared_helpers_begin, cuda_shared_helpers_end));
-    try std.testing.expectError(error.SourceRegionMarkerMissing, splitSourceRegion(end ++ begin, cuda_shared_helpers_begin, cuda_shared_helpers_end));
-    const contents = try readCudaRuntimeSource(std.testing.allocator, std.testing.io);
-    defer std.testing.allocator.free(contents);
-    const actual = try splitSourceRegion(contents, cuda_shared_helpers_begin, cuda_shared_helpers_end);
-    const expected = try cuda_renderer.renderRuntimeSharedHelpers(std.testing.allocator);
-    defer std.testing.allocator.free(expected);
-    try std.testing.expectEqualStrings(expected, actual.region);
-    try std.testing.expect(std.mem.indexOf(u8, actual.prefix, "__global__") == null);
-    for (cuda_renderer.runtime_shared_helpers) |helper| {
-        const source = try helper.renderRuntimeAlloc(std.testing.allocator);
-        defer std.testing.allocator.free(source);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, contents, source));
-    }
 }

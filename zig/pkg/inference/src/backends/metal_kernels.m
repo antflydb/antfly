@@ -26427,7 +26427,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    antfly_prefill_attention_dsplit<512u>(q, encoded_key, v_bytes, block_table, output, p, spans, shmem, lane, sgitg, tg);\n"
            "}\n"
            // tile-codegen:end attention.prefill_sg8 family
-           // quant-kernel-codegen:begin compatibility Metal attention (do not edit; run: zig build quant-kernel-codegen -- --write)
+           // tile-codegen:begin attention.metal_paged_compatibility family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void paged_attention_f16_compact_window(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    antfly_paged_decode_body<antfly_metal_paged_attention_params, 256u, true>(q, encoded_key, v_bytes, block_table, sinks, output, p, shmem, tid, lane, sgitg, tg);\n"
            "}\n"
@@ -26529,7 +26529,7 @@ static NSString *antfly_metal_shader_source(void) {
            "#undef ANTFLY_COMPAT_PAGE_TOKEN\n"
            "#undef ANTFLY_COMPAT_PREFILL_PARAMS\n"
            "#undef ANTFLY_COMPAT_PREFILL_KERNEL\n"
-           // quant-kernel-codegen:end compatibility Metal attention
+           // tile-codegen:end attention.metal_paged_compatibility family
            // tile-codegen:begin attention.decode_wide family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "inline float4 antfly_decode_wide_query4(device const float *q) { return float4(*reinterpret_cast<device const packed_float4 *>(q)); }\n"
            "inline float4 antfly_decode_wide_cache4(device const half *kv) { return float4(half4(*reinterpret_cast<device const packed_half4 *>(kv))); }\n"

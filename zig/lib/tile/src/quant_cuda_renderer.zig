@@ -2230,6 +2230,15 @@ pub const runtime_shared_helpers = [_]SourceFragment{
     helper_q6_k_sub_scale_f32,
 };
 
+/// The shared CUDA helper region of the runtime bundle, a tile region
+/// rendered at generator run time (formerly quant-kernel-codegen).
+pub const SharedHelpersOwner = struct {
+    pub const path = "src/ops/cuda/artifacts/inference_cuda_kernels.cu";
+    pub const indent = "";
+    pub const family = "quant_cuda.shared_helpers";
+    pub const render = renderRuntimeSharedHelpers;
+};
+
 pub fn renderRuntimeSharedHelpers(allocator: std.mem.Allocator) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);

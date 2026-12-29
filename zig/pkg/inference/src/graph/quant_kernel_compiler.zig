@@ -4751,18 +4751,8 @@ pub fn renderMetalRuntimeQuantRegion(allocator: std.mem.Allocator) ![]u8 {
     return encodeMetalRuntimeSource(allocator, try std.mem.concat(arena, u8, &.{ body, florence }));
 }
 
-pub fn renderMetalRuntimeCompatibilityAttentionRegion(allocator: std.mem.Allocator) ![]u8 {
-    const body = try metal_renderer.renderCompatibilityRuntimeAttention(allocator);
-    defer allocator.free(body);
-    return encodeMetalRuntimeSource(allocator, body);
-}
-
 fn encodeMetalRuntimeSource(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
-    const encoding = @import("../tile/source_boundary.zig");
-    const policy = encoding.MetalLines{ .skip_empty = true, .terminated_only = false };
-    const result = try allocator.alloc(u8, encoding.metalEncodedSize(body, "           ", policy));
-    encoding.encodeMetal(result, body, "           ", policy);
-    return result;
+    return metal_renderer.encodeRuntimeRegion(allocator, body);
 }
 
 const MetalSmallBatchHeader = struct {

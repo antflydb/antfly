@@ -24,7 +24,7 @@
 
 using namespace nvcuda;
 
-// quant-kernel-codegen:begin shared CUDA helpers (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.shared_helpers family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #ifndef ANTFLY_CAUSAL_KEY_WINDOW_PHASES
 #define ANTFLY_CAUSAL_KEY_WINDOW_PHASES
 #define ANTFLY_CAUSAL_KEY_END(TempType, Query, Count, Offset, End) \
@@ -447,7 +447,7 @@ __device__ __forceinline__ float antfly_q6_k_sub_scale_f32(const unsigned char *
     return v7;
 }
 
-// quant-kernel-codegen:end shared CUDA helpers
+// tile-codegen:end quant_cuda.shared_helpers family
 
 __device__ __forceinline__ void antfly_store_half_bytes(unsigned char* dst, float value);
 __device__ __forceinline__ float antfly_device_warp_reduce_max_f32(float v);

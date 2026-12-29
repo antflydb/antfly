@@ -476,6 +476,29 @@ pub fn renderCompatibilityAttention(allocator: std.mem.Allocator, kernel_id: []c
     return out.toOwnedSlice(allocator);
 }
 
+/// The compatibility paged attention region of metal_kernels.m, encoded as
+/// Objective-C string lines; a tile region rendered at generator run time
+/// (formerly quant-kernel-codegen).
+pub const CompatibilityAttentionOwner = struct {
+    pub const path = "src/backends/metal_kernels.m";
+    pub const indent = "           ";
+    pub const family = "attention.metal_paged_compatibility";
+    pub fn render(allocator: std.mem.Allocator) ![]u8 {
+        const body = try renderCompatibilityRuntimeAttention(allocator);
+        defer allocator.free(body);
+        return encodeRuntimeRegion(allocator, body);
+    }
+};
+
+/// Objective-C string lines of a runtime region body (empty lines skipped).
+pub fn encodeRuntimeRegion(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
+    const encoding = @import("source_boundary.zig");
+    const policy = encoding.MetalLines{ .skip_empty = true, .terminated_only = false };
+    const result = try allocator.alloc(u8, encoding.metalEncodedSize(body, "           ", policy));
+    encoding.encodeMetal(result, body, "           ", policy);
+    return result;
+}
+
 pub fn renderCompatibilityRuntimeAttention(allocator: std.mem.Allocator) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
