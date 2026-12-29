@@ -42,6 +42,7 @@ const background_runtime = @import("antfly_local_sources").storage_background_ru
 const resource_manager = @import("antfly_local_sources").storage_resource_manager;
 const linked_storage = control_only_storage_sources;
 pub const DataApplyStore = if (linked_storage) data_apply_client.RaftApplyStore else data_storage.RaftApplyStore;
+pub const DataApplyStoreConfig = if (linked_storage) data_apply_client.RaftApplyStoreConfig else data_storage.RaftApplyStoreConfig;
 
 pub const ManagedHostConfig = struct {
     host: host_mod.HostConfig,

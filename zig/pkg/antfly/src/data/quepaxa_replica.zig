@@ -453,18 +453,7 @@ pub fn Replica(comptime voters: usize) type {
             }
 
             pub fn requireSnapshotUnchanged(self: *const MountedCompaction) !void {
-                const io = self.source.genesis.io;
-                const dir = try self.generation.openDir(io, self.source.genesis.dir);
-                defer dir.close(io);
-                try self.requireSnapshotIn(dir);
-            }
-
-            fn requireSnapshotIn(self: *const MountedCompaction, dir: std.Io.Dir) !void {
-                const actual = dir.statFile(self.source.genesis.io, voter_wal.snapshot_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                    error.FileNotFound => return error.InvalidApplicationSnapshot,
-                    else => return err,
-                };
-                try requireSnapshotStat(self.snapshot_stat, actual);
+                try self.source.requireStagedSnapshot(self.generation, self.snapshot_stat);
             }
 
             /// Both routes have drained. Keep the already verified WAL and
@@ -476,7 +465,7 @@ pub fn Replica(comptime voters: usize) type {
                 const root = source.genesis.dir;
                 const dir = try self.generation.openDir(io, root);
                 errdefer dir.close(io);
-                try self.requireSnapshotIn(dir);
+                try requireSnapshotIn(io, dir, self.snapshot_stat);
                 try self.rewrite.finish(&source.log);
                 var replacement = try source.openCompactedCheckpoint(dir, &self.rewrite.log, self.generation);
                 defer if (replacement) |*cursor| cursor.deinit();
@@ -728,9 +717,22 @@ pub fn Replica(comptime voters: usize) type {
         }
 
         fn requireSnapshotStat(expected: std.Io.File.Stat, actual: std.Io.File.Stat) !void {
-            if (actual.kind != .file or expected.inode != actual.inode or expected.size != actual.size or
-                !std.meta.eql(expected.mtime, actual.mtime) or !std.meta.eql(expected.ctime, actual.ctime))
-                return error.InvalidApplicationSnapshot;
+            if (actual.kind != .file or !snapshot_files.sameVersion(expected, actual)) return error.InvalidApplicationSnapshot;
+        }
+
+        fn requireSnapshotIn(io: std.Io, dir: std.Io.Dir, expected: std.Io.File.Stat) !void {
+            const actual = dir.statFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return error.InvalidApplicationSnapshot,
+                else => return err,
+            };
+            try requireSnapshotStat(expected, actual);
+        }
+
+        fn requireStagedSnapshot(self: *const Self, generation: voter_wal.Generation, expected: std.Io.File.Stat) !void {
+            const io = self.genesis.io;
+            const dir = try generation.openDir(io, self.genesis.dir);
+            defer dir.close(io);
+            try requireSnapshotIn(io, dir, expected);
         }
 
         fn stageCompactionSnapshot(self: *Self, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation, key: [32]u8) !std.Io.File.Stat {
@@ -766,6 +768,7 @@ pub fn Replica(comptime voters: usize) type {
             pinned: Log.VoterRewrite,
             journal: wal.WAL,
             log: Log,
+            snapshot_stat: std.Io.File.Stat,
             publishing: bool = false,
 
             pub fn deinit(self: *MountedSnapshotCatchUp) void {
@@ -779,9 +782,15 @@ pub fn Replica(comptime voters: usize) type {
             /// Avoid draining a voter that recovered while staging ran.
             pub fn stillNeeded(self: *const MountedSnapshotCatchUp) !bool {
                 const source = self.source;
-                try source.peer.mutex.lock(source.peer.io);
-                defer source.peer.mutex.unlock(source.peer.io);
-                return source.canCatchUpTo(self.generation.snapshot.index);
+                {
+                    try source.peer.mutex.lock(source.peer.io);
+                    defer source.peer.mutex.unlock(source.peer.io);
+                    if (!source.canCatchUpTo(self.generation.snapshot.index)) return false;
+                }
+                // The checked package can wait for a later reconcile pass.
+                // Keep a working voter mounted if the stage changed meanwhile.
+                try source.requireStagedSnapshot(self.generation, self.snapshot_stat);
+                return true;
             }
 
             /// The host has drained both routes. Ordinary startup selects
@@ -790,6 +799,7 @@ pub fn Replica(comptime voters: usize) type {
                 const source = self.source;
                 if (source.registration != null) return error.ReplicaStillServing;
                 if (!try self.pinned.finishCatchUp(&source.log, &self.log)) return;
+                try source.requireStagedSnapshot(self.generation, self.snapshot_stat);
                 try self.generation.publishTracked(source.genesis.io, source.genesis.dir, &self.publishing);
             }
         };
@@ -846,11 +856,13 @@ pub fn Replica(comptime voters: usize) type {
             errdefer candidate.log.deinit();
             try candidate.journal.sync(true);
 
-            const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
-            defer file.close(io);
-            const image = try self.checkedVoterSnapshot(io, file, &candidate.log, generation, key);
+            const package = try snapshot_files.Published.openFile(io, dir, voter_wal.snapshot_name, null, error.InvalidApplicationSnapshot);
+            defer package.file.close(io);
+            const image = try self.checkedVoterSnapshot(io, package.file, &candidate.log, generation, key);
             const Results = @import("../quepaxa/results.zig").Results;
-            try Results.verifySnapshotFile(&candidate.log, image.cut.index, io, file, image.results_offset, image.results_len, image.results_encoding, TableApply.QuePaxaResults.rejection);
+            try Results.verifySnapshotFile(&candidate.log, image.cut.index, io, package.file, image.results_offset, image.results_len, image.results_encoding, TableApply.QuePaxaResults.rejection);
+            try package.requireCurrent(io, dir);
+            candidate.snapshot_stat = package.before;
             // Provision only the private cursor. Startup installs the native
             // projection after the generation selector is durable.
             var checkpoint = try Checkpoint.openWithResults(io, dir, &candidate.log, self.machine.stateMachine(), .create, self.results.observer());

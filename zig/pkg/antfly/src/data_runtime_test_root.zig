@@ -2877,7 +2877,23 @@ test "QuePaxa data voter resumes selected snapshot after interrupted native inst
     var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
     defer worker.deinit();
     const io = worker.io();
-    var scenario = try io.concurrent(QuePaxaWorkHandoff.runVoterSnapshotCatchUp, .{ io, dir.dir, root });
+    var scenario = try io.concurrent(QuePaxaWorkHandoff.runVoterSnapshotCatchUp, .{ io, dir.dir, root, null });
+    try scenario.await(io);
+}
+
+test "QuePaxa data voter resumes selected snapshot after interrupted protected staging" {
+    const a = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
+    defer worker.deinit();
+    const io = worker.io();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const root = try dir.dir.realPathFileAlloc(io, ".", scratch);
+    const keys = try QuePaxaWorkHandoff.SnapshotKeyrings.init(scratch, io, dir.dir);
+    var scenario = try io.concurrent(QuePaxaWorkHandoff.runVoterSnapshotCatchUp, .{ io, dir.dir, root, keys });
     try scenario.await(io);
 }
 
@@ -3063,8 +3079,33 @@ const QuePaxaWorkHandoff = struct {
         .{ .node_id = 3, .store_id = 13, .root_incarnation = 103, .root_public_key = @splat(53) },
     };
 
+    const SnapshotKeyrings = struct {
+        transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring,
+        disks: [3][]const u8,
+
+        fn init(scratch: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !SnapshotKeyrings {
+            return .{
+                .transfer = .{ .scope = @splat(19), .keyring_path = try ring(scratch, io, dir, "wire", 0xaa) },
+                .disks = .{
+                    try ring(scratch, io, dir, "donor", 0xbb),
+                    try ring(scratch, io, dir, "peer", 0xcc),
+                    try ring(scratch, io, dir, "receiver", 0xdd),
+                },
+            };
+        }
+
+        fn ring(scratch: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, comptime id: []const u8, byte: u8) ![]const u8 {
+            const key = std.fmt.bytesToHex(@as([32]u8, @splat(byte)), .lower);
+            const entry = .{ .id = id, .key = @as([]const u8, &key) };
+            const raw = try std.json.Stringify.valueAlloc(scratch, .{ .active = id, .keys = &[_]@TypeOf(entry){entry} }, .{});
+            try dir.writeFile(io, .{ .sub_path = id ++ ".json", .data = raw });
+            return dir.realPathFileAlloc(io, id ++ ".json", scratch);
+        }
+    };
+
     const Network = struct {
         router: replicas.Router,
+        keyrings: ?SnapshotKeyrings = null,
         isolated: std.atomic.Value(u64) = .init(0),
         hold_snapshot: std.atomic.Value(bool) = .init(false),
         snapshot_key: [32]u8 = undefined,
@@ -3187,8 +3228,17 @@ const QuePaxaWorkHandoff = struct {
             errdefer self.apply.deinit();
             self.bound = try Bound.init(&self.apply.write_source);
             errdefer self.bound.deinitOwner();
+            if (network.keyrings) |keys| try @import("storage/kernel_owner_client.zig").Context.configureTableDirectoryKeys(self.bound.context.handle, self.root, keys.disks[index]);
             try self.bound.owner.startApplyControl(io);
-            self.projection = try ApplyStore.init(a, .{ .root_dir = self.root, .native_source_delegate = true, .context = self.bound.context.handle });
+            const cfg: @import("raft/managed_host.zig").DataApplyStoreConfig = .{
+                .root_dir = self.root,
+                .native_source_delegate = true,
+                .context = self.bound.context.handle,
+            };
+            self.projection = if (network.keyrings) |keys|
+                try ApplyStore.initNodeWithSnapshot(a, cfg, keys.disks[index], keys.transfer)
+            else
+                try ApplyStore.init(a, cfg);
             errdefer self.projection.deinit();
             self.apply.kernel_owner_source = self.bound.owner;
             self.apply.topology_apply_store = &self.projection;
@@ -3378,7 +3428,7 @@ const QuePaxaWorkHandoff = struct {
         return .{ .writes = write, .sync_level = .write, .source_producer = .ordinary };
     }
 
-    fn runVoterSnapshotCatchUp(original_io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
+    fn runVoterSnapshotCatchUp(original_io: std.Io, dir: std.Io.Dir, root: []const u8, keyrings: ?SnapshotKeyrings) !void {
         const SelectorFault = @import("quepaxa/selector_fault.zig");
         var vtable: std.Io.VTable = undefined;
         const io = SelectorFault.wrap(original_io, &vtable);
@@ -3397,7 +3447,7 @@ const QuePaxaWorkHandoff = struct {
         var routing = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, binding.table, null)) orelse return error.TableNotFound;
         defer routing.deinit(a);
         const fence = routing.fenceForRoute(routing.resolveRouteForKey("doc").?);
-        var network = Network{ .router = .{ .alloc = a, .io = io } };
+        var network = Network{ .router = .{ .alloc = a, .io = io }, .keyrings = keyrings };
         defer network.router.deinit();
         var voters: [3]Voter = undefined;
         var opened: usize = 0;
@@ -3414,6 +3464,8 @@ const QuePaxaWorkHandoff = struct {
         lagging_options.mode = .recover;
         const initial: app.db.types.BatchRequest = .{ .writes = &.{.{ .key = "doc", .value = "{\"count\":1}" }}, .sync_level = .write };
         try donor.table_host.batchIdentified(a, fence, binding.table, initial, .none, 41);
+        // Activate the portable decoder with all voters still serving.
+        if (keyrings != null) _ = try donor.replica.prepareProtectedCompaction(.{});
         try lagging.expectRow(io, "{\"count\":1}");
         const old_index = (try lagging.projection.latestBatch(group)).?.commit_index;
         lagging.host.retire(group);
@@ -3441,7 +3493,9 @@ const QuePaxaWorkHandoff = struct {
         try lagging.host.scheduleFollowing(.{ .three = lagging.replica });
         const late_command = "payload retained while the snapshot stage was live";
         const late_value = @TypeOf(lagging.replica.log).digest(57, late_command);
-        for ([_]bool{ true, false }) |superseded| {
+        const Attempt = enum { superseded, interrupted, publish };
+        for ([_]Attempt{ .superseded, .interrupted, .publish }) |attempt| {
+            const superseded = attempt == .superseded;
             const hint_deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) });
             while (!lagging.replica.hasSnapshotHint()) {
                 if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, hint_deadline)) return error.MissingSnapshotHint;
@@ -3478,6 +3532,31 @@ const QuePaxaWorkHandoff = struct {
                 try std.testing.expectError(error.WrongReplicaPlacement, lagging.host.finishSnapshotRepair(group, changed));
                 try std.testing.expectEqual(null, try Generation.read(io, lagging_root));
                 try std.testing.expectEqual(lagging.replica, lagging.host.mountedReplica(group).?.as(Replica).?);
+            } else if (attempt == .interrupted) {
+                // The worker finished authentication. A nonempty but truncated
+                // file still passes the selector's structural check.
+                const staged = (try lagging.host.snapshot_repair.?.result) orelse return error.MissingSnapshotRepair;
+                const generation = staged.three.generation;
+                {
+                    const staged_dir = try generation.openDir(io, lagging_root);
+                    defer staged_dir.close(io);
+                    const file = try staged_dir.openFile(io, @import("quepaxa/voter_wal.zig").snapshot_name, .{ .mode = .read_write });
+                    defer file.close(io);
+                    if (keyrings != null) {
+                        const Snapshot = @import("quepaxa/application_snapshot.zig").Snapshot;
+                        const limit = @import("quepaxa").wire.Protocol(3).max_handoff_snapshot_bytes;
+                        const package = try Snapshot.NativePolicy.forTransfer(true).openFile(io, file, lagging.replica.peer.config.key, lagging.replica.log.config.incarnation, limit);
+                        try std.testing.expect(package.protected_native);
+                        try std.testing.expectEqual(cut, package.cut.index);
+                    }
+                    try file.setLength(io, 1);
+                    try file.sync(io);
+                }
+                try std.testing.expectError(error.InvalidApplicationSnapshot, lagging.host.finishSnapshotRepair(group, lagging_options));
+                try std.testing.expectEqual(null, try Generation.read(io, lagging_root));
+                try std.testing.expectError(error.FileNotFound, lagging_root.access(io, &generation.name(), .{}));
+                try std.testing.expectEqual(lagging.replica, lagging.host.mountedReplica(group).?.as(Replica).?);
+                try std.testing.expectEqual(old_index, (try lagging.projection.latestBatch(group)).?.commit_index);
             } else {
                 {
                     try lagging.replica.peer.mutex.lock(io);
@@ -3497,12 +3576,12 @@ const QuePaxaWorkHandoff = struct {
         lagging.projection.no_sync = false;
         // A restart with transfer protection cannot install this plaintext
         // generation even though the donor already completed the download.
-        if (comptime @hasField(ApplyStore, "snapshot_transfer_configured")) {
+        if (comptime @hasField(ApplyStore, "snapshot_transfer_configured")) if (keyrings == null) {
             lagging.projection.snapshot_transfer_configured = true;
             defer lagging.projection.snapshot_transfer_configured = false;
             try std.testing.expectError(error.InvalidApplicationSnapshot, Replica.open(lagging.table_host, &network.router, lagging_options));
             try std.testing.expectEqual(old_index, (try lagging.projection.latestBatch(group)).?.commit_index);
-        }
+        };
         const Delegate = @import("replication/native_snapshot_delegate.zig").Delegate;
         const Interrupt = struct {
             original: Delegate,
@@ -3519,10 +3598,14 @@ const QuePaxaWorkHandoff = struct {
             }
         };
         var interrupt: Interrupt = .{ .original = lagging.projection.native_snapshot_delegate.? };
-        lagging.projection.native_snapshot_delegate = .{ .ptr = &interrupt, .capture = Interrupt.capture, .install = Interrupt.install, .install_quepaxa = Interrupt.install };
-        try std.testing.expectError(error.InterruptedSnapshot, Replica.open(lagging.table_host, &network.router, lagging_options));
-        try std.testing.expectError(error.ReadUnavailable, lagging.table_host.readSafetyBarrier().waitReadSafe(group, "snapshot install interrupted"));
-        lagging.projection.native_snapshot_delegate = interrupt.original;
+        // Protected packages go through the enrollment installer on cold open.
+        // Only the clear path passes through the ordinary native delegate.
+        if (keyrings == null) {
+            lagging.projection.native_snapshot_delegate = .{ .ptr = &interrupt, .capture = Interrupt.capture, .install = Interrupt.install, .install_quepaxa = Interrupt.install };
+            try std.testing.expectError(error.InterruptedSnapshot, Replica.open(lagging.table_host, &network.router, lagging_options));
+            try std.testing.expectError(error.ReadUnavailable, lagging.table_host.readSafetyBarrier().waitReadSafe(group, "snapshot install interrupted"));
+            lagging.projection.native_snapshot_delegate = interrupt.original;
+        }
         lagging.deinit();
         opened -= 1;
         try lagging.init(io, dir, root, &network, catalog, 2);
@@ -3548,6 +3631,14 @@ const QuePaxaWorkHandoff = struct {
         try lagging.init(io, dir, root, &network, catalog, 2);
         opened += 1;
         try lagging.expectRow(io, "{\"count\":4}");
+        if (keyrings != null) {
+            const local = try std.Io.Dir.cwd().openDir(io, lagging.root, .{});
+            defer local.close(io);
+            const primary = std.fmt.comptimePrint("group-{d}/table-db/", .{group});
+            try local.access(io, primary ++ "directory.key", .{});
+            try local.access(io, primary ++ "change_journal/directory.key", .{});
+            return;
+        }
 
         // A voter recovered from a remote image can compact again. Preserve
         // its old checkpoint until the new generation survives verification.
