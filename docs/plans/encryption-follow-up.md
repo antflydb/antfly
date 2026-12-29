@@ -114,6 +114,28 @@ expected 177 public functions. The SHA-256 prefixes were
   unknown outcome from `START_REPLICATION`. The log did not establish
   whether the metadata command committed. The earlier replacement pass
   above used the #2289 package.
+- At `8f585bf8e7`, three focused tests covered a lost reply after
+  acquiring the lease or binding its first publication. The listener
+  reads back the original lease and binding before it accepts an
+  uncertain outcome. The protected QuePaxa replacement and cold
+  `pg_recvlogical` resume test passed in 119 seconds with PostgreSQL 18.7
+  and stripped Debug CLI `3ee30bc7d486` on macOS arm64.
+
+### Read sessions across the native boundary
+
+The [Linux x86_64 archive job](https://github.com/antflydb/antfly/actions/runs/52479839948/job/162390656280)
+stopped in the document reader at `UnsupportedResolverCatalogVersion`.
+The same test failed on macOS arm64 at `8f585bf8e7`. The test process
+passed a live database to a separately compiled client. Checking the
+outer database layout missed changes in objects reached through pointers.
+
+At `3897763e10` the test process closes its fixture and passes the path
+to the client. The client reopens it and exercises the native provider
+with its own database objects. On macOS arm64, Zig 0.17.0 passed all six
+tests in `opaque-read-session-abi-integration-test` with the stripped
+Debug settings above. This includes full-index document writes, vector
+lookups, retained reads, failed callbacks and invalid handle checks.
+Linux x86_64 CI still needs a rerun.
 
 ### Linux arm64 ownership and object storage
 
