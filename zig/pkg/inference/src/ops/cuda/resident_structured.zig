@@ -286,32 +286,20 @@ fn kernelInto(self: *Compute, request: boundary.Kernel, output: CT) !void {
     const layout = try request.layout();
     const out = try checkWritable(self, output, .f32, .{});
     if (out.elem_count != layout.output_elements) return error.InvalidBoundaryDeviceShape;
-    self.gliner.relative_cache.invalidateNormForWrite(out.buffer.ptr, out.elem_count * 4);
-    out.gliner_norm_generation = null;
     var inputs: [10]buffer.DeviceBuffer = @splat(.{});
-    var bf16_inputs: u32 = 0;
     for (request.inputs, 0..) |input, i| {
         if (layout.input_elements[i] == 0) {
             if (input != null) return error.InvalidBoundaryDeviceShape;
             continue;
         }
-        const native_bf16 = request.kind == .deberta_attention and i < 5 and self.gliner.deberta_bf16 and tensor(input orelse return error.InvalidBoundaryDeviceShape).dtype == .bf16;
-        if (native_bf16) bf16_inputs |= @as(u32, 1) << @intCast(i);
-        const t = try check(self, input orelse return error.InvalidBoundaryDeviceShape, if (native_bf16) .bf16 else if (request.kind == .cast_half and i == 0) .f16 else if (layout.integer_inputs & (@as(u16, 1) << @intCast(i)) != 0) .i32 else .f32, .{});
+        const t = try check(self, input orelse return error.InvalidBoundaryDeviceShape, if (request.kind == .cast_half and i == 0) .f16 else if (layout.integer_inputs & (@as(u16, 1) << @intCast(i)) != 0) .i32 else .f32, .{});
         if (t.elem_count != layout.input_elements[i]) return error.InvalidBoundaryDeviceShape;
         inputs[i] = t.buffer;
     }
-    if (bf16_inputs != 0 and bf16_inputs != 31) return error.UnsupportedResidentTrainingDType;
     var params = request.params();
-    if (request.kind == .deberta_attention) params.dims[5] = bf16_inputs;
-    if (self.gliner.deberta_bf16 and (request.kind == .norm or (request.kind == .add_norm_centered and request.dims[2] == 0))) {
-        const norm_inputs = if (request.kind == .norm) [4]buffer.DeviceBuffer{ inputs[0], .{}, inputs[1], inputs[2] } else inputs[0..4].*;
-        if (try cuda.gliner25NormMirror(self, out.buffer, norm_inputs, request.dims[0], request.dims[1], request.scalars[0], if (request.kind == .norm) 0 else 1)) |generation| {
-            out.gliner_norm_generation = generation.generation;
-            self.stats.launch_other += 1;
-            return;
-        }
-    }
+    // Dimension 5 of an attention descriptor is the operands' reduced-type
+    // mask: always F32 here.
+    if (request.kind == .deberta_attention) params.dims[5] = 0;
     try self.launchGlinerBoundaryKernel(inputs, out.buffer, params, layout.work_items);
     self.stats.launch_other += 1;
 }

@@ -102,7 +102,6 @@ pub const Context = struct {
     limits: Limits,
     control: ?Control = null,
     encoder_precision: device.WeightPrecision = .f32,
-    experimental_bf16_heads: bool = false,
     stats: Stats = .{},
     entries: std.ArrayList(Entry) = .empty,
     weights: std.StringHashMapUnmanaged(CT) = .{},
@@ -385,7 +384,7 @@ pub const Context = struct {
 
     pub fn linear(self: *Context, input: CT, rows: usize, in_dim: usize, out_dim: usize, prefix: []const u8) !CT {
         var name: [256]u8 = undefined;
-        const reduced = self.encoder_precision != .f32 and (std.mem.startsWith(u8, prefix, "encoder.layer.") or (self.experimental_bf16_heads and (std.mem.startsWith(u8, prefix, "boundary_head.") or std.mem.startsWith(u8, prefix, "classifier."))));
+        const reduced = self.encoder_precision != .f32 and std.mem.startsWith(u8, prefix, "encoder.layer.");
         const weight_name = try std.fmt.bufPrint(&name, "{s}.weight", .{prefix});
         const w = if (reduced) try self.encoderMatrix(weight_name, out_dim, in_dim, true) else try self.weight(weight_name, &.{ @intCast(out_dim), @intCast(in_dim) });
         const b = try self.weight(try std.fmt.bufPrint(&name, "{s}.bias", .{prefix}), &.{@intCast(out_dim)});
@@ -394,16 +393,6 @@ pub const Context = struct {
         try self.reserve(try std.math.mul(usize, try bytes(elements), 2));
         if (reduced) return self.execute(.{ .linear_reduced = .{ .input = input, .weight = w, .bias = b, .rows = rows, .in_dim = in_dim, .out_dim = out_dim, .precision = self.encoder_precision } }, elements);
         return self.execute(.{ .linear = .{ .input = input, .weight = w, .bias = b, .rows = rows, .in_dim = in_dim, .out_dim = out_dim } }, elements);
-    }
-
-    /// One strict FP32 packed projection for an optimized resident DeBERTa
-    /// layer. Unsupported backends and every reference/reduced route decline
-    /// before allocating or dispatching so the caller can use three linears.
-    /// Explicit CUDA experiment: model weights are BF16 and returned attention
-    /// operands retain that storage through the paired BF16 attention callback.
-    pub fn bf16AttentionProjections(self: *Context, input: CT, rows: usize, hidden: usize, layer: usize, batch: usize, sequence: usize, projections: usize, relative_policy: ?compute.DebertaBf16RelativePolicy) !?compute.DebertaBf16ProjectionsResult {
-        _ = .{ self, input, rows, hidden, layer, batch, sequence, projections, relative_policy };
-        return null;
     }
 
     pub fn linearQkv(self: *Context, input: CT, rows: usize, hidden: usize, layer: usize) !?device.PackedQkvResult {
@@ -579,9 +568,8 @@ pub const Context = struct {
     }
 
     pub fn addNormEps(self: *Context, input: CT, residual: CT, rows: usize, width: usize, prefix: []const u8, eps: f32) !CT {
-        if ((self.resident_weights and self.encoder_precision == .f32 and self.cb.kind() == .metal and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_ADD_NORM")) or
-            (self.encoder_precision == .bf16 and self.cb.kind() == .cuda))
+        if (self.resident_weights and self.encoder_precision == .f32 and self.cb.kind() == .metal and
+            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_ADD_NORM"))
         {
             var name: [256]u8 = undefined;
             const w = try self.weight(try std.fmt.bufPrint(&name, "{s}.weight", .{prefix}), &.{@intCast(width)});

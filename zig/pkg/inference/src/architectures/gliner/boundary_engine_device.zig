@@ -29,7 +29,6 @@ const CT = ops.CT;
 pub const Options = struct {
     backend: ops.BackendKind = .metal,
     /// Offline qualification only: the session must own BF16 encoder matrices.
-    experimental_bf16_encoder: bool = false,
     /// Must come from the authenticated artifact identity, never from a model
     /// name or an assumption about a loader's preferred compute dtype.
     precision: artifact.Precision = .fp32,
@@ -82,9 +81,8 @@ pub fn plan(config: *const model.Config, prepared: *const processor.PreparedBatc
     const tokens = try mul(admitted.batch, prepared.sequence_length);
     const transient = try mul(tokens, @max(try mul(12, h), try mul(3, i)));
     const relative = try mul(4, try mul(e.max_position_embeddings, h));
-    const attention_workspace: usize = if (options.backend == .cuda) (if (options.experimental_bf16_encoder) @import("../../ops/cuda/families/gliner/gliner25_bf16_attention.zig").workspace_limit else @import("../../ops/cuda/families/gliner/gliner25_fp32_attention.zig").workspace_limit) else 0;
-    const reduced_staging = if (options.experimental_bf16_encoder) try mul(try mul(tokens, @max(h, i)), 2) else 0;
-    const activation_bytes = try add(try add(try add(try mul(try add(transient, relative), 4), admitted.routed_bytes), attention_workspace), reduced_staging);
+    const attention_workspace: usize = if (options.backend == .cuda) @import("../../ops/cuda/families/gliner/gliner25_fp32_attention.zig").workspace_limit else 0;
+    const activation_bytes = try add(try add(try mul(try add(transient, relative), 4), admitted.routed_bytes), attention_workspace);
     // One metadata upload may overlap its staging buffer. Mask and relative
     // IDs persist while each routing index buffer is temporary.
     const route_width = @max(@max(prepared.word_width, prepared.query_width), @max(@max(prepared.classification_width, prepared.group_width), admitted.relation_width));
@@ -159,7 +157,7 @@ pub const Result = struct {
     }
 
     pub fn asHeadInput(self: *const Result, control: ?Control) !head.Input {
-        return .{ .batch = self.prepared.samples.len, .text_length = self.prepared.word_width, .queries = self.prepared.query_width, .experimental_bf16_linears = self.math.experimental_bf16_heads, .text_states = self.text_states, .query_states = self.query_states orelse return error.NoBoundaryQueries, .text_lengths = self.text_lengths, .query_mask = self.prepared.query_marker_mask, .execution_policy = if (self.math.resident_weights) .optimized_v2 else .reference_v1, .control = control };
+        return .{ .batch = self.prepared.samples.len, .text_length = self.prepared.word_width, .queries = self.prepared.query_width, .text_states = self.text_states, .query_states = self.query_states orelse return error.NoBoundaryQueries, .text_lengths = self.text_lengths, .query_mask = self.prepared.query_marker_mask, .execution_policy = if (self.math.resident_weights) .optimized_v2 else .reference_v1, .control = control };
     }
 
     pub fn download(self: *Result, tensor: CT, elements: usize) ![]f32 {
@@ -239,17 +237,15 @@ fn encoderLayer(math: *math_mod.Context, hidden: CT, relative: CT, relative_ids:
     var name: [192]u8 = undefined;
     var stage_started_ns = math.traceNow();
     var stage_started_dispatches = math.stats.device_dispatches;
-    const direct_qkv = try math.bf16AttentionProjections(hidden, rows, h, layer, batch, sequence, 3, null);
-    const packed_qkv = if (direct_qkv) |p| @as(?ops.gliner_boundary_device.PackedQkvResult, .{ .query = p[0].?, .key = p[1].?, .value = p[2].? }) else try math.linearQkv(hidden, rows, h, layer);
+    const packed_qkv = try math.linearQkv(hidden, rows, h, layer);
     const q = if (packed_qkv) |result| result.query else try math.linear(hidden, rows, h, h, try std.fmt.bufPrint(&name, "encoder.layer.{d}.attention.self.query_proj", .{layer}));
     const k = if (packed_qkv) |result| result.key else try math.linear(hidden, rows, h, h, try std.fmt.bufPrint(&name, "encoder.layer.{d}.attention.self.key_proj", .{layer}));
     const v = if (packed_qkv) |result| result.value else try math.linear(hidden, rows, h, h, try std.fmt.bufPrint(&name, "encoder.layer.{d}.attention.self.value_proj", .{layer}));
-    const direct_relative = try math.bf16AttentionProjections(relative, relative_rows, h, layer, batch, sequence, 2, .{ .layout = .boundary_padded_v1, .normalization_eps = e.layer_norm_eps, .position_buckets = e.position_buckets, .max_position = e.max_position_embeddings });
-    const qr = if (direct_relative) |p| p[0].? else if (math.resident_weights)
+    const qr = if (math.resident_weights)
         try math.derived(.{ .relative_query = @intCast(layer) }, &.{ @intCast(relative_rows), h })
     else
         try math.linear(relative, relative_rows, h, h, try std.fmt.bufPrint(&name, "encoder.layer.{d}.attention.self.query_proj", .{layer}));
-    const kr = if (direct_relative) |p| p[1].? else if (math.resident_weights)
+    const kr = if (math.resident_weights)
         try math.derived(.{ .relative_key = @intCast(layer) }, &.{ @intCast(relative_rows), h })
     else
         try math.linear(relative, relative_rows, h, h, try std.fmt.bufPrint(&name, "encoder.layer.{d}.attention.self.key_proj", .{layer}));
@@ -326,9 +322,7 @@ pub fn encodeDevice(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
     const resource_plan = try plan(config, prepared, planning_options);
     const math = try math_mod.Context.create(allocator, cb, .{ .max_device_bytes = options.max_device_bytes, .max_result_download_bytes = options.max_result_download_bytes }, options.control);
     errdefer math.destroy();
-    if (options.experimental_bf16_encoder and (cb.kind() != .cuda or options.precision != .fp32 or options.execution_policy != .reference_v1)) return error.UnsupportedGlinerBoundaryPrecision;
-    math.encoder_precision = if (options.experimental_bf16_encoder) .bf16 else physicalPrecision(options.precision);
-    math.experimental_bf16_heads = options.experimental_bf16_encoder;
+    math.encoder_precision = physicalPrecision(options.precision);
     math.configure(options.execution_policy);
     math.setTraceRole(.encoder);
     const e = config.encoder;

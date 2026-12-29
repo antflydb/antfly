@@ -77,8 +77,6 @@ const glideSegmentAttentionGrouped = glide_family.glideSegmentAttentionGrouped;
 const glinerWordEmbeddings = gliner_family.glinerWordEmbeddings;
 const glinerLabelGruCombined = gliner_family.glinerLabelGruCombined;
 const glinerGatherConcatRelu = gliner_family.glinerGatherConcatRelu;
-const gliner25DenseFfnLayerNorm = gliner_family.gliner25DenseFfnLayerNorm;
-const gliner25Bf16Projections = gliner_family.gliner25Bf16Projections;
 const lightOnCompactBf16FfnBlock = lightonocr_family.lightOnCompactBf16FfnBlock;
 const tryLightOnBatchedAttention = lightonocr_family.tryLightOnBatchedAttention;
 
@@ -196,7 +194,6 @@ pub const CudaTensor = struct {
 
     buffer: buffer_mod.DeviceBuffer,
     bf16_mirror: buffer_mod.DeviceBuffer = .{},
-    gliner_norm_generation: ?u64 = null,
     /// Exact Q8_1 representation of an immutable RMS output. Views resolve
     /// through resident_parent instead of copying this validity bit.
     q8_1_mirror: buffer_mod.DeviceBuffer = .{},
@@ -1381,19 +1378,6 @@ pub const RuntimeStats = struct {
     gliner25_pointer_fp32_attention_calls: usize = 0,
     gliner25_fused_fp32_bias_calls: usize = 0,
     gliner25_compact_boundary_attention_calls: usize = 0,
-    gliner25_bf16_attention_calls: usize = 0,
-    gliner25_bf16_projection_calls: usize = 0,
-    gliner25_bf16_relative_cache_hits: usize = 0,
-    gliner25_bf16_relative_cache_misses: usize = 0,
-    gliner25_bf16_relative_cache_bytes: usize = 0,
-    gliner25_bf16_banded_attention_calls: usize = 0,
-    gliner25_bf16_parallel_head_calls: usize = 0,
-    gliner25_bf16_bias_cache_hits: usize = 0,
-    gliner25_bf16_norm_mirror_calls: usize = 0,
-    gliner25_bf16_norm_mirror_hits: usize = 0,
-    gliner25_bf16_bias_calls: usize = 0,
-    gliner25_bf16_ffn_calls: usize = 0,
-    gliner25_bf16_classic_linear_calls: usize = 0,
     gliner25_fast_f32_calls: usize = 0,
     deberta_stream_f16_attention_calls: usize = 0,
     deberta_stream_f16_attention_fallbacks: usize = 0,
@@ -5038,31 +5022,6 @@ pub const CudaCompute = struct {
         return self.prepareLightOnRecurrentStateWithBudget(state, weights, weight_counts, kh, vh, pre_admitted, null);
     }
 
-    // BF16 QKV tensors have no FP32 legacy-attention fallback. Check the
-    // complete compact-attention dependency chain before lowering weights,
-    // and use this same predicate before dispatching BF16 projections.
-    pub fn gliner25Bf16CapabilitiesAvailable(self: *const CudaCompute) bool {
-        return gliner25CompactAttentionAvailable(self) and self.cublaslt != null and
-            self.kernels.gliner25_norm_bf16_mirror != null and
-            self.kernels.gliner25_ffn_bias_gelu_bf16 != null and
-            self.kernels.gliner25_attention_stage_bf16 != null and
-            self.kernels.gliner25_attention_softmax_bf16 != null and
-            self.kernels.gliner25_attention_pointer_views_bf16 != null;
-    }
-
-    /// Prepare only the runtime used by the qualified serving profile. Failure
-    /// leaves the FP32 policy in place before any model weights are uploaded.
-    pub fn prepareQualifiedGlinerBf16(self: *CudaCompute) bool {
-        const policy = @import("../../models/gliner25_bf16_policy.zig");
-        if (!self.gliner25Bf16CapabilitiesAvailable()) return false;
-        const blas = trainingBlas(self) catch return false;
-        if (!policy.runtimeEligible(self.ctx.info.nameSlice(), self.ctx.info.compute_major, self.ctx.info.compute_minor, self.ctx.info.driver_version, blas.version, self.cublaslt.?.version) or
-            !blas.supportsWorkspace() or !blas.supportsBf16PointerBatches() or !blas.supportsBf16Linears()) return false;
-        self.gliner.bf16_full.flags = policy.qualified_flags;
-        self.gliner.bf16_full.init(&self.ctx) catch return false;
-        return true;
-    }
-
     pub fn launchGlinerBoundaryKernel(self: *CudaCompute, inputs: [10]buffer_mod.DeviceBuffer, output: buffer_mod.DeviceBuffer, descriptor: ops.gliner_boundary_device.Params, work: usize) !void {
         var profile = if (descriptor.kind == 30)
             beginPrefillProfile(self, .attention, @as(usize, descriptor.dims[0]) * descriptor.dims[1])
@@ -5070,16 +5029,10 @@ pub const CudaCompute = struct {
             null;
         defer if (profile) |*scope| scope.end();
         if (self.gliner.boundary_inference and !self.gliner.mixed_attention and descriptor.kind == 30 and descriptor.dims[3] == 64) {
-            if (descriptor.dims[5] == 31) {
-                if (!self.gliner.deberta_bf16) return error.UnsupportedTensorType;
-                if (try tryGliner25Bf16Attention(self, output, inputs[0..7].*, descriptor.dims[0], descriptor.dims[1], descriptor.dims[2], descriptor.dims[4], true, true)) return;
-                return error.CudaKernelUnavailable;
-            }
+            if (descriptor.dims[5] != 0) return error.UnsupportedTensorType;
             if (try tryGliner25GemmAttention(self, output, inputs[0..7].*, descriptor.dims[0], descriptor.dims[1], descriptor.dims[2], descriptor.dims[4], true)) return;
         }
-        if (try self.kernels.launchGliner25Boundary(&self.ctx, inputs, output, descriptor, work, self.gliner.boundary_inference, self.gliner.mixed_attention or self.gliner.tensor_core_boundary_attention, self.gliner.deberta_bf16)) {
-            if (descriptor.kind == 6) self.stats.gliner25_bf16_banded_attention_calls += 1 else self.stats.gliner25_bf16_parallel_head_calls += 1;
-        }
+        try self.kernels.launchGliner25Boundary(&self.ctx, inputs, output, descriptor, work, self.gliner.boundary_inference, self.gliner.mixed_attention or self.gliner.tensor_core_boundary_attention);
         const tensor_core_attention = self.gliner.mixed_attention or self.gliner.tensor_core_boundary_attention;
         if (self.gliner.boundary_inference and tensor_core_attention and descriptor.kind == 30 and
             descriptor.dims[3] == 64 and descriptor.dims[1] >= 512 and
@@ -7557,7 +7510,6 @@ pub const CudaCompute = struct {
         self.capturing_physical_storage.validateCleanup(current) catch platform.inference_process_supervisor.restartWorker();
         for (&self.debug_cuda_graph_slots) |*slot| slot.physical_storage.validateCleanup(current) catch platform.inference_process_supervisor.restartWorker();
         self.validateCacheCleanup(current) catch platform.inference_process_supervisor.restartWorker();
-        self.gliner.relative_cache.deinit(self.allocator, &self.ctx);
         // The context owns final driver disposal, including transfer to failed-
         // allocation quarantine. Keep its entry points alive through the host
         // cleanup below, even after releaseResources retires the GPU wrapper.
@@ -7875,7 +7827,6 @@ pub const CudaCompute = struct {
             blas.deinit();
             self.cublaslt = null;
         }
-        self.gliner.bf16_full.deinit(&self.ctx);
         self.gliner.gliner25_fast_f32.deinit(&self.ctx);
         self.kernels.unload(&self.ctx);
         // Resident views and graph executables are gone. Keep host ownership
@@ -8936,7 +8887,6 @@ pub const CudaCompute = struct {
         // Reject before allocation; retirement belongs to the cache owner.
         if (self.resident_weights.contains(owned_key)) return error.DuplicateWeight;
         try insert(self, owned_key, source);
-        self.gliner.relative_generation +%= 1;
     }
 
     fn insertBf16WeightFromQuantizedStorage(self: *CudaCompute, owned_key: []const u8, storage: weight_source_mod.QuantizedStorage) !void {
@@ -9380,7 +9330,6 @@ pub const CudaCompute = struct {
         self.stats.resident_weight_bytes += backing.len;
         self.stats.bf16_mirror_weight_count += uploads.len;
         self.stats.bf16_mirror_weight_bytes += mirror_bytes;
-        self.gliner.relative_generation +%= 1;
         return true;
     }
 
@@ -9482,7 +9431,6 @@ pub const CudaCompute = struct {
         self.resident_weights = entries;
         self.packed_dense_weight_storage = backing;
         self.stats.resident_weight_bytes += backing.len;
-        self.gliner.relative_generation +%= 1;
         return true;
     }
 
@@ -9897,12 +9845,6 @@ pub const CudaCompute = struct {
             .owned_by_tensor = false,
         });
         self.stats.resident_weight_bytes += bf16_data.len * @sizeOf(u16);
-    }
-
-    pub fn roundGlinerBf16Weight(self: *CudaCompute, name: []const u8) !void {
-        const weight = self.resident_weights.getPtr(name) orelse return error.MissingWeight;
-        if (weight.dtype != .f32) return error.UnsupportedTensorType;
-        try self.gliner.bf16_full.round(&self.ctx, weight.buffer, weight.elem_count);
     }
 
     fn insertWeightFromTensorBorrowedKey(self: *CudaCompute, owned_key: []const u8, tensor: *const tensor_mod.Tensor) !void {
@@ -14964,7 +14906,6 @@ pub fn acquireBf16ActivationForCublasLt(self: *CudaCompute, input: *const CudaTe
     if (!cudaCublasLtEnabled() or self.ctx.info.compute_major < 8 or self.cublaslt == null or input.dtype != .f32) return null;
     const count = try checkedMul(rows, in_dim);
     if (input.elem_count != count or physical_rows < rows) return null;
-    if (physical_rows == rows) if (gliner25NormInput(self, input)) |value| return .{ .buffer = value, .cast = false, .count = count };
     const bytes = try checkedMul(try checkedMul(physical_rows, in_dim), 2);
     if (physical_rows == rows and input.bf16_mirror.ptr != 0 and input.bf16_mirror.len >= bytes)
         return .{ .buffer = .{ .ptr = input.bf16_mirror.ptr, .len = bytes }, .cast = false, .count = count };
@@ -22508,7 +22449,6 @@ fn borrowGenericQ8Mirror(self: ?*const CudaCompute, tensor: *const CudaTensor, r
 
 fn invalidateRmsQ8Mirror(tensor: *CudaTensor) void {
     tensor.q8_1_mirror_valid = false;
-    tensor.gliner_norm_generation = null;
     // Keep the owned allocation until normal tensor teardown. Its stream-
     // ordered consumers may still be in flight when a later write is queued.
     if (tensor.resident_parent) |parent| invalidateRmsQ8Mirror(parent);
@@ -27009,54 +26949,6 @@ fn linearBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_ten
         return;
     }
     if (isBf16Weight(weight_tensor)) {
-        if (self.gliner.bf16_reference and self.gliner.bf16_full.flags & 4 == 0) {
-            const staged = (try stageBf16ActivationForCublasLt(self, input_tensor, rows, in_dim)) orelse return error.UnsupportedGlinerCudaPrecision;
-            const workspace = try self.cublaslt_workspace_scratch.acquire(&self.ctx, @import("families/gliner/gliner25_bf16_attention.zig").workspace_limit);
-            var contracted = false;
-            // Serving cache misses use a vendor heuristic, never timed GEMMs.
-            if (self.cublaslt.?.matmulBf16WeightBiasF32OutWithTuning(&self.ctx, device, staged, weight_tensor.buffer, bias_tensor.buffer, workspace, rows, in_dim, out_dim, .{})) |_| {
-                contracted = true;
-            } else |err| switch (err) {
-                error.CublasLtUnsupported => {},
-                else => return err,
-            }
-            if (!contracted) {
-                // Small entity-scoring matrices can have unaligned K.
-                // Keep BF16 input values when falling back to the SIMT
-                // contraction; its activation operand has F32 storage.
-                const input_bytes = try checkedMul(try checkedMul(rows, in_dim), 4);
-                var rounded = try allocDecoderOperationScratch(self, rows, input_bytes);
-                defer releaseDeviceBuffer(self, &rounded);
-                try rounded.copyFromDevice(&self.ctx, input_tensor.buffer, input_bytes);
-                try self.gliner.bf16_full.round(&self.ctx, rounded, rows * in_dim);
-                try self.kernels.launchLinearBf16WeightF32Tiled(&self.ctx, device, rounded, weight_tensor.buffer, rows, in_dim, out_dim);
-                try self.kernels.launchAddBiasRowsF32(&self.ctx, device, bias_tensor.buffer, rows, out_dim);
-                self.stats.bf16_cublaslt_fallbacks += 1;
-                self.stats.bf16_scalar_linear_calls += 1;
-            }
-            try self.gliner.bf16_full.round(&self.ctx, device, rows * out_dim);
-            self.stats.launch_linear += 1;
-            return;
-        }
-        if (self.gliner.bf16_reference) {
-            try linearNoBiasInto(self, device, input_tensor, weight_tensor, rows, in_dim, out_dim, false);
-            try self.kernels.launchAddBiasRowsF32(&self.ctx, device, bias_tensor.buffer, rows, out_dim);
-            try self.gliner.bf16_full.round(&self.ctx, device, rows * out_dim);
-            return;
-        }
-        if (self.gliner.deberta_bf16 and rows > 0 and rows <= 4096 and in_dim >= 64 and out_dim >= 64 and
-            !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active)
-        {
-            if (try stageBf16ActivationForCublasLt(self, input_tensor, rows, in_dim)) |staged| {
-                const blas = &(self.cublaslt orelse return error.InvalidCudaState);
-                const workspace = try self.cublaslt_workspace_scratch.acquire(&self.ctx, @import("families/gliner/gliner25_bf16_attention.zig").workspace_limit);
-                _ = try blas.matmulBf16WeightBiasF32OutWithTuning(&self.ctx, device, staged, weight_tensor.buffer, bias_tensor.buffer, workspace, rows, in_dim, out_dim, .{});
-                self.stats.gliner25_bf16_bias_calls += 1;
-                self.stats.bf16_cublaslt_linear_calls += 1;
-                self.dispatch_stats.note(self.allocator, .linear, .bf16, .dense_lt, .bias, .none, rows, in_dim, out_dim, 0);
-                return;
-            }
-        }
         // Preserve main's qualified BF16 vision epilogue, writing directly
         // into the caller-owned output used by ordinary and prepared requests.
         if (self.capability_profile == .lightonocr3 and self.lighton.fused_vision_qkv_enabled and
@@ -27350,7 +27242,6 @@ fn linearGelu(ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_
         // but apply it in place on this unpublished projection result.
         try linearF32BiasInto(self, device, input_tensor, weight_tensor, bias_tensor, rows, in_dim, out_dim);
         try self.kernels.launchElementwiseF32(&self.ctx, device, device, .{}, out_count, .gelu);
-        if (self.gliner.bf16_reference) try self.gliner.bf16_full.round(&self.ctx, device, out_count);
         self.stats.launch_elementwise += 1;
     } else {
         try self.kernels.launchLinearBiasGeluTile4Rows2F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, bias_tensor.buffer, rows, in_dim, out_dim);
@@ -28146,7 +28037,6 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
     } else {
         try linearF32NoBiasInto(self, device, input_tensor, weight_tensor, rows, in_dim, out_dim, primitive_training);
     }
-    if (self.gliner.bf16_reference and !primitive_training) try self.gliner.bf16_full.round(&self.ctx, device, rows * out_dim);
     self.stats.launch_linear += 1;
     return;
 }
@@ -30706,13 +30596,10 @@ fn layerNorm(ctx: *anyopaque, input: CT, gamma: CT, beta: CT, dim: usize, eps: f
     try ensureCount(beta_tensor, dim);
     var output = try OwnedF32Output.alloc(self, input_tensor.shape, input_tensor.elem_count);
     defer output.deinit();
-    const generation = try gliner25NormMirror(self, output.buffer, .{ input_tensor.buffer, .{}, gamma_tensor.buffer, beta_tensor.buffer }, input_tensor.elem_count / dim, dim, eps, 3);
-    if (generation == null) try self.kernels.launchLayerNormF32(&self.ctx, output.buffer, input_tensor.buffer, gamma_tensor.buffer, beta_tensor.buffer, geometry.rows, geometry.width, eps);
+    try self.kernels.launchLayerNormF32(&self.ctx, output.buffer, input_tensor.buffer, gamma_tensor.buffer, beta_tensor.buffer, geometry.rows, geometry.width, eps);
     self.stats.launch_norm += 1;
     self.stats.launch_norm_layer += 1;
-    const result = output.intoTensor();
-    tensorFromCt(result).gliner_norm_generation = if (generation) |norm| norm.generation else null;
-    return result;
+    return output.intoTensor();
 }
 
 fn reducedAddLayerNormSum(ctx: *anyopaque, a_ct: CT, b_ct: CT, gamma_ct: CT, beta_ct: CT, dim: usize, eps: f32) anyerror!?ops.AddLayerNormSumResult {
@@ -30770,13 +30657,10 @@ fn addLayerNorm(ctx: *anyopaque, a: CT, b: CT, gamma: CT, beta: CT, dim: usize, 
     var output = try OwnedF32Output.alloc(self, a_tensor.shape, a_tensor.elem_count);
     defer output.deinit();
     const device = output.buffer;
-    const generation = try gliner25NormMirror(self, output.buffer, .{ a_tensor.buffer, b_tensor.buffer, gamma_tensor.buffer, beta_tensor.buffer }, a_tensor.elem_count / dim, dim, eps, 2);
-    if (generation == null) try self.kernels.launchAddLayerNormF32(&self.ctx, device, a_tensor.buffer, b_tensor.buffer, gamma_tensor.buffer, beta_tensor.buffer, a_tensor.elem_count / dim, dim, eps);
+    try self.kernels.launchAddLayerNormF32(&self.ctx, device, a_tensor.buffer, b_tensor.buffer, gamma_tensor.buffer, beta_tensor.buffer, a_tensor.elem_count / dim, dim, eps);
     self.stats.launch_norm += 1;
     self.stats.launch_norm_add_layer += 1;
-    const result = output.intoTensor();
-    tensorFromCt(result).gliner_norm_generation = if (generation) |norm| norm.generation else null;
-    return result;
+    return output.intoTensor();
 }
 
 fn rmsNorm(ctx: *anyopaque, input: CT, weight: CT, dim: usize, eps: f32) anyerror!CT {
@@ -30848,7 +30732,7 @@ pub fn tryCapturedAttentionGate(cb: *const ops.ComputeBackend, attention: CT, ga
     if (!acceptsPhysicalImplementation(cb.vtable)) return false;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     const owner = &self.bounded_decode_graph;
-    if (!owner.active or self.capability_profile != .lightonocr3 or self.gliner.bf16_reference) return false;
+    if (!owner.active or self.capability_profile != .lightonocr3) return false;
     const layout = owner.storage_layout orelse return error.InvalidExecutionPlan;
     if (layout.attention_output == null or layout.attention_inputs == null) return false;
     const result = tensorFromCt(attention);
@@ -31399,7 +31283,6 @@ fn unaryHost(ctx: *anyopaque, input: CT, op: UnaryOp) anyerror!CT {
         .tanh => .tanh,
     };
     try self.kernels.launchElementwiseF32(&self.ctx, output.buffer, input_tensor.buffer, .{}, input_tensor.elem_count, kernel_op);
-    if (self.gliner.bf16_reference and op != .relu) try self.gliner.bf16_full.round(&self.ctx, output.buffer, input_tensor.elem_count);
     self.stats.launch_elementwise += 1;
     return output.intoTensor();
 }
@@ -36876,10 +36759,6 @@ fn crossAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, enc_mask: ?[]co
 fn relativePositionBias(_: *anyopaque, _: CT, _: usize, _: usize, _: usize, _: usize, _: usize, _: bool) anyerror!CT {
     return unsupportedCt();
 }
-pub fn gliner25Bf16FfnAvailable(ctx: *anyopaque) bool {
-    const self: *const CudaCompute = @ptrCast(@alignCast(ctx));
-    return self.gliner.deberta_bf16 and self.gliner25Bf16CapabilitiesAvailable();
-}
 
 test "GLiNER BF16 encoder upload map failure releases the owned key" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
@@ -36909,118 +36788,7 @@ test "GLiNER BF16 encoder upload map failure releases the owned key" {
     try std.testing.expectEqual(failing.allocated_bytes + weight.name.len, failing.freed_bytes);
 }
 
-test "GLiNER BF16 projections narrow scoring fallback rounds activations" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    var compute = CudaCompute.init(a) catch |err| {
-        if (platform.env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
-        return error.SkipZigTest;
-    };
-    defer compute.deinit();
-    if (compute.ctx.info.compute_major != 8 or compute.ctx.info.compute_minor != 9) return error.SkipZigTest;
-    compute.gliner.bf16_reference = true;
-    try compute.gliner.bf16_full.init(&compute.ctx);
-    var cb = compute.computeBackend();
-    const weights = [_]f32{ 0.5, -0.25, 0.125 };
-    var weight = try tensor_mod.Tensor.initFloat32(a, "tiny.weight", &.{ 1, 3 }, &weights);
-    defer weight.deinit();
-    try compute.insertBf16WeightFromF32Tensor(try a.dupe(u8, "tiny.weight"), &weight);
-    const w = try cb.getWeight("tiny.weight");
-    defer cb.free(w);
-    try std.testing.expect(!tensorFromCt(w).gliner25_encoder_projection);
-    const projection_name = "encoder.layer.0.attention.output.dense.weight";
-    try compute.insertBf16WeightFromF32Tensor(try a.dupe(u8, projection_name), &weight);
-    const projection = try cb.acquireWeight(projection_name);
-    defer cb.free(projection);
-    try std.testing.expect(tensorFromCt(projection).gliner25_encoder_projection);
-    const values = [_]f32{ 0.1001, 0.2003, -0.3006, -0.1234, 0.4567, 0.8912 };
-    const input = try cb.fromFloat32Shape(&values, &.{ 2, 3 });
-    defer cb.free(input);
-    const bias = try cb.fromFloat32Shape(&.{0.0625}, &.{1});
-    defer cb.free(bias);
-    const result = try cb.linear(input, w, bias, 2, 3, 1);
-    defer cb.free(result);
-    const actual = try cb.toFloat32(result, a);
-    defer a.free(actual);
-    for (actual, 0..) |got, row| {
-        var expected: f32 = 0.0625;
-        for (weights, 0..) |v, col| {
-            const input_bits: u32 = @as(u32, f32ToBf16BitsRoundNearestEven(values[row * 3 + col])) << 16;
-            expected += @as(f32, @bitCast(input_bits)) * v;
-        }
-        const output_bits: u32 = @as(u32, f32ToBf16BitsRoundNearestEven(expected)) << 16;
-        try std.testing.expectEqual(output_bits, @as(u32, @bitCast(got)));
-    }
-}
-
-pub fn gliner25NormInput(self: *CudaCompute, input: *const CudaTensor) ?buffer_mod.DeviceBuffer {
-    if (!self.gliner.deberta_bf16 or input.dtype != .f32) return null;
-    const generation = input.gliner_norm_generation orelse return null;
-    var ancestor = input.resident_parent;
-    while (ancestor) |parent| {
-        if (parent.gliner_norm_generation != generation) return null;
-        ancestor = parent.resident_parent;
-    }
-    const value = self.gliner.relative_cache.normInput(input.buffer.ptr, input.elem_count, input.gliner_norm_generation) orelse return null;
-    self.stats.gliner25_bf16_norm_mirror_hits += 1;
-    return value;
-}
-test "GLiNER BF16 norm alias mutation invalidates siblings and reused addresses" {
-    var shape = [_]i64{8};
-    var owner = CudaTensor{ .dtype = .f32, .shape = &shape, .elem_count = 8, .buffer = .{ .ptr = 100, .len = 32 }, .gliner_norm_generation = 7 };
-    var view = owner;
-    view.resident_parent = &owner;
-    var sibling = view;
-    var compute: CudaCompute = undefined;
-    compute.gliner.deberta_bf16 = true;
-    compute.stats = .{};
-    compute.gliner.relative_cache = .{ .norm = .{ .ptr = 200, .len = 16 }, .norm_generation = 7, .norm_source = 100, .norm_count = 8 };
-    try std.testing.expect(gliner25NormInput(&compute, &view) != null);
-    var slice = view;
-    slice.elem_count = 4;
-    try std.testing.expect(gliner25NormInput(&compute, &slice) == null);
-    invalidateRmsQ8Mirror(&sibling);
-    try std.testing.expect(owner.gliner_norm_generation == null);
-    try std.testing.expect(gliner25NormInput(&compute, &view) == null);
-    owner.gliner_norm_generation = compute.gliner.relative_cache.publishNorm(100, 8);
-    try std.testing.expect(gliner25NormInput(&compute, &view) == null);
-    try std.testing.expect(gliner25NormInput(&compute, &owner) != null);
-}
-
-pub const Gliner25NormResult = struct { generation: ?u64 };
-pub fn gliner25NormMirror(self: *CudaCompute, output: buffer_mod.DeviceBuffer, inputs: [4]buffer_mod.DeviceBuffer, rows: usize, width: usize, eps: f32, flavor: u32) !?Gliner25NormResult {
-    if (!self.gliner.deberta_bf16 or self.ctx.info.compute_major != 8 or self.ctx.info.compute_minor != 9 or self.kernels.gliner25_norm_bf16_mirror == null or
-        rows == 0 or rows > 4096 or width == 0 or width > 1024 or !std.math.isFinite(eps) or eps <= 0 or flavor > 3) return null;
-    const count = rows * width;
-    const mirror = (try self.gliner.relative_cache.reserveNorm(&self.ctx, count)) orelse {
-        if (!self.gliner.bf16_reference) return null;
-        // The mirror is optional; full-BF16 normalization is not. Returning
-        // null here would make the caller recompute a legacy F32 norm.
-        try self.gliner.bf16_full.norm(&self.ctx, output, .{}, .{ inputs[0], if (flavor == 1 or flavor == 2) inputs[1] else .{}, inputs[2], inputs[3] }, rows, width, eps);
-        return .{ .generation = null };
-    };
-    self.gliner.relative_cache.invalidateNorm();
-    if (self.gliner.bf16_reference) {
-        try self.gliner.bf16_full.norm(&self.ctx, output, mirror, .{ inputs[0], if (flavor == 1 or flavor == 2) inputs[1] else .{}, inputs[2], inputs[3] }, rows, width, eps);
-    } else try self.kernels.launchGliner25NormBf16Mirror(&self.ctx, output, mirror, inputs, rows, width, eps, flavor);
-    self.stats.gliner25_bf16_norm_mirror_calls += 1;
-    self.stats.gliner25_bf16_relative_cache_bytes = self.gliner.relative_cache.bytes;
-    return .{ .generation = self.gliner.relative_cache.publishNorm(output.ptr, count) };
-}
-
-pub fn tryGliner25Bf16Attention(self: *CudaCompute, output: buffer_mod.DeviceBuffer, inputs: [7]buffer_mod.DeviceBuffer, batch: usize, sequence: usize, heads: usize, relative: usize, boundary: bool, native: bool) !bool {
-    const attention = @import("families/gliner/gliner25_bf16_attention.zig");
-    if (!self.gliner25Bf16CapabilitiesAvailable() or attention.planWithReference(batch, sequence, heads, 64, relative, native, self.gliner.bf16_reference) == null) return false;
-    const blas = trainingBlas(self) catch return false;
-    if (!blas.supportsWorkspace() or !blas.supportsBf16PointerBatches()) return false;
-    const workspace = self.cublaslt_workspace_scratch.acquire(&self.ctx, attention.workspace_limit) catch return false;
-    try attention.runWithReference(&self.ctx, blas, &self.kernels, workspace, output, inputs, batch, sequence, heads, relative, boundary, native, if (self.gliner.bf16_reference) &self.gliner.bf16_full else null);
-    self.stats.gliner25_bf16_attention_calls += 1;
-    return true;
-}
-
 pub fn tryGliner25GemmAttention(self: *CudaCompute, output: buffer_mod.DeviceBuffer, inputs: [7]buffer_mod.DeviceBuffer, batch: usize, sequence: usize, heads: usize, relative: usize, boundary: bool) !bool {
-    if (self.gliner.deberta_bf16) return tryGliner25Bf16Attention(self, output, inputs, batch, sequence, heads, relative, boundary, false);
     const attention = @import("families/gliner/gliner25_fp32_attention.zig");
     if (!gliner25CompactAttentionAvailable(self)) return false;
     _ = attention.plan(batch, sequence, heads, 64, relative) orelse return false;
@@ -37045,9 +36813,8 @@ pub fn gliner25CompactAttentionAvailable(self: *const CudaCompute) bool {
 
 pub fn compactDebertaRelativeProjectionEnabled(ctx: *anyopaque, sequence: usize) bool {
     const self: *const CudaCompute = @ptrCast(@alignCast(ctx));
-    return (self.qualified_decide_fp32 or self.gliner.boundary_inference or self.gliner.deberta_bf16) and sequence > 0 and sequence <= 512 and
-        gliner25CompactAttentionAvailable(self) and
-        (!self.gliner.deberta_bf16 or self.gliner25Bf16CapabilitiesAvailable());
+    return (self.qualified_decide_fp32 or self.gliner.boundary_inference) and sequence > 0 and sequence <= 512 and
+        gliner25CompactAttentionAvailable(self);
 }
 
 fn trainingRuntimeStatsOp(ctx: *anyopaque) ops.TrainingRuntimeStats {
@@ -40528,8 +40295,6 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .consistencyLossGradient = &resident_structured.consistencyLossGradient,
     .recordLossGradient = &resident_structured.recordLossGradient,
     .listwiseLossGradient = &resident_structured.listwiseLossGradient,
-    .denseFfnLayerNorm = &gliner25DenseFfnLayerNorm,
-    .debertaBf16Projections = &gliner25Bf16Projections,
     .trainingOverwriteF32 = &trainingOverwriteF32Op,
     .trainingZeroF32 = &trainingZeroF32Op,
     .trainingAccumulateF32 = &trainingAccumulateF32Op,
