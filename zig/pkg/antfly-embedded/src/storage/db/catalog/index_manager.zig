@@ -37074,7 +37074,7 @@ pub const IndexManager = struct {
                 requests[request_count] = .{ .serving = true, .located = location, .scratch = payload[pos * stride ..][0..stride], .result_position = pos };
                 request_count += 1;
             }
-            if (resources.dense_physical_rerank_order and request_count > 1) {
+            if ((resources.exact_locality or resources.dense_physical_rerank_order) and request_count > 1) {
                 generation.opened.orderExactReadsByLocation(requests[0..request_count]);
                 resources.notePhysicallyOrderedReads(request_count);
             }
@@ -37353,7 +37353,7 @@ pub const IndexManager = struct {
                 };
                 request_count += 1;
             }
-            if (loader.manager.resource_manager) |resources| if (resources.dense_physical_rerank_order and request_count > 1) {
+            if (loader.manager.resource_manager) |resources| if ((resources.exact_locality or resources.dense_physical_rerank_order) and request_count > 1) {
                 generation.opened.orderExactReadsByLocation(requests[0..request_count]);
                 resources.notePhysicallyOrderedReads(request_count);
             };

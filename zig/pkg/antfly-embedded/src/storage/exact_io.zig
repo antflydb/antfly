@@ -20,11 +20,15 @@ const std = @import("std");
 // Never extrapolate a small hot scan to a much larger cold selection.
 // Transfer only a measured cost per external miss, never the HBC hit rate,
 // filter/queue time or total latency. A comparable scan owns its estimate.
-pub fn priceExternalMisses(cost: anytype, candidates: u64, k: u32) void {
+pub fn externalPrior(dimensions: u64) u64 {
+    return @max(@as(u64, 1_000), dimensions *| 8);
+}
+
+pub fn priceExternalMisses(cost: anytype, candidates: u64, k: u32, dims: u64) void {
     if (cost.hbc_observations == 0 or candidates <= @as(u64, k) * 4 or
         (cost.exact_observations != 0 and candidates <= cost.last_exact_candidates *| 2)) return;
     const observed = cost.artifact_read_decode_ns_per_vector;
-    if (observed == 0) return;
+    if (observed <= externalPrior(dims)) return;
     cost.exact_artifact_read_decode_ns_per_vector = @max(cost.exact_artifact_read_decode_ns_per_vector, observed);
     cost.exact_cache_hit_permille = 0;
 }
@@ -135,13 +139,17 @@ test "a broad cold scan inherits the rerank miss cost until a comparable exact s
         .exact_cache_hit_permille = @as(u64, 990),
         .exact_artifact_read_decode_ns_per_vector = @as(u64, 50),
     };
-    priceExternalMisses(&cost, 16, 100);
+    priceExternalMisses(&cost, 16, 100, 768);
     try std.testing.expectEqual(990, cost.exact_cache_hit_permille);
     cost.last_exact_candidates = 4000;
-    priceExternalMisses(&cost, 6554, 100);
+    priceExternalMisses(&cost, 6554, 100, 768);
     try std.testing.expectEqual(50, cost.exact_artifact_read_decode_ns_per_vector);
     cost.last_exact_candidates = 8;
-    priceExternalMisses(&cost, 6554, 100);
+    cost.artifact_read_decode_ns_per_vector = 100;
+    priceExternalMisses(&cost, 6554, 100, 768);
+    try std.testing.expectEqual(50, cost.exact_artifact_read_decode_ns_per_vector);
+    cost.artifact_read_decode_ns_per_vector = 3_000_000;
+    priceExternalMisses(&cost, 6554, 100, 768);
     try std.testing.expectEqual(0, cost.exact_cache_hit_permille);
     try std.testing.expectEqual(3_000_000, cost.exact_artifact_read_decode_ns_per_vector);
 }

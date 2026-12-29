@@ -28,6 +28,7 @@ PHASES = ("indexed", "settled", "reopened", "repeat")
 MIN_CAP_MS = 1000 * 839041 / (6000 * 408)
 MIN_MEDIAN_RATIO = 0.22746964820953283
 TABLES = (
+    "ALIGN_EXACT_ARENA",
     "EXACT_CACHE",
     "EXACT_LOCALITY",
     "COORDINATE_EXACT",
@@ -96,6 +97,7 @@ def summary(lines, setup):
         return item
 
     config = {
+        "callers": setup["callers"],
         "schedule": setup["schedule"],
         "route": setup["route"],
         "rows": setup["rows"],
@@ -150,8 +152,11 @@ def summary(lines, setup):
         p["ordered"] != ordered for p in phases
     ):
         raise ValueError("ordered results changed on the same tree")
-    for stage in [load, *phases]:
-        lat = stage["latency"]
+    for lat in [
+        load["latency"],
+        *(p["latency"] for p in phases),
+        *(p["waves"] for p in phases),
+    ]:
         quantiles = [integer(lat[k + "_us"], 1) for k in ("p50", "p95", "p99", "max")]
         if (
             sorted(quantiles) != quantiles
@@ -184,6 +189,7 @@ def summary(lines, setup):
         "config": config,
         "load": load,
         "phases": {p["phase"]: p["latency"] for p in phases},
+        "waves": {p["phase"]: p["waves"] for p in phases},
         "work": {p["phase"]: p["work"] for p in phases},
         "locality": {p["phase"]: p.get("locality", {}) for p in phases},
         "ordered": ordered,
@@ -231,6 +237,7 @@ def validate_control(control, setup):
         or not control["work"]["indexed"]["hbc_approx_vectors_scored"]
         or control["config"]
         != {
+            "callers": setup["callers"],
             "schedule": setup["schedule"],
             "route": setup["route"],
             "rows": setup["rows"],
@@ -280,6 +287,8 @@ def settings_for(enable, guard, io_aware):
         raise ValueError("choose one routing policy")
     if "FLOAT16" in enable and len(set(enable)) > 1:
         raise ValueError("test the residual representation independently")
+    if "ALIGN_EXACT_ARENA" in enable and len(set(enable)) > 1:
+        raise ValueError("test physical placement independently of reader features")
     flags = {"ANTFLY_EXPERIMENT_" + name: "1" for name in enable if name != "FLOAT16"}
     if "FLOAT16" in enable:
         flags["ANTFLY_HBC_VECTOR_BLOCK_ENCODING"] = "float16"
@@ -296,6 +305,16 @@ def treatment_evidence(control, data):
     missing = []
     local = data["locality"]["indexed"]
     flags = data["flags"]
+    if "ANTFLY_EXPERIMENT_ALIGN_EXACT_ARENA" in flags:
+        baseline = control["locality"]["indexed"]
+        before = baseline["blocks"] - baseline["cache_hits"]
+        after = local["blocks"] - local["cache_hits"]
+        if (
+            not before
+            or not after
+            or local["page_touches"] * before >= baseline["page_touches"] * after
+        ):
+            missing.append("no_page_alignment_gain")
     if "ANTFLY_EXPERIMENT_EXACT_CACHE" in flags and not local["cache_hits"]:
         missing.append("no_exact_cache_hits")
     if "ANTFLY_EXPERIMENT_EXACT_LOCALITY" in flags and (
@@ -322,7 +341,8 @@ def run(args):
     if not (
         5120 <= args.rows <= 1_000_000
         and 20 <= args.queries <= 512
-        and args.queries % 4 == 0
+        and args.callers in (1, 8)
+        and args.queries % (4 * args.callers) == 0
     ):
         raise ValueError("invalid row or query count")
     if args.rate <= 0 or args.limit_mib <= 0:
@@ -347,6 +367,7 @@ def run(args):
         "guard_exact": args.guard_exact,
         "io_aware": args.io_aware,
         "profile_exact": True,
+        "callers": args.callers,
     }
     flags, overrides = settings_for(args.enable, args.guard_exact, args.io_aware)
     control = None
@@ -383,6 +404,7 @@ def run(args):
         "ANTFLY_BENCH_PASSAGE_ROUTE": args.route,
         "ANTFLY_BENCH_MEMORY_ROWS": args.rows,
         "ANTFLY_BENCH_PASSAGE_QUERIES": args.queries,
+        "ANTFLY_BENCH_PASSAGE_CALLERS": args.callers,
         "ANTFLY_BENCH_DENSE_IO_DEVICE": args.device_id,
         "LIMIT_MIB": args.limit_mib,
         "RATE": args.rate,
@@ -444,6 +466,13 @@ if __name__ == "__main__":
     # at 768 dimensions. Tiny groups can silently exercise another scorer.
     parser.add_argument("--rows", type=int, default=225280)
     parser.add_argument("--queries", type=int, default=40)
+    parser.add_argument(
+        "--callers",
+        type=int,
+        choices=(1, 8),
+        default=1,
+        help="Concurrent queries per wave, with complete waves in each quarter",
+    )
     parser.add_argument("--limit-mib", type=int, required=True)
     parser.add_argument("--rate", type=int, default=300)
     parser.add_argument("--device", default="/dev/vdb")
