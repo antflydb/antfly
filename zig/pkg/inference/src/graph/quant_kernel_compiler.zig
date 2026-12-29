@@ -11214,9 +11214,22 @@ test "CUDA source refactor evidence binds qualified SM89 programs and semantic s
             try std.testing.expectEqualStrings(binding.receipt_sha256, &receipt_digest);
             const receipt_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, binding.receipt_path, allocator, .limited(1024 * 1024));
             defer allocator.free(receipt_bytes);
+            const Requalified = struct {
+                arch: []const u8,
+                function: []const u8,
+                toolkit: []const u8,
+                measured: bool,
+                output_digests_identical: bool = false,
+                timing_not_slower: bool = false,
+            };
             const SevenTargetReceipt = struct {
                 original_image_sha256: []const u8,
                 candidate_image_sha256: []const u8,
+                /// The native toolkit that built the candidate image; changed
+                /// native code is accepted only as requalified for it.
+                candidate_toolkit: ?[]const u8 = null,
+                requalified: []const Requalified = &.{},
+                added: []const [2][]const u8 = &.{},
                 programs: []const struct {
                     arch: []const u8,
                     function: []const u8,
@@ -11230,17 +11243,44 @@ test "CUDA source refactor evidence binds qualified SM89 programs and semantic s
             defer receipt.deinit();
             try std.testing.expectEqualStrings(binding.baseline_image_sha256, receipt.value.original_image_sha256);
             try std.testing.expectEqualStrings(binding.image_sha256, receipt.value.candidate_image_sha256);
+            const native_toolkit = @import("../ops/cuda/driver_contract.zig").native_toolkit;
+            const requalification = struct {
+                fn find(r: []const Requalified, arch: []const u8, function: []const u8) ?Requalified {
+                    for (r) |entry| if (std.mem.eql(u8, entry.arch, arch) and std.mem.eql(u8, entry.function, function)) return entry;
+                    return null;
+                }
+                // Changed or new native code stands only on a requalification
+                // for the current native toolkit; a toolkit bump fails here as
+                // "requalify", not as a hash mismatch.
+                fn require(r: []const Requalified, candidate_toolkit: ?[]const u8, current: []const u8, arch: []const u8, function: []const u8) !void {
+                    const entry = find(r, arch, function) orelse return error.NativeProgramChangedWithoutRequalification;
+                    if (!std.mem.eql(u8, entry.toolkit, current) or !std.mem.eql(u8, candidate_toolkit orelse "", current)) {
+                        std.debug.print("requalify {s} on {s} for native toolkit {s} (receipt toolkit {s})\n", .{ function, arch, current, entry.toolkit });
+                        return error.RequalifyForNativeToolkit;
+                    }
+                    if (entry.measured and !(entry.output_digests_identical and entry.timing_not_slower)) return error.RequalificationFailed;
+                }
+            };
             for ([_][]const u8{ "sm_75", "sm_80", "sm_89", "sm_90", "sm_100", "sm_110", "sm_120" }) |arch| {
                 var records: usize = 0;
                 for (receipt.value.programs) |program| {
                     if (!std.mem.eql(u8, program.function, parsed.value.kernel_id) or !std.mem.eql(u8, program.arch, arch)) continue;
                     try std.testing.expectEqual(@as(usize, 64), program.original_instructions_sha256.len);
                     try std.testing.expectEqual(@as(usize, 64), program.original_resources_sha256.len);
-                    try std.testing.expectEqualStrings(program.original_instructions_sha256, program.candidate_instructions_sha256);
-                    try std.testing.expectEqualStrings(program.original_resources_sha256, program.candidate_resources_sha256);
+                    if (!std.mem.eql(u8, program.original_instructions_sha256, program.candidate_instructions_sha256) or
+                        !std.mem.eql(u8, program.original_resources_sha256, program.candidate_resources_sha256))
+                        try requalification.require(receipt.value.requalified, receipt.value.candidate_toolkit, native_toolkit, arch, parsed.value.kernel_id);
                     records += 1;
                 }
                 try std.testing.expectEqual(@as(usize, 1), records);
+            }
+            // Targets the baseline image never had (sm_121) carry a measured
+            // requalification of their own.
+            for (receipt.value.added) |added| {
+                if (!std.mem.eql(u8, added[1], parsed.value.kernel_id)) continue;
+                try requalification.require(receipt.value.requalified, receipt.value.candidate_toolkit, native_toolkit, added[0], parsed.value.kernel_id);
+                const entry = requalification.find(receipt.value.requalified, added[0], parsed.value.kernel_id).?;
+                try std.testing.expect(entry.measured);
             }
         }
         const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, proof.candidate_image_path, allocator, .limited(16 * 1024 * 1024));

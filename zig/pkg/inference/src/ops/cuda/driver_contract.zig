@@ -25,6 +25,12 @@ pub const LoadPath = enum { native, ptx };
 pub const Error = error{ CudaDriverTooOld, CudaArtifactUnsupportedDevice };
 pub const native_driver_version = 13000;
 pub const ptx_driver_version = 13000;
+/// Toolkits the regen scripts pin (`regen-cuda-artifacts.sh`): native images
+/// with the newest toolkit, every shipped PTX with CUDA 13.0. Receipts of
+/// qualified native programs bind their instruction hashes to
+/// `native_toolkit`.
+pub const native_toolkit = "13.5.79";
+pub const ptx_toolkit = "13.0.88";
 
 pub fn loadPath(profile: Profile, major: i32, minor: i32) Error!LoadPath {
     if (profile == .sm89) {

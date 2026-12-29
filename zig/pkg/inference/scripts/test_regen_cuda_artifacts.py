@@ -38,14 +38,27 @@ class RegenCudaArtifactsTest(unittest.TestCase):
             zig = root / "zig"
             zig.write_text("#!/bin/sh\nexit 0\n")
             zig.chmod(0o755)
-            nvcc = root / "nvcc-86"
-            nvcc.write_text(
-                "#!/bin/sh\n"
-                'if [ "$1" = "--version" ]; then echo "release 13.2, V13.2.86"; exit 0; fi\n'
-                'echo "canonical compilation reached" >&2\nexit 2\n'
-            )
-            nvcc.chmod(0o755)
-            env = {**os.environ, "ZIG_BIN": str(zig), "NVCC": str(nvcc)}
+
+            def fake(name: str, release: str) -> pathlib.Path:
+                tool = root / name
+                tool.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "--version" ]; then echo "'
+                    + release
+                    + '"; exit 0; fi\n'
+                    'echo "canonical compilation reached" >&2\nexit 2\n'
+                )
+                tool.chmod(0o755)
+                return tool
+
+            native = fake("nvcc-native", "release 13.5, V13.5.79")
+            ptx = fake("nvcc-ptx", "release 13.0, V13.0.88")
+            env = {
+                **os.environ,
+                "ZIG_BIN": str(zig),
+                "NVCC_NATIVE": str(native),
+                "NVCC_PTX": str(ptx),
+            }
             for mode in ("--all", "--sm89", "--portable"):
                 with self.subTest(mode=mode):
                     result = subprocess.run(
@@ -425,6 +438,11 @@ class RegenCudaArtifactsTest(unittest.TestCase):
         self.assertIn('native_release="13.5.79"', source)
         self.assertIn('ptx_release="13.0.88"', source)
         self.assertIn("^\\.version 9\\.0", source)
+        contract = (
+            SCRIPT.parents[1] / "src" / "ops" / "cuda" / "driver_contract.zig"
+        ).read_text(encoding="utf-8")
+        self.assertIn('pub const native_toolkit = "13.5.79";', contract)
+        self.assertIn('pub const ptx_toolkit = "13.0.88";', contract)
 
     def test_default_zig_resolution_prefers_the_repo_pinned_toolchain(self) -> None:
         source = SCRIPT.read_text(encoding="utf-8")
