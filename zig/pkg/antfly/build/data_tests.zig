@@ -258,6 +258,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "raft protocol barrier rejects unsupported future versions",
         "raft protocol barrier rejects noninteger and out of range tokens",
         "context registration activates first row evidence without downgrading mixed groups",
+        "raft relational writes prepare SQL locks before loss of a voter",
         "raft proposal binds context artifact output only after the durable activation floor",
         "Raft protocol gates staged restore audience admission and pages",
         "raft proposal materializes a default batch timestamp exactly once",

@@ -30953,14 +30953,24 @@ pub const DataServer = struct {
         return if (req.commit_requires == .direct_enrichments) 0 else protocol.batch_seed_preparation_protocol_version;
     }
 
-    /// Registration commits before the producer resolves its first source.
-    /// Activate row capture here, while the proposal can probe every applying
-    /// member. A later output commit cannot reconstruct the consumed image.
-    fn contextRegistrationTarget(self: *DataServer, req: antfly.db.types.BatchRequest, required: u16, active: u16, probe_after_ns: u64, now_ns: u64) u16 {
+    /// Negotiate formats needed by subsequent operations while the group can
+    /// still prove support on every applying member. The current command must
+    /// remain admissible at its original minimum on a mixed-version group.
+    fn registrationProtocolTarget(self: *DataServer, req: antfly.db.types.BatchRequest, required: u16, active: u16, probe_after_ns: u64, now_ns: u64) u16 {
         if (comptime !linked_storage) return required;
         const protocol = @import("../common/data_raft_protocol.zig");
+        if (now_ns < probe_after_ns) return required;
+        // A parent may first need an SQL lock when a DELETE checks incoming
+        // foreign keys. Waiting for that DELETE leaves a cold majority unable
+        // to enroll the lock owner if a voter is already offline.
+        const locks = protocol.batch_sql_lock_protocol_version;
+        if (required < locks and active < locks and data_raft_batch.protocol_version >= locks and
+            (req.relational_schema_version != null or req.relational_topology != null or
+                req.integrity_commands.len != 0 or req.integrity.len != 0)) return locks;
+        // Registration precedes the producer's first source read. A later
+        // output commit cannot reconstruct the consumed image.
         if (required != protocol.batch_context_dependency_protocol_version or
-            active >= protocol.batch_context_inherited_rows_protocol_version or now_ns < probe_after_ns) return required;
+            active >= protocol.batch_context_inherited_rows_protocol_version) return required;
         const command = req.context_dependency orelse return required;
         if (command.puts.len == 0) return required;
         const api = @import("../replication/hot_standby/replication_api.zig");
@@ -32028,12 +32038,12 @@ pub const DataServer = struct {
             if (version < minimum_peer_version) return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = if (version == 0) .unavailable else .unsupported };
             common = @min(common, version);
         }
-        // A registration still works on older groups. Never lower the
-        // mandatory decoder of a command that already carries evidence.
+        // Only activate the requested format or a supported intermediate
+        // row-evidence format. An arbitrary peer maximum is not a target.
         const rows = @import("../common/data_raft_protocol.zig").batch_context_row_evidence_protocol_version;
         return .{
             .conf_state_fingerprint = plan.conf_state_fingerprint,
-            .activatable_version = if (common >= rows) @max(common, required_version) else required_version,
+            .activatable_version = if (common == registration_target or common >= rows) @max(common, required_version) else required_version,
         };
     }
 
@@ -33617,7 +33627,7 @@ pub const DataServer = struct {
                 // portable native snapshots until the barrier has committed.
                 if (raft.host.http_host.server.cfg.raft_directory_transfer)
                     required_protocol_version = @max(required_protocol_version, protocol.raft_portable_native_snapshot_protocol_version);
-                const probe_version = self.contextRegistrationTarget(req, required_protocol_version, active, probe_after, now);
+                const probe_version = self.registrationProtocolTarget(req, required_protocol_version, active, probe_after, now);
                 if (activation_entry.protocol_version.load(.acquire) >= probe_version) {
                     protocol_preflight.activatable_version = activation_entry.protocol_version.load(.acquire);
                 } else {
@@ -60195,6 +60205,22 @@ pub const consumer_tests = consumerTests();
 fn consumerTests() type {
     if (!(@import("builtin").is_test and !implementation_tests_only)) return struct {};
     const Suite = struct {
+        test "raft relational writes prepare SQL locks before loss of a voter" {
+            if (comptime !linked_storage) return;
+            const t = std.testing;
+            const protocol = @import("../common/data_raft_protocol.zig");
+            const base = protocol.batch_nonhistory_producer_protocol_version;
+            const locks = protocol.batch_sql_lock_protocol_version;
+            var server: DataServer = undefined;
+            const parent: antfly.db.types.BatchRequest = .{ .relational_schema_version = 1 };
+            try t.expectEqual(locks, server.registrationProtocolTarget(parent, base, 0, 0, 100));
+            try t.expectEqual(locks, server.registrationProtocolTarget(parent, base, base, 100, 100));
+            try t.expectEqual(base, server.registrationProtocolTarget(parent, base, locks, 0, 100));
+            try t.expectEqual(base, server.registrationProtocolTarget(parent, base, base, 101, 100));
+            try t.expectEqual(base, server.registrationProtocolTarget(.{}, base, 0, 0, 100));
+            try t.expectEqual(locks + 1, server.registrationProtocolTarget(parent, locks + 1, 0, 0, 100));
+        }
+
         test "context registration activates first row evidence without downgrading mixed groups" {
             if (comptime !linked_storage) return;
             const t = std.testing;
@@ -60216,12 +60242,12 @@ fn consumerTests() type {
             try t.expect(!try DataServer.contextRowEvidenceReady(&server, 1));
 
             const register: antfly.db.types.BatchRequest = .{ .context_dependency = .{ .puts = &.{.{ .key = "01", .value = "a0" }} } };
-            const target = server.contextRegistrationTarget(register, base, 0, 0, 100);
+            const target = server.registrationProtocolTarget(register, base, 0, 0, 100);
             try t.expectEqual(inherited, target);
-            try t.expectEqual(base, server.contextRegistrationTarget(register, base, 0, 101, 100));
-            try t.expectEqual(base, server.contextRegistrationTarget(.{ .context_dependency = .{ .inbox = &.{"notice"} } }, base, 0, 0, 100));
+            try t.expectEqual(base, server.registrationProtocolTarget(register, base, 0, 101, 100));
+            try t.expectEqual(base, server.registrationProtocolTarget(.{ .context_dependency = .{ .inbox = &.{"notice"} } }, base, 0, 0, 100));
             const directory = protocol.raft_portable_native_snapshot_protocol_version;
-            try t.expectEqual(directory, server.contextRegistrationTarget(register, directory, 0, 0, 100));
+            try t.expectEqual(directory, server.registrationProtocolTarget(register, directory, 0, 0, 100));
 
             const Fake = struct {
                 version: u16,
@@ -60256,7 +60282,17 @@ fn consumerTests() type {
                 try t.expectEqual(@as(u64, 123), result.conf_state_fingerprint);
             }
             try t.expectEqual(.unsupported, server.dataRaftBatchProtocolPreflight(a, plan, rows, deadline, null).failure);
+            const parent = protocol.batch_nonhistory_producer_protocol_version;
+            const locks = protocol.batch_sql_lock_protocol_version;
+            for ([_]u16{ inherited, locks, locks - 1, parent }, [_]u16{ locks, locks, parent, parent }) |peer, expected| {
+                fake.version = peer;
+                const result = server.dataRaftBatchProtocolPreflightWithRegistration(a, plan, parent, locks, deadline, null);
+                try t.expectEqual(expected, result.activatable_version);
+                try t.expectEqual(@as(u64, 123), result.conf_state_fingerprint);
+            }
+            try t.expectEqual(.unsupported, server.dataRaftBatchProtocolPreflight(a, plan, locks, deadline, null).failure);
             plan.routes_complete = false;
+            try t.expectEqual(.unavailable, server.dataRaftBatchProtocolPreflightWithRegistration(a, plan, parent, locks, deadline, null).failure);
             try t.expectEqual(.unavailable, server.dataRaftBatchProtocolPreflightWithRegistration(a, plan, base, target, deadline, null).failure);
         }
 
