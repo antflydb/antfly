@@ -491,7 +491,7 @@ fn subgroupSample(db: anytype, rows: usize) !void {
         digest.update(std.mem.asBytes(&answer.scores));
     }
     const digest_hex = std.fmt.bytesToHex(digest.finalResult(), .lower);
-    emit("unfiltered", .{ .work = work, .refined = probe.refined, .ordered = @as([]const u8, &digest_hex), .latency = try distribution(&samples), .device = try (try Snapshot.sample()).io.difference(start.io) });
+    emit("unfiltered", .{ .work = work, .refined = probe.refined, .coverage = probe, .ordered = @as([]const u8, &digest_hex), .latency = try distribution(&samples), .device = try (try Snapshot.sample()).io.difference(start.io) });
 }
 
 fn routingSweep(db: anytype, rows: usize) !void {

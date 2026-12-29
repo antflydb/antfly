@@ -36855,6 +36855,11 @@ pub const IndexManager = struct {
         return supported;
     }
 
+    fn subgroupTrainingSource(manager: *IndexManager, generation: *const SharedVectorBlockGeneration) bool {
+        const resources = manager.resource_manager orelse return false;
+        return resources.dense_subgroup_count != 0 and generation.opened.scorePrecision() == .authoritative_float32;
+    }
+
     fn beginDenseVectorProjectionBuild(ctx: *anyopaque, source_sequence: u64) !void {
         if (active_dense_projection_build_session != null)
             return error.DenseProjectionBuildAlreadyActive;
@@ -36865,7 +36870,8 @@ pub const IndexManager = struct {
             if (snapshot.store.wal_has_mutations) return error.Unsupported;
         }
         if (!vectorBlockGenerationExactAtSequence(generation, source_sequence) or
-            generation.opened.scorePrecision() != .authoritative_float32_with_bounded_float16)
+            (generation.opened.scorePrecision() != .authoritative_float32_with_bounded_float16 and
+                !subgroupTrainingSource(loader.manager, generation)))
             return error.Unsupported;
 
         // Descriptor admission is an optimization boundary, not a correctness
@@ -36954,8 +36960,9 @@ pub const IndexManager = struct {
             break :blk acquired;
         };
         defer if (release_generation) generation.release();
+        const train_from_source = subgroupTrainingSource(manager, generation) and !entry.index.external_vector_projection_build_retain;
         if (!vectorBlockGenerationExactAtSequence(generation, source_sequence) or
-            generation.opened.scorePrecision() != .authoritative_float32_with_bounded_float16)
+            (generation.opened.scorePrecision() != .authoritative_float32_with_bounded_float16 and !train_from_source))
             return error.Unsupported;
 
         const lookup_started = platform_time.monotonicNs();
@@ -36977,13 +36984,24 @@ pub const IndexManager = struct {
         std.mem.sort(DenseArtifactReadKey, reads, shard_count, DenseArtifactReadKey.blockLessThan);
         const requests = try read_alloc.alloc(vector_block_store_mod.ProjectionReadRequest, reads.len);
         defer read_alloc.free(requests);
+        // For subgroup training only, gather the original float32 values
+        // using the same generation-fenced, checksum-verifying reader. The
+        // temporary half plane never becomes part of the serving directory.
+        const source_stride = if (train_from_source) try std.math.mul(usize, dims, @sizeOf(f32)) else row_bytes;
+        const source_len = try std.math.mul(usize, source_stride, reads.len);
+        if (train_from_source and source_len > 8 * 1024 * 1024) return error.Unsupported;
+        const source_bytes = if (train_from_source)
+            read_alloc.alloc(u8, source_len) catch return error.Unsupported
+        else
+            payload_scratch;
+        defer if (train_from_source) read_alloc.free(source_bytes);
         for (reads, 0..) |read, i| {
             const found = try generation.opened.locateHashed(read.key, read.block_hash, source_sequence, null);
             const located = switch (found) {
                 .vector => |vector| vector,
                 .missing, .tombstone => return error.NotFound,
             };
-            const destination = payload_scratch[read.position * row_bytes ..][0..row_bytes];
+            const destination = source_bytes[read.position * source_stride ..][0..source_stride];
             requests[i] = .{ .located = located, .scratch = destination };
         }
         const read_started = platform_time.monotonicNs();
@@ -37019,9 +37037,9 @@ pub const IndexManager = struct {
         for (reads, requests) |read, request| {
             if (request.err) |err| return err;
             const value = request.value orelse return error.NotFound;
-            if (request.located == .wal and value.encoding == .float32) {
+            if ((train_from_source or request.located == .wal) and value.encoding == .float32) {
                 if (decode_scratch.len == 0) decode_scratch = try read_alloc.alloc(f32, dims);
-                values[read.position] = try nativePostingProjectionFromWal(
+                values[read.position] = try nativePostingProjectionFromFloat32(
                     value,
                     payload_scratch[read.position * row_bytes ..][0..row_bytes],
                     decode_scratch,
@@ -37057,7 +37075,7 @@ pub const IndexManager = struct {
         }
     }
 
-    fn nativePostingProjectionFromWal(
+    fn nativePostingProjectionFromFloat32(
         value: vector_block_mod.Value,
         destination: []u8,
         decode_scratch: []f32,
@@ -58012,7 +58030,7 @@ test "native posting projection builds bounded planes from float32 WAL rows" {
     };
     var destination: [source.len * 2]u8 = undefined;
     var scratch: [source.len]f32 = undefined;
-    const projection = try IndexManager.nativePostingProjectionFromWal(value, &destination, &scratch, source.len);
+    const projection = try IndexManager.nativePostingProjectionFromFloat32(value, &destination, &scratch, source.len);
     // Use the very same encoder/metadata as immutable float16 blocks, not an
     // unchecked cast or a new approximation contract for the WAL path.
     var expected: [source.len * 2]u8 = undefined;
@@ -58028,8 +58046,8 @@ test "native posting projection builds bounded planes from float32 WAL rows" {
     // zero; generating the candidate plane must never mutate the leased WAL.
     const exact = try value.decodeExactInto(&scratch);
     for (source, exact) |a, b| try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
-    try std.testing.expectError(error.Unsupported, IndexManager.nativePostingProjectionFromWal(value, &destination, &scratch, source.len - 1));
-    try std.testing.expectError(error.BufferTooSmall, IndexManager.nativePostingProjectionFromWal(value, &destination, scratch[0..1], source.len));
+    try std.testing.expectError(error.Unsupported, IndexManager.nativePostingProjectionFromFloat32(value, &destination, &scratch, source.len - 1));
+    try std.testing.expectError(error.BufferTooSmall, IndexManager.nativePostingProjectionFromFloat32(value, &destination, scratch[0..1], source.len));
 }
 
 test "native posting projection rejects nonfinite WAL rows" {
@@ -58039,7 +58057,7 @@ test "native posting projection rejects nonfinite WAL rows" {
     const value: vector_block_mod.Value = .{ .source_sequence = 1, .revision = 1, .dims = 2, .bytes = &encoded };
     var destination: [4]u8 = undefined;
     var scratch: [2]f32 = undefined;
-    try std.testing.expectError(error.InvalidVectorComponent, IndexManager.nativePostingProjectionFromWal(value, &destination, &scratch, 2));
+    try std.testing.expectError(error.InvalidVectorComponent, IndexManager.nativePostingProjectionFromFloat32(value, &destination, &scratch, 2));
 }
 
 test "native float16 residual rerank returns authoritative float32 score" {

@@ -6189,7 +6189,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, insert_route_tests).step);
     const subgroup_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{"subgroup"},
+        .filters = &.{ "subgroup", "native posting projection builds bounded", "posting locality defaults", "native posting projection rejects" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-hbc-subgroup-test", "Check subgroup scoring, updates and reopen with flat and tree routing")

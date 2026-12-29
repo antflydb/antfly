@@ -2936,6 +2936,9 @@ fn searchProfiledRequestAttempt(
     var filter_state = try search_types.RequestFilterState.init(self.alloc, req);
     defer filter_state.deinit(self.alloc);
     const global_plan_prepared = try prepareGlobalSubgroupPlan(self, &txn, &scratch_handle, req, &filter_state, coverage_policy, @intCast(@min(@as(u64, search_width) + 1, published_snapshot.node_count)));
+    if (builtin.is_test) if (passage_rerank_probe) |probe| {
+        probe.plans += @intFromBool(global_plan_prepared);
+    };
 
     var approx_results = if (exhaustive_coverage)
         try search_results.ApproxSearchResults.initExactCapacity(self.alloc, req.k, candidate_limit)
@@ -4082,6 +4085,10 @@ pub threadlocal var refinement_trace_ordinal: ?usize = null;
 /// Scoped by the generated passage benchmark. These knobs change an ANN
 /// decision, so never expose them through a serving configuration.
 pub const PassageRerankProbe = struct {
+    plans: u64 = 0,
+    grouped_leaves: u64 = 0,
+    missing_groups: u64 = 0,
+    row_snapshots: u64 = 0,
     adaptive: bool = false,
     tail_scale: f32 = 1,
     four_bit_scale: f32 = 1,
@@ -4407,6 +4414,9 @@ fn scoreNativeLeafScan(
 ) !void {
     profile.native_directory_reuses += @intFromBool(scan.directory_reused);
     if (scan.row_snapshot) |rows| {
+        if (builtin.is_test) if (passage_rerank_probe) |probe| {
+            probe.row_snapshots += 1;
+        };
         profile.native_row_scans += 1;
         profile.native_row_resident_hits += @intFromBool(scan.lease.ctx != null);
         // Drain earlier subgroups before capturing the leaf cutoff, even
@@ -4759,6 +4769,9 @@ fn scoreLeafMemberIds(
             if (comptime @hasDecl(childType(@TypeOf(self)), "nativeCompactSubgroups"))
                 groups.compact = self.nativeCompactSubgroups(txn, groups);
             if (scratch.global_subgroups.append(leaf_id, member_ids, native_quantized.?.rabit, groups)) {
+                if (builtin.is_test) if (passage_rerank_probe) |probe| {
+                    probe.grouped_leaves += 1;
+                };
                 profile.max_leaf_vectors_considered = @max(profile.max_leaf_vectors_considered, member_ids.len);
                 profile.subgroup_routing_ns += elapsed_fn_u64(start);
                 return;
@@ -4766,6 +4779,9 @@ fn scoreLeafMemberIds(
         }
         // A dirty/unsupported leaf invalidates pruning for this work plan, not
         // the query. Drain in original order before entering ordinary fallback.
+        if (builtin.is_test) if (passage_rerank_probe) |probe| {
+            probe.missing_groups += @intFromBool(native_subgroups == null);
+        };
         try drainGlobalSubgroups(self, txn, scratch, req, approx_query, results, profile, false, now_fn_u64, elapsed_fn_u64);
         start = now_fn_u64();
     }
