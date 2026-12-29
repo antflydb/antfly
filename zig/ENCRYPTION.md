@@ -6698,8 +6698,37 @@ permissions and row filters under the user manager's mutation lock. An API
 key must satisfy both its own filters and its owner's filters. After query
 execution the server checks the deadline, revision, owner instance and
 credential validity before releasing the result to the producer. A failed
-check discards the result. This check covers statement execution only.
-Publication and later reads of a generated artifact need their own checks.
+check discards the result.
+
+A statement can select an ID from one table and read the document from
+another. The [issuer](pkg/antfly/src/api/http_server.zig) checks both
+permissions. It applies the document table's current row filter before
+counting results toward the limit. Its reply binds each key to the digest
+of the authorized logical row. The [worker](pkg/antfly/src/api/context_host.zig)
+checks each digest when it fetches the documents and verifies the owner
+and source routing again before returning results, including empty results.
+A changed or missing row invalidates the selection.
+
+For a projected input such as `_artifacts.summary.statement`, the storage
+owner reads the logical row, publication and source evidence in a single
+transaction. The issuer verifies inherited permissions and sends only the
+approved projection with its publication identity. Replacing a publication
+invalidates the capture even if the displayed text stays the same. A missing
+value still requires permission to observe its absence. These checks do
+not grant access to the full ranked corpus or enable managed-field
+decryption. Later readers must still qualify for the generated output.
+When SQL or Cypher reads another generated field, the approved member
+values can reach the declared generator. A member list cannot establish
+all the inputs that affected the ranking or graph traversal. Without that
+evidence the resulting artifact keeps an incomplete audience and public
+document reads omit it.
+
+Upgrade issuers and workers together for the version 2
+[statement exchange](pkg/antfly/src/api/context_statement_transport.zig)
+and API kernel ABI 62. Older peers cannot attest row images. Re-declare
+authenticated producers that read generated fields if their signed
+declarations lack a bound projection. Existing primary-only declaration
+signatures keep their original interpretation.
 
 On stripped Debug CLI `b0fd38e7d4e9`, the one- and three-shard tests ran
 on ordinary directories and encrypted APFS volumes. They registered SQL and

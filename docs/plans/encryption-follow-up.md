@@ -134,6 +134,20 @@ passed. With CLI `e6e5f5364e81` and library `0c86f58887bf`, the local
 transport, kind recovery and kind receipt tests passed 1,673 checks.
 These include packaged controls and simulated Kubernetes responses.
 
+On the same stripped Debug build, all 19 cases in
+[`checkpoint-verifier-archive`](../../scripts/recovery/local_transport.py)
+passed in 46 seconds. They cover the released child and foreign key
+enrollments, missing signers, verifier promotion, root replacement and
+a change of post-quantum key on the same root.
+
+At `e64b5590de`, seven offline suites for AWS, GCP, retained backups and
+[fleet retirement](../../scripts/verify_key_retirement_evidence.py)
+passed 3,555 tests and 327 subtests in 153 seconds using these binaries.
+Conflicting AWS default-key flags block retirement even for empty scopes.
+An incomplete S3 or GCS restore cannot clear a dependency. A readable
+GCS generation cannot use a soft-delete restore token. The fixtures
+exercise receipt validation without contacting a cloud provider.
+
 On the same CLI, all five [peer recovery cases](../../zig/e2e/antfly/test_post_quantum_ingress.py)
 passed in 457 seconds. The runner verified five encrypted APFS remounts.
 Raft covered both listener layouts and a rolling TLS change. QuePaxa
@@ -398,6 +412,56 @@ suite membership.
 
 ## Follow-up evidence
 
+### December 28–29 UTC stripped restore and index measurements
+
+These paired local trials ran on one Apple M4 Mac with 16 GiB of RAM,
+macOS 27.0.1 arm64 and Zig 0.17.0. The build used
+`-Doptimize=ReleaseFast -Dstrip=true -Dmetal=false -Dcuda=false -j1`.
+The CLI and library at `0789382a3c` had SHA-256 prefixes `ea139db6d68c`
+and `886ac2786698`. The executable hashes matched before and after the
+trials. Times are medians. Memory is the highest process RSS in MiB seen
+across trials, including the benchmark runtime. A fresh process can still
+read warm filesystem pages. These local results do not measure a hosted
+recovery objective.
+
+The [restore comparison](../../scripts/bench/embedded_archive_restore.py)
+alternated two pairs per archive using the same library, encrypted source
+and archive digest. Each mode passed the 1 GiB import, verification and
+fresh-process reopen limits. The primary fixture contained 34,816 random
+31,744-byte values encoded as hex, with a 2,223,192,738-byte archive.
+The 26,072,567-byte mixed fixture contained 4,096 rows, 4 KiB payloads,
+term search, graph edges and 64-dimensional dense and sparse vectors.
+
+| Archive | Allocator | Restore (s) | Archive MiB/s | Through import | Through close | Through verification | Reopen |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Primary | Default | 17.895 | 118.5 | 301.9 | 385.9 | 431.2 | 283.3 |
+| Primary | Low memory | 17.947 | 118.1 | 300.0 | 383.6 | 427.4 | 283.2 |
+| Mixed | Default | 0.898 | 27.7 | 260.3 | 260.3 | 267.9 | 135.9 |
+| Mixed | Low memory | 0.901 | 27.6 | 234.2 | 234.2 | 239.2 | 135.8 |
+
+Both mixed runs found the original dense vector in 128 of 128 searches
+after reopen. Low-memory mode saved 28.7 MiB through verification on that
+fixture. The larger primary fixture saved 3.8 MiB. Neither comparison
+establishes a consistent speed advantage.
+
+The [LEANN comparison](../../scripts/bench/leann_storage_encryption.py)
+used the same storage code with the managed directory enrollment fix
+from `8b1e8c93b0` (benchmark SHA-256 prefix `a68185c3a552`). Four
+alternating pairs per role generated 100,000 vectors of 128 dimensions.
+Each timed query batch ran 512 top-10 searches after closing and reopening
+the graph. All 16 trials reproduced their pre-close rankings. Encrypted
+and plaintext results matched on rankings and vector reads within each
+role. Opening encrypted storage under a different index name failed
+authentication. The replicated role exercises the persisted graph format
+in a local process.
+
+| Role | Storage | Build (s) | Sync (ms) | Reopen (ms) | Query batch (ms) | Graph bytes | Peak RSS (MiB) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Local | Plaintext | 21.122 | 11.73 | 13.59 | 136.55 | 16,935,386 | 273.3 |
+| Local | Encrypted | 21.123 | 16.15 | 19.87 | 135.83 | 17,001,610 | 265.0 |
+| Replicated | Plaintext | 48.238 | 46.65 | 51.99 | 159.68 | 25,334,918 | 306.9 |
+| Replicated | Encrypted | 48.209 | 54.98 | 61.33 | 157.90 | 25,433,958 | 307.1 |
+
 ### Merge and benchmark checks on macOS arm64
 
 Merge `81167b2d4d` includes `dc690a91c2` from main. The cache
@@ -633,6 +697,14 @@ The OpenPGP cases cover value interoperability. They do not select
 the encryption or signing algorithms for database files or backups.
 
 ### Statement membership across encrypted replicas
+
+At `fa9619b10d` the stripped Debug storage protection, artifact HTTP and
+kernel ABI suites passed all 108 tests on macOS arm64. The owner checks
+the logical row and generated inputs in one transaction. The issuer binds
+the selected key, row digest and allowed projection to the current source
+identity. The worker confirms the digest and ownership even when a read
+misses. These tests covered a replaced table, a changed or deleted row,
+malformed reply frames, an empty selection and allocation failures.
 
 At `e41d9e9eca`, the listener receiving an artifact read consults the
 credential issuer for SQL and Cypher membership. The issuer applies
