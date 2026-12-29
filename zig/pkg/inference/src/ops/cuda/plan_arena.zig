@@ -59,10 +59,14 @@ pub const State = struct {
     escape_bytes: usize = 0,
     /// The escapes' liveness at `replayCheckpoint`.
     saved_live: [max_escapes]bool = @splat(false),
+    /// Escapes by forward key and slot, and by their buffer's address: a
+    /// release looks one up for every buffer it frees.
+    escape_slots: std.AutoHashMapUnmanaged([2]u64, u32) = .empty,
+    escape_addresses: std.AutoHashMapUnmanaged(u64, u32) = .empty,
 };
 
 const Escape = struct { key: u64, index: usize, buffer: buffer_mod.DeviceBuffer, live: bool = false };
-const max_escapes = 256;
+const max_escapes = 1024;
 /// Escaped slots this large or larger stay ordinary allocations, and the
 /// escapes together stay under `max_escape_total`: they are kept for the
 /// backend's life.
@@ -70,15 +74,15 @@ const max_escape_bytes = 4 << 20;
 const max_escape_total = 64 << 20;
 
 fn findEscape(state: *State, key: u64, index: usize) ?*Escape {
-    for (state.escapes[0..state.escape_count]) |*escape| if (escape.key == key and escape.index == index) return escape;
-    return null;
+    const at = state.escape_slots.get(.{ key, index }) orelse return null;
+    return &state.escapes[at];
 }
 
 /// After a recording: storage for its escaped slots.
 fn provideEscapes(self: *CudaCompute, key: u64) void {
     const state = &self.plan_arena;
     const planner = &state.planner.?;
-    var slots: [64]layout.Planner.EscapedSlot = undefined;
+    var slots: [max_escapes]layout.Planner.EscapedSlot = undefined;
     const count = planner.escapedSlots(key, &slots);
     for (slots[0..count]) |slot| {
         if (slot.bytes >= max_escape_bytes or state.escape_count == max_escapes) continue;
@@ -89,6 +93,13 @@ fn provideEscapes(self: *CudaCompute, key: u64) void {
             // A re-recorded layout whose result changed size: the old
             // buffer stays until its last result is released, then goes.
             if (!known.live) {
+                const at = state.escape_addresses.get(known.buffer.ptr).?;
+                state.escape_addresses.put(self.allocator, buffer.ptr, at) catch {
+                    var unused = buffer;
+                    unused.free(&self.ctx);
+                    continue;
+                };
+                _ = state.escape_addresses.remove(known.buffer.ptr);
                 state.escape_bytes -= known.buffer.len;
                 cuda_compute.deferFreeWithoutWait(self, &known.buffer);
                 known.buffer = buffer;
@@ -99,6 +110,18 @@ fn provideEscapes(self: *CudaCompute, key: u64) void {
             }
             continue;
         }
+        const at: u32 = @intCast(state.escape_count);
+        state.escape_slots.ensureUnusedCapacity(self.allocator, 1) catch {
+            var unused = buffer;
+            unused.free(&self.ctx);
+            continue;
+        };
+        state.escape_addresses.put(self.allocator, buffer.ptr, at) catch {
+            var unused = buffer;
+            unused.free(&self.ctx);
+            continue;
+        };
+        state.escape_slots.putAssumeCapacity(.{ key, slot.index }, at);
         state.escapes[state.escape_count] = .{ .key = key, .index = slot.index, .buffer = buffer };
         state.escape_count += 1;
         state.escape_bytes += slot.bytes;
@@ -110,19 +133,34 @@ fn provideEscapes(self: *CudaCompute, key: u64) void {
 fn takeEscape(state: *State, planner: *layout.Planner, len: usize) ?u64 {
     if (state.escape_count == 0) return null;
     const index = planner.nextEscaped(len, buffer_mod.DeviceBuffer.allocation_alignment) orelse return null;
-    const escape = findEscape(state, planner.key, index) orelse return null;
-    if (escape.live) return null;
+    const escape = findEscape(state, planner.key, index) orelse {
+        noteEscapeMiss(planner.key, index, len, "no storage", state.escape_count);
+        return null;
+    };
+    if (escape.live) {
+        noteEscapeMiss(planner.key, index, len, "still held", state.escape_count);
+        return null;
+    }
     planner.skipEscaped();
     escape.live = true;
     return escape.buffer.ptr;
 }
 
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first escaped slots a replay
+/// could not take from their own storage, and why.
+var escape_miss_logged: u8 = 0;
+fn noteEscapeMiss(key: u64, index: usize, len: usize, why: []const u8, count: usize) void {
+    if (escape_miss_logged >= 16 or !statsLogging()) return;
+    escape_miss_logged += 1;
+    std.log.info("cuda plan arena: forward {x} escaped slot {d} ({d} bytes): {s} ({d} escapes kept)", .{ key, index, len, why, count });
+}
+
 fn releaseEscape(state: *State, address: u64) bool {
-    for (state.escapes[0..state.escape_count]) |*escape| if (escape.live and escape.buffer.ptr == address) {
-        escape.live = false;
-        return true;
-    };
-    return false;
+    const at = state.escape_addresses.get(address) orelse return false;
+    const escape = &state.escapes[at];
+    if (!escape.live) return false;
+    escape.live = false;
+    return true;
 }
 
 fn escapesHash(state: *const State) u64 {
@@ -458,5 +496,7 @@ pub fn deinit(self: *CudaCompute) void {
     // A result still held outside the backend keeps its storage.
     for (state.escapes[0..state.escape_count]) |*escape| if (!escape.live) cuda_compute.retireDeviceBuffer(self, &escape.buffer);
     state.escape_count = 0;
+    state.escape_slots.deinit(self.allocator);
+    state.escape_addresses.deinit(self.allocator);
     state.buffer = .{};
 }
