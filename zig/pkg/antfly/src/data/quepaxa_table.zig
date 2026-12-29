@@ -2929,10 +2929,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     // immutable decision predates any new producer plan.
                     var replay_admission = try self.admitStatement(alloc, read, &action.mutation.rows, target, .committed_receipt);
                     defer replay_admission.deinit();
-                    try requireOrdinaryRequest(original, request.digest);
-                    const outcome = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch
-                        return error.RaftBatchWriteOutcomeUnknown;
-                    _ = try outcome.requireSuccess();
+                    if (try self.replayIdentifiedRequest(original, request.digest) == .graph_reserved)
+                        return error.IdentifiedGraphReservation;
                     return original.index;
                 }
             }
@@ -4340,7 +4338,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return .{ .group = config.group, .incarnation = incarnation, .request = @TypeOf(self.peer.log.*).windowedRequest(proof.applied_index, nonce) };
         }
 
-        fn replayGraphRequest(self: *Self, original: Peer.CommittedRequest, fingerprint: request_identity.Digest) !TableHost.GraphRequestClaim {
+        fn replayIdentifiedRequest(self: *Self, original: Peer.CommittedRequest, fingerprint: request_identity.Digest) !TableHost.GraphRequestClaim {
             const decision = try receiptDecision(original, fingerprint);
             const outcome = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch return error.RaftBatchWriteOutcomeUnknown;
             _ = try outcome.requireSuccess();
@@ -4378,7 +4376,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (original.index > prefix.cut.index) continue;
                     var gate = try self.admitStatement(a, &read, &req, target, .committed_receipt);
                     defer gate.deinit();
-                    return self.replayGraphRequest(original, fingerprint);
+                    return self.replayIdentifiedRequest(original, fingerprint);
                 }
                 const progress = cut.observed.progress.progress;
                 if (progress.seal != null) return error.TopologyChanged;
@@ -4438,7 +4436,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try checkRowKeys(&routing, fence, req);
                     if (try self.peer.committedRequest(a, id)) |original| {
                         if (original.index > prefix) continue;
-                        return self.replayGraphRequest(original, fingerprint);
+                        return self.replayIdentifiedRequest(original, fingerprint);
                     }
                     if (!routing.has_dag or prefix == 0) return error.GraphConstraintNotReady;
                     const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;

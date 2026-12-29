@@ -1515,7 +1515,15 @@ fn rejectUnadmittedGraph(source: *Registry, a: A, table: []const u8, table_id: u
     const deadline = catalog.deadlineFrom(.{ .deadline_ns = source.context.deadline_ns, .io = source.context.deadline_io });
     var routing = (try @import("../../table_catalog.zig").authoritativeTableRoutingSnapshot(a, catalog, table, deadline)) orelse return null;
     defer routing.deinit(a);
-    if (routing.table_id != table_id or routing.has_dag) return null;
+    if (routing.table_id != table_id) return null;
+    return rejectReservationAt(source, a, &routing, request);
+}
+
+fn rejectReservationAt(source: *Registry, a: A, routing: *const @import("../../table_catalog.zig").AuthoritativeTableRoutingSnapshot, request: registry.GraphRequest) !?distributed.CommitOutcome {
+    if (routing.has_dag) return null;
+    for (routing.ranges) |range| {
+        if (range.group_id == request.shard_group) break;
+    } else return error.TopologyChanged;
 
     const lookup: registry.Read = .{ .graph_request = request.operationId() };
     var cut = try source.snapshot(a, lookup);
@@ -1531,7 +1539,7 @@ fn rejectUnadmittedGraph(source: *Registry, a: A, table: []const u8, table_id: u
         .database_id = source.database_id,
         .operation = .{ .reject_unadmitted_graph = .{
             .graph_request = request,
-            .table_id = table_id,
+            .table_id = routing.table_id,
             .decision_version = try distributed.commitVersion(@import("antfly_platform").time.realtimeNs()),
         } },
     }) catch |err| switch (err) {
@@ -1566,8 +1574,9 @@ pub fn recoverIdentifiedMutation(
     tables: []const distributed.TableCommitRequest,
     sync: local.storage_db_types.SyncLevel,
     key: local.api_operation.ShardWriteIdentity,
+    evidence: enum { registry, applied_reservation },
 ) !?distributed.CommitOutcome {
-    if (server.cfg.dag_preparation == null or tables.len != 1 or sync != .write) return null;
+    if (server.cfg.dag_preparation == null or tables.len != 1 or sync != .write or key.windowed_incarnation != null) return null;
     const batch = local.api_local_table_writes.identifiedDocument(tables, sync) catch return null;
 
     var arena = std.heap.ArenaAllocator.init(a);
@@ -1577,7 +1586,18 @@ pub fn recoverIdentifiedMutation(
     const actor = try @import("../recovery/authorization_recovery.zig").actor(server, user);
     var source: Registry = .{ .server = server, .context = context, .database_id = 1, .actor = actor };
     const cut = source.snapshot(scratch, .{ .graph_request = request.operationId() }) catch return error.CommitDecisionUnknown;
-    return resumeIdentifiedGraph(&source, scratch, request, cut);
+    if (evidence == .registry or cut.graph_receipt != null or cut.records.len != 0)
+        return resumeIdentifiedGraph(&source, scratch, request, cut);
+
+    // The graph was removed after its shard reservation but before
+    // admission. A fresh catalog cut must still name the original group.
+    // The registry compares its head and the table's graph state again
+    // atomically with the terminal rejection, including a concurrent BEGIN.
+    const catalog = server.catalogSource();
+    const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
+    var routing = (try @import("../../table_catalog.zig").authoritativeTableRoutingSnapshot(scratch, catalog, tables[0].table_name, deadline)) orelse return error.TopologyChanged;
+    defer routing.deinit(scratch);
+    return rejectReservationAt(&source, scratch, &routing, request);
 }
 
 /// Commit an already authorized public mutation through the DAG authority.

@@ -4664,6 +4664,7 @@ pub const ApiHttpClient = struct {
             }
             if (identity != null and outcome == null) {
                 if (resp.status == 409 and std.mem.eql(u8, resp.body, "RequestConflict")) return error.RequestConflict;
+                if (resp.status == 409 and std.mem.eql(u8, resp.body, "IdentifiedGraphReservation")) return error.IdentifiedGraphReservation;
                 if (resp.status == 400 and std.mem.eql(u8, resp.body, "IdentifiedBatchUnsupported")) return error.IdentifiedBatchUnsupported;
             }
             if (windowed != null and outcome == null) {

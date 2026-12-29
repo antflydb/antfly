@@ -1967,9 +1967,7 @@ def test_identified_dag_receipt_survives_online_merge(
             assert_workload_state(session, base, table, table_id, rows=documents)
 
 
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
-)
+@both_replication_backends
 def test_identified_dag_reservation_rejects_after_index_removal(
     three_by_three_backup_cluster,
 ):
@@ -2035,6 +2033,20 @@ def test_identified_dag_reservation_rejects_after_index_removal(
         cluster.restart_cold_majority(metadata=False)
         base = cluster.data_api_urls[2]
         assert rejection(base) == original
+        changed = {
+            **batch,
+            "transforms": [
+                {
+                    "key": "source",
+                    "operations": [{"op": "$inc", "path": "counter", "value": 2}],
+                }
+            ],
+        }
+        conflict = session.post(
+            f"{base}{path}/batch", headers=headers, json=changed, timeout=20
+        )
+        assert conflict.status_code == 409, conflict.text
+        assert conflict.text == "Idempotency-Key was already used for a different batch"
         response = session.get(
             f"{base}{path}/documents/source",
             params={"consistency": "read_index"},

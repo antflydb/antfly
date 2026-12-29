@@ -1192,6 +1192,8 @@ pub const Status = enum(u32) {
     timeline_dag_busy = 1237,
     timeline_dag_attempt_conflict = 1238,
     timeline_dag_invalid_mutation = 1239,
+    identified_graph_reservation = 1240,
+    identified_receipt_absent = 1241,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

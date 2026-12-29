@@ -1,0 +1,327 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run identical client operations on four real, isolated server deployments.
+
+The standalone catalog supports ordinary graphs but rejects DAG constraints.
+Table-scoped HA rejects online index DDL, and a promoted standby without a
+replacement can recover existing receipts but cannot accept fresh mutations.
+"""
+
+import os
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+
+import conftest as harness
+import pytest
+import requests
+import test_backup_restore as distributed
+import test_standby as ha
+from helpers import wait_until
+from replication_recovery_workload import withhold_batch_reply
+
+pytestmark = pytest.mark.e2e_resource("antfly_process")
+all_backends = pytest.mark.parametrize(
+    "replication_backend",
+    [
+        "standalone",
+        pytest.param("hot_standby", marks=pytest.mark.ha_standby),
+        "raft",
+        "quepaxa",
+    ],
+    indirect=True,
+)
+
+
+def _get(session, url, **params):
+    """Wait through election or mount delays, never through a stale 200."""
+
+    def read():
+        try:
+            response = session.get(url, params=params, timeout=5)
+        except (requests.ConnectionError, requests.Timeout):
+            return None
+        if response.status_code in (503, 504):
+            return None
+        assert response.status_code == 200, (url, response.status_code, response.text)
+        return response
+
+    response = wait_until(read, timeout_s=45, interval_s=0.2)
+    assert response is not None, f"no authoritative read from {url}"
+    return response
+
+
+@dataclass
+class ReplicationBackend:
+    name: str
+    owner: (
+        harness.StandaloneAntflyServer
+        | ha.HACluster
+        | distributed.ThreeByThreeBackupCluster
+    )
+    session: requests.Session
+    api_url: str
+    table: str
+    group: int
+
+    @property
+    def supports_dag(self):
+        return self.name in ("raft", "quepaxa")
+
+    @property
+    def confirm_write(self):
+        if self.name == "hot_standby":
+            return partial(ha._wait_for_batch_durability, self.owner)
+        return None
+
+    def batch(self, payload, *, key=None, lose_reply=False):
+        headers = {"Idempotency-Key": f"{self.group}:{key}"} if key else None
+        if lose_reply:
+            return withhold_batch_reply(
+                self.session, self.api_url, self.table, payload, headers=headers
+            )
+        return self.session.post(
+            f"{self.api_url}/tables/{self.table}/batch",
+            headers=headers,
+            json=payload,
+            timeout=30,
+        )
+
+    def lookup(self, key):
+        response = _get(
+            self.session,
+            self.api_url + harness.lookup_key_path(self.table, key),
+            consistency="read_index",
+        )
+        return response.json(), response.headers["X-Antfly-Version"]
+
+    def seed(self, rows):
+        if self.name == "hot_standby":
+            ha._write_and_wait_for_standby_durability(self.owner, self.table, rows)
+        elif self.name == "standalone":
+            response = self.batch({"sync_level": "write", "inserts": rows})
+            assert response.status_code == 201, response.text
+        else:
+            distributed._seed_cluster_docs_when_writable(
+                self.owner, self.session, self.table, rows
+            )
+        for key, row in rows.items():
+            assert self.lookup(key)[0] == row
+
+    def restart(self):
+        if self.name == "standalone":
+            self.owner.pause(crash=True)
+            self.owner.resume()
+        elif self.name == "hot_standby":
+            self.api_url = _promote_applied_standby(self.owner, self.table)
+        else:
+            # Neither the original gateway nor its in-memory decisions survive.
+            self.owner.restart_cold_majority(metadata=True, voters=(1, 2))
+            self.owner.restart_cold_majority(metadata=False, voters=(1, 2))
+            self.api_url = self.owner.data_api_urls[1]
+        assert _public_group(self.session, self.api_url, self.table) == self.group
+
+    def activate_graph(self):
+        url = f"{self.api_url}/tables/{self.table}/indexes/taxonomy"
+        edge = {"name": "parent", "field": "parents"}
+        graph = {"type": "graph", "edge_types": [{**edge, "topology": "dag"}]}
+        response = self.session.post(url, json=graph, timeout=30)
+        if self.name == "hot_standby":
+            assert response.status_code == 503, response.text
+            assert response.json()["code"] == "ha_mutation_not_replicated"
+            assert response.json()["surface"] == "table_index"
+            return
+        if self.name == "standalone":
+            assert response.status_code == 400, response.text
+            assert self.session.get(url, timeout=10).status_code == 404
+            graph = {"type": "graph", "edge_types": [edge]}
+            response = self.session.post(url, json=graph, timeout=30)
+        assert response.status_code == 201, response.text
+
+        def ready():
+            status = self.session.get(url, timeout=10)
+            if status.status_code in (404, 503):
+                return None
+            assert status.status_code == 200, status.text
+            return harness.ready_index_status(status.json(), until="queryable")
+
+        assert wait_until(ready, timeout_s=120), self.owner.debug_logs()
+
+
+def _public_group(session, api_url, table):
+    (group,) = _get(session, f"{api_url}/tables/{table}").json()["shards"]
+    return int(group)
+
+
+def _promote_applied_standby(cluster, table):
+    primary, standby = cluster.primary, cluster.standby
+    lsn = ha._primary_lsn(cluster)
+    ha._wait_for_standby_applied(cluster, lsn)
+    ha._wait_for_primary_slot_applied(cluster, "standby-a", lsn)
+    gate = primary.admin_post(
+        "/commit/check",
+        {"target_lsn": lsn, "sync_policy": ha._sync_policy("remote_apply")},
+    )["gate"]
+    assert gate["action"] == "acknowledge", gate
+    assert gate["durability"]["mode"] == "remote_apply"
+    assert gate["durability"]["progress_lsn"] >= lsn
+    standby.restart()
+    ha._wait_for_standby_applied(cluster, lsn, require_live_replication=True)
+    fence = ha._promotion_fence_request(cluster, lsn)
+    primary.admin_post("/fence", fence)
+    standby.admin_post("/fence", fence)
+    promotion = standby.admin_post("/promotion/current-fence", {})["promotion"]
+    assert promotion["forced"] is False and promotion["data_loss_possible"] is False
+    assert promotion["switch_lsn"] == lsn + 1
+    ha._wait_for_promoted_primary_missing_lookup(cluster, table, "absent")
+    rejected = primary.admin_post(
+        "/write/check", {"role": "primary", "expected_identity": ha._identity(cluster)}
+    )
+    assert rejected["decision"]["action"] == "reject_fenced_primary"
+    return standby.url + ha.DB_API_ROOT
+
+
+@pytest.fixture
+def replication_backend(request):
+    name = request.param
+    table = "replication_conformance"
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    assert Path(binary).is_file() and Path(binary).name == "antfly", binary
+    if name == "standalone":
+        owner = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0)
+    elif name == "hot_standby":
+        owner = ha.HACluster(binary)
+    else:
+        assert name in ("raft", "quepaxa")
+        owner = distributed.ThreeByThreeBackupCluster(binary, backend=name)
+    try:
+        with requests.Session() as session:
+            session.headers["Connection"] = "close"
+            if name == "standalone":
+                api_url = owner.api_url
+                url = f"{api_url}/tables/{table}"
+                created = session.post(url, json={"num_shards": 1}, timeout=30)
+                created.raise_for_status()
+                harness.observe_committed_create(
+                    table,
+                    created.json(),
+                    lambda: session.get(url, timeout=10),
+                    lambda response: response.json(),
+                    http_status=created.status_code,
+                )
+            elif name == "hot_standby":
+                ha._bootstrap_table_standby(owner, table)
+                api_url = owner.primary.url + ha.DB_API_ROOT
+            else:
+                distributed._create_cluster_table_when_admitted(
+                    owner, session, table, {"num_shards": 1}
+                )
+                assert wait_until(
+                    lambda: owner.fully_replicated_topology(table, shard_count=1),
+                    timeout_s=90,
+                ), owner.debug_logs()
+                api_url = owner.data_api_urls[0]
+            group = _public_group(session, api_url, table)
+            yield ReplicationBackend(name, owner, session, api_url, table, group)
+    finally:
+        report = getattr(request.node, "rep_call", None)
+        failed = report is None or report.failed
+        close = owner.close if name == "hot_standby" else owner.stop
+        close(test_failed=failed)
+
+
+def _increment(amount=1):
+    return {
+        "sync_level": "write",
+        "transforms": [
+            {
+                "key": "source",
+                "operations": [{"op": "$inc", "path": "$.counter", "value": amount}],
+            }
+        ],
+    }
+
+
+def _committed(response):
+    assert response.status_code == 201, response.text
+    assert response.json() == {
+        "status": "committed",
+        "inserted": 0,
+        "deleted": 0,
+        "transformed": 1,
+    }
+    return response.json()
+
+
+def _assert_replay(backend, key, receipt, expected):
+    before = backend.lookup("source")
+    assert before[0] == expected
+    assert _committed(backend.batch(_increment(), key=key)) == receipt
+    assert backend.lookup("source") == before
+    collision = backend.batch(_increment(8), key=key)
+    assert collision.status_code == 409, collision.text
+    assert collision.text == "Idempotency-Key was already used for a different batch"
+    assert backend.lookup("source") == before
+
+
+@all_backends
+def test_identified_increment_survives_lost_reply_and_restart(replication_backend):
+    backend = replication_backend
+    backend.seed({"source": {"counter": 0}})
+    first = _committed(backend.batch(_increment(), key="acknowledged"))
+    _assert_replay(backend, "acknowledged", first, {"counter": 1})
+
+    # Same transform, distinct key. Only the harness observes its response.
+    # The first client retry occurs after a cold restart or safe promotion.
+    lost = _committed(backend.batch(_increment(), key="lost", lose_reply=True))
+    assert backend.lookup("source")[0] == {"counter": 2}
+    backend.restart()
+    _assert_replay(backend, "lost", lost, {"counter": 2})
+    _assert_replay(backend, "acknowledged", first, {"counter": 2})
+
+
+@all_backends
+def test_identified_increment_across_graph_admission(replication_backend):
+    backend = replication_backend
+    backend.seed({"source": {"counter": 0, "parents": ["target"]}, "target": {}})
+    lost = _committed(backend.batch(_increment(), key="before", lose_reply=True))
+    backend.activate_graph()
+    _assert_replay(backend, "before", lost, {"counter": 1, "parents": ["target"]})
+    after = _committed(backend.batch(_increment(), key="after"))
+    _assert_replay(backend, "after", after, {"counter": 2, "parents": ["target"]})
+    if backend.supports_dag:
+        cycle = {"sync_level": "write", "inserts": {"target": {"parents": ["source"]}}}
+        rejected = backend.batch(cycle, key="cycle")
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["code"] == "graph_cycle"
+        retry = backend.batch(cycle, key="cycle")
+        assert retry.status_code == 409 and retry.json() == rejected.json()
+        assert backend.lookup("target")[0] == {}
+
+
+@all_backends
+def test_concurrent_statement_consistency(replication_backend):
+    from statement_conformance import assert_concurrent_statement_consistency
+
+    backend = replication_backend
+    assert_concurrent_statement_consistency(
+        backend.session,
+        backend.api_url,
+        backend.table,
+        confirm_write=backend.confirm_write,
+    )

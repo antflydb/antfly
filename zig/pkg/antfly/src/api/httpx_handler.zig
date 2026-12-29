@@ -7202,6 +7202,7 @@ pub const AntflyApiHandler = struct {
             error.UnsupportedCommitRequirement => textResponse(ctx, 400, @errorName(err)),
             error.IdentifiedBatchUnsupported => textResponse(ctx, 400, "IdentifiedBatchUnsupported"),
             error.RequestConflict => textResponse(ctx, 409, "RequestConflict"),
+            error.IdentifiedGraphReservation => textResponse(ctx, 409, "IdentifiedGraphReservation"),
             error.RequestExpired => textResponse(ctx, 410, "RequestExpired"),
             error.RequestFromFuture, error.WrongRequestScope => textResponse(ctx, 409, @errorName(err)),
             error.DecisionNotProposed => blk: {

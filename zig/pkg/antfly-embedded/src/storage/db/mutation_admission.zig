@@ -158,7 +158,9 @@ pub fn recorded(decision: Decision) !?Claim {
         .replay => .ordinary_applied,
         .resume_graph => .graph_reserved,
         .conflict => error.RequestConflict,
-        .rejected => |reason| reason.failure(),
+        // The ordered apply result names the internal timeline failure.
+        // A duplicate must return the same public result as the first attempt.
+        .rejected => |reason| if (reason == .version_conflict) error.VersionConflict else reason.failure(),
         .retry => error.RaftBatchWriteOutcomeUnknown,
         .ordinary, .coordinate => null,
     };
@@ -205,6 +207,7 @@ test "mutation admission preserves original outcomes across constraint and leade
         const durable = try History.decode(record.encode());
         try std.testing.expectEqualDeep(record, durable);
         try expect(decide(id, durable, .{ .graph = true }).rejected == reason);
+        try std.testing.expectError(if (reason == .version_conflict) error.VersionConflict else error.IntentConflict, recorded(decide(id, durable, .{})));
         try expect(decide(fingerprintOf("other"), durable, .{}) == .conflict);
     }
     try expect(try History.decode(@splat(0)) == .pending);

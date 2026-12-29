@@ -2206,7 +2206,9 @@ pub fn proposeIdentified(
     const policy = local.storage_db_types.mutation_admission;
     const result = policy.decide(fingerprint, probe.client_history, constraints);
     if (try policy.recorded(result)) |prior| {
-        if (!graph and prior == .graph_reserved) return error.TopologyChanged;
+        // A durable reservation without a graph decision can only be
+        // resolved by the original coordinator authority, never as rows.
+        if (!graph and prior == .graph_reserved) return error.IdentifiedGraphReservation;
         return .{ .replay = prior };
     }
     try policy.checkSelection(graph, constraints);
@@ -2616,6 +2618,8 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
         try std.testing.expect((try proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, true, .{ .graph = true })).replay == .ordinary_applied);
         keyed.client_history = .{ .committed = request_identity.graphReservation(fingerprint) };
         try std.testing.expect((try proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, true, .{})).replay == .graph_reserved);
+        try std.testing.expectError(error.IdentifiedGraphReservation, proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, fingerprint, false, .{}));
+        try std.testing.expectError(error.ReadUnavailable, proposeIdentified(a, target, proof, keyed, ready, 8, clock, rows, 42, fingerprint, false, .{}));
         try std.testing.expectError(error.RequestConflict, proposeIdentified(a, target, proof, keyed, ready, 7, clock, rows, 42, @splat(9), false, .{}));
     }
     {

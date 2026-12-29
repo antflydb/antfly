@@ -54,7 +54,7 @@ pub fn execute(
         // or a split moves the request out of its original shard. Do not
         // propose an ordinary mutation to discover historical coordination.
         if (!graph and key != null and (server.cfg.graph_request_claim != null or server.cfg.deployment_mode != .standalone)) {
-            if (try coordinator.recoverIdentifiedMutation(server, a, user, context, tables, sync, key.?)) |outcome|
+            if (try coordinator.recoverIdentifiedMutation(server, a, user, context, tables, sync, key.?, .registry)) |outcome|
                 return outcome;
         }
         if (policy.plan(.{ .graph = graph }) == .coordinate) {
@@ -67,6 +67,15 @@ pub fn execute(
     }
     return switch (mode) {
         .transaction => writer.commitTransactionWithContext(a, tables, sync, context),
-        .multi_batch => writer.commitBatchWithContext(a, tables, sync, context),
+        .multi_batch => writer.commitBatchWithContext(a, tables, sync, context) catch |err| {
+            if (err != error.IdentifiedGraphReservation) return err;
+            // The original owner verified the reservation at an applied
+            // prefix. Resolve only that identity. Never dispatch a second
+            // mutation or try to claim the key on another shard.
+            if (windowed or key == null) return error.CommitDecisionUnknown;
+            if (try coordinator.recoverIdentifiedMutation(server, a, user, context, tables, sync, key.?, .applied_reservation)) |outcome|
+                return outcome;
+            return error.CommitDecisionUnknown;
+        },
     };
 }

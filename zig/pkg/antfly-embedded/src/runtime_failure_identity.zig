@@ -1227,6 +1227,8 @@ const mappings = [_]Mapping{
     .{ .status = .merge_transition_not_ready, .err = error.MergeTransitionNotReady },
     .{ .status = .private_index_target_validation_required, .err = error.PrivateIndexTargetValidationRequired },
     .{ .status = .request_conflict, .err = error.RequestConflict },
+    .{ .status = .identified_graph_reservation, .err = error.IdentifiedGraphReservation },
+    .{ .status = .identified_receipt_absent, .err = error.IdentifiedReceiptAbsent },
     .{ .status = .schema_in_use, .err = error.SchemaInUse },
     .{ .status = .sql_array_subscript_error, .err = error.SqlArraySubscriptError },
     .{ .status = .sql_invalid_text_representation, .err = error.SqlInvalidTextRepresentation },

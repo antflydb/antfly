@@ -39263,6 +39263,33 @@ pub const DataServer = struct {
         }
     }
 
+    /// Freeze row postimages in the storage owner, outside the Raft
+    /// critical section. The caller validates the sampled log position
+    /// before proposing the packet and never reuses it at a newer prefix.
+    fn prepareStatementRows(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        input: *antfly.db.types.BatchRequest,
+        route: DataRaftBatchRoute,
+        deadline_ns: u64,
+        seeds: *SeedPreparationAttempt,
+    ) ![]u8 {
+        if (batchMutatesDocuments(input.*)) input.document_version_scheme = .revision_v1;
+        const remaining_ns = deadline_ns -| self.dataRaftMonotonicNs();
+        if (remaining_ns == 0) return error.LeaderUnavailable;
+        seeds.started = true;
+        seeds.preparing = true;
+        const bytes = try (try self.ensureKernelOwnerSource()).prepareEnrichments(alloc, group_id, table_name, input.*, platform_time.monotonicNs() +| remaining_ns, if (route.cancellation) |signal| signal.token() else route.visibility_cancellation);
+        errdefer alloc.free(bytes);
+        seeds.preparing = false;
+        try ensureDataRaftBatchRouteActive(route);
+        if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;
+        input.prepared_enrichments_json = bytes;
+        return bytes;
+    }
+
     fn proposeRaftBatchGroupAttempt(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -39389,6 +39416,13 @@ pub const DataServer = struct {
         var resample_admission = false;
         var admission_backoff: u64 = std.time.ns_per_ms;
         const replay_target: AppliedTarget = proposal_attempt: while (true) {
+            if (route.write_identity != null) if (prepared_json) |old| {
+                // An intervening append invalidates BOTH receipt absence and
+                // the prepared postimage of a conditional transform.
+                alloc.free(old);
+                prepared_json = null;
+                req = incoming_req;
+            };
             if (resample_admission) {
                 resample_admission = false;
                 try ensureDataRaftBatchRouteActive(route);
@@ -39605,7 +39639,7 @@ pub const DataServer = struct {
                     if (seed_preparation == null) {
                         if (proposal_fence != null and proposal_fence.?.statement_timeline != null and
                             requirements.needsStatementPacket(req)) seeds.packet_required = true;
-                        seed_preparation = route.write_identity == null and seeds.allowed and switch (requirements.seed_preparation) {
+                        seed_preparation = (route.write_identity == null or route.write_identity.?.claim == null) and seeds.allowed and switch (requirements.seed_preparation) {
                             .none => false,
                             .explicit, .vote => true,
                             .check_mappings => seeds.packet_required or seedMappingsSignal(self, group_id, table_name),
@@ -39746,27 +39780,17 @@ pub const DataServer = struct {
                 // Leader seed preparation (#1791): accept the write's seeds once,
                 // here, without inference, and propose the accepted output.
                 // Only when every applying peer decodes the packet.
-                if (comptime linked_storage) if (seed_preparation orelse false) if (req.prepared_enrichments_json == null) if (protocol_activation_entry) |activation| {
+                if (comptime linked_storage) if (route.write_identity == null and (seed_preparation orelse false)) if (req.prepared_enrichments_json == null) if (protocol_activation_entry) |activation| {
                     const seed_version = @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version;
                     if (activation.protocol_version.load(.acquire) >= seed_version or protocol_preflight.activatable_version >= seed_version or activation.pending_version.load(.acquire) >= seed_version) {
-                        if (batchMutatesDocuments(req)) req.document_version_scheme = .revision_v1;
                         if (protocol_activation_lock_owned) {
                             activation.activation_mutex.unlock();
                             protocol_activation_lock_owned = false;
                         }
-                        const remaining_ns = deadline_ns -| self.dataRaftMonotonicNs();
-                        if (remaining_ns == 0) return error.LeaderUnavailable;
-                        const native_deadline_ns = platform_time.monotonicNs() +| remaining_ns;
-                        seeds.started = true;
-                        seeds.preparing = true;
-                        prepared_json = try (try self.ensureKernelOwnerSource()).prepareEnrichments(alloc, group_id, table_name, req, native_deadline_ns, if (route.cancellation) |signal| signal.token() else route.visibility_cancellation);
-                        seeds.preparing = false;
-                        req.prepared_enrichments_json = prepared_json;
-                        try ensureDataRaftBatchRouteActive(route);
-                        if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;
+                        prepared_json = try self.prepareStatementRows(alloc, group_id, table_name, &req, route, deadline_ns, seeds);
                     }
                 };
-                if (seeds.packet_required and req.prepared_enrichments_json == null)
+                if (route.write_identity == null and seeds.packet_required and req.prepared_enrichments_json == null)
                     return protocol_preflight.admissionFailure(minimum_protocol_version, required_protocol_version);
                 // A mapping can first become visible in the pinned plan.
                 // Raise the mandatory floor before append. If the first probe
@@ -40014,6 +40038,20 @@ pub const DataServer = struct {
                                 if (route.cancellation) |signal| admission_context.cancellation = signal.token();
                                 const owners = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
                                 try owners.preflightReplicatedWrite(alloc, group_id, table_name, &storage_owner_descriptor.?, req, admission_context);
+                                // A claim has no row effects. A retry must not
+                                // execute transforms against the current row.
+                                // Only proven absence may enter preparation.
+                                if (seed_preparation orelse false) {
+                                    const write_owner = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
+                                    var decision_budget = write_owner.catalog.budget(null);
+                                    decision_budget.deadline_ns = decision_budget.nowNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
+                                    decision_budget.cancellation = admission_context.cancellation;
+                                    try antfly.public_api.table_catalog.validateRaftDecision(write_owner.catalog, table_name, fence, decision_budget);
+                                    prepared_json = try self.prepareStatementRows(alloc, group_id, table_name, &req, route, deadline_ns, seeds);
+                                    minimum_protocol_version = @max(minimum_protocol_version, try preparedSeedProtocol(req));
+                                    if (minimum_protocol_version > protocol.statement_version) return error.UnsupportedRaftBatchProtocolVersion;
+                                }
+                                if (seeds.packet_required and req.prepared_enrichments_json == null) return error.UnsupportedRaftBatchProtocolVersion;
                             }
                         }
                         break :preflight write;
