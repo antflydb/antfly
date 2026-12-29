@@ -32,7 +32,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from benchmark_cuda_gqa_decode_fused_prototype import Cuda, ptr, u32
+from cuda_driver import Cuda, ptr, u32
 
 
 def time_denominator_schedules(
