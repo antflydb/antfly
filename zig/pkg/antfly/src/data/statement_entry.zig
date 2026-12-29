@@ -80,7 +80,7 @@ const Wire = struct {
     statement_v1: Stamp.Bytes,
     descriptor_json: []const u8,
     statement_rows: ?[]const u8,
-    catalog: ?Catalog = null,
+    catalog: Catalog,
 
     const Catalog = struct {
         revision: u64,
@@ -364,17 +364,19 @@ pub const Participant = struct {
         const scratch = arena.allocator();
         const roster = try scratch.alloc([]const u8, self.groups.len);
         for (self.groups, roster) |group, *name| name.* = try local.api_local_transaction_contract.participantIdForGroup(scratch, table, group);
+        const entry = visibility.Entry{ .owner = current.progress.owner, .term = receipt.term, .index = receipt.index, .predecessor = current.progress.position.index };
+        const route = local.storage_transactions.DecisionRoute{ .ordinal = ordinal, .roster = roster };
         switch (self.operation) {
             .purge => |p| try db.purgeTimelineRetirement(self.id, p.timestamp, p.retry_cut, .{
                 .independent_worker = worker,
-                .entry = .{ .owner = current.progress.owner, .term = receipt.term, .index = receipt.index, .predecessor = current.progress.position.index },
-                .route = .{ .ordinal = ordinal, .roster = roster },
+                .entry = entry,
+                .route = route,
                 .commit = if (p.commit) |value| @fromBackingInt(std.mem.readInt(u128, &value, .big)) else null,
             }),
             .complete => |c| try db.acknowledgeTimelineDecision(self.id, c.timestamp, c.seal, .{
                 .independent_worker = worker,
-                .entry = .{ .owner = current.progress.owner, .term = receipt.term, .index = receipt.index, .predecessor = current.progress.position.index },
-                .route = .{ .ordinal = ordinal, .roster = roster },
+                .entry = entry,
+                .route = route,
                 .commit = if (c.commit) |value| @fromBackingInt(std.mem.readInt(u128, &value, .big)) else null,
             }),
             .decision => |d| {
@@ -387,8 +389,8 @@ pub const Participant = struct {
                 try db.resolveTimelineDecision(self.id, d.timestamp, .{
                     .independent_worker = worker,
                     .fence_unstarted = ordinal != 0 and d.commit == null,
-                    .entry = .{ .owner = current.progress.owner, .term = receipt.term, .index = receipt.index, .predecessor = current.progress.position.index },
-                    .route = .{ .ordinal = ordinal, .roster = roster },
+                    .entry = entry,
+                    .route = route,
                     .commit = if (d.commit) |value| @fromBackingInt(std.mem.readInt(u128, &value, .big)) else null,
                     .votes = votes,
                 });
@@ -396,8 +398,6 @@ pub const Participant = struct {
             .begin => |b| {
                 if (comptime @hasDecl(@TypeOf(db.*), "beginReplicatedProducerWithAdmission")) {
                     _ = try db.beginReplicatedProducerWithAdmission(self.id, b.timestamp, b.created, roster, ordinal == 0, false, receipt, null, .ordinary, worker);
-                } else if (comptime @hasDecl(@TypeOf(db.*), "beginReplicatedProducerTransactionScoped")) {
-                    _ = try db.beginReplicatedProducerTransactionScoped(self.id, b.timestamp, b.created, roster, ordinal == 0, false, receipt, null, .ordinary);
                 } else {
                     _ = try db.beginReplicatedTransactionAtOrderedReceipt(self.id, b.timestamp, b.created, roster, ordinal == 0, false, receipt);
                 }
@@ -409,7 +409,7 @@ pub const Participant = struct {
                     .independent_worker = worker,
                     .ordinal = ordinal,
                     .roster = roster,
-                    .entry = .{ .owner = current.progress.owner, .term = receipt.term, .index = receipt.index, .predecessor = current.progress.position.index },
+                    .entry = entry,
                     .assignment = .{ .physical = p.physical, .dependency = @fromBackingInt(std.mem.readInt(u128, &p.dependency, .big)), .proposed = @fromBackingInt(std.mem.readInt(u128, &p.proposed, .big)) },
                 }) catch |err| {
                     // Only an admitted packet can lose its source or catalog
@@ -1089,7 +1089,7 @@ pub fn applyMergeCopy(a: std.mem.Allocator, db: anytype, fence: *const Fence, re
 }
 
 pub const Owned = struct {
-    catalog_indexes: ?[]u8 = null,
+    catalog_indexes: []u8 = &.{},
     source: ?SourceControl = null,
     seal: ?SealCommand = null,
     seal_body: ?[]u8 = null,
@@ -1126,7 +1126,7 @@ pub const Owned = struct {
     }
 
     pub fn deinit(self: *Owned, a: std.mem.Allocator) void {
-        if (self.catalog_indexes) |indexes| a.free(indexes);
+        a.free(self.catalog_indexes);
         if (self.source) |control| {
             a.free(control.boundary);
             if (control.original) |range| {
@@ -1481,15 +1481,8 @@ pub fn terminalReplay(a: std.mem.Allocator, table: []const u8, group: u64, rows:
     try observed.validate(group);
     if (observed.phase != .aborted and observed.phase != .committed) return false;
     const transaction = rows.transaction orelse return false;
-    var ordinary = rows;
-    ordinary.transaction = null;
-    if (comptime @hasField(Request, "source_producer")) {
-        if (ordinary.source_producer != .ordinary and ordinary.source_producer != .unlabelled) return error.InvalidSourceAdmission;
-        ordinary.source_producer = .ordinary;
-    }
-    try visibility.MetadataReceipt.requireEnvelope(&ordinary);
-    if (ordinary.writes.len != 0 or ordinary.deletes.len != 0 or ordinary.transforms.len != 0 or ordinary.predicates.len != 0 or ordinary.schema_version != null or
-        ordinary.row_policy_principal_proof.len != 0 or ordinary.row_policy_database.len != 0 or ordinary.row_policy_admitted_at_seconds != 0) return error.UnsupportedTimelineEffect;
+    const ordinary = try literalEnvelope(rows);
+    try requireControlEnvelope(&ordinary);
     switch (transaction) {
         .resolve => |r| {
             try requireLiteralControl(r);
@@ -1536,6 +1529,14 @@ fn literalEnvelope(rows: Request) !Request {
     return ordinary;
 }
 
+// BEGIN, resolution, retirement and replay may carry no row effects.
+// PREPARE validates its row envelope separately before encoding a vote.
+fn requireControlEnvelope(ordinary: *const Request) !void {
+    try visibility.MetadataReceipt.requireEnvelope(ordinary);
+    if (ordinary.writes.len != 0 or ordinary.deletes.len != 0 or ordinary.transforms.len != 0 or ordinary.predicates.len != 0 or ordinary.schema_version != null or
+        ordinary.row_policy_principal_proof.len != 0 or ordinary.row_policy_database.len != 0 or ordinary.row_policy_admitted_at_seconds != 0) return error.UnsupportedTimelineEffect;
+}
+
 fn validatePrepare(target: Target, clock: visibility.RowClock, rows: Request, observed: ParticipantProbe) !?visibility.PreparedVoteV1 {
     const txn = rows.transaction orelse return error.InvalidTimelineVote;
     if (txn != .prepare) return error.InvalidTimelineVote;
@@ -1549,10 +1550,15 @@ fn validatePrepare(target: Target, clock: visibility.RowClock, rows: Request, ob
     return null;
 }
 
+const EncodedPrepare = struct {
+    bytes: []u8,
+    input: ?visibility.PreparedVoteV1,
+};
+
 // The vote depends on the sampled prefix and immutable request. Encoding
 // and checking duplicate keys need no proposal lock. The caller must still
 // admit that exact prefix at append, even for an already encoded vote.
-fn encodePrepare(a: std.mem.Allocator, target: Target, probe: visibility.TimelineProbe, clock: visibility.RowClock, rows: Request, observed: ParticipantProbe) ![]u8 {
+fn encodePrepare(a: std.mem.Allocator, target: Target, probe: visibility.TimelineProbe, clock: visibility.RowClock, rows: Request, observed: ParticipantProbe) !EncodedPrepare {
     const prepared = try validatePrepare(target, clock, rows, observed);
     const p = rows.transaction.?.prepare;
     const assignment = try probe.progress.propose(admission.PrepareWindow.physical(clock.physical), clock.dependency);
@@ -1563,7 +1569,7 @@ fn encodePrepare(a: std.mem.Allocator, target: Target, probe: visibility.Timelin
         if (comptime @hasField(@TypeOf(row), "prepared_domain")) if (row.prepared_domain != null) return error.UnsupportedTimelineEffect;
         out.* = .{ .key = row.key, .value = row.value };
     }
-    return encodeParticipant(a, target, .{ .id = p.txn_id, .groups = observed.groups[0..observed.count], .operation = .{ .prepare = .{
+    const bytes = try encodeParticipant(a, target, .{ .id = p.txn_id, .groups = observed.groups[0..observed.count], .operation = .{ .prepare = .{
         .physical = assignment.physical,
         .dependency = encodeTime(assignment.dependency),
         .proposed = encodeTime(assignment.proposed),
@@ -1571,6 +1577,7 @@ fn encodePrepare(a: std.mem.Allocator, target: Target, probe: visibility.Timelin
         .deletes = rows.deletes,
         .prepared_v1 = prepared,
     } } });
+    return .{ .bytes = bytes, .input = prepared };
 }
 
 pub const StagedPrepare = struct {
@@ -1587,10 +1594,8 @@ pub const StagedPrepare = struct {
 
     pub fn init(a: std.mem.Allocator, target: Target, before: Proof, probe: visibility.TimelineProbe, clock: visibility.RowClock, rows: Request, observed: ParticipantProbe) !StagedPrepare {
         const owner = try target.catalogDigest(a);
-        const bytes = try encodePrepare(a, target, probe, clock, rows, observed);
-        errdefer a.free(bytes);
-        const prepared = if (rows.prepared_enrichments_json != null) try visibility.PreparedVoteV1.capture(try literalEnvelope(rows)) else null;
-        return .{ .bytes = bytes, .clock = clock, .id = rows.transaction.?.prepare.txn_id, .writes = rows.writes, .deletes = rows.deletes, .prepared = prepared, .before = before, .probe = probe, .participant = observed, .owner = owner };
+        const encoded = try encodePrepare(a, target, probe, clock, rows, observed);
+        return .{ .bytes = encoded.bytes, .clock = clock, .id = rows.transaction.?.prepare.txn_id, .writes = rows.writes, .deletes = rows.deletes, .prepared = encoded.input, .before = before, .probe = probe, .participant = observed, .owner = owner };
     }
 
     pub fn deinit(self: *StagedPrepare, a: std.mem.Allocator) void {
@@ -1640,9 +1645,7 @@ pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, prob
     const ordinary = try literalEnvelope(rows);
     switch (transaction) {
         .cleanup => |cleanup| {
-            try visibility.MetadataReceipt.requireEnvelope(&ordinary);
-            if (ordinary.writes.len != 0 or ordinary.deletes.len != 0 or ordinary.transforms.len != 0 or ordinary.predicates.len != 0 or ordinary.schema_version != null or
-                ordinary.row_policy_principal_proof.len != 0 or ordinary.row_policy_database.len != 0 or ordinary.row_policy_admitted_at_seconds != 0) return error.UnsupportedTimelineEffect;
+            try requireControlEnvelope(&ordinary);
             const selected = plan orelse return error.TimelineDecisionRequired;
             if (selected.* != .purge) return error.TimelineDecisionRequired;
             const purge = &selected.purge;
@@ -1658,9 +1661,7 @@ pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, prob
         },
         .resolve => |resolution| {
             try requireLiteralControl(resolution);
-            try visibility.MetadataReceipt.requireEnvelope(&ordinary);
-            if (ordinary.writes.len != 0 or ordinary.deletes.len != 0 or ordinary.transforms.len != 0 or ordinary.predicates.len != 0 or ordinary.schema_version != null or
-                ordinary.row_policy_principal_proof.len != 0 or ordinary.row_policy_database.len != 0 or ordinary.row_policy_admitted_at_seconds != 0) return error.UnsupportedTimelineEffect;
+            try requireControlEnvelope(&ordinary);
             const collected = plan orelse return error.TimelineDecisionRequired;
             if (collected.* != .resolve) return error.InvalidTimelineDecision;
             const selected = &collected.resolve;
@@ -1686,16 +1687,12 @@ pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, prob
             try requireLiteralControl(begin);
             if (begin.topology_epoch != target.fence.topology_epoch) return error.TopologyChanged;
             if (observed.phase != .absent) return error.DecisionConflict;
-            if (ordinary.writes.len != 0 or ordinary.deletes.len != 0) return error.UnsupportedTimelineEffect;
-            try visibility.MetadataReceipt.requireEnvelope(&ordinary);
-            if (ordinary.transforms.len != 0 or ordinary.predicates.len != 0 or ordinary.schema_version != null or
-                ordinary.row_policy_principal_proof.len != 0 or ordinary.row_policy_database.len != 0 or ordinary.row_policy_admitted_at_seconds != 0)
-                return error.UnsupportedTimelineEffect;
+            try requireControlEnvelope(&ordinary);
             var groups: [64]u64 = undefined;
             try resolveRoster(a, target.table, begin.participants, &groups);
             return encodeParticipant(a, target, .{ .id = begin.txn_id, .groups = groups[0..begin.participants.len], .operation = .{ .begin = .{ .timestamp = begin.begin_timestamp, .created = begin.created_at_ns } } });
         },
-        .prepare => return encodePrepare(a, target, probe, clock, rows, observed),
+        .prepare => return (try encodePrepare(a, target, probe, clock, rows, observed)).bytes,
         .publish_completion => return error.TimelineDecisionRequired,
     }
 }
@@ -1832,26 +1829,25 @@ fn decodeCommand(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned
     if (wire.batch != null or !std.mem.eql(u8, wire.table, target.table)) return error.InvalidReplicatedBatch;
     const payload = try Stamp.decode(&wire.statement_v1, target.fence);
     if (merge != (payload == .merge_copy)) return error.InvalidTimelineRecord;
-    // Old entries must match the full installed descriptor. New entries
-    // carry the leader's projection at admission, independent of replay time.
-    const descriptor = if (wire.catalog != null) try Wire.routeDescriptor(a, target) else try std.json.Stringify.valueAlloc(a, target.descriptor, .{});
+    // Every command carries the leader's catalog at admission. The mounted
+    // descriptor supplies the route only, never a substitute index projection.
+    const descriptor = try Wire.routeDescriptor(a, target);
     defer a.free(descriptor);
     if (!std.mem.eql(u8, descriptor, wire.descriptor_json)) return error.InvalidTimelineOwner;
-    if (wire.catalog) |cut| {
-        if (cut.revision < target.fence.catalog_revision or cut.indexes_json.len > 1024 * 1024 or
-            (cut.revision == target.fence.catalog_revision and !std.mem.eql(u8, cut.indexes_json, target.descriptor.indexes_json)))
-            return error.InvalidTimelineOwner;
-        if (cut.indexes_json.len != 0 and !try std.json.validate(a, cut.indexes_json)) return error.InvalidTimelineOwner;
-    }
+    const cut = wire.catalog;
+    if (cut.revision < target.fence.catalog_revision or cut.indexes_json.len > 1024 * 1024 or
+        (cut.revision == target.fence.catalog_revision and !std.mem.eql(u8, cut.indexes_json, target.descriptor.indexes_json)))
+        return error.InvalidTimelineOwner;
+    if (cut.indexes_json.len != 0 and !try std.json.validate(a, cut.indexes_json)) return error.InvalidTimelineOwner;
     var result = try decodePayload(a, target, wire, action, payload);
     errdefer result.deinit(a);
-    if (wire.catalog) |cut| result.catalog_indexes = try a.dupe(u8, cut.indexes_json);
+    result.catalog_indexes = try a.dupe(u8, cut.indexes_json);
     return result;
 }
 
 fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visibility.SealAction, payload: Stamp.Payload) !Owned {
     if (payload == .merge_copy) {
-        if (action != null or wire.catalog == null) return error.InvalidTimelineRecord;
+        if (action != null) return error.InvalidTimelineRecord;
         const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
@@ -1861,9 +1857,8 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
     if (payload == .owner_control) {
         if (action != null) return error.InvalidTimelineRecord;
         const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
-        const cut = wire.catalog orelse return error.InvalidTimelineRecord;
         var expected = target.descriptor;
-        expected.indexes_json = cut.indexes_json;
+        expected.indexes_json = wire.catalog.indexes_json;
         var control = try parseOwnerControl(a, target.table, target.fence, expected, payload.owner_control, body);
         defer control.deinit();
         return .{ .stamp = wire.statement_v1, .rows = null, .owner_control_body = try a.dupe(u8, body), .operation_tag = "owner_control" };
@@ -2074,8 +2069,9 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     try std.testing.expectEqual(3 * std.time.ns_per_s, staged_vote.physical);
     try std.testing.expectEqual(encodeTime(Time.tick(staged_vote.physical)), staged_vote.proposed);
     const direct = try encodePrepare(a, target, probe, clock, req, observed);
-    defer a.free(direct);
-    try std.testing.expectEqualSlices(u8, wire, direct);
+    defer a.free(direct.bytes);
+    try std.testing.expect(staged_vote.prepared_v1 != null and direct.input.?.sameInput(pending.prepared.?));
+    try std.testing.expectEqualSlices(u8, wire, direct.bytes);
     // A pre-existing entry carries its original unrounded vote. Changing
     // proposal cadence cannot require rewriting persisted participant logs.
     var previous = parsed.value;
@@ -2365,7 +2361,20 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         defer a.free(entry);
         var replay = try decode(a, target, entry);
         defer replay.deinit(a);
-        try std.testing.expectEqualStrings("{}", replay.catalog_indexes.?);
+        try std.testing.expectEqualStrings("{}", replay.catalog_indexes);
+        // A full mounted descriptor matched the retired wire layout, but it
+        // cannot attest which catalog the proposer held for this entry.
+        const full = try std.json.Stringify.valueAlloc(a, indexed.descriptor, .{});
+        defer a.free(full);
+        const no_catalog = try std.json.Stringify.valueAlloc(a, .{
+            .table = indexed.table,
+            .batch = @as(?u8, null),
+            .statement_v1 = replay.stamp,
+            .descriptor_json = full,
+            .statement_rows = @as(?[]const u8, null),
+        }, .{ .emit_null_optional_fields = true });
+        defer a.free(no_catalog);
+        try std.testing.expectError(error.MissingField, decode(a, indexed, no_catalog));
         indexed.descriptor.indexes_json = "";
         try std.testing.expectError(error.InvalidTimelineOwner, decode(a, indexed, entry));
         later.catalog_revision += 1;
@@ -2403,6 +2412,10 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
     const close: Stamp.Payload = .{ .close = @fromBackingInt(1 << 99) };
     var req: Request = .{ .timestamp_ns = 17, .writes = &.{.{ .key = "x", .value = "{}" }} };
     if (comptime @hasField(Request, "source_producer")) req.source_producer = .ordinary;
+    try requireControlEnvelope(&.{});
+    try std.testing.expectError(error.UnsupportedTimelineEffect, requireControlEnvelope(&req));
+    try std.testing.expectError(error.UnsupportedTimelineEffect, requireControlEnvelope(&.{ .row_policy_database = "other" }));
+    try std.testing.expectError(error.UnsupportedTimelineEffect, requireControlEnvelope(&.{ .schema_version = 9 }));
     var conditional = req;
     conditional.predicates = &.{.{ .key = "x", .expected_version = 9 }};
     try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, conditional));
