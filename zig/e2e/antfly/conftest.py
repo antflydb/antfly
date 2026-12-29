@@ -89,38 +89,71 @@ def publication_retry_delay(
     return max(interval_s, float(retry_after))
 
 
+class TableCreateReadiness:
+    """Bind a pending statement timeline to the physical table that reported it."""
+
+    def __init__(self):
+        self.pending_id: int | None = None
+
+    def observe(self, table: dict) -> bool:
+        if "statement_ready" not in table:
+            # Lite, SQL and historical controls can omit the marker entirely.
+            assert self.pending_id is None, "table lost its statement readiness marker"
+            return True
+        ready = table["statement_ready"]
+        assert isinstance(ready, bool), "invalid statement readiness marker"
+        raw = table.get("table_id")
+        assert (
+            type(raw) in (str, int)
+            and re.fullmatch(r"[1-9][0-9]{0,19}", str(raw))
+            and int(raw) < 2**64
+        ), "missing or invalid physical table ID"
+        table_id = int(raw)
+        if self.pending_id is not None:
+            assert table_id == self.pending_id, "table changed identity during CREATE"
+        elif not ready:
+            self.pending_id = table_id
+        return ready
+
+
 def finish_create_table(api, table_name: str, response, *, timeout_s: float = 30.0):
     """Resolve a committed create by observation, never by replaying its POST."""
     created = api._check(response)
     api._created_tables.add(table_name)
-    if response.status_code != 202:
-        return created
     return observe_committed_create(
         table_name,
         created,
         lambda: api._request("GET", f"/tables/{table_name}"),
         api._check,
+        http_status=response.status_code,
         timeout_s=timeout_s,
     )
 
 
-def observe_committed_create(table_name, created, get_table, check, *, timeout_s=30.0):
-    """A 202 acknowledges a committed CREATE. Only observe its readiness."""
-    status = created.get("status")
-    if status not in ("committed_visibility_pending", "committed_repair_required"):
-        raise AssertionError(
-            f"Table create needs intervention: {table_name}: {created}"
-        )
+def observe_committed_create(
+    table_name, created, get_table, check, *, http_status=202, timeout_s=30.0
+):
+    """Observe a committed CREATE until the same physical table is ready."""
+    readiness = TableCreateReadiness()
+    if http_status == 202:
+        if created.get("status") not in (
+            "committed_visibility_pending",
+            "committed_repair_required",
+        ):
+            raise AssertionError(
+                f"Table create needs intervention: {table_name}: {created}"
+            )
+    elif not isinstance(created, dict) or readiness.observe(created):
+        return created
     deadline = time.monotonic() + timeout_s
     last = created
     while time.monotonic() < deadline:
         observed = get_table()
         if observed.status_code == 200:
             last = check(observed)
-            if (last.get("name") or last.get("table_name")) == table_name and last.get(
-                "statement_ready", True
-            ) is True:
-                return last
+            if (last.get("name") or last.get("table_name")) == table_name:
+                if readiness.observe(last):
+                    return last
         elif observed.status_code not in (404, 500, 503):
             check(observed)
             raise AssertionError(

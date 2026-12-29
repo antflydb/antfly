@@ -55,6 +55,7 @@ from conftest import (
     DEFAULT_ANTFLY_BIN,
     E2E_BACKUP_CONNECTION,
     REPO_ROOT,
+    TableCreateReadiness,
     _e2e_backup_connections,
     _isolate_owner_workspace,
     _read_log_tail,
@@ -1707,8 +1708,10 @@ def _create_cluster_table_when_admitted(
         assert_survivors()
         return last_observation
 
+    readiness = TableCreateReadiness()
+
     def statement_ready(table):
-        return allow_pending_statement or table.get("statement_ready", True) is True
+        return readiness.observe(table) or allow_pending_statement
 
     def await_observed_create(*, verify_definition, expected_table_id=None):
         while True:
@@ -1850,10 +1853,7 @@ def _create_cluster_table_when_admitted(
             if not retryable:
                 result = _check_response(last_response)
                 if not statement_ready(result):
-                    return await_observed_create(
-                        verify_definition=False,
-                        expected_table_id=int(result["table_id"]),
-                    )
+                    return await_observed_create(verify_definition=False)
                 return remember_table(result)
             # This response advertises Retry-After: 1. Keep backoff and every
             # subsequent request within the original create request budget.

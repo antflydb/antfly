@@ -128,6 +128,48 @@ def test_committed_create_observes_without_resubmitting(monkeypatch, status):
     assert client._created_tables == {"table"}
 
 
+@pytest.mark.parametrize(
+    "fields,failure",
+    [
+        ({"table_id": 8, "statement_ready": True}, None),
+        ({"table_id": "9", "statement_ready": True}, "changed identity"),
+        ({"table_id": "9", "statement_ready": False}, "changed identity"),
+        ({"table_id": "8"}, "lost its statement readiness marker"),
+        ({"table_id": "8", "statement_ready": 1}, "invalid statement readiness"),
+        ({"statement_ready": True}, "invalid physical table ID"),
+    ],
+)
+@pytest.mark.parametrize("status", [201, 202])
+def test_pending_create_requires_the_same_table(monkeypatch, status, fields, failure):
+    monkeypatch.setattr(conftest.time, "sleep", lambda _: None)
+    pending = {"name": "table", "table_id": "8", "statement_ready": False}
+    last = {"name": "table", **fields}
+    replies = [response(503, {}), response(200, pending), response(200, last)]
+    if status == 202:
+        replies.insert(0, response(200, pending))
+        created = {"status": "committed_visibility_pending"}
+    else:
+        created = pending
+    client = Client(replies)
+    receipt = response(status, created)
+    if failure:
+        with pytest.raises(AssertionError, match=failure):
+            conftest.finish_create_table(client, "table", receipt)
+    else:
+        assert conftest.finish_create_table(client, "table", receipt) == last
+    assert client.calls == [("GET", "/tables/table")] * len(replies)
+    assert client._created_tables == {"table"}
+
+
+@pytest.mark.parametrize("table_id", [None, "", 0, False, "01", 2**64])
+def test_pending_create_requires_physical_identity(table_id):
+    client = Client()
+    pending = {"name": "table", "table_id": table_id, "statement_ready": False}
+    with pytest.raises(AssertionError, match="invalid physical table ID"):
+        conftest.finish_create_table(client, "table", response(201, pending))
+    assert client.calls == []
+
+
 def test_synchronous_create_needs_no_polling():
     client = Client()
     assert conftest.finish_create_table(

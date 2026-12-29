@@ -703,7 +703,9 @@ def test_pending_create_waits_for_statement_readiness():
         def _request(self, method, path):
             assert (method, path) == ("GET", "/tables/events")
             self.reads += 1
-            return response(200, name="events", statement_ready=self.reads == 2)
+            return response(
+                200, name="events", table_id="8", statement_ready=self.reads == 2
+            )
 
     def response(code, **fields):
         result = requests.Response()

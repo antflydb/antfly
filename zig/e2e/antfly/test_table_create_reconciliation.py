@@ -276,6 +276,63 @@ def test_committed_indexed_create_observes_table_id_once(monkeypatch, status):
     assert reads[-1][1]["timeout"] < writes[0][1]["timeout"]
 
 
+@pytest.mark.parametrize(
+    "fields,failure",
+    [
+        ({"table_id": "47", "statement_ready": True}, None),
+        ({"table_id": "48", "statement_ready": True}, "changed identity"),
+        ({"table_id": "47"}, "lost its statement readiness marker"),
+    ],
+)
+@pytest.mark.parametrize("status", [201, 202, 409])
+def test_cluster_create_waits_for_the_pending_table(
+    monkeypatch, status, fields, failure
+):
+    pending = dict(_table(), table_id="47", statement_ready=False)
+    last = {**_table(), **fields}
+    observations = [_response(404, {})]
+    receipt = None  # The harness defaults to an ambiguous 409.
+    if status == 201:
+        receipt = _response(201, pending)
+    else:
+        observations.append(_response(200, pending))
+        if status == 202:
+            receipt = _response(202, {"status": "committed_visibility_pending"})
+    observations.extend(
+        [_response(503, {}), _response(200, pending), _response(200, last)]
+    )
+    cluster, session, reads, writes, _ = _harness(monkeypatch, observations, receipt)
+    cluster.table_ids = {}
+
+    def create():
+        return backups._create_cluster_table_when_admitted(
+            cluster, session, "unique", _definition()
+        )
+
+    if failure:
+        with pytest.raises(AssertionError, match=failure):
+            create()
+        assert not cluster.table_ids
+    else:
+        assert create() == last
+        assert cluster.table_ids == {"unique": 47}
+    assert len(writes) == 1 and len(reads) == len(observations)
+
+
+def test_cluster_create_can_inspect_the_pending_table(monkeypatch):
+    pending = dict(_table(), table_id="47", statement_ready=False)
+    cluster, session, reads, writes, _ = _harness(
+        monkeypatch, [_response(404, {})], _response(201, pending)
+    )
+    assert (
+        backups._create_cluster_table_when_admitted(
+            cluster, session, "unique", _definition(), allow_pending_statement=True
+        )
+        == pending
+    )
+    assert len(writes) == len(reads) == 1
+
+
 def test_unrecognized_accepted_create_cannot_replay(monkeypatch):
     cluster, session, reads, writes, _ = _harness(
         monkeypatch, [_response(404, {})], _response(202, {"status": "pending"})
@@ -287,24 +344,52 @@ def test_unrecognized_accepted_create_cannot_replay(monkeypatch):
     assert len(writes) == len(reads) == 1
 
 
-@pytest.mark.parametrize("actual", ["archive", "other", None])
-def test_unknown_create_requires_requested_tablespace(monkeypatch, actual):
-    observed = {**_table(), "tablespace_name": actual}
+@pytest.mark.parametrize(
+    "actual,catalog",
+    [
+        ("archive", "archive"),
+        ("archive", "other"),
+        ("other", "archive"),
+        (None, "archive"),
+    ],
+)
+def test_unknown_create_requires_requested_tablespace(monkeypatch, actual, catalog):
+    observed = {**_table(), "table_id": "47", "tablespace_name": actual}
     cluster, session, _, writes, _ = _harness(
         monkeypatch, [_response(404, {}), _response(200, observed)]
     )
+    cluster.metadata_admin_urls = ["http://localhost"]
+    post_create = session.post
+    snapshots = []
+
+    def post(url, **kwargs):
+        if url != "http://localhost/internal/v1/system-catalog":
+            return post_create(url, **kwargs)
+        snapshots.append(kwargs["json"])
+        return _response(
+            200,
+            {
+                "resources": [
+                    dict(kind="table", id="47", name="unique", tablespace_id="3"),
+                    dict(kind="tablespace", id="3", name=catalog),
+                ]
+            },
+        )
+
+    session.post = post
 
     def create():
         return backups._create_cluster_table_when_admitted(
             cluster, session, "unique", {**_definition(), "tablespace_name": "archive"}
         )
 
-    if actual == "archive":
+    if actual == catalog == "archive":
         assert create() == observed
     else:
         with pytest.raises(AssertionError, match="placement mismatch"):
             create()
     assert len(writes) == 1
+    assert snapshots == ([{"snapshot": {}}] if actual == "archive" else [])
 
 
 @pytest.mark.parametrize(
