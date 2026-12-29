@@ -1096,9 +1096,9 @@ pub fn Participant(comptime Pin: type) type {
         // capture, never move the interval or attest to a reader.
         position_hint: ?*PositionHint = null,
         wait_position: ?*const fn (*anyopaque, u64, u64) anyerror!?ProgressWake = null,
-        // Return null only when the peer has not negotiated owner-local
-        // capture. An ambiguous pin must unwind this preparation.
-        pin_published: ?*const fn (*anyopaque) anyerror!?Reader(Pin) = null,
+        // Independent remote publications must pin on the owner. Once
+        // selected, this path cannot downgrade to an exported fence.
+        pin_published: ?*const fn (*anyopaque) anyerror!Reader(Pin) = null,
         validate_interval: ?*const fn (*Pin, u64) anyerror!void = null,
         capture: *const fn (*anyopaque, std.mem.Allocator) anyerror!?Fence,
         pin: *const fn (*anyopaque, std.mem.Allocator, Fence) anyerror!Reader(Pin),
@@ -2326,15 +2326,12 @@ fn repin(comptime Pin: type, parent: std.mem.Allocator, part: Participant(Pin), 
     var pinned: ?Reader(Pin) = null;
     errdefer if (pinned) |*entry| opts.retire(Pin, entry);
     if (opts.capture_turn) |turn| turn.enter(.fence, part.group_id);
-    if (!defer_proof and opts.required_lineage != null and opts.companion == null) {
-        if (part.pin_published) |capture| {
-            if (try capture(part.ctx)) |entry| {
-                pinned = entry;
-                try pinned.?.proof.check(opts, part.group_id);
-                try opts.check();
-                return pinned.?;
-            }
-        }
+    if (part.pin_published) |capture| {
+        if (defer_proof or opts.required_lineage == null or opts.companion != null) return error.CatalogGenerationChanged;
+        pinned = try capture(part.ctx);
+        try pinned.?.proof.check(opts, part.group_id);
+        try opts.check();
+        return pinned.?;
     }
     const fence = (try part.capture(part.ctx, alloc)) orelse return error.Backpressured;
     var held = true;
@@ -3191,7 +3188,7 @@ test "retained read client search cohort isolates installing bounds and rediscov
             return reader;
         }
 
-        fn published(raw: *anyopaque) !?Reader(Fixture.Pin) {
+        fn published(raw: *anyopaque) !Reader(Fixture.Pin) {
             const fence = (try capture(raw, std.testing.allocator)).?;
             defer fence.release_fn(fence.ptr);
             var reader = try pin(raw, std.testing.allocator, fence);
@@ -4087,7 +4084,7 @@ test "retained read client search cohort drains timeline siblings on failed admi
         // incompatible windows and failed sibling admission, exactly like
         // a local reader. Exporting a short fence here would be a bug.
         parts[1].pin_published = struct {
-            fn pin(ptr: *anyopaque) !?Reader(Fixture.Pin) {
+            fn pin(ptr: *anyopaque) !Reader(Fixture.Pin) {
                 const a_inner = std.testing.allocator;
                 const fence = (try Fixture.Owner.capture(ptr, a_inner)).?;
                 defer fence.release_fn(fence.ptr);
@@ -4189,7 +4186,7 @@ test "retained read client search cohort closes rejected remote replacements onc
                 .value = .{ .base = issued.value, .lease = &self.leases[self.owner.state.total_pins - 1] },
             };
         }
-        fn published(raw: *anyopaque) !?Reader(Pin) {
+        fn published(raw: *anyopaque) !Reader(Pin) {
             const a = std.testing.allocator;
             const fence = (try Fixture.Owner.capture(raw, a)) orelse return error.Backpressured;
             var result: ?Reader(Pin) = null;
@@ -4198,7 +4195,7 @@ test "retained read client search cohort closes rejected remote replacements onc
             result = try pin(raw, a, fence);
             try fence.validate_fn(fence.ptr);
             result.?.remote = true;
-            return result;
+            return result.?;
         }
     };
     const pool = try ParallelCapture.create(std.testing.allocator, std.testing.io, 3);

@@ -84,8 +84,8 @@ pub fn Group(comptime DB: type, comptime Request: type) type {
                 .target_identity_generation = target_identity,
                 .projection_ready = statement.projectionReady(),
                 .publication = statement.publicationId(),
-                .visibility_window = if (@hasDecl(Pin, "visibilityWindow")) try statement.visibilityWindow() else null,
-                .sequence_domain = if (@hasDecl(@TypeOf(statement), "sequenceDomain")) statement.sequenceDomain() else null,
+                .visibility_window = try statement.visibilityWindow(),
+                .sequence_domain = statement.sequenceDomain(),
                 .range_digest = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(statement.owner_range.start, statement.owner_range.end),
             } };
         }

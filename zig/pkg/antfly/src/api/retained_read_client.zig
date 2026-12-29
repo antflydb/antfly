@@ -178,7 +178,6 @@ pub const Client = struct {
         client: *Client,
         proof: sc.Proof,
         pinned: bool = false,
-        published_supported: bool = false,
         local_pin_supported: bool = false,
         placement_supported: bool = false,
         background_supported: bool = false,
@@ -246,9 +245,7 @@ pub const Client = struct {
             if (offered & required != required) return error.UnsupportedQueryRequest;
             self.scope_pending = reserve_scope;
             self.graph_keys_supported = offered & rpc.ranked_graph_keys_capability != 0;
-            self.published_supported = offered & rpc.ranked_published_capability != 0;
-            const published = rpc.ranked_local_pin_capability | rpc.ranked_window_capability | rpc.ranked_published_capability;
-            self.local_pin_supported = timeline and !reserve_scope and (offered & published) == published;
+            self.local_pin_supported = timeline and !reserve_scope and (offered & rpc.ranked_published_prepare_mask) == rpc.ranked_published_prepare_mask;
             self.placement_supported = offered & rpc.ranked_placement_capability != 0;
             self.window_capability = offered & rpc.ranked_window_capability;
             self.background_supported = offered & rpc.ranked_background_capability != 0;
@@ -536,23 +533,18 @@ pub const Client = struct {
     }
 
     pub fn capture(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !?reads.StatementReadFence {
-        return captureInPhase(alloc, executor, base_uri, table, route, schema_version, deadline_ns, false, false, .ordinary, 0);
+        return captureInPhase(alloc, executor, base_uri, table, route, schema_version, deadline_ns, false, .ordinary, 0);
     }
 
     pub fn captureFor(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, ranked_only: bool) !?reads.StatementReadFence {
-        return captureRankedTraced(alloc, executor, base_uri, table, route, schema_version, deadline_ns, ranked_only, false, 0);
+        return captureRankedTraced(alloc, executor, base_uri, table, route, schema_version, deadline_ns, ranked_only, 0);
     }
 
-    pub fn capturePublished(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !?reads.StatementReadFence {
-        return captureRankedTraced(alloc, executor, base_uri, table, route, schema_version, deadline_ns, true, true, 0);
+    pub fn captureRankedTraced(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, ranked_only: bool, statement_id: u128) !?reads.StatementReadFence {
+        return captureInPhase(alloc, executor, base_uri, table, route, schema_version, deadline_ns, ranked_only, .ranked_admission, statement_id);
     }
 
-    pub fn captureRankedTraced(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, ranked_only: bool, published: bool, statement_id: u128) !?reads.StatementReadFence {
-        if (published and (!ranked_only or route.statement_timeline == null or route.route.execution != .replicated)) return error.InvalidRetainedReadQuery;
-        return captureInPhase(alloc, executor, base_uri, table, route, schema_version, deadline_ns, ranked_only, published, .ranked_admission, statement_id);
-    }
-
-    fn captureInPhase(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, ranked_only: bool, published: bool, phase: CallPhase, statement_id: u128) !?reads.StatementReadFence {
+    fn captureInPhase(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64, ranked_only: bool, phase: CallPhase, statement_id: u128) !?reads.StatementReadFence {
         const self = try create(alloc, executor, base_uri, table, route, schema_version, deadline_ns);
         errdefer self.destroy();
         errdefer self.cancelUnknown();
@@ -566,12 +558,12 @@ pub const Client = struct {
         // A ranked statement can need a full primary fence during
         // activation, graph evaluation or exact fallback. Its wire opcode
         // alone does not distinguish admission from an ordinary cursor.
-        const request: rpc.Request = .{ .sequence = if (published) rpc.ranked_published_capability else 0, .operation = if (ranked_only and route.statement_timeline != null) .ranked_fence else .capture, .schema_version = schema_version, .lease_ms = @intCast(lease_ms), .connection = self.connection };
+        const request: rpc.Request = .{ .operation = if (ranked_only and route.statement_timeline != null) .ranked_fence else .capture, .schema_version = schema_version, .lease_ms = @intCast(lease_ms), .connection = self.connection };
         var response = try self.callInPhase(self.alloc, request, self.fence_cancellation, self.rpcDeadline(request), null, phase);
         defer response.deinit(alloc);
         var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();
-        if (published and parsed.value.sequence != rpc.ranked_published_capability) return error.InvalidRetainedReadResponse;
+        if (parsed.value.sequence != 0) return error.InvalidRetainedReadResponse;
         try self.checkDelivery(self.deadline_ns, self.fence_cancellation);
         if (parsed.value.busy and parsed.value.token == null) {
             self.destroy();
@@ -1932,7 +1924,7 @@ fn consumerTests() type {
                 .{ .operation = .admit, .status = 503, .body = "TopologyChanged", .ack = false },
                 .{ .operation = .admit, .status = 409, .body = "TopologyChanged" },
                 .{ .operation = .ranked_prepare, .status = 503, .body = "TopologyChanged", .expected = error.TopologyChanged },
-                .{ .operation = .ranked_fence, .sequence = rpc.ranked_published_capability, .status = 503, .body = "PublishedOwnerDisplaced", .expected = error.PublishedOwnerDisplaced },
+                .{ .operation = .ranked_fence, .sequence = rpc.ranked_published_capability, .status = 503, .body = "PublishedOwnerDisplaced" },
                 .{ .operation = .ranked_pin, .sequence = published_pin, .status = 503, .body = "PublishedOwnerDisplaced", .expected = error.PublishedOwnerDisplaced },
                 .{ .operation = .ranked_pin, .sequence = published_pin, .status = 503, .body = "PublishedOwnerDisplaced", .ack = false },
                 .{ .operation = .ranked_pin, .sequence = published_pin, .status = 409, .body = "PublishedOwnerDisplaced" },

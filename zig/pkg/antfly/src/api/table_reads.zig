@@ -3758,7 +3758,7 @@ pub const ProvisionedTableReadSource = struct {
                 self.consistency != .stale and local != null and local.?.remote_statement_fences_safe;
             const can_certify = recapturable and self.catalog_fence.route.execution == .replicated and self.graph_indexes.len == 0 and
                 self.source.read_safety_barrier.vtable.certify_completed_prefix != null;
-            return .{ .ctx = self, .group_id = self.catalog_fence.route.group_id, .admit = admit, .capture = capture, .pin = pin, .recapturable = recapturable, .position_hint = if (self.publishedLocal()) &self.position_hint else null, .wait_position = if (self.publishedLocal() and self.source.read_safety_barrier.vtable.wait_published_progress != null) waitPosition else null, .pin_published = pinPublished, .validate_interval = if (can_certify) RoutedRankedPin.validateInterval else null };
+            return .{ .ctx = self, .group_id = self.catalog_fence.route.group_id, .admit = admit, .capture = capture, .pin = pin, .recapturable = recapturable, .position_hint = if (self.publishedLocal()) &self.position_hint else null, .wait_position = if (self.publishedLocal() and self.source.read_safety_barrier.vtable.wait_published_progress != null) waitPosition else null, .pin_published = if (self.publishedRemote()) pinPublished else null, .validate_interval = if (can_certify) RoutedRankedPin.validateInterval else null };
         }
 
         fn releasePreparation(self: *@This()) void {
@@ -3811,7 +3811,7 @@ pub const ProvisionedTableReadSource = struct {
             const opts = db_mod.types.ScanOptions{ .privacy_policy_version = req.privacy_policy_version, .published_statement = self.publishedLocal(), .ranked_fence_only = !self.needs_primary and self.graph_indexes.len == 0 and self.catalog_fence.statement_timeline != null, .execution_deadline_ns = self.admission_deadline_ns, .cancellation = req.cancellation };
             self.held = (try switch (self.route) {
                 .local => self.source.groupLocalSourceWithFence(self.catalog_fence).tryStatementReadFenceWithDescriptors(a, self.catalog_fence.route.group_id, self.table, opts, if (self.catalog_fence.route.execution == .native_local) .read_index else .stale, self.descriptors),
-                .remote => |remote| Client.captureRankedTraced(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, !self.needs_primary and self.graph_indexes.len == 0, self.publishedRemote(), self.telemetry_statement_id),
+                .remote => |remote| Client.captureRankedTraced(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, !self.needs_primary and self.graph_indexes.len == 0, self.telemetry_statement_id),
             }) orelse return null;
             return .{ .ptr = raw, .remote = self.route == .remote, .cleanup_timeout_ms = if (self.route == .remote) Client.fenceCleanupTimeout(self.held.?) else null, .validate_fn = validate, .release_fn = release };
         }
@@ -3824,9 +3824,8 @@ pub const ProvisionedTableReadSource = struct {
             try Client.validateRankedAdmission(get(raw).held.?);
         }
 
-        fn pinPublished(raw: *anyopaque) !?sc.Reader(RoutedRankedPin) {
+        fn pinPublished(raw: *anyopaque) !sc.Reader(RoutedRankedPin) {
             const self = get(raw);
-            if (!self.publishedRemote()) return null;
             const remote = if (self.prepared_remote) |*prepared| prepared else return error.SqlStatementSnapshotRequired;
             try remote.pinPublished();
             const entry = sc.Reader(RoutedRankedPin){
@@ -7015,8 +7014,8 @@ pub const ProvisionedTableReadSource = struct {
         var routed_source = self.*;
         routed_source.catalog = routing_session.catalog();
         const routed = &routed_source;
-        const defer_barrier = try canDeferStatementBarrier(routed, &routing_session, table_name, req, consistency);
-        var prepared = try routed.prepareRoutedSpanRead(alloc, table_name, "", "", .{ .search = req }, if (defer_barrier) .stale else consistency, readPreparationKindForQuery(req));
+        const span_consistency = try preflightAdmission(routed, &routing_session, table_name, req, consistency, 0);
+        var prepared = try routed.prepareRoutedSpanRead(alloc, table_name, "", "", .{ .search = req }, span_consistency, readPreparationKindForQuery(req));
         defer prepared.deinit();
         const group_ids = prepared.group_ids;
         timing.prepare_end = platform_time.monotonicNs();
@@ -7063,7 +7062,7 @@ pub const ProvisionedTableReadSource = struct {
             }
         }
         if (must_pin) return error.UnsupportedQueryRequest;
-        if (defer_barrier) {
+        if (span_consistency != consistency) {
             // The owner planner declined this shape. Restore the original
             // admission guarantee before any fallback can touch storage.
             prepared.releaseActivity();
@@ -12076,20 +12075,16 @@ fn validateRequiredIdentityGenerations(
 // Every participating owner supplies the full bounded domain once.
 // A reducer needing another data source cannot use this path.
 /// Defer to completed owner prefixes only for installed native timelines.
-fn canDeferStatementBarrier(source: anytype, session: *const table_catalog.RoutingSession, table_name: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency) !bool {
-    return consistency == .read_index and ordinaryPublication(req, consistency) and
-        source.local_read_source != null and source.local_read_source.?.remote_statement_fences_safe and
-        source.read_safety_barrier.vtable.published_prefix != null and
-        (try session.tableRoutingView(table_name, source.catalog.budget(queryRoutingDeadline(source.catalog, req)))).timeline_installed;
-}
-
 fn publishedWarmup(req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency, max_work: u32) bool {
     return max_work == 0 and consistency == .read_index and ordinaryPublication(req, consistency);
 }
 
 fn preflightAdmission(source: anytype, session: *const table_catalog.RoutingSession, table_name: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency, max_work: u32) !raft_mod.ReadConsistency {
     if (!publishedWarmup(req, consistency, max_work)) return consistency;
-    return if (try canDeferStatementBarrier(source, session, table_name, req, consistency)) .stale else consistency;
+    const local = source.local_read_source orelse return consistency;
+    if (!local.remote_statement_fences_safe or source.read_safety_barrier.vtable.published_prefix == null) return consistency;
+    const route = try session.tableRoutingView(table_name, source.catalog.budget(queryRoutingDeadline(source.catalog, req)));
+    return if (route.timeline_installed) .stale else consistency;
 }
 
 /// An explicit published query can use a proven earlier set. An implicit

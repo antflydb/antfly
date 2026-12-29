@@ -452,8 +452,8 @@ pub fn Group(comptime Peer: type) type {
                 try self.peer.applyThrough(index, self, self.max_entries);
             }
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
-            // An executable with activation disabled must not reopen a
-            // timeline-bearing projection merely because it can replay rows.
+            // Reopening a timeline requires its decoder even if this peer
+            // can replay the underlying rows.
             const floor = try self.store.statementProtocol(cfg.group, .{});
             if (floor.format == .native and self.peer.config.decoder_version < topology_protocol.statement_version)
                 return error.ApplicationDecoderUnavailable;

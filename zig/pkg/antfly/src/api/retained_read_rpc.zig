@@ -233,11 +233,12 @@ pub const ranked_published_capability: u64 = 32;
 // Only independent logical cuts can release the fence before the reply.
 pub const ranked_local_pin_capability: u64 = 64;
 
-/// Only these operations take the independent published-owner proof. Ordinary
-/// captures and pins that reference an existing fence cannot rediscover an owner.
+// Preparation requires both the applied prefix and an owner-local pin.
+// The timeline window is mandatory for every pin on an activated route.
+pub const ranked_published_prepare_mask = ranked_published_capability | ranked_local_pin_capability;
+
+/// Only an independent pin can rediscover a displaced published owner.
 pub fn requestsPublishedProof(input: Request) bool {
-    if (input.connection == 0 or input.lease_ms > 5000) return false;
-    if (input.operation == .ranked_fence) return input.sequence == ranked_published_capability and input.ranked_capture == null;
     return localPublishedPin(input) catch false;
 }
 
@@ -245,7 +246,7 @@ fn localPublishedPin(input: Request) !bool {
     if (input.operation == .ranked_pin and input.sequence & ranked_local_pin_capability != 0) {
         if (input.sequence != (ranked_window_capability | ranked_local_pin_capability) or
             input.ranked_capture != null or input.connection == 0) return error.InvalidRetainedReadQuery;
-        if (input.lease_ms > 5000) return error.InvalidRetainedReadLease;
+        if (input.lease_ms == 0 or input.lease_ms > 5000) return error.InvalidRetainedReadLease;
         return true;
     }
     if ((input.operation == .ranked_pin) != (input.ranked_capture != null)) return error.InvalidRetainedReadQuery;
@@ -421,15 +422,14 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             return encode(alloc, .{});
         },
         .capture, .ranked_fence => {
+            if (input.sequence != 0) return error.InvalidRetainedReadQuery;
             if (!owner.source.remote_statement_fences_safe) return error.SqlStatementSnapshotRequired;
             // Mutation freeze has a shorter safety ceiling than read snapshots.
             if (input.lease_ms > 5000) return error.InvalidRetainedReadLease;
             const route = owner.source.route_fence orelse return error.CatalogRouteFenceRequired;
-            const published = input.sequence == ranked_published_capability;
-            if (input.sequence != 0 and (!published or input.operation != .ranked_fence)) return error.InvalidRetainedReadQuery;
-            const token = try owner.captureRankedMode(scope, input.connection, route, table, deadline, input.operation == .ranked_fence, published);
+            const token = try owner.captureFor(scope, input.connection, route, table, deadline, input.operation == .ranked_fence);
             errdefer if (token) |value| owner.registry.close(value, scope) catch {};
-            return encode(alloc, .{ .token = token, .busy = token == null, .sequence = input.sequence });
+            return encode(alloc, .{ .token = token, .busy = token == null });
         },
         .validate => {
             try owner.validateCapture(scope, input.token orelse return error.InvalidRetainedReadToken);
@@ -480,9 +480,8 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             const token = try owner.prepareRankedFor(scope, input.connection, table, input.ranked_body.?, deadline, input.sequence == ranked_scope_capability);
             errdefer owner.registry.close(token, scope) catch {};
             const graph_keys: u64 = if (input.sequence == ranked_scope_capability) ranked_graph_keys_capability else 0;
-            const published: u64 = if (owner.source.remote_published_prefix) ranked_published_capability else 0;
-            const local: u64 = if (published != 0 and owner.source.remote_statement_fences_safe and input.sequence == 0) ranked_local_pin_capability else 0;
-            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability | ranked_background_capability | ranked_window_capability | input.sequence | graph_keys | published | local });
+            const published: u64 = if (input.sequence == 0 and (owner.publishedPinRoute() catch null) != null) ranked_published_prepare_mask else 0;
+            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability | ranked_background_capability | ranked_window_capability | input.sequence | graph_keys | published });
         },
         .ranked_graph_keys => {
             const token = input.token orelse return error.InvalidRetainedReadToken;
