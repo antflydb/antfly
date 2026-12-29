@@ -71,12 +71,12 @@ pub const Module = struct {
             try ctx.driver.check(ctx.driver.fns.cuModuleLoadDataEx(&module, image.ptr, 0, null, null));
             errdefer _ = ctx.driver.fns.cuModuleUnload(module);
             var function: driver.CUfunction = null;
-            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&function, module, "glide_attention_f32"));
+            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&function, module, "segment_attention_f32"));
             var functions: [4]driver.CUfunction = @splat(null);
-            for (&functions, [_][:0]const u8{ "glide_pack_kv", "glide_pack_q", "glide_softmax", "glide_unpack_o" }) |*fun, name|
+            for (&functions, [_][:0]const u8{ "segment_pack_kv", "segment_pack_q", "segment_softmax", "segment_unpack_o" }) |*fun, name|
                 try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(fun, module, name));
             var tensor: driver.CUfunction = null;
-            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&tensor, module, "glide_attention_f16"));
+            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&tensor, module, "segment_attention_f16"));
             self.tensor_function = tensor;
             self.dense_functions = functions;
             self.module = module;

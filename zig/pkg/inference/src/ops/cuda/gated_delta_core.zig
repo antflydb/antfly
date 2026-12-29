@@ -436,7 +436,7 @@ pub fn gatedDeltaLinearCorePrefillBatch(cb: *const ops.ComputeBackend, states: [
 pub fn canStartChunk(self: *const CudaCompute, n: usize, kh: usize, vh: usize) bool {
     const fused = self.decider.grouped_chunk16 and (vh == 32 or vh == 48);
     return self.decider.cuda and !self.strict_f32_weights and
-        (n >= 256 or (fused and n >= 128)) and kh == 16 and (vh == 16 or vh == 32 or vh == 48) and
+        (n >= 256 or (fused and n >= 128)) and kh == 16 and (vh == 32 or vh == 48) and
         !platform.env.getenvBool("ANTFLY_DECIDER_CUDA_DISABLE_CHUNK_CORE");
 }
 
@@ -1297,7 +1297,7 @@ test "Decider CUDA chunked linear core matches recurrence and resets row history
     compute.decider.cuda = true;
     compute.lighton.cached_recurrent_gates = true;
     const cb = compute.computeBackend();
-    for ([_]usize{ 16, 32, 48 }) |vh| {
+    for ([_]usize{ 32, 48 }) |vh| {
         const channels = (2 * 16 + vh) * 128;
         const State = @import("gated_delta.zig").State;
         var weights: [4]CT = undefined;
@@ -1318,7 +1318,7 @@ test "Decider CUDA chunked linear core matches recurrence and resets row history
         var chunk_state: State = .{};
         defer chunk_state.deinit();
         // Reuse the same state across unequal rows, including the chunk boundary.
-        const can_fuse = vh != 16 and compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1;
+        const can_fuse = compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1;
         for ([_]usize{ 128, 129, 152, 256, 257, 513 }) |n| {
             compute.decider.grouped_chunk16 = can_fuse and n != 256 and n != 257;
             if (n < 256 and !can_fuse) continue;

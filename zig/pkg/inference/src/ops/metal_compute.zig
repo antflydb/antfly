@@ -3279,13 +3279,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// row boundaries, and all rows share one dispatch per stage. `meta` holds
     /// each token's row position followed by every row's (start, length).
     /// Returns null when the device lacks the kernels or a binding is misaligned.
-    pub fn deciderPackedCore(cb: *const ops.ComputeBackend, request: anytype) !?CT {
+    pub fn packedDeltaCore(cb: *const ops.ComputeBackend, request: anytype) !?CT {
         if (!owns(cb) or request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6) return null;
         if (request.tokens == 0 or request.rows == 0 or request.key_heads == 0 or request.value_heads % request.key_heads != 0 or
             request.meta.len != request.tokens + request.rows * 2) return error.InvalidTensorShape;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const raw = self.provider_impl.raw_decode_runtime orelse return null;
-        if (metal_runtime_mod.antfly_metal_decode_runtime_glide_core_available(raw) == 0) return null;
+        if (metal_runtime_mod.antfly_metal_decode_runtime_packed_delta_core_available(raw) == 0) return null;
         const runtime: *anyopaque = @ptrCast(raw);
         const tokens = request.tokens;
         const channels = (request.key_heads * 2 + request.value_heads) * 128;
@@ -3321,7 +3321,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             handle.* = tensor.deviceHandle();
             offset.* = tensor.deviceByteOffset();
         }
-        const rc = metal_runtime_mod.antfly_metal_decode_runtime_glide_core_packed(raw, &handles, &offsets, request.meta.ptr, tokens, request.rows, request.key_heads, request.value_heads);
+        const rc = metal_runtime_mod.antfly_metal_decode_runtime_packed_delta_core_packed(raw, &handles, &offsets, request.meta.ptr, tokens, request.rows, request.key_heads, request.value_heads);
         if (rc == -3 or rc == -5) {
             output.deinit();
             return null;

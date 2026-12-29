@@ -438,14 +438,14 @@ as part of the layer rather than a frontend post-block multiply.
 
 ### Shader Libraries
 
-`scripts/regen-metal-artifacts.sh` precompiles ten Metal libraries for Apple
+`scripts/regen-metal-artifacts.sh` precompiles eight Metal libraries for Apple
 GPU family 7 and later. These include the shared shader library in its fast and precise forms, and the tiled
-projection, tensor program, gated delta, Decider readout, MPP gate, relative attention
-training and MTP head libraries. The metallibs are stored LZFSE-compressed in
+projection, tensor program, gated delta, MPP gate and relative attention
+training libraries. The metallibs are stored LZFSE-compressed in
 `src/backends/metal_artifacts/` and embedded with `#embed`. Compression favors
 load speed, like the CUDA fatbin's `--compress-mode=speed`: the 5 MB shader
-metallib becomes 1.2 MB and decompresses in milliseconds. The ten artifacts
-embed 2.5 MB.
+metallib becomes 1.2 MB and decompresses in milliseconds. The eight artifacts
+embed 3.0 MB.
 
 `antfly_metal_new_library` (`src/backends/metal_precompiled.h`) replaces
 `newLibraryWithSource:`. It loads an artifact only when the SHA-256 of the

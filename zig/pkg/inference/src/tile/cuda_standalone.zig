@@ -460,22 +460,6 @@ pub const block_scaled_weight_decode_entries = .{
 };
 pub const block_scaled_weight_decode = nativeProfile("block_scaled_weight_decode_bf16", "block_scaled_weight_decode_bf16.ptx", "block_scaled_weight_decode_bf16.cu", 80, block_scaled_weight_decode_entries, &.{ "--fmad=false", "-std=c++17" });
 
-pub const bidirectional_delta_training_entries = .{
-    .row_norm_f32_vjp = "row_norm_f32_vjp",
-    .activation_product_f32_vjp = "activation_product_f32_vjp",
-    .add_low_rank_bf16 = "add_low_rank_bf16",
-    .rotary_grouped_heads_f32 = "rotary_grouped_heads_f32",
-    .softmax_rows_scaled_f32_vjp = "softmax_rows_scaled_f32_vjp",
-    .causal_depthwise4_l2_f32_vjp = "causal_depthwise4_l2_f32_vjp",
-    .causal_depthwise4_f32_adjoint = "causal_depthwise4_f32_adjoint",
-    .delta_gates_f32 = "delta_gates_f32",
-    .delta128_innovation_f32 = "delta128_innovation_f32",
-    .delta128_value_adjoint_f32 = "delta128_value_adjoint_f32",
-    .delta128_key_adjoint_f32 = "delta128_key_adjoint_f32",
-    .delta128_gate_adjoint_f32 = "delta128_gate_adjoint_f32",
-};
-pub const bidirectional_delta_training = nativeProfile("bidirectional_delta_training", "bidirectional_delta_training.ptx", "bidirectional_delta_training.cu", 80, bidirectional_delta_training_entries, &.{ "--fmad=false", "-std=c++17" });
-
 pub const causal_relative_gqa_training_entries = .{
     .adjoint_prepare = "antfly_gqa_adjoint_prepare",
     .adjoint_pack = "antfly_gqa_adjoint_pack",
@@ -539,4 +523,4 @@ pub const memorilla_entries = .{
 };
 pub const memorilla = nativeProfile("memorilla", "memorilla_tiled_prefill.ptx", "memorilla_tiled_prefill.cu", 121, memorilla_entries, &.{"-std=c++17"});
 
-pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, bidirectional_delta_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, bf16_logit_heads, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step };
+pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, bf16_rows_projection, merged_lora_q8, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training, relative_score_softmax, quant_plane_f16, grouped_bf16_matmul, bf16_logit_heads, paged_causal_tiles_f16, dense_bf16_projection_k16, dense_q4_0_i8_projection, memorilla, transducer_step };

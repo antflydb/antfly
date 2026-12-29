@@ -15,14 +15,14 @@
 
 // Packed bidirectional GQA. One warp owns a query/head; online softmax
 // keeps scratch independent of context length. Each lane owns eight channels.
-struct GlideAttentionParams {
+struct SegmentAttentionParams {
     const float *q, *k, *v;
     float *out;
     const unsigned *ranges;
     unsigned queries, heads, kv_heads;
     float scale;
 };
-extern "C" __global__ void glide_attention_f32(GlideAttentionParams p) {
+extern "C" __global__ void segment_attention_f32(SegmentAttentionParams p) {
     const unsigned lane = threadIdx.x & 31;
     const unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (row >= p.queries * p.heads) return;
@@ -61,7 +61,7 @@ using namespace nvcuda;
 // Tensor-core candidate: F16 operands, F32 online softmax and accumulation.
 // A block owns 16 queries of one head. Query tiles may cross row boundaries;
 // visibility is tested independently for every query, including tail tiles.
-extern "C" __global__ void glide_attention_f16(GlideAttentionParams p) {
+extern "C" __global__ void segment_attention_f16(SegmentAttentionParams p) {
     const unsigned tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     const unsigned first = blockIdx.x * 16, head = blockIdx.y;
     const unsigned kh = head / (p.heads / p.kv_heads);
@@ -150,7 +150,7 @@ extern "C" __global__ void glide_attention_f16(GlideAttentionParams p) {
     }
 }
 
-struct GlideDenseParams {
+struct SegmentDenseParams {
     const float *q, *k, *v;
     float *out;
     half *qp, *kp, *vp;
@@ -163,7 +163,7 @@ struct GlideDenseParams {
 };
 // Transpose V in shared memory so both input reads and packed writes
 // are coalesced. The extra column avoids transpose bank conflicts.
-extern "C" __global__ void glide_pack_kv(GlideDenseParams p) {
+extern "C" __global__ void segment_pack_kv(SegmentDenseParams p) {
     unsigned tile=blockIdx.x, chunks=(p.padded_keys+31)/32;
     unsigned head=tile/(chunks*8), first_key=(tile/8%chunks)*32, first_dim=(tile%8)*32;
     if(head>=p.kv_heads) return;
@@ -184,19 +184,19 @@ extern "C" __global__ void glide_pack_kv(GlideDenseParams p) {
         if(token<p.padded_keys) p.vp[(head*256+dim)*p.padded_keys+token]=values[x][y+j];
     }
 }
-extern "C" __global__ void glide_pack_q(GlideDenseParams p) {
+extern "C" __global__ void segment_pack_q(SegmentDenseParams p) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=p.heads*p.queries*256) return;
     unsigned d=i%256, token=(i/256)%p.queries, h=i/(256*p.queries);
     p.qp[i]=__float2half_rn(p.q[((p.query_start+token)*p.heads+h)*256+d]);
 }
-extern "C" __global__ void glide_unpack_o(GlideDenseParams p) {
+extern "C" __global__ void segment_unpack_o(SegmentDenseParams p) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=p.heads*p.queries*256) return;
     unsigned d=i%256, token=(i/256)%p.queries, h=i/(256*p.queries);
     p.out[((p.query_start+token)*p.heads+h)*256+d]=p.op[i];
 }
-extern "C" __global__ void glide_softmax(GlideDenseParams p) {
+extern "C" __global__ void segment_softmax(SegmentDenseParams p) {
     unsigned row=blockIdx.x, tid=threadIdx.x;
     __shared__ float reduced[256];
     float maximum=-3.402823466e38f;

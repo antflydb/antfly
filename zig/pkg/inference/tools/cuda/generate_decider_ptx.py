@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regenerate GLiDE attention PTX with NVRTC 12.8 (SM80+ portable image)."""
+"""Regenerate the Decider CUDA family PTX with NVRTC 12.8 (SM80+ portable image)."""
 
 import argparse
 import ctypes as c
@@ -24,8 +24,8 @@ from pathlib import Path
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument(
     "--kernel",
-    choices=["glide_attention", "glide_delta", "glide_activation"],
-    default="glide_attention",
+    choices=["decider_attention", "decider_delta", "decider_activation"],
+    default="decider_attention",
 )
 p.add_argument("--nvrtc", default="libnvrtc.so.12")
 p.add_argument(
@@ -51,7 +51,7 @@ def check(code):
 
 
 program_source = source.read_bytes()
-if a.kernel == "glide_delta":
+if a.kernel == "decider_delta":
     # Generate both schedules for each grouped value-to-key ratio.
     for ratio in (3, 2):
         for phase, body in (
@@ -59,12 +59,12 @@ if a.kernel == "glide_delta":
             ("scan", "scan_delta_chunks"),
         ):
             program_source += (
-                f'extern "C" __global__ void grouped_delta_{phase}_f16_k128_chunk32_g{ratio}(GlideDeltaParams p) {{\n'
+                f'extern "C" __global__ void grouped_delta_{phase}_f16_k128_chunk32_g{ratio}(ChunkDeltaParams p) {{\n'
                 f"    {body}<{ratio}>(p);\n}}\n"
             ).encode()
 
         program_source += (
-            f'extern "C" __global__ void grouped_delta_fused_f16_k128_chunk16_g{ratio}(GlideDeltaParams p) {{\n'
+            f'extern "C" __global__ void grouped_delta_fused_f16_k128_chunk16_g{ratio}(ChunkDeltaParams p) {{\n'
             f"    grouped_delta::grouped_delta_chunk16<{ratio}>(p);\n}}\n"
         ).encode()
 
@@ -87,7 +87,7 @@ try:
     out = c.create_string_buffer(size.value)
     check(lib.nvrtcGetPTX(program, out))
     (
-        root / "families/qwen35/glide" / f"{a.kernel.removeprefix('glide_')}.ptx"
+        root / "families/qwen35/decider" / f"{a.kernel.removeprefix('decider_')}.ptx"
     ).write_bytes(
         b"// source-sha256: "
         + hashlib.sha256(program_source).hexdigest().encode()

@@ -16,7 +16,7 @@
 #include <cuda_fp16.h>
 #include <mma.h>
 using namespace nvcuda;
-struct GlideDeltaParams {
+struct ChunkDeltaParams {
     const float *conv, *gates;
     half *w, *attention, *scaled_k;
     float *u, *decay;
@@ -26,7 +26,7 @@ struct GlideDeltaParams {
 // WY representation of 32 rank-one recurrent updates. Chunks and heads are
 // independent here; the lower-triangular solve retains F32 arithmetic.
 template<unsigned ValueHeadsPerKey>
-__device__ __forceinline__ void prepare_delta_chunk(GlideDeltaParams p) {
+__device__ __forceinline__ void prepare_delta_chunk(ChunkDeltaParams p) {
     unsigned chunk=blockIdx.x, head=blockIdx.y, tid=threadIdx.x, warp=tid/32;
     unsigned first=chunk*32, length=min(32u,p.tokens-first), width=p.heads*128;
     unsigned key_width=width/ValueHeadsPerKey, channels=2*key_width+width;
@@ -101,7 +101,7 @@ __device__ __forceinline__ void prepare_delta_chunk(GlideDeltaParams p) {
 // Each block owns 32 value columns of one head. Tensor cores apply an entire
 // chunk, preserving the recurrent state in F32 between chunks.
 template<unsigned ValueHeadsPerKey>
-__device__ __forceinline__ void scan_delta_chunks(GlideDeltaParams p) {
+__device__ __forceinline__ void scan_delta_chunks(ChunkDeltaParams p) {
     unsigned head=blockIdx.y, column=blockIdx.x*32, tid=threadIdx.x,warp=tid/32;
     unsigned width=p.heads*128, channels=(2*(p.heads/ValueHeadsPerKey)+p.heads)*128;
     unsigned key_offset=(head/ValueHeadsPerKey)*128;
@@ -189,15 +189,9 @@ __device__ __forceinline__ void scan_delta_chunks(GlideDeltaParams p) {
 }
 
 
-// Existing callers use equal-width Q/K/V planes. The grouped layout stores
-// two or three independent V/state heads for each shared Q/K head in token-major order.
-extern "C" __global__ void glide_delta_prepare(GlideDeltaParams p) {
-    prepare_delta_chunk<1>(p);
-}
-extern "C" __global__ void glide_delta_scan(GlideDeltaParams p) {
-    scan_delta_chunks<1>(p);
-}
-// Grouped entry points are emitted by tools/cuda/generate_glide_ptx.py.
+// The grouped layout stores two or three independent V/state heads for each
+// shared Q/K head in token-major order. Its entry points are emitted by
+// tools/cuda/generate_decider_ptx.py.
 
 // One warp owns a 16x16 tile. Register positions follow the documented
 // mma.m16n8k16 accumulator layout (two adjacent columns in each of two rows).
@@ -234,7 +228,7 @@ __device__ __forceinline__ uint4 normal_tile(const half *p) {
 // history. No inter-block traffic or temporary WY planes are required.
 // Padding by eight half values staggers successive 16-byte rows
 // across shared memory banks. The two sets of eight warps own K and Q respectively.
-template <unsigned ValueHeadsPerKey> __device__ __forceinline__ void grouped_delta_chunk16(GlideDeltaParams p) {
+template <unsigned ValueHeadsPerKey> __device__ __forceinline__ void grouped_delta_chunk16(ChunkDeltaParams p) {
     const unsigned tid = threadIdx.x, warp = tid / 32, lane = tid % 32, head = blockIdx.y;
     const unsigned row = lane / 4, col = (lane % 4) * 2;
     const unsigned width = p.heads * 128, kw = width / ValueHeadsPerKey, channels = width + 2 * kw;

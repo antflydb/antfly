@@ -33,7 +33,7 @@ pub const Module = struct {
             try ctx.driver.check(ctx.driver.fns.cuModuleLoadDataEx(&module, image.ptr, 0, null, null));
             errdefer _ = ctx.driver.fns.cuModuleUnload(module);
             var function: driver.CUfunction = null;
-            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&function, module, "glide_silu_up_f16"));
+            try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&function, module, "silu_up_f16"));
             self.module = module;
             self.function = function;
         }

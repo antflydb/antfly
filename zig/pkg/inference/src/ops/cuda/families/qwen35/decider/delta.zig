@@ -35,7 +35,7 @@ comptime {
 }
 pub const Layout = struct { offsets: [5]usize, sizes: [5]usize, total: usize };
 pub fn layout(tokens: usize, heads: usize) !Layout {
-    if (tokens == 0 or (heads != 16 and heads != 32 and heads != 48)) return error.InvalidShape;
+    if (tokens == 0 or (heads != 32 and heads != 48)) return error.InvalidShape;
     // The prefix convolution before it bounds the tokens (16 key heads).
     if (tokens > @import("../../../gated_delta.zig").maxPrefixTokens((2 * 16 + heads) * 128)) return error.InvalidShape;
     const rows = try std.math.mul(usize, std.mem.alignForward(usize, tokens, 32), heads);
@@ -50,21 +50,22 @@ pub fn layout(tokens: usize, heads: usize) !Layout {
 
 test "Decider CUDA chunk workspace bounds and aligned nonoverlapping regions" {
     for ([_]usize{ 1, 31, 32, 33, 256, 5129, 40000, 65535, 65536, 262144 }) |tokens| {
-        const value = try layout(tokens, 16);
-        try std.testing.expect(value.total <= std.mem.alignForward(usize, tokens, 32) * 17472 + 1280);
+        const value = try layout(tokens, 32);
+        try std.testing.expect(value.total <= std.mem.alignForward(usize, tokens, 32) * 34944 + 1280);
         for (value.offsets, value.sizes, 0..) |offset, size, i| {
             try std.testing.expectEqual(@as(usize, 0), offset % 256);
             try std.testing.expect(offset + size <= value.total);
             if (i > 0) try std.testing.expect(offset >= value.offsets[i - 1] + value.sizes[i - 1]);
         }
     }
-    try std.testing.expectError(error.InvalidShape, layout(0, 16));
+    try std.testing.expectError(error.InvalidShape, layout(0, 32));
+    try std.testing.expectError(error.InvalidShape, layout(256, 16));
     try std.testing.expectError(error.InvalidShape, layout(262145, 32));
     try std.testing.expectError(error.InvalidShape, layout(256, 8));
 }
 pub const Module = struct {
     module: driver.CUmodule = null,
-    functions: [8]driver.CUfunction = @splat(null),
+    functions: [6]driver.CUfunction = @splat(null),
     pub fn deinit(self: *Module, ctx: *context.CudaContext) void {
         if (self.module != null) {
             ctx.makeCurrent() catch return;
@@ -79,8 +80,8 @@ pub const Module = struct {
             const image = @embedFile("delta.ptx") ++ "\x00";
             try ctx.driver.check(ctx.driver.fns.cuModuleLoadDataEx(&module, image.ptr, 0, null, null));
             errdefer _ = ctx.driver.fns.cuModuleUnload(module);
-            var functions: [8]driver.CUfunction = @splat(null);
-            for (&functions, [_][:0]const u8{ "glide_delta_prepare", "glide_delta_scan", "grouped_delta_prepare_f16_k128_chunk32_g2", "grouped_delta_scan_f16_k128_chunk32_g2", "grouped_delta_prepare_f16_k128_chunk32_g3", "grouped_delta_scan_f16_k128_chunk32_g3", "grouped_delta_fused_f16_k128_chunk16_g2", "grouped_delta_fused_f16_k128_chunk16_g3" }) |*fun, name|
+            var functions: [6]driver.CUfunction = @splat(null);
+            for (&functions, [_][:0]const u8{ "grouped_delta_prepare_f16_k128_chunk32_g2", "grouped_delta_scan_f16_k128_chunk32_g2", "grouped_delta_prepare_f16_k128_chunk32_g3", "grouped_delta_scan_f16_k128_chunk32_g3", "grouped_delta_fused_f16_k128_chunk16_g2", "grouped_delta_fused_f16_k128_chunk16_g3" }) |*fun, name|
                 try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(fun, module, name));
             self.module = module;
             self.functions = functions;
@@ -89,8 +90,8 @@ pub const Module = struct {
         var args = [_]?*anyopaque{&p};
         if (fused) {
             const index: usize = switch (p.heads) {
-                32 => 6,
-                48 => 7,
+                32 => 4,
+                48 => 5,
                 else => return error.InvalidShape,
             };
             try ctx.driver.check(ctx.driver.fns.cuLaunchKernel(self.functions[index], 1, p.heads, 1, 512, 1, 1, 0, ctx.stream, &args, null));
@@ -98,9 +99,8 @@ pub const Module = struct {
             return;
         }
         const first: usize = switch (p.heads) {
-            16 => 0,
-            32 => 2,
-            48 => 4,
+            32 => 0,
+            48 => 2,
             else => return error.InvalidShape,
         };
         for (self.functions[first..][0..2], [_]u32{ (p.tokens + 31) / 32, 4 }, [_]u32{ 128, 256 }) |function, x, threads| {

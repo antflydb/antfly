@@ -23039,7 +23039,7 @@ test "Decider CUDA admission covers chunk scratch and bounds long attention" {
     } };
     for ([_]usize{ 1, 257, 5129, 40000 }) |sequence| {
         const geometry = try deciderRunGeometry(&session, 2, sequence);
-        const chunk = try @import("../ops/cuda/families/qwen35/decider/delta.zig").layout(sequence, 16);
+        const chunk = try @import("../ops/cuda/families/qwen35/decider/delta.zig").layout(sequence, 32);
         const ordinary = 2 * sequence * 20 * 1024 * @sizeOf(f32);
         try std.testing.expect(geometry.workspace_bytes >= ordinary + (if (sequence >= 256) chunk.total else 0) + 64 * 1024 * 1024);
         try std.testing.expect(geometry.workspace_bytes <= 2 * sequence * 128 * 1024 + 320 * 1024 * 1024);
