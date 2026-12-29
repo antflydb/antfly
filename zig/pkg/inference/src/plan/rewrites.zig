@@ -30,8 +30,11 @@ pub fn forBackend(backend: *const ops.ComputeBackend) []const Rewrite {
     const heads = backend.vtable.rmsNormHeadsRope != null;
     // Metal first: the CUDA plans' outputs with the fused entries are not
     // yet checked against their unfused ones.
-    const norm_add = backend.vtable.rmsNormAddTensor != null and backend.vtable.rmsNormAddOutputScaleTensor != null and backend.kind() == .metal;
+    const norm_add = backend.vtable.rmsNormAddTensor != null and backend.kind() == .metal;
+    const norm_add_scale = norm_add and backend.vtable.rmsNormAddOutputScaleTensor != null;
+    if (heads and norm_add_scale) return &(norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
     if (heads and norm_add) return &(norm_add_rules ++ head_norm_rope_rules);
+    if (norm_add_scale) return &(norm_add_scale_rules ++ norm_add_rules);
     if (norm_add) return &norm_add_rules;
     if (heads) return &head_norm_rope_rules;
     return &.{};
@@ -42,9 +45,12 @@ pub fn forBackend(backend: *const ops.ComputeBackend) []const Rewrite {
 /// `(r + rmsNorm(x)) * s`. A backend with the fused entries runs each chain
 /// as one kernel that keeps the normalized row in registers; either order of
 /// the add's operands matches. Longest chains first.
-const norm_add_rules = [_]Rewrite{
+const norm_add_scale_rules = [_]Rewrite{
     normAddScaleRule(1),
     normAddScaleRule(0),
+};
+
+const norm_add_rules = [_]Rewrite{
     normAddRule(1),
     normAddRule(0),
 };

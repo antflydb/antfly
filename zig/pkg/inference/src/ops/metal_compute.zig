@@ -25744,7 +25744,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         eps: f32,
     ) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!residentExpertsFeatureEnabled(
+        // A plan frame (parallel row kernels) takes the fused norm-add for
+        // any decoder; elsewhere only the A4B resident schedule does.
+        if (!self.frame_parallel_row_kernels and !residentExpertsFeatureEnabled(
             self,
             "rms_norm_add_fusion",
         )) return null;
