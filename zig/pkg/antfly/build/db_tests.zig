@@ -939,6 +939,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "text late visibility",
             "text query drops hits",
             "text live visibility",
+            "non-visible doc set complements visibility per generation",
             "optional numeric range disjunction",
         },
         .test_runner = .{

@@ -330,6 +330,7 @@ pub const SearchTextQueryExecutor = struct {
     /// Bulk visibility providers must honor control while traversing rows.
     /// Without this callback adaptive visibility stays on bounded candidates.
     live_filter_doc_set_controlled: ?ControlledLiveDocFilter = null,
+    sparse_text_visibility: ?*const fn (?*anyopaque, Allocator, ?u64, QueryExecutionControl) anyerror!?doc_identity.SparseTextVisibility = null,
     all_docs_visible: ?*const fn (
         ctx: ?*anyopaque,
         generation: ?u64,
@@ -17002,6 +17003,7 @@ const TextLiveVisibilityProducer = struct {
     control: @FieldType(search_mod.SearchRequest, "control"),
     materialize_after: u64,
     controlled_filter: ?ControlledLiveDocFilter = null,
+    sparse: ?doc_identity.SparseTextVisibility = null,
     resolved_filter: ?*const doc_set.ResolvedDocFilter = null,
     skip_live_filter: bool = false,
     examined: AtomicU64 = .init(0),
@@ -17013,6 +17015,7 @@ const TextLiveVisibilityProducer = struct {
     }
 
     fn deinit(self: *@This()) void {
+        if (self.sparse) |*visibility| visibility.deleted.deinit(self.alloc);
         if (self.complete.load(.acquire)) |bitmap| {
             bitmap.deinit();
             self.alloc.destroy(bitmap);
@@ -17088,7 +17091,9 @@ const TextLiveVisibilityProducer = struct {
         // Bound selective probes before a broad query pays for one population
         // projection. Never wait for another builder: concurrent lanes keep
         // refining their candidates until immutable membership is published.
-        if (before + incoming >= self.materialize_after and self.building.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
+        // The sparse domain is already complete in ordinal space. Projecting
+        // it to every physical doc number would reintroduce a table scan.
+        if (self.sparse == null and before + incoming >= self.materialize_after and self.building.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
             if (try self.buildComplete()) |bitmap| self.complete.store(bitmap, .release);
         }
         if (self.complete.load(.acquire)) |bitmap| return self.fromComplete(bitmap, alloc, offset, count, candidates);
@@ -17115,6 +17120,12 @@ const TextLiveVisibilityProducer = struct {
                 position = doc +| 1;
                 if (try ordinal_cursor.get(doc)) |ordinal| {
                     if (!resolvedContains(self.resolved_filter, ordinal)) continue;
+                    // Resolve the candidate first: old/unmapped text rows
+                    // cannot be rejected by a negative doc-number mask.
+                    if (self.sparse) |*visibility| {
+                        if (visibility.contains(ordinal)) try result.add(doc);
+                        continue;
+                    }
                     if (self.skip_live_filter) {
                         try result.add(doc);
                         continue;
@@ -17397,6 +17408,9 @@ fn searchTextQueryScoped(
                     .materialize_after = @max(1024, snapshot.liveDocCount() / 128),
                     .controlled_filter = executor.live_filter_doc_set_controlled,
                 };
+                if (executor.sparse_text_visibility) |resolve| {
+                    live_visibility.?.sparse = try resolve(executor.ctx, alloc, effective_req.identity_read_generation, live_visibility.?.control);
+                }
                 apply_broad_live_all_docs = false;
             }
         }
@@ -42606,6 +42620,11 @@ test "text live visibility refines posting candidates and skips an all-visible f
             }
             return result;
         }
+        fn sparse(_: ?*anyopaque, alloc: Allocator, generation: ?u64, control: QueryExecutionControl) !?doc_identity.SparseTextVisibility {
+            try control.check();
+            try std.testing.expectEqual(@as(?u64, 9), generation);
+            return .{ .next_ordinal = 10001, .deleted = try doc_set.fromOrdinalsAlloc(alloc, &.{112}) };
+        }
         fn controlled(raw: ?*anyopaque, alloc: Allocator, requested: *const doc_set.ResolvedDocSet, generation: ?u64, control: QueryExecutionControl) !doc_set.ResolvedDocSet {
             try control.check();
             return filter(raw, alloc, requested, generation);
@@ -42833,6 +42852,19 @@ test "text live visibility refines posting candidates and skips an all-visible f
     harness.broad = .forbidden;
     harness.fail = true;
     try std.testing.expectError(error.TestVisibilityFailure, searchTextQuery(a, req, query, executor));
+    // Both fallback callbacks now fail. The sparse proof must stay in
+    // candidate space even beyond the adaptive threshold, across segments.
+    var sparse_executor = executor;
+    sparse_executor.sparse_text_visibility = Harness.sparse;
+    var sparse_all = try searchTextQuery(a, count_req, .match_all, sparse_executor);
+    defer sparse_all.deinit();
+    try std.testing.expectEqual(@as(u64, 9999), sparse_all.total_hits);
+    var restricted_req = count_req;
+    var restricted_filter: doc_set.ResolvedDocFilter = .{ .exclude = .{ .ordinals = &.{7001} } };
+    restricted_req.resolved_doc_filter = @ptrCast(&restricted_filter);
+    var sparse_hits = try searchTextQuery(a, restricted_req, query, sparse_executor);
+    defer sparse_hits.deinit();
+    try std.testing.expectEqual(@as(u64, 2), sparse_hits.total_hits);
     harness.indexed_kind = .borrowed;
     var failed_req = req;
     failed_req.filter_query_json = "{\"doc_id\":[\"doc:17\",\"doc:111\",\"doc:7000\"]}";

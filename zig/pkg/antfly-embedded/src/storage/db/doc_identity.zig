@@ -1772,7 +1772,7 @@ pub fn nonVisibleDocSetFromStoreAlloc(
             generation.? >= latestGenerationFromSummary(summary);
         if (current_state_read) {
             if (summary.tombstone_ordinals == 0) return .none;
-            if (try currentNonVisibleDocSetFromDeletedChunksAlloc(alloc, store, &txn, summary, max_entries)) |current| {
+            if (try currentNonVisibleDocSetFromDeletedChunksAlloc(alloc, store, &txn, summary, max_entries, .{})) |current| {
                 return current;
             }
         }
@@ -1781,12 +1781,55 @@ pub fn nonVisibleDocSetFromStoreAlloc(
     return try nonVisibleDocSetFromVisibilityChunksAlloc(alloc, store, &txn, generation, max_entries);
 }
 
+/// Membership is only meaningful for a resolved, nonzero ordinal in this
+/// identity namespace. Never project the deleted list alone to text doc nums.
+pub const SparseTextVisibility = struct {
+    next_ordinal: DocOrdinal,
+    deleted: doc_set.ResolvedDocSet,
+
+    pub fn contains(self: *const @This(), ordinal: DocOrdinal) bool {
+        return ordinal != 0 and ordinal < self.next_ordinal and !self.deleted.containsOrdinal(ordinal);
+    }
+};
+
+/// Read the domain and its exceptions from one transaction. Dense allocation
+/// starts at one and retains deleted ordinals. Historical or incomplete
+/// catalogs need the ordinary per-candidate / primary visibility checks.
+pub fn sparseTextVisibilityAlloc(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    generation: ?u64,
+    control: ExecutionControl,
+) !?SparseTextVisibility {
+    try control.check();
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    const summary = (try readVisibilitySummaryTxn(&txn)) orelse return null;
+    if (generation) |at| if (at < latestGenerationFromSummary(summary)) return null;
+    // Bound the setup cost even for a query with very few posting hits.
+    const max_deletes = 1024;
+    if (summary.tombstone_ordinals == 0 or summary.tombstone_ordinals > max_deletes) return null;
+    const next = try readNextOrdinalTxn(&txn);
+    if (summary.live_ordinals +| summary.tombstone_ordinals != next - 1) return null;
+    var deleted = (try currentNonVisibleDocSetFromDeletedChunksAlloc(alloc, store, &txn, summary, max_deletes, control)) orelse return null;
+    errdefer deleted.deinit(alloc);
+    try control.check();
+    if (deleted != .ordinals or deleted.ordinals.len != summary.tombstone_ordinals or
+        deleted.ordinals[0] == 0 or deleted.ordinals[deleted.ordinals.len - 1] >= next)
+    {
+        deleted.deinit(alloc);
+        return null;
+    }
+    return .{ .next_ordinal = next, .deleted = deleted };
+}
+
 fn currentNonVisibleDocSetFromDeletedChunksAlloc(
     alloc: Allocator,
     store: *docstore_mod.DocStore,
     txn: *docstore_mod.DocStore.Txn,
     summary: VisibilitySummary,
     max_entries: usize,
+    control: ExecutionControl,
 ) !?doc_set.ResolvedDocSet {
     var ordinals = std.ArrayListUnmanaged(DocOrdinal).empty;
     defer ordinals.deinit(alloc);
@@ -1795,13 +1838,19 @@ fn currentNonVisibleDocSetFromDeletedChunksAlloc(
         alloc: Allocator,
         max_entries: usize,
         ordinals: *std.ArrayListUnmanaged(DocOrdinal),
+        control: ExecutionControl,
         deleted_count: u64 = 0,
         overflow: bool = false,
         invalid: bool = false,
 
         fn scanEntry(ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
             const scan: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+            try scan.control.check();
             const chunk_id = internal_keys.parseIdentityVisibilityDeletedChunkKey(key) orelse return .@"continue";
+            if (chunk_id > visibilityChunkId(std.math.maxInt(DocOrdinal))) {
+                scan.invalid = true;
+                return .stop;
+            }
             const appended = appendDeletedChunkOrdinalsFromEncoded(
                 scan.alloc,
                 value,
@@ -1821,7 +1870,7 @@ fn currentNonVisibleDocSetFromDeletedChunksAlloc(
 
     const lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_visibility_deleted_chunk_kind };
     const upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_visibility_deleted_chunk_kind + 1 };
-    var scan = Scan{ .alloc = alloc, .max_entries = max_entries, .ordinals = &ordinals };
+    var scan = Scan{ .control = control, .alloc = alloc, .max_entries = max_entries, .ordinals = &ordinals };
     try store.scanReadTxnWithContext(txn, lower[0..], upper[0..], .{}, &scan, Scan.scanEntry);
     if (scan.invalid) return null;
     if (scan.overflow) return null;
@@ -4066,6 +4115,13 @@ test "non-visible doc set complements visibility per generation" {
     try std.testing.expectEqual(@as(u64, 1), after_mutation_stats.visibility_chunks);
     try std.testing.expectEqual(@as(u64, 1), after_mutation_stats.visibility_deleted_ordinals);
 
+    try std.testing.expect(try sparseTextVisibilityAlloc(alloc, &store, 12, .{}) == null);
+    try std.testing.expectError(error.Timeout, sparseTextVisibilityAlloc(alloc, &store, 13, .{ .deadline_ns = 0 }));
+    var sparse = (try sparseTextVisibilityAlloc(alloc, &store, 13, .{})).?;
+    defer sparse.deleted.deinit(alloc);
+    try std.testing.expect(!sparse.contains(0) and sparse.contains(1) and !sparse.contains(2));
+    try std.testing.expect(sparse.contains(3) and !sparse.contains(4));
+
     // At generation 12 the tombstoned ordinal and a later-created ordinal are
     // the complement.
     var excluded_at_12 = (try nonVisibleDocSetFromStoreAlloc(alloc, &store, 12, 16)) orelse return error.TestUnexpectedResult;
@@ -4137,6 +4193,7 @@ test "non-visible doc set complements visibility per generation" {
         try txn.delete(deleted_key[0..]);
         try txn.commit();
     }
+    try std.testing.expect(try sparseTextVisibilityAlloc(alloc, &store, 13, .{}) == null);
     var deleted_side_repaired_live = (try nonVisibleDocSetFromStoreAlloc(alloc, &store, null, 16)) orelse return error.TestUnexpectedResult;
     defer deleted_side_repaired_live.deinit(alloc);
     try std.testing.expectEqual(@as(?usize, 1), deleted_side_repaired_live.estimatedCardinality());

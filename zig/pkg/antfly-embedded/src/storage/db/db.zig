@@ -49261,6 +49261,7 @@ pub const DB = struct {
             .range_projection_current = rangeProjectionCurrentCallback,
             .live_filter_doc_set = liveFilterDocSetCallback,
             .live_filter_doc_set_controlled = textLiveFilterDocSetControlledCallback,
+            .sparse_text_visibility = sparseTextVisibilityCallback,
             // An absent legacy summary is unknown, not a reason to scan the
             // primary population before searching selective postings.
             .all_docs_visible = allDocsVisibleFastCallback,
@@ -50124,6 +50125,12 @@ pub const DB = struct {
         const ttl_visible = try self.ttlVisibleResolvedDocSetNoLockAlloc(alloc, &identity_visible, generation, duration_ns);
         identity_visible.deinit(alloc);
         return ttl_visible;
+    }
+
+    fn sparseTextVisibilityCallback(ctx: ?*anyopaque, alloc: Allocator, generation: ?u64, control: db_query_search.QueryExecutionControl) anyerror!?doc_identity.SparseTextVisibility {
+        const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+        if (ttlDurationNs(self) != 0) return null;
+        return doc_identity.sparseTextVisibilityAlloc(alloc, self.core.store, generation, control);
     }
 
     /// The adaptive text path is identity-only; TTL tables retain their full
@@ -83018,6 +83025,46 @@ test "db query capture preserves borrowed statement admission through sealing" {
 // measuring the production visibility callback against real identity rows.
 // ANTFLY_TEXT_VISIBILITY_BENCH=1 zig build antfly-query-capture-test \
 //   -Dtest-filter='db text visibility native rank benchmark' -Doptimize=ReleaseFast
+test "text live visibility avoids broad cache rebuilds after writes and a real deletion" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("sparse-text-visibility");
+    defer directory.cleanup();
+    defer cleanupTempDir(directory.path().ptr);
+    var db = try DB.open(a, std.mem.span(directory.path().ptr), .{
+        .primary_backend = .{ .mem = .{} },
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const writes = try arena.allocator().alloc(types.BatchWrite, 1200);
+    for (writes, 0..) |*write, i| write.* = .{
+        .key = try std.fmt.allocPrint(arena.allocator(), "doc:{d}", .{i}),
+        .value = "{\"body\":\"common\"}",
+    };
+    try db.batch(.{ .writes = writes, .sync_level = .full_index });
+    try db.batch(.{ .deletes = &.{"doc:1"}, .sync_level = .full_index });
+    // Cross the 1024-candidate threshold after each new publication. Moving
+    // the same ID in and out of the postings also exercises stale text rows.
+    for ([_][]const u8{ "doc:2", "doc:2", "doc:new", "doc:1" }, 0..) |key, i| {
+        try db.batch(.{
+            .writes = &.{.{ .key = key, .value = if (i == 0) "{\"body\":\"rare\"}" else "{\"body\":\"common\"}" }},
+            .sync_level = .full_index,
+        });
+        var result = try db.search(a, .{
+            .full_text = .{ .match = .{ .field = "body", .text = "common" } },
+            .limit = 10,
+            .include_stored = false,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u64, 1198 + i), result.total_hits);
+        try std.testing.expect(db.core.identity_visibility.live_set == null);
+    }
+}
+
 test "db text visibility native rank benchmark" {
     if (platform.env.getenv("ANTFLY_TEXT_VISIBILITY_BENCH") == null) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
