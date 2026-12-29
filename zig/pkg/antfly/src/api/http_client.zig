@@ -4464,13 +4464,13 @@ pub const ApiHttpClient = struct {
             routes.Routes.routed_batch_suffix
         else
             routes.Routes.batch_suffix;
-        const suffix = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
-            routes.Routes.tables_prefix,
-            table_name,
-            suffix_route,
+        // Identified transports receive literal table names. Some unkeyed
+        // callers already supply a path component and must not be escaped twice.
+        const encoded_table = if (identity != null) try percentEncodePathComponent(self.alloc, table_name) else null;
+        defer if (encoded_table) |encoded| self.alloc.free(encoded);
+        const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}{s}{s}", .{
+            routes.Routes.internal_groups_prefix, group_id, routes.Routes.tables_prefix, encoded_table orelse table_name, suffix_route,
         });
-        defer self.alloc.free(suffix);
-        const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}", .{ routes.Routes.internal_groups_prefix, group_id, suffix });
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
@@ -4590,7 +4590,7 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         if (identity != null and (resp.status == 401 or resp.status == 403)) return error.Unauthorized;
         if (encoded_route_fence != null and resp.status >= 200 and resp.status < 300) {
-            const ack = resp.header(route_metadata_api.catalog_route_fence_ack_header) orelse
+            const ack = (resp.singleHeader(route_metadata_api.catalog_route_fence_ack_header) catch return error.RaftBatchWriteOutcomeUnknown) orelse
                 return error.RaftBatchWriteOutcomeUnknown;
             if (!std.mem.eql(u8, ack, route_metadata_api.catalog_route_fence_ack_value))
                 return error.RaftBatchWriteOutcomeUnknown;
@@ -4612,8 +4612,16 @@ pub const ApiHttpClient = struct {
                 return error.RaftBatchWriteOutcomeUnknown;
             }
             if (identity != null and outcome == null) {
-                if (resp.status == 409 and std.mem.eql(u8, resp.body, "RequestConflict")) return error.RequestConflict;
-                if (resp.status == 409 and std.mem.eql(u8, resp.body, "GraphConstraintNotReady")) return error.GraphConstraintNotReady;
+                if (resp.status == 409) {
+                    if (std.mem.eql(u8, resp.body, "RequestConflict")) return error.RequestConflict;
+                    if (std.mem.eql(u8, resp.body, "GraphConstraintNotReady")) return error.GraphConstraintNotReady;
+                    if (windowed == null and identity.?.submission != null) {
+                        if (resp.header(internal_batch_forwarding.claim_header) != null) return error.RaftBatchWriteOutcomeUnknown;
+                        inline for (.{ error.IntentConflict, error.VersionConflict }) |reason| {
+                            if (std.mem.eql(u8, resp.body, @errorName(reason))) return reason;
+                        }
+                    }
+                }
                 if (resp.status == 400 and std.mem.eql(u8, resp.body, "IdentifiedBatchUnsupported")) return error.IdentifiedBatchUnsupported;
             }
             if (windowed != null and outcome == null) {
@@ -4696,7 +4704,8 @@ pub const ApiHttpClient = struct {
         if (identity != null and resp.header(internal_batch_forwarding.outcome_header) != null)
             return error.RaftBatchWriteOutcomeUnknown;
         if (identity) |key| if (windowed == null) {
-            const raw_claim = resp.header(internal_batch_forwarding.claim_header) orelse return error.RaftBatchWriteOutcomeUnknown;
+            const raw_claim = (resp.singleHeader(internal_batch_forwarding.claim_header) catch return error.RaftBatchWriteOutcomeUnknown) orelse
+                return error.RaftBatchWriteOutcomeUnknown;
             const claim = std.meta.stringToEnum(internal_batch_forwarding.mutation.Claim, raw_claim) orelse return error.RaftBatchWriteOutcomeUnknown;
             if (key.submission) |submission| {
                 submission.result = claim;
@@ -6962,6 +6971,83 @@ test "online merge catalog rejection requires a not-proposed receipt before canc
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchWithForwarding("http://node:8080", 7, "docs", "{}", 1000, forwarding, null, null));
     executor.certified = true;
     try std.testing.expectError(error.OnlineMergeArtifactCatalogUncoordinated, client.fetchGroupBatchWithForwarding("http://node:8080", 7, "docs", "{}", 1000, forwarding, null, null));
+}
+
+test "identified forwarding escapes a literal table and requires one acknowledged claim independent of intent" {
+    const alloc = std.testing.allocator;
+    const hop = internal_batch_forwarding;
+    const mutation = hop.mutation;
+    const secret = "identified-batch-forwarding-test-secret";
+    const body = "{\"deletes\":[\"x\"]}";
+    const reply = "{\"deleted\":1}";
+    const fence = "{\"table_id\":17}";
+    const forwarding: hop.Context = .{ .remaining_ms = 1000, .forwards_remaining = 1, .campaign_allowed = false, .previous_node_id = 2 };
+    const Executor = struct {
+        const Mode = enum { applied, reserved, missing, malformed, duplicate, ambiguous, missing_ack, duplicate_ack, intent_conflict, version_conflict, ambiguous_conflict };
+        intent: mutation.Intent,
+        mode: Mode,
+        calls: usize = 0,
+
+        fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("http://node:8080/internal/v1/groups/7/tables/path%2Ftable%2520%23/batch-identified-v2", req.uri);
+            try std.testing.expectEqualStrings(body, req.body);
+            try internal_service_auth.verifyToken(allocator, req.header(internal_service_auth.header_name).?, .{ .secret = secret, .issuer = "identified-test" }, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+            try std.testing.expectEqualDeep(forwarding, (try hop.parse(req)).?);
+            try std.testing.expectEqualStrings(fence, req.header(route_metadata_api.catalog_route_fence_header).?);
+            try std.testing.expectEqualStrings("0000000000000000000000000000002a", req.header(hop.request_id_header).?);
+            try std.testing.expectEqualStrings(@tagName(self.intent), req.header(hop.intent_header).?);
+            try std.testing.expect(req.header(hop.request_scope_header) == null);
+            self.calls += 1;
+
+            const Header = @typeInfo(@typeInfo(@TypeOf(http_route_helpers.jsonWithHeadersResponse)).@"fn".param_types[3].?).pointer.child;
+            const ack: Header = .{ .name = route_metadata_api.catalog_route_fence_ack_header, .value = route_metadata_api.catalog_route_fence_ack_value };
+            const applied: Header = .{ .name = hop.claim_header, .value = "ordinary_applied" };
+            const reserved: Header = .{ .name = hop.claim_header, .value = "graph_reserved" };
+            const conflict = self.mode == .intent_conflict or self.mode == .version_conflict or self.mode == .ambiguous_conflict;
+            const status: u16 = if (conflict) 409 else 201;
+            const payload = if (conflict) (if (self.mode == .intent_conflict) "IntentConflict" else "VersionConflict") else reply;
+            return http_route_helpers.jsonWithHeadersResponse(allocator, status, payload, switch (self.mode) {
+                .intent_conflict, .version_conflict => &.{},
+                .ambiguous_conflict => &.{.{ .name = hop.outcome_header, .value = hop.outcome_unknown_v1 }},
+                .applied => &.{ ack, applied },
+                .reserved => &.{ ack, reserved },
+                .missing => &.{ack},
+                .malformed => &.{ ack, .{ .name = hop.claim_header, .value = "rows" } },
+                .duplicate => &.{ ack, applied, reserved },
+                .ambiguous => &.{ ack, applied, .{ .name = hop.outcome_header, .value = hop.outcome_unknown_v1 } },
+                .missing_ack => &.{reserved},
+                .duplicate_ack => &.{ ack, ack, reserved },
+            });
+        }
+    };
+    for ([_]mutation.Intent{ .rows, .reserve_graph }) |intent| {
+        for (std.enums.values(Executor.Mode)) |mode| {
+            var executor: Executor = .{ .intent = intent, .mode = mode };
+            var client = ApiHttpClient.init(alloc, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+            _ = client.withInternalServiceAuth(secret, "identified-test");
+            var submission: mutation.Submission = .{ .id = 42, .intent = intent };
+            const result = client.fetchGroupBatchWithIdentity("http://node:8080", 7, "path/table%20#", body, 1000, forwarding, null, fence, .{ .id = submission.id, .submission = &submission });
+            switch (mode) {
+                .applied, .reserved => {
+                    var response = try result;
+                    defer response.deinit(alloc);
+                    try std.testing.expectEqualStrings(reply, response.body);
+                    try std.testing.expectEqual(if (mode == .applied) mutation.Claim.ordinary_applied else mutation.Claim.graph_reserved, try submission.completed());
+                },
+                else => {
+                    const expected: anyerror = switch (mode) {
+                        .intent_conflict => error.IntentConflict,
+                        .version_conflict => error.VersionConflict,
+                        else => error.RaftBatchWriteOutcomeUnknown,
+                    };
+                    try std.testing.expectError(expected, result);
+                    try std.testing.expect(submission.result == null);
+                },
+            }
+            try std.testing.expectEqual(@as(usize, 1), executor.calls);
+        }
+    }
 }
 
 test "unrecognized routing responses never authorize a second identified proposal" {

@@ -3736,7 +3736,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .validates_local_decision_route = true,
             .vtable = &.{
                 .batch = unsupportedTopLevelBatch,
-                .commit_identified_batch = commitIdentifiedBatch,
+                .order_identified = orderIdentified,
                 .concurrent_document_batches = concurrentDocumentBatches,
                 .foreground_document_batch = foregroundDocumentBatch,
                 .batch_group_local = batchGroupLocal,
@@ -16850,23 +16850,25 @@ pub const ProvisionedKernelOwnerSource = struct {
         receipt_only: bool,
     };
 
-    fn commitIdentifiedBatch(
+    fn orderIdentified(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
         tables: []const LocalRows.distributed_txn.TableCommitRequest,
-        sync: db_types.SyncLevel,
-        cancellation: db_types.CancellationToken,
-        identity: request_operation.ShardWriteIdentity,
-    ) !LocalRows.distributed_txn.CommitOutcome {
+        context: request_operation.RequestContext,
+        intent: db_types.mutation_admission.Intent,
+    ) !table_write_source.TableWriteSource.IdentifiedOutcome {
+        if (intent != .rows) return error.IdentifiedBatchUnsupported;
+        const identity = context.batch_identity orelse return error.InvalidRequestIdentity;
+        const cancellation = context.deadlineCancellation();
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
         try cancellation.check();
-        const batch = try LocalRows.identifyDocument(alloc, tables, sync, identity);
+        const batch = try LocalRows.identifyDocument(alloc, tables, .write, identity);
         const receipt = batch.receipt;
         _ = try self.applyLocalRows(alloc, identity.group, tables[0].table_name, batch.rows, null, .{ .cancellation = cancellation, .recovery = .join_write }, .{
             .value = .{ .key = receipt.key, .digest = receipt.digest },
             .receipt_only = identity.receipt_only,
         });
-        return .{ .committed = .{ .participant_count = 1 } };
+        return table_write_source.TableWriteSource.IdentifiedOutcome.committed();
     }
 
     fn batchGroupLocalWithDescriptorAndControls(

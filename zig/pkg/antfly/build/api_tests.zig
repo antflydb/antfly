@@ -1811,6 +1811,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = api_table_writes_docid_test_mod,
         .filters = &.{
             "api http client requires explicit not-proposed marker and tracks delivery phase",
+            "identified forwarding escapes a literal table",
+            "unrecognized routing responses never authorize a second identified proposal",
             "api http client preserves committed visibility outcomes for forwarded raft batches",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },

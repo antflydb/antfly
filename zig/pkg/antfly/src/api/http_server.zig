@@ -53963,7 +53963,7 @@ test "api http server routes table batches through the batch commit hook" {
                     .batch = batch,
                     .commit_transaction = commitTransaction,
                     .commit_batch = commitBatch,
-                    .commit_identified_batch = lookupReceipt,
+                    .order_identified = lookupReceipt,
                     .commit_batch_with_cancellation = commitBatchWithCancellation,
                 },
             };
@@ -53973,20 +53973,21 @@ test "api http server routes table batches through the batch commit hook" {
             ptr: *anyopaque,
             _: std.mem.Allocator,
             tables: []const distributed_txn.TableCommitRequest,
-            sync: db_mod.types.SyncLevel,
-            cancellation: db_mod.types.CancellationToken,
-            identity: api_operation.ShardWriteIdentity,
-        ) anyerror!distributed_txn.CommitOutcome {
+            context: api_operation.RequestContext,
+            intent: db_mod.types.mutation_admission.Intent,
+        ) anyerror!table_writes.TableWriteSource.IdentifiedOutcome {
+            const identity = context.batch_identity.?;
+            const cancellation = context.deadlineCancellation();
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try cancellation.check();
             try std.testing.expect(identity.receipt_only);
             try std.testing.expectEqual(@as(u64, 3), identity.group);
-            try std.testing.expectEqual(.write, sync);
+            try std.testing.expectEqual(.rows, intent);
             try std.testing.expectEqual(.ordinary, tables[0].source_producer);
             try std.testing.expectEqualStrings("doc:a", tables[0].writes[0].key);
             self.searches += 1;
             if (identity.id != 17) return error.IdentifiedReceiptAbsent;
-            return .{ .committed = .{ .participant_count = 1 } };
+            return table_writes.TableWriteSource.IdentifiedOutcome.committed();
         }
 
         fn batch(

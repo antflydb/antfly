@@ -2199,12 +2199,40 @@ pub const Identified = struct {
         };
     }
 
-    pub fn needsRows(self: Identified, history: mutation.History) bool {
-        return history == .absent and self.submission.intent == .rows;
+    pub fn checkScope(_: Identified, routing: anytype, fence: Fence, rows: Request) !void {
+        try checkRouteScope(fence, routing);
+        try checkRowKeys(routing, fence, rows);
+    }
+
+    /// A retained decision has no new effects. It still requires the mounted
+    /// route and the current applied prefix before returning *any* outcome.
+    pub fn intentAt(self: Identified, history: mutation.History) ?mutation.Intent {
+        return if (history == .absent) self.submission.intent else null;
+    }
+
+    pub fn prepareAtPrefix(
+        self: Identified,
+        a: std.mem.Allocator,
+        target: Target,
+        before: Proof,
+        probe: visibility.TimelineProbe,
+        now: admission.Admission,
+        last_index: u64,
+        clock: visibility.RowClock,
+        rows: Request,
+    ) !?[]u8 {
+        if (self.submission.result != null) return error.InvalidRequestIdentity;
+        switch (try proposeIdentified(a, target, before, probe, now, last_index, clock, rows, self.submission.id, self.receipt.digest, self.submission.intent)) {
+            .command => |bytes| return bytes,
+            .replay => |claim| {
+                self.submission.result = claim;
+                return null;
+            },
+        }
     }
 };
 
-pub const ClientProposal = union(enum) {
+const ClientProposal = union(enum) {
     replay: local.storage_db_types.mutation_admission.Claim,
     command: []u8,
 };
@@ -2212,7 +2240,7 @@ pub const ClientProposal = union(enum) {
 /// An absent receipt is useful only for the *very next* ordered slot.
 /// Recheck both the physical owner and the suffix under proposal ownership.
 /// No new version, intent or graph is evaluated for an existing result.
-pub fn proposeIdentified(
+fn proposeIdentified(
     a: std.mem.Allocator,
     target: Target,
     before: Proof,

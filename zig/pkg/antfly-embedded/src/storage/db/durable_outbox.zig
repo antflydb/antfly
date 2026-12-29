@@ -40,6 +40,18 @@ pub const replication_outbox_v2_prefix = "\x00\x00__metadata__:ha_outbox_v2:";
 
 pub const replication_outbox_id_len: usize = 16;
 
+pub const Id = [replication_outbox_id_len]u8;
+pub const Key = [replication_outbox_v2_prefix.len + 1 + replication_outbox_id_len]u8;
+
+pub fn keyFor(kind: Kind, id: Id) Key {
+    return replication_outbox_v2_prefix.* ++ [_]u8{@backingInt(kind)} ++ id;
+}
+
+pub fn idFor(key: []const u8, expected: Kind) !Id {
+    if (try durableReplicationOutboxKindFromKey(key) != expected) return error.InvalidHAOutbox;
+    return key[replication_outbox_v2_prefix.len + 1 ..][0..replication_outbox_id_len].*;
+}
+
 pub const replication_outbox_magic = "AHO1";
 
 pub const replication_outbox_header_len: usize = 16;
@@ -101,7 +113,6 @@ pub fn durableReplicationOutboxKeyAlloc(
     payload: []const u8,
 ) ![]u8 {
     if (from_lsn == 0) return error.InvalidHAOutbox;
-    var id: [replication_outbox_id_len]u8 = undefined;
     // Bind the identity to both the WAL fence and logical mutation. Schema
     // requests prepare before apply admission and may observe the same next
     // LSN; distinct payloads must still never overwrite each other's outbox.
@@ -114,12 +125,7 @@ pub fn durableReplicationOutboxKeyAlloc(
     hasher.update(payload);
     var digest: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
     hasher.final(&digest);
-    @memcpy(&id, digest[0..id.len]);
-    const key = try alloc.alloc(u8, replication_outbox_v2_prefix.len + 1 + id.len);
-    @memcpy(key[0..replication_outbox_v2_prefix.len], replication_outbox_v2_prefix);
-    key[replication_outbox_v2_prefix.len] = @backingInt(kind);
-    @memcpy(key[replication_outbox_v2_prefix.len + 1 ..], &id);
-    return key;
+    return alloc.dupe(u8, &keyFor(kind, digest[0..replication_outbox_id_len].*));
 }
 
 pub fn durableReplicationOutboxKindFromKey(key: []const u8) !Kind {

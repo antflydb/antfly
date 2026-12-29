@@ -3979,10 +3979,7 @@ fn batchRequiresTopologyArbitration(req: antfly.db.types.BatchRequest) bool {
         req.merge_replication != null or req.merge_page != null;
 }
 
-fn batchMutatesDocuments(req: antfly.db.types.BatchRequest) bool {
-    return req.graph_endpoint_cleanup or req.writes.len != 0 or req.deletes.len != 0 or req.transforms.len != 0 or
-        req.graph_writes.len != 0 or req.graph_deletes.len != 0 or req.transaction != null;
-}
+const batchMutatesDocuments = @import("batch_requirements.zig").mutatesDocuments;
 
 fn isCompletionCollection(req: antfly.db.types.BatchRequest) bool {
     const transaction = req.transaction orelse return false;
@@ -35507,8 +35504,11 @@ pub const DataServer = struct {
         var checked_return: ?u64 = null;
         if (raft.host.owned_wal_replica_provider) |wal| if (wal.hasNativeReturn(group)) {
             const admission_deadline = self.write_source.catalog.budget(null).nowNs() +| (deadline -| clock.nowNs());
-            var admission = try self.write_source.acquireProposalAdmission(alloc, table_name, fence, admission_deadline, cancellation, .ordinary);
+            var routing: antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = undefined;
+            var admission = try self.write_source.acquireProposalWithRouting(alloc, table_name, fence, admission_deadline, cancellation, .ordinary, &routing);
             defer admission.deinit();
+            defer routing.deinit(alloc);
+            try client.checkScope(&routing, fence, rows);
             while (!self.data_raft_mutex.tryLock()) {
                 try cancellation.check();
                 try fence.admission_cancellation.check();
@@ -36473,6 +36473,7 @@ pub const DataServer = struct {
     }
 
     pub const BatchRequirements = @import("batch_requirements.zig").BatchRequirements;
+    const PreparedRows = @import("batch_requirements.zig").PreparedRows;
 
     /// The request shapes a leader may prepare seeds for. Seeds that come only
     /// from enrichment field mappings need the table's mapping signal too
@@ -39234,23 +39235,20 @@ pub const DataServer = struct {
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
+        prepared: *PreparedRows,
         input: *antfly.db.types.BatchRequest,
         route: DataRaftBatchRoute,
         deadline_ns: u64,
         seeds: *SeedPreparationAttempt,
-    ) ![]u8 {
-        if (batchMutatesDocuments(input.*)) input.document_version_scheme = .revision_v1;
+    ) !void {
         const remaining_ns = deadline_ns -| self.dataRaftMonotonicNs();
         if (remaining_ns == 0) return error.LeaderUnavailable;
         seeds.started = true;
         seeds.preparing = true;
-        const bytes = try (try self.ensureKernelOwnerSource()).prepareEnrichments(alloc, group_id, table_name, input.*, platform_time.monotonicNs() +| remaining_ns, if (route.cancellation) |signal| signal.token() else route.visibility_cancellation);
-        errdefer alloc.free(bytes);
+        try prepared.freeze(alloc, try self.ensureKernelOwnerSource(), group_id, table_name, input, platform_time.monotonicNs() +| remaining_ns, if (route.cancellation) |signal| signal.token() else route.visibility_cancellation);
         seeds.preparing = false;
         try ensureDataRaftBatchRouteActive(route);
         if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;
-        input.prepared_enrichments_json = bytes;
-        return bytes;
     }
 
     fn proposeRaftBatchGroupAttempt(
@@ -39266,8 +39264,8 @@ pub const DataServer = struct {
         var route = requested_route;
         var req = incoming_req;
         const source_permit = req.replicationSourcePermit();
-        var prepared_json: ?[]u8 = null;
-        defer if (prepared_json) |bytes| alloc.free(bytes);
+        var prepared: PreparedRows = .{};
+        defer prepared.deinit(alloc);
         // Leader seed preparation (#1791) for explicit seeds, or for any
         // document write to a table whose enrichments map fields to seeds.
         // Decided once, on the preflighted leader.
@@ -39379,13 +39377,12 @@ pub const DataServer = struct {
         var resample_admission = false;
         var admission_backoff: u64 = std.time.ns_per_ms;
         const replay_target: AppliedTarget = proposal_attempt: while (true) {
-            if (route.write_identity != null) if (prepared_json) |old| {
+            if (route.write_identity != null and prepared.bytes != null) {
                 // An intervening append invalidates BOTH receipt absence and
                 // the prepared postimage of a conditional transform.
-                alloc.free(old);
-                prepared_json = null;
+                prepared.deinit(alloc);
                 req = incoming_req;
-            };
+            }
             if (resample_admission) {
                 resample_admission = false;
                 try ensureDataRaftBatchRouteActive(route);
@@ -39606,12 +39603,15 @@ pub const DataServer = struct {
                 // to apply. It would leave split projection without a row.
                 if (comptime linked_storage) {
                     if (seed_preparation == null) {
-                        if (proposal_fence != null and proposal_fence.?.statement_timeline != null and
-                            requirements.needsStatementPacket(req)) seeds.packet_required = true;
-                        seed_preparation = (route.write_identity == null or route.write_identity.?.submission.intent == .rows) and seeds.allowed and switch (requirements.seed_preparation) {
+                        const native = proposal_fence != null and proposal_fence.?.statement_timeline != null;
+                        const packet = requirements.packet(req, native);
+                        const needs_seed = req.commit_requires != .direct_enrichments and
+                            (route.write_identity == null or route.write_identity.?.submission.intent == .rows);
+                        seeds.packet_required = needs_seed and packet == .required;
+                        seed_preparation = needs_seed and seeds.allowed and switch (packet) {
                             .none => false,
-                            .explicit, .vote => true,
-                            .check_mappings => seeds.packet_required or seedMappingsSignal(self, group_id, table_name),
+                            .explicit, .required => true,
+                            .mapped => seedMappingsSignal(self, group_id, table_name),
                         };
                     }
                     if (seed_preparation.?)
@@ -39718,9 +39718,6 @@ pub const DataServer = struct {
                 // Raft proposal lock. Receiver-owned source/catalog fences are
                 // rechecked atomically at ordered apply on every replica.
                 if (req.commit_requires == .direct_enrichments and req.prepared_enrichments_json == null) {
-                    // Protocol 30 includes revision-v1 document semantics. Bind
-                    // that admitted scheme before sealing the retry digest.
-                    if (batchMutatesDocuments(req)) req.document_version_scheme = .revision_v1;
                     const activation = protocol_activation_entry.?;
                     if (activation.protocol_version.load(.acquire) < minimum_protocol_version and
                         protocol_preflight.activatable_version < minimum_protocol_version and
@@ -39735,13 +39732,12 @@ pub const DataServer = struct {
                         // Kernel preparation and inference use the platform
                         // clock, which need not share the Raft I/O clock epoch.
                         const native_deadline_ns = platform_time.monotonicNs() +| remaining_ns;
-                        prepared_json = (try self.ensureKernelOwnerSource()).prepareEnrichments(alloc, group_id, table_name, req, native_deadline_ns, if (route.cancellation) |signal| signal.token() else route.visibility_cancellation) catch |err| switch (err) {
+                        prepared.freeze(alloc, try self.ensureKernelOwnerSource(), group_id, table_name, &req, native_deadline_ns, if (route.cancellation) |signal| signal.token() else route.visibility_cancellation) catch |err| switch (err) {
                             // Producer validation can still be catching up.
                             // The forwarded caller can retry before proposal.
                             error.CommitRequirementUnavailable => return error.StorageReadTemporarilyUnavailable,
                             else => return err,
                         };
-                        req.prepared_enrichments_json = prepared_json;
                     } else return error.CommitRequirementUnavailable;
                     try ensureDataRaftBatchRouteActive(route);
                     if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;
@@ -39756,7 +39752,7 @@ pub const DataServer = struct {
                             activation.activation_mutex.unlock();
                             protocol_activation_lock_owned = false;
                         }
-                        prepared_json = try self.prepareStatementRows(alloc, group_id, table_name, &req, route, deadline_ns, seeds);
+                        try self.prepareStatementRows(alloc, group_id, table_name, &prepared, &req, route, deadline_ns, seeds);
                     }
                 };
                 if (route.write_identity == null and seeds.packet_required and req.prepared_enrichments_json == null)
@@ -39765,7 +39761,7 @@ pub const DataServer = struct {
                 // Raise the mandatory floor before append. If the first probe
                 // was for a lower version, keep the prepared bytes and retry
                 // capability negotiation without running inference again.
-                if (prepared_json != null and minimum_protocol_version < protocol.batch_seed_effects_protocol_version) {
+                if (prepared.bytes != null and minimum_protocol_version < protocol.batch_seed_effects_protocol_version) {
                     minimum_protocol_version = @max(minimum_protocol_version, try preparedSeedProtocol(req));
                     if (required_protocol_version < minimum_protocol_version and
                         activation_entry.protocol_version.load(.acquire) < minimum_protocol_version) continue;
@@ -39843,10 +39839,8 @@ pub const DataServer = struct {
                             &point,
                         );
                         projection = point;
-                        if (route.write_identity != null) {
-                            const commands = @import("statement_entry.zig");
-                            try commands.checkRouteScope(fence, &point);
-                            try commands.checkRowKeys(&point, fence, req);
+                        if (route.write_identity) |client| {
+                            try client.checkScope(&point, fence, req);
                             client_constraints = .{ .graph = point.has_dag };
                         }
                         if (req.group_source) |command|
@@ -40002,8 +39996,9 @@ pub const DataServer = struct {
                             // Physical admission and original ownership are
                             // required for every request. Only new rows need
                             // preflight against current source/index policy.
-                            if (write.probe.client_history == .absent) try client.submission.intent.validate(constraints);
-                            if (client.needsRows(write.probe.client_history)) {
+                            const intent = client.intentAt(write.probe.client_history);
+                            if (intent) |selected| try selected.validate(constraints);
+                            if (intent == .rows) {
                                 var admission_context = completion_context;
                                 if (route.cancellation) |signal| admission_context.cancellation = signal.token();
                                 const owners = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
@@ -40017,7 +40012,7 @@ pub const DataServer = struct {
                                     decision_budget.deadline_ns = decision_budget.nowNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
                                     decision_budget.cancellation = admission_context.cancellation;
                                     try antfly.public_api.table_catalog.validateRaftDecision(write_owner.catalog, table_name, fence, decision_budget);
-                                    prepared_json = try self.prepareStatementRows(alloc, group_id, table_name, &req, route, deadline_ns, seeds);
+                                    try self.prepareStatementRows(alloc, group_id, table_name, &prepared, &req, route, deadline_ns, seeds);
                                     minimum_protocol_version = @max(minimum_protocol_version, try preparedSeedProtocol(req));
                                     if (minimum_protocol_version > protocol.statement_version) return error.UnsupportedRaftBatchProtocolVersion;
                                 }
@@ -40254,14 +40249,7 @@ pub const DataServer = struct {
                                 .history_commit_ns = if (@import("history_clock_entry.zig").eligible(proposal_req)) std.math.cast(i64, proposal_time) orelse return error.InvalidBatchRequest else null,
                             };
                             const bytes = (if (route.write_identity) |client| identified: {
-                                const selection = commands.proposeIdentified(alloc, target, input.before, input.probe, current, status.last_index, row_clock, proposal_req, client.submission.id, client.receipt.digest, client.submission.intent) catch |err| break :identified err;
-                                switch (selection) {
-                                    .command => |command| break :identified command,
-                                    .replay => |result| {
-                                        client.submission.result = result;
-                                        return;
-                                    },
-                                }
+                                break :identified (client.prepareAtPrefix(alloc, target, input.before, input.probe, current, status.last_index, row_clock, proposal_req) catch |err| break :identified err) orelse return;
                             } else if (vote) |*pending|
                                 pending.take(target, current, status.last_index, proposal_req, input.digest)
                             else

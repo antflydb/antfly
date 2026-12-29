@@ -49,14 +49,20 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[The current regression cases](published-search-reads-evidence.md#main-runs-2127m85-and-2127m86)
+[Public replication and mutation checks](published-search-reads-evidence.md#main-runs-2127m87-through-2127m92)
+at e732fb63eb passed the four public scenarios on all four adapters,
+including both constraint changes on distributed groups. The newer
+unified submission path still requires a clean rerun with the split and
+handoff checks. The baseline does not qualify the subsequent refactor.
+
+[The preceding regression cases](published-search-reads-evidence.md#main-runs-2127m85-and-2127m86)
 require independently versioned vector receipts, one retry owner per
 transaction window and graph admission after a lost reply.
 [Merged main checks](published-search-reads-evidence.md#main-runs-2127m82-through-2127m84)
 cover generated sparse merges after cold restart on both engines,
 loss of a Raft receipt, external sibling retention, and a certified empty
 dense publication. Still require deterministic join/split replay, the
-median handoff, identified increments across graph activation, output-only
+median handoff, cross-range graph recovery, output-only
 edits, public lifecycle checks and final resource qualification. Only a
 pre-dispatch rejection or a confirmed abort permits a stateless graph retry.
 
@@ -85,6 +91,7 @@ target on the same build before release.
 
 Require the following on the complete main candidate.
 
+- [ ] Require one typed submission for rows and reservations, identical replay through local and forwarded requests, no new proposal after ambiguous delivery, identical conflicts and original terminal outcomes after handoff. Run all 16 public conformance checks plus both moved and retained source splits on Raft and QuePaxa. Verify incomplete external decisions block the split.
 - [ ] Use one transition driver per range. Fail public lifecycle, split and merge simulations on internal 500s even when a later request succeeds. Distinguish a busy applied prefix from an invalid ownership proof.
 - [ ] Complete scoped DROP and document TRUNCATE with a fresh physical owner. Reopen both quorums, preserve unrelated scopes, reject stale fences and replay a refused position with the same decision. Validate cycle rejection and successful reparenting after DAG activation and coordinator replacement.
 

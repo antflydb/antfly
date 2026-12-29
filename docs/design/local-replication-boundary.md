@@ -75,6 +75,25 @@ position without overwriting later edits. A different payload cannot
 reuse that identity. A synchronous write still owes any unfulfilled
 replication acknowledgement even if the primary can already read its row.
 
+A synchronous outbox entry (`AHO2`) records the minimum receiver progress,
+required count and eligible voter selection at admission. Recovery must
+use the same electorate and at least the original count and progress
+level. A receive acknowledgement cannot discharge an apply requirement.
+Changing the publisher or weakening its policy after a restart leaves
+the obligation pending. Existing `AHO1` entries remain readable and have
+no encoded minimum. The receipt identifies which effects ran. The outbox
+determines which acknowledgements are still owed.
+
+A synchronous publisher links its local client marker to the original
+batch and optional replay outbox keys atomically with the document. A
+single storage read checks the marker and both keys. A completed request
+therefore remains independently replayable when a later request cannot
+obtain acknowledgement. Pending records still require ordered recovery.
+Old markers without links use the conservative queue drain. The link
+stays private to the publishing owner. It changes neither the replicated
+effects nor the result returned by the owner API. A reader that only
+recognizes the original fixed-size marker rejects an extended value.
+
 Compiled owners receive a copy of the publisher and the pinned role gate
 alongside the physical owner configuration. Storage commits the mutation,
 its original receipt and required outgoing records together. A second

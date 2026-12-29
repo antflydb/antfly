@@ -14551,29 +14551,35 @@ pub const DB = struct {
         // drain. Replicated decisions retain their original apply authority.
         var access = if (opts.bypass_replication_write_gate) null else try self.local_execution.row_policy_gate.enterRawRead();
         defer if (access) |*lease| lease.release();
-        const history = try apply_receipts.clientHistory(self.alloc, self.core.store, client);
+        const observed = try apply_receipts.observeClient(self.core.store, client);
         if (access) |*lease| try lease.checkCurrent();
-        switch (types.mutation_admission.decide(client.digest, history, .{})) {
-            .ordinary => return false,
-            .conflict => return error.RequestConflict,
-            .replay => {},
-            .rejected => |reason| return reason.failure(),
-            else => return error.CommitDecisionUnknown,
-        }
+        const policy = types.mutation_admission;
+        const claim = (policy.recorded(policy.decide(client.digest, observed.history, .{})) catch |err| switch (err) {
+            error.RaftBatchWriteOutcomeUnknown => return error.CommitDecisionUnknown,
+            else => return err,
+        }) orelse return false;
+        if (claim != .ordinary_applied) return error.CommitDecisionUnknown;
         if (opts.ordered_apply_receipt == null and opts.replication_applied_lsn_marker == null) {
-            // The persisted obligation survives a restart even if the new
-            // role has a different policy. Absence of a publisher is not proof.
-            self.ensureDurableReplicationStartupBarrier() catch |err| return clientReceiptDurabilityError(err);
-            // A failed synchronous publish can leave a committed local row.
-            // Recover its durability obligation before reporting success.
-            if (self.local_execution.replication_async_batch_mirror) |mirror| {
-                if (replicationMirrorSyncEnabled(mirror)) {
+            // A later write's missing acknowledgement does not invalidate a
+            // completed receipt. Never skip recovery of a row-policy change.
+            if (observed.durability != .confirmed or self.local_execution.row_policy_replication_outbox_pending.load(.acquire))
+                self.ensureDurableReplicationStartupBarrier() catch |err| return clientReceiptDurabilityError(err);
+            if (observed.durability != .confirmed) {
+                const synchronous = if (self.local_execution.replication_async_batch_mirror) |mirror| replicationMirrorSyncEnabled(mirror) else false;
+                if (observed.durability == .pending and !synchronous) return error.HASyncCommitWouldBlock;
+                if (synchronous) {
                     self.flushDurableReplicationOutboxes() catch |err| return clientReceiptDurabilityError(err);
-                    // The recovery hint is conservative and can remain set
-                    // after the last page has been acknowledged.
-                    var read = try self.core.store.beginReadTxn();
-                    defer read.abort();
-                    if (try durable_outbox_store.hasPendingTxn(&read)) return error.CommitDecisionUnknown;
+                    if (observed.durability == .pending) {
+                        const after = try apply_receipts.observeClient(self.core.store, client);
+                        if (after.durability != .confirmed or !std.meta.eql(after.history, observed.history))
+                            return error.CommitDecisionUnknown;
+                    } else {
+                        // Older receipts cannot identify their outstanding
+                        // records. Require an empty durable queue as before.
+                        var read = try self.core.store.beginReadTxn();
+                        defer read.abort();
+                        if (try durable_outbox_store.hasPendingTxn(&read)) return error.CommitDecisionUnknown;
+                    }
                 }
             }
             // An append fence must allow the drain above to run on owners
@@ -220315,6 +220321,55 @@ test "storage.hot_standby client receipt blocks overtaking a missing append unti
     try db.batchIdentified(C.increment, next, .none);
     try t.expectEqual(@as(u64, 2), mirror.received);
     try C.expectCounter(&db, 3, false);
+}
+
+test "storage.hot_standby a later pending apply cannot revoke an acknowledged client receipt on reopen" {
+    const t = std.testing;
+    const C = ClientReceiptCounter;
+    var dir = try TestDirectory.init("receipt-independent-ack");
+    defer dir.cleanup();
+    const old = try C.receipt(61, C.increment);
+    const first = try C.receipt(62, C.increment);
+    const second = try C.receipt(63, C.increment);
+    var mirror = ClientReceiptPublisher{ .applied = 1 };
+    var version: u64 = 0;
+    {
+        var db = try DB.open(t.allocator, dir.path(), C.options);
+        defer db.close();
+        try db.batch(C.seed);
+        // Existing markers lack an outbox link and still need the full drain.
+        try db.batchIdentified(C.increment, old, .none);
+        db.local_execution.replication_async_batch_mirror = mirror.bind();
+        defer db.local_execution.replication_async_batch_mirror = null;
+        try db.batchIdentified(C.increment, first, .none);
+        try t.expectError(error.CommitDecisionUnknown, db.batchIdentified(C.increment, second, .none));
+        try C.expectCounter(&db, 4, false);
+        version = try documentVersionForTest(t.allocator, &db, "counter");
+        const attempts = mirror.recovered;
+        try db.applyDocumentBatch(C.increment, null, first, true, .none);
+        try t.expectEqual(attempts, mirror.recovered);
+        try t.expect((try apply_receipts.observeClient(db.core.store, first)).durability == .confirmed);
+        try t.expect((try apply_receipts.observeClient(db.core.store, second)).durability == .pending);
+    }
+    var db = try DB.open(t.allocator, dir.path(), C.options);
+    defer db.close();
+    try db.batchIdentified(C.increment, first, .none);
+    try t.expectError(error.RequestConflict, db.batchIdentified(C.changed, try C.receipt(62, C.changed), .none));
+    try t.expectError(error.HASyncCommitWouldBlock, db.batchIdentified(C.increment, old, .none));
+    try t.expectError(error.HASyncCommitWouldBlock, db.batchIdentified(C.increment, second, .none));
+    db.local_execution.replication_async_batch_mirror = mirror.bind();
+    defer db.local_execution.replication_async_batch_mirror = null;
+    try t.expectError(error.CommitDecisionUnknown, db.batchIdentified(C.increment, second, .none));
+    const attempts = mirror.recovered;
+    try db.batchIdentified(C.increment, first, .none);
+    try t.expectEqual(attempts, mirror.recovered);
+    mirror.applied = 2;
+    try db.batchIdentified(C.increment, second, .none);
+    try db.batchIdentified(C.increment, old, .none);
+    try t.expect((try apply_receipts.observeClient(db.core.store, second)).durability == .confirmed);
+    try t.expectEqual(@as(u64, 2), mirror.received);
+    try C.expectCounter(&db, 4, false);
+    try t.expectEqual(version, try documentVersionForTest(t.allocator, &db, "counter"));
 }
 
 test "storage.hot_standby client receipt fences lost acknowledgements and survives promotion" {

@@ -36,7 +36,7 @@ unset ANTFLY_TEST_DISABLE_DECISION_HANDOFF ANTFLY_TEST_LOSE_RETIREMENT_HINT \
     ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY ANTFLY_TEST_HOLD_COORDINATOR_SEAL \
     ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_CONTROL ANTFLY_TEST_PARK_ORDERED_ROWS ANTFLY_TEST_PARK_ORDERED_PROJECTION \
     ANTFLY_LOG_FLIGHT_RECORDER ANTFLY_SLOW_OPERATION_MS ANTFLY_READER_PERIOD_MS
-targets=(aggregation-plan-test completion-owner-admission-test antfly-metadata-storage-query-binding-test statement-admission-test antfly-placement-planner-test antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test lib-api-distributed-query-availability-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
+targets=(antfly-api-internal-batch-outcome-test aggregation-plan-test completion-owner-admission-test antfly-metadata-storage-query-binding-test statement-admission-test antfly-placement-planner-test antfly-statement-frontier-test antfly-statement-frontier-worker-test antfly-statement-admission-test antfly-api-ranked-cohort-test antfly-api-retained-snapshot-test lib-api-distributed-query-availability-test antfly-statement-apply-test quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test)
 if [[ "$stage" != component ]]; then
     targets+=(antfly)
 fi
@@ -348,6 +348,7 @@ prefix="$reports/install"
 flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dstatement-test-faults="$test_faults" -Dstrip=true -j1)
 "${build[@]}" antfly-raft-runtime-test "${flags[@]}" \
+    -Dtest-filter="returned statements require a local matching identity" \
     -Dtest-filter="managed raft progress driver publishes source failure" \
     -Dtest-filter="managed raft progress driver coalesces request wakes" \
     2>&1 | tee "$reports/component.log"
@@ -772,6 +773,11 @@ for required in \
     "aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners" \
     "joins physical windows before interval validation" \
     "cold coordinator rejects a partial batch and recovers one instant" \
+    "returned statements require a local matching identity, unused key and exact owner permit" \
+    "storage.hot_standby client marker binds both outbox identities and rejects damaged links" \
+    "storage.hot_standby a later pending apply cannot revoke an acknowledged client receipt on reopen" \
+    "mutation admission binds replay to the recorded digest and applied result" \
+    "identified forwarding escapes a literal table and requires one acknowledged claim independent of intent" \
     "QuePaxa scheduled followers share bounded executor capacity across shards" \
     "QuePaxa scheduled voters cannot occupy every worker behind a stalled shard" \
     "QuePaxa journaled CREATE enrolls timeline support before submission and reuses it after restart" \

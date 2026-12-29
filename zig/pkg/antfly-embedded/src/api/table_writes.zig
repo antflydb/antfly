@@ -129,7 +129,7 @@ pub const BoundTableWriteSource = struct {
                 .commit_transaction_with_cancellation = commitTransactionWithCancellation,
                 .commit_batch = commitBatch,
                 .commit_batch_with_cancellation = commitBatchWithCancellation,
-                .commit_identified_batch = commitIdentifiedBatch,
+                .order_identified = orderIdentified,
                 .commit_transaction_with_id = commitTransactionWithId,
                 .commit_transaction_with_id_with_cancellation = commitTransactionWithIdAndCancellation,
                 .acknowledge_transaction_commit = acknowledgeTransactionCommit,
@@ -737,25 +737,24 @@ pub const BoundTableWriteSource = struct {
         return try commitBatchWithCancellation(ptr, alloc, tables, sync_level, .none);
     }
 
-    fn commitIdentifiedBatch(
+    fn orderIdentified(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
         tables: []const distributed_txn.TableCommitRequest,
-        sync: db_mod.types.SyncLevel,
-        cancellation: db_mod.types.CancellationToken,
-        identity: @import("operation.zig").ShardWriteIdentity,
-    ) !distributed_txn.CommitOutcome {
+        context: @import("operation.zig").RequestContext,
+        intent: db_mod.types.mutation_admission.Intent,
+    ) !TableWriteSource.IdentifiedOutcome {
+        if (intent != .rows) return error.IdentifiedBatchUnsupported;
+        const identity = context.batch_identity orelse return error.InvalidRequestIdentity;
+        const cancellation = context.deadlineCancellation();
         const self: *BoundTableWriteSource = @ptrCast(@alignCast(ptr));
-        const identified = try identifyDocument(alloc, tables, sync, identity);
+        const identified = try identifyDocument(alloc, tables, .write, identity);
         if (!std.mem.eql(u8, self.table_name, tables[0].table_name) or
             identity.group != (self.owner_group_id orelse return error.IdentifiedBatchUnsupported)) return error.TopologyChanged;
         const db = try self.activeDb();
         if (comptime !@hasDecl(db_mod.DB, "applyDocumentBatch")) return error.IdentifiedBatchUnsupported;
-        db.applyDocumentBatch(identified.rows, null, identified.receipt, identity.receipt_only, cancellation) catch |err| switch (err) {
-            error.IntentConflict, error.VersionConflict => return .{ .conflict = boundConflict(tables[0], err) },
-            else => return err,
-        };
-        return .{ .committed = .{ .participant_count = 1 } };
+        try db.applyDocumentBatch(identified.rows, null, identified.receipt, identity.receipt_only, cancellation);
+        return TableWriteSource.IdentifiedOutcome.committed();
     }
 
     pub fn commitBatchWithCancellation(
@@ -1607,27 +1606,7 @@ pub fn boundFastBatchRequest(table: distributed_txn.TableCommitRequest, sync_lev
     };
 }
 
-pub fn boundConflict(table: distributed_txn.TableCommitRequest, err: anyerror) distributed_txn.CommitConflict {
-    if (table.predicates.len > 0) {
-        return .{
-            .table_name = table.table_name,
-            .key = table.predicates[0].key,
-            .message = "version conflict",
-            .phase = .prepare,
-        };
-    }
-    const message = switch (err) {
-        error.IntentConflict => "intent conflict",
-        else => "transaction conflict",
-    };
-    if (table.writes.len > 0) {
-        return .{ .table_name = table.table_name, .key = table.writes[0].key, .message = message, .phase = .prepare };
-    }
-    if (table.deletes.len > 0) {
-        return .{ .table_name = table.table_name, .key = table.deletes[0], .message = message, .phase = .prepare };
-    }
-    return .{ .table_name = table.table_name, .key = "", .message = message, .phase = .prepare };
-}
+pub const boundConflict = @import("distributed_txn_contract.zig").boundConflict;
 
 pub fn deleteArtifactEnrichmentFromDbByName(
     alloc: std.mem.Allocator,

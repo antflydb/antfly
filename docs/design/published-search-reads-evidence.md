@@ -7,6 +7,35 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m87 through 2127m92
+
+Use the bounded Zig build wrapper on one host with `-Dstrip=true -j1`.
+The public workload runs the server built at each recorded revision.
+Use `zig/e2e/antfly/test_replication_conformance.py` for the four shared
+cases and the identified batch and DAG regression cases in `test_graph.py`
+for both distributed adapters. Preserve the separate owner restart and
+promotion cases in `test_standalone_identified_batch.py` and
+`test_standby_identified_batch.py`.
+
+At 5f3bf89f85 and 4d7a386b84 storage learned to commit the client key
+with the ordered effects and expose its history at the applied cut.
+The public suite at 93ea44e1c2 and a81fe1dcf1 grew to include conflicting
+payloads, lost responses, promotion and competing retries. After merging
+upstream b0f31d975d, 81f5db8eea exposed a local producer classification
+failure and an early Raft graph recovery rejection. All four graph split
+cases timed out at split admission. A metadata-owned terminal decision
+could have a complete delivery roster and no native ordinal.
+
+At e732fb63eb the public workload passed 16 of 16 cases across standalone,
+promoted hot standby, Raft and QuePaxa. The lost-response subset ran again
+after a fixture disk guard. Both separate single-primary cases and four
+distributed DAG activation and removal cases passed. On storage with no
+public DAG installation support the suite checks the explicit rejection
+and continued idempotency. It does not claim a successful schema change
+on that adapter. The additional component run passed 306 statement checks,
+10 recovery checks, 27 API budget checks and the ABI checks. These results
+precede the unified admission changes and the split drain correction.
+
 ## Main runs 2127m85 and 2127m86
 
 At 547d2cd8aa a document at position 9 with a vector-only update at

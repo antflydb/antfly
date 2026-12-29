@@ -23,6 +23,7 @@ const internal_keys = @import("../internal_keys.zig");
 pub const OrderedApplyReceipt = @import("types.zig").OrderedApplyReceipt;
 
 const policy = @import("mutation_admission.zig");
+const outbox = @import("durable_outbox.zig");
 pub const ClientKey = [internal_keys.client_receipt_prefix.len + @sizeOf(policy.Digest)]u8;
 
 pub fn clientKey(client: policy.ClientReceipt) ClientKey {
@@ -37,40 +38,107 @@ pub fn clientHistory(alloc: Allocator, store: *docstore_mod.DocStore, client: po
         else => return err,
     };
     defer alloc.free(bytes);
-    return decodeClientMarker(bytes);
+    return (try decodeClientMarker(bytes)).history;
 }
 
 /// Read the marker through the same transaction that supplied the observed
 /// timeline. A second store lookup would race replacement and ordered apply.
 pub fn clientHistoryTxn(txn: anytype, key: policy.Digest) !policy.History {
+    return (try clientRecordTxn(txn, key)).history;
+}
+
+fn clientRecordTxn(txn: anytype, key: policy.Digest) !ClientRecord {
     const physical: ClientKey = internal_keys.client_receipt_prefix ++ key;
     const bytes = txn.get(&physical) catch |err| switch (err) {
-        error.NotFound => return .absent,
+        error.NotFound => return .{ .history = .absent },
         else => return err,
     };
     return decodeClientMarker(bytes);
 }
 
-fn decodeClientMarker(bytes: []const u8) !policy.History {
-    if (bytes.len != @sizeOf(policy.History.Bytes)) return error.CorruptOutcomeMarker;
-    const marker = try policy.History.decode(bytes[0..@sizeOf(policy.History.Bytes)].*);
-    return switch (marker) {
-        .committed, .rejected => marker,
-        .absent, .pending => error.CorruptOutcomeMarker,
+const history_len = @sizeOf(policy.History.Bytes);
+const OutboxId = outbox.Id;
+const Link = enum(u8) { batch = 1, batch_and_replay = 2 };
+const batch_end = history_len + 1 + @sizeOf(OutboxId);
+const replay_end = batch_end + @sizeOf(OutboxId);
+const checksum_len = @sizeOf(u32);
+const Checksum = @import("antfly_hash").Crc32;
+
+const ClientRecord = struct {
+    history: policy.History,
+    batch: ?OutboxId = null,
+    replay: ?OutboxId = null,
+};
+
+fn decodeClientMarker(bytes: []const u8) !ClientRecord {
+    if (bytes.len != history_len and bytes.len != batch_end + checksum_len and bytes.len != replay_end + checksum_len)
+        return error.CorruptOutcomeMarker;
+    const history = try policy.History.decode(bytes[0..history_len].*);
+    if (history != .committed and history != .rejected) return error.CorruptOutcomeMarker;
+    if (bytes.len == history_len) return .{ .history = history };
+    const end = bytes.len - checksum_len;
+    const expected: Link = if (end == replay_end) .batch_and_replay else .batch;
+    if (history != .committed or bytes[history_len] != @backingInt(expected) or
+        std.mem.readInt(u32, bytes[end..][0..checksum_len], .little) != Checksum.hash(bytes[0..end]))
+        return error.CorruptOutcomeMarker;
+    return .{
+        .history = history,
+        .batch = bytes[history_len + 1 .. batch_end].*,
+        .replay = if (end == replay_end) bytes[batch_end..replay_end].* else null,
     };
+}
+
+pub const ClientObservation = struct {
+    history: policy.History,
+    durability: enum { unlinked, pending, confirmed } = .unlinked,
+};
+
+fn pendingOutbox(txn: anytype, kind: outbox.Kind, id: OutboxId) !bool {
+    _ = txn.get(&outbox.keyFor(kind, id)) catch |err| switch (err) {
+        error.NotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+/// Only the original publisher stores these links. Both outbox keys are
+/// installed with the marker and retired after their own remote gate.
+/// Observe all three at one cut, including after a crash during retirement.
+pub fn observeClient(store: *docstore_mod.DocStore, client: policy.ClientReceipt) !ClientObservation {
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    const record = try clientRecordTxn(&txn, client.key);
+    const batch = record.batch orelse return .{ .history = record.history };
+    const pending = try pendingOutbox(&txn, .batch, batch) or
+        (record.replay != null and try pendingOutbox(&txn, .replay, record.replay.?));
+    return .{ .history = record.history, .durability = if (pending) .pending else .confirmed };
 }
 
 pub const ClientMarker = struct {
     key: ClientKey = undefined,
-    value: policy.History.Bytes = undefined,
+    value: [replay_end + checksum_len]u8 = undefined,
 
     pub fn bind(self: *ClientMarker, client: policy.ClientReceipt, rejection: ?policy.Rejection) docstore_mod.KVPair {
         const result: policy.History = if (rejection) |reason|
             .{ .rejected = .{ .fingerprint = client.digest, .reason = reason } }
         else
             .{ .committed = client.digest };
-        self.* = .{ .key = clientKey(client), .value = result.encode() };
-        return .{ .key = &self.key, .value = &self.value };
+        self.key = clientKey(client);
+        self.value[0..history_len].* = result.encode();
+        return .{ .key = &self.key, .value = self.value[0..history_len] };
+    }
+
+    pub fn bindCommit(self: *ClientMarker, client: policy.ClientReceipt, batch_key: ?[]const u8, replay_key: ?[]const u8) !docstore_mod.KVPair {
+        const plain = self.bind(client, null);
+        const batch = batch_key orelse return plain;
+        self.value[history_len] = @backingInt(if (replay_key == null) Link.batch else Link.batch_and_replay);
+        self.value[history_len + 1 .. batch_end].* = try outbox.idFor(batch, .batch);
+        const end: usize = if (replay_key) |replay| blk: {
+            self.value[batch_end..replay_end].* = try outbox.idFor(replay, .replay);
+            break :blk replay_end;
+        } else batch_end;
+        std.mem.writeInt(u32, self.value[end..][0..checksum_len], Checksum.hash(self.value[0..end]), .little);
+        return .{ .key = &self.key, .value = self.value[0 .. end + checksum_len] };
     }
 };
 
@@ -296,6 +364,26 @@ pub fn readReplicationAppliedSequenceTxn(txn: anytype) !u64 {
     };
     if (raw.len != replication_applied_lsn_value_len) return error.CorruptReplicationAppliedSequence;
     return std.mem.readInt(u64, raw[0..replication_applied_lsn_value_len], .little);
+}
+
+test "storage.hot_standby client marker binds both outbox identities and rejects damaged links" {
+    const t = std.testing;
+    const client = try policy.ClientReceipt.init("docs", 3, 7, @splat(4));
+    var marker: ClientMarker = .{};
+    const plain = marker.bind(client, null);
+    try t.expectEqual(history_len, plain.value.len);
+    try t.expect((try decodeClientMarker(plain.value)).batch == null);
+    const batch = try outbox.durableReplicationOutboxKeyAlloc(t.allocator, .batch, 8, 1, "batch");
+    defer t.allocator.free(batch);
+    const replay = try outbox.durableReplicationOutboxKeyAlloc(t.allocator, .replay, 8, 1, "replay");
+    defer t.allocator.free(replay);
+    const linked = try marker.bindCommit(client, batch, replay);
+    const decoded = try decodeClientMarker(linked.value);
+    try t.expectEqualSlices(u8, batch, &outbox.keyFor(.batch, decoded.batch.?));
+    try t.expectEqualSlices(u8, replay, &outbox.keyFor(.replay, decoded.replay.?));
+    try t.expectError(error.CorruptOutcomeMarker, decodeClientMarker(linked.value[0 .. linked.value.len - 1]));
+    marker.value[batch_end] ^= 1;
+    try t.expectError(error.CorruptOutcomeMarker, decodeClientMarker(linked.value));
 }
 
 test "storage.hot_standby apply receipts preserve independent Raft and HA encodings" {

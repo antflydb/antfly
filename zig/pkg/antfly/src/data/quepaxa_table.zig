@@ -2918,8 +2918,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // Keep the original identity above. Admission must see the
             // actual packet whose postimages will enter the log.
             var ordered: ?types.BatchRequest = null;
-            var frozen_vote: ?[]u8 = null;
-            defer if (frozen_vote) |packet| alloc.free(packet);
+            var prepared: @import("batch_requirements.zig").PreparedRows = .{};
+            defer prepared.deinit(alloc);
             const bytes = switch (action) {
                 .source => unreachable,
                 .mutation => |write| blk: {
@@ -2929,46 +2929,37 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     // Freeze outside admission. chooseAtPrefix invalidates this
                     // proposal if another operation changed the applied prefix.
                     var request = write.rows;
-                    const prepare = request.transaction != null and request.transaction.? == .prepare;
-                    const prepare_rows = if (client) |key| key.needsRows(probe.client_history) else true;
-                    if (prepare_rows and (request.transaction == null or prepare) and request.prepared_enrichments_json == null and request.relational_topology == null) {
+                    const intent = if (client) |key| key.intentAt(probe.client_history) else types.mutation_admission.Intent.rows;
+                    const prepare_rows = intent == .rows;
+                    if (prepare_rows) {
                         const requirements = try runtime.DataServer.sharedBatchRequirements(alloc, request);
-                        const freeze = request.commit_requires == .direct_enrichments or switch (requirements.seed_preparation) {
+                        const freeze = switch (requirements.packet(request, true)) {
                             .none => false,
-                            .vote => if (!prepare) return error.InvalidTimelineVote else true,
-                            .explicit => if (prepare) return error.InvalidTimelineVote else true,
-                            .check_mappings => requirements.needsStatementPacket(request) or try read.owner.hasSeedMappings(group, read.table),
+                            .required, .explicit => true,
+                            .mapped => try read.owner.hasSeedMappings(group, read.table),
                         };
                         if (freeze) {
-                            try read.cancellation.check();
-                            request.document_version_scheme = .revision_v1;
-                            frozen_vote = read.owner.prepareEnrichments(alloc, group, read.table, request, read.deadline_ns, read.cancellation) catch |err| switch (err) {
+                            prepared.freeze(alloc, read.owner, group, read.table, &request, read.deadline_ns, read.cancellation) catch |err| switch (err) {
                                 error.CommitRequirementUnavailable => return error.StorageReadTemporarilyUnavailable,
                                 else => return err,
                             };
-                            request.prepared_enrichments_json = frozen_vote;
                             if (try runtime.DataServer.preparedSeedProtocol(request) > active) return error.UnsupportedRaftBatchProtocolVersion;
-                            try read.cancellation.check();
                         }
                     }
                     const admitted = if (prepare_rows) try runtime.DataServer.raftBatchRequestForActiveProtocol(request, active, write.clock.physical) else request;
                     ordered = admitted;
                     if (client) |key| {
-                        // The same applied-prefix probe as Raft decides replay
-                        // and creates the exact statement command. Mount
-                        // admission still checks owner, scope and constraint
-                        // authority before conditional quorum submission.
-                        const selection = commands.proposeIdentified(alloc, target, expected.proof, probe, now, prefix.cut.index, write.clock, admitted, key.submission.id, key.receipt.digest, key.submission.intent) catch |err|
+                        // Check current ownership before interpreting any recorded
+                        // outcome, including conflicts and terminal rejections.
+                        // A new command takes this gate at conditional submission.
+                        var gate = if (intent == null)
+                            try self.admitStatement(alloc, read, &write.rows, target, .committed_receipt)
+                        else
+                            null;
+                        defer if (gate) |*held| held.deinit();
+                        const command = key.prepareAtPrefix(alloc, target, expected.proof, probe, now, prefix.cut.index, write.clock, admitted) catch |err|
                             return @import("statement_recovery.zig").beforeMountedProposal(err);
-                        switch (selection) {
-                            .command => |command| break :blk command,
-                            .replay => |prior| {
-                                var gate = try self.admitStatement(alloc, read, &write.rows, target, .committed_receipt);
-                                defer gate.deinit();
-                                key.submission.result = prior;
-                                return prefix.cut.index;
-                            },
-                        }
+                        break :blk command orelse return prefix.cut.index;
                     }
                     break :blk commands.proposeMutation(alloc, target, expected.proof, probe, now, prefix.cut.index, write.clock, admitted, current.observed.participant, write.decision) catch |err|
                         return @import("statement_recovery.zig").beforeMountedProposal(err);
@@ -2983,12 +2974,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (bytes.len > commands.max_bytes) return error.InvalidReplicatedBatch;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            const id: StatementProposal = if (client) |key| switch (key.submission.intent) {
-                .rows => .{ .identified = key.submission.id },
-                .reserve_graph => .{ .graph_reservation = key.submission.id },
-            } else .{ .fresh = random.int(u128) | 1 };
+            const id: StatementProposal = if (client) |key| .{ .identified = key.submission } else .{ .fresh = random.int(u128) | 1 };
             const index = self.chooseStatement(alloc, read, if (ordered) |*rows| rows else null, target, quorum, prefix, id, bytes, random) catch |err| switch (err) {
-                error.MountedVoteRejected => return if (frozen_vote != null) error.StaleMountedVote else error.VersionConflict,
+                error.MountedVoteRejected => return if (prepared.bytes != null) error.StaleMountedVote else error.VersionConflict,
                 else => return err,
             };
             if (client) |key| key.submission.result = key.submission.intent.applied();
@@ -2999,8 +2987,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             try self.peer.validateProposalSize(bytes.len);
             const index = chosen: {
                 var gate = self.admitStatement(alloc, read, mutation, target, switch (proposal) {
-                    .graph_reservation => .graph_reservation,
-                    .identified => .identified_proposal,
+                    .identified => |key| .{ .client = key.intent },
                     else => .proposal,
                 }) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
                 defer gate.deinit();
@@ -3008,7 +2995,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 var dispatched = false;
                 const result = switch (proposal) {
                     inline else => |id, kind| quorum.runTracked(StatementProposal.phase(kind), if (kind == .slot) Peer.chooseSlotBoundAtPrefixUntil else Peer.chooseAtPrefixUntil, .{
-                        self.peer, prefix, id, bytes, random, self.max_rounds, quorum.clock.deadline_ns,
+                        self.peer, prefix, if (kind == .identified) id.id else id, bytes, random, self.max_rounds, quorum.clock.deadline_ns,
                     }, &dispatched),
                 };
                 break :chosen result catch |err| switch (err) {
@@ -3016,7 +3003,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     else => {
                         // An ordinary request or a different reservation won
                         // this identity. Resolve it at a fresh applied prefix.
-                        if (err == error.RequestConflict and (proposal == .graph_reservation or proposal == .identified)) return error.PrefixChanged;
+                        if (err == error.RequestConflict and proposal == .identified) return error.PrefixChanged;
                         if (!dispatched) return err;
                         // The caller must be able to find the attempted slot
                         // even if delivery or the response was interrupted.
@@ -3047,7 +3034,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
             const outcome = (switch (proposal) {
                 .slot => |id| self.peer.slotBoundCommandResult(index, id, bytes, self.sink),
-                .fresh, .identified, .graph_reservation => |id| self.peer.commandResult(index, id, bytes, self.sink),
+                .fresh => |id| self.peer.commandResult(index, id, bytes, self.sink),
+                .identified => |key| self.peer.commandResult(index, key.id, bytes, self.sink),
             }) catch return error.RaftBatchWriteOutcomeUnknown;
             _ = outcome.requireSuccess() catch |err| {
                 if (err == error.VersionConflict) {
@@ -3058,7 +3046,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return index;
         }
 
-        fn admitStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, purpose: enum { proposal, identified_proposal, committed_receipt, graph_reservation }) !writes.ProvisionedTableWriteSource.RoutedWriteAdmission {
+        fn admitStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, purpose: union(enum) { proposal, client: types.mutation_admission.Intent, committed_receipt }) !writes.ProvisionedTableWriteSource.RoutedWriteAdmission {
             // The local baseline can precede metadata publication. Require
             // the currently published route even on the first mutation.
             const source = &self.apply.write_source;
@@ -3093,11 +3081,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const ordered_control = read.control != null or predecessor != null or rows.group_source != null;
                 // Replays and reservations check the original keys without
                 // authorizing a new row mutation against today's DAG.
-                if (purpose == .graph_reservation or purpose == .identified_proposal) {
-                    const intent: types.mutation_admission.Intent = if (purpose == .graph_reservation) .reserve_graph else .rows;
-                    try intent.validate(.{ .graph = routing.has_dag });
-                }
-                const proposal = purpose == .proposal or purpose == .identified_proposal;
+                if (purpose == .client) try purpose.client.validate(.{ .graph = routing.has_dag });
+                const reserve = purpose == .client and purpose.client == .reserve_graph;
+                const proposal = purpose != .committed_receipt and !reserve;
                 _ = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or !proposal);
                 if (predecessor) |private| {
                     if (private.* != .rewrite or !proposal) return error.InvalidOnlineMergeCommand;
@@ -3121,7 +3107,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // replacement since observation requires a fresh proposal
                 // cut before ordering any of the old projection bytes.
                 const frozen_rows = rows.transaction == null and rows.prepared_enrichments_json != null;
-                if (ordered_control or frozen_rows or purpose == .graph_reservation) {
+                if (ordered_control or frozen_rows or reserve) {
                     const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     var state = try projection.observeBatchAdmission(alloc, read.fence.route.group_id);
                     defer state.deinit(alloc);
@@ -3138,7 +3124,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         .cancellation = read.cancellation,
                     });
                 }
-                if (purpose == .graph_reservation or read.control != null or frozen_rows or read.work != null or (rows.transaction != null and rows.transaction.? == .prepare)) {
+                if (reserve or read.control != null or frozen_rows or read.work != null or (rows.transaction != null and rows.transaction.? == .prepare)) {
                     try requireCurrentProjection(target.fence.catalog_revision, target.descriptor.indexes_json, routing.snapshot.value.catalog_revision, checked.descriptor.indexes_json);
                 } else if (gate.decision_group != null and !std.mem.eql(u8, checked.descriptor.indexes_json, target.descriptor.indexes_json))
                     return error.StorageReadTemporarilyUnavailable;
@@ -4728,8 +4714,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .predecessor = private_control,
             } }, quorum, required_protocol);
 
-            var prepared_json: ?[]u8 = null;
-            defer if (prepared_json) |bytes| a.free(bytes);
+            var prepared: @import("batch_requirements.zig").PreparedRows = .{};
+            defer prepared.deinit(a);
             // A seed vote needs the same ordered read barrier and frozen
             // effects as a direct vote. Resolution has only resolved rows.
             if ((identity == null or identity.?.intent() == .rows) and (req.commit_requires == .direct_enrichments or requirements.seed_preparation == .vote)) {
@@ -4759,11 +4745,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             }
                         }
                         const remaining = deadline -| source.catalog.budget(null).nowNs();
-                        req.document_version_scheme = .revision_v1;
                         // Prepare outside the write queue. The ordered apply
                         // checks the captured source and producer catalog.
-                        prepared_json = try owner.prepareEnrichments(a, group, table, req, @import("antfly_platform").time.monotonicNs() +| remaining, cancellation);
-                        req.prepared_enrichments_json = prepared_json;
+                        try prepared.freeze(a, owner, group, table, &req, @import("antfly_platform").time.monotonicNs() +| remaining, cancellation);
                         // The pinned producer plan can introduce seed effects.
                         // Negotiate the actual packet before queuing the write.
                         required_protocol = @max(required_protocol, try runtime.DataServer.preparedSeedProtocol(req));
@@ -6996,11 +6980,10 @@ fn unknownWriteOutcome(group: u64, slot: u64, phase: UnknownWritePhase, err: any
 const StatementProposal = union(enum) {
     slot: u64,
     fresh: u128,
-    identified: u128,
-    graph_reservation: u128,
+    identified: *const types.mutation_admission.Submission,
 
     fn phase(comptime kind: std.meta.Tag(StatementProposal)) ConsensusWait.Phase {
-        return if (kind == .identified or kind == .graph_reservation) .row else .single_attempt_row;
+        return if (kind == .identified) .row else .single_attempt_row;
     }
 };
 

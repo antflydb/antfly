@@ -241,3 +241,25 @@ pub const CommitOutcome = union(enum) {
     committed: ExecuteResult,
     conflict: CommitConflict,
 };
+
+pub fn boundConflict(table: TableCommitRequest, err: anyerror) CommitConflict {
+    if (table.predicates.len > 0) {
+        return .{
+            .table_name = table.table_name,
+            .key = table.predicates[0].key,
+            .message = "version conflict",
+            .phase = .prepare,
+        };
+    }
+    const message = switch (err) {
+        error.IntentConflict => "intent conflict",
+        else => "transaction conflict",
+    };
+    if (table.writes.len > 0) {
+        return .{ .table_name = table.table_name, .key = table.writes[0].key, .message = message, .phase = .prepare };
+    }
+    if (table.deletes.len > 0) {
+        return .{ .table_name = table.table_name, .key = table.deletes[0], .message = message, .phase = .prepare };
+    }
+    return .{ .table_name = table.table_name, .key = "", .message = message, .phase = .prepare };
+}

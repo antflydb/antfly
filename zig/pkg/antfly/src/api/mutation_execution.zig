@@ -55,7 +55,7 @@ pub fn execute(
             try binding.requireRequestAccess(context.native_service, context.sql_relation_owner);
             try context.ensureActive();
         }
-        return try writer.commitIdentifiedBatch(a, tables, sync, context.deadlineCancellation(), identity);
+        return try (try writer.orderIdentified(a, tables, context, .rows)).rows();
     };
 
     // Windowed keys belong to an exact shard history. They cannot be
@@ -87,17 +87,13 @@ pub fn execute(
         .transaction => writer.commitTransactionWithContext(a, tables, sync, context),
         .multi_batch => blk: {
             if (key != null and !windowed) {
-                const applied = writer.orderIdentified(a, tables, context, .rows) catch |err| switch (err) {
-                    error.IntentConflict, error.VersionConflict => return .{ .conflict = local.api_local_table_writes.boundConflict(tables[0], err) },
-                    else => return err,
-                };
-                if (applied) |result| switch (result.claim) {
-                    .ordinary_applied => return .{ .committed = .{ .participant_count = 1 } },
+                switch (try writer.orderIdentified(a, tables, context, .rows)) {
+                    .complete => |result| return result,
                     // A reservation can outlive its constraint. Resolve only
                     // its original identity, never a new attempt at the rows.
-                    .graph_reserved => return try coordinator.recoverIdentifiedMutation(server, a, user, context, tables, sync, key.?, .applied_reservation) orelse
+                    .reserved => return try coordinator.recoverIdentifiedMutation(server, a, user, context, tables, sync, key.?, .applied_reservation) orelse
                         error.CommitDecisionUnknown,
-                };
+                }
             }
             break :blk writer.commitBatchWithContext(a, tables, sync, context);
         },

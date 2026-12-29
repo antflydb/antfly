@@ -35,7 +35,6 @@ const table_create_contract = @import("table_create_contract.zig");
 const backup_contract = @import("backup_contract.zig");
 const distributed_txn = @import("distributed_txn_contract.zig");
 const operation = @import("operation.zig");
-const ShardWriteIdentity = operation.ShardWriteIdentity;
 const table_drop_contract = @import("table_drop_contract.zig");
 const metadata_api = @import("../metadata/catalog_mutation_stamp.zig");
 const runtime_status = @import("runtime_status.zig");
@@ -737,15 +736,7 @@ pub const TableWriteSource = struct {
             []const distributed_txn.TableCommitRequest,
             operation.RequestContext,
             db_mod.types.mutation_admission.Intent,
-        ) anyerror!?db_mod.types.mutation_admission.Applied = null,
-        commit_identified_batch: ?*const fn (
-            ptr: *anyopaque,
-            alloc: std.mem.Allocator,
-            tables: []const distributed_txn.TableCommitRequest,
-            sync_level: db_mod.types.SyncLevel,
-            cancellation: db_mod.types.CancellationToken,
-            identity: ShardWriteIdentity,
-        ) anyerror!distributed_txn.CommitOutcome = null,
+        ) anyerror!IdentifiedOutcome = null,
         commit_batch_with_context: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -1182,19 +1173,35 @@ pub const TableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         context: operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
+        if (context.batch_identity != null) {
+            if (sync_level != .write) return error.IdentifiedBatchUnsupported;
+            return try (try self.orderIdentified(alloc, tables, context, .rows)).rows();
+        }
         if (self.vtable.commit_batch_with_context) |callback| {
             const producer = try self.transactionProducer(tables);
-            if (context.batch_identity != null and producer != .ordinary and producer != .unlabelled)
-                return error.IdentifiedBatchUnsupported;
             const outcome = try BoundaryAbi.call("commit_batch_with_context", self.boundary_dispatch, callback, .{ self.ptr, alloc, tables, sync_level, context });
-            if (context.batch_identity != null and outcome == null) return error.IdentifiedBatchUnsupported;
             return producerOutcome(producer, outcome);
         }
-        const cancellation = context.deadlineCancellation();
-        if (context.batch_identity) |identity|
-            return try self.commitIdentifiedBatch(alloc, tables, sync_level, cancellation, identity);
-        return self.commitBatchWithCancellation(alloc, tables, sync_level, cancellation);
+        return self.commitBatchWithCancellation(alloc, tables, sync_level, context.deadlineCancellation());
     }
+
+    /// The applied result is authoritative even if the schema has changed
+    /// since the first attempt. Only the registry can resolve a reservation.
+    pub const IdentifiedOutcome = union(enum) {
+        complete: distributed_txn.CommitOutcome,
+        reserved: u64,
+
+        pub fn rows(self: @This()) !distributed_txn.CommitOutcome {
+            return switch (self) {
+                .complete => |outcome| outcome,
+                .reserved => error.TopologyChanged,
+            };
+        }
+
+        pub fn committed() @This() {
+            return .{ .complete = .{ .committed = .{ .participant_count = 1 } } };
+        }
+    };
 
     pub fn orderIdentified(
         self: TableWriteSource,
@@ -1202,30 +1209,19 @@ pub const TableWriteSource = struct {
         tables: []const distributed_txn.TableCommitRequest,
         context: operation.RequestContext,
         intent: db_mod.types.mutation_admission.Intent,
-    ) !?db_mod.types.mutation_admission.Applied {
-        const callback = self.vtable.order_identified orelse return null;
+    ) !IdentifiedOutcome {
         try context.ensureActive();
         const identity = context.batch_identity orelse return error.InvalidRequestIdentity;
-        if (identity.windowed_incarnation != null or identity.receipt_only or identity.id == 0) return error.IdentifiedBatchUnsupported;
+        if (identity.id == 0 or tables.len != 1 or
+            (intent != .rows and (identity.windowed_incarnation != null or identity.receipt_only)))
+            return error.IdentifiedBatchUnsupported;
+        const callback = self.vtable.order_identified orelse return error.IdentifiedBatchUnsupported;
         const producer = try self.transactionProducer(tables);
         if (producer != .ordinary and producer != .unlabelled) return error.IdentifiedBatchUnsupported;
-        return BoundaryAbi.call("order_identified", self.boundary_dispatch, callback, .{ self.ptr, alloc, tables, context, intent });
-    }
-
-    pub fn commitIdentifiedBatch(
-        self: TableWriteSource,
-        alloc: std.mem.Allocator,
-        tables: []const distributed_txn.TableCommitRequest,
-        sync_level: db_mod.types.SyncLevel,
-        cancellation: db_mod.types.CancellationToken,
-        identity: ShardWriteIdentity,
-    ) !distributed_txn.CommitOutcome {
-        const producer = try self.transactionProducer(tables);
-        if (producer != .ordinary and producer != .unlabelled) return error.IdentifiedBatchUnsupported;
-        const fn_ptr = self.vtable.commit_identified_batch orelse return error.IdentifiedBatchUnsupported;
-        return BoundaryAbi.call("commit_identified_batch", self.boundary_dispatch, fn_ptr, .{
-            self.ptr, alloc, tables, sync_level, cancellation, identity,
-        });
+        return BoundaryAbi.call("order_identified", self.boundary_dispatch, callback, .{ self.ptr, alloc, tables, context, intent }) catch |err| switch (err) {
+            error.IntentConflict, error.VersionConflict => .{ .complete = .{ .conflict = distributed_txn.boundConflict(tables[0], err) } },
+            else => err,
+        };
     }
 
     pub fn commitTransactionWithId(

@@ -114,6 +114,35 @@ QuePaxa proves a configuration and quorum prefix. A change of leader cannot
 authorize a new command using a stale proof of absence. Windowed keys stay
 bound to their issuing history. They cannot silently become registry keys.
 
+### One submission and one result
+
+A coordinated constraint and a row mutation may race for the same client
+key. The planner sends one intent through the routed batch interface.
+The owner answers with the actual claim from the ordered prefix. A request
+for a reservation can recover a completed increment. A request for rows can
+recover a reservation after a DAG disappears. Only a row claim proves row
+success. A reservation requires the original registry decision. An absent
+response, an unrecognized claim or an ambiguous outcome cannot authorize
+another submission. Authenticated peers forward the original identity and
+intent on the identified batch route and propagate the confirmed claim.
+Windowed identities keep their explicit shard scope.
+
+Both protocols bind the original row bytes before preparation, look up
+durable history at the applied predecessor and validate new work under
+their submission fence. The statement encoder uses that cut to replay a
+claim or build one ordered command. Only new row effects require freezing
+the transforms. A returning Raft group also consults the verified owner
+of the prior prefix for the same logical key. The handoff permit and
+incarnation fence still apply to the first new proposal. Return history
+cannot authorize a different command or a new durable identity.
+
+A historical graph replay can use an old physical owner only for the
+exact applied receipt. An incomplete proof must not authorize serving
+traffic. A split can drain a metadata-owned transaction without a native
+ordinal only after the exact participant roster has acknowledged the
+durable terminal decision. A historical reset must still reject state
+that would orphan a retained decision.
+
 ## Replication conformance
 
 The [shared workload](../../zig/e2e/antfly/test_replication_conformance.py)

@@ -2114,7 +2114,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 if (first) {
                     try mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, ordinary_id);
                     try std.testing.expectError(error.TopologyChanged, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
-                    try std.testing.expectEqual(.graph_reserved, try submit(alloc, client, address, fence, table.name, reserved_batch, reserved_id, .rows));
+                    try std.testing.expectError(error.TopologyChanged, submit(alloc, client, address, fence, table.name, reserved_batch, reserved_id, .rows));
                 }
                 try std.testing.expectEqual(.ordinary_applied, try submit(alloc, client, address, fence, table.name, ordinary, ordinary_id, .reserve_graph));
                 try std.testing.expectEqual(after_ordinary, replica_log.committed);
@@ -2122,6 +2122,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 table.routing_has_dag = false;
                 const after_claim = after_ordinary + if (first) @as(u64, 1) else 0;
                 try std.testing.expectEqual(after_claim, replica_log.committed);
+                try std.testing.expectEqual(.graph_reserved, try submit(alloc, client, address, fence, table.name, reserved_batch, reserved_id, .rows));
                 try std.testing.expectEqual(.graph_reserved, try submit(alloc, client, address, fence, table.name, reserved_batch, reserved_id, .reserve_graph));
                 try std.testing.expectError(error.TopologyChanged, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
                 try std.testing.expectError(error.RequestConflict, submit(alloc, client, address, fence, table.name, ordinary, reserved_id, .reserve_graph));
@@ -5931,20 +5932,30 @@ const QuePaxaWorkHandoff = struct {
         }
     };
 
-    fn checkMountedCompletion(io: std.Io, voter: *Voter, reads: [2]mounted.TableHost.StatementRead) !void {
+    fn identifiedAction(read: *mounted.TableHost.StatementRead, rows: app.db.types.BatchRequest, submission: *app.db.types.mutation_admission.Submission) !mounted.TableHost.StatementAction {
+        const key = try @import("data/statement_entry.zig").Identified.bind(a, read.fence.route.group_id, read.table, rows, submission);
+        read.evidence = .{ .client = key.receipt.key };
+        return .{ .mutation = .{
+            .rows = rows,
+            .clock = .{ .lineage = read.fence.statement_timeline.?.lineage, .physical = 1234 },
+            .client = key,
+        } };
+    }
+
+    fn checkMountedCompletion(io: std.Io, voter: *Voter, incoming: [2]mounted.TableHost.StatementRead) !void {
         const host = voter.table_host;
+        var reads = incoming;
+        var row: [1]app.db.types.BatchWrite = undefined;
+        var first_order = app.db.types.mutation_admission.Submission{ .id = 4551, .intent = .rows };
+        const action = try identifiedAction(&reads[0], batch("{\"count\":2}", &row), &first_order);
+        var second_order = app.db.types.mutation_admission.Submission{ .id = 4552, .intent = .rows };
+        const second_action = try identifiedAction(&reads[1], .{
+            .writes = &.{.{ .key = "z", .value = "{\"count\":3}" }},
+            .sync_level = .write,
+            .source_producer = .ordinary,
+        }, &second_order);
         const left = try host.observeStatement(reads[0]);
         const right = try host.observeStatement(reads[1]);
-        const clock = @import("antfly_local_sources").storage_db_apply_receipts.visibility.RowClock{
-            .lineage = reads[0].fence.statement_timeline.?.lineage,
-            .physical = 1234,
-        };
-        var row: [1]app.db.types.BatchWrite = undefined;
-        const action = mounted.TableHost.StatementAction{ .mutation = .{
-            .rows = batch("{\"count\":2}", &row),
-            .clock = clock,
-            .request_id = 4551,
-        } };
 
         // Both groups have three voters and share a table and kernel owner.
         // Intercept only this voter's first group after native storage apply.
@@ -5978,15 +5989,8 @@ const QuePaxaWorkHandoff = struct {
 
         // A different group must finish quorum, storage, publication and a
         // read-index lookup before the first group can publish its receipt.
-        const sibling = try host.submitStatement(reads[1], right, .{ .mutation = .{
-            .rows = .{
-                .writes = &.{.{ .key = "z", .value = "{\"count\":3}" }},
-                .sync_level = .write,
-                .source_producer = .ordinary,
-            },
-            .clock = clock,
-            .request_id = 4552,
-        } });
+        const sibling = try host.submitStatement(reads[1], right, second_action);
+        try second_order.requireRows();
         try std.testing.expectEqual(right.proof.applied_index + 1, sibling);
         const observed = try host.observeStatement(reads[1]);
         try std.testing.expectEqual(sibling, observed.proof.applied_index);
@@ -5997,13 +6001,17 @@ const QuePaxaWorkHandoff = struct {
         joined = true;
         const written = try writing.await(io);
         try std.testing.expectEqual(gate.index, written);
-        try std.testing.expectError(error.PrefixChanged, host.submitStatement(reads[0], left, action));
+        try first_order.requireRows();
+        var retry_order = app.db.types.mutation_admission.Submission{ .id = first_order.id, .intent = .rows };
+        const retry = try identifiedAction(&reads[0], action.mutation.rows, &retry_order);
+        try std.testing.expectError(error.PrefixChanged, host.submitStatement(reads[0], left, retry));
         const advanced = try host.observeStatement(reads[0]);
         try std.testing.expectEqual(written, advanced.proof.applied_index);
         try std.testing.expectEqual(written, advanced.observed.progress.progress.position.index);
         try voter.expectRow(io, "{\"count\":2}");
         // The identified retry cannot allocate another slot after release.
-        try std.testing.expectEqual(written, try host.submitStatement(reads[0], advanced, action));
+        try std.testing.expectEqual(written, try host.submitStatement(reads[0], advanced, retry));
+        try retry_order.requireRows();
         try std.testing.expectEqual(written, try voter.replica.appliedIndex());
     }
 
@@ -6663,33 +6671,34 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectError(error.PrefixChanged, successor.installBaseline(request, recovered, rebound, accepted));
             try std.testing.expectEqual(installed.proof.applied_index, try voters[1].replica.appliedIndex());
 
-            const action = mounted.TableHost.StatementAction{ .mutation = .{
-                .rows = batch("{\"count\":2}", &write),
-                .clock = .{ .lineage = (try rebound.timeline()).lineage, .physical = 1234 },
-                .request_id = 4551,
-            } };
+            var client_read = request;
+            var first_order = app.db.types.mutation_admission.Submission{ .id = 4551, .intent = .rows };
+            const action = try identifiedAction(&client_read, batch("{\"count\":2}", &write), &first_order);
             // Local installation alone cannot open public writes. Distinguish
             // admission before publication from a published, conflicting route.
             try std.testing.expect(tables[0].requires_statement_timeline and tables[0].statement_timeline == null);
-            try std.testing.expectError(error.MountedOwnerPending, successor.submitStatement(request, installed, action));
+            try std.testing.expectError(error.MountedOwnerPending, successor.submitStatement(client_read, installed, action));
             try std.testing.expectEqual(installed.proof.applied_index, try voters[1].replica.appliedIndex());
             var different = rebound;
             different.generation += 1;
             tables[0].statement_timeline = try different.timeline();
             catalog_fixture.revision += 1;
-            try std.testing.expectError(error.TopologyChanged, successor.submitStatement(request, installed, action));
+            try std.testing.expectError(error.TopologyChanged, successor.submitStatement(client_read, installed, action));
             try std.testing.expectEqual(installed.proof.applied_index, try voters[1].replica.appliedIndex());
             tables[0].statement_timeline = try rebound.timeline();
             catalog_fixture.revision += 1;
             var stale = installed;
             stale.proof.quepaxa.?.mount_generation += 1;
-            try std.testing.expectError(error.SqlRelationOwnerChanged, successor.submitStatement(request, stale, action));
+            try std.testing.expectError(error.SqlRelationOwnerChanged, successor.submitStatement(client_read, stale, action));
             stale = installed;
             stale.proof.quepaxa.?.prefix[0] ^= 1;
-            try std.testing.expectError(error.PrefixChanged, successor.submitStatement(request, stale, action));
-            const written = try successor.submitStatement(request, installed, action);
+            try std.testing.expectError(error.PrefixChanged, successor.submitStatement(client_read, stale, action));
+            const written = try successor.submitStatement(client_read, installed, action);
             try std.testing.expectEqual(installed.proof.applied_index + 1, written);
-            try std.testing.expectError(error.PrefixChanged, successor.submitStatement(request, installed, action));
+            try first_order.requireRows();
+            var retry_order = app.db.types.mutation_admission.Submission{ .id = first_order.id, .intent = .rows };
+            var retry = try identifiedAction(&client_read, action.mutation.rows, &retry_order);
+            try std.testing.expectError(error.PrefixChanged, successor.submitStatement(client_read, installed, retry));
             const mutated = try successor.observeStatement(request);
             try std.testing.expectEqual(written, mutated.proof.applied_index);
             try voters[1].expectRow(io, "{\"count\":2}");
@@ -6737,11 +6746,15 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(floor, advanced.observed.progress.progress.closed);
             // An identified retry after a close uses the original command
             // result without assigning a second timestamp or slot.
-            var retry = action;
             retry.mutation.clock.physical += 10;
-            try std.testing.expectEqual(written, try successor.submitStatement(request, advanced, retry));
-            retry.mutation.rows = batch("{\"count\":3}", &write);
-            try std.testing.expectError(error.RequestConflict, successor.submitStatement(request, advanced, retry));
+            _ = try successor.submitStatement(client_read, advanced, retry);
+            try retry_order.requireRows();
+            var changed_order = app.db.types.mutation_admission.Submission{ .id = first_order.id, .intent = .rows };
+            const changed = try identifiedAction(&client_read, batch("{\"count\":3}", &write), &changed_order);
+            try std.testing.expectError(error.RequestConflict, successor.submitStatement(client_read, advanced, changed));
+            try std.testing.expect(changed_order.result == null);
+            try std.testing.expectEqualDeep(advanced.proof, (try successor.observeStatement(client_read)).proof);
+            try voters[1].expectRow(io, "{\"count\":2}");
             try std.testing.expectEqual(closed, try voters[1].replica.appliedIndex());
             const server = &successor_dispatch.server;
             const prior_owner = server.kernel_owner_source;
@@ -6828,6 +6841,56 @@ const QuePaxaWorkHandoff = struct {
                 return err;
             };
             try voters[1].expectRow(io, "{\"count\":5}");
+            {
+                // A real prepared intent rejects the first write at ordered
+                // apply. Its public receipt survives a change in graph policy.
+                const key = local.api_operation.ShardWriteIdentity{ .group = group, .id = 4554 };
+                var conflicting_row: [1]app.db.types.BatchWrite = undefined;
+                const conflicting = batch("{\"count\":7}", &conflicting_row);
+                var other_row: [1]app.db.types.BatchWrite = undefined;
+                const other = batch("{\"count\":8}", &other_row);
+                const before_rejection = try voters[1].replica.appliedIndex();
+                try std.testing.expectError(error.IntentConflict, writer.orderGroup(a, request.fence, binding.table, conflicting, .none, key, .rows));
+                var receipt_read = request;
+                var lookup = app.db.types.mutation_admission.Submission{ .id = key.id, .intent = .rows };
+                const receipt_action = try identifiedAction(&receipt_read, conflicting, &lookup);
+                const rejected_cut = try successor.observeStatement(receipt_read);
+                try std.testing.expectEqual(before_rejection + 1, rejected_cut.proof.applied_index);
+                const history = rejected_cut.observed.progress.client_history;
+                try std.testing.expect(history == .rejected);
+                try std.testing.expectEqual(.intent_conflict, history.rejected.reason);
+                try std.testing.expectEqualDeep(receipt_action.mutation.client.?.receipt.digest, history.rejected.fingerprint);
+
+                tables[0].routing_has_dag = true;
+                defer tables[0].routing_has_dag = false;
+                try std.testing.expectError(error.IntentConflict, writer.orderGroup(a, request.fence, binding.table, conflicting, .none, key, .reserve_graph));
+                try std.testing.expectError(error.RequestConflict, writer.orderGroup(a, request.fence, binding.table, other, .none, key, .reserve_graph));
+
+                // Replace only the published authority, leaving the original
+                // owner and durable receipt mounted. Neither prior error may
+                // escape under the old fence, even for an unchanged payload.
+                {
+                    tables[0].statement_timeline = try different.timeline();
+                    catalog_fixture.revision += 1;
+                    defer {
+                        tables[0].statement_timeline = request.fence.statement_timeline;
+                        catalog_fixture.revision += 1;
+                    }
+                    try std.testing.expectError(error.TopologyChanged, writer.orderGroup(a, request.fence, binding.table, conflicting, .none, key, .reserve_graph));
+                    try std.testing.expectError(error.TopologyChanged, writer.orderGroup(a, request.fence, binding.table, other, .none, key, .reserve_graph));
+                }
+                const still_rejected = try successor.observeStatement(receipt_read);
+                try std.testing.expectEqualDeep(rejected_cut.proof, still_rejected.proof);
+                try std.testing.expectEqualDeep(history, still_rejected.observed.progress.client_history);
+                {
+                    const replica = voters[1].replica;
+                    replica.peer.mutex.lockUncancelable(io);
+                    defer replica.peer.mutex.unlock(io);
+                    try std.testing.expectEqual(rejected_cut.proof.applied_index, replica.log.committed);
+                    try std.testing.expectEqual(rejected_cut.proof.applied_index, try replica.log.readUpperBound());
+                }
+                try voters[1].expectRow(io, "{\"count\":5}");
+            }
             // The barrier closes the old admission slot. Outstanding votes
             // must still be reported to metadata so it can roll back.
             const BarrierFixture = struct {

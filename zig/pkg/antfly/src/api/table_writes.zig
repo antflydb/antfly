@@ -21273,7 +21273,6 @@ pub const ProvisionedTableWriteSource = struct {
                 .commit_batch = commitBatch,
                 .commit_batch_with_cancellation = commitBatchWithCancellation,
                 .order_identified = orderIdentified,
-                .commit_identified_batch = commitIdentifiedBatch,
                 .commit_batch_with_context = commitBatchWithContext,
                 .commit_transaction_with_id = commitTransactionWithId,
                 .commit_transaction_with_id_with_cancellation = commitTransactionWithIdAndCancellation,
@@ -23761,7 +23760,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?distributed_txn.CommitOutcome {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        if (context.batch_identity != null) return try self.commitIdentifiedBatchWithContext(alloc, tables, sync_level, context);
+        if (context.batch_identity != null) return error.IdentifiedBatchUnsupported;
         return commitStatelessBatchWithRetries(self, commitProvisionedBatchOnce, alloc, tables, sync_level, context);
     }
 
@@ -23887,7 +23886,7 @@ pub const ProvisionedTableWriteSource = struct {
             try enforceReplicationWriteGateOptional(self.replication_write_gate);
             if (identity.group != group_id_opt.?) return error.TopologyChanged;
             const writer = self.groupLocalWriteSource() orelse return error.IdentifiedBatchUnsupported;
-            return try writer.commitIdentifiedBatch(alloc, tables, sync_level, cancellation, identity);
+            return try (try writer.orderIdentified(alloc, tables, context, .rows)).rows();
         }
 
         // The outer table request prevents a topology publication between the
@@ -23926,46 +23925,29 @@ pub const ProvisionedTableWriteSource = struct {
         return .{ .committed = .{ .participant_count = 1 } };
     }
 
-    fn commitIdentifiedBatch(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        tables: []const distributed_txn.TableCommitRequest,
-        sync_level: db_mod.types.SyncLevel,
-        cancellation: db_mod.types.CancellationToken,
-        identity: @import("antfly_local_sources").api_operation.ShardWriteIdentity,
-    ) !distributed_txn.CommitOutcome {
-        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        return self.commitIdentifiedBatchWithContext(alloc, tables, sync_level, .{ .cancellation = cancellation, .batch_identity = identity });
-    }
-
-    fn commitIdentifiedBatchWithContext(
-        self: *ProvisionedTableWriteSource,
-        alloc: std.mem.Allocator,
-        tables: []const distributed_txn.TableCommitRequest,
-        sync_level: db_mod.types.SyncLevel,
-        context: @import("antfly_local_sources").api_operation.RequestContext,
-    ) !distributed_txn.CommitOutcome {
-        if (sync_level != .write or tables.len != 1 or
-            (tables[0].writes.len == 0 and tables[0].deletes.len == 0 and tables[0].transforms.len == 0))
-            return error.IdentifiedBatchUnsupported;
-        if (self.replicated_batcher != null and context.batch_identity.?.receipt_only)
-            return error.IdentifiedReceiptAbsent;
-        return (try self.commitSingleGroupBatch(alloc, tables, sync_level, context)) orelse
-            error.IdentifiedBatchUnsupported;
-    }
-
     fn orderIdentified(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
         tables: []const distributed_txn.TableCommitRequest,
         context: @import("antfly_local_sources").api_operation.RequestContext,
         intent: db_mod.types.mutation_admission.Intent,
-    ) !?db_mod.types.mutation_admission.Applied {
+    ) !TableWriteSource.IdentifiedOutcome {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        if (self.replicated_batcher == null) return null;
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        return try self.dispatchRoutedSingleGroup(alloc, tables, .write, context, intent) orelse error.IdentifiedBatchUnsupported;
+        const identity = context.batch_identity orelse return error.InvalidRequestIdentity;
+        if (self.replicated_batcher == null) {
+            if (intent != .rows) return error.IdentifiedBatchUnsupported;
+            // Retain the table lease from route selection through local apply.
+            _ = try @import("antfly_local_sources").api_local_table_writes.identifiedDocument(tables, .write);
+            const result = try self.commitSingleGroupBatch(alloc, tables, .write, context) orelse return error.IdentifiedBatchUnsupported;
+            return .{ .complete = result };
+        }
+        if (identity.receipt_only) return error.IdentifiedReceiptAbsent;
+        const result = try self.dispatchRoutedSingleGroup(alloc, tables, .write, context, intent) orelse return error.IdentifiedBatchUnsupported;
+        return switch (result.claim) {
+            .ordinary_applied => TableWriteSource.IdentifiedOutcome.committed(),
+            .graph_reserved => .{ .reserved = result.table_id },
+        };
     }
 
     fn commitRoutedSingleGroupBatch(

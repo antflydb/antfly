@@ -1596,13 +1596,13 @@ pub fn commitGraphMutation(
         id = request.operationId();
         const cut = try source.snapshot(scratch, .{ .graph_request = id });
         if (try resumeIdentifiedGraph(&source, scratch, request, cut)) |outcome| return outcome;
-        const claim = (writer.orderIdentified(scratch, tables, context, .reserve_graph) catch |err| return switch (err) {
+        const result = writer.orderIdentified(scratch, tables, context, .reserve_graph) catch |err| return switch (err) {
             error.RaftBatchWriteOutcomeUnknown => error.CommitDecisionUnknown,
             else => err,
-        }) orelse return error.IdentifiedBatchUnsupported;
-        switch (claim.claim) {
-            .ordinary_applied => return .{ .committed = .{ .participant_count = 1 } },
-            .graph_reserved => claimed_table = claim.table_id,
+        };
+        switch (result) {
+            .complete => |outcome| return outcome,
+            .reserved => |table_id| claimed_table = table_id,
         }
         break :identified request;
     } else unident: {
