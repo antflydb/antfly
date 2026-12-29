@@ -7422,7 +7422,7 @@ pub const AntflyApiHandler = struct {
             .cancellation = request.cancellation,
         }) catch |err| {
             if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
-                std.log.warn("statement installation deferred group={d} deadline={d} err={s}", .{ params.group_id, deadline_ns, @errorName(err) });
+                std.log.warn("statement installation deferred group={d} deadline={?d} err={s}", .{ params.group_id, request.deadline_ns, @errorName(err) });
             switch (err) {
                 error.InvalidInstallRequest => return textResponse(ctx, 400, "invalid installation request"),
                 error.TopologyChanged, error.CatalogGenerationChanged, error.InvalidTableTransitionFence => return textResponse(ctx, 409, "topology changed"),
