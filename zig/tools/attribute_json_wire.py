@@ -26,6 +26,8 @@ from pathlib import Path
 from measure_json_wire import ROOT, run
 
 FAMILIES = (
+    "openApiReadValueFields",
+    "OpenApiValueField.reader",
     "openApiParseObjectFromValue",
     "openApiParseObject",
     "json.static.innerParseFromValue",

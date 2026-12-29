@@ -1000,7 +1000,10 @@ pub const Parser = struct {
     }
 
     fn skipLiteral(self: *Parser, comptime literal: []const u8) json.ParseError(json.Scanner)!void {
-        if (!self.startsWith(literal)) return error.UnexpectedToken;
+        if (self.input.len - self.pos < literal.len) return error.UnexpectedToken;
+        inline for (literal, 0..) |c, i| {
+            if (self.input[self.pos + i] != c) return error.UnexpectedToken;
+        }
         self.pos += literal.len;
     }
 

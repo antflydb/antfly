@@ -1131,3 +1131,14 @@ test "unindexed ignored strings validate escapes and spill past the local stack"
         "{\"ignored\":\"\n\"}",
     }) |raw| try std.testing.expectError(error.SyntaxError, openApi.parseFromSlice(T, a, raw, opts));
 }
+
+test "ignored literal tokens must match completely" {
+    const T = struct { id: u32 = 0 };
+    const a = std.testing.allocator;
+    const opts: ParseOptions = .{ .ignore_unknown_fields = true };
+    for ([_][]const u8{ "tru", "trux", "fals", "falsE", "nulk", "n" }) |token| {
+        const input = try std.fmt.allocPrint(a, "{{\"extra\":{s}}}", .{token});
+        defer a.free(input);
+        try std.testing.expectError(error.UnexpectedToken, openApi.parseFromSlice(T, a, input, opts));
+    }
+}
