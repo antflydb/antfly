@@ -17123,6 +17123,97 @@ deleted, with their launchers and tests:
 reference. EmbeddingGemma 2 text kernels wait for its port to plans, and
 the vision tower waits for the shared vision block.
 
+### Retiring quant-kernel-codegen, 2026-12-29
+
+Branch `plan-2106-tilemove2`. Goal: one kernel generator, tile-kernel-codegen.
+An audit found the quant generator itself dev-only, but most of its library
+is production runtime JIT. CUDA's `emitRuntimeArtifactSource` renders matmul,
+attention, flash prefill and split-K decode kernels through the CUDA renderer
+for NVRTC. Metal JIT and exact-shape tuning go through the Metal renderer. The
+artifact registry's `production_enabled` / `runtime_default_enabled` gate
+routes. So the renderers move to lib/tile as runtime emitters rather than
+being deleted. The standalone generated `.cu`/`.metal` copies, the four
+`quant_kernel_*.json` manifests, `quant_kernel_model_catalog`, the promotion
+strings and the evidence embeds are not read in production, and go with the
+generator.
+
+Moved to lib/tile so far, with byte-identical region text (only markers
+change):
+- boundary operators, the training attention replay phases and the Metal
+  attention phase macros (22 regions);
+- the quant WGSL shaders and `metal_param_abi.h`, now written by the tile
+  generator;
+- the dispatch model, op descriptors and kernel schedules
+  (`quant_dispatch`, `quant_kernel_op`, `quant_kernel_schedule`);
+- the CUDA and Metal renderers with their helpers and templates
+  (`quant_cuda_renderer`, `quant_metal_renderer`, `lib/tile/src/templates`);
+- the shared CUDA helper region, the Metal compatibility paged attention
+  region and the CUDA attention region (rendered from an ordered kernel list
+  that a compiler test checks against the registry).
+
+Deleted with the Q4_0 deletion branch, whose runtime callers it removed
+first: the promoted Q4_0 mmv, mm, pair and pair-q8 programs, the E2B
+q8_1/GGML/exact candidates, the GGML q8_1 quantizer, policy and dot form,
+the tile32_w5 gated pair shells, and the e4b attention and one-row down
+tiles. The kernel-cleanup branch deletes the Q6_K argmax dev candidates and
+the generated Metal decode-1x and RMSNorm kernels.
+
+Still quant-owned: the Metal runtime quant region (moving once the Metal
+deletions land), the standalone copies and the manifests.
+
+### E4B's 2560-wide Q6_K head, staged
+
+The fused 2560 head (`antfly_linear_q6_k_q8_1_argmax_rows_stage1_staged_rb10`)
+flipped one near-tie token at 130,898 tokens. Two Debug CUDA tests show the
+head and its q8_1 input are exact:
+- the fused head gives the unfused head's token across exact and near ties,
+  suppression and 24 seeds;
+- the 2560 RMS q8_1 mirror equals quantizing the norm's F32 output.
+
+The served discriminator then put the flip on plain-KV pipelining. With
+`ANTFLY_GPT_PLAIN_KV_PIPELINE=0` the fused head matches the unfused base. The
+repro went to the plan memory/replay owner.
+
+A staged F32 head (`antfly_linear_q6_k_q8_1_f32_rows_staged_rb10`) shares the
+staged argmax head's tile copy and column products. It folds the warp
+partials from the first partial, so its logits equal `tile8_e4b` bit for bit
+(u32 test, 8 seeds, zero blocks). It is the 2560 F32 head route for aligned
+weights.
+
+Kernel level, GB10, quiet GPU, no gate, 2560 × 262,144 Q6_K, each call
+including the q8_1 quantize, best of 3 × 100 calls:
+
+| Head | µs per call |
+|---|---|
+| quantize + `tile8_e4b` (before) | 3,075 |
+| quantize + staged F32 (after) | 2,317 |
+| fused staged argmax + reduce | 2,360 |
+
+Not done: served E4B timing on the new image.
+
+### Shared decode attention follows the live length
+
+Since 18f6b76410 the planned step's KV capacity is the whole reservation, and
+the shared decode grid covers that capacity. Every empty 128-key chunk still
+loaded Q, ran its barriers and reductions, and the combine walked every
+chunk. LightOnOCR-3's 4,096 page went from 28.5 to 39.6 s.
+
+Fix, CUDA dialect of `attention.decode_shared_cuda`:
+- a CTA whose chunk holds no live key returns before loading anything;
+- the combine reads the length from the step words and folds only the live
+  chunks.
+
+Skipped chunks contributed exact zeros. A Debug test compares a 97-chunk
+capacity grid with the live-length grid bit for bit, from 1 to 12,303 keys
+and with a window.
+
+Exposure: every planned CUDA decoder on paged F16 KV through
+`gqaPagedAttentionInto` (Qwen3.5/LightOnOCR, Gemma 4, Inkling 2, the Decider,
+DiffusionGemma).
+
+Not done: the served A/B, and the over-1,024-chunk decline (reservations
+past 131,072 tokens still decline to the slower kernel).
+
 ## The Decider on plans, round two, 2026-12-28
 
 Follow-up to the section above. Every row in this section is a plan
