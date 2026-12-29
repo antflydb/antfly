@@ -356,7 +356,8 @@ pub const FailedRootProof = struct {
         if (std.mem.allEqual(u8, &self.transaction, 0) or std.mem.allEqual(u8, &self.nonce, 0)) return error.InvalidLockEffect;
     }
 
-    pub fn read(self: FailedRootProof, store: *transactions.DurableSessionStore, a: A) !bool {
+    pub fn read(self: FailedRootProof, store: *transactions.DurableSessionStore, a: A, context: RequestContext) !bool {
+        try context.ensureActive();
         return switch (store.backend) {
             .docstore => |backend| blk: {
                 var txn = try backend.beginReadTxn();
@@ -366,7 +367,9 @@ pub const FailedRootProof = struct {
             .runtime => |backend| blk: {
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
-                    var txn = try store.beginRoutingRead(backend, .{});
+                    // The shell can occupy a whole response. Read it through
+                    // the same cut as the prefetched control intent.
+                    var txn = try store.beginRoutingReadForKeys(backend, context, &.{&sourceKey(self.registration.connection)});
                     defer txn.abort();
                     break :blk self.verifyTxn(a, &txn) catch |err| {
                         if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
@@ -529,6 +532,7 @@ fn uncertainConnectionTxn(store: *transactions.DurableSessionStore, a: A, txn: a
     return store.connectionExecutionPendingTxn(txn, transaction, id, found.value.principal, found.value.owner_node_id);
 }
 fn uncertainConnection(store: *transactions.DurableSessionStore, a: A, id: [32]u8, context: RequestContext) !bool {
+    try context.ensureActive();
     return switch (store.backend) {
         .docstore => |backend| blk: {
             var txn = try backend.beginReadTxn();
@@ -540,7 +544,8 @@ fn uncertainConnection(store: *transactions.DurableSessionStore, a: A, id: [32]u
             while (true) : (attempt += 1) {
                 // The issuing connection can survive a catalog handoff.
                 // Keep its state and execution fact on one journal cut.
-                var txn = try store.beginRoutingRead(backend, context);
+                const logical = try connections.key(&id);
+                var txn = try store.beginRoutingReadForKeys(backend, context, &.{&logical});
                 defer txn.abort();
                 break :blk uncertainConnectionTxn(store, a, &txn, id) catch |err| {
                     if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
@@ -557,9 +562,18 @@ test "SQL command producer native scoped rollback checks the routed connection b
         current: *Erased.Store,
         reads: usize = 0,
 
-        fn read(raw: *anyopaque, _: A, ctx: RequestContext, _: []const []const u8) !Erased.ReadTxn {
+        fn read(raw: *anyopaque, _: A, ctx: RequestContext, keys: []const []const u8) !Erased.ReadTxn {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), ctx.deadline_ns);
+            const connection: [32]u8 = @splat('a');
+            if (self.reads == 0) {
+                try std.testing.expectEqual(@as(usize, 1), keys.len);
+                try std.testing.expectEqualSlices(u8, &try connections.key(&connection), keys[0]);
+            } else {
+                try std.testing.expectEqual(@as(usize, 2), keys.len);
+                try std.testing.expectEqualSlices(u8, &sourceKey(connection), keys[0]);
+                try std.testing.expectEqualSlices(u8, &workKey(connection), keys[1]);
+            }
             self.reads += 1;
             return self.current.beginRead();
         }
@@ -601,6 +615,16 @@ test "SQL command producer native scoped rollback checks the routed connection b
     try std.testing.expect(try uncertainConnection(&store, a, id, ctx));
     try std.testing.expectError(error.DeadlineExceeded, uncertainConnection(&store, a, id, .{ .deadline_ns = 1 }));
     try std.testing.expectEqual(1, routed.reads);
+    try std.testing.expect(try loadModeControlled(&store, a, id, true, ctx) == null);
+    {
+        var txn = try current.beginWrite();
+        errdefer txn.abort();
+        try txn.put(&workKey(id), "");
+        try txn.commit();
+    }
+    // A stale or orphaned marker must never pass the indexed read.
+    try std.testing.expectError(error.InvalidSqlConnection, loadModeControlled(&store, a, id, true, ctx));
+    try std.testing.expectEqual(3, routed.reads);
 }
 
 fn loadModeControlled(store: *transactions.DurableSessionStore, a: A, id: [32]u8, comptime indexed: bool, context: @import("antfly_local_sources").api_operation.RequestContext) !?std.json.Parsed(Record) {
@@ -626,7 +650,9 @@ fn loadModeControlled(store: *transactions.DurableSessionStore, a: A, id: [32]u8
                     defer a.free(raw);
                     return try parseRecord(a, raw, id);
                 };
-                var txn = try store.beginRoutingRead(backend, context);
+                // Capture the source and the empty index marker together.
+                // A separate probe for each can lose the cut to a renewal.
+                var txn = try store.beginRoutingReadForKeys(backend, context, &.{ &sourceKey(id), &workKey(id) });
                 defer txn.abort();
                 const loaded = if (indexed) readIndexedTxn(a, &txn, id) else readTxn(a, &txn, id);
                 break :blk loaded catch |err| {

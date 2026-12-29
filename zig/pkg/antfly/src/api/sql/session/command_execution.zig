@@ -667,17 +667,18 @@ pub const Request = struct {
         errdefer self.signal.retire_required.store(true, .release);
         const server = self.native.server;
         const store = loan.controller.store;
-        var connection = try @import("connections.zig").load(store, server.alloc, loan.controller.connection, loan.controller.principal, loan.controller.node, 0);
+        const cleanup = @import("session.zig").cleanupContext(self.attach(self.native.context));
+        var connection = try @import("connections.zig").loadControlled(store, server.alloc, loan.controller.connection, loan.controller.principal, loan.controller.node, 0, null, cleanup);
         defer connection.deinit();
         const id = connection.value.active_txn orelse return false;
-        var session = (try store.loadInto(server.alloc, id)) orelse return false;
+        var session = (try store.loadIntoControlled(server.alloc, id, cleanup)) orelse return false;
         defer session.deinit(server.alloc);
         if (session.commit_execution_started or session.terminal_commit != null or session.terminal_abort or session.external_preparation != null) return false;
         const metadata = session.sql orelse return false;
         if (metadata.failed) return true;
         var authenticated = identity;
-        var coordinator: @import("session.zig").Coordinator = .{ .server = server, .identity = &authenticated, .context = self.attach(self.native.context) };
-        @import("session.zig").Coordinator.failed(&coordinator, .{ .principal = loan.controller.principal, .database = metadata.database, .namespace = metadata.namespace }, id) catch |err| {
+        var coordinator: @import("session.zig").Coordinator = .{ .server = server, .identity = &authenticated, .context = cleanup };
+        coordinator.failedWithCleanup(.{ .principal = loan.controller.principal, .database = metadata.database, .namespace = metadata.namespace }, id, cleanup) catch |err| {
             std.log.warn("SQL failure cleanup requires connection retirement err={s}", .{@errorName(err)});
             return err;
         };

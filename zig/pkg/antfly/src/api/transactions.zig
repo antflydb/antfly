@@ -1774,7 +1774,8 @@ pub const DurableSessionStore = struct {
         self.volatile_payloads.reconcile(id, reference);
     }
 
-    fn reconcileVolatilePublication(self: *DurableSessionStore, id: db_mod.types.TxnId) !void {
+    fn reconcileVolatilePublication(self: *DurableSessionStore, id: db_mod.types.TxnId, context: RoutingContext) !void {
+        try context.ensureActive();
         const key = try makeSessionKey(self.alloc, id);
         defer self.alloc.free(key);
         switch (self.backend) {
@@ -1784,7 +1785,7 @@ pub const DurableSessionStore = struct {
                 try self.reconcileVolatileRecord(id, bytes);
             },
             .runtime => |store| {
-                var read = try store.beginRead();
+                var read = try self.beginRoutingReadForKeys(store, context, &.{key});
                 defer read.abort();
                 const bytes = read.get(key) catch |err| return if (err == error.NotFound) self.reconcileVolatileRecord(id, null) else err;
                 try self.reconcileVolatileRecord(id, bytes);
@@ -1946,18 +1947,24 @@ pub const DurableSessionStore = struct {
         return self.beginRoutingWriteForKeys(store, options.context, keys.items);
     }
 
-    fn saveRecord(self: *DurableSessionStore, session: Session, max_record_bytes: ?usize, options: SaveOptions) !void {
+    fn lockMutation(self: *DurableSessionStore, context: RoutingContext) !*std.atomic.Mutex {
         const mutation = self.mutationMutex();
         while (!mutation.tryLock()) {
-            try options.context.ensureActive();
+            try context.ensureActive();
             platform_time.yieldBriefly();
         }
+        errdefer mutation.unlock();
+        try context.ensureActive();
+        return mutation;
+    }
+
+    fn saveRecord(self: *DurableSessionStore, session: Session, max_record_bytes: ?usize, options: SaveOptions) !void {
+        const mutation = try self.lockMutation(options.context);
         defer mutation.unlock();
-        try options.context.ensureActive();
         if (self.fail_writes_for_test) return error.InjectedSessionStoreFailure;
         const key = try makeSessionKey(self.alloc, session.txn_id);
         defer self.alloc.free(key);
-        if (sessionContainsNativePayload(session) or session.volatile_payload != null) try self.reconcileVolatilePublication(session.txn_id);
+        if (sessionContainsNativePayload(session) or session.volatile_payload != null) try self.reconcileVolatilePublication(session.txn_id, options.context);
         const value = try self.encodeDurableSession(session, @min(max_record_bytes orelse std.math.maxInt(usize), self.graphRecordLimit()) -| session.graph_admission_growth);
         defer self.alloc.free(value);
         try self.checkRecordSize(session, value.len, max_record_bytes, options.creating);
@@ -2005,7 +2012,8 @@ pub const DurableSessionStore = struct {
     }
 
     const SavepointSnapshot = struct { value: Session, digest: [32]u8 };
-    fn savepointSnapshot(self: *DurableSessionStore, alloc: std.mem.Allocator, id: db_mod.types.TxnId) !?SavepointSnapshot {
+    fn savepointSnapshot(self: *DurableSessionStore, alloc: std.mem.Allocator, id: db_mod.types.TxnId, context: RoutingContext) !?SavepointSnapshot {
+        try context.ensureActive();
         return switch (self.backend) {
             .docstore => |store| blk: {
                 var txn = try store.beginReadTxn();
@@ -2013,7 +2021,11 @@ pub const DurableSessionStore = struct {
                 break :blk try self.readSavepointSnapshot(alloc, &txn, id);
             },
             .runtime => |store| blk: {
-                var txn = try store.beginRead();
+                // A savepoint follows the session even when this gateway
+                // still has the former catalog mounted locally.
+                const key = try makeSessionKey(alloc, id);
+                defer alloc.free(key);
+                var txn = try self.beginRoutingReadForKeys(store, context, &.{key});
                 defer txn.abort();
                 break :blk try self.readSavepointSnapshot(alloc, &txn, id);
             },
@@ -2028,13 +2040,12 @@ pub const DurableSessionStore = struct {
         return .{ .value = try self.decodeDurableSession(alloc, id, bytes), .digest = digest };
     }
     fn saveScopedSession(self: *DurableSessionStore, session: Session, expected: ?[32]u8, plan: ?@import("sql/session/command_producer.zig").ControlPlan, control: ?@import("antfly_local_sources").storage_pessimistic_lock_authority.ledger.Control, generation_fence: ?*const @import("antfly_local_sources").storage_pessimistic_lock_authority.CommandFence, max_record_bytes: ?usize, options: SaveOptions) !void {
-        const mutation = self.mutationMutex();
-        platform_sync.lockYielding(mutation);
+        const mutation = try self.lockMutation(options.context);
         defer mutation.unlock();
         if (self.fail_writes_for_test) return error.InjectedSessionStoreFailure;
         const key = try makeSessionKey(self.alloc, session.txn_id);
         defer self.alloc.free(key);
-        if (sessionContainsNativePayload(session) or session.volatile_payload != null) try self.reconcileVolatilePublication(session.txn_id);
+        if (sessionContainsNativePayload(session) or session.volatile_payload != null) try self.reconcileVolatilePublication(session.txn_id, options.context);
         const value = try self.encodeDurableSession(session, max_record_bytes);
         defer self.alloc.free(value);
         if (max_record_bytes) |limit| if (value.len > limit) return error.SessionRecordTooLarge;
@@ -2043,18 +2054,26 @@ pub const DurableSessionStore = struct {
                 var txn = try store.beginWriteTxn();
                 errdefer txn.abort();
                 try self.saveScopedSessionTxn(&txn, key, value, session, expected, plan, control, generation_fence, options);
+                try options.context.ensureActive();
                 try txn.commit();
             },
             .runtime => |store| {
                 const guarded = expected != null and plan != null;
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
-                    var txn = try store.beginWrite();
+                    // Keep the shell, command, work marker and lease in one
+                    // conditional journal edit. Never publish to the local
+                    // facade just because the issuer still owns the socket.
+                    var txn = self.beginRoutingWriteForKeys(store, options.context, &.{key}) catch |err| {
+                        if (guarded and retrySessionCompare(err, attempt)) continue;
+                        return err;
+                    };
                     errdefer txn.abort();
                     self.saveScopedSessionTxn(&txn, key, value, session, expected, plan, control, generation_fence, options) catch |err| {
                         if (retryRejectedSessionEdit(&txn, guarded, attempt, err)) continue;
                         return err;
                     };
+                    try options.context.ensureActive();
                     if (try commitSessionCompare(&txn, guarded, attempt)) break;
                 }
             },
@@ -5398,26 +5417,16 @@ pub const SessionRegistry = struct {
     }
 
     pub fn readInfo(self: *SessionRegistry, txn_id: db_mod.types.TxnId) !?SessionInfo {
-        const session_lock = self.sessionLock(txn_id);
-        session_lock.lock();
-        defer session_lock.unlock();
-        if (self.durableMissIsAuthoritative()) {
-            const durable = self.durable.?;
-            var current = (try durable.load(txn_id)) orelse return null;
-            defer current.deinit(durable.alloc);
-            return current.info();
-        }
-        self.mutex.lock();
-        if (self.sessions.getPtr(txn_id)) |existing| {
-            const info = existing.info();
-            self.mutex.unlock();
-            return info;
-        }
-        self.mutex.unlock();
-        const durable = self.durable orelse return null;
-        var loaded = (try durable.load(txn_id)) orelse return null;
-        defer loaded.deinit(durable.alloc);
-        return loaded.info();
+        return self.readInfoControlled(txn_id, .{});
+    }
+
+    fn readInfoControlled(self: *SessionRegistry, txn_id: db_mod.types.TxnId, context: RoutingContext) !?SessionInfo {
+        const stripe = self.sessionLock(txn_id);
+        try stripe.lockControlled(context);
+        defer stripe.unlock();
+        var view = (try self.readSessionControlled(txn_id, context)) orelse return null;
+        defer view.deinit();
+        return view.session.info();
     }
 
     pub const SqlState = struct {
@@ -5743,10 +5752,14 @@ pub const SessionRegistry = struct {
 
     /// A portal needs metadata and its staged rows from the same durable cut.
     pub fn readSqlState(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, staged: ?*OwnedTransactionCommitRequest) !?SqlState {
+        return self.readSqlStateControlled(alloc, txn_id, staged, .{});
+    }
+
+    pub fn readSqlStateControlled(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, staged: ?*OwnedTransactionCommitRequest, context: RoutingContext) !?SqlState {
         const stripe = self.sessionLock(txn_id);
-        stripe.lock();
+        try stripe.lockControlled(context);
         defer stripe.unlock();
-        var view = (try self.readSessionAssumeStripe(txn_id)) orelse return null;
+        var view = (try self.readSessionControlled(txn_id, context)) orelse return null;
         defer view.deinit();
         var state = (try SqlState.fromSession(alloc, &view.session)) orelse return null;
         errdefer state.deinit(alloc);
@@ -5991,21 +6004,21 @@ pub const SessionRegistry = struct {
     /// Failure and its native rollback intent are one durable publication.
     /// Keep the failed SQL shell attached until ROLLBACK/ROLLBACK TO; cleanup
     /// never evaluates SQL or invents a commit decision after response loss.
-    pub fn failSqlWithControl(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, plan: @import("sql/session/command_producer.zig").ControlPlan) !void {
+    pub fn failSqlWithControl(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, plan: @import("sql/session/command_producer.zig").ControlPlan, context: RoutingContext) !void {
         const txn_id = guard.id;
         if (!plan.failure) return error.InvalidLockScope;
         const stripe = self.sessionLock(txn_id);
-        stripe.lock();
+        try stripe.lockControlled(context);
         defer stripe.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return error.SqlTransactionNotActive;
+        var candidate = (try self.loadSessionCloneControlled(alloc, txn_id, context)) orelse return error.SqlTransactionNotActive;
         errdefer candidate.deinit(alloc);
-        const expected = try self.refreshDurableCandidate(alloc, &candidate, true);
+        const expected = try self.refreshDurableCandidate(alloc, &candidate, true, context);
         _ = try guard.version(candidate);
         if (candidate.commit_execution_started or candidate.external_preparation != null or candidate.terminal_commit != null or candidate.terminal_abort) return error.TransactionCommitSealed;
         if (candidate.sql) |*metadata| metadata.failed = true else return error.SqlTransactionNotActive;
         touchSession(&candidate);
         if (!self.hasColocatedLease()) try self.renewLeaseLocked(txn_id, candidate.owner_node_id);
-        try self.persistSavepoint(candidate, expected, plan, .{ .rollback = .{ .transaction = txn_id, .first_aborted = candidate.current_subtransaction } }, guard);
+        try self.persistSavepoint(candidate, expected, plan, .{ .rollback = .{ .transaction = txn_id, .first_aborted = candidate.current_subtransaction } }, guard, context);
         self.mutex.lock();
         defer self.mutex.unlock();
         const target = self.sessions.getPtr(txn_id) orelse return error.SessionRemovedDuringMutation;
@@ -6281,13 +6294,13 @@ pub const SessionRegistry = struct {
 
     /// Retain a transaction-private declaration under the SQL session lease.
     /// The catalog writer still needs a sealed decision before publication.
-    pub fn stageSqlGeneration(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, principal: ?[]const u8, entry: generation_intents.Entry) !void {
+    pub fn stageSqlGeneration(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, principal: ?[]const u8, entry: generation_intents.Entry, context: RoutingContext) !void {
         const stripe = self.sessionLock(txn_id);
-        stripe.lock();
+        try stripe.lockControlled(context);
         defer stripe.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return error.SqlTransactionNotActive;
+        var candidate = (try self.loadSessionCloneControlled(alloc, txn_id, context)) orelse return error.SqlTransactionNotActive;
         errdefer candidate.deinit(alloc);
-        const expected = try self.refreshDurableCandidate(alloc, &candidate, self.durable != null);
+        const expected = try self.refreshDurableCandidate(alloc, &candidate, self.durable != null, context);
         if (!principalsEqual(candidate.principal, principal)) return error.Forbidden;
         const metadata = if (candidate.sql) |*value| value else return error.SqlTransactionNotActive;
         if (metadata.failed) return error.SqlTransactionAborted;
@@ -6310,7 +6323,7 @@ pub const SessionRegistry = struct {
         touchSession(&candidate);
         try self.renewLeaseLocked(txn_id, candidate.owner_node_id);
         if (self.durable) |durable| {
-            try durable.saveScopedSession(candidate, expected, null, null, &entry.birth, self.max_record_bytes, .{});
+            try durable.saveScopedSession(candidate, expected, null, null, &entry.birth, self.max_record_bytes, .{ .context = context });
         } else if (candidate.connection_id != null) return error.SqlConnectionUnavailable;
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -7587,23 +7600,23 @@ pub const SessionRegistry = struct {
     }
 
     pub fn createSavepoint(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation) !?SavepointInfo {
-        return self.createSavepointNamed(alloc, guard, null, null);
+        return self.createSavepointNamed(alloc, guard, null, null, .{});
     }
 
     pub fn createNamedSavepoint(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, name: []const u8) !?SavepointInfo {
         if (name.len == 0 or name.len > 63) return error.InvalidSavepointName;
-        return self.createSavepointNamed(alloc, guard, name, null);
+        return self.createSavepointNamed(alloc, guard, name, null, .{});
     }
 
     pub const SqlSavepointAction = enum { create, rollback, release };
-    pub fn changeSqlSavepoint(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, name: []const u8, action: SqlSavepointAction, plan: @import("sql/session/command_producer.zig").ControlPlan) !?SavepointInfo {
+    pub fn changeSqlSavepoint(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, name: []const u8, action: SqlSavepointAction, plan: @import("sql/session/command_producer.zig").ControlPlan, context: RoutingContext) !?SavepointInfo {
         if (name.len == 0 or name.len > 63) return error.InvalidSavepointName;
-        const info = (try self.readInfo(txn_id)) orelse return null;
-        const guard = try self.mutation(alloc, txn_id, info.version.owner);
+        const info = (try self.readInfoControlled(txn_id, context)) orelse return null;
+        const guard = try self.mutationControlled(alloc, txn_id, info.version.owner, context);
         return switch (action) {
-            .create => self.createSavepointNamed(alloc, guard, name, plan),
-            .rollback => self.changeSavepoint(alloc, guard, .{ .name = name }, false, plan),
-            .release => self.changeSavepoint(alloc, guard, .{ .name = name }, true, plan),
+            .create => self.createSavepointNamed(alloc, guard, name, plan, context),
+            .rollback => self.changeSavepoint(alloc, guard, .{ .name = name }, false, plan, context),
+            .release => self.changeSavepoint(alloc, guard, .{ .name = name }, true, plan, context),
         };
     }
     fn sameNativeSnapshotOwner(resident: Session, durable: Session) bool {
@@ -7621,10 +7634,10 @@ pub const SessionRegistry = struct {
             std.mem.eql(u8, old.database, current.database) and std.mem.eql(u8, old.namespace, current.namespace);
     }
 
-    fn refreshDurableCandidate(self: *SessionRegistry, alloc: std.mem.Allocator, candidate: *Session, refresh: bool) !?[32]u8 {
+    fn refreshDurableCandidate(self: *SessionRegistry, alloc: std.mem.Allocator, candidate: *Session, refresh: bool, context: RoutingContext) !?[32]u8 {
         if (!refresh) return null;
         const durable = self.durable orelse return error.SqlConnectionUnavailable;
-        var latest = (try durable.savepointSnapshot(alloc, candidate.txn_id)) orelse return error.SqlTransactionNotActive;
+        var latest = (try durable.savepointSnapshot(alloc, candidate.txn_id, context)) orelse return error.SqlTransactionNotActive;
         errdefer latest.value.deinit(alloc);
         if (!latest.value.volatile_payload_available) return error.SqlRelationRecoveryIncomplete;
         // Durable metadata never carries a live retained-read capability. A
@@ -7638,22 +7651,23 @@ pub const SessionRegistry = struct {
         candidate.* = latest.value;
         return latest.digest;
     }
-    fn persistSavepoint(self: *SessionRegistry, session: Session, expected: ?[32]u8, plan: ?@import("sql/session/command_producer.zig").ControlPlan, control: ?@import("antfly_local_sources").storage_pessimistic_lock_authority.ledger.Control, guard: ?Mutation) !void {
+    fn persistSavepoint(self: *SessionRegistry, session: Session, expected: ?[32]u8, plan: ?@import("sql/session/command_producer.zig").ControlPlan, control: ?@import("antfly_local_sources").storage_pessimistic_lock_authority.ledger.Control, guard: ?Mutation, context: RoutingContext) !void {
         if (self.durable) |durable| try durable.saveScopedSession(session, expected, plan, control, null, self.max_record_bytes, .{
+            .context = context,
             .guard = guard,
             // The failed shell, rollback intent and lease renewal must
             // compare the admitted tenure in the same commit.
             .ttl_ns = if (plan != null and plan.?.failure and self.hasColocatedLease()) self.owner_lease_ttl_ns else null,
         }) else if (plan != null) return error.SqlConnectionUnavailable;
     }
-    fn createSavepointNamed(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, name: ?[]const u8, plan: ?@import("sql/session/command_producer.zig").ControlPlan) !?SavepointInfo {
+    fn createSavepointNamed(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, name: ?[]const u8, plan: ?@import("sql/session/command_producer.zig").ControlPlan, context: RoutingContext) !?SavepointInfo {
         const session_lock = self.sessionLock(guard.id);
-        session_lock.lock();
+        try session_lock.lockControlled(context);
         defer session_lock.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, guard.id)) orelse return null;
+        var candidate = (try self.loadSessionCloneControlled(alloc, guard.id, context)) orelse return null;
         errdefer candidate.deinit(alloc);
         if (!candidate.volatile_payload_available) return error.SqlRelationRecoveryIncomplete;
-        const digest = try self.refreshDurableCandidate(alloc, &candidate, plan != null);
+        const digest = try self.refreshDurableCandidate(alloc, &candidate, plan != null, context);
         const expected = try guard.version(candidate);
         if (candidate.commit_body_digest != null or candidate.external_preparation != null or candidate.terminal_commit != null or candidate.terminal_abort) return error.TransactionCommitSealed;
         if (self.max_savepoints) |limit| {
@@ -7686,7 +7700,7 @@ pub const SessionRegistry = struct {
         savepoint_inserted = true;
         touchSession(&candidate);
 
-        if (plan != null) try self.persistSavepoint(candidate, digest, plan, null, guard) else try self.persistUnscopedSavepoint(candidate, expected, guard);
+        if (plan != null) try self.persistSavepoint(candidate, digest, plan, null, guard, context) else try self.persistUnscopedSavepoint(candidate, expected, guard);
         self.mutex.lock();
         defer self.mutex.unlock();
         const publish_target = self.sessions.getPtr(guard.id) orelse return error.SessionRemovedDuringMutation;
@@ -7695,29 +7709,29 @@ pub const SessionRegistry = struct {
     }
 
     pub fn rollbackToSavepoint(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, savepoint_id: u64) !?SavepointInfo {
-        return self.changeSavepoint(alloc, guard, .{ .id = savepoint_id }, false, null);
+        return self.changeSavepoint(alloc, guard, .{ .id = savepoint_id }, false, null, .{});
     }
 
     pub fn releaseSavepoint(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, savepoint_id: u64) !?SavepointInfo {
-        return self.changeSavepoint(alloc, guard, .{ .id = savepoint_id }, true, null);
+        return self.changeSavepoint(alloc, guard, .{ .id = savepoint_id }, true, null, .{});
     }
 
     pub fn rollbackToNamedSavepoint(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, name: []const u8) !?SavepointInfo {
-        return self.changeSavepoint(alloc, guard, .{ .name = name }, false, null);
+        return self.changeSavepoint(alloc, guard, .{ .name = name }, false, null, .{});
     }
 
     pub fn releaseNamedSavepoint(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, name: []const u8) !?SavepointInfo {
-        return self.changeSavepoint(alloc, guard, .{ .name = name }, true, null);
+        return self.changeSavepoint(alloc, guard, .{ .name = name }, true, null, .{});
     }
 
-    fn changeSavepoint(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, target: union(enum) { id: u64, name: []const u8 }, release: bool, plan: ?@import("sql/session/command_producer.zig").ControlPlan) !?SavepointInfo {
+    fn changeSavepoint(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, target: union(enum) { id: u64, name: []const u8 }, release: bool, plan: ?@import("sql/session/command_producer.zig").ControlPlan, context: RoutingContext) !?SavepointInfo {
         const session_lock = self.sessionLock(guard.id);
-        session_lock.lock();
+        try session_lock.lockControlled(context);
         defer session_lock.unlock();
-        var candidate = (try self.loadSessionCloneAssumeStripe(alloc, guard.id)) orelse return null;
+        var candidate = (try self.loadSessionCloneControlled(alloc, guard.id, context)) orelse return null;
         errdefer candidate.deinit(alloc);
         if (!candidate.volatile_payload_available) return error.SqlRelationRecoveryIncomplete;
-        const digest = try self.refreshDurableCandidate(alloc, &candidate, plan != null);
+        const digest = try self.refreshDurableCandidate(alloc, &candidate, plan != null, context);
         const expected = try guard.version(candidate);
         if (candidate.commit_body_digest != null or candidate.external_preparation != null or candidate.terminal_commit != null or candidate.terminal_abort) return error.TransactionCommitSealed;
         const savepoint_id = switch (target) {
@@ -7790,7 +7804,7 @@ pub const SessionRegistry = struct {
         if (plan != null) try self.persistSavepoint(candidate, digest, plan, if (release)
             .{ .release_savepoint = .{ .transaction = guard.id, .first_child = savepoint_id, .parent = candidate.current_subtransaction } }
         else
-            .{ .rollback = .{ .transaction = guard.id, .first_aborted = savepoint_id } }, guard) else try self.persistUnscopedSavepoint(candidate, expected, guard);
+            .{ .rollback = .{ .transaction = guard.id, .first_aborted = savepoint_id } }, guard, context) else try self.persistUnscopedSavepoint(candidate, expected, guard);
         self.mutex.lock();
         defer self.mutex.unlock();
         const publish_target = self.sessions.getPtr(guard.id) orelse return error.SessionRemovedDuringMutation;
@@ -17201,13 +17215,13 @@ test "durable SQL session restores generation after child rollback and retains f
     first.preparation = try std.json.Stringify.valueAlloc(arena, prepared, .{});
     try std.testing.expectError(error.Forbidden, registry.sqlGenerationBinding(arena, info.txn_id, "bob", first.target, true));
     try std.testing.expect((try registry.sqlGenerationBinding(arena, info.txn_id, "alice", first.target, true)).entry == null);
-    try std.testing.expectError(error.Forbidden, registry.stageSqlGeneration(a, info.txn_id, "bob", first));
+    try std.testing.expectError(error.Forbidden, registry.stageSqlGeneration(a, info.txn_id, "bob", first, .{}));
     durable.fail_writes_for_test = true;
-    try std.testing.expectError(error.InjectedSessionStoreFailure, registry.stageSqlGeneration(a, info.txn_id, "alice", first));
+    try std.testing.expectError(error.InjectedSessionStoreFailure, registry.stageSqlGeneration(a, info.txn_id, "alice", first, .{}));
     try std.testing.expectEqual(@as(usize, 0), registry.sessions.get(info.txn_id).?.sql.?.catalog_generations.entries.items.len);
     durable.fail_writes_for_test = false;
-    try registry.stageSqlGeneration(a, info.txn_id, "alice", first);
-    try registry.stageSqlGeneration(a, info.txn_id, "alice", first);
+    try registry.stageSqlGeneration(a, info.txn_id, "alice", first, .{});
+    try registry.stageSqlGeneration(a, info.txn_id, "alice", first, .{});
     try std.testing.expect(registry.sessions.get(info.txn_id).?.sql.?.characteristics_locked);
     try std.testing.expectError(error.UnsupportedSqlExecution, registry.cloneCommitRequest(a, info.txn_id, null));
     try std.testing.expect(!registry.commitBeforeExecution(a, info.txn_id));
@@ -17217,10 +17231,10 @@ test "durable SQL session restores generation after child rollback and retains f
     child.creation_guard = null;
     child.previous = prepared.previous;
     second.preparation = try std.json.Stringify.valueAlloc(arena, child, .{});
-    try std.testing.expectError(error.InvalidTransactionSessionRecord, registry.stageSqlGeneration(a, info.txn_id, "alice", first));
-    var stale = (try durable.savepointSnapshot(a, info.txn_id)).?;
+    try std.testing.expectError(error.InvalidTransactionSessionRecord, registry.stageSqlGeneration(a, info.txn_id, "alice", first, .{}));
+    var stale = (try durable.savepointSnapshot(a, info.txn_id, .{})).?;
     defer stale.value.deinit(a);
-    try registry.stageSqlGeneration(a, info.txn_id, "alice", second);
+    try registry.stageSqlGeneration(a, info.txn_id, "alice", second, .{});
     const child_binding = try registry.sqlGenerationBinding(arena, info.txn_id, "alice", first.target, true);
     try std.testing.expectEqual(point.savepoint_id, child_binding.subtransaction);
     try std.testing.expect(child_binding.entry.?.sameDeclaration(second));
@@ -17251,7 +17265,7 @@ test "durable SQL session restores generation after child rollback and retains f
     successor_definition.creation_guard = null;
     successor_definition.previous = prepared.previous;
     successor.preparation = try std.json.Stringify.valueAlloc(arena, successor_definition, .{});
-    try reopened.stageSqlGeneration(a, info.txn_id, "alice", successor);
+    try reopened.stageSqlGeneration(a, info.txn_id, "alice", successor, .{});
     _ = (try reopened.releaseNamedSavepoint(a, try reopened.mutation(a, info.txn_id, info.version.owner), "child")).?;
     var released = (try durable.load(info.txn_id)).?;
     defer released.deinit(a);
@@ -17405,7 +17419,7 @@ test "SQL generation intents frozen births survive key reuse cold reopen and sav
         const guard = try registry.mutation(a, transaction, begun.version.owner);
         const entry = try Helper.entry(a, transaction);
         defer a.free(entry.preparation);
-        try registry.stageSqlGeneration(a, transaction, "alice", entry);
+        try registry.stageSqlGeneration(a, transaction, "alice", entry, .{});
         {
             var forged = try Helper.statement(a, entry,
                 \\{"read_set":[],"tables":{"rows":{"inserts":{"a":{"n":1}}}}}

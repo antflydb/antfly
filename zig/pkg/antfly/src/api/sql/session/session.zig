@@ -159,7 +159,7 @@ pub const Coordinator = struct {
         const fence = self.context.sql_command_fence orelse return error.SqlConnectionBusy;
         const store = self.server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
         phase.* = .session;
-        var state = (try self.server.txn_sessions.getSqlState(self.server.alloc, id)) orelse return error.SqlTransactionNotActive;
+        var state = (try self.server.txn_sessions.readSqlStateControlled(self.server.alloc, id, null, self.context)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(self.server.alloc);
         const connection = state.connection_id orelse return error.SqlConnectionNotFound;
         const producer = @import("command_producer.zig");
@@ -187,7 +187,7 @@ pub const Coordinator = struct {
             try self.context.ensureActive();
             plan.now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
             phase.* = .publication;
-            _ = (self.server.txn_sessions.changeSqlSavepoint(self.server.alloc, id, name, action, plan) catch |err| switch (err) {
+            _ = (self.server.txn_sessions.changeSqlSavepoint(self.server.alloc, id, name, action, plan, self.context) catch |err| switch (err) {
                 // A failed source CAS aborts the whole SQL publication. Only
                 // that proven pre-publication failure permits replanning.
                 error.SqlConnectionChanged => continue,
@@ -204,12 +204,20 @@ pub const Coordinator = struct {
     /// work under a bounded cleanup budget. The failed SQL shell stays attached.
     pub fn failed(ptr: *anyopaque, scope: sql.Scope, id: sql.Id) !void {
         const self: *Coordinator = @ptrCast(@alignCast(ptr));
-        const guard = try self.server.txn_sessions.mutation(self.server.alloc, id, self.server.localSessionNodeId());
-        return failedAdmitted(ptr, scope, guard);
+        return self.failedWithCleanup(scope, id, cleanupContext(self.context));
+    }
+
+    pub fn failedWithCleanup(self: *Coordinator, scope: sql.Scope, id: sql.Id, cleanup: operation.RequestContext) !void {
+        const guard = try self.server.txn_sessions.mutationControlled(self.server.alloc, id, self.server.localSessionNodeId(), cleanup);
+        return self.failGuarded(scope, guard, cleanup);
     }
 
     pub fn failedAdmitted(ptr: *anyopaque, scope: sql.Scope, guard: transactions.Mutation) !void {
         const self: *Coordinator = @ptrCast(@alignCast(ptr));
+        return self.failGuarded(scope, guard, cleanupContext(self.context));
+    }
+
+    fn failGuarded(self: *Coordinator, scope: sql.Scope, guard: transactions.Mutation, cleanup: operation.RequestContext) !void {
         var stage: enum { inspect, command, snapshot, cancel, publish, drain } = .inspect;
         errdefer if (comptime @import("builtin").mode == .debug) {
             std.debug.print("SQL failure cleanup stage={s}\n", .{@tagName(stage)});
@@ -217,10 +225,10 @@ pub const Coordinator = struct {
         const id = guard.id;
         const old = self.context;
         defer self.context = old;
-        self.context = cleanupContext(old);
+        self.context = cleanup;
         const fence = self.context.sql_command_fence orelse return error.SqlConnectionBusy;
         const store = self.server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-        var state = (try self.server.txn_sessions.getSqlState(self.server.alloc, id)) orelse return error.SqlTransactionNotActive;
+        var state = (try self.server.txn_sessions.readSqlStateControlled(self.server.alloc, id, null, self.context)) orelse return error.SqlTransactionNotActive;
         defer state.deinit(self.server.alloc);
         if (state.execution_started or state.terminal != null or state.terminal_prepare or state.terminal_abort) return error.TransactionCommitSealed;
         const connection = state.connection_id orelse return error.SqlConnectionNotFound;
@@ -265,7 +273,7 @@ pub const Coordinator = struct {
             };
             plan.now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
             stage = .publish;
-            self.server.txn_sessions.failSqlWithControl(self.server.alloc, guard, plan) catch |err| switch (err) {
+            self.server.txn_sessions.failSqlWithControl(self.server.alloc, guard, plan, self.context) catch |err| switch (err) {
                 error.SqlConnectionChanged => continue,
                 else => return err,
             };

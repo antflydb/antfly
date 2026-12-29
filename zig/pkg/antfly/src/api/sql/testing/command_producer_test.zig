@@ -1655,6 +1655,71 @@ fn coldSavepointControl(metadata: *storage.RaftApplyStore, source: *transactions
     return error.SavepointControlDidNotConverge;
 }
 
+test "SQL command producer native savepoint follows the current journal across a catalog handoff" {
+    const Erased = local.storage_backend_erased;
+    const Route = struct {
+        current: *Erased.Store,
+        writes: usize = 0,
+
+        fn read(raw: *anyopaque, _: A, _: local.api_operation.RequestContext, _: []const []const u8) !Erased.ReadTxn {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.current.beginRead();
+        }
+        fn write(raw: *anyopaque, _: A, context: local.api_operation.RequestContext, _: []const []const u8) !Erased.WriteTxn {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), context.deadline_ns);
+            self.writes += 1;
+            if (self.writes == 1) return error.SessionLeaseLost;
+            return self.current.beginWrite();
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/routed-savepoint", .{tmp.sub_path});
+    defer a.free(path);
+    var metadata = try storage.RaftApplyStore.init(a, .{ .root_dir = path });
+    defer metadata.deinit();
+    var backend = local.storage_mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var previous = try backend.runtimeStore(a, .{ .name = "former" });
+    defer previous.deinit();
+    var current = try backend.runtimeStore(a, .{ .name = "successor" });
+    defer current.deinit();
+    var source = transactions.DurableSessionStore.initRuntime(a, &current);
+    defer source.deinitVolatilePayloads();
+    var registry = transactions.SessionRegistry.init(&source);
+    defer registry.deinit(a);
+    var native: Native = .{ .metadata = &metadata };
+    try setup(&metadata, &source, false, &native);
+    try native.until(&source, .idle, 2);
+    const ticket = try begin(&native, &source, 20);
+    const fence = try execute(&source, ticket);
+    const txn = try attachedTransaction(&native, &source, &registry, fence);
+    var plan = try savepointPlan(&native, &source, txn);
+    defer plan.deinit();
+
+    // The connection still belongs to this gateway. Only the routed store
+    // holds its transaction, command and lease after the catalog moves.
+    var route: Route = .{ .current = &current };
+    source.backend = .{ .runtime = &previous };
+    source.routing_access = .{ .ptr = &route, .vtable = &.{ .read = Route.read, .write = Route.write } };
+    try std.testing.expectError(error.DeadlineExceeded, registry.changeSqlSavepoint(a, txn, "expired", .create, plan.value, .{ .deadline_ns = 1 }));
+    try std.testing.expectEqual(@as(usize, 0), route.writes);
+    // Losing the first read cut before opening a writer permits another
+    // comparison with exactly the same plan and caller deadline.
+    const point = (try registry.changeSqlSavepoint(a, txn, "resumed", .create, plan.value, .{ .deadline_ns = std.math.maxInt(u64) })) orelse return error.TestExpectedSession;
+    try std.testing.expectEqual(@as(u64, 1), point.savepoint_id);
+    try std.testing.expectEqual(@as(usize, 2), route.writes);
+    var reopened = transactions.DurableSessionStore.initRuntime(a, &current);
+    defer reopened.deinitVolatilePayloads();
+    var saved = (try reopened.load(txn)) orelse return error.TestExpectedSession;
+    defer saved.deinit(a);
+    try std.testing.expect(saved.savepoints.contains(point.savepoint_id));
+    var stale = transactions.DurableSessionStore.initRuntime(a, &previous);
+    defer stale.deinitVolatilePayloads();
+    try std.testing.expect(try stale.load(txn) == null);
+}
+
 test "SQL command producer native savepoint publication atomically rewinds SQL and reparents locks through cold lost control replies" {
     const advisory = @import("../session/advisory_execution.zig");
     const Datum = local.sql_scalar.Datum;
@@ -1696,7 +1761,7 @@ test "SQL command producer native savepoint publication atomically rewinds SQL a
         for (1..3) |ordinal| {
             var plan = try savepointPlan(&native, &source, txn);
             defer plan.deinit();
-            const point = (try registry.changeSqlSavepoint(a, txn, if (ordinal == 1) "outer" else "inner", .create, plan.value)).?;
+            const point = (try registry.changeSqlSavepoint(a, txn, if (ordinal == 1) "outer" else "inner", .create, plan.value, .{})).?;
             try std.testing.expectEqual(@as(u64, @intCast(ordinal)), point.savepoint_id);
             var lock = try advisory.Machine.init(advisoryFrame(&source, fence), .pg_advisory_xact_lock, &.{Datum.json(.{ .integer = @intCast(ordinal) })}, .{ .id = txn, .subtransaction = point.savepoint_id }, native.nonce());
             _ = try finishMachine(&native, &lock);
@@ -1711,7 +1776,7 @@ test "SQL command producer native savepoint publication atomically rewinds SQL a
             var plan = try savepointPlan(&native, &source, txn);
             defer plan.deinit();
             source.fail_savepoint_publication_for_test = failure;
-            try std.testing.expectError(error.InjectedSessionStoreFailure, registry.changeSqlSavepoint(a, txn, "outer", .rollback, plan.value));
+            try std.testing.expectError(error.InjectedSessionStoreFailure, registry.changeSqlSavepoint(a, txn, "outer", .rollback, plan.value, .{}));
             source.fail_savepoint_publication_for_test = null;
             var state = (try registry.getSqlState(a, txn)).?;
             defer state.deinit(a);
@@ -1732,8 +1797,8 @@ test "SQL command producer native savepoint publication atomically rewinds SQL a
         {
             var plan = try savepointPlan(&native, &source, txn);
             defer plan.deinit();
-            _ = (try registry.changeSqlSavepoint(a, txn, "inner", .release, plan.value)).?;
-            try std.testing.expectError(error.SqlConnectionChanged, registry.changeSqlSavepoint(a, txn, "outer", .rollback, plan.value));
+            _ = (try registry.changeSqlSavepoint(a, txn, "inner", .release, plan.value, .{})).?;
+            try std.testing.expectError(error.SqlConnectionChanged, registry.changeSqlSavepoint(a, txn, "outer", .rollback, plan.value, .{}));
         }
         // SQL release is durable before native reparenting begins. No public
         // legacy path may mutate savepoints through this in-flight owner.
@@ -1777,7 +1842,7 @@ test "SQL command producer native savepoint publication atomically rewinds SQL a
         {
             var plan = try savepointPlan(&native, &source, txn);
             defer plan.deinit();
-            _ = (try registry.changeSqlSavepoint(a, txn, "outer", .rollback, plan.value)).?;
+            _ = (try registry.changeSqlSavepoint(a, txn, "outer", .rollback, plan.value, .{})).?;
         }
         // Before any native cleanup, the actual persisted SQL state is already
         // rewound, while every old native grant is still held conservatively.
@@ -3788,7 +3853,7 @@ test "SQL command producer native atomically publish failure rollback and resume
             defer plan.deinit();
             plan.value.failure = true;
             source.fail_savepoint_publication_for_test = failure;
-            try std.testing.expectError(error.InjectedSessionStoreFailure, registry.failSqlWithControl(a, admitted, plan.value));
+            try std.testing.expectError(error.InjectedSessionStoreFailure, registry.failSqlWithControl(a, admitted, plan.value, .{}));
             source.fail_savepoint_publication_for_test = null;
             var persisted = (try source.loadInto(a, txn)).?;
             defer persisted.deinit(a);
@@ -3810,8 +3875,8 @@ test "SQL command producer native atomically publish failure rollback and resume
             try std.testing.expect(control == .plan and control.plan.failure);
             var stale = admitted;
             stale.tenure = 123;
-            try std.testing.expectError(error.SessionLeaseLost, registry.failSqlWithControl(a, stale, control.plan));
-            try registry.failSqlWithControl(a, admitted, control.plan);
+            try std.testing.expectError(error.SessionLeaseLost, registry.failSqlWithControl(a, stale, control.plan, .{}));
+            try registry.failSqlWithControl(a, admitted, control.plan, .{});
         }
         // An observation failure and a lost control reply leave the SQL
         // shell failed. Only its original executing ticket can rejoin.

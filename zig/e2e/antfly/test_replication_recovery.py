@@ -1153,7 +1153,7 @@ def _rolling_restarts(cluster, record_property, *, backlog):
 
 @backups._replication_backends(auth_enabled=True)
 def test_sql_notification_cursor_survives_cold_quorums(three_by_three_backup_cluster):
-    """A lost page reply must survive owner restart without resubmitting SQL."""
+    """Move the catalog during a savepoint, then recover a lost page reply."""
     cluster = three_by_three_backup_cluster
     listener, sender = cluster.data_api_urls[1:]
     with requests.Session() as session:
@@ -1187,7 +1187,17 @@ def test_sql_notification_cursor_survives_cold_quorums(three_by_three_backup_clu
             "NOTIFY usage_events, 'first'",
             "SAVEPOINT child",
             "NOTIFY usage_events, 'removed'",
-            "ROLLBACK TO child",
+        ):
+            execute(sender, writer, statement)
+        # Keep the SQL issuer running while the current catalog owner
+        # disappears. Reopen only its two peers. The rollback through a
+        # different gateway has to use the original transaction and savepoint.
+        owner = cluster.wait_for_metadata_work_owner()
+        survivors = tuple(index for index in range(3) if index != owner)
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        assert cluster.wait_for_metadata_work_owner() in survivors
+        execute(listener, writer, "ROLLBACK TO child")
+        for statement in (
             "NOTIFY usage_events, 'first'",
             "NOTIFY usage_events, 'second'",
             "RELEASE child",

@@ -59,7 +59,8 @@ pub const WireTemporaryRead = struct {
             .runtime => |backend| blk: {
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
-                    var txn = try store.beginRoutingRead(backend, context);
+                    const logical = try record.key(&self.id);
+                    var txn = try store.beginRoutingReadForKeys(backend, context, &.{ &producer.sourceKey(self.id), &logical });
                     defer txn.abort();
                     break :blk self.captureTxn(a, &txn) catch |err| {
                         if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;

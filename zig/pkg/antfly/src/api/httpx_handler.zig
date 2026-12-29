@@ -5340,7 +5340,11 @@ pub const AntflyApiHandler = struct {
         const parsed = std.json.parseFromSlice(data_locks.FailedRootProof, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid SQL failed root proof request");
         defer parsed.deinit();
-        const proven = data_locks.proveLocalFailedRoot(self.api_server, ctx.allocator, parsed.value) catch |err| return switch (err) {
+        var context = operationContext(ctx, null).platformDeadline() catch return textResponse(ctx, 408, "SQL failed root proof deadline expired");
+        const deadline = platform_time.monotonicNs() +| data_locks.failed_root_timeout_ms * std.time.ns_per_ms;
+        context.deadline_ns = @min(context.deadline_ns orelse deadline, deadline);
+        context.deadline_io = null;
+        const proven = data_locks.proveLocalFailedRoot(self.api_server, ctx.allocator, context, parsed.value) catch |err| return switch (err) {
             error.InvalidLockOwner, error.InvalidLockEffect => textResponse(ctx, 400, "invalid SQL failed root proof request"),
             else => textResponse(ctx, 503, "SQL failed root proof unavailable"),
         };

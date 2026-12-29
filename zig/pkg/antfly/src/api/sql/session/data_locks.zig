@@ -27,17 +27,18 @@ const A = std.mem.Allocator;
 pub const FailedRootProof = @import("command_producer.zig").FailedRootProof;
 pub const failed_root_path = @import("../../../internal/routes.zig").base ++ "/sql/failed-root-proof";
 pub const failed_root_max_bytes = 4096;
+pub const failed_root_timeout_ms = 3_000;
 
-pub fn proveLocalFailedRoot(server: *Server, a: A, proof: FailedRootProof) !bool {
+pub fn proveLocalFailedRoot(server: *Server, a: A, context: operation.RequestContext, proof: FailedRootProof) !bool {
     try proof.validate();
     if (proof.registration.lease.node != server.localSessionNodeId()) return false;
     const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-    return proof.read(store, a);
+    return proof.read(store, a, context);
 }
 
 fn proveFailedRoot(server: *Server, a: A, context: operation.RequestContext, proof: FailedRootProof) !bool {
     const origin = proof.registration.lease.node;
-    if (origin == server.localSessionNodeId()) return proveLocalFailedRoot(server, a, proof);
+    if (origin == server.localSessionNodeId()) return proveLocalFailedRoot(server, a, context, proof);
     // The active SQL shell and its control intent may belong to the ingress
     // node's persistent session store. A receiving data leader has a fresh
     // catalog cut, but has to ask that exact issuer for the local half.
@@ -48,8 +49,8 @@ fn proveFailedRoot(server: *Server, a: A, context: operation.RequestContext, pro
     defer a.free(uri);
     var client = @import("../../http_client.zig").ApiHttpClient.init(a, server.cfg.session_executor orelse return error.Unavailable);
     _ = client.withInternalServiceAuth(server.cfg.internal_service_secret, server.cfg.internal_service_issuer);
-    var cancellation = @import("../../../raft/transport/http_common.zig").RequestCancellation.fromToken(context.cancellation);
-    const timeout = @min((try context.remainingTimeoutMs()) orelse 3_000, 3_000);
+    var cancellation = local.common_http_http_common.RequestCancellation.fromToken(context.cancellation);
+    const timeout = @min((try context.remainingTimeoutMs()) orelse failed_root_timeout_ms, failed_root_timeout_ms);
     return client.fetchInternalControlReceipt(bool, uri, failed_root_path, failed_root_max_bytes, proof, timeout, &cancellation) catch |err| switch (err) {
         error.Canceled, error.Cancelled, error.DeadlineExceeded, error.OutOfMemory, error.Forbidden => return err,
         else => return error.GroupLeaderUnavailable,

@@ -18399,8 +18399,9 @@ test "standalone native SQL connection enrolls the real durable producer before 
     var substituted = owner;
     substituted.principal_digest[0] ^= 1;
     const now = platform_time.realtimeNs() / std.time.ns_per_ms;
-    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, producer.markTemporaryOwner(&sessions, substituted, loan.fence, "default", now));
-    try producer.markTemporaryOwner(&sessions, owner, loan.fence, "default", now);
+    try std.testing.expectError(error.SqlTemporaryRelationNotOwned, producer.markTemporaryOwner(&sessions, substituted, loan.fence, "default", now, .{}));
+    try std.testing.expectError(error.DeadlineExceeded, producer.markTemporaryOwner(&sessions, owner, loan.fence, "default", now, .{ .deadline_ns = 1 }));
+    try producer.markTemporaryOwner(&sessions, owner, loan.fence, "default", now, .{});
     var retained = (try producer.load(&sessions, a, connection)) orelse return error.TestUnexpectedResult;
     defer retained.deinit();
     try std.testing.expect(retained.value.temporary_owner.?.eql(owner));

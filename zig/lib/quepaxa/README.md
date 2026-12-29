@@ -1941,19 +1941,50 @@ once. The paired run also passed session mutations across gateways, MCP
 creation with a foreign key and delayed drop delivery after name reuse
 and cold quorum recovery.
 
-Both previously failing relational cases in the
+Both relational cases in the
 [managed checkpoint suite](../../e2e/antfly/test_managed_enrollment.py)
 passed with AES-GCM file encryption and strict post-quantum transport.
-The `managed-checkpoints` run did not verify volume encryption.
 Both profiles use a QuePaxa catalog. Ordinary shards run on Raft in
 one profile and QuePaxa in the other. Protected files use a dedicated
 Raft cohort in both. A receipt probe can move past
 a stale voter while its caller still has time. Losing a response to the
 write does not authorize a new write identity.
 
-These runs used the stripped arm64 macOS Debug server with local
-inference disabled, SHA-256
+The gateway and initial checkpoint runs used the stripped arm64 macOS
+Debug server with local inference disabled, SHA-256
 `034d3cb2275a354cbc4127828d2aca74b1fa4de561321961a93e293193052b09`.
+The initial run checked file encryption only. Both relational catch-up
+profiles then passed on verified encrypted APFS volumes with the same
+build options and SHA-256
+`17d202679f2ad237cb2d59c6d5b93863cc66fb9bc1fd33ca6c36f26c9956c1ca`.
+Each exercised 4,160 writes while compacting and transferring a checkpoint.
+
+The [SQL command tests](../../pkg/antfly/src/api/sql/testing/command_producer_test.zig)
+exercise lost registration, readiness and completion replies. Recovery
+checks the exact command record and its work marker at a single cut.
+Only the gateway that received a successful admission can execute the
+statement. Observing an executing ticket after a lost reply cannot
+authorize another dispatch. The gateway surrenders an unused ticket
+even when its caller has canceled. Shutdown uses one deadline across
+the scan and conditional journal edits. If a busy writer exhausts that
+budget, shutdown reports incomplete recovery and keeps the outstanding
+record for a later pass.
+
+SQL savepoints, failed-transaction rollback and private relation
+publication use the routed session journal for both the predecessor
+and its guarded update. A gateway can keep its socket after the catalog
+has moved. A test leaves its former store empty, expires one request
+and rejects the next attempt before the writer opens. The successor
+retains exactly one savepoint.
+
+The [notification test](../../e2e/antfly/test_replication_recovery.py)
+passed four consecutive times per engine. It stops all metadata voters
+inside a savepoint, reopens the two peers of the former owner, and rolls
+back through another gateway. After a second cold restart it checks the
+unacknowledged page and excludes the rolled-back notification. The same
+stripped arm64 macOS Debug server passed 18 paired SQL lifecycle and
+recovery cases with local inference disabled, SHA-256
+`2e5a526e5ad5df6ad5beb1b851f03aa525089dcb12ac490e8e0e26168eb7ef56`.
 
 ### December 29 UTC encrypted split recovery
 

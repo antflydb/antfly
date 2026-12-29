@@ -133,7 +133,7 @@ pub fn create(root: *Root, allocators: catalog.DdlAllocators, input: catalog.Cre
         .target = target,
         .preparation = try std.json.Stringify.valueAlloc(a, prepared, .{}),
     };
-    try server.txn_sessions.stageSqlGeneration(server.alloc, id, principal, entry);
+    try server.txn_sessions.stageSqlGeneration(server.alloc, id, principal, entry, root.context);
     return .{ .mutation_outcome = null };
 }
 
@@ -226,7 +226,7 @@ pub fn truncate(root: *Root, alloc: A, ddl: local.sql_ast.CatalogDdl) !catalog.D
         .preparation = try std.json.Stringify.valueAlloc(a, next, .{}),
     };
     try bindTransaction(root, a, principal, binding.connection_id, transaction);
-    try root.server.txn_sessions.stageSqlGeneration(root.server.alloc, transaction, principal, entry);
+    try root.server.txn_sessions.stageSqlGeneration(root.server.alloc, transaction, principal, entry, root.context);
     return .{ .mutation_outcome = null };
 }
 
