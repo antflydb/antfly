@@ -302,8 +302,11 @@ fn checkLookupOptionsActive(opts: db_mod.types.LookupOptions) !void {
 
 fn requireCapturedGroupRead(fence: metadata_api.CatalogRouteFence, group_id: u64, key: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !void {
     try checkLookupOptionsActive(opts);
-    if (group_id != fence.route.group_id or consistency != .read_index or
-        !table_read_source.PrivateLookup.isCapturedGroupRead(key, opts)) return error.InvalidArgument;
+    if (group_id != fence.route.group_id or consistency != .read_index) return error.InvalidArgument;
+    const controls = table_read_source.PrivateLookup;
+    if (controls.isCapturedGroupRead(key, opts)) return;
+    if (fence.route.execution == .native_local and controls.isCapturedNativeStatus(opts)) return;
+    return error.InvalidArgument;
 }
 
 fn lookupRemainingTimeoutMs(opts: db_mod.types.LookupOptions) !?u32 {
@@ -39428,7 +39431,12 @@ test "SQL relation lifetime snapshot cohorts retain native routes Boot authority
             var source_value = fixture.source();
             source_value.route_fence = captured;
             const rpc_scope: registry.Scope = .{ .principal = @splat(1), .authorization_revision = 1, .table_id = 7, .group_id = 11, .topology_revision = 3, .schema_version = 1 };
-            const body = if (std.mem.indexOf(u8, request.uri, "&_relational_integrity_catalog=true") != null) catalog: {
+            const body = if (std.mem.indexOf(u8, request.uri, "&_relational_topology=") != null) actual: {
+                try std.testing.expect(std.mem.indexOf(u8, request.uri, "sql_relation_binding") != null);
+                var response = (try source_value.lookupGroupLocal(alloc, 11, "rows", "", .{ .relational_topology_json = "{\"mode\":\"sql_relation_binding\"}" }, .read_index)).?;
+                defer response.deinit(alloc);
+                break :actual try alloc.dupe(u8, response.json);
+            } else if (std.mem.indexOf(u8, request.uri, "&_relational_integrity_catalog=true") != null) catalog: {
                 var response = (try source_value.lookupGroupLocal(alloc, 11, "rows", "", .{ .relational_integrity_catalog = true }, .read_index)) orelse return error.TestExpectedIntegrityCatalog;
                 defer response.deinit(alloc);
                 break :catalog try alloc.dupe(u8, response.json);
@@ -39562,6 +39570,29 @@ test "SQL relation lifetime snapshot cohorts retain native routes Boot authority
     try std.testing.expectEqualStrings(ordinary_wire, owned_wire);
     for ([_]u64{ 7, 99 }) |node_id| {
         fixture.local_node = node_id;
+        // The constraint-status coordinator already captured the owner.
+        // Only the remote gateway should forward the physical binding read.
+        point.route_fence = point_fence;
+        point.route_fence.?.admission_sql_relation_owner = minter.owner;
+        var captured_opts = point_opts;
+        captured_opts.route_captured_group = true;
+        const calls_before = fixture.rpc_calls;
+        var captured_point = (try routed.source().lookupCapturedGroup(a, point.route_fence.?, "rows", "", point_opts, .read_index)) orelse return error.TestExpectedNativeBinding;
+        defer captured_point.deinit(a);
+        try std.testing.expectEqualStrings(actual_point.json, captured_point.json);
+        try std.testing.expectEqual(calls_before + @as(usize, @intFromBool(node_id != 7)), fixture.rpc_calls);
+        captured_opts.relational_activation_json = "{\"mode\":\"status\"}";
+        try std.testing.expectError(error.InvalidArgument, point.lookupGroupLocal(a, 11, "rows", "", captured_opts, .read_index));
+        captured_opts.relational_topology_json = "";
+        try requireCapturedGroupRead(point_fence, 11, "", captured_opts, .read_index);
+        var replicated = point_fence;
+        replicated.route.execution = .replicated;
+        try std.testing.expectError(error.InvalidArgument, requireCapturedGroupRead(replicated, 11, "", captured_opts, .read_index));
+        captured_opts.relational_activation_json = "";
+        captured_opts.relational_index_status_json = "{\"name\":\"by_id\",\"schema_version\":1}";
+        try requireCapturedGroupRead(point_fence, 11, "", captured_opts, .read_index);
+        captured_opts.privacy_original = true;
+        try std.testing.expectError(error.InvalidArgument, requireCapturedGroupRead(point_fence, 11, "", captured_opts, .read_index));
         const validations_before = fixture.validations;
         var actual_catalog = (try routed.source().lookup(a, "rows", "", owned_opts, .read_index)) orelse return error.TestExpectedIntegrityCatalog;
         try std.testing.expect(fixture.validations > validations_before);
