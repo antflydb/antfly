@@ -3374,14 +3374,18 @@ fn executeMultiTableCommitOnce(
         for (participants.items) |participant| if (participant.source_producer != .unlabelled) return error.ChangefeedCapabilityUnsupported;
     }
 
-    // Older leaders cannot validate the decision fence. Reject a fresh
-    // stateless batch before BEGIN, without changing producer or retry identity.
+    // Older leaders cannot validate the decision fence. Check the routed
+    // participants, including those added by cross-table constraints. Routing
+    // has already proved the transaction has one producer. A retained ID can
+    // refer to an existing decision and must still reach the coordinator.
     if (options.transaction_protocol) |protocol| {
-        if (!options.retain_terminal and participants.items.len > 1) {
+        if (!options.retain_terminal and participants.items.len > 1 and participants.items[0].source_producer == .ordinary) {
             for (participants.items) |participant| {
                 try options.completion_context.cancellation.check();
-                if (!try protocol.probe(protocol.ptr, alloc, participant.group_id, options.completion_context.cancellation))
+                if (!try protocol.probe(protocol.ptr, alloc, participant.group_id, options.completion_context.cancellation)) {
+                    std.log.debug("transaction decoder unavailable before BEGIN group={} participants={}", .{ participant.group_id, participants.items.len });
                     return error.PreDispatchDecisionAdmissionUnavailable;
+                }
             }
         }
     }
@@ -9332,8 +9336,19 @@ fn consumerTests() type {
                     var options: ExecuteOptions = .{ .transaction_protocol = .{ .ptr = &probe, .probe = Probe.choose } };
                     try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), blocked.worker(), @splat(30), 10, 11, &labelled, .write, null, options));
                     try std.testing.expectEqual(@as(usize, 2), probe.probes);
+                    const cross_table = [_]TableCommitRequest{
+                        .{ .table_name = "docs", .source_producer = producer, .writes = &.{.{ .key = "doc:a", .value = "{}" }} },
+                        .{ .table_name = "audit", .source_producer = producer, .writes = &.{.{ .key = "log", .value = "{}" }} },
+                    };
+                    probe.probes = 0;
+                    try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), blocked.worker(), @splat(32), 10, 11, &cross_table, .write, null, options));
+                    try std.testing.expectEqual(@as(usize, 2), probe.probes);
+                    try std.testing.expectEqual(@as(usize, 0), blocked.status_calls);
+                    try std.testing.expectEqual(@as(usize, 0), blocked.prepares.items.len);
                     options.retain_terminal = true;
                     try std.testing.expectError(error.CommitDecisionUnknown, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), blocked.worker(), @splat(31), 10, 11, &labelled, .write, null, options));
+                    try std.testing.expectEqual(@as(usize, 2), probe.probes);
+                    try std.testing.expectError(error.CommitDecisionUnknown, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), blocked.worker(), @splat(33), 10, 11, &cross_table, .write, null, options));
                     try std.testing.expectEqual(@as(usize, 2), probe.probes);
                 }
                 var untouched = Recorder{};

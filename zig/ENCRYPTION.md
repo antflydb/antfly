@@ -16392,9 +16392,10 @@ until both metadata and data voters have upgraded. During a data-first
 roll, a released metadata group can still reject decision admission
 after the last data restart. Released data leaders cannot validate
 the version 2 decision fence used to guard commits during topology
-changes. For ordinary stateless batches on one table, the upgraded
-coordinator checks locally hosted Raft participant groups before the
-first non-history BEGIN. A group below the required protocol floor
+changes. For ordinary stateless batches spanning multiple groups, the
+upgraded coordinator checks locally hosted Raft participants, including
+those added by foreign keys, before the first non-history BEGIN.
+A group below the required protocol floor
 must pass a peer preflight. If that fails, the coordinator returns
 HTTP 503 with `transaction_precommit_aborted`. Preserve the entire
 batch for retry after the roll. Never split an atomic operation into

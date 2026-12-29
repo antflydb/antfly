@@ -23612,9 +23612,8 @@ pub const ProvisionedTableWriteSource = struct {
             sync_level,
             if (comptime build_options.with_tla) tracing.stderrAntflyTraceWriter() else null,
             .{
-                .transaction_protocol = if (live_catalog and attempt == .ephemeral and self.replicated_batcher != null and
-                    self.replicated_batcher.?.vtable.transaction_protocol_ready != null and tables.len == 1 and
-                    tables[0].source_producer == .ordinary)
+                .transaction_protocol = if (live_catalog and self.replicated_batcher != null and
+                    self.replicated_batcher.?.vtable.transaction_protocol_ready != null)
                     .{ .ptr = self, .probe = transactionProtocolReady }
                 else
                     null,
