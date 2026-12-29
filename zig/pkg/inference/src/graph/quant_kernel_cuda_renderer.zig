@@ -1040,7 +1040,7 @@ fn downQ8Plan(
         .kind = kind,
         .route = .{ .format = .q4_0, .row_bucket = .rows_1, .epilogue = .gated_down, .dispatch = .mmv },
         .kernel_id = kernel_id,
-        .production_baseline = "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
+        .production_baseline = "antfly_linear_q4_0_q8_1_f32_row_w8",
         .production_enabled = production_enabled,
         .launch = .{
             .grid = .output_cols,

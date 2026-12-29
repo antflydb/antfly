@@ -8048,9 +8048,7 @@ pub const CudaCompute = struct {
             !cudaQ4_0PairQ8_1Tile8Enabled() and !cudaQ4_0PairActivationQ8_1Tile8Enabled() and
             cudaQ4_0PairActivationQ8_1Tile4W8Enabled(2048) and
             env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RMS_Q8_1_MIRROR", true) and
-            !env.getenvBool("ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_ROWS8_C4") and
-            !env.getenvBool("ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_ACTIVATION_Q8_1_ROWS16_C1") and
-            !env.getenvBool("ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_ACTIVATION_Q8_1_ROWS8_C2");
+            !env.getenvBool("ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_ROWS8_C4");
     }
 
     fn decodeProjectionRows(self: *const CudaCompute) usize {

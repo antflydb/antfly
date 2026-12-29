@@ -2322,7 +2322,7 @@ pub const first_q4_0_down_q8_benchmark = BenchmarkCase{
     .generated_ptx_command = first_general_cuda_q4_0_down_q8_check_command,
     .benchmark_command = first_general_cuda_q4_0_down_q8_benchmark_command,
     .generated_ptx_arg = "--quant-compiler-q4-0-down-q8-ptx",
-    .handwritten_baseline = "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
+    .handwritten_baseline = "antfly_linear_q4_0_q8_1_f32_row_w8",
     .correctness_tolerance_abs = 0.01,
     .minimum_speedup = 1.0,
     .correctness_evidence_path = first_general_cuda_q4_0_down_q8_evidence_path,
@@ -8349,13 +8349,13 @@ fn productionKernelId(
         }
         if (format == .q4_0 and epilogue == .pair_activation) {
             return switch (row_bucket) {
-                .rows_1 => "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn",
+                .rows_1 => "antfly_linear_q4_0_pair_activation_q8_1_f32_tile4_w8",
                 else => "cuda_handwritten_quant_matmul",
             };
         }
         if (format == .q4_0 and epilogue == .gated_down) {
             return switch (row_bucket) {
-                .rows_1 => "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
+                .rows_1 => "antfly_linear_q4_0_q8_1_f32_row_w8",
                 else => "cuda_handwritten_quant_matmul",
             };
         }

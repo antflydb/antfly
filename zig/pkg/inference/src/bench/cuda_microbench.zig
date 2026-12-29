@@ -238,8 +238,7 @@ const BenchModule = if (build_options.enable_cuda) struct {
     activation_multiply_f32: cuda_driver.CUfunction = null,
     activation_multiply_fused_gate_up_f32: cuda_driver.CUfunction = null,
     linear_q4_0_pair_nobias_f32_tile4_w4: cuda_driver.CUfunction = null,
-    linear_q4_0_pair_activation_q8_1_e4b: cuda_driver.CUfunction = null,
-    linear_q4_0_q8_1_e4b_down: cuda_driver.CUfunction = null,
+    linear_q4_0_q8_1_f32_row_w8: cuda_driver.CUfunction = null,
     linear_q4_0_pair_activation_q8_1_f32_tile4: cuda_driver.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_w8: cuda_driver.CUfunction = null,
     quantize_f32_q8_1_rows: cuda_driver.CUfunction = null,
@@ -303,10 +302,8 @@ const BenchModule = if (build_options.enable_cuda) struct {
         const activation_multiply_fused_gate_up_f32 = loadOptional(ctx, module, activation_multiply_strided_symbol);
         var linear_q4_0_pair_nobias_f32_tile4_w4: cuda_driver.CUfunction = null;
         try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_pair_nobias_f32_tile4_w4, module, "antfly_linear_q4_0_pair_nobias_f32_tile4_w4"));
-        var linear_q4_0_pair_activation_q8_1_e4b: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_pair_activation_q8_1_e4b, module, "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn"));
-        var linear_q4_0_q8_1_e4b_down: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_q8_1_e4b_down, module, "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down"));
+        var linear_q4_0_q8_1_f32_row_w8: cuda_driver.CUfunction = null;
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_q8_1_f32_row_w8, module, "antfly_linear_q4_0_q8_1_f32_row_w8"));
         var linear_q4_0_pair_activation_q8_1_f32_tile4: cuda_driver.CUfunction = null;
         try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_pair_activation_q8_1_f32_tile4, module, "antfly_linear_q4_0_pair_activation_q8_1_f32_tile4"));
         var linear_q4_0_q8_1_f32_tile4_w8: cuda_driver.CUfunction = null;
@@ -348,8 +345,7 @@ const BenchModule = if (build_options.enable_cuda) struct {
             .activation_multiply_f32 = activation_multiply_f32,
             .activation_multiply_fused_gate_up_f32 = activation_multiply_fused_gate_up_f32,
             .linear_q4_0_pair_nobias_f32_tile4_w4 = linear_q4_0_pair_nobias_f32_tile4_w4,
-            .linear_q4_0_pair_activation_q8_1_e4b = linear_q4_0_pair_activation_q8_1_e4b,
-            .linear_q4_0_q8_1_e4b_down = linear_q4_0_q8_1_e4b_down,
+            .linear_q4_0_q8_1_f32_row_w8 = linear_q4_0_q8_1_f32_row_w8,
             .linear_q4_0_pair_activation_q8_1_f32_tile4 = linear_q4_0_pair_activation_q8_1_f32_tile4,
             .linear_q4_0_q8_1_f32_tile4_w8 = linear_q4_0_q8_1_f32_tile4_w8,
             .quantize_f32_q8_1_rows = quantize_f32_q8_1_rows,
@@ -390,8 +386,7 @@ const BenchModule = if (build_options.enable_cuda) struct {
             self.activation_multiply_f32 = null;
             self.activation_multiply_fused_gate_up_f32 = null;
             self.linear_q4_0_pair_nobias_f32_tile4_w4 = null;
-            self.linear_q4_0_pair_activation_q8_1_e4b = null;
-            self.linear_q4_0_q8_1_e4b_down = null;
+            self.linear_q4_0_q8_1_f32_row_w8 = null;
             self.linear_q4_0_pair_activation_q8_1_f32_tile4 = null;
             self.linear_q4_0_q8_1_f32_tile4_w8 = null;
             self.quantize_f32_q8_1_rows = null;
@@ -1854,7 +1849,7 @@ fn benchQuantCompilerQ4_0DownQ8Target(
     try weight.copyFromHost(ctx, weight_host);
     try ctx.synchronize();
 
-    const baseline_ns = try repeatCudaStep(allocator, ctx, cfg, launchQ4_0DownQ8, .{ module.linear_q4_0_q8_1_e4b_down, ctx, output, q8_input, weight, out_dim });
+    const baseline_ns = try repeatCudaStep(allocator, ctx, cfg, launchQ4_0DownQ8, .{ module.linear_q4_0_q8_1_f32_row_w8, ctx, output, q8_input, weight, in_dim, out_dim });
     const baseline_host = try allocator.alloc(f32, out_dim);
     defer allocator.free(baseline_host);
     try output.copyToHost(ctx, std.mem.sliceAsBytes(baseline_host));
@@ -1872,9 +1867,10 @@ fn benchQuantCompilerQ4_0DownQ8Target(
     const cpu_max_abs_diff = try maxAbsDiffFinite(generated_host, reference_host);
     if (cpu_max_abs_diff > correctness_tolerance_abs) return error.GeneratedCandidateMismatch;
     const baseline_max_abs_diff = try maxAbsDiffFinite(generated_host, baseline_host);
+    const bit_identical = (try firstByteMismatch(std.mem.sliceAsBytes(baseline_host), std.mem.sliceAsBytes(generated_host))) == null;
 
     const candidate_speedup = speedup(baseline_ns, generated_ns);
-    print("shape=E4B FFN down q8_1 rows=1 in={d} out={d} baseline_ns={d} generated_ns={d} speedup={d:.6} baseline_cpu_max_abs_diff={d:.6} generated_cpu_max_abs_diff={d:.6} generated_baseline_max_abs_diff={d:.6}\n", .{
+    print("shape=E4B FFN down q8_1 rows=1 in={d} out={d} baseline_ns={d} generated_ns={d} speedup={d:.6} baseline_cpu_max_abs_diff={d:.6} generated_cpu_max_abs_diff={d:.6} generated_baseline_max_abs_diff={d:.6} bit_identical={}\n", .{
         in_dim,
         out_dim,
         baseline_ns,
@@ -1883,6 +1879,7 @@ fn benchQuantCompilerQ4_0DownQ8Target(
         baseline_cpu_max_abs_diff,
         cpu_max_abs_diff,
         baseline_max_abs_diff,
+        bit_identical,
     });
     print("q4_0 down-q8 summary: speedup={d:.6}\n", .{candidate_speedup});
     if (cfg.quant_compiler_evidence_out_path) |evidence_path| {
@@ -2226,17 +2223,25 @@ fn launchQ4_0DownQ8(
     output: cuda_buffer.DeviceBuffer,
     q8_input: cuda_buffer.DeviceBuffer,
     weight: cuda_buffer.DeviceBuffer,
+    in_dim: usize,
     out_dim: usize,
 ) cuda_driver.Error!void {
     var dst_ptr = output.ptr;
     var input_ptr = q8_input.ptr;
     var weight_ptr = weight.ptr;
+    var rows_u32: u32 = 1;
+    var in_dim_u32 = try toU32(in_dim);
+    var out_dim_u32 = try toU32(out_dim);
     var params = [_]?*anyopaque{
         @ptrCast(&dst_ptr),
         @ptrCast(&input_ptr),
         @ptrCast(&weight_ptr),
+        @ptrCast(&rows_u32),
+        @ptrCast(&in_dim_u32),
+        @ptrCast(&out_dim_u32),
     };
-    try launchBlocks(ctx, function, out_dim / 4, 256, &params);
+    // One output column per CTA, eight warps: the production rows=1 Q8_1 leaf.
+    try launch2d(ctx, function, out_dim, 1, 256, &params);
 }
 
 fn launchGeneratedQ4_0DownQ8(
