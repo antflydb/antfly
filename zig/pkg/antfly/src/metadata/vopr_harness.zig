@@ -3906,7 +3906,7 @@ const StatementOwner = struct {
     }
 
     fn advance(self: *StatementOwner, record: transition_state.SplitTransitionRecord, previous: ?transition_state.TransitionPhase, phase: transition_state.TransitionPhase) !void {
-        const request = StatementRequest{ .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s };
+        const request = StatementService.statementRound(self.state.io, api_operation.CancellationToken.fromAtomic(&self.state.canceled));
         const command = try StatementService.statementSplitCommand(self, record, previous, phase, request) orelse return error.InvalidTableTransitionFence;
         try StatementService.advanceStatementSplit(self, self.term, command.advance_statement_split, request);
     }

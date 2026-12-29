@@ -7073,6 +7073,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_public_document_vopr_tests = b.addRunArtifact(public_document_vopr_tests);
+    run_public_document_vopr_tests.addPassthruArgs();
     b.step("production-cluster-public-document-vopr-test", "Exercise native distributed CREATE, non-host IO and split recovery on production data servers").dependOn(&run_public_document_vopr_tests.step);
 
     const production_cluster_bounded_vopr_tests = b.addTest(.{

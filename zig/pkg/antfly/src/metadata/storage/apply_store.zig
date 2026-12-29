@@ -45905,24 +45905,24 @@ pub const ApplyStore = struct {
     /// Scope the read to the derived table name and range membership indexes.
     /// Capture the authority, revision, and physical bounds in one transaction.
     pub fn captureCatalogTableProjection(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, deadline_ns: ?u64) !CatalogProjectionSnapshot {
-        return self.captureCatalogTablePoint(alloc, group_id, name, deadline_ns, false);
+        return self.captureCatalogTablePoint(alloc, group_id, name, .init(deadline_ns), false);
     }
 
     /// Storage owners need schema, index definitions, and restore proof from
     /// the same catalog revision as the table's ranges.
     pub fn captureCatalogTableDefinition(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, deadline_ns: ?u64) !CatalogProjectionSnapshot {
-        return self.captureCatalogTablePoint(alloc, group_id, name, deadline_ns, true);
+        return self.captureCatalogTablePoint(alloc, group_id, name, .init(deadline_ns), true);
     }
 
-    fn captureCatalogTablePoint(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, deadline_ns: ?u64, comptime with_definition: bool) !CatalogProjectionSnapshot {
-        try ProjectionBudget.init(deadline_ns).checkpoint();
+    pub fn captureCatalogTablePoint(self: *ApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, budget: ProjectionBudget, comptime with_definition: bool) !CatalogProjectionSnapshot {
+        try budget.checkpoint();
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         // A route request must never repair a missing durable index or take
         // the apply mutex. Startup and snapshot install prepare the indexes.
         try requireDerivedCatalogIndexesTxn(&txn, group_id);
 
-        return self.catalogTableProjectionTxn(alloc, &txn, group_id, name, .{ .deadline_ns = deadline_ns }, with_definition);
+        return self.catalogTableProjectionTxn(alloc, &txn, group_id, name, budget, with_definition);
     }
 
     fn catalogTableProjectionTxn(self: *ApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, name: []const u8, budget: @import("../../api/table_catalog.zig").RoutingBudget, comptime with_definition: bool) !CatalogProjectionSnapshot {

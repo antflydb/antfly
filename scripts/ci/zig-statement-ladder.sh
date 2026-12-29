@@ -118,6 +118,7 @@ if [[ "$stage" == release ]]; then
         "time series pinned numeric timestamps share signed nanosecond projection across replay"
         "metadata table topology protocol requires timeline decoding before fresh CREATE"
         "metadata table topology protocol requires timeline decoding for system catalog reservations"
+        "statement recovery uses the owner clock for metadata and installation attempts"
         "statement recovery drains only completed fresh activations and yields on a bounded budget"
         "statement recovery requires timeline preparation and preserves activation across service rounds"
         "dense query bundle preserves serving owners on denied replacement until slow readers release"

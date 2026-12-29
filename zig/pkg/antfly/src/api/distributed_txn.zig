@@ -343,31 +343,33 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
 
 /// The activation owner checks this receipt against the exact preparation
 /// and range signing identity before accepting it.
-pub fn fetchStatementInstall(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64) !StatementInstallAck {
-    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, .installed);
+const InstallBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
+
+pub fn fetchStatementInstall(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, budget: InstallBudget) !StatementInstallAck {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, budget, .installed);
     return if (reply == .installed) reply.installed else error.InvalidInstallRequest;
 }
 
-pub fn fetchStatementCopy(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64) !CopyProof {
-    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, .copy);
+pub fn fetchStatementCopy(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, budget: InstallBudget) !CopyProof {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, budget, .copy);
     if (reply != .copy) return error.InvalidInstallRequest;
     return reply.copy;
 }
 
-pub fn fetchStatementBarrier(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, nonce: [32]u8, deadline_ns: u64) !OwnerProof {
-    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, nonce, deadline_ns, .barrier);
+pub fn fetchStatementBarrier(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, nonce: [32]u8, budget: InstallBudget) !OwnerProof {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, nonce, budget, .barrier);
     return if (reply == .owner) reply.owner else error.InvalidInstallRequest;
 }
 
-pub fn fetchStatementOwner(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, drain: bool) !OwnerProof {
-    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, if (drain) .drain else .inspect);
+pub fn fetchStatementOwner(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, budget: InstallBudget, drain: bool) !OwnerProof {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, budget, if (drain) .drain else .inspect);
     return if (reply == .owner) reply.owner else error.InvalidInstallRequest;
 }
 
 /// The metadata owner verifies the returned mounted identity and signature
 /// against the pending split decision before publishing the new cover.
-pub fn fetchStatementSuccessor(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64) !StatementSuccessorAck {
-    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, .successor);
+pub fn fetchStatementSuccessor(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, budget: InstallBudget) !StatementSuccessorAck {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, budget, .successor);
     if (reply != .successor or reply.successor.mounted.group != group_id) return error.InvalidInstallRequest;
     return reply.successor;
 }
@@ -396,12 +398,12 @@ pub fn fetchMergePage(client: *http_client_mod.ApiHttpClient, base_uri: []const 
     return raw;
 }
 
-pub fn fetchStatementParent(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, retire: bool) !ParentReply {
-    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, if (retire) .retire else .freeze);
+pub fn fetchStatementParent(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, budget: InstallBudget, retire: bool) !ParentReply {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, budget, if (retire) .retire else .freeze);
     return reply.parentReply(retire);
 }
 
-fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, mode: StatementInstallRequest.Action) !InstallationReply {
+fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, budget: InstallBudget, mode: StatementInstallRequest.Action) !InstallationReply {
     const request = StatementInstallRequest{
         .action = mode,
         .group = group_id,
@@ -413,13 +415,14 @@ fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []co
     const body = try std.json.Stringify.valueAlloc(client.alloc, request, .{});
     defer client.alloc.free(body);
     if (body.len > 4096) return error.InvalidInstallRequest;
-    var response = try client.fetchGroupStatementInstall(base_uri, group_id, table_name, body, try remainingDeadlineTimeoutMs(deadline_ns));
+    const route = @import("antfly_local_sources").api_routing_budget.RouteBudget{ .clock = budget, .cancellation = budget.cancellation };
+    var response = try client.fetchGroupStatementInstall(base_uri, group_id, table_name, body, (try route.remainingTimeoutMs()) orelse return error.Timeout);
     defer response.deinit(client.alloc);
     const reply_limit: usize = if (mode == .freeze or mode == .successor) contract.max_split_install_reply_bytes else 1024;
     if (response.body.len > reply_limit) return error.InvalidInstallRequest;
     const parsed = try std.json.parseFromSlice(InstallationReply, client.alloc, response.body, .{});
     defer parsed.deinit();
-    _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    try route.check();
     return parsed.value;
 }
 
