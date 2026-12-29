@@ -646,7 +646,9 @@ check_required_symbols() {
       fi
       # Raw byte searches cannot inspect compressed images. Decode the symbol
       # table once and match exact exported kernel entry names.
-      symbols="$("$cuobjdump" --dump-elf-symbols "$file" | awk '$1 == "STT_FUNC" && ($2 == "STB_GLOBAL" || $2 == "STB_WEAK") && $3 == "STO_ENTRY" {print $NF}' | sort -u)"
+      # CUDA 13.2 prints "STT_FUNC STB_GLOBAL STO_ENTRY name", CUDA 13.5
+      # "FUNC GLOBAL DEFAULT ENTRY name".
+      symbols="$("$cuobjdump" --dump-elf-symbols "$file" | awk '($1 == "STT_FUNC" || $1 == "FUNC") && ($2 ~ /^(STB_)?(GLOBAL|WEAK)$/) && ($3 == "STO_ENTRY" || $4 == "ENTRY") {print $NF}' | sort -u)"
       ;;
   esac
   for symbol in "${required_symbols[@]}"; do
