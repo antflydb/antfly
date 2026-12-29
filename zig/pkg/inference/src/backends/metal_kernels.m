@@ -27623,7 +27623,14 @@ static id<MTLBuffer> antfly_metal_make_private_buffer_from_staging(
         if ([blit respondsToSelector:@selector(setLabel:)]) blit.label = @"private-buffer-upload";
         [blit copyFromBuffer:staging sourceOffset:0 toBuffer:dst destinationOffset:0 size:length];
         [blit endEncoding];
-        return antfly_metal_commit_and_wait(command_buffer, __func__, -1) == 0 ? dst : nil;
+        // No wait: the host cannot read a private buffer, and every GPU
+        // reader is encoded later on this queue, whose hazard tracking orders
+        // it behind the copy (the command buffer retains the staging
+        // buffer). Waiting here cost a planned decode's first steps about
+        // 0.2 ms per lazily uploaded weight (157 of them for Gemma 4 E2B,
+        // 32 ms), with the device idle.
+        antfly_metal_commit(command_buffer);
+        return dst;
     }
 }
 
@@ -76524,6 +76531,47 @@ int antfly_metal_decode_runtime_one_row_norm_probe(
         const bool simd = antfly_metal_decode_norm_simd_reduce(runtime, hidden_size) &&
             (kind == 0u ? runtime->dual_rms_residual_simd4_pipeline != nil : runtime->rms_norm_add_scale_simd4_pipeline != nil);
         return simd ? 1 : 0;
+    }
+}
+
+// One row's post-norm, residual add and the next pre-norm in one dispatch:
+// sum = residual + rmsNorm(input) * post, normalized = rmsNorm(sum) * pre.
+// Encodes on the active frame (its planned encoder when one is open) or on a
+// command buffer of its own. Offsets are byte offsets.
+int antfly_metal_decode_runtime_apply_rms_norm_add_rms_norm_device(
+    antfly_metal_decode_runtime *runtime,
+    void *input_handle,
+    size_t input_offset,
+    size_t post_norm_slot,
+    void *residual_handle,
+    size_t residual_offset,
+    size_t pre_norm_slot,
+    size_t hidden_size,
+    float eps,
+    void *sum_handle,
+    size_t sum_offset,
+    void *normalized_handle,
+    size_t normalized_offset
+) {
+    if (runtime == NULL || input_handle == NULL || residual_handle == NULL || sum_handle == NULL || normalized_handle == NULL) return -1;
+    if (runtime->dual_rms_residual_pipeline == nil) return -2;
+    @autoreleasepool {
+        id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
+        id<MTLBuffer> residual_buffer = (__bridge id<MTLBuffer>)residual_handle;
+        id<MTLBuffer> sum_buffer = (__bridge id<MTLBuffer>)sum_handle;
+        id<MTLBuffer> normalized_buffer = (__bridge id<MTLBuffer>)normalized_handle;
+        const size_t bytes = hidden_size * sizeof(float);
+        if (!antfly_metal_buffer_range_valid(input_buffer, input_offset, bytes) ||
+            !antfly_metal_buffer_range_valid(residual_buffer, residual_offset, bytes) ||
+            !antfly_metal_buffer_range_valid(sum_buffer, sum_offset, bytes) ||
+            !antfly_metal_buffer_range_valid(normalized_buffer, normalized_offset, bytes)) return -3;
+        bool frame_owned = true;
+        id<MTLCommandBuffer> command_buffer = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
+        if (command_buffer == nil) return -4;
+        const int rc = antfly_metal_encode_dual_rms_residual_1x(runtime, command_buffer, input_buffer, input_offset, post_norm_slot,
+            residual_buffer, residual_offset, pre_norm_slot, sum_buffer, sum_offset, normalized_buffer, normalized_offset, hidden_size, eps, -5);
+        if (rc != 0) return rc;
+        return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -6);
     }
 }
 

@@ -254,7 +254,10 @@ pub const BackendTraits = struct {
     /// A planned decode reserves paged KV ahead of the live length, to the
     /// next multiple of this many tokens: device KV then grows once per
     /// multiple instead of once per page, and a step's recording
-    /// (`frames_are_recordings`) stays valid in between. 0 reserves nothing.
+    /// (`frames_are_recordings`) stays valid in between. On Metal a step
+    /// hands its successor to the device only when the successor's row is
+    /// reserved; without it the pipeline drained once per page (Gemma 4 E2B
+    /// 135.3 -> 139.0 tok/s at 4k, same tokens). 0 reserves nothing.
     planned_step_reserve_tokens: usize = 0,
     /// Unmasked F32 attention over more than 256 rows has a query-tile
     /// schedule (`scaledDotProductAttentionEmbeddingGemma2Vision`) faster
@@ -271,7 +274,7 @@ pub const BackendTraits = struct {
     pub fn forKind(backend_kind: BackendKind) BackendTraits {
         return switch (backend_kind) {
             .native => .{ .planned_decode = true },
-            .metal => .{ .prefers_resident_inputs = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
+            .metal => .{ .prefers_resident_inputs = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .planned_decode = true, .planned_step_reserve_tokens = 256, .tiled_unmasked_attention = true, .pointwise_conv_as_linear = true, .projection_row_limit = 16_384 },
             .cuda => .{ .attention_visible_spans = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64, .frames_are_recordings = true, .planned_decode = true, .planned_step_reserve_tokens = 256 },
             .wasm => .{ .command_frames = true, .cache_warm_rows = true },
             .webgpu => .{ .command_frames = true },
@@ -4237,6 +4240,10 @@ pub const ComputeBackend = struct {
         /// Y = (rms_norm(input, weight, dim, eps) + residual) * scalar[0].
         /// Backends may fuse Gemma4 PLE/post-FFN residual output-scale epilogues.
         rmsNormAddOutputScaleTensor: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, residual: CT, scalar: CT, dim: usize, eps: f32) anyerror!?CT = null,
+        /// One row's post-norm, residual add and the next pre-norm:
+        /// first = residual + rmsNorm(input, post_weight), second =
+        /// rmsNorm(first, pre_weight). Both are new tensors; null declines.
+        rmsNormAddRmsNormTensor: ?*const fn (ctx: *anyopaque, input: CT, post_weight: CT, residual: CT, pre_weight: CT, dim: usize, eps: f32) anyerror!?LinearNoBiasPairResult = null,
 
         /// Y = rope(rms_norm_heads(input, weight, eps), ...), optionally scaled.
         /// Backends may fuse Gemma/Qwen Q/K head norm immediately followed by RoPE.
@@ -7756,6 +7763,11 @@ pub const ComputeBackend = struct {
     pub fn rmsNormAddOutputScaleTensor(self: *const ComputeBackend, input: CT, weight: CT, residual: CT, scalar: CT, dim: usize, eps: f32) !?CT {
         const op = self.vtable.rmsNormAddOutputScaleTensor orelse return null;
         return op(self.ptr, input, weight, residual, scalar, dim, eps);
+    }
+
+    pub fn rmsNormAddRmsNormTensor(self: *const ComputeBackend, input: CT, post_weight: CT, residual: CT, pre_weight: CT, dim: usize, eps: f32) !?LinearNoBiasPairResult {
+        const op = self.vtable.rmsNormAddRmsNormTensor orelse return null;
+        return op(self.ptr, input, post_weight, residual, pre_weight, dim, eps);
     }
 
     pub fn rmsNormQkvHeadsRope(self: *const ComputeBackend, request: *const QkvHeadsNormRopeRequest) !?LinearNoBiasTripleResult {

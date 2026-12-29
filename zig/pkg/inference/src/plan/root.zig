@@ -1802,6 +1802,67 @@ test "plan compute runs backend rewrites of chains and branching subgraphs" {
     }
 }
 
+/// A rewrite with an exported intermediate: `h = linear(x)` stays read after
+/// the pattern (as a residual stream does), `relu(h)` is the output. A
+/// reader of `h` between the two nodes keeps the pattern from matching.
+const TestExportRewrite = struct {
+    var applied: usize = 0;
+
+    fn apply(match: *const compute.Match) anyerror!?ops.CT {
+        applied += 1;
+        const cb = match.backend();
+        const args = try match.args(.linear, 0);
+        const h = try cb.linear(args[1], args[2], args[3], args[4], args[5], args[6]);
+        match.exportResult(0, h);
+        return try cb.relu(h);
+    }
+
+    const rules = [_]compute.Rewrite{.{ .name = "test-export", .apply = apply, .pattern = &.{
+        .{ .op = .linear, .exported = true },
+        .{ .op = .relu, .inputs = &.{.{ .from = 0 }} },
+    } }};
+
+    fn forward(cb: *const ops.ComputeBackend, a: std.mem.Allocator, reader_between: bool) ![]f32 {
+        const x = try cb.fromFloat32Shape(&.{ 0.5, -1, 2, 3, 0.25, -0.75 }, &.{ 2, 3 });
+        defer cb.free(x);
+        const w = try cb.fromFloat32Shape(&.{ 1, -1, 0.5, -2, 0.25, 1, 0, 1, -1 }, &.{ 3, 3 });
+        defer cb.free(w);
+        const b = try cb.fromFloat32Shape(&.{ 0.1, -0.2, 0.3 }, &.{3});
+        defer cb.free(b);
+        const h = try cb.linear(x, w, b, 2, 3, 3);
+        defer cb.free(h);
+        const early: ?ops.CT = if (reader_between) try cb.add(h, x) else null;
+        defer if (early) |t| cb.free(t);
+        const n = try cb.relu(h);
+        defer cb.free(n);
+        const sum = try cb.add(n, h);
+        defer cb.free(sum);
+        const out = if (early) |t| try cb.add(sum, t) else try cb.add(sum, x);
+        defer cb.free(out);
+        return cb.toFloat32(out, a);
+    }
+};
+
+test "plan compute rewrites with an exported intermediate keep it readable after the pattern" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    for ([_]bool{ false, true }) |between| {
+        const expected = try TestExportRewrite.forward(&native.cb, a, between);
+        defer a.free(expected);
+        TestExportRewrite.applied = 0;
+        const plan = try PlanCompute.create(a, native.cb, .{ .rewrites = &TestExportRewrite.rules });
+        defer plan.destroy();
+        const cb = plan.backend();
+        plan.begin(11);
+        const out = try TestExportRewrite.forward(&cb, a, between);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, expected, out);
+        try std.testing.expectEqual(@as(usize, if (between) 0 else 1), TestExportRewrite.applied);
+    }
+}
+
 /// A rewrite over a multi-output root (`linearTriple`'s Q/K/V): the one
 /// case `Node.extra` matters to a rewrite's `apply`, which must fill it in
 /// (`resident-linear-triple` over Metal's resident slots does the same).

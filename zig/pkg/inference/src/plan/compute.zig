@@ -150,6 +150,10 @@ pub const Rewrite = struct {
 pub const PatternNode = struct {
     op: Op,
     inputs: []const PatternEdge = &.{},
+    /// An intermediate node whose result is also read outside the pattern
+    /// (or still held by the caller), after the output node in segment
+    /// order. The rewrite's apply supplies it (`Match.exportResult`).
+    exported: bool = false,
 };
 
 /// Tensor operand `operand` (counting only tensor operands, in parameter
@@ -173,6 +177,13 @@ pub const Match = struct {
     /// The wrapped backend, which runs the rewrite.
     pub fn backend(self: *const Match) ops.ComputeBackend {
         return self.plan.inner;
+    }
+
+    /// The result of exported pattern node `index`, which the rewrite
+    /// computed alongside its output. Every exported node needs one when
+    /// apply returns a result.
+    pub fn exportResult(self: *const Match, index: usize, value: CT) void {
+        self.nodes[index].out.inner = value;
     }
 
     /// The operands of pattern node `index` (which runs `op`) as the
@@ -2542,9 +2553,24 @@ pub const PlanCompute = struct {
                 reads[edge.from] += 1;
             }
         }
-        // Every result but the output's is read only inside the pattern.
-        for (matched[0 .. pattern.len - 1], reads[0 .. pattern.len - 1]) |node, count| {
+        // Every result but the output's and the exported ones' is read only
+        // inside the pattern. An exported result has no reader outside the
+        // pattern before the output node, where it becomes available.
+        for (pattern[0 .. pattern.len - 1], matched[0 .. pattern.len - 1], reads[0 .. pattern.len - 1]) |spec, node, count| {
             const n = node orelse return false;
+            if (spec.exported) {
+                if (n.out.pending_uses < count) return false;
+                var at = n.position + 1;
+                while (at < root.position) : (at += 1) {
+                    const other = nodes[at];
+                    const inside = for (matched) |m| {
+                        if (m == other) break true;
+                    } else false;
+                    if (inside) continue;
+                    for (other.inputs) |input| if (input == n.out) return false;
+                }
+                continue;
+            }
             if (!n.out.freed or n.out.pending_uses != count) return false;
         }
         return true;
@@ -2591,19 +2617,26 @@ pub const PlanCompute = struct {
         self.stats.rewritten_nodes += chain.nodes.len;
         root.out.inner = value;
         const intermediates = chain.nodes[0 .. chain.nodes.len - 1];
+        const pattern = chain.rule.pattern;
+        for (intermediates, pattern[0 .. pattern.len - 1]) |node, spec| {
+            if (spec.exported and node.out.inner == null) return error.PlanRewriteMismatch;
+        }
         for (chain.nodes) |node| {
             node.done = true;
             for (node.inputs) |input| {
-                const internal = for (intermediates) |other| {
-                    if (other.out == input) break true;
+                const internal = for (intermediates, pattern[0 .. pattern.len - 1]) |other, spec| {
+                    if (other.out == input) break !spec.exported;
                 } else false;
                 if (internal) continue;
                 input.pending_uses -= 1;
-                if (input.freed and input.pending_uses == 0 and !input.pending) self.release(input, more);
+                if (input.pending) continue;
+                if (input.freed and input.pending_uses == 0) self.release(input, more);
             }
         }
-        // Never materialized.
-        for (intermediates) |node| self.destroyHandle(node.out);
+        // Never materialized, but for the exported results.
+        for (intermediates, pattern[0 .. pattern.len - 1]) |node, spec| {
+            if (spec.exported) self.produced(node.out, more) else self.destroyHandle(node.out);
+        }
         self.produced(root.out, more);
         // A rewrite of a multi-output root (e.g. `linearTriple`) fills in
         // `root.extra` itself, alongside the primary result it returns.

@@ -25930,6 +25930,23 @@ pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_q4_0_slots_device(
 ) c_int;
 /// One row through two prepared Q4_0 slots: `(activation(x G^T) * rhs) P^T`,
 /// the product held as F16 in `gated` between the two reductions.
+/// One row: `sum = residual + rmsNorm(input) * post`, `normalized =
+/// rmsNorm(sum) * pre`, in one dispatch through two prepared norm slots.
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm_add_rms_norm_device(
+    runtime: ?*RawMetalDecodeRuntime,
+    input_handle: ?*anyopaque,
+    input_offset: usize,
+    post_norm_slot: usize,
+    residual_handle: ?*anyopaque,
+    residual_offset: usize,
+    pre_norm_slot: usize,
+    hidden_size: usize,
+    eps: f32,
+    sum_handle: ?*anyopaque,
+    sum_offset: usize,
+    normalized_handle: ?*anyopaque,
+    normalized_offset: usize,
+) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_activation_rhs_projection_q4_0_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,

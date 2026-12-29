@@ -25777,6 +25777,52 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return rmsNormAddScaledTensor(ctx, input, weight, residual, dim, eps, host[0]);
     }
 
+    /// One row's post-norm, residual add and next pre-norm in one kernel
+    /// (`antfly_rms_residual_rms_simd4_f32`), under the same gate as the
+    /// norm-add it replaces: a plan frame's parallel row kernels or the A4B
+    /// resident schedule.
+    fn rmsNormAddRmsNormTensorOp(ctx: *anyopaque, input: CT, post_weight: CT, residual: CT, pre_weight: CT, dim: usize, eps: f32) anyerror!?ops.LinearNoBiasPairResult {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (!self.frame_parallel_row_kernels and !residentExpertsFeatureEnabled(self, "rms_norm_add_fusion")) return null;
+        if (dim == 0 or disableRuntimeElementwise()) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        for ([_]CT{ post_weight, pre_weight }) |weight| {
+            if (bufHasAnyQuantizedStorage(toBuf(weight)) or bufElemCount(toBuf(weight)) != dim) return null;
+        }
+        const x = denseDeviceF32(input) orelse return null;
+        const r = denseDeviceF32(residual) orelse return null;
+        if (x.elemCount() != dim or r.elemCount() != dim) return null;
+        const post_slot = (try self.ensureDynamicRmsNormSlot(post_weight, dim)) orelse return null;
+        const pre_slot = (try self.ensureDynamicRmsNormSlot(pre_weight, dim)) orelse return null;
+        const shape = [_]i32{ 1, std.math.cast(i32, dim) orelse return null };
+        var sum = try MetalTensor.deviceAllocate(runtime, dim * @sizeOf(f32), .private, &shape);
+        var normalized = MetalTensor.deviceAllocate(runtime, dim * @sizeOf(f32), .private, &shape) catch |err| {
+            self.retireTemporaryWorkspaceValue(&sum);
+            return err;
+        };
+        const rc = metal_runtime.antfly_metal_decode_runtime_apply_rms_norm_add_rms_norm_device(
+            runtime,
+            x.deviceHandle(),
+            x.deviceByteOffset(),
+            post_slot,
+            r.deviceHandle(),
+            r.deviceByteOffset(),
+            pre_slot,
+            dim,
+            eps,
+            sum.deviceHandle(),
+            sum.deviceByteOffset(),
+            normalized.deviceHandle(),
+            normalized.deviceByteOffset(),
+        );
+        if (rc != 0) {
+            self.retireTemporaryWorkspaceValue(&sum);
+            self.retireTemporaryWorkspaceValue(&normalized);
+            return null;
+        }
+        return try self.takeTensorResults(ops.LinearNoBiasPairResult, .{ .first = sum, .second = normalized });
+    }
+
     /// One row, the scale a one-element device tensor read by the kernel.
     fn rmsNormAddDeviceScaledTensor(ctx: *anyopaque, input: CT, weight: CT, residual: CT, scalar: CT, scale: MetalTensor, dim: usize, eps: f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
@@ -43953,6 +43999,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.runGatedFfnResidual = runGatedFfnResidualOp;
         vt.gatedFfnNoBias = gatedFfnNoBiasOp;
         vt.linearNoBiasActivationRhsProjection = linearNoBiasActivationRhsProjectionOp;
+        vt.rmsNormAddRmsNormTensor = rmsNormAddRmsNormTensorOp;
         vt.runGatedDecoderBlock = runGatedDecoderBlockOp;
         vt.add = audioTapeAdd;
         vt.multiply = multiplyOp;
@@ -66685,6 +66732,63 @@ test "metal_compute: grouped attention over token-major key segments agrees with
             std.debug.print("metal grouped attention case kv_heads={d} dim={d} causal={} worst={e}\n", .{ case.kv_heads, case.dim, case.causal, worst });
             return err;
         };
+    }
+}
+
+test "metal_compute: the post-norm, residual add and next pre-norm in one kernel match norm-add then the row norm bit for bit" {
+    if (!build_options.enable_metal or !metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = testMetalWeightStoreInit(allocator);
+    defer store.lazy_weights.deinit(allocator);
+    var compute = try MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    compute.upload_f32_inputs = true;
+    var cb = compute.computeBackend();
+    const eps: f32 = 1e-6;
+    for ([_]usize{ 1536, 2560 }) |hidden| {
+        errdefer std.debug.print("dual norm hidden={d}\n", .{hidden});
+        const x_data = try allocator.alloc(f32, hidden);
+        defer allocator.free(x_data);
+        const r_data = try allocator.alloc(f32, hidden);
+        defer allocator.free(r_data);
+        const post_data = try allocator.alloc(f32, hidden);
+        defer allocator.free(post_data);
+        const pre_data = try allocator.alloc(f32, hidden);
+        defer allocator.free(pre_data);
+        for (x_data, r_data, post_data, pre_data, 0..) |*x, *r, *w1, *w2, i| {
+            x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11) % 37)) - 18)) * 0.11;
+            r.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 3) % 17)) - 8)) * 0.4;
+            w1.* = 0.9 + @as(f32, @floatFromInt(i % 5)) * 0.05;
+            w2.* = 1.1 - @as(f32, @floatFromInt(i % 7)) * 0.03;
+        }
+        const x = try cb.fromFloat32Shape(x_data, &.{ 1, hidden });
+        defer cb.free(x);
+        const r = try cb.fromFloat32Shape(r_data, &.{ 1, hidden });
+        defer cb.free(r);
+        const post = try cb.fromFloat32Shape(post_data, &.{hidden});
+        defer cb.free(post);
+        const pre = try cb.fromFloat32Shape(pre_data, &.{hidden});
+        defer cb.free(pre);
+        // Outside a plan frame the entry declines, as the norm-add does.
+        try std.testing.expect((try cb.rmsNormAddRmsNormTensor(x, post, r, pre, hidden, eps)) == null);
+        try std.testing.expect(try cb.decoderRuntimeBeginFrame());
+        cb.decoderRuntimeSetParallelRowKernels(true);
+        const fused = (try cb.rmsNormAddRmsNormTensor(x, post, r, pre, hidden, eps)) orelse return error.TestUnexpectedResult;
+        defer cb.free(fused.first);
+        defer cb.free(fused.second);
+        const sum = (try cb.rmsNormAddTensor(x, post, r, hidden, eps)) orelse return error.TestUnexpectedResult;
+        defer cb.free(sum);
+        const normalized = try cb.rmsNorm(sum, pre, hidden, eps);
+        defer cb.free(normalized);
+        cb.decoderRuntimeSetParallelRowKernels(false);
+        try cb.decoderRuntimeSubmitAndWaitFrame();
+        for ([_][2]CT{ .{ fused.first, sum }, .{ fused.second, normalized } }) |pair| {
+            const got = try cb.toFloat32(pair[0], allocator);
+            defer allocator.free(got);
+            const want = try cb.toFloat32(pair[1], allocator);
+            defer allocator.free(want);
+            try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)));
+        }
     }
 }
 

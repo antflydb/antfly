@@ -34,6 +34,8 @@ pub fn forBackend(backend: *const ops.ComputeBackend) []const Rewrite {
     const norm_add_scale = norm_add and backend.vtable.rmsNormAddOutputScaleTensor != null;
     const greedy = backend.vtable.linearNoBiasArgmaxLastRowSuppressTensor != null and backend.kind() == .metal;
     const gated = backend.vtable.linearNoBiasActivationRhsProjection != null and backend.kind() == .metal;
+    const norm_add_norm = norm_add and backend.vtable.rmsNormAddRmsNormTensor != null;
+    if (gated and greedy and heads and norm_add_scale and norm_add_norm) return &(gated_rhs_projection_rules ++ greedy_head_rules ++ norm_add_norm_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
     if (gated and greedy and heads and norm_add_scale) return &(gated_rhs_projection_rules ++ greedy_head_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
     if (greedy and heads and norm_add_scale) return &(greedy_head_rules ++ norm_add_scale_rules ++ norm_add_rules ++ head_norm_rope_rules);
     if (greedy and heads and norm_add) return &(greedy_head_rules ++ norm_add_rules ++ head_norm_rope_rules);
@@ -89,6 +91,60 @@ const gated_rhs_projection_rules = [_]Rewrite{.{
         }
     }.apply,
 }};
+
+/// A post-normed branch added to the residual stream and the next
+/// sublayer's pre-norm of the sum: `h = r + rmsNorm(x, a)`, `n = rmsNorm(h,
+/// b)`. `h` stays the residual stream (read after the pattern), so it is an
+/// exported result. A backend with the fused entry computes both in one
+/// kernel; either the plain chain or a norm-add entry already called by the
+/// model matches. Longest chains first.
+const norm_add_norm_rules = [_]Rewrite{
+    normAddNormRule(1),
+    normAddNormRule(0),
+    .{
+        .name = "rms-norm-add-entry-norm",
+        .pattern = &.{
+            .{ .op = .rmsNormAddTensor, .exported = true },
+            .{ .op = .rmsNorm, .inputs = &.{.{ .from = 0 }} },
+        },
+        .apply = struct {
+            fn apply(match: *const Match) anyerror!?ops.CT {
+                const first = try match.args(.rmsNormAddTensor, 0);
+                const second = try match.args(.rmsNorm, 1);
+                return normAddNorm(match, 0, first[1], first[2], first[3], first[4], first[5], second[2], second[3], second[4]);
+            }
+        }.apply,
+    },
+};
+
+fn normAddNormRule(comptime branch: u8) Rewrite {
+    return .{
+        .name = "rms-norm-add-norm",
+        .pattern = &.{
+            .{ .op = .rmsNorm },
+            .{ .op = .add, .inputs = &.{.{ .from = 0, .operand = branch }}, .exported = true },
+            .{ .op = .rmsNorm, .inputs = &.{.{ .from = 1 }} },
+        },
+        .apply = struct {
+            fn apply(match: *const Match) anyerror!?ops.CT {
+                const norm = try match.args(.rmsNorm, 0);
+                const add = try match.args(.add, 1);
+                const next = try match.args(.rmsNorm, 2);
+                const residual = if (branch == 1) add[1] else add[2];
+                return normAddNorm(match, 1, norm[1], norm[2], residual, norm[3], norm[4], next[2], next[3], next[4]);
+            }
+        }.apply,
+    };
+}
+
+/// Run the fused entry; `sum_index` is the pattern node whose result is the
+/// residual sum. Declines unless both norms have one width and one eps.
+fn normAddNorm(match: *const Match, sum_index: usize, input: ops.CT, post_weight: ops.CT, residual: ops.CT, dim: usize, eps: f32, pre_weight: ops.CT, next_dim: usize, next_eps: f32) anyerror!?ops.CT {
+    if (dim != next_dim or eps != next_eps) return null;
+    const pair = (try match.backend().rmsNormAddRmsNormTensor(input, post_weight, residual, pre_weight, dim, eps)) orelse return null;
+    match.exportResult(sum_index, pair.first);
+    return pair.second;
+}
 
 /// A normalized branch added to the residual stream, as pre/post-norm
 /// decoders write it: `r + rmsNorm(x)` and, with a layer's output scale,
