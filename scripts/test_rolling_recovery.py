@@ -3019,6 +3019,25 @@ def test_raft_placement_cli_reconciles_joint_exit_atomically(tmp_path, capsys, f
         assert not capsys.readouterr().out
 
 
+@pytest.fixture
+def coarse_directory_clock(monkeypatch):
+    import stat
+
+    from recovery import generations, restart_files
+
+    original = generations.file_generation
+
+    def same_clock_tick(info):
+        pin = original(info)
+        # Simulate preallocated directories on a coarse clock. Keep all
+        # file pins and directory device and inode checks intact.
+        return pin[:2] + (0, 0, 0) if stat.S_ISDIR(info.st_mode) else pin
+
+    monkeypatch.setattr(generations, "file_generation", same_clock_tick)
+    monkeypatch.setattr(restart_files, "file_generation", same_clock_tick)
+
+
+@pytest.mark.usefixtures("coarse_directory_clock")
 @pytest.mark.parametrize(
     "origin",
     [
@@ -3105,6 +3124,7 @@ def test_restart_observes_new_peer_table_generations(tmp_path, origin, appearing
         files.check("primary", ["1"], index)
 
 
+@pytest.mark.usefixtures("coarse_directory_clock")
 @pytest.mark.parametrize("suffix", ["state-2-1.snap", "retained/extra.snap"])
 def test_restart_rechecks_empty_raft_catalog_snapshot_set(tmp_path, suffix):
     from recovery.generations import current_generations
@@ -3149,8 +3169,11 @@ def test_restart_rechecks_empty_raft_catalog_snapshot_set(tmp_path, suffix):
     extra = tmp_path / raft_catalog_stores(1)["wal"].path
     extra = extra.parents[1] / "snapshots" / suffix
     extra.parent.mkdir(parents=True)
-    extra.write_bytes(b"unlisted")
     assert not current_generations(prior)
+    empty = files.check("primary", ["1"], index)
+    assert current_generations(empty)
+    extra.write_bytes(b"unlisted")
+    assert not current_generations(empty)
     with pytest.raises(ValueError, match="unlisted Raft restart snapshot"):
         files.check("primary", ["1"], index)
 

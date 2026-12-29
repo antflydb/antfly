@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import hashlib
+import os
 import struct
 import sys
 
@@ -163,12 +164,28 @@ def test_selection_requires_pinned_physical_members(voter, member, fault):
             (path / "injected").touch()
         else:
             path.write_bytes(path.read_bytes())
+            # A same-content write can share the pin's filesystem clock tick.
+            os.utime(path, ns=(0, 0))
     else:
         previous = voter.parent / "previous"
         path.rename(previous)
         if fault == "alias":
             path.symlink_to(previous)
     with pytest.raises(ValueError, match="QuePaxa"):
+        resolve_generation(voter, pins)
+
+
+@pytest.mark.parametrize("member", ["root", "generation", "wal"])
+def test_selection_rechecks_names_when_directory_stat_is_unchanged(voter, member):
+    from recovery.evidence import file_generation
+
+    selected = select(voter, selector_bytes())
+    directory = {"root": voter, "generation": selected, "wal": selected / "wal"}[member]
+    pins = walk(voter)
+    (directory / "injected").touch()
+    # Model an edit within one clock tick on a preallocated directory.
+    pins[directory] = file_generation(directory.lstat())
+    with pytest.raises(ValueError, match="unlisted QuePaxa generation member"):
         resolve_generation(voter, pins)
 
 

@@ -31,7 +31,12 @@ from .evidence import (
     pin_inventory_file,
     unique_fields,
 )
-from .generations import ReservedDirectories, current_generations, path_absent
+from .generations import (
+    DirectoryListing,
+    ReservedDirectories,
+    current_generations,
+    path_absent,
+)
 from .index_controls import (
     WAL_CONTROLS,
     WAL_RECEIPTS,
@@ -70,6 +75,17 @@ from .retained_inventory import (
 )
 
 
+def _members(directory, observed):
+    # Reuse the enumeration that validated the members. A separate walk
+    # here could capture a new name we never classified. The directory's
+    # device, inode and timestamps are still pinned by the caller.
+    names = set()
+    for path in directory.iterdir():
+        names.add(path.name)
+        yield path
+    observed.add((directory, DirectoryListing(frozenset(names))))
+
+
 def _check_raft_directory(directory, files, observed, *, retained=False):
     """An empty audited set also rules out newly published snapshots."""
     try:
@@ -80,7 +96,7 @@ def _check_raft_directory(directory, files, observed, *, retained=False):
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError("invalid Raft restart snapshot directory")
     observed.add((directory, file_generation(info)))
-    for path in directory.iterdir():
+    for path in _members(directory, observed):
         if not retained and path.name == "retained":
             _check_raft_directory(path, files, observed, retained=True)
         elif path not in files:
@@ -116,7 +132,7 @@ def _reclaimed_epoch(directory, observed):
         raise ValueError("invalid reclaimed QuePaxa epoch")
     observed.add((directory, file_generation(info)))
     names = set()
-    for path in directory.iterdir():
+    for path in _members(directory, observed):
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("unexpected file in reclaimed QuePaxa epoch")
@@ -159,7 +175,7 @@ def _check_quepaxa_group(directory, roots, observed, reclaimed):
     # Include the listing generation even when the group has no spool yet.
     # Ordinary voter writes below the WAL do not change this directory.
     observed.add((directory, file_generation(info)))
-    for item in directory.iterdir():
+    for item in _members(directory, observed):
         if transfer_member(item.name):
             raise ValueError("unlisted QuePaxa restart transfer")
         # An incoming epoch can contain a snapshot before it has a WAL.
@@ -179,7 +195,7 @@ def _check_table_group(group, files, observed):
         if not stat.S_ISDIR(info.st_mode):
             raise ValueError("invalid restart table directory")
         observed.add((directory, file_generation(info)))
-        for path in directory.iterdir():
+        for path in _members(directory, observed):
             name = path.name
             if (
                 directory == group
@@ -256,7 +272,7 @@ def _check_table_group(group, files, observed):
                     continue
                 if suffix == "-cleanup-v1" and stat.S_ISDIR(info.st_mode):
                     observed.add((path, file_generation(info)))
-                    if not any(path.iterdir()):
+                    if not any(_members(path, observed)):
                         continue
                 raise ValueError("unresolved restart table generation control")
             _, role = replica_table_path(path)
@@ -351,7 +367,7 @@ class RestartFiles:
             raise ValueError("invalid frozen restart WAL directory")
         observed.add((wal, file_generation(info)))
         if mode == "unlogged_protection":
-            if any(wal.iterdir()):
+            if any(_members(wal, observed)):
                 raise ValueError("unexpected restart WAL in unlogged store")
             return
         for name in WAL_CONTROLS:
