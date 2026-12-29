@@ -605,15 +605,33 @@ pub fn noteRelease(self: *CudaCompute, address: u64) void {
 /// buffer, type and shape, or those of a strict resident tensor of this
 /// backend (`resident_owner` and `strict_resident_training`).
 fn plainHeader(self: *const CudaCompute, tensor: *const CudaTensor) bool {
+    return headerDifference(self, tensor) == null;
+}
+
+/// The first field that keeps `tensor`'s header from being made again, or
+/// null when it can be (`plainHeader`).
+fn headerDifference(self: *const CudaCompute, tensor: *const CudaTensor) ?[]const u8 {
     const strict = tensor.strict_resident_training and tensor.resident_owner == self;
     const blank: CudaTensor = .{ .buffer = .{}, .dtype = tensor.dtype, .shape = &.{}, .elem_count = 0, .resident_owner = if (strict) tensor.resident_owner else null, .strict_resident_training = strict };
     const info = @typeInfo(CudaTensor).@"struct";
     inline for (info.field_names) |name| {
         const skip = comptime std.mem.eql(u8, name, "buffer") or std.mem.eql(u8, name, "dtype") or std.mem.eql(u8, name, "shape") or
             std.mem.eql(u8, name, "elem_count") or std.mem.eql(u8, name, "resident_references");
-        if (!skip and !std.meta.eql(@field(tensor.*, name), @field(blank, name))) return false;
+        if (!skip and !std.meta.eql(@field(tensor.*, name), @field(blank, name))) return name;
     }
-    return tensor.resident_references.load(.monotonic) == 1;
+    if (tensor.resident_references.load(.monotonic) != 1) return "resident_references";
+    return null;
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, why the first frames' results
+/// could not be made again.
+var result_diag_logged: u8 = 0;
+fn noteResult(index: usize, why: []const u8, len: usize) void {
+    if (result_diag_logged >= 8) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    result_diag_logged += 1;
+    std.log.info("cuda plan frame: result {d} ({d} bytes) not made in the frame: {s}", .{ index, len, why });
 }
 
 /// Note the frame's results; false when one cannot be made again.
@@ -624,12 +642,21 @@ fn finishLog(self: *CudaCompute, log: *Log, outputs: []const CT) !bool {
         for (made[0..count]) |output| self.allocator.free(output.shape);
         self.allocator.free(made);
     };
-    for (outputs) |ct| {
+    for (outputs, 0..) |ct, at| {
         const tensor = cuda_compute.tensorFromCt(ct);
-        if (!plainHeader(self, tensor)) return false;
+        if (headerDifference(self, tensor)) |field| {
+            noteResult(at, field, tensor.buffer.len);
+            return false;
+        }
         const event = for (log.events.items, 0..) |event, index| {
             if (event == .place and event.place.address == tensor.buffer.ptr and event.place.len == tensor.buffer.len) break index;
-        } else return false;
+        } else {
+            const inside = for (log.events.items) |event| {
+                if (event == .place and tensor.buffer.ptr >= event.place.address and tensor.buffer.ptr < event.place.address + event.place.len) break true;
+            } else false;
+            noteResult(at, if (inside) "a view into a place of the frame" else "storage from outside the frame's places", tensor.buffer.len);
+            return false;
+        };
         made[count] = .{ .event = @intCast(event), .dtype = tensor.dtype, .shape = try self.allocator.dupe(i64, tensor.shape), .elem_count = tensor.elem_count, .strict_resident = tensor.strict_resident_training };
         count += 1;
     }
