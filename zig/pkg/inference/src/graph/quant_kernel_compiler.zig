@@ -2763,26 +2763,6 @@ pub const first_prefill_flash_metal_check_command = "xcrun --toolchain Metal met
 /// 24*hd + 2016 bytes.
 pub const first_prefill_flash_metal_schedule = KernelSchedule{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree, .key_chunk = 32, .skip_rescale = false };
 
-fn hd256FlashVariant(comptime name: []const u8, key_chunk: u16, skip_rescale: bool) GeneratedArtifact {
-    const source = "src/ops/metal/generated/" ++ name ++ ".metal";
-    return .{
-        .backend = .metal,
-        .op = .{ .attention = .{
-            .kind = .prefill_flash,
-            .head_dim = 256,
-            .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree, .key_chunk = key_chunk, .skip_rescale = skip_rescale },
-        } },
-        .kernel_id = name,
-        .source_path = source,
-        .check_command = "xcrun --toolchain Metal metal -c " ++ source ++ " -o .zig-cache/" ++ name ++ ".air",
-        .production_enabled = false,
-        .runtime_default_enabled = false,
-    };
-}
-
-const hd256_flash_k64 = hd256FlashVariant("paged_attention_f16kv_hd256_q8_k64", 64, false);
-const hd256_flash_skip_rescale = hd256FlashVariant("paged_attention_f16kv_hd256_q8_k32_skip_rescale", 32, true);
-
 // Gemma4 global attention: the same paged flash semantics with a fixed
 // 256-thread / eight-simdgroup lowering that keeps head_dim=512 under portable
 // Metal threadgroup-memory limits by loading page-local K/V tiles directly.
@@ -3695,8 +3675,6 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
         .production_enabled = true,
         .runtime_default_enabled = true,
     },
-    hd256_flash_k64,
-    hd256_flash_skip_rescale,
 };
 
 fn generatedArtifactCount(comptime kind: OpKind) usize {
@@ -7921,18 +7899,6 @@ pub fn generatedSourceForArtifact(artifact: anytype) ?[]const u8 {
     if (artifact.backend == .metal and artifact.opKind() == .attention and std.mem.eql(u8, artifact.kernel_id, first_prefill_flash_metal_kernel_id)) {
         return first_prefill_flash_metal_source;
     }
-    inline for (.{ hd256_flash_k64, hd256_flash_skip_rescale }) |variant| {
-        if (artifact.backend == .metal and std.mem.eql(u8, artifact.kernel_id, variant.kernel_id)) {
-            return renderMetalAttentionSource(.{
-                .source_kind = "Generated Metal attention artifact",
-                .plan_id = "metal/attention/" ++ variant.kernel_id,
-                .kernel_id = variant.kernel_id,
-                .production_baseline = first_prefill_flash_metal_kernel_id,
-                .production_enabled = false,
-                .promotion_comment = "// Explicit HD256 paged F16 prefill schedule.",
-            }, .prefill_flash, variant.op.attention.schedule);
-        }
-    }
     if (artifact.backend == .metal and artifact.opKind() == .attention and std.mem.eql(u8, artifact.kernel_id, first_prefill_flash_hd512_metal_kernel_id)) {
         return first_prefill_flash_hd512_metal_source;
     }
@@ -11240,13 +11206,6 @@ test "quant kernel compiler runtime region embeds the flash prefill attention bo
     const region = try renderMetalRuntimeQuantRegion(std.testing.allocator);
     defer std.testing.allocator.free(region);
     try std.testing.expect(std.mem.containsAtLeast(u8, region, 1, "kernel void antfly_paged_attention_prefill_flash_generated_msl_v1("));
-    inline for (.{ hd256_flash_k64, hd256_flash_skip_rescale }) |variant| {
-        const declaration = "kernel void " ++ variant.kernel_id ++ "(";
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, region, declaration));
-        const standalone = generatedSourceForArtifact(variant) orelse return error.MissingGeneratedSource;
-        try std.testing.expect(std.mem.containsAtLeast(u8, standalone, 1, declaration));
-        try std.testing.expect(!variant.runtime_default_enabled);
-    }
     // All attention kernels share the single deduped params struct + paging
     // helper (emitted exactly once across the whole region).
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, region, "struct antfly_paged_attention_1x_params {"));
