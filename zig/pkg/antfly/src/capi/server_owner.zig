@@ -1168,12 +1168,14 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
         const env = @import("antfly_platform").env;
         const all_scopes = env.getenvBool("ANTFLY_EXPERIMENT_OWNER_SLABS");
         const construction = env.getenvBool("ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS");
-        if (all_scopes and construction) return error.InvalidArgument;
-        if (all_scopes or construction) {
+        const storage = env.getenvBool("ANTFLY_EXPERIMENT_STORAGE_SLABS");
+        if ((all_scopes and construction) or (storage and (all_scopes or construction))) return error.InvalidArgument;
+        if (all_scopes or construction or storage) {
             const slabs = try std.heap.page_allocator.create(OwnerSlabs);
             errdefer std.heap.page_allocator.destroy(slabs);
             slabs.* = .{ .pages = std.heap.page_allocator, .fallback = std.heap.c_allocator };
             if (construction) try slabs.useConstructionPool(OwnerSlabs.ConstructionPool.capacity, db_mod.DB.physicalAllocationScope());
+            if (storage) try slabs.useStoragePool(db_mod.DB.physicalAllocationScope());
             context.owner_slabs = slabs;
         }
     }

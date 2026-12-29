@@ -56,7 +56,15 @@ class TestProbe(unittest.TestCase):
             )
         return lines
 
-    def check(self, lines, *, release=False, transient=False, construction=False):
+    def check(
+        self,
+        lines,
+        *,
+        release=False,
+        transient=False,
+        construction=False,
+        storage=False,
+    ):
         with patch.object(
             probe,
             "transition_summary",
@@ -69,6 +77,7 @@ class TestProbe(unittest.TestCase):
                 release=release,
                 transient=transient,
                 construction=construction,
+                storage=storage,
             )
 
     def test_require_construction_slab_use_and_report_capacity_fallbacks(self):
@@ -79,6 +88,9 @@ class TestProbe(unittest.TestCase):
             ]
 
         result = self.check(lines(fallbacks=3), construction=True)
+        self.check(lines(2**30), storage=True)
+        with self.assertRaises(ValueError):
+            self.check(lines(2**31 + 32768), storage=True)
         self.assertEqual(result["construction_slabs"]["fallbacks"], 3)
         with self.assertRaises(ValueError):
             self.check(lines())
@@ -91,6 +103,20 @@ class TestProbe(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 self.check(invalid, construction=True)
+
+    def test_allocation_bins_reconcile_per_owner_and_per_size(self):
+        lines = self.records()
+        record = json.loads(lines[0].split(" ", 1)[1])
+        record.update(
+            bytes=[10, 5], sizes=[2, 3, 10], sizes_by_owner=[[0, 0, 10], [2, 3, 0]]
+        )
+        lines[0] = "memory_origins " + json.dumps(record)
+        self.check(lines)
+        for matrix in ([[2, 3, 0], [0, 0, 10]], [[0, 1, 9], [2, 3, 0]], [[10], [5]]):
+            record["sizes_by_owner"] = matrix
+            lines[0] = "memory_origins " + json.dumps(record)
+            with self.assertRaises(ValueError):
+                self.check(lines)
 
     def test_consistent(self):
         result = self.check(self.records())

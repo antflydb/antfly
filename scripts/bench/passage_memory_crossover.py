@@ -71,16 +71,18 @@ def records(lines, kind):
     ]
 
 
-def check(lines, queries, *, release, transient, owners, construction=False):
+def check(
+    lines, queries, *, release, transient, owners, construction=False, storage=False
+):
     result = transition_summary(lines, queries, False)
     slab_samples = records(lines, "memory_construction_slabs")
-    if len(slab_samples) != int(construction):
+    if len(slab_samples) != int(construction or storage):
         raise ValueError("unexpected construction slab sample count")
-    if construction:
+    if construction or storage:
         (slab,) = slab_samples
         if (
             type(slab.get("peak")) is not int
-            or not 0 < slab["peak"] <= 512 * 1024**2
+            or not 0 < slab["peak"] <= (2048 if storage else 512) * 1024**2
             or slab["peak"] % 32768
             or type(slab.get("fallbacks")) is not int
             or slab["fallbacks"] < 0
@@ -121,6 +123,17 @@ def check(lines, queries, *, release, transient, owners, construction=False):
     if len(origins) != (len(samples) if owners else 0):
         raise ValueError("incomplete allocation ledger")
     for sample, origin in zip(samples if owners else [], origins, strict=True):
+        matrix = origin.get("sizes_by_owner")
+        if matrix is not None and (
+            len(matrix) != len(origin["names"])
+            or any(
+                len(row) != 3 or any(type(n) is not int or n < 0 for n in row)
+                for row in matrix
+            )
+            or list(map(sum, matrix)) != origin["bytes"]
+            or list(map(sum, zip(*matrix, strict=True))) != origin["sizes"]
+        ):
+            raise ValueError("inconsistent allocation size attribution")
         if (
             sample["phase"] != origin["phase"]
             or sample["cycle"] != origin["cycle"]
@@ -208,14 +221,22 @@ def run(args):
             "ordinary": 0,
             "slabs": 1,
             "construction": 1,
+            "storage": 1,
             "medium": 2,
             "large": 3,
         }[args.allocator],
-        "RECYCLE": int(args.allocator in ("slabs", "construction")),
+        "RECYCLE": int(args.allocator in ("slabs", "construction", "storage")),
     }
     settings = {"ANTFLY_BENCH_MEMORY_" + k: v for k, v in env.items()}
+    if args.ingest_guard:
+        settings["ANTFLY_EXPERIMENT_INGEST_CACHE_GUARD"] = 1
+    if args.drain_scratch:
+        settings["ANTFLY_EXPERIMENT_DRAIN_IDLE_SCRATCH"] = 1
+        settings["ANTFLY_EXPERIMENT_POST_REPLAY_RECLAIM"] = 1
     if args.allocator == "construction":
         settings["ANTFLY_EXPERIMENT_CONSTRUCTION_SLABS"] = 1
+    if args.allocator == "storage":
+        settings["ANTFLY_EXPERIMENT_STORAGE_SLABS"] = 1
     settings.update(
         ANTFLY_BENCH_MAINTENANCE_IO=1,
         ANTFLY_BENCH_DENSE_IO_DEVICE=args.device_id,
@@ -280,7 +301,12 @@ def run(args):
         transient=args.transient,
         owners=args.owners,
         construction=args.allocator == "construction",
+        storage=args.allocator == "storage",
     )
+    if args.ingest_guard and not any(
+        s["transient_first"] for s in summary["samples"] if s["phase"] == "indexed"
+    ):
+        raise ValueError("no first-use admission bypasses before indexed search")
     result = dict(sha256=args.sha256, settings=settings, **summary)
     if args.reference:
         compare(json.loads(args.reference.read_text()), result)
@@ -308,12 +334,12 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--allocator",
-        choices=("ordinary", "slabs", "construction", "medium", "large"),
+        choices=("ordinary", "slabs", "construction", "storage", "medium", "large"),
         default="ordinary",
     )
     for name in (
         "release",
-        "transient",
+        "drain-scratch",
         "owners",
         "retain",
         "retain-directory",
@@ -328,4 +354,7 @@ if __name__ == "__main__":
         "compact",
     ):
         parser.add_argument("--" + name, action="store_true")
+    admission = parser.add_mutually_exclusive_group()
+    admission.add_argument("--transient", action="store_true")
+    admission.add_argument("--ingest-guard", action="store_true")
     run(parser.parse_args())
