@@ -5592,6 +5592,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "metadata http client preserves transport ambiguity for forwarded table mutations",
             "metadata http client classifies a provably unsent table mutation",
             "metadata http client never replays ambiguous lifecycle writes",
+            "metadata http client shares deadline and cancellation across retries",
             "metadata http client forwards table create and drop to the internal route",
             "metadata http client takes one exact table ID from a committed create reply",
             "metadata http client round-trips server endpoints",
