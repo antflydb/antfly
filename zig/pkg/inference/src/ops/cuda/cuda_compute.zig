@@ -32039,7 +32039,7 @@ fn routedExpertsSeparateGateUp(self: *CudaCompute, request: *const ops.MoeRouted
     const ids = tensorFromCt(request.route_ids);
     const weights = tensorFromCt(request.route_weights);
     const input_count = try checkedMul(request.total, request.hidden_size);
-    if ((input.dtype != .bf16 and input.dtype != .f32) or input.elem_count != input_count or
+    if ((input.dtype != .bf16 and input.dtype != .i16 and input.dtype != .f32) or input.elem_count != input_count or
         ids.elem_count != routes or weights.elem_count != routes)
     {
         return null;
@@ -32050,7 +32050,7 @@ fn routedExpertsSeparateGateUp(self: *CudaCompute, request: *const ops.MoeRouted
     // than require every caller to pre-convert.
     var input_bf16_scratch: buffer_mod.DeviceBuffer = .{};
     defer if (input_bf16_scratch.ptr != 0) releaseDeviceBuffer(self, &input_bf16_scratch);
-    const input_buffer: buffer_mod.DeviceBuffer = if (input.dtype == .bf16) input.buffer else blk: {
+    const input_buffer: buffer_mod.DeviceBuffer = if (input.dtype == .bf16 or input.dtype == .i16) input.buffer else blk: {
         input_bf16_scratch = try allocDeviceBuffer(self, try checkedMul(input_count, @sizeOf(u16)));
         try self.kernels.launchF32ToBf16(&self.ctx, input_bf16_scratch, input.buffer, input_count);
         break :blk input_bf16_scratch;
@@ -32295,7 +32295,9 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
     const input = tensorFromCt(request.input);
     const ids = tensorFromCt(request.route_ids);
     const weights = tensorFromCt(request.route_weights);
-    if (input.dtype != .bf16 or input.elem_count != try checkedMul(request.total, request.hidden_size) or
+    // BF16 rows, tagged `.bf16` by the ops that produce them or `.i16` by a
+    // caller that uploads BF16 bits (`fromConstantBytes`).
+    if ((input.dtype != .bf16 and input.dtype != .i16) or input.elem_count != try checkedMul(request.total, request.hidden_size) or
         ids.elem_count != routes or weights.elem_count != routes) return null;
     const packed_weights = struct {
         fn run(values: CT, scales: ?CT, amax: ?CT, denominator: ?CT) ?block.PackedWeights {
