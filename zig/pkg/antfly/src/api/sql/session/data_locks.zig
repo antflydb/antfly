@@ -266,6 +266,19 @@ fn submitOnce(server: *Server, a: A, context: operation.RequestContext, table: [
     } else try authorize(server, a, context, group, table, input);
     const request: local.storage_db_types.BatchRequest = .{ .sql_lock = checked, .sync_level = .write };
 
+    if (server.cfg.deployment_mode != .standalone) {
+        // A data gateway can own a replicated batch writer without owning
+        // this native table. Resolve the captured owner just as observe does.
+        // Never submit locally after an uncertain remote delivery.
+        const fence = controlFence(checked.checked, checked.native_control, checked.retirement_control);
+        if (server.cfg.routed_raft_batch_writer == null or (fence != null and fence.?.route.execution == .native_local)) {
+            var route = try controlRoute(server, a, context, group, checked.checked, checked.native_control, checked.retirement_control);
+            defer route.deinit(a);
+            if (route == .remote) return sendRemoteControl(server, a, context, route.remote.base_uri, group, table, request);
+            if (server.cfg.routed_raft_batch_writer == null) return error.GroupLeaderUnavailable;
+        }
+    }
+
     if (server.cfg.routed_raft_batch_writer) |writer| {
         const forwarding = @import("../../internal_batch_forwarding.zig");
         // The data leader independently authorizes this strict private shape.
@@ -276,27 +289,27 @@ fn submitOnce(server: *Server, a: A, context: operation.RequestContext, table: [
             .campaign_allowed = false,
             .locally_originated = true,
         }, context)) orelse return error.GroupLeaderUnavailable;
-    } else if (server.cfg.deployment_mode != .standalone) {
-        // Metadata/compute ingress does not own a data Raft writer. Its
-        // group-local kernel cache is not authority to mutate a replica.
-        // Route the strict private control to the accepting data leader,
-        // exactly as observe routes its linearizable readback.
-        var route = try controlRoute(server, a, context, group, checked.checked, checked.native_control, checked.retirement_control);
-        defer route.deinit(a);
-        if (route != .remote) return error.GroupLeaderUnavailable;
-        const encoded = try local.api_internal_batch.encodeBatchRequest(a, request);
-        defer a.free(encoded);
-        var client = @import("../../http_client.zig").ApiHttpClient.init(a, server.cfg.session_executor orelse return error.UnsupportedOperation);
-        _ = client.withInternalServiceAuth(server.cfg.internal_service_secret, server.cfg.internal_service_issuer);
-        var cancellation = @import("../../../raft/transport/http_common.zig").RequestCancellation.fromToken(context.cancellation);
-        const forwarding = @import("../../internal_batch_forwarding.zig");
-        const remaining = @min((try context.remainingTimeoutMs()) orelse forwarding.max_remaining_ms, forwarding.max_remaining_ms);
-        var response = try client.fetchGroupBatchWithForwarding(route.remote.base_uri, group, table, encoded, remaining, .{ .remaining_ms = remaining, .forwards_remaining = forwarding.max_forwards, .campaign_allowed = false }, &cancellation, null);
-        defer response.deinit(a);
     } else {
         const writes = server.table_writes orelse return error.UnsupportedOperation;
         _ = (try writes.batchGroupLocal(a, group, table, request)) orelse return error.GroupLeaderUnavailable;
     }
+}
+
+fn sendRemoteControl(server: *Server, a: A, context: operation.RequestContext, base_uri: []const u8, group: u64, table: []const u8, request: local.storage_db_types.BatchRequest) !void {
+    const encoded = try local.api_internal_batch.encodeBatchRequest(a, request);
+    defer a.free(encoded);
+    var client = @import("../../http_client.zig").ApiHttpClient.init(a, server.cfg.session_executor orelse return error.UnsupportedOperation);
+    _ = client.withInternalServiceAuth(server.cfg.internal_service_secret, server.cfg.internal_service_issuer);
+    var cancellation = @import("../../../raft/transport/http_common.zig").RequestCancellation.fromToken(context.cancellation);
+    const forwarding = @import("../../internal_batch_forwarding.zig");
+    const remaining = @min((try context.remainingTimeoutMs()) orelse forwarding.max_remaining_ms, forwarding.max_remaining_ms);
+    var response = client.fetchGroupBatchWithForwarding(base_uri, group, table, encoded, remaining, .{ .remaining_ms = remaining, .forwards_remaining = forwarding.max_forwards, .campaign_allowed = false }, &cancellation, null) catch |err| switch (err) {
+        // Match the routed writer. Only BEGIN may reconcile this against
+        // its exact registration before trying the same control again.
+        error.RaftBatchWriteTransportOutcomeUnknown => return error.RaftBatchWriteOutcomeUnknown,
+        else => return err,
+    };
+    defer response.deinit(a);
 }
 
 pub fn observe(server: *Server, a: A, context: operation.RequestContext, table: []const u8, query: native.Query) !native.Snapshot {
@@ -1017,8 +1030,29 @@ test "SQL relation lifetime native frozen lock delivery reaches the receiving ow
     const P = local.common_topology_records.RelationPersistence;
     const Probe = struct {
         deliveries: usize = 0,
+        remote_deliveries: usize = 0,
         metadata_reads: usize = 0,
         expected: native.Command,
+        const http = local.common_http_http_common;
+        fn ownerUri(_: *anyopaque, a: A, node: u64, store: u64, _: operation.RequestContext) !?[]u8 {
+            try std.testing.expectEqual(@as(u64, 9), node);
+            try std.testing.expectEqual(@as(u64, 11), store);
+            return try a.dupe(u8, "http://native-owner");
+        }
+        fn routed(_: *anyopaque, _: A, _: @import("../../internal_group_operations.zig").RoutedBatchAuthority, _: u64, _: []const u8, _: local.storage_db_types.BatchRequest, _: @import("../../internal_batch_forwarding.zig").Context, _: operation.RequestContext) !?void {
+            return error.TestUnexpectedGenericWrite;
+        }
+        fn execute(raw: *anyopaque, a: A, request: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(std.mem.startsWith(u8, request.uri, "http://native-owner/"));
+            try std.testing.expect(std.mem.indexOf(u8, request.uri, "/72/") != null);
+            const encoded = try local.api_internal_batch.encodeBatchRequest(a, .{ .sql_lock = self.expected, .sync_level = .write });
+            defer a.free(encoded);
+            try std.testing.expectEqualSlices(u8, encoded, request.body);
+            self.remote_deliveries += 1;
+            request.delivery_tracker.?.markMayHaveBeenSent();
+            return error.ConnectionResetByPeer;
+        }
         fn batch(_: *anyopaque, _: A, _: []const u8, _: local.storage_db_types.BatchRequest) !?void {
             return error.TestUnexpectedGenericWrite;
         }
@@ -1080,6 +1114,21 @@ test "SQL relation lifetime native frozen lock delivery reaches the receiving ow
     // canonical metadata authorization. It is not replaced by delivery shape.
     probe.expected.operation = .{ .resolve = control.decision };
     try std.testing.expectError(error.TestUnexpectedMetadataAuthorization, authorize(&server, std.testing.allocator, .{}, 72, "rows", probe.expected));
+    try std.testing.expectEqual(@as(usize, 1), probe.metadata_reads);
+    try std.testing.expectEqual(@as(usize, 2), probe.deliveries);
+
+    // A gateway that also serves replicated data must forward this exact
+    // command to the frozen native owner. A lost reply cannot fall through
+    // to either local writer or trigger a second phase-two delivery.
+    server.cfg = .{
+        .deployment_mode = .distributed,
+        .routed_raft_batch_writer = .{ .ptr = &probe, .write_fn = Probe.routed },
+        .session_executor = .{ .ptr = &probe, .vtable = &.{ .execute = Probe.execute } },
+        .internal_service_secret = "test-internal-service",
+    };
+    server.source = .{ .ptr = &probe, .vtable = &.{ .status = Probe.status, .system_catalog = Probe.catalog, .native_owner_data_uri = Probe.ownerUri } };
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, submit(&server, std.testing.allocator, .{}, "rows", probe.expected));
+    try std.testing.expectEqual(@as(usize, 1), probe.remote_deliveries);
     try std.testing.expectEqual(@as(usize, 1), probe.metadata_reads);
     try std.testing.expectEqual(@as(usize, 2), probe.deliveries);
 }

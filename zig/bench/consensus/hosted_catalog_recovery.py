@@ -3485,9 +3485,9 @@ def assert_native_owner_recovery(
                     reply,
                 )
                 time.sleep(0.25)
-    if placement_backend == "raft" and not fk_faults.lose_store:
-        # Host the SQL shell on a follower of the replicated parent. The
-        # accepting leader must fetch the durable failed root proof there.
+    elif placement_backend == "raft":
+        # The gateway must forward the native control to the child owner.
+        # The parent leader must also fetch the failed root proof remotely.
         deadline = time.monotonic() + 25
         while True:
             status, body = request(
@@ -3512,18 +3512,25 @@ def assert_native_owner_recovery(
             }
             leaders = [node for node, (_, leader) in voters.items() if leader]
             if len(voters) == 3 and len(leaders) == 1:
-                follower = (
-                    owner
-                    if owner in voters and owner != leaders[0]
-                    else next(node for node in voters if node != leaders[0])
+                follower = next(
+                    node for node in voters if node not in (owner, leaders[0])
                 )
                 session_endpoint = voters[follower][0] + "/db/v1/sql"
                 print(
-                    f"Running SQL rollback on Raft follower {follower} with parent leader {leaders[0]}."
+                    f"Running SQL rollback on Raft follower {follower} with "
+                    f"native owner {owner} and parent leader {leaders[0]}."
                 )
                 break
             assert time.monotonic() < deadline, voters
             time.sleep(0.25)
+    else:
+        # QuePaxa has no fixed parent leader. Exercise the same remote
+        # child path through a voter that owns a replicated batch writer.
+        gateway_node = next(node for node in sorted(processes) if node != owner)
+        session_endpoint = current_sql_endpoint(gateway_node)
+        print(
+            f"Running SQL rollback on voter {gateway_node} with native owner {owner}."
+        )
 
     status, body = json_request(
         session_endpoint + "/connections", "POST", {}, timeout=20
@@ -3594,6 +3601,10 @@ def assert_native_owner_recovery(
         parent_endpoint, "DELETE FROM forward_fk_parent WHERE id = 5"
     )
     assert status != 200 and reply["code"] == "23503", (status, reply)
+    status, reply = native_sql(
+        parent_endpoint, "SELECT id FROM forward_fk_parent ORDER BY id"
+    )
+    assert status == 200 and reply["rows"] == [["5"]], (status, reply)
     print(
         "Resumed an FK with committed parent changes and verified stateless writes across the native child and replicated parent."
     )

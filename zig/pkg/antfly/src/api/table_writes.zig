@@ -21238,6 +21238,14 @@ pub const ProvisionedTableWriteSource = struct {
     }
 
     fn sqlMaintenanceGroupRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, body: []const u8, cancellation: db_mod.types.CancellationToken) !?[]u8 {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        // A data gateway's kernel serves only its own replica roots. The
+        // hosted source dispatches on the captured node and store, then
+        // calls the local-only entry point at the receiver.
+        if (fence.route.execution == .native_local) {
+            if (self.routed_maintenance_source) |routed|
+                return routed.sqlMaintenanceGroupRouted(alloc, fence, group_id, table_name, body, cancellation);
+        }
         return sqlMaintenanceGroupLocalRouted(ptr, alloc, fence, group_id, table_name, body, cancellation);
     }
 
@@ -27546,7 +27554,11 @@ pub const HostedProvisionedTableWriteSource = struct {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try cancellation.check();
         if (fence.route.group_id != group_id) return error.TopologyChanged;
-        var target = (try table_router.resolveCapturedGroupRoute(alloc, self.catalog, self.router, fence, .prefer_leader)) orelse return error.LeaderUnavailable;
+        const router = self.router.withBudget(.{
+            .clock = .{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io },
+            .cancellation = cancellation,
+        });
+        var target = (try table_router.resolveCapturedGroupRoute(alloc, self.catalog, router, fence, .prefer_leader)) orelse return error.LeaderUnavailable;
         defer target.deinit(alloc);
         return switch (target) {
             .local => sqlMaintenanceGroupLocalRouted(ptr, alloc, fence, group_id, table_name, body, cancellation),

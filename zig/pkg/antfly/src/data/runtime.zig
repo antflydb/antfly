@@ -52799,11 +52799,14 @@ const RemoteMetadataSource = struct {
         return fresh.nativeOwnerDataUri(alloc, node_id, store_id);
     }
 
-    fn remoteAdminSnapshotWithBudget(ptr: *anyopaque, budget: antfly.public_api.table_catalog.RoutingBudget) !antfly.metadata_api.AdminSnapshot {
+    fn remoteAdminSnapshotWithBudget(ptr: *anyopaque, input: antfly.public_api.table_catalog.RoutingBudget) !antfly.metadata_api.AdminSnapshot {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
+        // Native owner discovery can arrive with a platform-clock SQL scan
+        // deadline. Snapshot reads and cache locks both use the source I/O.
+        const budget = self.routingRetryBudget(input);
         var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(budget.cancellation);
         return self.fetchSnapshotWithBudget(.{
-            .deadline_ns = budget.deadline_ns orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns),
+            .deadline_ns = budget.deadline_ns.?,
             .io = self.io,
             .cancellation = &cancellation,
         });
@@ -52964,9 +52967,7 @@ const RemoteMetadataSource = struct {
 
     fn remoteAcquireRoutingGeneration(ptr: *anyopaque, input_budget: antfly.public_api.table_catalog.RoutingBudget, authoritative: bool) !*antfly.public_api.table_catalog.RoutingGeneration {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        var routing_budget = self.catalogSource().budget(null);
-        routing_budget.deadline_ns = routing_budget.deadlineFrom(input_budget) orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
-        routing_budget.cancellation = input_budget.cancellation;
+        const routing_budget = self.routingRetryBudget(input_budget);
         try routing_budget.checkpoint();
         if (!authoritative) {
             if (try self.cachedRoutingGenerationFresh(routing_budget)) |generation| return generation;
@@ -77677,6 +77678,33 @@ fn consumerTests() type {
                 } else try expectUnpublished(&source);
             }
         };
+
+        test "remote metadata deadline preserves native owner discovery across clock epochs" {
+            const ms = std.time.ns_per_ms;
+            const Clock = antfly.public_api.table_catalog.RoutingBudget;
+            for ([_]u64{ 2, 62 }) |source_seconds| {
+                var source_clock = try SnapshotDeadlineTest.VoprIo.init(.{ .monotonic_ns = @intCast(source_seconds * std.time.ns_per_s) });
+                defer source_clock.deinit();
+                var caller_clock = try SnapshotDeadlineTest.VoprIo.init(.{ .monotonic_ns = 32 * std.time.ns_per_s });
+                defer caller_clock.deinit();
+                var fixture: SnapshotDeadlineTest = .{};
+                var source = try fixture.initSource(std.testing.allocator, source_clock.io());
+                defer source.deinit();
+                // The caller's five-second window is shorter than the epoch
+                // offset. A warm lookup must neither time out nor gain time.
+                source.cached_snapshot_at_ms = source.awakeMs();
+                const input = Clock.initIo(37 * std.time.ns_per_s, caller_clock.io());
+                const catalog = source.catalogSource();
+                var snapshot = try catalog.adminSnapshotWithBudget(input);
+                defer catalog.freeAdminSnapshot(&snapshot);
+                try std.testing.expectEqual(@as(u64, 7), snapshot.status.metadata_epoch);
+                try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+                try caller_clock.advance(4900 * ms);
+                try std.testing.expectEqual(source.awakeNs() + 100 * ms, source.routingRetryBudget(input).deadline_ns.?);
+                try caller_clock.advance(100 * ms);
+                try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, catalog.adminSnapshotWithBudget(input));
+            }
+        }
 
         test "remote metadata deadline preserves a caller clock ahead of source" {
             try SnapshotDeadlineTest.distinctClock(2);

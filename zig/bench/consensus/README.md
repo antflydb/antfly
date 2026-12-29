@@ -625,6 +625,18 @@ checks that named preparation still fails with SQLSTATE `0A000`. It then
 kills the data owner, restarts the metadata majority, and checks that the
 new native boot becomes ready after retiring the old table lifetime.
 
+The same scenario adds a foreign key from an unlogged child to a
+replicated parent. After restarting the native owner, it opens a SQL
+connection on a different data voter. On Raft this voter must also be a
+follower of the parent. The gateway commits a valid child insert, rejects
+a missing parent and a referenced parent deletion with SQLSTATE `23503`,
+then checks both tables from the owner. This exercises owner discovery,
+transaction controls, and rollback across the two storage paths.
+Add `--native-fk-image-loss` to discard the hidden child image or
+`--native-fk-store-loss` to replace the registered root. The latter uses
+the replacement owner as the gateway so it must reach a surviving parent
+voter without a local copy of the parent.
+
 Raft also passed `--sql-database-prepared-lost-reply`. QuePaxa passed
 `--sql-database-prepared-commit` and
 `--sql-database-prepared-rollback-lost-reply`. QuePaxa passed three of four
@@ -3887,6 +3899,15 @@ absent. In two runs with the outcome header, the cutover streams observed
 aborts, and two inconclusive responses. The cold voters agreed on the
 atomic row pairs for all of them.
 [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-cross-shard-replacement-2026-12-15-macos-arm64.jsonl)
+
+After fixing phase-two delivery on explicit pre-dispatch refusal
+(`e1bfac1b13`), 16 stripped Debug runs on arm64 macOS completed 32 drains
+on December 29 UTC. Across 592 requests, the gateway reported 405
+preflight rejections, 159 commits, 15 aborts, eight commits pending
+recovery, two commits pending visibility, and three unknown outcomes.
+The cold voters agreed on atomic row pairs for every attempt. The
+original unknown responses still count as unknown. A pending commit
+must become visible on both survivors before the test passes.
 
 Three earlier runs of the single-drain scenario with stripped production
 binaries on December 11, 2026 verified 183 acknowledged commits and three
