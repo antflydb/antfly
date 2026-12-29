@@ -16770,21 +16770,39 @@ max_dprob 0.009554 and flips 0:
 The Decider at 131k is now at parity with PyTorch in the same session:
 42.09 s against 42.24 s, the means of two runs each. It was 1.9% behind.
 
-### A4B routed prefill: record tiles (prototype)
+### A4B routed prefill: record tiles for the down projection
 
-I repacked the q8_1 activation rows into `dense_q4_0_i8_projection`'s
-m16n8k32 A-fragment records and added a routed expert-tile mode. This keeps
-the integer dots and the K-ordered fmaf chain, so the outputs are
-bit-identical to `routed_q4_q8_block_projection` (0 differing of 11.5M and
-46M outputs).
+The q8_1 rows of the routes are gathered into `dense_q4_0_i8_projection`'s
+m16n8k32 A-fragment records (`antfly_routed_q8_1_records`). A routed tile
+(`antfly_routed_q4_0_q8_1_records_m32n128`: two route tiles of one expert by
+128 columns a warp, eight warps) then reads each record once per 128 output
+columns. It keeps the integer dots and the K-ordered fmaf chain, so its
+outputs are bit-identical to `routed_q4_q8_block_projection` (0 differing at
+every size below, and in the device test against the wide block kernel:
+0 of 23.1M outputs at 1,024 rows and 0 of 47.0M at 2,085 rows).
 
-GB10, 2,048-row chunk, uniform routes:
+GB10, 26B-A4B down projection (704 -> 2,816, 128 experts, top 8), uniform
+routes, median ms of two sweeps, gather included:
 
-- **down:** 2.83 ms against 4.14 ms, repack included.
-- **gate/up:** 4.39 ms against 3.10 ms, slower.
+| tokens | block projection (today) | records |
+|---|---|---|
+| 768 | 1.45-1.49 | 1.57-1.58 |
+| 896 | 1.61 | 1.65 |
+| 1,024 | 1.76-1.78 | 1.72-1.77 |
+| 1,280 | 2.29-2.32 | 1.88 |
+| 1,536 | 2.86-2.93 | 2.01-2.11 |
+| 2,048 | 4.10-4.15 | 2.33 |
 
-At 1,055 rows neither is faster. Both kernels re-read each expert's weights
-for every 64-route group. Groups of 128 routes are being measured.
+The A4B CUDA path (`a4bRoutedExperts`, inside `moeRoutedExperts`) uses the
+records from 1,024 rows, on the wide block layout only, so no row count is
+slower than before. The records take `tile_count * 22 * 576` bytes of
+operation scratch (16 MB at 2,048 rows), sized from the request's rows, so a
+plan's recording and its replays allocate the same. Gate/up on records was
+slower (3.55 against 3.21 ms at 2,048 rows) and is not used.
+
+Not done: the end-to-end A4B prefill timing against the shared base at short,
+intermediate and maximum context, and the generic grouped Q4_0 path in
+`moeRoutedExperts` (non-A4B Q4_0 mixtures).
 
 ### Inkling 2 CUDA vision attention (BF16, width 64)
 
@@ -16823,10 +16841,27 @@ size (median ms; 8,113 rows also with key padding):
 | 8,113, padded | 12.67 | 6.84 |
 | 42,437 | 246.4 | 143.6 |
 
-`tilesBf16(64)` now uses that schedule: the tower's attention drops from
-about 5.7 s to 3.3 s at 4096x4096. The rendered kernel spills 76 bytes and
-trails the hand-written one (113.6 ms, about 2.6 s). Closing that gap is
-still open. Width 72 gains 11% at 42,437 rows (471 to 419 ms) and nothing at
+`tilesBf16(64)` now uses that schedule. The table above times PTX through
+the driver's JIT. Compiled to an sm_121 cubin with CUDA 13.5 (the image
+policy), the rendered kernel is faster than the hand-written mirror (median
+ms, two reps, all bit-identical):
+
+| rows | rendered, 13.5 cubin | mirror, 13.5 cubin | rendered, 13.0 PTX JIT | mirror, 13.0 PTX JIT |
+|---|---|---|---|---|
+| 42,437 | 105.2-106.0 | 107.7-108.2 | 140.2-140.8 | 138.4-139.8 |
+| 8,113 | 3.78-3.82 | 3.89-3.90 | 5.64-5.65 | 5.63-5.67 |
+| 8,113, padded | 4.37-4.40 | 4.43-4.44 | 6.96-7.04 | 6.61-6.64 |
+| 197 | 0.017 | 0.018-0.019 | 0.019 | 0.019 |
+
+The tower's attention is therefore about 2.4 s at 4096x4096 (was 5.7 s). The
+earlier 113.6 ms mirror figure was an nvcc-compiled mirror against a
+JIT-compiled rendered kernel. Both kernels spill (ptxas -v: 64-100 bytes
+rendered, 52-116 mirror, by toolkit). Loading the next tile's keys before the
+scores and its values before the value products removes the spill under 13.5
+but is 8% slower on the cubin (113.2-114.1 ms) and 40% slower with key
+padding, so it was not kept. The F64 oracle test passes on the GB10 at both
+widths and layouts (max |gpu - f64| 2.6e-4 and 5.9e-4 at width 72, 2.5e-4 and 9.5e-4
+at width 64, token-major at 3,072 rows and head-major at 333). Width 72 gains 11% at 42,437 rows (471 to 419 ms) and nothing at
 8,113, so it is unchanged.
 
 ### Grouped flash attention: an F16 prefix and per-row key intervals
@@ -16846,6 +16881,28 @@ still open. Width 72 gains 11% at 42,437 rows (471 to 419 ms) and nothing at
   checked against an F64 oracle at widths 256 and 512, windowed and
   whole-item. Calls without ranges keep their output bits. hd256 now uses
   190 registers (was 179) and still runs one CTA per SM.
+- **Separate instantiations.** The prefix and ranges checks at run time cost
+  4.5% at hd256 65,536 causal rows (416.8 to 435.4 ms), 6% at hd256 8,192
+  and 3.8% at hd512 32,768 causal. The kernels now instantiate the plain,
+  prefix and ranges modes at compile time. Against the PTX before the F16
+  prefix (two interleaved pairs, ms): hd256 65,536 causal 419.4-419.6 to
+  419.7-420.6; hd256 8,192 14.74-14.83 to 14.76-14.86; hd512 32,768 causal
+  472.9-474.4 to 465.9-466.3; hd512 8,192 30.21-30.29 to 29.64-30.03.
+  Output bits are unchanged.
+
+### BF16 rows projection to 24 rows (CUDA)
+
+`bf16_rows_projection` takes up to 24 rows (second and third groups of eight
+product columns reuse each weight fragment). The device test gives every row
+the bits of its one-row projection at every row count from 1 to 24. Against
+cuBLASLt on the Inkling 2 shapes (GB10, us, ours / cuBLASLt): rows 9-17 are
+at or faster on 2304->1024, 2304->3072, 3072->2304 and 2304->128 and within
+0.4% on the 200,064-row head (17 rows 4,018 / 4,236). The drafter MLP
+(2304<->9216, the DSpark/MTP head only) trails by 10-20% at 2-17 rows
+(9216->2304 at 16 rows 233 / 189) and at one row down (215 / 194). The
+verify cap stays at 8 rows because Metal's row forms are verified only to 8.
+Not done: a long-K schedule for K = 9216 (kept row-count-invariant), measured
+when drafter timing is allowed again.
 
 ### Inkling Metal vision attention test bound
 
