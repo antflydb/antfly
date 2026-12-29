@@ -798,7 +798,7 @@ fn AdapterFor(comptime Group: type) type {
             /// one applied prefix. Do not spend its lifetime finishing an admin
             /// snapshot while store reports compete for the next catalog slot.
             pub fn tableDefinitionSnapshot(self: *@This(), name: []const u8) !api.AdminSnapshot {
-                return captureSnapshot(self.group, self.request, &self.cut, .{ .definition = name });
+                return captureSnapshot(self.group, self.request, &self.cut, .{ .definition = name }, null);
             }
 
             pub fn adminSnapshotWithBudget(self: *@This(), limit: RoutingBudget) !api.AdminSnapshot {
@@ -2146,19 +2146,22 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn adminSnapshotAtCut(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut) !api.AdminSnapshot {
-            return captureSnapshot(self, request, cut, .full);
+            return captureSnapshot(self, request, cut, .full, null);
         }
 
         fn compactSnapshot(raw: *anyopaque, request: operation.RequestContext, view: compact_snapshot.View) !api.AdminSnapshot {
             const self: *Group = @ptrCast(@alignCast(raw));
-            return captureSnapshot(self, request, null, .{ .compact = view });
+            return captureSnapshot(self, request, null, .{ .compact = view }, null);
         }
 
-        fn captureSnapshot(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut, view: AdminCapture.View) !api.AdminSnapshot {
+        fn captureSnapshot(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut, view: AdminCapture.View, assignment: ?WorkToken) !api.AdminSnapshot {
             var capture: AdminCapture = .{ .group = self, .budget = try budget(request), .view = view };
             defer if (capture.inputs) |*inputs| inputs.deinit(self.peer.alloc);
             errdefer if (capture.result) |*owned| freeAdminSnapshot(self, owned);
-            const observed = try runRequest(Catalog.ReadCut, self, request, captureCatalog, .{ self, &capture });
+            const observed = if (assignment) |scheduled|
+                runRequest(Catalog.ReadCut, self, request, Group.captureWorkCut, .{ self, scheduled, &capture }) catch |err| return readAvailabilityError(err)
+            else
+                try runRequest(Catalog.ReadCut, self, request, captureCatalog, .{ self, &capture });
             const result = &capture.result.?;
             if (view == .definition) {
                 // The point read has no deferred projections. Check the
@@ -2554,8 +2557,10 @@ pub fn readWorkOwner(group: anytype, request: operation.RequestContext) !WorkTok
     return owner;
 }
 
-pub fn captureAdminSnapshot(group: anytype, request: operation.RequestContext, cut: *?Catalog.ReadCut) !api.AdminSnapshot {
-    return AdapterFor(@TypeOf(group.*)).adminSnapshotAtCut(group, request, cut);
+/// Planning can finish outside the peer lock. Both the routing inputs and
+/// assignment were observed at the returned cut. Publication rechecks it.
+pub fn captureWorkSnapshot(group: anytype, assignment: WorkToken, request: operation.RequestContext, cut: ?*?Catalog.ReadCut) !api.AdminSnapshot {
+    return AdapterFor(@TypeOf(group.*)).captureSnapshot(group, request, cut, .full, assignment);
 }
 
 pub fn catalogSource(group: anytype) @import("../api/table_catalog.zig").CatalogSource {

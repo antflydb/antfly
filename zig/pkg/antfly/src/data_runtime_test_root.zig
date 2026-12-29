@@ -554,6 +554,14 @@ test "QuePaxa catalog sessions enforce decoder and owner fences across encrypted
         if (pass == 0) {
             const owner = try group.claimWork(0);
             const before = try group.readWorkCut(owner);
+            const planning = @import("metadata/quepaxa_catalog_http.zig");
+            var plan_cut: ?catalog.ReadCut = null;
+            {
+                var snapshot = try planning.captureWorkSnapshot(group, owner, .{}, &plan_cut);
+                defer planning.catalogSource(group).freeAdminSnapshot(&snapshot);
+                try std.testing.expectEqual(before, plan_cut.?);
+                try std.testing.expectEqual(cfg.group, snapshot.status.metadata_group_id);
+            }
             {
                 var txn = try logical.beginWrite();
                 defer txn.abort();
@@ -574,6 +582,9 @@ test "QuePaxa catalog sessions enforce decoder and owner fences across encrypted
             previous.incarnation[0] ^= 1;
             const owned = session_host.owned.?;
             try std.testing.expect(!try owned.current(session_host.ptr, previous, .{}));
+            plan_cut = null;
+            try std.testing.expectError(error.NotLeader, planning.captureWorkSnapshot(group, previous, .{}, &plan_cut));
+            try std.testing.expect(plan_cut == null);
             var submitted = false;
             try std.testing.expectError(error.NotLeader, owned.compare(session_host.ptr, unfenced, previous, &submitted, .{}));
             try std.testing.expect(!submitted);
@@ -614,6 +625,13 @@ test "QuePaxa catalog sessions enforce decoder and owner fences across encrypted
                 generation = (try group.claimWork(owner.generation)).generation;
                 try std.testing.expect(generation != owner.generation);
                 try std.testing.expectError(error.SessionWriteNotLeaderBeforeProposal, txn.commit());
+                try std.testing.expectError(error.NotLeader, planning.captureWorkSnapshot(group, owner, .{}, &plan_cut));
+                try std.testing.expect(plan_cut == null);
+                const current = try group.acquireWork();
+                var snapshot = try planning.captureWorkSnapshot(group, current, .{}, &plan_cut);
+                defer planning.catalogSource(group).freeAdminSnapshot(&snapshot);
+                try std.testing.expectEqual(try group.readWorkCut(current), plan_cut.?);
+                try std.testing.expect(plan_cut.?.index > before.index);
             }
             // Independent adapter gates simulate two snapshots of one owner.
             // Only the projection's ordered compare can reject the stale write.

@@ -637,6 +637,15 @@ pub fn Group(comptime Peer: type) type {
         fn captureAssignedCut(self: *Self, request: RequestContext, capture: anytype) !ReadCut {
             try request.ensureActive();
             const scheduled = request.metadata_work orelse return error.NotLeader;
+            const cut = try self.captureWorkCut(scheduled, capture);
+            try request.ensureActive();
+            return cut;
+        }
+
+        /// Check ownership before opening the projection, under the same
+        /// applied-prefix lock. An unrelated catalog write between two
+        /// independent reads would otherwise invalidate a healthy worker.
+        pub fn captureWorkCut(self: *Self, scheduled: jobs.WorkToken, capture: anytype) !ReadCut {
             const Capture = struct {
                 ownership: Ownership,
                 expected: jobs.WorkToken,
@@ -650,9 +659,7 @@ pub fn Group(comptime Peer: type) type {
                 }
             };
             var combined = Capture{ .ownership = .{ .group = self }, .expected = scheduled, .work = capture };
-            const cut = try self.captureReadCut(&combined);
-            try request.ensureActive();
-            return cut;
+            return self.captureReadCut(&combined);
         }
 
         pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: placement.Backend, request: RequestContext) !?u64 {
