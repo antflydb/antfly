@@ -874,6 +874,12 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
     const prepared = try current.replacement().prepare(a);
     try t.expectError(error.IncompleteCheckpointActivation, plan(a, current, 2, 9));
     const next_cut: checkpoint.CohortCut = .{ .group = cut.group, .index = 6, .term = 9, .donor = 2, .cohort = prepared.successor };
+    // The donor's seal and the conversion can straddle a wrapping-key
+    // change. Both keys must outlive a subsequent change of the active key.
+    try tmp.dir.writeFile(io, .{ .sub_path = filename, .data =
+        \\{"active":"k-next","keys":[{"id":"k","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+        \\{"id":"k-next","key":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}]}
+    });
     const next_encrypted = try authority.sealCohortManifest(a, io, .{
         .cut = next_cut,
         .primary_receipt = null,
@@ -883,6 +889,11 @@ test "managed checkpoint activation successor binds the previous floor, sealed c
     });
     defer a.free(next_encrypted);
     const converted = try Seal.open(a, authority, next_cut, next_encrypted);
+    try tmp.dir.writeFile(io, .{ .sub_path = filename, .data =
+        \\{"active":"k-live","keys":[{"id":"k","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+        \\{"id":"k-next","key":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
+        \\{"id":"k-live","key":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}]}
+    });
     const files = @import("managed_successor_files.zig");
     const installations = try a.alloc(files.Installation, slots.len);
     defer a.free(installations);

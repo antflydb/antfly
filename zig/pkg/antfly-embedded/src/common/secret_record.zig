@@ -260,14 +260,19 @@ pub const KeyDependency = struct {
         cipher: []const u8,
         recovery: Recovery,
 
-        /// Both flat reports and compound inventories derive the legacy ID
-        /// from the descriptor. Preserve explicit null provider versions.
-        pub fn writeIdentity(self: Descriptor, stream: anytype) @TypeOf(stream.*).Error!void {
+        /// New inventory members need only the descriptor. Preserve the
+        /// explicit null provider version even in a compact parent report.
+        pub fn writeDependency(self: Descriptor, stream: anytype) @TypeOf(stream.*).Error!void {
             const saved = stream.options;
             defer stream.options = saved;
             stream.options = .{};
             try stream.objectField("key_dependency");
             try stream.write(self);
+        }
+
+        /// Existing flat and compound reports also expose the same opaque ID.
+        pub fn writeIdentity(self: Descriptor, stream: anytype) @TypeOf(stream.*).Error!void {
+            try self.writeDependency(stream);
             try stream.objectField("wrapping_key_id");
             try stream.write(self.key_reference);
         }

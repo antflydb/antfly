@@ -1613,6 +1613,7 @@ def match_report(entry, report, start, end, now, fleet):
                     or copy["key_dependency"].get("member") == STANDALONE_METADATA_OWNER
                 )
             )
+            or "managed_checkpoint_verification" in copy
             or "quepaxa_history" in copy
             or "quepaxa_generation" in copy
             for copy in report["copies"]
@@ -1639,6 +1640,18 @@ def match_local_artifact(item, row):
     fmt = item["format"]
     EnvelopeDependency.read(row, fmt, owner=item.get("owner"))
     restore_spool_descriptors(row, owner=item.get("owner"))
+    # An authenticated journal envelope alone cannot establish which
+    # source and converted manifests are needed during successor recovery.
+    checkpoint = "managed_checkpoint_verification"
+    if checkpoint in item or checkpoint in row:
+        if (
+            fmt != "directory_key"
+            or checkpoint not in item
+            or checkpoint not in row
+            or canonical_json_sha256(item[checkpoint])
+            != canonical_json_sha256(row[checkpoint])
+        ):
+            raise ValueError("checkpoint archive verification differs from inventory")
     field = "inherited_journal_marker_sha256"
     if (field in item) != (field in row) or item.get(field) != row.get(field):
         raise ValueError("inherited journal differs from inventory")

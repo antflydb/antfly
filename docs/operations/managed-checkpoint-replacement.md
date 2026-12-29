@@ -226,14 +226,25 @@ and blocks retirement. Preserve those files for reconciliation. Keep the
 old keys available until recovery and inventory have independently
 confirmed all retained copies.
 
-After a successful cold `preview`, save its JSON output outside the
-journal directory. Stop the writer and add one entry per physical copy
-to the collection command. Use the owner ID approved at enrollment.
+After a cold `preview`, confirm the saved binding and generation. Run
+`verify` against the metadata service with that same binding and
+generation. Save its successful JSON output outside the journal directory.
+Stop the writer and add one entry per physical copy to the collection
+command. Use the owner ID approved at enrollment.
 
 ```sh
 python3 scripts/collect_raft_snapshot_inventory.py \
-  --checkpoint-journal "$JOURNAL" "$OWNER" "$PREVIEW_FILE"
+  --checkpoint-journal "$JOURNAL" "$OWNER" "$VERIFY_FILE"
 ```
+
+The local preview identifies the journal and cannot establish which
+archived manifests encrypted recovery will read. The collector requires
+the verified publication and the complete chain of `archive_dependencies`
+back to the initial activation. Each revision contributes the wrapping
+keys for both the source and converted manifest. Retain both keys even
+after rewrapping the live snapshot. Run the Python tools in the E2E
+environment with `blake3` installed so they can check the operation binding.
+An incomplete verification or missing history blocks retirement.
 
 Combine the candidate directory and WAL control rows with the complete
 voter and backup inventory. Supply the directory as a

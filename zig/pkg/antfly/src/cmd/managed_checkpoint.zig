@@ -22,6 +22,7 @@ const Context = local.api_operation.RequestContext;
 const plan = @import("../metadata/managed_checkpoint_plan.zig");
 const journal = @import("../metadata/managed_checkpoint_journal.zig");
 const change = @import("../metadata/managed_checkpoint_change.zig");
+const ArchiveDependencies = @import("../metadata/managed_checkpoint_client.zig").ArchiveDependencies;
 const successor = @import("../metadata/managed_checkpoint_successor.zig");
 const cohort = @import("../metadata/managed_replica_cohort.zig");
 const Source = @import("managed_checkpoint_http.zig").Source;
@@ -50,6 +51,8 @@ const usage =
     \\leader's current and ballot at the exact journal generation. Confirm all
     \\installed slots again, collect the new ballot and obtain fresh approvals.
     \\A successful publication or verification does not authorize key retirement.
+    \\Keep verify's archive_dependencies for every retained source and converted
+    \\manifest. Offline preview supplies the operator journal envelope only.
     \\Keep the journal directory and its reported key dependency in recovery inventory.
     \\Quiesce the operator, run preview and pass --checkpoint-journal <directory>
     \\<stable-owner> <preview.json> to scripts/collect_raft_snapshot_inventory.py.
@@ -148,10 +151,12 @@ const Report = struct {
     generation: ?u64 = null,
     next: ?plan.Preview = null,
     confirmed: ?change.Progress = null,
+    archive_dependencies: ?ArchiveDependencies = null,
     failure: ?[]const u8 = null,
 
     fn deinit(self: *Report, a: A) void {
         if (self.journal) |*directory| directory.deinit(a);
+        if (self.archive_dependencies) |entries| entries.deinit(a);
         self.* = .{};
     }
 
@@ -275,6 +280,13 @@ fn drive(a: A, context: Context, source: anytype, options: Options, input: *cons
         return err;
     };
     report.record(result.next);
+    if (options.action == .verify) {
+        const confirmed = result.confirmed orelse return error.IncompleteCheckpointActivation;
+        const entries = try ArchiveDependencies.collect(source, a, context, &confirmed);
+        errdefer entries.deinit(a);
+        if (!std.meta.eql(result.next, try binding.preview(store.journal()))) return error.CheckpointActivationChanged;
+        report.archive_dependencies = entries;
+    }
     report.confirmed = result.confirmed;
 }
 
@@ -390,7 +402,27 @@ pub const testing = if (@import("builtin").is_test) struct {
 
     // The CI storage contract has the ordinary directory verifiers. The
     // packaged binary additionally performs a second, independent preview.
-    fn auditJournal(path: []const u8, owner: []const u8, keyring: []const u8, report: *const Report) !void {
+    fn auditJournal(path: []const u8, owner: []const u8, keyring: []const u8, report: *const Report, verified: *const Report) !void {
+        try t.expect(report.archive_dependencies == null);
+        try t.expectEqual(report.next, verified.next);
+        try t.expectEqual(@as(usize, 1), verified.archive_dependencies.?.pages.len);
+        const online = try std.json.Stringify.valueAlloc(t.allocator, verified.*, .{});
+        defer t.allocator.free(online);
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, online, .{});
+        defer parsed.deinit();
+        const row = parsed.value.object.get("archive_dependencies").?.array.items[0].object;
+        try t.expect(row.get("previous_checksum").? == .null);
+        for ([_][]const u8{ "source", "converted" }, [_][]const u8{ "k", "k-next" }, [_][]const u8{ "/group-37/index-1/term-8/donor-1", "/group-37/index-6/term-9/donor-2" }) |part, id, suffix| {
+            const key = row.get(part).?.object.get("key_dependency").?.object;
+            try t.expectEqualStrings("raft_manifest", key.get("role").?.string);
+            try t.expectEqualStrings("antfly/data-raft/cohort-checkpoint/v1", key.get("scope").?.string);
+            try t.expect(std.mem.endsWith(u8, key.get("member").?.string, suffix));
+            try t.expectEqual(@as(i64, 1), key.get("revision").?.integer);
+            try t.expectEqualStrings(id, key.get("key_reference").?.string);
+            try t.expect(key.get("key_version").? == .null);
+            try t.expectEqualStrings("aes256-gcm", key.get("cipher").?.string);
+            try t.expectEqualStrings("cold_reopen_and_read", key.get("recovery").?.string);
+        }
         const env = @import("antfly_platform").env;
         const packaged = env.getenvSlice("ANTFLY_RETAINED_TEST_CLI");
         const cli = packaged orelse env.getenvSlice("ANTFLY_STORAGE_CONTRACT_BIN") orelse return;
@@ -403,7 +435,7 @@ pub const testing = if (@import("builtin").is_test) struct {
         const receipt = try std.json.Stringify.valueAlloc(t.allocator, report.*, .{});
         defer t.allocator.free(receipt);
         const result = try std.process.run(t.allocator, t.io, .{
-            .argv = &.{ python, "-E", "-B", driver, cli, path, owner, keyring, receipt, if (packaged != null) "packaged" else "contract" },
+            .argv = &.{ python, "-E", "-B", driver, cli, path, owner, keyring, receipt, if (packaged != null) "packaged" else "contract", online },
             .timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } },
         });
         defer t.allocator.free(result.stdout);
@@ -604,19 +636,21 @@ pub const testing = if (@import("builtin").is_test) struct {
         try invoke(a, &owner, keys, path, .publish, input, &out);
         const checksum = out.confirmed.?.checksum.?;
         cold.generation = out.generation;
-        try invoke(a, &owner, keys, path, .verify, cold, &out);
+        var verified: Report = .{};
+        defer verified.deinit(a);
+        try invoke(a, &owner, keys, path, .verify, cold, &verified);
         try t.expectEqual(1, owner.publications);
-        try t.expectEqual(commit.published, out.confirmed.?.published.?);
-        try t.expectEqual(checksum, out.confirmed.?.checksum.?);
+        try t.expectEqual(commit.published, verified.confirmed.?.published.?);
+        try t.expectEqual(checksum, verified.confirmed.?.checksum.?);
 
         // Both audits run with all journal handles closed. The same
         // independently retained cursor must recover with just the new key.
-        const published = out.next.?;
+        const published = verified.next.?;
         cold.generation = published.generation;
         try invoke(a, &owner, keys, path, .preview, cold, &out);
         try t.expectEqual(published, out.next.?);
         try t.expectEqualStrings("journal-before", out.journal.?.dependency.key_id);
-        try auditJournal(path, keys.owner, before_path, &out);
+        try auditJournal(path, keys.owner, before_path, &out, &verified);
         const store_id = out.journal.?.store_id;
         try tmp.dir.writeFile(t.io, .{ .sub_path = "after.json", .data =
             \\{"active":"journal-after","keys":[{"id":"journal-after","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
@@ -631,6 +665,7 @@ pub const testing = if (@import("builtin").is_test) struct {
         try t.expectEqual(published, out.next.?);
         try t.expectEqual(store_id, out.journal.?.store_id);
         try t.expectEqualStrings("journal-after", out.journal.?.dependency.key_id);
-        try auditJournal(path, keys.owner, after_path, &out);
+        try invoke(a, &owner, replacement, path, .verify, cold, &verified);
+        try auditJournal(path, keys.owner, after_path, &out, &verified);
     }
 } else struct {};

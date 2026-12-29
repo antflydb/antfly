@@ -85,6 +85,9 @@ pub const Ballot = struct {
 pub const ObservedArchive = struct {
     revision: u64,
     checksum: Digest,
+    /// An optional read selector within this pinned terminal's history.
+    /// Never present on a publication proposal or retained in the journal.
+    inventory: ?policy.Handoff = null,
 
     pub fn require(self: ObservedArchive, published: policy.Activation, checksum: Digest) !void {
         if (self.revision != published.revision or std.mem.allEqual(u8, &self.checksum, 0) or
@@ -280,11 +283,13 @@ pub const Progress = struct {
     decision: ?successor.Decision = null,
     published: ?policy.Activation = null,
     checksum: ?Digest = null,
+    archive_page: ?archive.ManifestPage = null,
     /// Ephemeral request correlation on the authenticated control reply.
     /// Never use this digest as an installation receipt or archive proof.
     command_sha256: ?Digest = null,
 
-    pub const max_wire_bytes = 16 * 1024;
+    // Leave room for two maximally escaped AFSE names plus their signed cuts.
+    pub const max_wire_bytes = 32 * 1024;
 
     pub fn commandDigest(bytes: []const u8) Digest {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -322,6 +327,10 @@ pub fn publishedProgress(a: A, reader: anytype, terminal: archive.Terminal, comm
         .installed = @intCast(verified.plan.slots.len),
         .published = terminal.published,
         .checksum = verified.checksum,
+        .archive_page = if (command.publish.observed_archive) |pin|
+            if (pin.inventory) |selected| try verified.inventory(a, reader, selected) else null
+        else
+            null,
     };
 }
 
