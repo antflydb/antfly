@@ -364,7 +364,10 @@ fn removeWork(alloc: std.mem.Allocator, txn: anytype, authority: publication.Aut
 pub fn requireDrained(txn: anytype, authority: publication.Authority) !State {
     const state = (try loadMetadata(txn)) orelse return error.ArtifactCatalogDrift;
     try state.requireAuthority(authority);
-    if (!state.baseline_complete or state.pending_documents != 0) return error.ArtifactCatalogDrift;
+    if (!state.baseline_complete or state.pending_documents != 0) {
+        std.log.debug("vector transfer waiting for producer drain baseline_complete={} remaining={d} revision={d}", .{ state.baseline_complete, state.pending_documents, state.work_revision });
+        return error.ArtifactCatalogDrift;
+    }
     return state;
 }
 

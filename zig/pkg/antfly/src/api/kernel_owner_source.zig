@@ -18959,7 +18959,11 @@ fn workerCallbackStatus(context_op: ?u32, err: anyerror) abi.Status {
                     return kernel_error_identity.statusFromError(error.StorageReadTemporarilyUnavailable);
                 return status;
             },
-            .begin_work, .propose_work, .propose, .deliver => {},
+            .begin_work, .propose_work, .propose, .deliver => {
+                // An obsolete work route must be planned again on its
+                // current owner. Read-only callbacks use the read status above.
+                if (err == error.TopologyChanged) return .context_dependency_not_owner;
+            },
             else => return status,
         }
     }
@@ -19065,6 +19069,9 @@ test "enrichment callback preserves work handoff across the storage owner ABI" {
     const begin = @backingInt(ContextOperation.begin_work);
     const lookup = @backingInt(ContextOperation.lookup);
     const statements = @backingInt(ContextOperation.statement_audience_ready);
+    const submit = @backingInt(ContextOperation.propose_work);
+    try std.testing.expectError(error.ContextDependencyNotOwner, kernel_error_identity.statusToError(workerCallbackStatus(submit, error.TopologyChanged)));
+    try std.testing.expectError(error.MembershipChangeFenced, kernel_error_identity.statusToError(workerCallbackStatus(submit, error.MembershipChangeFenced)));
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, kernel_error_identity.statusToError(workerCallbackStatus(statements, error.TableTopologyProtocolUpgradeRequired)));
     for ([_]anyerror{ error.LeaderUnavailable, error.GroupLeaderUnavailable, error.PreDispatchDecisionAdmissionUnavailable, error.ConfigurationSealed }) |err|
         try std.testing.expectError(error.StorageReadTemporarilyUnavailable, kernel_error_identity.statusToError(workerCallbackStatus(statements, err)));

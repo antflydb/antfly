@@ -137,6 +137,7 @@ fn catalogStamp(txn: anytype) !?[40]u8 {
 pub const Limits = struct {
     group_producers: bool = false,
     resume_ordered: bool = false,
+    trace_blocked: bool = false,
     visits: usize = 128,
     bytes: usize = 64 * 1024,
     time_budget_ns: ?u64 = 2 * std.time.ns_per_ms,
@@ -484,6 +485,10 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, root: u128, plan: *const 
         bytes +|= cost;
     }
     if (witnesses.items.len == 0 and state.next != state.total) {
+        if (limits.trace_blocked) {
+            const node = &plan.nodes[state.next];
+            std.log.info("antfly_bench_producer_witness shard={d} revision={d} next={d} total={d} kind={s} index_kind={s}", .{ publication.namespaceFromBytes(state.observation.authority.namespace).shard_id, state.work_revision, state.next, state.total, @tagName(node.kind), if (node.index_kind) |kind| @tagName(kind) else "none" });
+        }
         arena.deinit();
         return null;
     }

@@ -4154,7 +4154,16 @@ pub const ProvisionedTableReadSource = struct {
             const candidate = self.acquireRangeCheckedCohort(local, a, table, prepared, req, consistency, ranges, &cleanup) catch |err| {
                 turn.failAttempt();
                 failed_phases[@backingInt(turn.phase)] +|= 1;
-                if (err == error.CatalogRoutingSnapshotTimeout) return error.Timeout;
+                if (err == error.CatalogRoutingSnapshotTimeout or err == error.Timeout) {
+                    try checkQueryDeadline(req);
+                    // A poll started before the admission clock expired can
+                    // cross it inside the owner RPC. Preserve only a known
+                    // initial build, never a live RPC or caller timeout.
+                    if (last_retry == error.IndexRebuilding and
+                        try finalAdmissionWait(req, deadline, deadline -| platform_time.monotonicNs(), 0))
+                        return error.IndexRebuilding;
+                    return error.Timeout;
+                }
                 // An idle close can displace a frozen proof. Graph replay
                 // can contend with pinning before any owner begins evaluation.
                 const bounds_changed = err == error.StatementBoundsDisplaced;
@@ -4210,6 +4219,8 @@ pub const ProvisionedTableReadSource = struct {
                     }
                     break :blk std.time.ns_per_ms + jitter.random().uintLessThan(u64, 3 * std.time.ns_per_ms);
                 } else delay;
+                if (err == error.IndexRebuilding and try finalAdmissionWait(req, deadline, remaining, wait))
+                    return exhausted;
                 const sleep_started = platform_time.monotonicNs();
                 defer retry_sleep_ns +|= platform_time.monotonicNs() -| sleep_started;
                 budget.sleepNs(@min(wait, remaining)) catch |wait_err| {
@@ -12279,6 +12290,29 @@ fn ordinaryPublication(req: db_mod.types.SearchRequest, consistency: raft_mod.Re
     return permitsPublishedCut(req, if (req.prefer_published_statement and consistency == .read_index) .stale else consistency);
 }
 
+// Admission has an internal waiting limit, independent of the caller's
+// deadline. If the last polling interval consumes that limit, there can
+// be no new attempt. Do not race a final route lookup against that timer.
+// Caller expiry and cancellation always take precedence.
+fn finalAdmissionWait(req: db_mod.types.SearchRequest, deadline: u64, remaining: u64, wait_ns: u64) !bool {
+    if (remaining > wait_ns or (req.execution_deadline_ns orelse std.math.maxInt(u64)) <= deadline)
+        return false;
+    try checkQueryDeadline(req);
+    return true;
+}
+
+test "retained read client search cohort preserves initial build cause on the last admission poll" {
+    const check = std.testing;
+    try check.expect(try finalAdmissionWait(.{}, 10, 3, 3));
+    try check.expect(try finalAdmissionWait(.{}, 10, 0, 0));
+    try check.expect(!try finalAdmissionWait(.{}, 10, 1, 0));
+    try check.expect(!try finalAdmissionWait(.{ .execution_deadline_ns = 10 }, 10, 0, 0));
+    try check.expect(!try finalAdmissionWait(.{}, 10, 4, 3));
+    try check.expect(!try finalAdmissionWait(.{ .execution_deadline_ns = 10 }, 10, 2, 3));
+    var stop = std.atomic.Value(bool).init(true);
+    try check.expectError(error.Cancelled, finalAdmissionWait(.{ .cancellation = .fromAtomic(&stop) }, 10, 1, 3));
+}
+
 test "retained read client search cohort forwards published pins only from a capable storage owner" {
     var fixture: u8 = 0;
     var routed: ProvisionedTableReadSource = .{
@@ -12396,6 +12430,72 @@ test "retained read client search cohort keeps derived release at the coordinato
     }
     gate.allowed = false;
     try std.testing.expectError(error.Forbidden, request.derived_release.?.revalidate());
+}
+
+test "retained read client search cohort plans one sparse list without a text statistics pass" {
+    const a = std.testing.allocator;
+    const types = db_mod.types;
+    const query = types.SparseKnnQuery{ .indices = &.{7}, .values = &.{1}, .k = 5 };
+    const grant = "{\"doc_id\":[\"a\",\"x\"]}";
+    for ([_]types.SearchRequest{
+        .{ .index_name = "terms", .query = .{ .sparse_knn = query } },
+        .{ .index_name = "terms", .sparse = query, .full_text = .{ .match_all = {} } },
+        .{ .sparse_queries = &.{.{ .name = "terms", .index_name = "terms", .query = query }} },
+    }) |input| {
+        var req = input;
+        req.limit = 1;
+        req.offset = 2;
+        req.filter_query_json = grant;
+        req.authorization_filter_query_json = grant;
+        try std.testing.expect(!tables_api.queryNeedsPrimaryTextIndex(req));
+        req.index_alias_fences = &.{.{ .name = "terms", .incarnation = 42 }};
+        const direct = (try directRankedShardRequest(a, true, req)) orelse return error.MissingRankedPage;
+        var routed = (try ownerRankedShardRequest(a, req)) orelse return error.MissingRankedPage;
+        try std.testing.expectEqualStrings(grant, routed.authorization_filter_query_json);
+        try prepareInlineAuthority(a, &routed);
+        try std.testing.expectEqualDeep(direct.sparse, routed.sparse);
+        try std.testing.expectEqualDeep(direct.sparse_queries, routed.sparse_queries);
+        try std.testing.expectEqualStrings(grant, direct.filter_query_json);
+        try std.testing.expect(direct.authorization_filter_query_json.len == 0 and direct.full_text == null);
+        try std.testing.expectEqual(0, routed.offset);
+        try std.testing.expectEqual(3, routed.limit);
+        try std.testing.expect(routed.authorization_filter_query_json.len == 0 and !queryNeedsDistributedTextStats(routed));
+        const wire = try local_query_contract.encodeQueryRequestWithOptions(a, routed, true, true);
+        defer a.free(wire);
+        var remote = try query_api.parseQueryRequest(a, null, "docs", wire);
+        defer remote.deinit(a);
+        try std.testing.expect(singleSparseStatement(remote.req));
+        try std.testing.expect(!tables_api.queryNeedsPrimaryTextIndex(remote.req));
+        try std.testing.expectEqual(1, remote.req.sparse_queries.len);
+        try std.testing.expectEqualStrings("terms", remote.req.sparse_queries[0].index_name);
+        try std.testing.expectEqualDeep(query, remote.req.sparse_queries[0].query);
+        try std.testing.expectEqualDeep(req.index_alias_fences, remote.req.index_alias_fences);
+        try std.testing.expectEqualStrings(grant, remote.req.filter_query_json);
+        try std.testing.expectEqual(3, remote.req.limit);
+        try std.testing.expectEqualStrings(grant, req.authorization_filter_query_json);
+        var bad = req;
+        bad.filter_query_json = "";
+        try std.testing.expectError(error.Forbidden, directRankedShardRequest(a, true, bad));
+        bad = req;
+        bad.full_text = .{ .term = .{ .field = "body", .term = "alpha" } };
+        try std.testing.expect(tables_api.queryNeedsPrimaryTextIndex(bad));
+        try std.testing.expect(try ownerRankedShardRequest(a, bad) == null);
+        bad = req;
+        bad.aggregations_json = "{\"sum\":{\"type\":\"sum\",\"field\":\"n\"}}";
+        try std.testing.expect(try ownerRankedShardRequest(a, bad) == null);
+        bad = req;
+        bad.full_text = .{ .match_all = {} };
+        bad.count_only = true;
+        bad.limit = 0;
+        try std.testing.expect(!requiresStatementCount(true, bad));
+        try std.testing.expect(try directRankedShardRequest(a, true, bad) == null);
+        bad = req;
+        bad.remote_snapshot = "retained";
+        try std.testing.expect(try ownerRankedShardRequest(a, bad) == null);
+        bad = req;
+        bad.search_after = &.{.{ .string = "a" }};
+        try std.testing.expect(try ownerRankedShardRequest(a, bad) == null);
+    }
 }
 
 test "retained read client search cohort never replaces a snapshot token with live text readers" {
@@ -12657,6 +12757,16 @@ fn temporalReduction(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !boo
 
 const statement_fusion = @import("statement_fusion.zig");
 
+fn hasSparseComponent(req: db_mod.types.SearchRequest) bool {
+    return req.query == .sparse_knn or req.sparse != null or req.sparse_queries.len != 0;
+}
+
+const singleSparseStatement = @import("antfly_local_sources").storage_db_query_control_contract.singleSparseStatement;
+
+fn statementVectorOnly(req: db_mod.types.SearchRequest) bool {
+    return statement_fusion.vectorOnly(req) or singleSparseStatement(req);
+}
+
 fn projectRankedPage(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, merged: *db_mod.types.SearchResult) !void {
     var projection: ?db_mod.document_query.SpanProjectionPlan = if (req.include_stored and !req.include_all_fields)
         (try db_mod.document_query.SpanProjectionPlan.init(alloc, .{ .fields = req.fields, .include_all_fields = false })) orelse return error.UnsupportedQueryRequest
@@ -12700,7 +12810,7 @@ fn statementRelations(req: db_mod.types.SearchRequest) bool {
     return req.relation_aggregations_json.len != 0 and
         (req.aggregations_json.len == 0 or req.full_text_queries.len <= 1 or req.dense_queries.len != 0) and
         (req.full_text_queries.len != 0 or req.full_text != null or req.dense_queries.len != 0) and
-        req.sparse_queries.len == 0 and req.sparse == null and req.dense == null and
+        !hasSparseComponent(req) and req.dense == null and
         req.limit != 0 and !req.count_only and req.graph_retrievers.len == 0 and req.graph_queries.len == 0 and
         !req.hasHitEvaluation() and req.graph_metric_rerank == null and
         req.hierarchy_group_level != .unit and !req.hierarchy_grouped_matches and (req.return_mode == .parent or req.return_mode == .member) and
@@ -12897,7 +13007,7 @@ fn requireStatementRoute(alloc: std.mem.Allocator, req: db_mod.types.SearchReque
     // coordinator-only select must not weaken keyspace coverage.
     const input = statementRetrievalInput(req);
     if (tables_api.liveDocumentStatement(span.statement_timeline != null, input) or
-        queryNeedsDistributedTextStats(input) or statement_fusion.vectorOnly(input) or primaryReduction(input) or try distributed_reachable.hasPredicate(alloc, input) or try temporalReduction(alloc, input))
+        queryNeedsDistributedTextStats(input) or statementVectorOnly(input) or primaryReduction(input) or try distributed_reachable.hasPredicate(alloc, input) or try temporalReduction(alloc, input))
         try session.requireFullRoute(table_name, span, budget);
 }
 
@@ -12945,7 +13055,7 @@ fn requireFinalizationSource(input: *db_mod.types.SearchRequest, req: db_mod.typ
 }
 
 pub fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
-    if (req.dense_queries.len != 0 or req.relation_aggregations_json.len != 0 or req.hierarchy_group_level == .unit)
+    if (hasSparseComponent(req) or req.dense_queries.len != 0 or req.relation_aggregations_json.len != 0 or req.hierarchy_group_level == .unit)
         return planRankedShard(a, req, true);
     if (req.aggregations_json.len == 0 or primaryReduction(req) or try temporalReduction(a, req)) return rankedShardRequest(a, req);
     if (req.order_by.len != 0) return null;
@@ -13008,7 +13118,7 @@ fn requiresStatementCount(active: bool, req: db_mod.types.SearchRequest) bool {
     // Unit IDs can overlap across shards. Summing local counts is unsound.
     if (!tables_api.liveDocumentStatement(active, req) or req.hierarchy_group_level == .unit or (!req.count_only and req.limit != 0) or
         req.aggregations_json.len != 0 or req.relation_aggregations_json.len != 0 or
-        req.dense != null or req.sparse != null or req.dense_queries.len != 0 or req.sparse_queries.len != 0) return false;
+        req.dense != null or req.dense_queries.len != 0 or hasSparseComponent(req)) return false;
     return local_query_contract.primaryStatementRows(req) or queryNeedsDistributedTextStats(req);
 }
 
@@ -13067,6 +13177,22 @@ fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, 
         shard_input.read_mode = .published;
         return planShard(alloc, shard_input, routed, membership);
     }
+    if (hasSparseComponent(req)) {
+        // A sparse top-k cannot prove a full-domain reduction. Do not
+        // strip its aggregation and widen a bounded retrieval to a scan.
+        if (!singleSparseStatement(req) or membership or req.count_only or req.limit == 0 or
+            req.aggregations_json.len != 0 or req.relation_aggregations_json.len != 0 or
+            req.distributed_text_stats.len != 0 or req.merge_config != null or
+            req.highlight != null or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or req.hierarchy_include_source)
+            return null;
+        // The worker wire carries vectors in embeddings, not in a text
+        // leaf. Keep both the original component k and the page window.
+        if (req.query == .sparse_knn) {
+            req.sparse = req.query.sparse_knn;
+            req.query = .{ .match_all = {} };
+        }
+        req.full_text = null;
+    }
     if (req.relation_aggregations_json.len != 0) {
         if (!statementRelations(req)) return null;
         var window = try statementWindow(req);
@@ -13083,7 +13209,7 @@ fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, 
     }
     const temporal = try temporalReduction(alloc, req);
     const ordered = !membership and local_query_contract.statementOrderedText(req);
-    if ((!queryNeedsDistributedTextStats(req) and !statement_fusion.vectorOnly(req) and !primaryReduction(req) and !temporal and !membership and !ordered) or
+    if ((!queryNeedsDistributedTextStats(req) and !statementVectorOnly(req) and !primaryReduction(req) and !temporal and !membership and !ordered) or
         req.native_query_cut != null or req.remote_snapshot != null or req.minimum_revision != null or req.identity_read_generation != null or (req.read_mode != null and req.read_mode != .published) or
         req.document_authority_mode != .none or (!membership and (req.count_only or req.limit == 0) and req.aggregations_json.len == 0) or
         (req.order_by.len != 0 and !membership and !ordered and !statement_fusion.supportsOrder(req)) or req.search_after.len != 0 or req.search_before.len != 0 or
@@ -14347,7 +14473,7 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
     const Stats = []const distributed_stats_mod.TextFieldStats;
     const fields = try alloc.alloc(Stats, group_ids.len);
     defer alloc.free(fields);
-    const terms = try alloc.alloc(Stats, if (temporal or primaryReduction(req) or local_query_contract.primaryStatementRows(req) or statement_fusion.vectorOnly(req)) 0 else @max(1, req.full_text_queries.len));
+    const terms = try alloc.alloc(Stats, if (temporal or primaryReduction(req) or local_query_contract.primaryStatementRows(req) or statementVectorOnly(req)) 0 else @max(1, req.full_text_queries.len));
     defer alloc.free(terms);
     var initialized: usize = 0;
     defer for (terms[0..initialized]) |item| distributed_stats_mod.deinitTextFieldStats(alloc, item);
@@ -38626,7 +38752,12 @@ fn implementationTests() type {
                 defer session.deinit();
                 var span = try table_catalog.routedSpanSnapshotUntil(a, session.catalog(), "docs", "", "", null);
                 defer span.deinit(a);
-                for ([_]db_mod.types.SearchRequest{ plain, dense }) |request| {
+                const sparse = db_mod.types.SearchRequest{
+                    .index_name = "terms",
+                    .query = .{ .sparse_knn = .{ .indices = &.{7}, .values = &.{1}, .k = 2 } },
+                    .limit = 2,
+                };
+                for ([_]db_mod.types.SearchRequest{ plain, dense, sparse }) |request| {
                     const admission = requireStatementRoute(a, request, &session, "docs", &span, .{});
                     if (i == 0) try admission else try std.testing.expectError(error.CatalogGenerationChanged, admission);
                 }

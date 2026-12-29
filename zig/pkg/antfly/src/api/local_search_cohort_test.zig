@@ -1330,6 +1330,7 @@ pub fn rankedAggregation(comptime Owner: type) !void {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, statsAllocationFailure, .{});
     try statsCancellation();
     try namedTextLists();
+    try sparseOwners(Owner);
     try hybridOwners(Owner, false);
     try hybridOwners(Owner, true);
     for ([_]ParentReduction{ .none, .labels, .sum }) |mode| {
@@ -2803,6 +2804,106 @@ fn expectUnitRow(row: db_mod.types.SearchHit, mode: ParentReduction) !void {
         try std.testing.expect(std.mem.indexOf(u8, data, "launch") != null);
         try std.testing.expect(std.mem.indexOf(u8, data, "_hierarchy_unit_revision_token") == null);
     }
+}
+
+fn sparseOwners(comptime Owner: type) !void {
+    const t = std.testing;
+    const a = t.allocator;
+    const routes = @import("table_reads.zig");
+    var left_dir = try TestDirectory.init("ranked-sparse-left");
+    defer left_dir.cleanup();
+    var right_dir = try TestDirectory.init("ranked-sparse-right");
+    defer right_dir.cleanup();
+    var left = try db_mod.DB.open(a, left_dir.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer left.close();
+    var right = try db_mod.DB.open(a, right_dir.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer right.close();
+    for ([_]*db_mod.DB{ &left, &right }) |db|
+        try db.addIndex(.{ .name = "terms", .kind = .sparse_vector, .config_json = "{\"field\":\"sparse\",\"external\":true}", .coverage_generation = 41 });
+    // Both owners have enough higher-scoring denied rows to fill the
+    // entire local prefix. Only the pinned source may decide eligibility.
+    try left.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"n\":2,\"tenant\":\"keep\",\"_embeddings\":{\"terms\":{\"indices\":[7],\"values\":[2]}}}" },
+        .{ .key = "b", .value = "{\"n\":8,\"tenant\":\"other\",\"_embeddings\":{\"terms\":{\"indices\":[7],\"values\":[8]}}}" },
+        .{ .key = "c", .value = "{\"n\":9,\"tenant\":\"other\",\"_embeddings\":{\"terms\":{\"indices\":[7],\"values\":[9]}}}" },
+    }, .sync_level = .full_index });
+    try right.batch(.{ .writes = &.{
+        .{ .key = "x", .value = "{\"n\":5,\"tenant\":\"keep\",\"_embeddings\":{\"terms\":{\"indices\":[7],\"values\":[5]}}}" },
+        .{ .key = "y", .value = "{\"n\":6,\"tenant\":\"other\",\"_embeddings\":{\"terms\":{\"indices\":[7],\"values\":[6]}}}" },
+        .{ .key = "z", .value = "{\"n\":7,\"tenant\":\"other\",\"_embeddings\":{\"terms\":{\"indices\":[7],\"values\":[7]}}}" },
+    }, .sync_level = .full_index });
+    try left.updateRange(.{ .start = "", .end = "m" });
+    try right.updateRange(.{ .start = "m", .end = "" });
+    try left.runUntilIdle();
+    try right.runUntilIdle();
+    var registry = try WirePeer.registry.Registry.init(a, std.testing.io, 42, 12, 12, 30 * std.time.ns_per_s);
+    defer registry.deinit();
+    var peer = WirePeer{ .lifetime = &registry, .db = &right };
+    var local = WirePeer{ .lifetime = &registry, .db = &left, .reject_pin = false };
+    var coordinator = routes.ProvisionedTableReadSource{
+        .replica_root_dir = "",
+        .catalog = .{ .ptr = &peer, .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined } },
+        .distributed_router = .{ .ptr = &peer, .vtable = &.{ .local_node_id = WirePeer.localNode, .local_status = WirePeer.status, .group_leader_node_id = WirePeer.leader, .node_base_uri = WirePeer.endpoint } },
+        .read_safety_barrier = undefined,
+        .local_read_source = local.source(),
+        .distributed_executor = .{ .ptr = &peer, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = WirePeer.execute } },
+    };
+
+    const ids = [_]u64{ 21, 34 };
+    const req = db_mod.types.SearchRequest{
+        .sparse_queries = &.{.{ .name = "terms", .index_name = "terms", .query = .{ .indices = &.{7}, .values = &.{1}, .k = 2 } }},
+        .index_alias_fences = &.{.{ .name = "terms", .incarnation = 41 }},
+        .filter_query_json = "{\"term\":{\"tenant\":\"keep\"}}",
+        .include_stored = true,
+        .include_all_fields = false,
+        .fields = &.{"n"},
+        .limit = 1,
+        .offset = 1,
+    };
+    const shard = (try routes.ownerRankedShardRequest(a, req)) orelse return error.MissingRankedPage;
+    try t.expectEqual(2, shard.limit);
+    {
+        var pins = try Owner.acquire(&coordinator, a, shard, false);
+        defer pins.deinit();
+        try right.batch(.{ .deletes = &.{"x"}, .sync_level = .full_index });
+        try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"n\":12,\"tenant\":\"keep\",\"_embeddings\":{\"terms\":{\"indices\":[7],\"values\":[12]}}}" }}, .sync_level = .full_index });
+
+        var withheld = query_api.QueryResponseMeta{};
+        defer withheld.deinit(a);
+        try t.expectError(error.QueryCandidateBudgetExceeded, routes.executeRankedCohortBounded(a, &ids, req, &pins, &withheld, 1));
+        try t.expectEqual(0, withheld.shard_reads.len);
+        for ([_][]const u8{ "x", "a" }, [_][]const u8{ "{\"n\":5}", "{\"n\":2}" }, 0..) |key, stored, offset| {
+            var page = req;
+            page.offset = @intCast(offset);
+            var meta = query_api.QueryResponseMeta{};
+            defer meta.deinit(a);
+            var result = try routes.executeRankedCohortBounded(a, &ids, page, &pins, &meta, 2);
+            defer result.deinit();
+            try t.expectEqual(2, meta.shard_reads.len);
+            try t.expectEqual(1, result.hits.len);
+            try t.expectEqualStrings(key, result.hits[0].id);
+            try t.expectEqualStrings(stored, result.hits[0].stored_data.?);
+        }
+        peer.revoke_at_delivery = true;
+        defer peer.revoke_at_delivery = false;
+        try t.expectError(error.RetainedReadScopeChanged, routes.executeRankedCohort(a, &ids, req, &pins, &withheld));
+        try t.expectEqual(0, withheld.shard_reads.len);
+    }
+    try t.expect(peer.held == null and local.held == null);
+    for (registry.slots) |slot| try t.expect(slot.entry == null);
+
+    var current = req;
+    current.offset = 0;
+    const fresh = (try routes.ownerRankedShardRequest(a, current)) orelse return error.MissingRankedPage;
+    var pins = try Owner.acquire(&coordinator, a, fresh, false);
+    defer pins.deinit();
+    var meta = query_api.QueryResponseMeta{};
+    defer meta.deinit(a);
+    var page = try routes.executeRankedCohort(a, &ids, current, &pins, &meta);
+    defer page.deinit();
+    try t.expectEqual(1, page.hits.len);
+    try t.expectEqualStrings("a", page.hits[0].id);
+    try t.expectEqualStrings("{\"n\":12}", page.hits[0].stored_data.?);
 }
 
 fn hybridOwners(comptime Owner: type, vector_store: bool) !void {

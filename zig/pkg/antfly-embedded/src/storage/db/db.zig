@@ -32601,7 +32601,7 @@ pub const DB = struct {
         const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
         var prepared = TimelineProducer.Prepared{
             .alloc = a,
-            .catalog = try TimelineProducer.Catalog.capture(a, self.core.index_manager, &txn, namespace, false),
+            .catalog = try TimelineProducer.Catalog.capture(a, self.core.index_manager, &txn, namespace, null),
             .cut = TimelineProducer.Cut.init(copy),
         };
         const catalog = try @import("merge_contract.zig").TimelineVectorCatalog.capture(a, self.core.index_manager);
@@ -32657,13 +32657,13 @@ pub const DB = struct {
         // Only the receiver (version_floor set) must replay this image.
         var limits = MergeReplay.Capacity{};
         const capacity = if (version_floor != null) &limits else null;
-        var vectors = TimelineVectorRead{ .arena = .init(self.alloc) };
+        var vectors = TimelineVectorRead{ .arena = .init(self.alloc), .publication_mode = publication_mode };
         defer vectors.arena.deinit();
         var txn = try self.openTimelineMergeRead(alloc, group, range, version_floor, capacity, &vectors);
         defer txn.abort();
-        // Check the actual producer catalog at the same read as the digest,
-        // even for an empty donor and producers with only skipped outcomes.
-        if (publication_mode == .atomic_only) try vectors.generated.requireAtomic();
+        // Donors validate before waiting for producer work. Check the
+        // receiver's local catalog independently before attesting the copy.
+        if (version_floor != null and publication_mode == .atomic_only) try vectors.generated.requireAtomic();
         var hash = @import("merge_contract.zig").CopyHasher.init();
         try scanTimelineMergeRows(alloc, &txn, &vectors, range, null, .{ .image = .{ .hasher = &hash, .deadline_ns = deadline_ns, .capacity = capacity } });
         try limits.flush();
@@ -42207,6 +42207,7 @@ pub const DB = struct {
                 defer self.core.unlockApply();
                 var txn = try self.core.store.beginWriteTxn();
                 errdefer txn.abort();
+                try apply_receipts.visibility.requireLegacyMutation(&txn);
                 applied = try context_command.applyTxn(self.alloc, &txn, command);
                 try self.commitContextTxnLocked(&txn, command, applied == .applied);
             }
@@ -42238,7 +42239,10 @@ pub const DB = struct {
             defer mutation.release();
             try self.lockApplyForPortableRuntime();
             defer self.core.unlockApply();
-            if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
+            // A stale read set suppresses the plan, but still consumes its
+            // ordered position. Neither outcome publishes a row revision.
+            var receipt: ArtifactReceipt = .{};
+            const markers = (try receipt.prepare(self, opts, entry)) orelse return;
             var txn = try self.core.store.beginWriteTxn();
             errdefer txn.abort();
             if (mirror) {
@@ -42259,9 +42263,7 @@ pub const DB = struct {
             } else {
                 outcome = try context_command.applyTxn(self.alloc, &txn, command);
             }
-            var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-            const marker = orderedApplyReceiptWrite(entry, &marker_buf);
-            try txn.put(marker.key, marker.value);
+            for (markers) |marker| try txn.put(marker.key, marker.value);
             var standby_buf: [replication_applied_lsn_value_len]u8 = undefined;
             if (opts.replication_applied_lsn_marker) |lsn| {
                 const standby = replicationAppliedSequenceWrite(lsn, &standby_buf);
@@ -50973,6 +50975,7 @@ pub const DB = struct {
         defer if (budget) |*value| value.deinit();
         const scratch = if (budget) |*value| value.allocator() else self.alloc;
         return self.advanceArtifactProducerWorkPageWithAllocator(scratch, mode) catch |err| {
+            if (benchMetricsEnabled()) std.log.info("antfly_bench_producer_sweep shard={d} mode={s} err={s}", .{ self.core.identity_namespace.shard_id, @tagName(mode), @errorName(err) });
             if (err == error.OutOfMemory) if (budget) |*value| if (value.denied()) return error.ResourceBudgetExceeded;
             return err;
         };
@@ -51038,7 +51041,7 @@ pub const DB = struct {
             defer read.abort();
             const owner = (try @import("../source_authority.zig").publicationOwner(&read)) orelse return error.ArtifactCatalogDrift;
             if (owner.mode != .ordered) return;
-            action = (try completion.discoverNextAction(scratch, &read, self.root_incarnation, document, plan, .{ .resume_ordered = can_resume_locally })) orelse return;
+            action = (try completion.discoverNextAction(scratch, &read, self.root_incarnation, document, plan, .{ .resume_ordered = can_resume_locally, .trace_blocked = benchMetricsEnabled() })) orelse return;
             switch (action.?) {
                 .control => |*prepared| {
                     const command = try prepared.command();
@@ -51280,6 +51283,7 @@ pub const DB = struct {
             // Native verification is local, resumable evidence, not discharge.
             // It also runs for catalogs with no generated provider templates.
             const native_progress = try @import("artifact_native_stream.zig").advance(scratch, self.core.store, self.root_incarnation, item.document, plan.plan());
+            if (benchMetricsEnabled()) std.log.info("antfly_bench_producer_work shard={d} revision={d} native={s} dispatched={} dispatch_sequence={d} replayed={d} retry_round={d}", .{ self.core.identity_namespace.shard_id, item.revision, @tagName(native_progress), item.dispatch_complete, item.dispatch_sequence, replayed, item.retry_round });
             more_dispatch = more_dispatch or native_progress == .progress;
             if (native_progress == .closed) {
                 _ = try self.advanceArtifactUnitReceiptPage(scratch, item.document, plan.plan());
@@ -67345,6 +67349,12 @@ pub const DB = struct {
     // postings cannot prove membership, especially for exclusions. Retain
     // only fully lowered operands, otherwise use the paired row reader.
     fn resolveStatementVectorFilterAlloc(self: *DB, req: types.SearchRequest, revision: u64, txn: *docstore_mod.DocStore.Txn) !?AlgebraicDocFilterRequest {
+        return self.resolveStatementVectorFilterAtCutAlloc(req, revision, txn, null);
+    }
+
+    // A cached vector reader can predate the most recent apply. Only
+    // a sample obtained before opening this transaction can certify it.
+    fn resolveStatementVectorFilterAtCutAlloc(self: *DB, req: types.SearchRequest, revision: u64, txn: *docstore_mod.DocStore.Txn, before_pin: ?u64) !?AlgebraicDocFilterRequest {
         if (revision != self.core.nextDerivedSequence() or
             try self.core.store.lastReplaySequenceFromTxn(txn, 0) != revision) return null;
         var store = txn.borrowStatementStore() catch |err| switch (err) {
@@ -67367,7 +67377,7 @@ pub const DB = struct {
             };
             if (raw.len != 8 or std.mem.readInt(u64, raw[0..8], .little) != types.indexConfigHash(algebraic.config)) return null;
         }
-        if (try @import("../query.zig").algebraicCoverageAtCut(txn, algebraic, null, revision) != revision) return null;
+        if (try @import("../query.zig").algebraicCoverageAtCut(txn, algebraic, before_pin, revision) != revision) return null;
         return self.searchRequestWithDirectAlgebraicDocFilterAlloc(&store, req, algebraic.index);
     }
 
@@ -68761,6 +68771,13 @@ pub const DB = struct {
             next.parsed_exclusion = null;
             next.parsed_filters = null;
             try statement.validateCurrent();
+            // A graph rewrite can replace the entire captured predicate.
+            // Never apply facts for a reservation to a different request.
+            if (statement.sparse_pin) |*pin| {
+                if (!std.mem.eql(u8, next.filter_query_json, statement.reader.request.filter_query_json) or
+                    !std.mem.eql(u8, next.exclusion_query_json, statement.reader.request.exclusion_query_json))
+                    pin.discardPredicate();
+            }
             statement.reader.request = next;
             statement.scope_bound = true;
         }
@@ -70252,23 +70269,14 @@ pub const DB = struct {
     /// beside the primary rather than copying postings into another cache.
     const SparsePin = struct {
         const Entry = index_manager_mod.IndexManager.SparseIndex;
-        const Component = struct { name: ?[]const u8, query: types.SparseKnnQuery };
+        const sparse_contract = @import("query/control_contract.zig");
+        const Component = sparse_contract.SparseComponent;
+        const component = sparse_contract.sparseComponent;
         entry: *Entry,
         txn: sparse_mod.SparseIndex.ReadTxn,
         lease: IndexCatalogReadLease,
         query: types.SparseKnnQuery,
-
-        fn component(req: types.SearchRequest) ?Component {
-            if (req.dense != null or req.dense_queries.len != 0 or req.full_text_queries.len != 0 or
-                (req.full_text != null and req.full_text.? != .match_all)) return null;
-            if (req.query == .sparse_knn and req.sparse == null and req.sparse_queries.len == 0)
-                return .{ .name = req.index_name, .query = req.query.sparse_knn };
-            if (!db_query_search.isDefaultMatchAll(req.query)) return null;
-            if (req.sparse) |query|
-                return if (req.sparse_queries.len == 0) .{ .name = req.index_name, .query = query } else null;
-            const single = directSingleVectorRequest(req) orelse return null;
-            return .{ .name = single.index_name, .query = single.sparse orelse return null };
-        }
+        predicate: ?struct { filter: *doc_set.ResolvedDocFilter, alloc: Allocator } = null,
 
         fn capture(db: *DB, part: Component, seq: u64) !@This() {
             if (comptime builtin.os.tag == .freestanding) return error.UnsupportedPlatform;
@@ -70283,7 +70291,35 @@ pub const DB = struct {
             return .{ .entry = entry, .txn = try entry.index.beginReadTxn(), .query = part.query, .lease = lease };
         }
 
+        // Borrow the pinned primary while the apply fence still protects
+        // the algebraic namespace. Carry only complete ordinal operands
+        // across unlock, never a live algebraic reader or a partial filter.
+        fn capturePredicate(pin: *@This(), db: *DB, req: types.SearchRequest, seq: u64, txn: *docstore_mod.DocStore.Txn, before_pin: ?u64) !void {
+            var input = req;
+            // Explicit key constraints, grants and visibility are independent
+            // of fact membership and stay on the original statement.
+            input.filter_doc_ids = &.{};
+            input.filter_doc_ids_positive = false;
+            input.exclude_doc_ids = &.{};
+            var lowered = (try db.resolveStatementVectorFilterAtCutAlloc(input, seq, txn, before_pin)) orelse return;
+            defer lowered.deinit();
+            const filter = lowered.resolved_doc_filter orelse return;
+            if (filter.hasLegacy() or filter.include == .doc_keys or filter.exclude == .doc_keys or
+                lowered.req.filter_query_json.len != 0 or lowered.req.exclusion_query_json.len != 0 or
+                lowered.req.doc_filter_bindings.len != 0) return;
+            pin.predicate = .{ .filter = filter, .alloc = lowered.resolved_doc_filter_alloc.? };
+            lowered.resolved_doc_filter = null;
+        }
+
+        fn discardPredicate(pin: *@This()) void {
+            const owned = pin.predicate orelse return;
+            owned.filter.deinit(owned.alloc);
+            owned.alloc.destroy(owned.filter);
+            pin.predicate = null;
+        }
+
         fn deinit(pin: *@This()) void {
+            pin.discardPredicate();
             pin.txn.abort();
             pin.lease.release();
         }
@@ -70309,6 +70345,9 @@ pub const DB = struct {
                 const self = from(ctx);
                 try db_query_search.checkSearchRequestDeadline(self.reader.request);
                 const ordinal = try doc_identity.lookupLiveOrdinalTxn(self.a, &self.reader.txn, key) orelse return false;
+                if (self.pin.predicate) |facts| {
+                    if (!facts.filter.include.containsOrdinal(ordinal) or facts.filter.exclude.containsOrdinal(ordinal)) return false;
+                }
                 return self.filter.include.containsOrdinal(ordinal) and !self.filter.exclude.containsOrdinal(ordinal);
             }
 
@@ -70333,8 +70372,16 @@ pub const DB = struct {
             const db = reader.db;
             var scratch = std.heap.ArenaAllocator.init(a);
             defer scratch.deinit();
-            const filter = RankedStatement.resolveFilter(scratch.allocator(), db, &reader.txn, reader.request, reader.generation, reader.needs_visibility, null, statement.owner_range, statement.scope_bound, try statement.namedPredicates()) catch |err| switch (err) {
-                error.UnsupportedQueryRequest => try statement.storedRowScope(scratch.allocator(), reader.request),
+            var residual = reader.request;
+            if (pin.predicate != null) {
+                residual.filter_query_json = "";
+                residual.exclusion_query_json = "";
+                residual.parsed_filter = null;
+                residual.parsed_exclusion = null;
+                residual.parsed_filters = null;
+            }
+            const filter = RankedStatement.resolveFilter(scratch.allocator(), db, &reader.txn, residual, reader.generation, reader.needs_visibility, null, statement.owner_range, statement.scope_bound, try statement.namedPredicates()) catch |err| switch (err) {
+                error.UnsupportedQueryRequest => try statement.storedRowScope(scratch.allocator(), residual),
                 else => return err,
             };
             if (filter.hasLegacy() or filter.include == .doc_keys or filter.exclude == .doc_keys) return error.UnsupportedQueryRequest;
@@ -70949,9 +70996,17 @@ pub const DB = struct {
             // Read live progress before pinning. Replay can publish a newer
             // root without invalidating this one.
             const live = if (entry) |idx| self.executor.appliedSequence(idx.config.name) else null;
+            // FULL_INDEX can publish facts before their coalesced progress
+            // record. The sparse catalog lease covers this entire interval.
+            const facts = if (sparse_pin != null and (request.filter_query_json.len != 0 or request.exclusion_query_json.len != 0))
+                self.core.index_manager.servingAlgebraicIndex(null)
+            else
+                null;
+            const before_pin = if (facts) |idx| self.executor.appliedSequence(idx.config.name) else null;
             var txn = try self.core.store.beginReadTxn();
             errdefer txn.abort();
             if (try self.core.store.lastReplaySequenceFromTxn(&txn, 0) != seq) return error.CatalogGenerationChanged;
+            if (facts != null) try sparse_pin.?.capturePredicate(self, request, seq, &txn, before_pin);
             // Only the pinned durable prefix can bound a correction.
             // Validate its changed rows after releasing the capture fence.
             if (entry) |idx| {
@@ -88109,12 +88164,13 @@ const TimelineVectorRead = struct {
     root: ?u128 = null,
 
     generated: TimelineProducer.Catalog = .{},
+    publication_mode: @import("merge_contract.zig").VectorPublication = .progressive,
     cut: ?TimelineProducer.Cut = null,
 
     fn capture(self: *TimelineVectorRead, db: *DB, txn: *docstore_mod.DocStore.Txn, cut: ?TimelineProducer.Cut) !void {
         self.cut = cut;
         const namespace = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
-        self.generated = try TimelineProducer.Catalog.capture(self.arena.allocator(), db.core.index_manager, txn, namespace, cut == null);
+        self.generated = try TimelineProducer.Catalog.capture(self.arena.allocator(), db.core.index_manager, txn, namespace, if (cut == null) self.publication_mode else null);
         self.catalog = try @import("merge_contract.zig").TimelineVectorCatalog.capture(self.arena.allocator(), db.core.index_manager);
         if (self.catalog.targets.count() != 0 and try @import("artifact_publication.zig").authority(txn) != null)
             self.root = db.root_incarnation;
@@ -88283,7 +88339,7 @@ const MergeReplay = struct {
         catalog: *const TimelineProducer.Catalog,
         verified: std.StaticBitSet(TimelineDocument.max_vectors) = .empty,
 
-        fn enroll(self: *const GeneratedPage, alloc: Allocator, txn: *docstore_mod.DocStore.Txn, keys: []const []const u8, artifacts: []const []const u8) !void {
+        fn enroll(self: *const GeneratedPage, alloc: Allocator, txn: *docstore_mod.DocStore.Txn, keys: []const []const u8, artifacts: []const []const u8, sequence: u64) !void {
             const obligations = @import("artifact_producer_obligations.zig");
             const publication = @import("artifact_publication.zig");
             const guarded = self.catalog.targets.count() != 0;
@@ -88302,6 +88358,18 @@ const MergeReplay = struct {
             // Absence is not proof of a skipped or failed publication.
             for (keys) |document| {
                 const revision = (try publication.inputRevision(txn, authority.namespace, document)) orelse return error.InvalidTimelineBaseline;
+                // The hidden copy suppressed replay. Its first serving
+                // journal record is this exact page, not the old journal
+                // tip or the last page of the whole range. Preserve the
+                // receiver's local materialization and producer positions.
+                var source = (try publication.materializationState(txn, authority.namespace, document)) orelse return error.InvalidTimelineBaseline;
+                if (!std.meta.eql(source.position, revision)) return error.InvalidTimelineBaseline;
+                if (source.replay_sequence) |bound| {
+                    if (bound != sequence) return error.InvalidTimelineBaseline;
+                } else {
+                    source.replay_sequence = sequence;
+                    try txn.put(&publication.materializationRevisionKey(authority.namespace, document), &try source.encode());
+                }
                 if (!try obligations.mark(alloc, txn, authority, document, revision)) return error.InvalidTimelineBaseline;
             }
             if (!guarded or self.verified.count() == 0) return;
@@ -88329,6 +88397,20 @@ const MergeReplay = struct {
         }
     };
 
+    /// Hidden writes are not serving projection events. Publish each
+    /// affected stream's actual page boundary with its replay record,
+    /// including receiver-authored streams that advanced during copy.
+    fn stageArtifactFrontiers(alloc: Allocator, txn: *docstore_mod.DocStore.Txn, sequence: u64, artifacts: []const []const u8) !void {
+        if (artifacts.len == 0) return;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
+        var keys = std.ArrayListUnmanaged([]u8).empty;
+        var values = std.ArrayListUnmanaged([]u8).empty;
+        try appendSourceRevisionWritesForEffects(arena.allocator(), sequence, &writes, &.{}, &.{}, artifacts, &keys, &values);
+        for (writes.items) |write| try txn.put(write.key, write.value);
+    }
+
     fn stage(self: *MergeReplay, alloc: Allocator, txn: *docstore_mod.DocStore.Txn, keys: []const []const u8, artifacts: []const []const u8, generated: *const GeneratedPage) !void {
         if (keys.len == 0) return;
         // Apply admission orders this transaction. A preflight abort must
@@ -88336,11 +88418,12 @@ const MergeReplay = struct {
         const sequence = if (self.pages.getLastOrNull()) |last| try std.math.add(u64, last.sequence, 1) else try txn.nextReplaySequence();
         const payload = try payloadFor(alloc, sequence, keys, artifacts);
         defer alloc.free(payload);
+        try stageArtifactFrontiers(alloc, txn, sequence, artifacts);
         try self.pages.ensureUnusedCapacity(self.db.alloc, 1);
         var admission = try self.db.executor.admitBacklogBytes(@intCast(payload.len));
         errdefer admission.cancel();
         try txn.stageReplayOpaque(sequence, payload);
-        try generated.enroll(alloc, txn, keys, artifacts);
+        try generated.enroll(alloc, txn, keys, artifacts, sequence);
         self.pages.appendAssumeCapacity(.{ .sequence = sequence, .admission = admission });
     }
 };
@@ -109899,6 +109982,60 @@ test "db dense algebraic doc facts feed native dense and sparse symbolic filters
     try std.testing.expectEqual(@as(u32, 1), sparse_required_plus_optional_should.total_hits);
     try std.testing.expectEqual(@as(usize, 1), sparse_required_plus_optional_should.hits.len);
     try std.testing.expectEqualStrings("doc:b", sparse_required_plus_optional_should.hits[0].id);
+
+    // A role-bearing exclusion needs the algebraic facts at capture.
+    // The primary, sparse posting and measure all change before scoring.
+    const Scoped = struct {
+        fn capture(owner: *DB, request: types.SearchRequest) !DB.RankedStatement {
+            var fence = (try owner.tryRankedStatementReadFence()) orelse return error.MissingStatementFence;
+            defer fence.release();
+            return owner.captureRankedStatementAtFence(std.testing.allocator, request, &fence);
+        }
+    };
+    const measure: types.SearchRequest = .{
+        .index_name = "sp_v1",
+        .query = .{ .sparse_knn = .{ .indices = &.{1}, .values = &.{1}, .k = 1 } },
+        .limit = 1,
+        .include_stored = false,
+        .exclusion_query_json = "{\"prefix\":{\"field\":\"code\",\"role\":\"measure\",\"value\":\"drop\"}}",
+    };
+    var pinned = try Scoped.capture(&db, measure);
+    defer pinned.deinit();
+    try std.testing.expect(pinned.sparse_pin.?.predicate != null);
+    var grant = measure;
+    grant.authorization_filter_query_json = "{\"doc_id\":[\"doc:a\"]}";
+    var denied = try Scoped.capture(&db, grant);
+    defer denied.deinit();
+    try std.testing.expectError(error.RetainedReadSequenceMismatch, denied.searchShard(alloc, &.{}));
+    try denied.bindScope(measure);
+    var rebound = try Scoped.capture(&db, grant);
+    defer rebound.deinit();
+    var replacement = measure;
+    replacement.exclusion_query_json = "";
+    try rebound.bindScope(replacement);
+
+    try db.batch(.{
+        .writes = &.{.{ .key = "doc:a", .value = "{\"category\":\"keep\",\"code\":\"keep-new\",\"embedding\":[1,0],\"sparse\":{\"indices\":[1],\"values\":[3.0]}}" }},
+        .deletes = &.{"doc:b"},
+        .sync_level = .full_index,
+    });
+    var original = try pinned.searchShard(alloc, &.{});
+    defer original.result.deinit();
+    try std.testing.expectEqual(1, original.result.hits.len);
+    try std.testing.expectEqualStrings("doc:b", original.result.hits[0].id);
+    var restricted = try denied.searchShard(alloc, &.{});
+    defer restricted.result.deinit();
+    try std.testing.expectEqual(0, restricted.result.hits.len);
+    var changed = try rebound.searchShard(alloc, &.{});
+    defer changed.result.deinit();
+    try std.testing.expectEqual(1, changed.result.hits.len);
+    try std.testing.expectEqualStrings("doc:a", changed.result.hits[0].id);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), changed.result.hits[0].score.?, 0.05);
+    var fresh = try db.search(alloc, measure);
+    defer fresh.deinit();
+    try std.testing.expectEqual(1, fresh.hits.len);
+    try std.testing.expectEqualStrings("doc:a", fresh.hits[0].id);
+    try std.testing.expectApproxEqAbs(@as(f32, 3), fresh.hits[0].score.?, 0.05);
 }
 
 test "db vector symbolic filters fail closed when algebraic lifecycle is stale" {
@@ -186208,6 +186345,35 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
     }
 }
 
+test "db ordered timeline merge advances only the verified page's artifact streams" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("timeline-merge-artifact-frontiers");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    var txn = try db.core.store.beginWriteTxn();
+    defer txn.abort();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const direct = try internal_keys.embeddingArtifactKeyForDocumentAlloc(scratch, "a", "direct");
+    const first = try internal_keys.embeddingArtifactKeyForDocumentAlloc(scratch, "b", "generated");
+    const second = try internal_keys.embeddingArtifactKeyForDocumentAlloc(scratch, "c", "generated");
+    const third = try internal_keys.embeddingArtifactKeyForDocumentAlloc(scratch, "d", "generated");
+    const marker = try internal_keys.artifactSourceRevisionKeyAlloc(scratch, "direct");
+    var old: [8]u8 = undefined;
+    std.mem.writeInt(u64, &old, 12, .big);
+    try txn.put(marker, &old);
+    try MergeReplay.stageArtifactFrontiers(a, &txn, 17, &.{ direct, first, second });
+    try MergeReplay.stageArtifactFrontiers(a, &txn, 18, &.{third});
+    try MergeReplay.stageArtifactFrontiers(a, &txn, 19, &.{});
+    for ([_][]const u8{ "direct", "generated" }, [_]u64{ 17, 18 }) |name, sequence| {
+        const key = try internal_keys.artifactSourceRevisionKeyAlloc(scratch, name);
+        try std.testing.expectEqual(sequence, std.mem.readInt(u64, (try txn.get(key))[0..8], .big));
+    }
+    try std.testing.expectError(error.NotFound, txn.get(try internal_keys.artifactSourceRevisionKeyAlloc(scratch, "other")));
+}
+
 test "db ordered timeline merge successor credits only verified generated outputs" {
     const a = std.testing.allocator;
     var dir = try TestDirectory.init("timeline-merge-generated-coverage");
@@ -186237,13 +186403,22 @@ test "db ordered timeline merge successor credits only verified generated output
     var page = MergeReplay.GeneratedPage{ .catalog = &catalog };
     page.verified.set(1);
     page.verified.set(2); // A provisional row returned to the next page.
-    try std.testing.expectError(error.ArtifactCatalogDrift, page.enroll(a, &txn, &keys, &artifacts));
+    const sequence = 29;
+    try std.testing.expectError(error.ArtifactCatalogDrift, page.enroll(a, &txn, &keys, &artifacts, sequence));
     try obligations.begin(a, &txn, scope);
     const revision = publication.Position{ .raft = .{ .term = 1, .index = 7 } };
     for (keys) |key| try txn.put(&publication.inputRevisionKey(scope.namespace, key), &try revision.encode());
     catalog.binding.?.epoch += 1;
-    try std.testing.expectError(error.ArtifactCatalogDrift, page.enroll(a, &txn, &keys, &artifacts));
+    try std.testing.expectError(error.ArtifactCatalogDrift, page.enroll(a, &txn, &keys, &artifacts, sequence));
     catalog.binding.?.epoch = scope.epoch;
+    // Never manufacture a boundary for absent evidence or a later mutation.
+    try std.testing.expectError(error.InvalidTimelineBaseline, page.enroll(a, &txn, &keys, &artifacts, sequence));
+    const changed = publication.Materialization{ .position = .{ .raft = .{ .term = 1, .index = 8 } }, .replay_sequence = null };
+    try txn.put(&publication.materializationRevisionKey(scope.namespace, keys[0]), &try changed.encode());
+    try std.testing.expectError(error.InvalidTimelineBaseline, page.enroll(a, &txn, &keys, &artifacts, sequence));
+    try std.testing.expectEqual(@as(u64, 0), (try obligations.loadMetadata(&txn)).?.pending_documents);
+    const hidden = publication.Materialization{ .position = revision, .replay_sequence = null };
+    for (keys) |key| try txn.put(&publication.materializationRevisionKey(scope.namespace, key), &try hidden.encode());
 
     const outcomes = @import("artifact_coverage_layout.zig").Layout.outcomes;
     for (outcomes) |tag| {
@@ -186254,7 +186429,13 @@ test "db ordered timeline merge successor credits only verified generated output
         .{ .index_name = "generated", .generation = 42, .document_key = "a", .outcome = .skipped },
         .{ .index_name = "generated", .generation = 42, .document_key = "b", .outcome = .produced },
     });
-    for (0..2) |_| try page.enroll(a, &txn, &keys, &artifacts);
+    for (0..2) |_| try page.enroll(a, &txn, &keys, &artifacts, sequence);
+    try std.testing.expectError(error.InvalidTimelineBaseline, page.enroll(a, &txn, &keys, &artifacts, sequence + 1));
+    for (keys) |key| {
+        const source = (try publication.materializationState(&txn, scope.namespace, key)).?;
+        try std.testing.expectEqualDeep(revision, source.position);
+        try std.testing.expectEqual(@as(?u64, sequence), source.replay_sequence);
+    }
     try std.testing.expectEqual(@as(u64, keys.len), (try obligations.loadMetadata(&txn)).?.pending_documents);
     for (outcomes, [_]u64{ 2, 1, 0 }) |tag, expected| {
         const counter = try epoch.counter(scratch, scope, "generated", 42, tag);
@@ -215981,6 +216162,58 @@ test "db replicated context replans mixed point reads before proposing" {
         defer alloc.free(result);
         try std.testing.expectEqualSlices(u8, Pass.original, result);
     }
+}
+
+test "statement repair context plans consume their positions without publishing rows or releasing votes" {
+    const F = TimelineMergeTest;
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("timeline-context-plan");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), F.options);
+    defer db.close();
+    const initial = try F.init(false).start(&db);
+    const id: [16]u8 = @splat(4);
+    const vote = try initial.propose(30, F.time.tick(0));
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        _ = try apply_receipts.stageVisibility(&txn, .{ .owner = initial.owner, .term = 1, .index = 2, .predecessor = 1 }, .{ .prepare = .{ .id = id, .vote = vote } });
+        try txn.commit();
+    }
+    const key = "\x00\x00__metadata__:context_dependency:plan-test";
+    const hex = comptime std.fmt.bytesToHex(key.*, .lower);
+    const plan: types.BatchRequest = .{ .sync_level = .write, .context_dependency = .{
+        .reads = &.{.{ .key = &hex }},
+        .puts = &.{.{ .key = &hex, .value = "61" }},
+    } };
+    var stale = plan;
+    stale.context_dependency.?.puts = &.{.{ .key = &hex, .value = "62" }};
+    var before = try db.core.store.beginReadTxn();
+    defer before.abort();
+    const prior = try F.visibility.Progress.load(&before, initial.owner);
+    const lower = try F.visibility.rowSince(&before, db.statementBinding(), initial.owner.lineage);
+    const sequence = db.core.nextDerivedSequence();
+    const first: OrderedApplyReceipt = .{ .term = 1, .index = 3 };
+    try std.testing.expectError(error.MissingTimelineClock, db.applyOrderedCommittedMutation(plan, first, false));
+    try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedTimelineMutation(plan, first, .{ .lineage = @splat(9), .physical = 70 }, false));
+    for ([_]types.BatchRequest{ plan, stale }, 3..) |request, index| {
+        const entry: OrderedApplyReceipt = .{ .term = 1, .index = @intCast(index) };
+        // Retry each exact entry as after a lost acknowledgment.
+        for (0..2) |_| {
+            try std.testing.expect(try db.applyOrderedTimelineMutationWithAdmission(request, entry, F.clock, false, true) == null);
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expectEqualStrings("a", try read.get(key));
+            var expected = prior;
+            expected.position = entry;
+            try std.testing.expectEqualDeep(expected, try F.visibility.Progress.load(&read, initial.owner));
+            try std.testing.expectEqual(vote.proposed, try F.visibility.reservation(&read, id));
+            try std.testing.expectEqual(lower, try F.visibility.rowSince(&read, db.statementBinding(), initial.owner.lineage));
+            try std.testing.expectEqual(sequence, db.core.nextDerivedSequence());
+        }
+    }
+    try std.testing.expectError(error.NotFound, before.get(key));
+    try std.testing.expectEqualDeep(prior, try F.visibility.Progress.load(&before, initial.owner));
 }
 
 test "db replicated context dependencies apply leader plans identically on every replica" {

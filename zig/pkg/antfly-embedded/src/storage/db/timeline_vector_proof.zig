@@ -29,6 +29,7 @@ const requests = @import("enrichment/enrichment_types.zig");
 const types = @import("types.zig");
 const hooks = @import("../commit_participant.zig");
 const Digest = publication.Digest;
+const VectorPublication = @import("merge_contract.zig").VectorPublication;
 const max_proof_bytes = 128 * 1024;
 
 fn digest(bytes: []const u8) Digest {
@@ -172,9 +173,18 @@ pub const Catalog = struct {
         while (targets.next()) |target| if (target.progressive) return error.UnsupportedTimelineEffect;
     }
 
+    // A frozen donor must be representable on this consensus path even
+    // when its document sweep has not finished. A progressive definition
+    // can never be certified on an atomic-only receiver. Waiting on work
+    // for that producer would make an otherwise final refusal unbounded.
+    fn requireDonorCut(self: Catalog, txn: anytype, authority: publication.Authority, mode: VectorPublication) !void {
+        if (mode == .atomic_only) try self.requireAtomic();
+        try @import("guarded_vector_merge.zig").requireCut(txn, authority, null);
+    }
+
     /// Snapshot only the immutable requirements already authorized for this
     /// owner. A source still draining producer debt cannot certify a cut.
-    pub fn capture(a: Allocator, manager: anytype, txn: anytype, namespace: publication.Namespace, donor: bool) !Catalog {
+    pub fn capture(a: Allocator, manager: anytype, txn: anytype, namespace: publication.Namespace, donor: ?VectorPublication) !Catalog {
         // A cold or quarantined definition is still a live consumer. Without
         // its loaded identity, the sidecar would be classified as historical
         // and could pass the byte digest without the required local receipt.
@@ -196,13 +206,11 @@ pub const Catalog = struct {
         if (binding.effect_protocol < 17 or !std.meta.eql(namespace, ordered.value.command.namespace))
             return error.UnsupportedTimelineEffect;
         var stage: enum { inventory, authority, obligations, producers } = .inventory;
-        errdefer std.log.debug("statement vector catalog pending stage={s} donor={}", .{ @tagName(stage), donor });
+        errdefer std.log.debug("statement vector catalog pending stage={s} donor={}", .{ @tagName(stage), donor != null });
         try inventory.requireReady(a, txn, namespace, binding);
         stage = .authority;
         const guarded = @import("guarded_vector_merge.zig");
         const authority = try guarded.authority(txn, namespace, binding);
-        stage = .obligations;
-        if (donor) try guarded.requireCut(txn, authority, null);
         stage = .producers;
         var result = Catalog{ .namespace = namespace, .binding = binding };
         for (plan.generated_templates) |request| {
@@ -234,6 +242,10 @@ pub const Catalog = struct {
         }
         for (manager.dense_indexes.items) |entry| if (!entry.external and !entry.managed_direct_field and
             !result.targets.contains(entry.config.name)) return error.UnsupportedTimelineEffect;
+        if (donor) |mode| {
+            stage = .obligations;
+            try result.requireDonorCut(txn, authority, mode);
+        }
         return result;
     }
 
@@ -358,7 +370,7 @@ pub const Prepared = struct {
 
     pub fn init(self: *Prepared, a: Allocator, manager: anytype, txn: anytype, namespace: publication.Namespace, copy: anytype, index: u64) !void {
         if (index == 0) return error.InvalidMergePage;
-        self.catalog = try Catalog.capture(a, manager, txn, namespace, false);
+        self.catalog = try Catalog.capture(a, manager, txn, namespace, null);
         self.cut = Cut.init(copy);
         self.sequence = index;
     }
@@ -568,10 +580,26 @@ test "db ordered timeline merge reissues generated proofs at the local commit an
         .cut = .{ .namespace = command.namespace, .pin = @splat(9) },
     };
     try prepared.catalog.targets.put(a, "model", .{ .definition = witness.definition, .generation = 22, .dims = 2, .progressive = true });
-    try testing.expectError(error.UnsupportedTimelineEffect, prepared.catalog.requireAtomic());
-    prepared.catalog.targets.getPtr("model").?.progressive = false;
-    try prepared.catalog.requireAtomic();
-    prepared.catalog.targets.getPtr("model").?.progressive = true;
+    {
+        const obligations = @import("artifact_producer_obligations.zig");
+        const validation = @import("artifact_producer_validation.zig");
+        const active: publication.Authority = .{ .namespace = receiver, .epoch = binding.epoch, .catalog_digest = binding.digest };
+        var probe = Store{ .a = a };
+        try obligations.begin(a, &probe, active);
+        try validation.begin(a, &probe, active);
+        // Incompatibility is final. A compatible donor still needs both
+        // independent proofs, even when it has no materialized output.
+        try testing.expectError(error.UnsupportedTimelineEffect, prepared.catalog.requireDonorCut(&probe, active, .atomic_only));
+        try testing.expectError(error.ArtifactCatalogDrift, prepared.catalog.requireDonorCut(&probe, active, .progressive));
+        prepared.catalog.targets.getPtr("model").?.progressive = false;
+        try testing.expectError(error.ArtifactCatalogDrift, prepared.catalog.requireDonorCut(&probe, active, .atomic_only));
+        try obligations.advanceBaseline(a, &probe, active, "", "", true);
+        try testing.expectError(error.ArtifactCatalogDrift, prepared.catalog.requireDonorCut(&probe, active, .atomic_only));
+        try validation.advance(a, &probe, active, (try validation.load(&probe)).?, "", true);
+        try prepared.catalog.requireDonorCut(&probe, active, .atomic_only);
+        prepared.catalog.targets.getPtr("model").?.progressive = true;
+        try prepared.catalog.requireDonorCut(&probe, active, .progressive);
+    }
     // Producer definition, publication policy and the donor's catalog
     // semantics come from the authorized catalog, never the row.
     for ([_]usize{ 8, 11, 43 }) |i| {

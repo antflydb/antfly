@@ -232,10 +232,10 @@ pub const PreparedVoteV1 = struct {
 pub const ArtifactEffect = struct {
     const Request = @import("db/types.zig").BatchRequest;
 
-    /// A LEANN graph record belongs to the stamped range. It has no
-    /// artifact namespace of its own and cannot carry a document effect.
+    /// Context dependencies and LEANN records belong to the stamped range.
+    /// They have no artifact namespace and cannot carry a document effect.
     pub fn isControl(req: Request) bool {
-        return req.leann_record != null or namespace(req) != null;
+        return req.context_dependency != null or req.leann_record != null or namespace(req) != null;
     }
 
     pub fn namespace(req: Request) ?[24]u8 {
@@ -250,6 +250,7 @@ pub const ArtifactEffect = struct {
             req.source_producer != .unlabelled or req.transaction != null or req.online_source != null or
             req.merge_replication != null or req.merge_checkpoint != null or req.dag_source_fence != null)
             return error.UnsupportedTimelineEffect;
+        if (req.context_dependency != null) return @import("db/types.zig").validateContextDependencyCommand(req);
         if (req.leann_record != null) return @import("db/types.zig").validateLeannRecordCommand(req);
         try @import("db/types.zig").validateContextArtifactOutputBinding(req);
         if (req.artifact_catalog != null) return @import("db/artifact_inventory.zig").validateRequest(req);

@@ -46,11 +46,11 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Runs 2127m50 and 2127m53](published-search-reads-evidence.md#main-runs-2127m50-and-2127m53)
-cover main through `a41203f0dc`. The frozen donor, sparse posting, lost
-participant reply and metadata recovery checks passed on `49b0cb6208`.
-Recheck LEANN reader lifetime, cold index repair, publication after
-QuePaxa handoff and every simulated HTTP response on the same build.
+[Main run 2127m54](published-search-reads-evidence.md#main-run-2127m54)
+includes upstream through `a41203f0dc`. Both partitioned split checks
+and Raft generated-page rollback passed. Requalify the two-leader handoff,
+remote page reclamation, encrypted vector rejoin, scoped generated reads
+and all public lifecycle statuses on the same build.
 Require the following on the complete candidate on both branches.
 
 - [ ] Reject an unmarked document table on every CREATE, schema and restore path, including physically indexed SQL and memory owners. Reject a stale decoder vote, incompatible transport, stale route marker or incomplete split receipt. Exercise the first write under protected Raft and both backup paths on a cold majority.

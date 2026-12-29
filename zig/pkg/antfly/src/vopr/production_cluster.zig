@@ -2512,7 +2512,11 @@ pub const Fixture = struct {
     fn registerDataServer(self: *Fixture, server: *DataServer) !void {
         for (0..256) |_| {
             server.registerNodeIfConfigured() catch |err| switch (err) {
+                // Enrollment reads the current incarnation before publishing.
+                // A ReadIndex round lost to leadership change must re-enter
+                // the entire fenced registration and visibility check.
                 error.NotLeader,
+                error.MetadataLinearizableReadTimeout,
                 error.StoreRegistrationNotVisible,
                 => {
                     if (self.metadata.?.cluster.currentMetadataLeaderIndex() == null) {

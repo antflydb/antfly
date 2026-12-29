@@ -17361,16 +17361,17 @@ pub const DataServer = struct {
         const timeout = 5 * std.time.ns_per_s;
         const route = if (self.quepaxa_shards) |host| host.route(group_id) else null;
         const use_quepaxa = if (route) |mounted| mounted != .raft or self.data_raft == null else false;
-        // The destination deduplicates notices by digest. Both engines
-        // bind delivery to placement, while source acknowledgements also
-        // require the work token captured before planning.
-        var inbox_fence: ?antfly.metadata_api.CatalogRouteFence = null;
-        if (use_quepaxa or (work == null and self.data_raft != null and self.remote_metadata != null)) {
+        // The original work token authorizes the plan or acknowledgement.
+        // Every replicated command also needs the current placement and
+        // timeline, including a plan made on the local leader.
+        var proposal = self.dataRaftBudget(timeout);
+        proposal.cancellation = cancellation;
+        var route_fence: ?antfly.metadata_api.CatalogRouteFence = null;
+        if (use_quepaxa or self.data_raft != null) {
             const catalog = self.write_source.catalog;
-            var budget = catalog.budget(null);
-            budget.deadline_ns = budget.nowNs() +| timeout;
-            budget.cancellation = cancellation;
+            const budget = catalog.translateBudget(proposal);
             var fence = try captureShardWriteFence(alloc, catalog, group_id, table_name, budget);
+            try fence.requireStatementReady();
             antfly.public_api.table_catalog.narrowRouteFenceBudget(&fence, budget);
             if (use_quepaxa) {
                 try self.requireArtifactJournalStandbys(req);
@@ -17417,7 +17418,7 @@ pub const DataServer = struct {
                 }, .{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = cancellation })) orelse return error.GroupLeaderUnavailable;
                 return;
             }
-            inbox_fence = fence;
+            route_fence = fence;
         }
         if (work) |authority| if (authority == .quepaxa) return error.NotLeader;
         if (self.data_raft == null) {
@@ -17428,15 +17429,18 @@ pub const DataServer = struct {
             return;
         }
         if (work) |authority| if (authority != .raft) return error.NotLeader;
+        try proposal.checkpoint();
         return self.proposeRaftBatchGroupWithLeaderWait(alloc, group_id, table_name, req, .{
             .discovery = .cached,
-            .write_route_fence = inbox_fence,
+            .write_route_fence = route_fence,
             .allow_remote_forward = work == null,
+            .fail_on_remote_leader = work != null,
+            .campaign_allowed = false,
             .required_local_work = if (work) |authority| authority.raft else null,
             .cancellation = &request_cancellation,
             .visibility_cancellation = cancellation,
-            .admission_deadline_ns = self.dataRaftMonotonicNs() +| timeout,
-        }, timeout);
+            .admission_deadline_ns = proposal.deadline_ns,
+        }, proposal.deadline_ns.? -| proposal.nowNs());
     }
 
     fn contextIsLeader(ptr: *anyopaque, group_id: u64) bool {
@@ -34697,6 +34701,9 @@ pub const DataServer = struct {
         id: ?u128,
         authority: MountedAdmission,
     ) !void {
+        // An inbox must first acquire destination work. All other context
+        // commands stay on the mount that planned them.
+        if (incoming.context_dependency != null) return error.ShardWorkChanged;
         var fence = admitted_fence;
         const decision_receipt = fence.admission_decision;
         fence.admission_decision = null;
@@ -35722,7 +35729,7 @@ pub const DataServer = struct {
                     return {};
                 }
                 const Mounted = @import("quepaxa_table.zig").TableHost;
-                if (authority == .catalog and authority.catalog.statement_timeline != null) {
+                if (authority == .catalog and authority.catalog.statement_timeline != null and req.context_dependency == null) {
                     const statement_fence = try Mounted.forwardedFence(authority, group_id, req, forwarding, bounded);
                     if (request.batch_identity) |key| if (key.windowed_incarnation != null) return error.IdentifiedBatchUnsupported;
                     const id = if (request.batch_identity) |identity| identity.id else null;
@@ -38458,15 +38465,20 @@ pub const DataServer = struct {
         return error.TopologyChanged;
     }
 
-    fn requireLeannWork(group_id: u64, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute) !void {
+    fn requireMaintenanceWork(group_id: u64, req: antfly.db.types.BatchRequest, route: DataRaftBatchRoute) !void {
         const fence = route.write_route_fence orelse return error.InvalidCatalogRouteFence;
         try fence.validate();
         try fence.requireStatementReady();
         if (fence.route.execution != .replicated or fence.route.group_id != group_id) return error.TopologyChanged;
-        if (route.required_local_work == null or route.allow_remote_forward or route.write_identity != null or
-            route.initial_child_bootstrap != null or route.received_forwarded_request) return error.ShardWorkChanged;
+        if (route.write_identity != null or route.initial_child_bootstrap != null) return error.ShardWorkChanged;
+        // The destination deduplicates inbox notices by digest. Only this
+        // isolated form may be forwarded without the planning owner's lease.
+        const inbox = if (req.context_dependency) |command| command.isInbox() else false;
+        if (inbox != (route.required_local_work == null) or
+            (!inbox and (route.allow_remote_forward or route.received_forwarded_request))) return error.ShardWorkChanged;
         if (fence.protocol == antfly.metadata_api.CatalogRouteFence.decision_protocol or req.sync_level != .write or
             (fence.statement_timeline != null and req.timestamp_ns != 0)) return error.UnsupportedTableCommand;
+        if (req.context_dependency != null) return antfly.db.types.validateContextDependencyCommand(req);
         try antfly.db.types.validateLeannRecordCommand(req);
     }
 
@@ -38482,7 +38494,8 @@ pub const DataServer = struct {
         route: DataRaftBatchRoute,
         leader_wait_ns: u64,
     ) !void {
-        if (incoming_req.leann_record != null) try requireLeannWork(group_id, incoming_req, route);
+        if (incoming_req.leann_record != null or incoming_req.context_dependency != null)
+            try requireMaintenanceWork(group_id, incoming_req, route);
         // A group ID cannot authorize user rows before the timeline is installed.
         // Reject before owner selection, forwarding or protocol activation. Public
         // options such as direct enrichment do not confer private authority.
@@ -39235,7 +39248,7 @@ pub const DataServer = struct {
                 const bind_projection = linked_storage and req.restore_staging_scope == null and route.initial_child_bootstrap == null and !completion_command and proposal_fence != null and
                     proposal_fence.?.statement_timeline != null and
                     (paired_begin or (req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
-                        req.artifact_publication != null or req.artifact_publication_transport != null or req.leann_record != null);
+                        req.artifact_publication != null or req.artifact_publication_transport != null or req.leann_record != null or req.context_dependency != null);
                 var projection: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
                 defer if (projection) |*point| point.deinit(alloc);
                 if (req.restore_staging_scope) |scope| {
@@ -89690,12 +89703,15 @@ fn implementationTests() type {
         test "Raft LEANN work requires the planned route, current marker and exclusive local dispatch" {
             const realm: antfly.metadata_api.MetadataClusterIncarnation = @splat('a');
             const req: antfly.db.types.BatchRequest = .{ .leann_record = .{ .index_name = "idx", .record = "chunk" }, .sync_level = .write };
+            const plan: antfly.db.types.BatchRequest = .{ .context_dependency = .{ .reads = &.{.{ .key = "00" }} }, .sync_level = .write };
+            const inbox: antfly.db.types.BatchRequest = .{ .context_dependency = .{ .inbox = &.{"notice"} }, .sync_level = .write };
             var route: DataRaftBatchRoute = .{
                 .discovery = .cached,
                 .allow_remote_forward = false,
                 .required_local_work = .{ .term = 4, .replica_epoch = 2 },
             };
-            try std.testing.expectError(error.InvalidCatalogRouteFence, DataServer.requireLeannWork(3, req, route));
+            try std.testing.expectError(error.InvalidCatalogRouteFence, DataServer.requireMaintenanceWork(3, req, route));
+            try std.testing.expectError(error.InvalidCatalogRouteFence, DataServer.requireMaintenanceWork(3, plan, route));
             route.write_route_fence = .{
                 .metadata_group_id = 1,
                 .metadata_incarnation = realm,
@@ -89705,18 +89721,32 @@ fn implementationTests() type {
                 .route = .{ .group_id = 3, .range_id = 4, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 4 } },
                 .requires_statement_timeline = true,
             };
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, DataServer.requireLeannWork(3, req, route));
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, DataServer.requireMaintenanceWork(3, req, route));
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, DataServer.requireMaintenanceWork(3, plan, route));
             route.write_route_fence.?.statement_timeline = try antfly.metadata.table_manager.TableRecord.StatementTimeline.derive(realm, 2, 1);
-            try DataServer.requireLeannWork(3, req, route);
-            try std.testing.expectError(error.TopologyChanged, DataServer.requireLeannWork(9, req, route));
+            try DataServer.requireMaintenanceWork(3, req, route);
+            try DataServer.requireMaintenanceWork(3, plan, route);
+            try std.testing.expectError(error.TopologyChanged, DataServer.requireMaintenanceWork(9, req, route));
+            try std.testing.expectError(error.ShardWorkChanged, DataServer.requireMaintenanceWork(3, inbox, route));
+            var injected = plan;
+            injected.deletes = &.{"doc"};
+            try std.testing.expectError(error.InvalidBatchRequest, DataServer.requireMaintenanceWork(3, injected, route));
             var mixed = req;
             mixed.deletes = &.{"doc"};
-            try std.testing.expectError(error.InvalidBatchRequest, DataServer.requireLeannWork(3, mixed, route));
+            try std.testing.expectError(error.InvalidBatchRequest, DataServer.requireMaintenanceWork(3, mixed, route));
             route.allow_remote_forward = true;
-            try std.testing.expectError(error.ShardWorkChanged, DataServer.requireLeannWork(3, req, route));
+            try std.testing.expectError(error.ShardWorkChanged, DataServer.requireMaintenanceWork(3, req, route));
+            try std.testing.expectError(error.ShardWorkChanged, DataServer.requireMaintenanceWork(3, plan, route));
             route.allow_remote_forward = false;
             route.required_local_work = null;
-            try std.testing.expectError(error.ShardWorkChanged, DataServer.requireLeannWork(3, req, route));
+            try std.testing.expectError(error.ShardWorkChanged, DataServer.requireMaintenanceWork(3, req, route));
+            try std.testing.expectError(error.ShardWorkChanged, DataServer.requireMaintenanceWork(3, plan, route));
+            route.received_forwarded_request = true;
+            try DataServer.requireMaintenanceWork(3, inbox, route);
+            try std.testing.expectError(error.ShardWorkChanged, DataServer.requireMaintenanceWork(3, plan, route));
+            var mixed_inbox = inbox;
+            mixed_inbox.context_dependency.?.reads = plan.context_dependency.?.reads;
+            try std.testing.expectError(error.InvalidBatchRequest, DataServer.requireMaintenanceWork(3, mixed_inbox, route));
         }
 
         test "leann replication round requires an attached replication owner and its protocol version" {

@@ -4416,7 +4416,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        /// Artifact and LEANN work use the same ordered
+        /// Artifact, context and LEANN work use the same ordered
         /// statement cut as ordinary writes. A local work lease is additional
         /// authority. Recapture both on a certified prefix rejection only.
         const LocalStatement = union(enum) {
@@ -7280,9 +7280,9 @@ fn validateSqlLockRoute(command: sql_locks.Command, fence: metadata.CatalogRoute
 }
 
 // Other installed writes must use the statement coordinator. Validate
-// LEANN before dispatch so a second control cannot select a different arm.
+// isolated work before dispatch so a second control cannot select another arm.
 fn validateMaintenanceRoute(req: types.BatchRequest, fence: metadata.CatalogRouteFence, assignment: ?BatchWork) !void {
-    if (req.leann_record == null) {
+    if (req.leann_record == null and req.context_dependency == null) {
         if (req.artifact_catalog == null and req.artifact_publication == null and req.artifact_publication_transport == null)
             return error.TopologyChanged;
         return;
@@ -7294,6 +7294,7 @@ fn validateMaintenanceRoute(req: types.BatchRequest, fence: metadata.CatalogRout
     if (fence.statement_timeline != null and (work.mount_generation orelse 0) == 0) return error.InvalidTimelineOwner;
     if (fence.protocol == metadata.CatalogRouteFence.decision_protocol or req.sync_level != .write or
         (fence.statement_timeline != null and req.timestamp_ns != 0)) return error.UnsupportedTableCommand;
+    if (req.context_dependency != null) return types.validateContextDependencyCommand(req);
     try types.validateLeannRecordCommand(req);
 }
 
@@ -7323,6 +7324,15 @@ test "QuePaxa installed maintenance admits only isolated LEANN under the selecte
     const req: types.BatchRequest = .{ .leann_record = .{ .index_name = "idx", .record = "chunk" }, .sync_level = .write };
     try validateMaintenanceRoute(req, fence, work);
     try std.testing.expectEqual(protocol.statement_version, writeProtocol(req, protocol.statement_version));
+    const plan: types.BatchRequest = .{ .context_dependency = .{ .reads = &.{.{ .key = "00" }} }, .sync_level = .write };
+    try validateMaintenanceRoute(plan, fence, work);
+    try std.testing.expectEqual(protocol.statement_version, writeProtocol(plan, protocol.statement_version));
+    const inbox: types.BatchRequest = .{ .context_dependency = .{ .inbox = &.{"notice"} }, .sync_level = .write };
+    try validateMaintenanceRoute(inbox, fence, work);
+    try std.testing.expectError(error.ShardWorkChanged, validateMaintenanceRoute(inbox, fence, null));
+    var injected = req;
+    injected.context_dependency = plan.context_dependency;
+    try std.testing.expectError(error.InvalidBatchRequest, validateMaintenanceRoute(injected, fence, work));
     try std.testing.expectError(error.TopologyChanged, validateMaintenanceRoute(.{ .deletes = &.{"doc"} }, fence, work));
     var mixed = req;
     mixed.deletes = &.{"doc"};
@@ -7333,6 +7343,7 @@ test "QuePaxa installed maintenance admits only isolated LEANN under the selecte
     work.token.group = 3;
     work.mount_generation = null;
     try std.testing.expectError(error.InvalidTimelineOwner, validateMaintenanceRoute(req, fence, work));
+    try std.testing.expectError(error.InvalidTimelineOwner, validateMaintenanceRoute(plan, fence, work));
     work.mount_generation = 9;
     fence.metadata_incarnation = @as([32]u8, @splat('b'));
     try std.testing.expectError(error.InvalidCatalogRouteFence, validateMaintenanceRoute(req, fence, work));

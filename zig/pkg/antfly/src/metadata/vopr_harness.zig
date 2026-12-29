@@ -7505,19 +7505,15 @@ pub const MetadataAdminVoprSource = struct {
     }
 
     fn linearizableHead(ptr: *anyopaque, request: api_operation.RequestContext) !metadata_api.MetadataHead {
+        _ = try readAuthority(ptr, request);
         try request.ensureActive();
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        const target = currentMetadataMutationNode(self.node);
-        if (target.index != self.node.index) return error.NotLeader;
-        return try head(ptr);
+        return head(ptr);
     }
 
     fn linearizableSnapshot(ptr: *anyopaque, request: api_operation.RequestContext) !metadata_api.AdminSnapshot {
+        const target = try readAuthority(ptr, request);
         try request.ensureActive();
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        const target = currentMetadataMutationNode(self.node);
-        if (target.index != self.node.index) return error.NotLeader;
-        return try target.adminSnapshot();
+        return target.adminSnapshot();
     }
 
     fn status(ptr: *anyopaque) !metadata_api.MetadataStatus {
@@ -7583,9 +7579,7 @@ pub const MetadataAdminVoprSource = struct {
         ptr: *anyopaque,
         contract: metadata_api.CatalogPublicationContract,
     ) !bool {
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        const target = currentMetadataMutationNode(self.node);
-        if (target.index != self.node.index) return error.NotLeader;
+        const target = try readAuthority(ptr, .{});
         var snapshot = try target.adminSnapshot();
         defer target.freeAdminSnapshot(&snapshot);
         return contract.matches(&snapshot);
@@ -7595,9 +7589,7 @@ pub const MetadataAdminVoprSource = struct {
         ptr: *anyopaque,
         contract: metadata_api.CatalogTablePublicationContract,
     ) !bool {
-        const self: *@This() = @ptrCast(@alignCast(ptr));
-        const target = currentMetadataMutationNode(self.node);
-        if (target.index != self.node.index) return error.NotLeader;
+        const target = try readAuthority(ptr, .{});
         var snapshot = try target.adminSnapshot();
         defer target.freeAdminSnapshot(&snapshot);
         return contract.matches(&snapshot);
@@ -15711,8 +15703,16 @@ const PublicDocumentScenario = struct {
 
     fn run(scenario: Scenario, seed: u64) !void {
         var allocator = LeanVoprAllocator.init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
-        defer _ = allocator.deinit();
-        const alloc = allocator.allocator();
+        // The scenario allocator is separate from std.testing.allocator.
+        // Preserve the original failure, and also fail successful runs
+        // when RPC buffers or statement readers outlive fixture teardown.
+        const result = runWithAllocator(scenario, seed, allocator.allocator());
+        const leaks = allocator.deinit();
+        try result;
+        try std.testing.expectEqual(@as(usize, 0), leaks);
+    }
+
+    fn runWithAllocator(scenario: Scenario, seed: u64, alloc: std.mem.Allocator) !void {
         var sim = try vopr.vopr_io.VoprIo.init(.{
             .seed = seed,
             .tasks = .{ .stack_size = 32 * 1024 * 1024 },
@@ -15975,7 +15975,13 @@ const PublicDocumentScenario = struct {
         _ = adapter.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
         quorum.external_shard_db_adapter = adapter.adapter();
         defer quorum.external_shard_db_adapter = null;
-        try std.testing.expect(try waitForMedianKeyEquals(quorum, quorum.node(metadata_leader), group, "doc:m", 64));
+        // Metadata transfer alone does not refresh a data leader report.
+        // The authenticated median RPC selects an eligible remote replica
+        // from these reports, just like the reconcile pass below.
+        for (&fixture.data_servers) |*server| try server.runStoreStatusRoundOnly();
+        try quorum.stepAll();
+        if (!try waitForMedianKeyEquals(quorum, quorum.node(metadata_leader), group, "doc:m", 64))
+            return error.MedianReplicaNotReady;
 
         var loop = metadata_control_loop.MetadataControlLoop.initWithConfig(fixture.alloc, .{
             .max_shard_size_bytes = 100,
@@ -16139,7 +16145,8 @@ const PublicDocumentScenario = struct {
     const MergeReplyLoss = struct {
         scenario: *PublicDocumentScenario,
         receiver: u64,
-        metadata_index: usize,
+        metadata_index: usize = undefined,
+        replay_index: ?usize = null,
         term: u64 = 0,
         digest: [32]u8 = @splat(0),
         lost: ?StatementActivation.Split.Installed = null,
@@ -16153,7 +16160,11 @@ const PublicDocumentScenario = struct {
                 return error.UnexpectedMergeReceiver;
             if (self.lost != null and !self.released) return error.Timeout;
             const fixture = self.scenario.fixture;
-            var client = api_http_client.ApiHttpClient.init(fixture.alloc, fixture.executor.executor());
+            // Use the same request lifetime as the production delivery loop.
+            // The signed receipt is a value, independent of the HTTP buffers.
+            var arena = std.heap.ArenaAllocator.init(fixture.alloc);
+            defer arena.deinit();
+            var client = api_http_client.ApiHttpClient.init(arena.allocator(), fixture.executor.executor());
             _ = client.withInternalServiceAuth(vopr_internal_service_secret, "metadata-vopr");
             const receipt = try @import("../api/distributed_txn.zig").fetchStatementSuccessor(
                 &client,
@@ -16169,73 +16180,115 @@ const PublicDocumentScenario = struct {
                 },
             );
             if (self.lost == null) {
+                self.metadata_index = (try self.scenario.leader()).index;
                 self.term = term;
                 self.digest = digest;
                 self.lost = receipt;
                 return error.Timeout;
             }
             if (!std.meta.eql(self.digest, digest)) return error.MergeDecisionChanged;
-            self.replay_term = term;
-            self.replay = receipt;
+            if (self.replay == null) {
+                self.replay_index = (try self.scenario.leader()).index;
+                self.replay_term = term;
+                self.replay = receipt;
+            }
             return receipt;
+        }
+
+        // Opening the immutable delivery requires ReadIndex on the owner being
+        // checked. A stale local projection cannot satisfy either observation.
+        fn requirePending(self: *@This(), table: u64, index: usize, term: u64) !void {
+            var owner = try StatementOwner.open(self.scenario.cluster());
+            defer owner.close();
+            if (owner.node.index != index or owner.term != term) return error.MergeReceiptAuthorityChanged;
+            const request = StatementService.statementRound(owner.statementIo(), .none);
+            const point = try StatementService.loadStatementSplitDelivery(&owner, owner.alloc, term, table, self.receiver, self.digest, request);
+            defer owner.alloc.free(point.decision);
+            if (point.other_parent_key == null) return error.MergeReceiptMissingDonor;
+            const store = owner.projectedStore() orelse return error.MissingMetadataStore;
+            if (try store.statementSplitPublished(owner.metadata_group_id, table, self.digest, .{}))
+                return error.MergePublishedWithheldReceipt;
+        }
+
+        fn transferMetadata(self: *@This(), table: u64) !void {
+            const fixture = self.scenario.fixture;
+            const quorum = self.scenario.cluster();
+            const next = (self.metadata_index + 1) % VoprPublicClusterFixture.node_count;
+            // Serialize with the tick driver as for a hosted metadata restart.
+            // Advance the real transfer messages and Ready work, without running
+            // another transition controller or campaigning a different voter.
+            try fixture.metadata_driver_turn.lock(fixture.sim.io());
+            defer fixture.metadata_driver_turn.unlock(fixture.sim.io());
+            try self.requirePending(table, self.metadata_index, self.term);
+            const group = quorum.metadata_group_id;
+            const target = quorum.node(next).sim().raftStatus(group) orelse return error.MergeMetadataTargetMissing;
+            try quorum.node(self.metadata_index).sim().transferLeader(group, target.id);
+            const driver = &quorum.linearizable_read_drivers[next];
+            for (0..96) |_| {
+                {
+                    driver.ensure_mutex.lockUncancelable(driver.io());
+                    defer driver.ensure_mutex.unlock(driver.io());
+                    quorum.scheduler_gate.lock();
+                    defer quorum.scheduler_gate.unlock();
+                    try quorum.stepReadIndexLocked();
+                }
+                if (quorum.currentMetadataLeaderIndex() != next) continue;
+                const current = quorum.node(next).sim().raftStatus(group) orelse continue;
+                if (current.hard.current_term <= self.term) return error.MergeMetadataTermDidNotAdvance;
+                self.requirePending(table, next, current.hard.current_term) catch |err| switch (err) {
+                    error.NotLeader, error.CatalogRoutingSnapshotTimeout => continue,
+                    else => return err,
+                };
+                return;
+            }
+            return error.MergeMetadataTransferTimeout;
         }
 
         fn replaceLeaders(self: *@This(), table: u64) !void {
             const scenario = self.scenario;
             const fixture = scenario.fixture;
-            const quorum = scenario.cluster();
             for (0..128) |_| {
                 try fixture.runOneControlRound();
                 if (self.lost != null) break;
             } else return error.MergeReceiptNotObserved;
             const first = self.lost.?;
-            try std.testing.expectEqual(self.metadata_index, (try scenario.leader()).index);
+            try self.requirePending(table, self.metadata_index, self.term);
             const old = try scenario.waitGroupLeader(self.receiver, 3);
-            try std.testing.expectEqual(old + 1, first.mounted.placement.node);
-
-            // The receiver already applied the entry. Metadata must still
-            // have the exact decision, with both parents in its old cover.
-            {
-                var owner = try StatementOwner.open(quorum);
-                defer owner.close();
-                const request = StatementService.statementRound(owner.statementIo(), .none);
-                const point = try StatementService.loadStatementSplitDelivery(&owner, fixture.alloc, self.term, table, self.receiver, self.digest, request);
-                defer fixture.alloc.free(point.decision);
-                try std.testing.expect(point.other_parent_key != null);
-                const store = owner.projectedStore() orelse return error.MissingMetadataStore;
-                try std.testing.expect(!try store.statementSplitPublished(owner.metadata_group_id, table, self.digest, .{}));
-            }
+            if (old + 1 != first.mounted.placement.node) return error.MergeReceiverChangedBeforeTransfer;
             const successor = (old + 1) % VoprPublicClusterFixture.node_count;
             const raft = fixture.data_servers[old].data_raft orelse return error.MissingDataRaft;
             const target = fixture.data_servers[successor].data_raft orelse return error.MissingDataRaft;
             const status = target.host.http_host.host.raftStatus(self.receiver) orelse return error.PublicScenarioLeaderUnavailable;
             try raft.host.http_host.transferLeader(self.receiver, status.id);
             for (0..128) |_| {
-                if (scenario.groupLeader(self.receiver, 3) == successor) break;
+                if (scenario.groupLeader(self.receiver, 3) == successor) {
+                    const leader = target.host.http_host.host.raftStatus(self.receiver) orelse return error.PublicScenarioLeaderUnavailable;
+                    if (leader.applied_index >= first.ack.index) break;
+                }
                 try fixture.sim.io().sleep(.fromMilliseconds(10), .awake);
             } else return error.MergeReceiverTransferTimeout;
-            const next = (self.metadata_index + 1) % VoprPublicClusterFixture.node_count;
-            const target_id = quorum.cluster.configs[next].host.http.host.local_node_id;
-            try quorum.node(self.metadata_index).sim().transferLeader(quorum.metadata_group_id, target_id);
-            try std.testing.expect(try waitForMetadataLeaderIndex(quorum, next, 96));
-            try std.testing.expectEqual(next, (try waitForMetadataReadAuthority(quorum, 96)).node_index);
+            try self.transferMetadata(table);
             self.released = true;
         }
 
         fn verify(self: *@This(), table: u64) !void {
             const first = self.lost orelse return error.MergeReceiptNotObserved;
             const second = self.replay orelse return error.MergeReplayNotObserved;
-            try std.testing.expect(self.replay_term > self.term);
-            try std.testing.expect(first.mounted.placement.node != second.mounted.placement.node);
-            try std.testing.expect(first.mounted.primary_root != second.mounted.primary_root);
+            if (self.replay_term <= self.term) return error.MergeReplayUsedOldTerm;
+            const next = (self.metadata_index + 1) % VoprPublicClusterFixture.node_count;
+            if (self.replay_index != next) return error.MergeReplayWrongCoordinator;
+            if (second.mounted.placement.node != first.mounted.placement.node % VoprPublicClusterFixture.node_count + 1)
+                return error.MergeReplayWrongReceiver;
+            if (first.mounted.primary_root == second.mounted.primary_root) return error.MergeReplayReusedPrimaryRoot;
             try std.testing.expectEqual(first.ack.term, second.ack.term);
             try std.testing.expectEqual(first.ack.index, second.ack.index);
             var owner = try StatementOwner.open(self.scenario.cluster());
             defer owner.close();
-            try std.testing.expect(owner.node.index != self.metadata_index);
+            if (owner.node.index == self.metadata_index) return error.MergePublicationOnOldCoordinator;
             try owner.ensureLinearizableReadWithContext(StatementService.statementRound(owner.statementIo(), .none));
             const store = owner.projectedStore() orelse return error.MissingMetadataStore;
-            try std.testing.expect(try store.statementSplitPublished(owner.metadata_group_id, table, self.digest, .{}));
+            if (!try store.statementSplitPublished(owner.metadata_group_id, table, self.digest, .{}))
+                return error.MergeReplayNotPublished;
         }
     };
 
@@ -16387,7 +16440,7 @@ const PublicDocumentScenario = struct {
 
         const transition = try self.nominateMerge(cfg.table_id, left);
         const owner = (try self.leader()).index;
-        var loss = MergeReplyLoss{ .scenario = self, .receiver = left, .metadata_index = owner };
+        var loss = MergeReplyLoss{ .scenario = self, .receiver = left };
         defer if (cfg.failure_mode == .replace_after_lost_reply) {
             quorum.statements.?.split_installer = null;
         };
@@ -16411,7 +16464,7 @@ const PublicDocumentScenario = struct {
                 try loss.replaceLeaders(cfg.table_id);
             },
         }
-        if (cfg.failure_mode != .none) {
+        if (cfg.failure_mode != .none and cfg.failure_mode != .replace_after_lost_reply) {
             const proof = try waitForMetadataReadAuthority(quorum, cfg.post_failure_leader_wait_rounds);
             if (cfg.failure_mode == .partition_metadata_leader) try std.testing.expect(proof.node_index != owner);
         }

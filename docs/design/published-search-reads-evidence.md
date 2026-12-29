@@ -7,6 +7,29 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main run 2127m54
+
+On `b508dbf2ca`, the two partitioned split scenarios passed, along
+with 161 ranked, 71 mounted QuePaxa and two encrypted sorted member
+replays. The Raft generated-page refusal test observed rollback and a
+successful retry. QuePaxa atomic rejoin passed. These are individual
+checks, with the following open cases.
+
+- A different QuePaxa rejoin stalled before merge admission. A checkpoint
+  advanced while no graph seal was available. Check ordered replay before
+  producer activation and retain the graph's original authority.
+- Two of 255 statement admission checks failed on control isolation and
+  algebraic sparse filtering. Generated text authorization also stalled.
+  Source capture never published a checkpoint. The host rejected its
+  dependency proposal on the installed timeline.
+- The lost receiver reply case failed alone and passed among 12 merge
+  cases. The combined run failed registration in a different case before
+  the requested restart. Inspect the receiver and metadata leader both
+  before and after the transfer, then verify the original acknowledgment.
+- Remote merge page buffers leaked even in passing simulations. Two
+  160-byte encodings and the 24-byte terminal encoding were outstanding.
+  Count allocations after teardown independently of the main test runner.
+
 ## Main runs 2127m50 and 2127m53
 
 These are intermediate results on the main branch. Use the targets in

@@ -4416,6 +4416,7 @@ fn antflyTypeName(value: runtime_schema_mod.AntflyType) []const u8 {
 }
 
 pub fn queryNeedsPrimaryTextIndex(req: db_mod.types.SearchRequest) bool {
+    if (@import("antfly_local_sources").storage_db_query_control_contract.singleSparseStatement(req)) return false;
     if (req.hierarchy_children != null) return false;
     if (req.full_text != null) return true;
     if (req.filter_query_json.len > 0 or req.exclusion_query_json.len > 0 or req.list_filters.len > 0 or req.doc_filter_bindings.len > 0) return true;

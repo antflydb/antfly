@@ -2541,6 +2541,21 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
     try std.testing.expect(looksLikeEntry(encoded));
     const identities = @import("../replication/request_identity.zig");
     {
+        const plan: Request = .{ .context_dependency = .{ .reads = &.{.{ .key = "00" }} }, .sync_level = .write };
+        const command = try encode(a, target, payload, plan);
+        defer a.free(command);
+        var decoded = try decode(a, target, command);
+        defer decoded.deinit(a);
+        try std.testing.expectEqualDeep(plan.context_dependency, decoded.rows.?.req.context_dependency);
+        const identified_plan = try identities.addToBatch(a, @splat(9), command);
+        defer a.free(identified_plan);
+        try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, identified_plan));
+        var injected = plan;
+        injected.writes = req.writes;
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, injected));
+        try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, close, plan));
+    }
+    {
         const graph: Request = .{
             .sync_level = .write,
             .leann_record = .{ .index_name = "ann", .record = "immutable" },

@@ -7441,6 +7441,8 @@ pub const AntflyApiHandler = struct {
                 else => return textResponse(ctx, 503, "installation unavailable"),
             }
         };
+        // The encoded page is owned by the donor until JSON serialization.
+        defer if (ack == .merge_page) ctx.allocator.free(ack.merge_page);
         return ctx.json(ack);
     }
 

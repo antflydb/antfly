@@ -12194,13 +12194,20 @@ pub const IndexManager = struct {
         if (update.config_hash != config_hash) return error.ArtifactCatalogDrift;
         var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer read.abort();
-        const selected = (try @import("../artifact_publication.zig").authority(&read)) orelse return null;
+        // The owner can replay documents before the first producer catalog
+        // activation. The ordered source already fixes the projection's
+        // namespace. Missing this first cut leaves a nonzero checkpoint
+        // with no seal to extend. Do not infer a baseline or a source grant.
+        const namespace = if (try @import("../artifact_publication.zig").authority(&read)) |active|
+            active.namespace
+        else
+            (try @import("../../source_authority.zig").externalPublicationNamespace(&read)) orelse return null;
         const progress = try apply_state.loadProjectionCheckpointTxn(&read, update.index_name);
         if (progress.applied_sequence != 0 and progress.config_hash != config_hash) return null;
         return .{
             .seal = .{
                 .root = self.artifact_projection_root,
-                .namespace = selected.namespace,
+                .namespace = namespace,
                 .generation = coverageGenerationForConfig(entry.config),
                 .config_hash = config_hash,
                 .applied_sequence = update.sequence,
@@ -67079,6 +67086,80 @@ fn checkPersistentBackfillAfterElision(hbc_json: []const u8) !void {
     try std.testing.expectEqual(after_backfill, embedder.documents);
 }
 
+test "LEANN statement reader retains the replay origin when ordered catalog activation comes after the first checkpoint" {
+    const a = std.testing.allocator;
+    const config =
+        \\{"field":"embedding","dims":8,"metric":"l2_squared","algorithm":"leann","external":true,"leann":{"max_degree":8}}
+    ;
+    const publication = @import("../artifact_publication.zig");
+    for ([_]bool{ false, true }) |replicated| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+        defer a.free(path);
+        var store = try docstore_mod.DocStore.open(a, path, .{});
+        defer store.close();
+        var manager = try IndexManager.initWithOptions(a, path, .{ .leann_replication = replicated });
+        defer manager.deinit();
+        manager.primary_store = &store;
+        manager.updateRange(.{ .start = "", .end = "" });
+        try manager.addAllNoBackfill(&store, &.{.{ .name = "profiles", .kind = .dense_vector, .config_json = config, .coverage_generation = 7 }});
+        manager.artifact_projection_root = 11;
+        const entry = manager.denseIndex("profiles").?;
+        const graph = entry.index.leann.?;
+        const hash = types.indexConfigHash(entry.config);
+        const namespace: [24]u8 = @splat(1);
+        {
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            try @import("../../source_authority.zig").bind(&txn, .raft, namespace);
+            try txn.commit();
+        }
+        // A batch with no profile vectors still advances replay. The later
+        // producer activation cannot retroactively certify this first cut.
+        try store.ensureReplayNextSequenceAtLeast(2);
+        try manager.publishLeannReplaySeal(.{ .index_name = "profiles", .sequence = 1, .config_hash = hash });
+        try apply_state.saveProjectionCheckpoint(&store, "profiles", .{ .applied_sequence = 1, .config_hash = hash });
+        const guard = leann_replicated_mod.ReplaySeal{
+            .root = 11,
+            .namespace = namespace,
+            .config_hash = hash,
+            .generation = coverageGenerationForConfig(entry.config),
+            .applied_sequence = 1,
+        };
+        {
+            var pin = (try graph.pinStatement(guard, 1)) orelse return error.MissingFirstPublication;
+            defer pin.deinit();
+            try std.testing.expectEqualDeep(guard, pin.seal.?);
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
+            try std.testing.expect(try publication.authority(&txn) == null);
+            try publication.stageAuthority(&txn, .{
+                .mode = .activate,
+                .namespace = namespace,
+                .authority_epoch = 1,
+                .catalog_digest = @splat(2),
+                .producer_name = "",
+                .producer_generation = 0,
+                .sources = &.{},
+                .mutations = &.{},
+                .publication_digest = @splat(0),
+            });
+            try txn.commit();
+        }
+        try store.ensureReplayNextSequenceAtLeast(3);
+        try manager.publishLeannReplaySeal(.{ .index_name = "profiles", .sequence = 2, .config_hash = hash });
+        try std.testing.expect(try manager.captureNamespaceDenseNow(entry, 2) == null);
+        try apply_state.saveProjectionCheckpoint(&store, "profiles", .{ .applied_sequence = 2, .config_hash = hash });
+        var pinned = (try manager.captureNamespaceDenseNow(entry, 2)) orelse return error.MissingReplayPublication;
+        defer pinned.deinit();
+        var wrong = guard;
+        wrong.namespace = @splat(2);
+        wrong.applied_sequence = 2;
+        try std.testing.expect(try graph.pinStatement(wrong, 2) == null);
+    }
+}
+
 test "LEANN statement reader keeps its primary across delete and releases the last file pin" {
     const a = std.testing.allocator;
     const config =
@@ -67130,6 +67211,12 @@ test "LEANN statement reader keeps its primary across delete and releases the la
                 .mutations = &.{},
                 .publication_digest = @splat(0),
             });
+            try txn.commit();
+        }
+        {
+            // Source control and document effects occupy distinct commits.
+            var txn = try store.beginWriteTxn();
+            errdefer txn.abort();
             try txn.put(document, "{}");
             try txn.put(ordinal, &.{ 0, 0, 0, 7 });
             try txn.put(forward, &.{ 17, 0, 0, 0, 0, 0, 0, 0 });
