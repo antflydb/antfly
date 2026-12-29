@@ -196,11 +196,15 @@ pub fn run(a: A, io: Io, source: []const u8, origin: Source, target: Target, out
             // A shared document directory keeps its artifact namespace.
             // The local spool successor authenticates only its own slots.
             namespace = if (target == .spool) identity.?[36..68].* else fresh.objectNamespace();
-            break :blk try scan(a, io, source, limit, .{
+            const generation_before = try scan(a, io, source, limit, .{
                 .root = root,
                 .transfer = .{ .spool = .{ .source = &old, .destination = &fresh, .identity = identity } },
                 .scratch = scratch,
             });
+            // Released plaintext spools only created floors on retirement.
+            // Establish the protected invariant before audit and publication.
+            if (origin == .plaintext and logical != null) try fresh.spoolFloors(io, .enroll);
+            break :blk generation_before;
         }
         namespace = try Fs.provisionArtifacts(a, root, keyring);
         var fresh = try Fs.openArtifacts(a, root, keyring, namespace);

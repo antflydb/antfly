@@ -56,6 +56,46 @@ def test_pgwire_unique_index_keeps_temporary_owner():
             response.raise_for_status()
             return {entry["name"]: entry["namespace_id"] for entry in response.json()}
 
+    def insert_after_publication(connection, sql, before):
+        # An index can finish before the owner observes its catalog change.
+        # A confirmed abort permits retry only after reading the original
+        # rows on the same connection. Never replay DDL or an unknown write.
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                return connection.execute(sql)
+            except (
+                psycopg.errors.LockNotAvailable,
+                psycopg.errors.SerializationFailure,
+            ) as exc:
+                reason = exc.diag.message_primary or ""
+                refused = (
+                    exc.sqlstate == "55P03" and "statement was not applied" in reason
+                ) or (
+                    exc.sqlstate == "40001"
+                    and "The mutation conflicted with a concurrent change and was not committed."
+                    in reason
+                )
+                if (
+                    not refused
+                    or not connection.autocommit
+                    or time.monotonic() >= deadline
+                    or json.loads(exc.diag.message_detail or "{}").get("retryable")
+                    is not True
+                ):
+                    raise
+                if exc.sqlstate == "40001":
+                    query = (
+                        "SELECT id, n FROM pg_temp.scoped_items ORDER BY id"
+                        if connection is owner
+                        else "SELECT id, n FROM shared_items ORDER BY id"
+                    )
+                    assert connection.execute(query).fetchall() == before
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.1:
+                    raise
+                time.sleep(0.1)
+
     try:
         with psycopg.connect(**options) as owner, psycopg.connect(**options) as peer:
             peer.execute(
@@ -72,26 +112,52 @@ def test_pgwire_unique_index_keeps_temporary_owner():
             # session's implicit temporary namespace would build on that table.
             owner.execute("CREATE UNIQUE INDEX scoped_n ON scoped_items (n)")
             with pytest.raises(psycopg.errors.UniqueViolation):
-                owner.execute("INSERT INTO scoped_items VALUES (2, 17)")
+                insert_after_publication(
+                    owner, "INSERT INTO scoped_items VALUES (2, 17)", [(1, 17)]
+                )
             peer.execute("INSERT INTO scoped_items VALUES (3, 9)")
-            assert peer.execute(
-                "SELECT n FROM scoped_items ORDER BY id"
-            ).fetchall() == [
-                (9,),
-                (9,),
-                (9,),
-            ]
+
+            def check_permanent_rows():
+                # Keep this same peer active across physical index builds and
+                # retirements. Together they can exceed the PGWire idle limit.
+                assert peer.execute(
+                    "SELECT id, n FROM scoped_items ORDER BY id"
+                ).fetchall() == [(1, 9), (2, 9), (3, 9)]
+
+            check_permanent_rows()
             assert owner.execute("SELECT n FROM pg_temp.scoped_items").fetchall() == [
                 (17,)
             ]
             owner.execute("DROP INDEX pg_temp.scoped_n")
-            owner.execute("INSERT INTO scoped_items VALUES (2, 17)")
+            check_permanent_rows()
+            insert_after_publication(
+                owner, "INSERT INTO scoped_items VALUES (2, 17)", [(1, 17)]
+            )
             assert owner.execute(
                 "SELECT n FROM scoped_items ORDER BY id"
             ).fetchall() == [
                 (17,),
                 (17,),
             ]
+            # The same name now identifies a different generation and
+            # different key columns. The retired (n) image cannot authorize
+            # this publication or supply its validation coverage.
+            owner.execute("CREATE UNIQUE INDEX scoped_n ON scoped_items (n, id)")
+            insert_after_publication(
+                owner, "INSERT INTO scoped_items VALUES (3, 17)", [(1, 17), (2, 17)]
+            )
+            check_permanent_rows()
+            owner.execute("DROP INDEX pg_temp.scoped_n")
+            check_permanent_rows()
+            assert owner.execute(
+                "SELECT id FROM pg_temp.scoped_items ORDER BY id"
+            ).fetchall() == [(1,), (2,), (3,)]
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                insert_after_publication(
+                    owner,
+                    "INSERT INTO scoped_items VALUES (3, 18)",
+                    [(1, 17), (2, 17), (3, 17)],
+                )
             # Retain a published index for the session retirement worker.
             owner.execute("CREATE UNIQUE INDEX scoped_pair ON scoped_items (n, id)")
             owner.execute(
@@ -102,6 +168,7 @@ def test_pgwire_unique_index_keeps_temporary_owner():
 
             # A peer cannot see the private rows even while the owner is live.
             # Observe the actual namespace appear and retire through the catalog.
+            check_permanent_rows()
             live = namespace_ids()
             (private,) = live.keys() - baseline.keys()
             assert private.startswith("pg_temp_")
@@ -116,12 +183,16 @@ def test_pgwire_unique_index_keeps_temporary_owner():
                 "SELECT id, n FROM scoped_items ORDER BY id"
             ).fetchall() == [(1, 9), (2, 9), (3, 9), (4, 9)]
             with pytest.raises(psycopg.errors.UniqueViolation):
-                peer.execute("INSERT INTO shared_items VALUES (2, 23)")
+                insert_after_publication(
+                    peer, "INSERT INTO shared_items VALUES (2, 23)", [(1, 23)]
+                )
             assert peer.execute("SELECT id, n FROM shared_items").fetchall() == [
                 (1, 23)
             ]
             peer.execute("DROP INDEX shared_n")
-            peer.execute("INSERT INTO shared_items VALUES (2, 23)")
+            insert_after_publication(
+                peer, "INSERT INTO shared_items VALUES (2, 23)", [(1, 23)]
+            )
     finally:
         server.stop()
 

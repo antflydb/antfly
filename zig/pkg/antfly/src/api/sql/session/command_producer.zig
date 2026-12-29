@@ -1149,6 +1149,15 @@ pub const Port = struct {
         const outcome = try self.readOutcome(a, .{ .sql_lock_mutate = request }) orelse return error.MetadataMutationOutcomeUnknown;
         return outcome.result();
     }
+    /// Observe the original PID reservation by nonce and full command digest.
+    /// Unlike delivery, an absent receipt must never issue another mutation.
+    pub fn notificationBindCommitted(self: Port, a: A, request: authority.Request) !bool {
+        if (request.operation != .notification_bind) return error.InvalidCatalogMutation;
+        const outcome = try self.readOutcome(a, .{ .sql_lock_outcome = request }) orelse return false;
+        if (outcome != .success) return false;
+        const result = outcome.success;
+        return result.identity == null and result.removed == 0 and result.lock_effect == null and result.cascade_notice == null and !result.no_op;
+    }
     fn deliverOutcome(self: Port, a: A, request: authority.Request) !authority.outcomes.Outcome {
         if (try self.readOutcome(a, .{ .sql_lock_outcome = request })) |outcome| return outcome;
         return try self.readOutcome(a, .{ .sql_lock_mutate = request }) orelse error.MetadataMutationOutcomeUnknown;

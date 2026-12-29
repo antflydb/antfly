@@ -10278,22 +10278,21 @@ pub fn prepareQuePaxaEnrollmentSnapshot(
         return error.InvalidArgument;
     const alloc = std.heap.c_allocator;
     const projection = asDataApplyStore(request.projection_store) orelse return error.InvalidSnapshot;
-    var input = try projection.store.openSnapshotForInstall(alloc, request.group_id, request.expected_applied_index, request.encoded_snapshot.slice());
-    defer input.deinit(alloc);
-    const admitted = try input.admitQuePaxaEnrollment(alloc, witness, committed_term);
-    const state = try shard_state_store.GroupStateSnapshotStream.init(input.bytes);
-    try shard_state_store.validateGroupStateSnapshotStream(alloc, request.group_id, state);
+    var stream = try projection.store.openNativeTransfer(alloc, request.group_id, request.expected_applied_index, request.encoded_snapshot.slice(), .{
+        .quepaxa = .{ .witness = witness, .term = committed_term },
+    });
+    defer stream.deinit();
+    const state = stream.reader.state;
     if (!std.mem.eql(u8, state.byte_range.start, bounds.start) or !std.mem.eql(u8, state.byte_range.end, bounds.end)) return error.SnapshotRangeMismatch;
-    const native = @import("../raft/storage/native_snapshot.zig");
-    const identity = try native.identity(state.native_primary orelse return error.InvalidSnapshot);
-    const authority = input.protected.?.authority;
+    const identity = stream.reader.expected;
+    const authority = stream.owner.snapshot_authority.?;
     var scope: @TypeOf(authority).PortableNativeScope = undefined;
     var target = destination;
     if (identity.frozen_base == null) target.frozen = null;
-    return prepareNativeStorageSnapshotWithContext(request, state, .{ .quepaxa_enrollment = admitted }, .{
-        .source = if (admitted.managed_native) try authority.transferNativeKeys(std.Options.debug_io, request.group_id, request.expected_applied_index, identity.frozen_base != null, &scope, .quepaxa) else null,
+    return prepareNativeStorageSnapshotWithContext(request, state, .{ .streamed = &stream }, .{
+        .source = if (stream.reader.managed) try authority.transferNativeKeys(std.Options.debug_io, request.group_id, request.expected_applied_index, identity.frozen_base != null, &scope, .quepaxa) else null,
         .destination = target,
-        .activated_protocol = try state.batchProtocolVersion(request.group_id),
+        .activated_protocol = stream.reader.projection_summary.protocol_version,
     }, null);
 }
 
@@ -10309,42 +10308,53 @@ fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPr
 
     const projection = asDataApplyStore(request.projection_store);
     const encoded = request.encoded_snapshot.slice();
-    var input: ?data_raft_apply.RaftApplyStore.SnapshotInput = if (evidence) |retained|
-        try (projection orelse return error.InvalidSnapshot).store.openRetainedSnapshotForInstall(alloc, request.group_id, request.expected_applied_index, encoded, retained)
-    else if (projection) |handle|
-        try handle.store.openSnapshotForInstall(alloc, request.group_id, request.expected_applied_index, encoded)
+    // A native receive consumes the immutable encrypted request directly.
+    // Keep the complete logical decoder for ordinary projections and for
+    // plaintext imports that have no outer transfer authority.
+    var stream: ?data_raft_apply.RaftApplyStore.NativeTransfer = null;
+    defer if (stream) |*transfer| transfer.deinit();
+    if (request.raft_context != null or evidence != null or managed != null) {
+        if (origin != null) return error.InvalidArgument;
+        const handle = projection orelse return error.InvalidSnapshot;
+        if (request.raft_context != null or evidence != null or handle.store.snapshot_authority != null) {
+            stream = try handle.store.openNativeTransfer(alloc, request.group_id, request.expected_applied_index, encoded, if (evidence) |retained| .{ .retained = retained } else .live);
+        }
+    }
+    // A managed projection must also stage its primary under a local key.
+    // Reject an unconfigured destination before opening the full snapshot.
+    if (stream == null) if (projection) |handle| {
+        if (handle.store.snapshot_authority != null and handle.store.managed_keys != null)
+            return error.LsmDirectoryKeyRequired;
+    };
+    var input: ?data_raft_apply.RaftApplyStore.SnapshotInput = if (projection != null and stream == null)
+        try projection.?.store.openSnapshotForInstall(alloc, request.group_id, request.expected_applied_index, encoded)
     else
         null;
     defer if (input) |*verified| verified.deinit(alloc);
-    // An enrolled projection must also stage its primary under a local key.
-    // Transfer-only authority on a legacy voter does not enroll local files.
-    if (input) |verified| if (verified.protected != null and verified.owner.managed_keys != null and managed == null and request.raft_context == null)
-        return error.LsmDirectoryKeyRequired;
-    const state = try shard_state_store.GroupStateSnapshotStream.init(if (input) |verified| verified.bytes else request.encoded_snapshot.slice());
-    try shard_state_store.validateGroupStateSnapshotStream(alloc, request.group_id, state);
+    const state = if (stream) |transfer| transfer.reader.state else blk: {
+        const full = try shard_state_store.GroupStateSnapshotStream.init(if (input) |verified| verified.bytes else encoded);
+        try shard_state_store.validateGroupStateSnapshotStream(alloc, request.group_id, full);
+        break :blk full;
+    };
     if (request.raft_context) |raw| {
         if (origin != null or evidence != null or managed != null or !borrowedBytesValid(request.range_start) or !borrowedBytesValid(request.range_end)) return error.InvalidArgument;
         const context = asStorageOwnerContext(raw) orelse return error.InvalidArgument;
         if ((projection orelse return error.InvalidSnapshot).context != context) return error.InvalidArgument;
         const keys = context.table_directory_keys orelse return error.LsmDirectoryKeyRequired;
         if (keys.backend != .raft) return error.InvalidArgument;
-        const verified = if (input) |*value| value else return error.InvalidSnapshot;
-        const transfer = verified.protected orelse return error.ManagedApplySnapshotProtectionRequired;
-        try transfer.requireNativeIdentity(state);
+        const transfer = if (stream) |*value| value else return error.ManagedApplySnapshotProtectionRequired;
         if (!std.mem.eql(u8, state.byte_range.start, request.range_start.slice()) or
             !std.mem.eql(u8, state.byte_range.end, request.range_end.slice())) return error.SnapshotRangeMismatch;
-        const protocol = try state.batchProtocolVersion(request.group_id);
+        const protocol = transfer.reader.projection_summary.protocol_version;
         if (protocol < @import("../common/data_raft_protocol.zig").raft_portable_native_snapshot_protocol_version)
             return error.UnsupportedSnapshotFormat;
-        const native = @import("../raft/storage/native_snapshot.zig");
-        const identity = try native.identity(state.native_primary orelse return error.NativeSnapshotRequired);
-        const frozen = identity.frozen_base != null;
+        const frozen = transfer.reader.expected.frozen_base != null;
         var destination_scope: TableDirectoryKeys.Scope = undefined;
         var options: db_mod.OpenOptions = .{};
         try keys.configure(path, request.group_id, &destination_scope, &options);
         var source_scope: @import("../data/storage/managed_apply_snapshot.zig").Authority.PortableNativeScope = undefined;
-        const prepared = try prepareNativeStorageSnapshotWithContext(request, state, .{ .ordinary = verified }, .{
-            .source = try transfer.authority.transferNativeKeys(std.Options.debug_io, request.group_id, request.expected_applied_index, frozen, &source_scope, .raft),
+        const prepared = try prepareNativeStorageSnapshotWithContext(request, state, .{ .streamed = transfer }, .{
+            .source = try transfer.owner.snapshot_authority.?.transferNativeKeys(std.Options.debug_io, request.group_id, request.expected_applied_index, frozen, &source_scope, .raft),
             .destination = .{
                 .primary = options.primary_backend.lsm.directory_key.?,
                 .frozen = if (frozen) options.frozen_directory_key else null,
@@ -10357,8 +10367,13 @@ fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPr
     }
     if (managed) |trusted| {
         const required = @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version;
-        if (trusted.activated_protocol < required or try state.batchProtocolVersion(request.group_id) < required or state.native_primary == null)
+        const version = if (stream) |transfer| transfer.reader.projection_summary.protocol_version else try state.batchProtocolVersion(request.group_id);
+        if (trusted.activated_protocol < required or version < required or !state.hasNative())
             return error.UnsupportedSnapshotFormat;
+    }
+    if (stream) |*transfer| {
+        if (managed == null) return error.LsmDirectoryKeyRequired;
+        return prepareNativeStorageSnapshotWithContext(request, state, .{ .streamed = transfer }, managed, null);
     }
     if (state.native_primary != null) {
         const verified = if (input) |*value| value else return error.InvalidSnapshot;
@@ -10456,9 +10471,9 @@ pub fn prepareNativeStorageSnapshot(request: *const kernel_owner_abi.SnapshotPre
 fn prepareNativeStorageSnapshotWithOrigin(request: *const kernel_owner_abi.SnapshotPrepareRequest, native: []const u8, origin: ?[32]u8) !*StorageSnapshot {
     const alloc = std.heap.c_allocator;
     const projection = asDataApplyStore(request.projection_store) orelse return error.InvalidSnapshot;
+    if (projection.store.snapshot_authority != null and projection.store.managed_keys != null) return error.LsmDirectoryKeyRequired;
     var input = try projection.store.openSnapshotForInstall(alloc, request.group_id, request.expected_applied_index, request.encoded_snapshot.slice());
     defer input.deinit(alloc);
-    if (input.protected != null and projection.store.managed_keys != null) return error.LsmDirectoryKeyRequired;
     const state = try shard_state_store.GroupStateSnapshotStream.init(input.bytes);
     if (!std.mem.eql(u8, native, state.native_primary orelse return error.InvalidSnapshot)) return error.InvalidSnapshot;
     try shard_state_store.validateGroupStateSnapshotStream(std.heap.c_allocator, request.group_id, state);
@@ -10466,9 +10481,26 @@ fn prepareNativeStorageSnapshotWithOrigin(request: *const kernel_owner_abi.Snaps
     return prepareNativeStorageSnapshotWithContext(request, state, .{ .ordinary = &input }, null, origin);
 }
 
+const NativePrimaryStage = struct {
+    db: *db_mod.DB,
+    staged: *db_mod.generation_lifecycle.StagedGeneration,
+    closed: bool = false,
+
+    fn close(self: *NativePrimaryStage) void {
+        if (!self.closed) self.db.close();
+        self.closed = true;
+    }
+
+    fn seal(raw: *anyopaque) !void {
+        const self: *NativePrimaryStage = @ptrCast(@alignCast(raw));
+        self.close();
+        try self.staged.seal();
+    }
+};
+
 const NativeSnapshotProjection = union(enum) {
     ordinary: *const data_raft_apply.RaftApplyStore.SnapshotInput,
-    quepaxa_enrollment: data_raft_apply.RaftApplyStore.SnapshotInput.QuePaxaEnrollment,
+    streamed: *data_raft_apply.RaftApplyStore.NativeTransfer,
 };
 
 fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPrepareRequest, state: shard_state_store.GroupStateSnapshotStream, projection: NativeSnapshotProjection, managed: ?snapshot_receiver.Managed, origin: ?[32]u8) !*StorageSnapshot {
@@ -10477,15 +10509,17 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
     // Enrollment and imports explicitly install on QuePaxa, including when
     // called directly through the kernel. Ordinary installs carry the target
     // selected by the local state machine, independently of donor format.
-    const replicated_leann = projection == .quepaxa_enrollment or origin != null or request.replicated_leann != 0;
+    const replicated_leann = (projection == .streamed and projection.streamed.enrollment) or origin != null or request.replicated_leann != 0;
     var namespace: [24]u8 = undefined;
     antfly.capi_dependencies.storage_db_doc_identity.encodeNamespace(&namespace, .{
         .table_id = request.identity_table_id,
         .shard_id = request.identity_shard_id,
         .range_id = request.identity_range_id,
     });
-    const native = state.native_primary orelse return error.InvalidSnapshot;
-    const expected = try @import("../raft/storage/native_snapshot.zig").identity(native);
+    const expected = switch (projection) {
+        .ordinary => try @import("../raft/storage/native_snapshot.zig").identity(state.native_primary orelse return error.InvalidSnapshot),
+        .streamed => |transfer| transfer.reader.expected,
+    };
     if (!std.mem.eql(u8, &namespace, &expected.namespace)) return error.InvalidSnapshot;
     if (origin) |approved| {
         if (std.mem.allEqual(u8, &approved, 0)) return error.InvalidArgument;
@@ -10494,13 +10528,12 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
         // find the same origin after either storage publication completed.
         try checkNativeImportPrimary(alloc, projection.ordinary.owner, request.path.slice(), approved, true);
     }
-    const returns = @import("../data/storage/raft_return_receipts.zig");
-    var controls = state.controls();
-    while (try controls.next()) |control| {
-        if (!std.mem.eql(u8, control.key, returns.manifest_key)) continue;
-        const manifest = try returns.Manifest.decode(control.value);
-        if (manifest.native_floor) |floor| try floor.require(expected.namespace, expected.native_index, expected.native_term);
-        break;
+    const manifest = switch (projection) {
+        .streamed => |transfer| transfer.reader.projection_summary.return_manifest,
+        .ordinary => try state.returnManifest(),
+    };
+    if (manifest) |incoming| {
+        if (incoming.native_floor) |floor| try floor.require(expected.namespace, expected.native_index, expected.native_term);
     }
     var preparation = try snapshot_receiver.beginPreparation(alloc, std.Options.debug_io, request.path.slice(), managed);
     var preparation_owned = true;
@@ -10508,9 +10541,12 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
     var staged = try preparation.beginStaging();
     var staged_owned = true;
     errdefer if (staged_owned) staged.deinit();
+    // Reserve the return handle before the projection can be published.
+    const result = try alloc.create(StorageSnapshot);
+    errdefer alloc.destroy(result);
     const io = std.Options.debug_io;
     {
-        var db = try snapshot_receiver.prepare(alloc, io, state.native_primary.?, .{
+        const receipt: snapshot_receiver.Receipt = .{
             .group_id = request.group_id,
             .namespace = namespace,
             .applied_index = request.expected_applied_index,
@@ -10518,19 +10554,21 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
             .range_end = state.byte_range.end,
             .root_generation = request.lsm_root_generation,
             .replicated_leann = replicated_leann,
-        }, &preparation, &staged, managed, .none);
-        defer db.close();
-        if (origin) |approved| {
-            try persistNativeImportOrigin(alloc, io, &db, approved);
-            try projection.ordinary.installNativeImport(alloc, db.core.store, approved);
-        } else switch (projection) {
-            .ordinary => |input| try input.install(alloc, db.core.store),
-            .quepaxa_enrollment => |admitted| try admitted.install(alloc, db.core.store),
+        };
+        var db = switch (projection) {
+            .ordinary => try snapshot_receiver.prepare(alloc, io, state.native_primary.?, receipt, &preparation, &staged, managed, .none),
+            .streamed => |transfer| try snapshot_receiver.prepareStream(alloc, io, transfer.reader, receipt, &preparation, &staged, managed, .none),
+        };
+        var primary: NativePrimaryStage = .{ .db = &db, .staged = &staged };
+        defer primary.close();
+        if (origin) |approved| try persistNativeImportOrigin(alloc, io, &db, approved);
+        const seal: data_raft_apply.RaftApplyStore.PrimarySeal = .{ .context = &primary, .finish = NativePrimaryStage.seal };
+        switch (projection) {
+            .ordinary => |input| try input.installStaged(alloc, db.core.store, origin, seal),
+            .streamed => |transfer| try transfer.installStaged(alloc, db.core.store, seal),
         }
+        std.debug.assert(primary.closed);
     }
-    // Both authority and derived readiness have been verified before sealing.
-    try staged.seal();
-    const result = try alloc.create(StorageSnapshot);
     result.* = .{ .alloc = alloc, .preparation = preparation, .staged = staged };
     preparation_owned = false;
     staged_owned = false;

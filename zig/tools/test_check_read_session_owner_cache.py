@@ -24,6 +24,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 import check_read_session_owner_cache as cache
 
@@ -33,6 +34,70 @@ def summary():
         f"+- compile {kind} {name} debug native-native cached 1s"
         for kind, name in cache.ARTIFACTS.values()
     )
+
+
+class SessionCacheBuilds(unittest.TestCase):
+    def test_local_inference_defaults_to_the_existing_unstripped_configuration(self):
+        args = cache.parse_args(["--report", "sessions.json"])
+        self.assertTrue(args.local_inference)
+        self.assertEqual(args.profile, "sessions")
+        self.assertEqual(args.expected_tests, 6)
+        self.assertIn("-Dstrip=false", cache.build_command(args))
+
+    def test_no_local_inference_preserves_all_profiles_and_build_options(self):
+        for profile in cache.PROFILES:
+            for strip in (False, True):
+                with self.subTest(profile=profile, strip=strip):
+                    argv = [
+                        "--report",
+                        "sessions.json",
+                        "--profile",
+                        profile,
+                        "--zig",
+                        "custom-zig",
+                        "--expected-tests",
+                        "9",
+                        *(["--strip"] if strip else []),
+                    ]
+                    with patch.object(
+                        cache.subprocess, "check_output", return_value="fixture"
+                    ):
+                        default = cache.initial_report(cache.parse_args(argv))
+                        reduced = cache.initial_report(
+                            cache.parse_args([*argv, "--no-local-inference"])
+                        )
+                    self.assertIs(default["local_inference"], True)
+                    self.assertIs(reduced["local_inference"], False)
+                    self.assertEqual(reduced["profile"], profile)
+                    self.assertIs(reduced["strip"], strip)
+                    self.assertEqual(reduced["expected_linked_tests"], 9)
+                    command = default["command"]
+                    self.assertEqual(command[2:5], ["--zig", "custom-zig", "--"])
+                    self.assertEqual(
+                        command[5:10],
+                        [
+                            "build",
+                            "opaque-read-session-abi-integration-test",
+                            "runtime-unit-api_kernel",
+                            "runtime-unit-storage-adapter",
+                            "runtime-unit-storage-engine",
+                        ],
+                    )
+                    self.assertIn("-Doptimize=debug", command)
+                    self.assertIn("-j1", command)
+                    self.assertEqual(
+                        [arg for arg in command if arg.startswith("-Dstrip=")],
+                        [f"-Dstrip={str(strip).lower()}"],
+                    )
+                    self.assertFalse(
+                        any(arg.startswith("-Dlocal-inference=") for arg in command)
+                    )
+                    actual = reduced["command"]
+                    self.assertGreater(
+                        actual.index("-Dlocal-inference=false"), actual.index("--")
+                    )
+                    actual.remove("-Dlocal-inference=false")
+                    self.assertEqual(actual, command)
 
 
 class SessionCompilerAttribution(unittest.TestCase):

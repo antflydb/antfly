@@ -3672,7 +3672,9 @@ const Credential = struct {
         const id = @import("../execution/resource_routing.zig").encode(server.localSessionNodeId(), random);
         const principal = http.transactionPrincipal(identity_value) orelse return error.Unauthorized;
         const now_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
-        _ = @import("../session/connections.zig").mutate(store, .{ .create = .{
+        try request.check();
+        const context = requestContext(self, &request).platformDeadline() catch |err| return requestError(request, err);
+        @import("../session/connections.zig").createWire(store, .{
             .id = id,
             .principal = principal,
             .owner_node_id = server.localSessionNodeId(),
@@ -3682,7 +3684,7 @@ const Credential = struct {
             .namespace = request.namespace orelse "public",
             .baseline = request.setting_baseline orelse &.{},
             .principal_instance = try http.sqlPrincipalInstance(server, identity_value),
-        } }, principal, server.localSessionNodeId(), now_ms) catch |err| return admissionError(err);
+        }, now_ms, context) catch |err| return admissionError(err);
         self.native_connection = id;
         return id;
     }
@@ -4102,6 +4104,7 @@ test "managed write recovery requires read-specific retry evidence on the wire a
 
 const Job = struct {
     var receipt_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
+    var enrollment_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
     adapter: *Adapter,
     alloc: std.mem.Allocator,
     credential: *Credential,
@@ -4154,7 +4157,9 @@ const Job = struct {
         };
     }
 
-    fn runNotificationConnect(self: *Job) !void {
+    const EnrollmentPhase = enum { discovery, connection, command, notification, finish };
+
+    fn runNotificationConnect(self: *Job, phase: *EnrollmentPhase) !void {
         const server = self.adapter.server;
         var user: ?http.AuthenticatedIdentity = try self.credential.identity(server.alloc);
         defer user.?.deinit(server.alloc);
@@ -4176,18 +4181,24 @@ const Job = struct {
         var cut = try std.json.parseFromSlice(locks.Snapshot, self.alloc, bytes, .{});
         defer cut.deinit();
         if (!cut.value.notification_capable) return;
+        phase.* = .connection;
         const id = (try self.credential.ensureNativeConnection(server, user, self.request)) orelse return;
         const io = server.embedding_provider_runtime.io;
         var lease = try server.sql_connection_admission.acquire(server.alloc, io, .init(id, self.credential.sessionPrincipal()));
         defer lease.release(io);
         var command: @import("../session/command_execution.zig").Request = .{};
-        var finished = false;
-        defer if (!finished) command.finish() catch {};
+        phase.* = .command;
         if (!try command.start(server, context, user, &lease, .{ .native_backend_identity = self.request.backend_pid })) return error.SqlConnectionUnavailable;
-        var root: execution.Adapter = .{ .server = server, .identity = &user, .context = command.attach(context), .database = self.request.database orelse "default", .namespace = self.request.namespace orelse "public", .connection_id = id, .backend_pid = self.request.backend_pid };
-        if (try @import("../notifications/execution.zig").bindIdentity(&root, self.alloc) == null) return error.TableTopologyProtocolUpgradeRequired;
+        {
+            // start cleans up its own errors. Only a failed bind needs this
+            // cleanup; never repeat FINISH after losing its acknowledgement.
+            errdefer command.finish() catch {};
+            var root: execution.Adapter = .{ .server = server, .identity = &user, .context = command.attach(context), .database = self.request.database orelse "default", .namespace = self.request.namespace orelse "public", .connection_id = id, .backend_pid = self.request.backend_pid };
+            phase.* = .notification;
+            if (try @import("../notifications/execution.zig").bindWireIdentity(&root, self.alloc) == null) return error.TableTopologyProtocolUpgradeRequired;
+        }
+        phase.* = .finish;
         try command.finish();
-        finished = true;
     }
 
     fn runNotifications(self: *Job) !void {
@@ -4254,7 +4265,14 @@ const Job = struct {
         if (self.kind == .notification_connect) {
             // Discovery reads the catalog before ReadyForQuery. Classify a
             // refusal before Job.run captures the diagnostic for the wire.
-            self.runNotificationConnect() catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
+            var phase: EnrollmentPhase = .discovery;
+            self.runNotificationConnect(&phase) catch |err| {
+                const failure = @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
+                if (!@import("builtin").is_test and failure == error.SqlMutationOutcomeUnknown and
+                    enrollment_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                    std.log.warn("pgwire enrollment unresolved phase={s} class={s}", .{ @tagName(phase), @errorName(err) });
+                return failure;
+            };
             return;
         }
         if (self.kind == .notifications) return self.runNotifications();

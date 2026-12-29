@@ -1491,8 +1491,18 @@ verification.
 
 ### Durable Restore Jobs
 
-- Restore creation returns a durable `RestoreJob`; `job_id` is an opaque decimal
-  string so every SDK can round-trip it without numeric precision loss.
+- Restore creation returns a durable `RestoreJob`. Its `job_id` is an opaque
+  decimal string so every SDK can round-trip it without numeric precision loss.
+- `antfly restore --wait-timeout SECONDS` starts the observation budget
+  after admission. With `--job-id`, it starts before the first lookup.
+  Polls share one deadline, including HTTP time and pauses. A zero budget
+  issues no polls. A terminal admission response needs no poll. If a wait
+  times out after admission, retain the printed receipt and continue with
+  `antfly restore --job-id ID --wait`. A timeout does not cancel the job.
+  After a worker change, each observation must still match the admitted
+  job ID, backup ID, scope, table and idempotency key. For a protected
+  native restore the destination policy and signed manifest pins must also
+  match.
 - Restore status uses one authoritative job record for both authorization and
   the response. If the replicated job store is temporarily unavailable,
   status returns `503` with `Retry-After`. Continue observing the same job ID

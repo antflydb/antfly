@@ -1388,7 +1388,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const sql_command_producer_tests = b.addTest(.{
         .name = "sql-command-producer-tests",
         .root_module = api_http_runtime_test_mod,
-        .filters = &.{ "SQL command producer native", "SQL relation lifetime source outbox owns TEMP through discard generation failure and retired cleanup", "SQL execution lease borrowing", "HTTP connection", "HTTP sequence sessions", "SQL connection admission", "durable SQL session rejects duplicate savepoint ids", "durable SQL connection execution projection", "distributed txn session preserves numeric tokens" },
+        .filters = &.{ "pgwire notification", "SQL command producer native", "SQL relation lifetime source outbox owns TEMP through discard generation failure and retired cleanup", "SQL execution lease borrowing", "HTTP connection", "HTTP sequence sessions", "SQL connection admission", "durable SQL session rejects duplicate savepoint ids", "durable SQL connection execution projection", "distributed txn session preserves numeric tokens" },
         .max_rss = @as(usize, if (target.result.os.tag == .macos) 28 else 7) * 1024 * 1024 * 1024,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -4399,6 +4399,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "SQL native image attempts durably",
             "SQL native restore terminal delivery",
             "SQL native unpublished cancellation",
+            "controlled data replica",
             "controlled native replica publishes the encrypted primary",
             "admitted encrypted native replica applies and replays ordered Raft batches",
             "native Raft link authenticates the committed range plan",
@@ -8709,10 +8710,17 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, vector_fd_tests, "install-vector-block-fd-tests", "Install descriptor qualification for isolated low-RLIMIT children", "vector-block-fd-tests");
     const shard_test_mod = makeStorageModule(b, "pkg/antfly/src/shard_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
     antfly_imports.configureRuntimeContracts(shard_test_mod);
+    shard_test_mod.addImport("antfly-json", json_mod);
+    shard_test_mod.addImport("antfly_regex", regex_mod);
+    shard_test_mod.addImport("antfly_schema_openapi", options.antfly_imports.schema_openapi);
+    shard_test_mod.addImport("storage_engine_errors", antfly_imports.storage_boundary.engine_errors);
     shard_test_mod.addImport("bloom", bloom_mod);
     const shard_unit_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = shard_test_mod,
+        // The local test partition uses the entire embedded source catalog.
+        // Keep this storage target confined to the shard implementation.
+        .filters = &.{"storage.shard.test."},
     });
     const run_shard_unit_tests = b.addRunArtifact(shard_unit_tests);
 

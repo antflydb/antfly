@@ -1286,6 +1286,8 @@ def _managed_error_classes(offsets):
                 match = re.search(
                     rb"(?:pgwire statement failed internally err=|managed checkpoint "
                     rb"(?:acknowledgment|publication|preparation|activation|proof rollout|compaction) deferred err=|"
+                    rb"transaction session proposal outcome unavailable err=|"
+                    rb"pgwire enrollment unresolved phase=(?:discovery|connection|command|notification|finish) class=|"
                     rb"managed_read_failure "
                     rb"stage=(?:capture|confirm|native|owner|page|admission|endpoint) class=)[A-Za-z0-9_]+",
                     line,

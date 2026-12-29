@@ -9668,10 +9668,94 @@ class StorageKeyPolicy(unittest.TestCase):
                 )
             ),
             [
-                ("prepare", "inspectTransportedPrimary"),
-                ("prepare", "repairVerifiedPrimarySnapshotWithKeys"),
-                ("prepare", "change_journal_backend"),
+                ("prepareStream", "inspectTransportedPrimary"),
+                ("prepareStream", "repairVerifiedPrimarySnapshotWithKeys"),
+                ("prepareStream", "change_journal_backend"),
             ],
+        )
+
+    def test_native_receive_finishes_both_streams_before_rewrite_and_publication(self):
+        server = ROOT / "antfly/src"
+        owner = (server / "capi/server_owner.zig").read_text()
+        for name in (
+            "prepareQuePaxaEnrollmentSnapshot",
+            "prepareStorageSnapshotWithContext",
+        ):
+            admission = function_flow(owner, name)
+            self.assertIn(".openNativeTransfer(", admission)
+            self.assertNotIn(".openRetainedSnapshotForInstall(", admission)
+        install = function_flow(owner, "prepareNativeStorageSnapshotWithContext")
+        self.assertLess(
+            install.index("snapshot_receiver.prepareStream("),
+            install.index("transfer.installStaged("),
+        )
+        self.assertLess(
+            install.index("tryalloc.create(StorageSnapshot)"),
+            install.index("transfer.installStaged("),
+        )
+        self.assertIn(".finish=NativePrimaryStage.seal", install)
+        primary = owner.split("const NativePrimaryStage = struct", 1)[1]
+        seal = function_flow(primary, "seal")
+        self.assertLess(seal.index("self.close()"), seal.index("tryself.staged.seal()"))
+        store = (server / "data/storage/apply_store.zig").read_text()
+        transfer = store.split("pub const NativeTransfer = struct", 1)[1]
+        publish = function_flow(transfer, "installStaged")
+        self.assertLess(
+            publish.index("tryself.reader.verifiedProjection()"),
+            publish.index("self.owner.installSnapshotState("),
+        )
+        self.assertIn(".seal=seal", publish)
+        apply = function_flow(store, "installSnapshotState")
+        self.assertLess(apply.index("trystaged.seal()"), apply.rindex("tryseal.run()"))
+        self.assertLess(
+            apply.rindex("tryseal.run()"), apply.index("trystaged.publish()")
+        )
+        source = (server / "data/storage/managed_apply_snapshot.zig").read_text()
+        reader = source.split("pub const NativeInput = struct", 1)[1]
+        begin = function_flow(reader, "begin")
+        self.assertIn("codec.Opener.initScoped(", begin)
+        self.assertIn("admission.retained.requirePayload(", begin)
+        self.assertNotIn("authority.open(", begin)
+        self.assertNotIn("alloc(u8,wire.len)", begin)
+        finish = function_flow(reader, "finish")
+        for gate in (
+            "self.consumed!=self.size",
+            "self.expected_digest",
+            "tryself.source.finish()",
+        ):
+            self.assertLess(finish.index(gate), finish.index("self.phase=.verified"))
+        wire = (server / "raft/storage/native_snapshot.zig").read_text()
+        cursor = wire.split("fn Cursor(", 1)[1]
+        footer = function_flow(cursor, "finish")
+        self.assertLess(
+            footer.index("std.mem.eql(u8,&digest,&footer)"),
+            footer.index("tryself.input.finish(digest)"),
+        )
+        receiver = (server / "raft/storage/native_snapshot_receiver.zig").read_text()
+        materialize = function_flow(receiver, "materialize")
+        self.assertNotIn("rewriteCut(", receiver)
+        self.assertIn(".destination=managed.destination", materialize)
+        self.assertLess(
+            materialize.index("trywire.extractStream("),
+            materialize.index("tryadoptEnrollment("),
+        )
+        self.assertIn(".enrollment=managed.destination", materialize)
+        self.assertNotIn("extractForEnrollment(", wire)
+        checkpoint = function_flow(wire, "extractCheckpoint")
+        self.assertLess(
+            checkpoint.index("enrollment=tryenrollManifest("),
+            checkpoint.index("fs.createFilePortable("),
+        )
+        self.assertIn("trytarget.writeRun(", checkpoint)
+        self.assertLess(
+            checkpoint.index("enrollment=tryStreamingEnrollment.initManagedControl("),
+            checkpoint.index("fs.createFilePortable("),
+        )
+        self.assertIn("if(protection!=.direct)", checkpoint)
+        controls = function_flow(wire, "writeEnrolledControls")
+        self.assertLess(
+            controls.index("trytarget.finish()"),
+            controls.index("file.writeStreamingAll("),
         )
 
     def test_cold_replica_reads_share_key_checks_and_disable_creation(self):

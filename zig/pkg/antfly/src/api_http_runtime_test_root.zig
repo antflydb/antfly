@@ -22,6 +22,7 @@ test {
     _ = @import("storage/auth_directory.zig");
     _ = @import("system_catalog/sql_notifications.zig");
     _ = @import("api/sql/notifications/hub.zig");
+    _ = @import("api/sql/notifications/execution.zig");
     _ = @import("api/sql/notifications/maintenance.zig");
     _ = @import("api/relational_expression_contract.zig");
     _ = @import("api/row_policy_publication_coordinator.zig");

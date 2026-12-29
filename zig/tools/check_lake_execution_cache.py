@@ -77,18 +77,24 @@ def archive_receipt(root, name):
     }
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--timeout", type=int, default=1800)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--no-local-inference",
+        dest="local_inference",
+        action="store_false",
+        help="Build all cache phases with -Dlocal-inference=false.",
+    )
+    args = parser.parse_args(argv)
     if args.timeout < 1:
         parser.error("timeout must be positive")
-    report_path = args.report.resolve()
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    parent = ZIG / ".zig-cache/lake-execution-overlays"
-    parent.mkdir(parents=True, exist_ok=True)
-    command = [
+    return args
+
+
+def build_command(args):
+    return [
         sys.executable,
         "tools/run_bounded_zig_build.py",
         "--",
@@ -99,6 +105,7 @@ def main():
         "-Dshared-image-operations=true",
         "-Doptimize=debug",
         "-Dstrip=true",
+        *([] if args.local_inference else ["-Dlocal-inference=false"]),
         "-Dcpu=baseline",
         "-Dmetal=false",
         "-Dcuda=false",
@@ -107,17 +114,30 @@ def main():
         "all",
         "-j1",
     ]
-    report = {
+
+
+def initial_report(args):
+    return {
         "format_version": 1,
+        "local_inference": args.local_inference,
         "base_git_revision": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ZIG.parent, text=True
         ).strip(),
         "script_sha256": file_hash(Path(__file__)),
         "passed": False,
         "scope": "production API/serverless Debug codegen, archive bytes and migrated symbol ownership; no release size/speed claim",
-        "command": command,
+        "command": build_command(args),
         "phases": [],
     }
+
+
+def main():
+    args = parse_args()
+    report_path = args.report.resolve()
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    parent = ZIG / ".zig-cache/lake-execution-overlays"
+    parent.mkdir(parents=True, exist_ok=True)
+    report = initial_report(args)
     with tempfile.TemporaryDirectory(dir=parent) as directory:
         # Build constructors resolve schema/manifest inputs relative to ../.
         # Preserve that repository context without copying immutable assets.
@@ -200,7 +220,7 @@ def main():
                 )
             log = report_path.with_name(report_path.stem + "-" + phase + ".log")
             row["log"] = str(log)
-            row.update(run_phase(root, command, log, args.timeout))
+            row.update(run_phase(root, report["command"], log, args.timeout))
             output = log.read_text(errors="replace")
             if row["returncode"] != 0 or row["interruption"]:
                 row["errors"].append("build failed; inspect retained log")

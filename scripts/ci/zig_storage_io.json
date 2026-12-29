@@ -642,6 +642,7 @@
     ["checkpointSize", "openFile"],
     ["writeCheckpoint", "openFile"],
     ["persistInstalledOriginForRecipient", "createFilePortable", "writer", "openFile"],
+    ["writeEnrolledControls", "createFilePortable", "writeStreamingAll"],
     ["extractCheckpoint", "createFilePortable", "writer"],
     ["keyring", "writeFile"]
   ],
