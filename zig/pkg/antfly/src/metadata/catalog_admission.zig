@@ -24,7 +24,6 @@ const kernel = @import("../api/kernel_bridge.zig");
 const authority = @import("authority.zig");
 const common = @import("antfly_local_sources").common_http_http_common;
 
-const time = @import("antfly_platform").time;
 const auth = @import("../api/internal_service_auth.zig");
 
 pub const ServiceAuth = struct {
@@ -61,7 +60,9 @@ pub const ServiceAuth = struct {
                 return try ctx.status(404).text("routing snapshot unavailable");
             return try ctx.status(403).text("authenticated service required");
         };
-        const now: i64 = @intCast(@divFloor(time.realtimeNs(), std.time.ns_per_s));
+        // Use the listener's wall clock, just as the signing executor uses
+        // its transport clock. The simulated listener never uses host time.
+        const now: i64 = @intCast(@divFloor(std.Io.Clock.real.now(ctx.io).nanoseconds, std.time.ns_per_s));
         auth.verifyToken(ctx.allocator, bytes, self.primary, now) catch {
             const secondary = self.verification_secret orelse return try ctx.status(403).text("authenticated service required");
             var config = self.primary;
