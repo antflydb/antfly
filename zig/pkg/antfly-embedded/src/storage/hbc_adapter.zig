@@ -3940,14 +3940,20 @@ const ExperimentalPostingReadState = struct {
             try self.inheritDeltaScans(previous, dims, metric);
             if (self.staging_build) |worker| worker.reader_prefix_segments = lower - 1;
         }
-        var segment_bytes: u64 = 0;
-        for (self.retained_segments) |segment| segment_bytes +|= segment.len();
-        self.compact_obsolete_scans = shouldCompactObsoletePostingScans(segment_bytes, self.obsolete_delta_scan_bytes);
+        self.compact_obsolete_scans = shouldCompactObsoletePostingScans(self.retainedSegmentBytes(), self.obsolete_delta_scan_bytes);
         self.delta_metadata_ranges = ranges;
         self.delta_metadata_membership = filters;
         filters = null;
         if (self.delta_metadata_membership) |m| std.debug.print("passage_delta_metadata_filter layers={d} bytes={d}\n", .{ self.segments.len - 1, m.bytes() });
         self.leaf_scan_shadows_ready = true;
+    }
+
+    // Read lengths from the retained owners. A protected segment need
+    // never be opened as a contiguous plaintext image to count its bytes.
+    fn retainedSegmentBytes(self: *const ExperimentalPostingReadState) u64 {
+        var total: u64 = 0;
+        for (self.retained_segments) |segment| total +|= segment.len();
+        return total;
     }
 
     /// Newest segment that can shadow this kind, plus one. A recursive patch
@@ -15383,9 +15389,7 @@ pub const HBCIndex = struct {
         if (!self.row_checkpoint_schedule.idleForRewrite(root.row_observed_ns, nowNs())) return false;
         const excess = root.row_space.excess(root.row_manifests.count(), self.config.dims);
         if (excess == 0) return false;
-        var total: u64 = 0;
-        for (root.retained_segments) |segment| total +|= segment.bytes().len;
-        return RowSpace.warrantsRewrite(excess +| root.obsolete_delta_scan_bytes, total);
+        return RowSpace.warrantsRewrite(excess +| root.obsolete_delta_scan_bytes, root.retainedSegmentBytes());
     }
 
     /// Called by the resident posting worker with the backup pin and index
@@ -19081,8 +19085,7 @@ pub const HBCIndex = struct {
         if (build) |worker| worker.reader_debt_ns = elapsedSince(admission_end);
         if (resource_manager) |manager| {
             if (manager.dense_idle_row_gc and segments.len > 1 and state.row_space.stored > 0) {
-                var total: u64 = 0;
-                for (state.retained_segments) |segment| total +|= segment.bytes().len;
+                const total = state.retainedSegmentBytes();
                 std.log.info("dense row space segments={} bytes={} stored={} live={} shadowed_base={} obsolete_scans={} estimated_excess={}", .{
                     segments.len,                    total,                                                                                                        state.row_space.stored, state.row_space.live, state.row_space.shadowed_base,
                     state.obsolete_delta_scan_bytes, state.row_space.excess(state.row_manifests.count(), metadata_config.dims) +| state.obsolete_delta_scan_bytes,
@@ -26165,9 +26168,7 @@ pub const HBCIndex = struct {
 
         pub fn retainedFileBytes(self: *const @This()) u64 {
             var total = self.generation.wal_committed_bytes.load(.acquire);
-            if (experimentalPostingRootState(self.generation)) |root| {
-                for (root.retained_segments) |segment| total +|= segment.bytes().len;
-            }
+            if (experimentalPostingRootState(self.generation)) |root| total +|= root.retainedSegmentBytes();
             return total;
         }
 

@@ -160479,18 +160479,32 @@ test "published text query pins hybrid ranking and hydration during replacement"
 }
 
 test "published text query pins standalone vector Lite across writes" {
-    try checkStandaloneVector(true, false);
+    try checkStandaloneVector(true, false, null);
 }
 
 test "published text query pins standalone vector LSM across writes" {
-    try checkStandaloneVector(false, false);
+    try checkStandaloneVector(false, false, null);
 }
 
 test "statement repair replaces an idle dense generation under a one-head file budget" {
-    try checkStandaloneVector(false, true);
+    try checkStandaloneVector(false, true, null);
 }
 
-fn checkStandaloneVector(comptime lite: bool, comptime single_head: bool) !void {
+test "statement repair accounts encrypted dense generations across reader replacement" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(key_path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    try checkStandaloneVector(false, false, &ring);
+}
+
+fn checkStandaloneVector(comptime lite: bool, comptime single_head: bool, ring: ?*@import("../../common/secret_keyring.zig").Keyring) !void {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init(if (lite) "dense-statement.aflite" else "dense-statement");
     defer tmp.cleanup();
@@ -160506,6 +160520,11 @@ fn checkStandaloneVector(comptime lite: bool, comptime single_head: bool) !void 
     defer if (lite) handle.deinit();
     var opts = OpenOptions{ .resource_manager = &resources, .ttl_cleanup = .{ .enabled = false } };
     if (lite) try handle.configureDbOpenOptions(&opts) else opts.table_storage = .{ .dense_embeddings = .vector_store };
+    if (ring) |keyring| {
+        var primary = db_config.primary_lsm_options_default;
+        primary.directory_key = .{ .io = std.testing.io, .provider = keyring.provider(), .owner = "dense-statement", .index_format = .graph };
+        opts.primary_backend = .{ .lsm = primary };
+    }
     var db = try DB.open(a, path, opts);
     defer db.close();
     try db.setSchemaJson(a,
@@ -160565,7 +160584,7 @@ fn checkStandaloneVector(comptime lite: bool, comptime single_head: bool) !void 
     };
     try db.batch(.{ .writes = &.{.{ .key = "old", .value = "{\"n\":2,\"page\":\"old\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .full_index });
     try scoped.check(&db, scoped.request(), "old", 1, 1);
-    if (single_head) {
+    if (single_head or ring != null) {
         const dense = db.core.index_manager.denseIndex("vec").?;
         var request = scoped.request();
         request.read_mode = .published;
@@ -160576,7 +160595,14 @@ fn checkStandaloneVector(comptime lite: bool, comptime single_head: bool) !void 
                 .{ .key = "old", .value = "{\"n\":77,\"page\":\"changed\",\"_embeddings\":{\"vec\":[1,0]}}" },
                 .{ .key = "new", .value = "{\"n\":7,\"page\":\"new\",\"_embeddings\":{\"vec\":[0,1]}}" },
             }, .sync_level = .full_index });
-            try scoped.check(&db, request, "old", 1, 2);
+            if (single_head) {
+                try scoped.check(&db, request, "old", 1, 2);
+            } else {
+                // This read must publish the replacement while encrypted
+                // blocks and posting pages from the old cut remain pinned.
+                try scoped.check(&db, request, "new", 2, 2);
+                try std.testing.expect(resources.dense_retained_files.stats().used_bytes > 0);
+            }
             try std.testing.expectEqual(1, held.text.revision);
         }
         // Use an ordinary read. An explicit minimum would discard the

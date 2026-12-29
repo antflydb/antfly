@@ -2827,7 +2827,7 @@ pub const IndexManager = struct {
             }
             fn openedBytes(opened: *const vector_block_store_mod.Opened) u64 {
                 var total = opened.store.wal_committed_bytes;
-                for (opened.blocks) |block| total +|= block.bytes().len;
+                for (opened.blocks) |block| total +|= block.len();
                 return total;
             }
         };

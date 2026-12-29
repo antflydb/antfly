@@ -416,6 +416,7 @@ for required in \
     "lsm remaining wins writer cursors pin base and promoted overlay roots" \
     "statement repair negative algebraic exclusions preserve source scope on key-list and pinned vector paths" \
     "docstore read and statement forks each retain one private session with the pinned payload policy" \
+    "statement repair accounts encrypted dense generations across reader replacement" \
     "statement repair replaces an idle dense generation under a one-head file budget" \
     "statement repair rechecks privacy before delivering exact and materialized histograms" \
     "statement repair rebuilds algebraic facts and ordinals at the pinned cut before replay" \
