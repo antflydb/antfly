@@ -394,9 +394,11 @@ const State = struct {
             const join = entry.node.operation.join;
             if (join.correlation or join.membership != null or join.condition == null) continue;
             if (join.kind == .full or join.kind == .cross) continue;
-            // A nested join may relay equality only through inner inputs.
-            // Keep the existing one-way outer join optimization leaf-local.
-            if (join.kind != .inner and (join.left.operation != .scan or join.right.operation != .scan)) continue;
+            // The preserved key may come through inner joins. joinColumn
+            // checks every step of that lineage. Narrow only a nullable
+            // leaf, never a subtree with its own preservation rules.
+            if ((join.kind == .left and join.right.operation != .scan) or
+                (join.kind == .right and join.left.operation != .scan)) continue;
             if (join.left_keys.len != join.right_keys.len) return error.InvalidSqlBackendResponse;
             for (join.left_keys, join.right_keys) |left_key, right_key| {
                 try checkpoint(self);
@@ -1181,6 +1183,59 @@ test "SQL relation access narrows managed joins through the same native column o
     }
 }
 
+test "SQL relation access narrows a nullable managed leaf from a preserved mixed join" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const compiler = @import("compiler.zig");
+    const describe = @import("describe.zig");
+    const source =
+        \\SELECT s.item, l.notes, r.visits FROM scores s JOIN records l ON s.item=l._id
+        \\LEFT JOIN records r ON l._id=r._id AND l.notes=r.notes
+    ;
+    var prepared = try compiler.compile(a, source ++ " WHERE s.item=$1", .{});
+    defer prepared.deinit();
+    for ([_]?[]const u8{ "first", null, "last" }) |key| {
+        const bound = try describe.bind(owned, backend, &prepared, &.{.string});
+        const invocation = bound.parameter_invocation.?;
+        const scans = block: {
+            const value: std.json.Value = if (key) |text| .{ .string = text } else .null;
+            try invocation.prepareJson(a, &.{value}, .{});
+            defer invocation.deinitFrame();
+            break :block try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+        };
+        try std.testing.expectEqual(3, scans.len);
+        try std.testing.expect(scans[0].request.primary_key == null);
+        for (scans[1..], 1..) |scan, index| {
+            const original = bound.relation.?.scans[index];
+            try std.testing.expect(original.request.primary_key == null);
+            try std.testing.expectEqualDeep(key, scan.request.primary_key);
+            try std.testing.expectEqualDeep(original.request.fields, scan.request.fields);
+            try std.testing.expectEqual(0, scan.request.conditions.len);
+            for (scan.request.fields) |field| {
+                if (std.mem.eql(u8, field, "notes")) break;
+            } else return error.MissingManagedJoinInput;
+            try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
+        }
+    }
+
+    var interval = try compiler.compile(a, source ++ " WHERE s.item>'a' AND s.item<='g'", .{});
+    defer interval.deinit();
+    const bound = try describe.bind(owned, backend, &interval, &.{});
+    const scans = try prepareScans(owned, a, backend, &bound, &.{});
+    for (scans[1..]) |scan| {
+        const range = scan.request.managed_primary_bounds;
+        const lower = range.lower orelse return error.MissingManagedLowerBound;
+        const upper = range.upper orelse return error.MissingManagedUpperBound;
+        try std.testing.expectEqualStrings("a", lower.key);
+        try std.testing.expectEqualStrings("g", upper.key);
+        try std.testing.expect(!lower.inclusive and upper.inclusive);
+    }
+}
+
 test "SQL relation access narrows managed joins across public mapping columns only" {
     var fixture: u8 = 0;
     const backend = managedJoinBackend(&fixture);
@@ -1433,6 +1488,9 @@ test "SQL relation access bounds managed join chains with explicit public operan
         .{ .sql = "SELECT l.notes FROM scores s JOIN records l ON s.item=l._id JOIN records r ON lower(l._id)=r._id WHERE s.item='K'", .left = "K", .right = null },
         .{ .sql = "SELECT l.notes FROM scores s JOIN records l ON s.item=l._id JOIN records r ON l._id=r._id OR r.visits=5 WHERE s.item='k'", .left = "k", .right = null },
         .{ .sql = "SELECT l.notes FROM scores s JOIN records l ON s.item=l._id LEFT JOIN records r ON l._id=r._id AND r._id='k'", .left = null, .right = "k" },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records l ON s.item=l._id LEFT JOIN records r ON l.private_tag=r._id WHERE s.item='k'", .left = "k", .right = null },
+        .{ .sql = "SELECT r.notes FROM scores s LEFT JOIN records l ON s.item=l._id LEFT JOIN records r ON l._id=r._id WHERE s.item='k'", .left = "k", .right = null },
+        .{ .sql = "SELECT l.notes FROM scores s JOIN records l ON s.item=l._id RIGHT JOIN records r ON l._id=r._id WHERE r._id='k'", .left = null, .right = "k" },
         .{ .sql = "SELECT l.notes FROM scores s JOIN records l ON s.item=l._id JOIN records r ON l._id=r._id WHERE s.item=lower('K')", .left = null, .right = null },
     }) |case| {
         errdefer std.debug.print("failed managed join chain {s}\n", .{case.sql});

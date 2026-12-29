@@ -9390,6 +9390,19 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def optional_mixed_chain(key):
+            # Only the public native key narrows the two protected scans.
+            # The hidden label predicate may leave a preserved row unmatched.
+            return reads.execute(
+                "SELECT n.score, r.notes, l.visits FROM range_native n "
+                "JOIN range_records r ON n.id = r._id "
+                "LEFT JOIN range_labels l ON r._id = l._id AND l.notes = %s "
+                "WHERE n.id = %s",
+                (label_marker, key),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def shared_native_key(key):
             # Both managed IDs equal the same public column. Restricting the
             # label scan to one key still requires its hidden notes grant.
@@ -9497,6 +9510,8 @@ def test_clustered_managed_relational_range_reads(
 
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_chain(split_key)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            optional_mixed_chain(split_key)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             shared_native_key(split_key)
         assert mixed_rows() == expected_mixed
@@ -10990,6 +11005,9 @@ def test_clustered_managed_relational_range_reads(
         assert mixed_chain(rows[0][0]) == [(9, rows[0][2], label_marker)]
         assert mixed_chain(split_key) == []
         assert mixed_chain(rows[-1][0]) == [(11, rows[-1][2], rows[0][2])]
+        assert optional_mixed_chain(rows[0][0]) == [(9, rows[0][2], 13)]
+        assert optional_mixed_chain(split_key) == []
+        assert optional_mixed_chain(rows[-1][0]) == [(11, rows[-1][2], None)]
         assert shared_native_key(rows[0][0]) == [(9, rows[0][2])]
         assert shared_native_key(split_key) == []
         assert shared_native_key(rows[-1][0]) == [(11, rows[-1][2])]
@@ -11023,6 +11041,8 @@ def test_clustered_managed_relational_range_reads(
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 mixed_chain(rows[-1][0])
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                optional_mixed_chain(rows[-1][0])
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 shared_native_key(rows[-1][0])
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 public_links()
@@ -11031,6 +11051,7 @@ def test_clustered_managed_relational_range_reads(
             change_grant(3, grant=True)
         check_computed_keys()
         assert mixed_chain(rows[0][0]) == [(9, rows[0][2], label_marker)]
+        assert optional_mixed_chain(rows[-1][0]) == [(11, rows[-1][2], None)]
         assert shared_native_key(rows[0][0]) == [(9, rows[0][2])]
         assert label_pairs() == expected_pairs
         check_distinct()
@@ -11081,6 +11102,8 @@ def test_clustered_managed_relational_range_reads(
         for key in (rows[0][0], split_key):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 mixed_chain(key)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                optional_mixed_chain(key)
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 shared_native_key(key)
         for window in protected_windows:
