@@ -4500,6 +4500,7 @@ pub const NativeGenerationPipeline = struct {
                 // round and plain-step times; a draft length of 0 runs
                 // pipelined planned greedy steps until the next probe.
                 var deferred_k: ?usize = null;
+                var seeded_once = false;
                 var planned_policy: ?speculative_round.Adaptive = if (planned_mtp != null and speculation_policy == .auto)
                     speculative_round.Adaptive.init(@min(mtp_policy_max_k, planned_speculation.maxDrafts(self.gpt_config)))
                 else
@@ -4524,8 +4525,13 @@ pub const NativeGenerationPipeline = struct {
                         policy.choose(remaining)
                     else
                         0;
-                    const seeding = planned_policy != null and chosen_k > 0 and planned_mtp.?.pending == null and planned_mtp.?.activation == null;
-                    if (seeding) deferred_k = chosen_k;
+                    // The request's first round seeds too: plain steps begin
+                    // from a round's committed rows, not from the prefill's.
+                    const seeding = planned_policy != null and (chosen_k > 0 or !seeded_once) and planned_mtp.?.pending == null and planned_mtp.?.activation == null;
+                    if (seeding) {
+                        seeded_once = true;
+                        if (chosen_k > 0) deferred_k = chosen_k;
+                    }
                     const step_k = if (planned_policy != null)
                         (if (seeding) 0 else chosen_k)
                     else if (use_gemma4_mtp)
