@@ -13,6 +13,28 @@ remaining checks. See the [qualification record](../docs/plans/encryption-follow
 for the revision, build and environment behind each result. Local runs cover
 specific fixtures. Hosted recovery and deployed TLS require separate evidence.
 
+### Local encryption builds
+
+From the worktree’s `zig/` directory, use a single build job for these
+checks. The server and embedded library can use remote providers or
+caller-supplied vectors. Neither needs a local model for these fixtures.
+
+```sh
+python3 tools/run_bounded_zig_build.py -- build antfly libantfly \
+  -Doptimize=Debug -Dlocal-inference=false -Dstrip=true -j1
+```
+
+For throughput and memory measurements, use `-Doptimize=ReleaseFast`
+with the same flags. Record the exact binary hashes with the results.
+
+For a Debug ownership check, add `runtime-archives`,
+`-Dshared-image-operations=true` and `-Dshared-lake-execution=true`
+to the build above. Run
+`python3 tools/check_owner_archive_symbols.py --no-local-inference --report zig-out/owner-symbols.json`
+against its installed archives. The check requires all eight shared
+archives and rejects stale inference archives from an earlier build.
+The default CI audit still requires both inference archives.
+
 ### Who can read maintenance jobs
 
 Repair and artifact reprocessing reports can include document keys, failure
@@ -725,7 +747,7 @@ Managed file installation acknowledgments always carry an ML-DSA-87
 signature. Admission, observation and recovery bind it to the enrolled
 physical root verifier. Required hybrid receipts use `Family.require` or bind a mandatory
 signature directly. The evidence borrows the key and signature until
-verification. Run `zig build antfly-metadata-proof-policy-test -Dstrip=true`
+verification. Run `zig build antfly-metadata-proof-policy-test -Dlocal-inference=false -Dstrip=true -j1`
 from `zig/` to check the policy and historical receipt cases.
 
 Each adapter still verifies the classical receipt and constructs the
@@ -1718,7 +1740,7 @@ filesystem, workload mix and memory budget.
 
 To reproduce, set `PYTHONPATH=py/packages/embedded/src` and point
 `ANTFLY_LIBRARY` to the library built with
-`zig build capi -Doptimize=ReleaseFast -Dstrip=true -Dcpu=baseline -Dmetal=false -Dcuda=false`
+`zig build capi -Doptimize=ReleaseFast -Dlocal-inference=false -Dstrip=true -j1 -Dcpu=baseline -Dmetal=false -Dcuda=false`
 from `zig/`. Run the following from the repository root with a new
 fixture path on an encrypted test volume. The fixture retains test keys.
 
@@ -1827,7 +1849,7 @@ reservations before publication. The [budget regression](pkg/antfly-embedded/src
 holds merge capacity on the live handle, checks that a competing reservation
 on the unpublished generation fails, verifies that the target stays empty
 and retries after releasing the capacity. Run it from `zig/` with
-`zig build lite-native-test -Dtest-filter="lite portable restore" -Dstrip=true -j1`.
+`zig build lite-native-test -Dtest-filter="lite portable restore" -Dlocal-inference=false -Dstrip=true -j1`.
 
 ### Post-merge qualification on macOS arm64
 
@@ -1896,7 +1918,7 @@ for activation, index construction and compaction. These figures establish
 neither a fixed memory ceiling nor a throughput improvement.
 
 The candidate also passed 45 released-plaintext upgrade and encrypted
-file tests. Run `zig build native-catalog-payload-test -Dstrip=true -j1`
+file tests. Run `zig build native-catalog-payload-test -Dlocal-inference=false -Dstrip=true -j1`
 from `zig/` for the focused transaction, allocation failure and snapshot
 checks.
 
@@ -4893,7 +4915,7 @@ use HAProxy with the `ssl_fc_curve` log field and OpenSSL with
 `ANTFLY_HAPROXY` and `ANTFLY_PQ_OPENSSL`. From the repository root run
 
 ```sh
-(cd zig && zig build install-managed-raft-recovery-tests -j1 -Dstrip=true)
+(cd zig && zig build install-managed-raft-recovery-tests -j1 -Dlocal-inference=false -Dstrip=true)
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus managed-snapshot-tls
 ```
@@ -11683,7 +11705,7 @@ codec comparison against the scalar loop measured CBC medians of
 2.11 ms and 2.48 ms, down from 2.46 ms and 2.95 ms. Each trial decrypted
 and checked 64 values of 256 KiB. Nine alternating pairs followed warmup.
 These measurements exclude Pgwire and storage. Run the current codec
-with `zig build antfly-sql-raw-aes-bench -Doptimize=ReleaseFast -Dstrip=true`.
+with `zig build antfly-sql-raw-aes-bench -Doptimize=ReleaseFast -Dlocal-inference=false -Dstrip=true -j1`.
 The benchmark prints median nanoseconds for each mode and key width.
 
 Stripped Debug CLI `50092dc24119` passed the PostgreSQL 18.7 Pgwire
@@ -16749,7 +16771,7 @@ To repeat the comparison from `zig/`, run
 
 ```sh
 ANTFLY_BENCH_PROTECTED_POSTING_PAGES=1 zig build lsm-backend-test \
-  -j1 -Doptimize=ReleaseFast -Dstrip=true -Dmetal=false -Dcuda=false \
+  -j1 -Doptimize=ReleaseFast -Dlocal-inference=false -Dstrip=true -Dmetal=false -Dcuda=false \
   --cache-dir ../.zig-cache --summary all \
   -Dtest-filter='enrolled HBC posting metadata reuses'
 ```
@@ -17055,7 +17077,7 @@ The standalone Raft library suite passed all 431 tests.
 The harness supplies replica placement and keyrings and explicitly controls
 joint exit to observe both phases before automatic reconciliation. These
 tests use loopback HTTP and do not exercise deployed TLS. The recovery suite runs
-with `zig build antfly-managed-raft-recovery-test` from `zig/`. Automatic
+with `zig build antfly-managed-raft-recovery-test -Dlocal-inference=false -Dstrip=true -j1` from `zig/`. Automatic
 donor selection, adding a new voting ID, and apply-store provisioning for
 that pinned bootstrap workflow still need qualification. The separate
 six-process test qualifies operator proof activation and cold recovery for
@@ -17320,7 +17342,7 @@ WAL append increased from 41.2 ms to 83.8 ms per trial. This comparison
 measures one local writer on the native filesystem.
 
 From `zig/`, build with
-`zig build lsm-write-bench -Doptimize=ReleaseFast -Dstrip=true`.
+`zig build lsm-write-bench -Doptimize=ReleaseFast -Dlocal-inference=false -Dstrip=true -j1`.
 Run the following command with and without `--wal-protected` and compare
 the `overwrite_hotset` result. The `native_direct` mode uses the production
 filesystem append and sync operations.
@@ -17839,7 +17861,7 @@ with the following command.
 [Benchmark](pkg/antfly/src/storage_contention_benchmark.zig)
 
 ```sh
-zig build lite-native-test -Doptimize=ReleaseFast -Dstrip=true \
+zig build lite-native-test -Doptimize=ReleaseFast -Dlocal-inference=false -Dstrip=true -j1 \
   '-Dtest-filter=storage contention benchmark protected sorted runs'
 ```
 
@@ -18195,7 +18217,7 @@ change.
 ```sh
 cd zig
 zig build production-cluster-graph-inflight-authorization-vopr-test \
-  production-cluster-global-query-authorization-vopr-test -j1 -Dstrip=true
+  production-cluster-global-query-authorization-vopr-test -j1 -Dlocal-inference=false -Dstrip=true
 ```
 
 Native primary restore drills must use fresh directory envelopes. The
@@ -19407,7 +19429,7 @@ image built for the nodes. For Linux arm64 workers on Docker Desktop use
 
 ```sh
 (cd zig && zig build antfly -j1 --prefix-exe-dir bin/linux-arm64 \
-  -Dtarget=aarch64-linux-gnu -Doptimize=Debug -Dstrip=true -Dcpu=baseline \
+  -Dtarget=aarch64-linux-gnu -Doptimize=Debug -Dlocal-inference=false -Dstrip=true -Dcpu=baseline \
   -Dmetal=false -Dcuda=false)
 binary_sha256=$(shasum -a 256 zig/zig-out/bin/linux-arm64/antfly | cut -d ' ' -f1)
 image=antfly-recovery:local

@@ -42,6 +42,7 @@ ARCHIVES = (
     "antfly-storage-engine",
     "antfly-storage-kernel",
 )
+INFERENCE_ARCHIVES = frozenset(("antfly-inference-core", "antfly-runtime-inference"))
 MEDIA = "antfly-runtime-enrichment_compute"
 LAKE = "antfly-runtime-serverless"
 CHUNKER = frozenset(
@@ -166,23 +167,43 @@ def audit(inventories, expected):
     return errors
 
 
+def archive_paths(directory, *, local_inference=True):
+    """Validate the selected build profile before collecting any symbols."""
+    paths = {}
+    for owner in ARCHIVES:
+        path = directory / ("lib" + owner + ".a")
+        if not local_inference and owner in INFERENCE_ARCHIVES:
+            if path.exists() or path.is_symlink():
+                raise RuntimeError("unexpected local inference archive: " + str(path))
+            continue
+        if not path.is_file():
+            raise RuntimeError("missing required installed archive: " + str(path))
+        paths[owner] = path
+    return paths
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive-dir", type=Path, default=ZIG / "zig-out/lib")
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument(
+        "--no-local-inference",
+        dest="local_inference",
+        action="store_false",
+        help="Require the -Dlocal-inference=false archive set and reject stale inference archives.",
+    )
     args = parser.parse_args()
     report = {
         "format_version": 1,
         "scope": "defined Debug archive symbols; no installed binary size claim",
+        "local_inference": args.local_inference,
         "passed": False,
         "archives": {},
         "errors": [],
     }
     try:
-        for owner in ARCHIVES:
-            path = args.archive_dir / ("lib" + owner + ".a")
-            if not path.is_file():
-                raise RuntimeError("missing required installed archive: " + str(path))
+        paths = archive_paths(args.archive_dir, local_inference=args.local_inference)
+        for owner, path in paths.items():
             output = subprocess.run(
                 ["nm", "-a", str(path)],
                 text=True,
@@ -206,6 +227,7 @@ def main():
         json.dumps(
             {
                 "passed": report["passed"],
+                "local_inference": args.local_inference,
                 "archives": len(report["archives"]),
                 "errors": report["errors"],
             }

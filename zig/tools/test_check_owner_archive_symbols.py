@@ -16,11 +16,42 @@
 
 """Negative regression tests for ownership evidence."""
 
+from pathlib import Path
+import tempfile
 import unittest
 import check_owner_archive_symbols as guard
 
 
 class OwnerSymbols(unittest.TestCase):
+    def test_inference_profile_is_explicit_and_rejects_mixed_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = {owner: root / f"lib{owner}.a" for owner in guard.ARCHIVES}
+            for path in paths.values():
+                path.touch()
+            self.assertEqual(guard.archive_paths(root), paths)
+            inference = {"antfly-inference-core", "antfly-runtime-inference"}
+            for owner in inference:
+                paths[owner].unlink()
+            with self.assertRaisesRegex(RuntimeError, "missing required"):
+                guard.archive_paths(root)
+            expected = {name: p for name, p in paths.items() if name not in inference}
+            self.assertEqual(guard.archive_paths(root, local_inference=False), expected)
+            for owner in inference:
+                with self.subTest(stale=owner):
+                    paths[owner].touch()
+                    with self.assertRaisesRegex(
+                        RuntimeError, "unexpected local inference"
+                    ):
+                        guard.archive_paths(root, local_inference=False)
+                    paths[owner].unlink()
+            for owner, path in expected.items():
+                with self.subTest(missing=owner):
+                    path.unlink()
+                    with self.assertRaisesRegex(RuntimeError, "missing required"):
+                        guard.archive_paths(root, local_inference=False)
+                    path.touch()
+
     def test_local_macho_definitions_still_count_without_debug_info(self):
         inventory = guard.classify(
             guard.definitions(
