@@ -59,7 +59,9 @@ cleanup() {
 trap cleanup EXIT
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 endpoint="127.0.0.1:${port}"
-env -i PATH="${PATH}" MINIO_ROOT_USER="${access_key}" MINIO_ROOT_PASSWORD="${secret_key}" MINIO_BROWSER=off MINIO_UPDATE=off \
+# MinIO also initializes its client config. A numeric container user may
+# have no passwd entry, and both configs belong to the disposable fixture.
+env -i PATH="${PATH}" HOME="${fixture_dir}" MINIO_ROOT_USER="${access_key}" MINIO_ROOT_PASSWORD="${secret_key}" MINIO_BROWSER=off MINIO_UPDATE=off \
   "${minio}" --config-dir "${fixture_dir}/config" server --address "${endpoint}" "${fixture_dir}/data" > "${report_dir}/minio.log" 2>&1 &
 minio_pid=$!
 ready=false
@@ -71,11 +73,16 @@ done
 if [[ "${ready}" != true ]]; then echo "MinIO readiness failed; inspect ${report_dir}/minio.log" >&2; exit 1; fi
 # The fixture uses versioned object I/O, including delete markers on catalog
 # HEAD. These are throwaway local credentials, never production configuration.
-curl --fail --silent --show-error --aws-sigv4 'aws:amz:us-east-1:s3' --user "${access_key}:${secret_key}" \
-  --request PUT "http://${endpoint}/${bucket}" > /dev/null
-curl --fail --silent --show-error --aws-sigv4 'aws:amz:us-east-1:s3' --user "${access_key}:${secret_key}" \
-  --request PUT --data '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>' \
-  "http://${endpoint}/${bucket}?versioning" > /dev/null
+# Older curl releases need the explicit S3 content digest and empty query value.
+put_fixture() {
+  local query="$1" payload="$2" digest
+  digest="$(printf %s "${payload}" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+  curl --fail --silent --show-error --aws-sigv4 'aws:amz:us-east-1:s3' --user "${access_key}:${secret_key}" \
+    --header "x-amz-content-sha256: ${digest}" --request PUT --data "${payload}" \
+    "http://${endpoint}/${bucket}${query}" > /dev/null
+}
+put_fixture '' ''
+put_fixture '?versioning=' '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>'
 export ANTFLY_LAKE_S3_INTEGRATION=1 OBJECTSTORE_S3_TEST_BUCKET="${bucket}"
 export AWS_ENDPOINT_URL="http://${endpoint}" AWS_ACCESS_KEY_ID="${access_key}" AWS_SECRET_ACCESS_KEY="${secret_key}" AWS_REGION=us-east-1
 export ZIG_LOCAL_CACHE_DIR="${repo_root}/zig/.zig-cache" ZIG_GLOBAL_CACHE_DIR="${repo_root}/zig/.zig-cache/global"

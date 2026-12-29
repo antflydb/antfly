@@ -112,6 +112,7 @@ class ZigValidationScopeTests(unittest.TestCase):
         self.assertIn("opaque-read-session-test", archives)
         self.assertIn("tools/check_owner_archive_symbols.py --report", workflow)
         self.assertIn("run: scripts/test-lake-s3-integration.sh", workflow)
+        self.assertIn('env -i PATH="${PATH}" HOME="${fixture_dir}"', fixture)
         replay = shlex.split(
             fixture.split("tools/run_bounded_zig_build.py -- build", 1)[1]
             .split("2>&1", 1)[0]
