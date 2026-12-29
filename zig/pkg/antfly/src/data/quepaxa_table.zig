@@ -377,8 +377,18 @@ const RemoteWorkProbe = struct {
     mutex: std.Io.Mutex = .init,
     sample: ?WorkProbe = null,
     last_control_ns: ?i128 = null,
+    blocked_control_ns: ?i128 = null,
     // A scheduling hint only. The worker still needs a fresh quorum proof.
     local_owner: std.atomic.Value(bool) = .init(false),
+
+    // A split or merge can fence ordinary artifact controls even while
+    // this replica holds the assignment. Let the topology worker progress
+    // before rediscovering the same durable work. A hint may be dropped.
+    fn topologyBlocked(self: *RemoteWorkProbe, io: std.Io, now_ns: i128) void {
+        if (!self.mutex.tryLock()) return;
+        defer self.mutex.unlock(io);
+        self.blocked_control_ns = now_ns;
+    }
 
     // Called from a native storage callback. A remote holder or an in-flight
     // probe can only defer scheduling. Never wait for a peer, consult the
@@ -386,6 +396,10 @@ const RemoteWorkProbe = struct {
     fn deferControl(self: *RemoteWorkProbe, io: std.Io, now_ns: i128) bool {
         if (!self.mutex.tryLock()) return true;
         defer self.mutex.unlock(io);
+        if (self.blocked_control_ns) |last| {
+            if (now_ns -| last < WorkProbe.interval_ns) return true;
+            self.blocked_control_ns = null;
+        }
         if (self.local_owner.load(.acquire)) return false;
         if (self.sample) |last| {
             if (now_ns -| last.checked_ns < WorkProbe.interval_ns) return true;
@@ -789,7 +803,13 @@ pub const TableHost = struct {
         if (receipt) |out| out.* = .{ .term = 0, .index = 0 };
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
         defer self.release(entry);
-        try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, receipt, null, null);
+        entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, receipt, null, null) catch |err| {
+            // Apply backpressure only to scheduling from the local ledger.
+            // Preserve the exact error and observed position for the caller.
+            if (err == error.TopologyChanged and ownedControlNamespace(req) != null and req.dag_source_fence == null)
+                entry.work.remote_probe.topologyBlocked(self.io, std.Io.Clock.now(.awake, self.io).nanoseconds);
+            return err;
+        };
     }
 
     pub fn batchIndexOwner(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, mount_generation: u64, root_generation: u64) !void {
@@ -4369,6 +4389,11 @@ test "QuePaxa slot admission distinguishes remote probes from eligible artifact 
     probe.local_owner.store(true, .release);
     try std.testing.expect(!probe.deferControl(io, WorkProbe.interval_ns));
     try std.testing.expect(!probe.deferControl(io, WorkProbe.interval_ns));
+    probe.topologyBlocked(io, WorkProbe.interval_ns);
+    try std.testing.expect(probe.deferControl(io, WorkProbe.interval_ns));
+    try std.testing.expect(probe.deferControl(io, 2 * WorkProbe.interval_ns - 1));
+    try std.testing.expect(!probe.deferControl(io, 2 * WorkProbe.interval_ns));
+    try std.testing.expect(!probe.deferControl(io, 2 * WorkProbe.interval_ns));
     probe = .{};
     const owner: WorkToken = .{
         .group = 17,
