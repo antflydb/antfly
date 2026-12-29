@@ -127,6 +127,7 @@ def load(item):
         "node-2-learner-" + "cd" * 32 + ".snapshot",
         "node-1-quepaxa-epoch-8/" + SNAPSHOT_NAME,
         "node-2/wal/directory.key",
+        "archive",
         "current/quepaxa-voter-snapshot.partial",
         "current/quepaxa-wal-" + "aa" * 16 + "/" + SNAPSHOT_NAME,
         "current/quepaxa-wal-" + "bb" * 16 + "/wal/directory.key",
@@ -175,11 +176,23 @@ def test_restart_pins_quepaxa_group_transfers(compacted, tmp_path, name, compact
     (voter / "quepaxa-wal-operator-file").touch()
     (voter / "quepaxa-voter-snapshot.partial.progress").write_bytes(bytes(120))
     assert current_generations(pins)
-    extra = (
-        voter / name.removeprefix("current/")
-        if name.startswith("current/")
-        else group / name
-    )
+    if name == "archive":
+        # Publication of the first archive and reclamation two epochs
+        # later can both leave packages outside the group directory.
+        _, catalog, _, _, epoch, _ = item["owner"].split("/")
+        history = base / "quepaxa-history-archives" / catalog
+        if compacted_wal:
+            extra = (
+                history
+                / f".reclaimed-42-{int(epoch) - 2}"
+                / "quepaxa-handoff-archive.v1"
+            )
+        else:
+            extra = history / ".pending-42-1" / "quepaxa-handoff-archive.v1.partial"
+    elif name.startswith("current/"):
+        extra = voter / name.removeprefix("current/")
+    else:
+        extra = group / name
     extra.parent.mkdir(parents=True, exist_ok=True)
     extra.write_bytes(b"transfer")
     assert not current_generations(pins)

@@ -3653,6 +3653,18 @@ def test_raft_restart_replays_surviving_quorum(fault):
         "package",
         "package_added",
         "partial",
+        "pending_previous",
+        "pending_live",
+        "sealed_live",
+        "sealed_unlisted",
+        "older_key",
+        "older_partial",
+        "older_unlisted",
+        "reclaimed_previous",
+        "archive_root_alias",
+        "archive_catalog_alias",
+        "archive_alias",
+        "archive_wal_alias",
         "report_changed",
         "wrong_manifest",
         "missing_receipt",
@@ -3666,12 +3678,12 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
     from recovery.quepaxa import Shard
 
     catalog = "ce" * 32
-    shard = Shard(42, 2, 2)
-    prior = Shard(42, 2, 1)
-    live = tmp_path / shard.wal_path(42, 1, 2) / "directory.key"
-    retired = (tmp_path / prior.wal_path(42, 1, 1)).parent
+    shard = Shard(42, 2, 3 if fault.startswith("older_") else 2)
+    prior = Shard(42, 2, shard.epoch - 1)
+    live = tmp_path / shard.wal_path(42, 1, shard.epoch) / "directory.key"
+    retired = (tmp_path / prior.wal_path(42, 1, prior.epoch)).parent
     disk = tmp_path / "other" if fault == "other_disk" else tmp_path
-    archive = disk / "quepaxa-history-archives" / catalog / "42-1"
+    archive = disk / "quepaxa-history-archives" / catalog / f"42-{prior.epoch}"
     manifest = archive / "archive.v1.json"
     sealed = archive / "wal/directory.key"
     retired.mkdir(parents=True)
@@ -3703,7 +3715,7 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
             compacted=False,
             ready=dict(
                 group=42,
-                predecessor_epoch=1,
+                predecessor_epoch=prior.epoch,
                 plan_digest=[17] * 32,
                 cut=dict(index=33, hash=[37] * 32),
             ),
@@ -3718,8 +3730,15 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
         "wrong_envelope",
         "wrong_report",
     }
+    siblings = {
+        "pending_previous": ".pending-42-1",
+        "pending_live": ".pending-42-2",
+        "sealed_live": "42-2",
+        "sealed_unlisted": "42-3",
+        "reclaimed_previous": ".reclaimed-42-1",
+    }
     pins = {}
-    if fault in invalid | {"package", "report_changed"}:
+    if fault in invalid | {"package", "report_changed"} or fault in siblings:
         history["quepaxa_history"].update(snapshot_index=32, transfer_scope="ab" * 16)
         receipt = dict(
             ref="history",
@@ -3738,6 +3757,24 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
             report_sha256="ef" * 32 if fault == "wrong_report" else digest,
         )
     rows = [active] if fault == "missing" else [active, history]
+    earlier = archive.with_name("42-1")
+    if fault in ("older_key", "older_partial"):
+        old_key = earlier / "wal/directory.key"
+        old_pin = history["quepaxa_history"]
+        rows.append(
+            dict(
+                history,
+                ref="older",
+                path=str(old_key),
+                sha256=write(old_key, b"older"),
+                owner=Shard(42, 2, 1).history_owner(1, catalog),
+                quepaxa_history=dict(
+                    old_pin,
+                    ready=dict(old_pin["ready"], predecessor_epoch=1),
+                    manifest_sha256=write(earlier / "archive.v1.json", b"older cut"),
+                ),
+            )
+        )
     scope = dict(
         **pins,
         id="local",
@@ -3778,6 +3815,31 @@ def test_reclaimed_epoch_requires_sealed_local_history(tmp_path, fault):
             package.write_bytes(b"changed")
         elif fault == "partial":
             package.with_name(package.name + ".partial").touch()
+        elif fault == "older_key":
+            write(earlier / "wal/directory.key", b"changed older envelope")
+        elif fault in ("older_unlisted", "older_partial"):
+            write(earlier / (package.name + ".partial"), b"independent transfer")
+        elif fault in siblings:
+            # The completed predecessor's envelope and transfer stay intact.
+            write(archive.with_name("43-1") / package.name, b"other group")
+            assert current_generations(observed)
+            check()
+            extra = archive.with_name(siblings[fault]) / package.name
+            if fault == "pending_live":
+                extra = extra.with_name(extra.name + ".partial")
+            write(extra, b"independent transfer")
+        elif fault.endswith("_alias"):
+            # A symlink to the moved directory preserves the leaf inode,
+            # envelope and manifest but changes the physical inventory.
+            original = {
+                "archive_root_alias": archive.parent.parent,
+                "archive_catalog_alias": archive.parent,
+                "archive_alias": archive,
+                "archive_wal_alias": sealed.parent,
+            }[fault]
+            moved = tmp_path / "moved-history"
+            original.rename(moved)
+            original.symlink_to(moved, target_is_directory=True)
         elif fault == "report_changed":
             report.write_bytes(b"changed")
         elif fault == "key":
