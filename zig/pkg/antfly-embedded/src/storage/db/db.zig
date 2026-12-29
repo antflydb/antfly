@@ -62062,34 +62062,52 @@ pub const DB = struct {
         return result;
     }
 
-    fn artifactMemberParentVisibility(self: *DB, alloc: Allocator, req: types.SearchRequest, parent: []const u8) !enum { missing, hidden, visible } {
-        const key = try encodeStoreLookupKeyAlloc(self, alloc, parent);
-        defer alloc.free(key);
-        const raw = (try self.core.getStoreValue(alloc, key)) orelse return .missing;
-        defer alloc.free(raw);
-        const hits = blk: {
-            const stored = try self.core.index_manager.materializeStoredValueAlloc(alloc, key, raw);
-            errdefer alloc.free(stored);
-            const id = try alloc.dupe(u8, parent);
-            errdefer alloc.free(id);
-            const source_hits = try alloc.alloc(types.SearchHit, 1);
-            source_hits[0] = .{ .id = id, .stored_data = stored };
-            break :blk source_hits;
+    const ParentVisibility = enum { missing, hidden, visible };
+
+    /// Keep input order and borrow the caller's IDs. Only the physical row
+    /// and its TTL sidecar are needed unless a residual predicate survives.
+    fn filterHierarchyParents(self: *DB, alloc: Allocator, req: types.SearchRequest, parents: []const []const u8, authorized: *std.ArrayList([]const u8)) !ParentVisibility {
+        try checkHierarchyNavigationCancelled(req);
+        const temp = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+        var buffer: [768]u8 align(@alignOf(std.c.max_align_t)) = undefined;
+        var stack: std.heap.BufferFirstAllocator = .init(&buffer, temp);
+        var arena = std.heap.ArenaAllocator.init(stack.allocator());
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const filtered = db_query_result_shape.hasStoredSearchPatternFilters(&req);
+        var schema = self.core.acquireSchemaView();
+        defer if (schema) |*view| view.release();
+        var txn = if (filtered) try self.core.store.beginReadTxn() else try self.core.store.beginAtomicBatchRead();
+        defer txn.abort();
+        const keep = try scratch.alloc(bool, parents.len);
+        if (!try probeSourceRows(self, scratch, &txn, schema, parents, keep)) return .missing;
+        if (filtered and std.mem.indexOfScalar(bool, keep, true) != null) {
+            var resolver = SourceResolver{ .db = self, .read = .{ .txn = &txn, .schema = schema, .primary_filter = true } };
+            defer resolver.deinit();
+            const hits = try scratch.alloc(types.SearchHit, parents.len);
+            for (hits, parents) |*hit, id| hit.* = .{ .id = @constCast(id) };
+            try db_query_result_shape.filterStoredSearchPatternMask(temp, req, hits, keep, .{
+                .ctx = &resolver,
+                .load_stored = SourceResolver.one,
+                .load_many_stored = SourceResolver.many,
+                .resolve_doc_set_doc_ids = SourceResolver.reverse,
+                .resolve_doc_ids_to_doc_set = SourceResolver.forward,
+            });
+        }
+        try checkHierarchyNavigationCancelled(req);
+        const n = std.mem.count(bool, keep, &.{true});
+        if (n == 0) return .hidden;
+        try authorized.ensureUnusedCapacity(alloc, n);
+        for (parents, keep) |id, live| if (live) {
+            authorized.appendAssumeCapacity(id);
         };
-        var visible = try db_query_result_shape.filterVisibleSearchResult(alloc, .{ .alloc = alloc, .hits = hits, .total_hits = 1 }, .{
-            .ctx = self,
-            .func = isVisibleSearchHitCallback,
-            .filter_many = filterVisibleSearchHitsManyCallback,
-        });
-        defer visible.deinit();
-        visible = try db_query_result_shape.applyStoredSearchPatternFilters(alloc, req, visible, .{
-            .ctx = self,
-            .load_stored = loadStoredForHitCallback,
-            .load_many_stored = loadStoredSearchDocumentManyCallback,
-            .resolve_doc_set_doc_ids = resolveDocSetDocIdsCallback,
-            .resolve_doc_ids_to_doc_set = resolveDocIdsToDocSetCallback,
-        });
-        return if (visible.hits.len == 1) .visible else .hidden;
+        return .visible;
+    }
+
+    fn artifactMemberParentVisibility(self: *DB, alloc: Allocator, req: types.SearchRequest, parent: []const u8) !ParentVisibility {
+        var one: [1][]const u8 = undefined;
+        var authorized: std.ArrayList([]const u8) = .initBuffer(&one);
+        return self.filterHierarchyParents(alloc, req, &.{parent}, &authorized);
     }
 
     pub fn navigateHierarchyChildren(
@@ -62107,10 +62125,8 @@ pub const DB = struct {
             const parents = if (navigation.parent_ids.len != 0) navigation.parent_ids else &single;
             var authorized: std.ArrayList([]const u8) = .empty;
             defer authorized.deinit(alloc);
-            for (parents) |parent| if (try self.artifactMemberParentVisibility(alloc, req, parent) == .visible) {
-                try authorized.append(alloc, parent);
-            };
-            if (authorized.items.len == 0) return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
+            if (try self.filterHierarchyParents(alloc, req, parents, &authorized) != .visible)
+                return .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
             var member = req;
             member.hierarchy_children.?.parent_id = "";
             member.hierarchy_children.?.parent_ids = authorized.items;
@@ -67934,7 +67950,7 @@ pub const DB = struct {
             .db = self,
             .admission = &admission,
         };
-        var raw = try db_query_graph.executeSearchGraph(alloc, req, graph_query, base_hits, .{
+        const raw = try db_query_graph.executeSearchGraph(alloc, req, graph_query, base_hits, .{
             .ctx = self,
             .graph_ctx = if (predicate_aware) &execution else null,
             .predicate_aware = predicate_aware,
@@ -67948,9 +67964,17 @@ pub const DB = struct {
             .lookup_doc_ordinal = lookupLiveDocOrdinalNoLockCallback,
             .filter_keys = filterGraphKeysCallback,
         });
-        errdefer raw.deinit();
-        try self.annotateSearchHitOrdinalsNoLock(alloc, req, raw.hits);
-        return try filterExpiredSearchResult(self, alloc, raw);
+        return self.finishGraphSearch(alloc, req, raw);
+    }
+
+    fn finishGraphSearch(self: *DB, alloc: Allocator, req: types.SearchRequest, raw: types.SearchResult) !types.SearchResult {
+        self.annotateSearchHitOrdinalsNoLock(alloc, req, raw.hits) catch |err| {
+            var owned = raw;
+            owned.deinit();
+            return err;
+        };
+        // The filter consumes the result on both success and failure.
+        return filterExpiredSearchResult(self, alloc, raw);
     }
 
     fn executeGraphQueries(
@@ -73465,10 +73489,7 @@ fn ttlDurationNs(self: *DB) u64 {
 }
 
 fn isExpiredDocumentKey(self: *DB, alloc: Allocator, key: []const u8) !bool {
-    return isExpiredSource(self, alloc, key, ttlDurationNs(self));
-}
-
-fn isExpiredSource(self: *DB, alloc: Allocator, key: []const u8, duration_ns: u64) !bool {
+    const duration_ns = ttlDurationNs(self);
     if (duration_ns == 0) return false;
     const ts = (try ttl_mod.readSourceTimestamp(self.core.store, alloc, key)) orelse return false;
     return ttl_mod.isExpired(ts, duration_ns, currentTimeNs());
@@ -73793,7 +73814,7 @@ fn filterPresentSearchHitsMany(
 }
 
 fn filterSearchHitVisibility(
-    comptime check: enum { presence, expiration, both },
+    check: enum { presence, expiration, both, legacy_vector },
     self: *DB,
     alloc: Allocator,
     hits: []const types.SearchHit,
@@ -73854,7 +73875,7 @@ fn filterSearchHitVisibility(
         }
     }
     if (expiry) |*active| {
-        try applySearchHitExpiry(self, transient, hits, keep, control, active, .{
+        try applySearchHitExpiry(self, transient, hits, keep, check == .legacy_vector, control, active, .{
             .txn = &pinned.?.txn,
             .schema = schema,
             .primary_filter = true,
@@ -73865,6 +73886,80 @@ fn filterSearchHitVisibility(
 
 const CountIdentity = @import("query/member_identity.zig");
 
+/// Check primary rows and timestamps in a single atomic sorted batch.
+/// The caller needs to distinguish absent parents on a different shard
+/// from rows that are present here but outside the visibility window.
+fn probeSourceRows(db: *DB, scratch: Allocator, txn: *docstore_mod.DocStore.Txn, schema: ?schema_registry_mod.SchemaView, ids: []const []const u8, keep: []bool) !bool {
+    const Probe = PresenceBatch.ProbeKey;
+    const expiry = SearchExpiry.init(schema);
+    const n = if (expiry != null) ids.len * 2 else ids.len;
+    const pending = try scratch.alloc(Probe, n);
+    for (ids, 0..) |id, i| {
+        pending[i] = .{ .key = try encodeStoreLookupKeyWithPinnedSchemaAlloc(db, scratch, id, schema), .hit_index = i };
+        if (expiry != null) pending[ids.len + i] = .{ .key = try internal_keys.ttlKeyAlloc(scratch, id), .hit_index = ids.len + i };
+    }
+    std.mem.sort(Probe, pending, {}, Probe.lessThan);
+    const keys = try scratch.alloc([]const u8, n);
+    const values = try scratch.alloc(?[]const u8, n);
+    for (pending, keys) |probe, *key| key.* = probe.key;
+    try txn.getManySortedPhysical(keys, values);
+    if (builtin.is_test) if (test_presence_probe_hook) |hook| hook(.finished);
+    var found = false;
+    for (pending, values) |probe, raw| {
+        if (probe.hit_index >= ids.len) continue;
+        keep[probe.hit_index] = raw != null;
+        found = found or raw != null;
+    }
+    if (expiry) |ttl| {
+        for (pending, values) |probe, raw| {
+            if (probe.hit_index < ids.len) continue;
+            const timestamp = ttl_mod.sourceTimestamp(raw orelse continue) orelse continue;
+            if (ttl_mod.isExpired(timestamp, ttl.duration_ns, ttl.now_ns)) keep[probe.hit_index - ids.len] = false;
+        }
+    }
+    return found;
+}
+
+const SourceResolver = struct {
+    db: *DB,
+    read: PinnedSearchRead,
+    child: ?docstore_mod.DocStore.Txn = null,
+
+    fn deinit(self: *SourceResolver) void {
+        if (self.child) |*child| child.abort();
+    }
+
+    fn many(ctx: ?*anyopaque, a: Allocator, ids: []const []const u8) ![]?[]u8 {
+        const self: *SourceResolver = @ptrCast(@alignCast(ctx.?));
+        return loadStoredSearchDocumentsManyAt(self.db, a, ids, null, self.read);
+    }
+
+    fn one(ctx: ?*anyopaque, a: Allocator, id: []const u8) !?[]u8 {
+        const rows = try many(ctx, a, &.{id});
+        defer a.free(rows);
+        return rows[0];
+    }
+
+    fn fork(ctx: ?*anyopaque) !*docstore_mod.DocStore.Txn {
+        const self: *SourceResolver = @ptrCast(@alignCast(ctx.?));
+        if (self.child == null) self.child = try self.read.txn.forkRead();
+        return &self.child.?;
+    }
+
+    fn forward(ctx: ?*anyopaque, a: Allocator, ids: []const []const u8, generation: ?u64) !doc_set.ResolvedDocSet {
+        return doc_identity.resolvedDocSetForIdsAtGenerationTxn(a, try fork(ctx), ids, generation);
+    }
+
+    fn reverse(ctx: ?*anyopaque, a: Allocator, set: *const doc_set.ResolvedDocSet, generation: ?u64) !?[]const []const u8 {
+        const self: *SourceResolver = @ptrCast(@alignCast(ctx.?));
+        // Projections can cover many batches. Bound borrowed payloads
+        // to this batch while preserving the original visibility cut.
+        var batch = try self.read.txn.forkRead();
+        defer batch.abort();
+        return docIdsForOrdinalsAtGenerationTxnAlloc(a, &batch, set.ordinals, generation);
+    }
+};
+
 /// Select source rows only after proving physical membership. The sorted
 /// read and predicate program are shared by siblings without constructing
 /// public hits. Logical-value limits still charge each eligible posting.
@@ -73872,30 +73967,6 @@ const CountParents = struct {
     const Gate = db_query_result_shape.CountSourceFilter;
     const Work = @import("../../search/value_query.zig").Work;
     const Member = struct { doc: u32, key: CountIdentity.NativeKey };
-
-    const Resolver = struct {
-        txn: *docstore_mod.DocStore.Txn,
-        child: ?docstore_mod.DocStore.Txn = null,
-
-        fn fork(ctx: ?*anyopaque) !*docstore_mod.DocStore.Txn {
-            const self: *Resolver = @ptrCast(@alignCast(ctx.?));
-            if (self.child == null) self.child = try self.txn.forkRead();
-            return &self.child.?;
-        }
-
-        fn forward(ctx: ?*anyopaque, a: Allocator, ids: []const []const u8, generation: ?u64) !doc_set.ResolvedDocSet {
-            return doc_identity.resolvedDocSetForIdsAtGenerationTxn(a, try fork(ctx), ids, generation);
-        }
-
-        fn reverse(ctx: ?*anyopaque, a: Allocator, set: *const doc_set.ResolvedDocSet, generation: ?u64) !?[]const []const u8 {
-            const self: *Resolver = @ptrCast(@alignCast(ctx.?));
-            // Projections can cover many batches. Bound borrowed payloads
-            // to this batch while preserving the original visibility cut.
-            var batch = try self.txn.forkRead();
-            defer batch.abort();
-            return docIdsForOrdinalsAtGenerationTxnAlloc(a, &batch, set.ordinals, generation);
-        }
-    };
 
     gate: ?Gate,
     expiry: ?SearchExpiry,
@@ -73940,12 +74011,12 @@ const CountParents = struct {
             try control.check();
         }
         if (self.gate) |*gate| {
-            var resolver = Resolver{ .txn = read.txn };
-            defer if (resolver.child) |*child| child.abort();
+            var resolver = SourceResolver{ .db = db, .read = read };
+            defer resolver.deinit();
             try gate.apply(scratch, rows, keep, req.identity_read_generation, .{
                 .ctx = &resolver,
-                .resolve_doc_ids_to_doc_set = Resolver.forward,
-                .resolve_doc_set_doc_ids = Resolver.reverse,
+                .resolve_doc_ids_to_doc_set = SourceResolver.forward,
+                .resolve_doc_set_doc_ids = SourceResolver.reverse,
             }, control);
         }
 
@@ -74100,7 +74171,7 @@ fn filterVisibleSearchHitsMany(self: *DB, alloc: Allocator, hits: []const types.
     return filterSearchHitVisibility(.expiration, self, alloc, hits, null, stop);
 }
 
-fn applySearchHitExpiry(db: *DB, alloc: Allocator, hits: []const types.SearchHit, keep: []bool, control: PresenceControl, expiry: *SearchExpiry, read: PinnedSearchRead) !void {
+fn applySearchHitExpiry(db: *DB, alloc: Allocator, hits: []const types.SearchHit, keep: []bool, legacy_vector: bool, control: PresenceControl, expiry: *SearchExpiry, read: PinnedSearchRead) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var start: usize = 0;
@@ -74122,7 +74193,7 @@ fn applySearchHitExpiry(db: *DB, alloc: Allocator, hits: []const types.SearchHit
                 id.* = ref.document_id;
             } else if (try artifact_ids.memberDocumentIdAlloc(scratch, hit.id)) |parent| {
                 id.* = parent;
-            } else if (hit.native_text_doc_id == null) {
+            } else if (legacy_vector and hit.native_text_doc_id == null) {
                 if (hit.stored_data) |stored| {
                     id.* = try storedSearchParentOrId(alloc, scratch, stored, hit.id);
                 } else {
@@ -74228,7 +74299,10 @@ fn filterVectorSearchCandidatesManyCallback(
             }
         }
     }
-    return filterSearchHitVisibility(.both, presence.db, alloc, hits, presence.embedding_presence_name, null);
+    // Only legacy chunk-backed vector hits may encode their source in a
+    // payload. Primary, graph and fused hits cannot delegate their TTL to
+    // a user field, even when no native text document ID is present.
+    return filterSearchHitVisibility(if (presence.ordinary) .both else .legacy_vector, presence.db, alloc, hits, presence.embedding_presence_name, null);
 }
 
 fn filterVisibleSearchHitsManyCallback(
@@ -74696,29 +74770,25 @@ fn isNonvisibleStoredSearchKeyCallback(
     key: []const u8,
 ) anyerror!bool {
     const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-    const store_key = try encodeStoreLookupKeyAlloc(self, alloc, key);
-    defer alloc.free(store_key);
-    {
-        if (internal_keys.isDocumentUnitArtifactRecordKey(store_key)) {
-            var read = try self.core.store.beginReadTxn();
-            defer read.abort();
-            var units: @import("artifact_extraction_generation.zig").PublishedUnits = .{};
-            defer units.deinit();
-            try units.select(alloc, &read, store_key, true);
-            var cursor = try read.openPhysicalKeyCursorAdapter();
-            defer cursor.close();
-            if (!try units.present(store_key, &cursor)) return true;
-        } else {
-            var txn = try self.core.store.beginProbeTxn();
-            defer txn.abort();
-            _ = (try @import("artifact_chunk_generation.zig").readMember(alloc, &txn, store_key)) orelse return true;
-        }
+    const temp = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    if (internal_keys.isInternalUserKey(key)) {
+        // The generation, directory and source timestamp all belong to the
+        // same snapshot. Reuse the member path for raw artifact keys.
+        const visible = try filterStoredSearchCandidatesMany(self, temp, &.{.{ .id = @constCast(key) }}, null);
+        defer temp.free(visible);
+        return !visible[0];
     }
-    const duration = ttlDurationNs(self);
-    if (duration == 0) return false;
-    const parent = try artifact_ids.memberDocumentIdAlloc(alloc, store_key);
-    defer if (parent) |id| alloc.free(id);
-    return isExpiredSource(self, alloc, parent orelse key, duration);
+    var buffer: [768]u8 align(@alignOf(std.c.max_align_t)) = undefined;
+    var stack: std.heap.BufferFirstAllocator = .init(&buffer, temp);
+    var arena = std.heap.ArenaAllocator.init(stack.allocator());
+    defer arena.deinit();
+    var schema = self.core.acquireSchemaView();
+    defer if (schema) |*view| view.release();
+    var txn = try self.core.store.beginAtomicBatchRead();
+    defer txn.abort();
+    var live: [1]bool = undefined;
+    _ = try probeSourceRows(self, arena.allocator(), &txn, schema, &.{key}, &live);
+    return !live[0];
 }
 
 fn patternNodeFilterEvaluator(ctx: ?*anyopaque, node: graph_node_identity.Ref, filter: graph_pattern_mod.NodeFilter) anyerror!bool {
@@ -104143,22 +104213,7 @@ test "db grouped artifact text filters use parent ordinals across indexes" {
     }
 }
 
-test "db member-mode chunk hits filter through the parent row on the full-text arm" {
-    const alloc = std.testing.allocator;
-
-    var path_tmp = try TestDirectory.init("db");
-    defer path_tmp.cleanup();
-    const path = path_tmp.path().ptr;
-    defer cleanupTempDir(path);
-
-    var db = try DB.open(alloc, std.mem.span(path), .{
-        .enrichment = .{
-            .owner_id = "worker-a",
-            .enable_without_producers = true,
-        },
-    });
-    defer db.close();
-
+fn seedParentFilterChunks(db: *DB) !void {
     const ephemeral_chunker =
         "{\"provider\":\"antfly\",\"store_chunks\":false,\"text\":{\"target_tokens\":32,\"overlap_tokens\":0}}";
     try db.addEnrichment(.{
@@ -104184,6 +104239,69 @@ test "db member-mode chunk hits filter through the parent row on the full-text a
         .sync_level = .enrichments,
     });
     try db.runUntilIdle();
+}
+
+test "db source visibility applies residual filters to grouped text before paging" {
+    const alloc = std.testing.allocator;
+
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+
+    var db = try DB.open(alloc, std.mem.span(path), .{
+        .enrichment = .{
+            .owner_id = "worker-a",
+            .enable_without_producers = true,
+        },
+    });
+    defer db.close();
+
+    try seedParentFilterChunks(&db);
+
+    const filters = [_][]const u8{
+        "{\"value\":{\"kind\":\"equals\",\"field\":\"category\",\"text\":\"keep\"}}",
+        "{\"term\":{\"category\":\"keep\"}}",
+    };
+    for (filters) |predicate| {
+        for ([_]bool{ false, true }) |exclude| {
+            for ([_]types.ReturnMode{ .parent, .parent_with_chunks }) |mode| {
+                var result = try db.search(alloc, .{
+                    .index_name = "selected_text",
+                    .full_text = .{ .match = .{ .field = "body", .text = "alpha" } },
+                    .limit = 1,
+                    .return_mode = mode,
+                    .include_stored = false,
+                    .filter_query_json = if (exclude) "" else predicate,
+                    .exclusion_query_json = if (exclude) predicate else "",
+                    .value_search_execution = .{ .allow_scan = true, .max_documents = 100 },
+                });
+                defer result.deinit();
+                try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+                try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+                try std.testing.expectEqualStrings(if (exclude) "doc:drop" else "doc:keep", result.hits[0].id);
+            }
+        }
+    }
+}
+
+test "db member-mode chunk hits filter through the parent row on the full-text arm" {
+    const alloc = std.testing.allocator;
+
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+
+    var db = try DB.open(alloc, std.mem.span(path), .{
+        .enrichment = .{
+            .owner_id = "worker-a",
+            .enable_without_producers = true,
+        },
+    });
+    defer db.close();
+
+    try seedParentFilterChunks(&db);
 
     var unfiltered = try db.search(alloc, .{
         .index_name = "selected_text",
@@ -118289,6 +118407,154 @@ test "db text totals require presence probes to release each window without chan
     }
 }
 
+test "db source visibility releases graph hits once on ordinal or expiry failure" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("graph-filter-ownership");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.setSchema(.{ .version = 1, .default_type = "_default", .ttl_duration_ns = 60 * std.time.ns_per_s });
+    for ([_]bool{ false, true }) |annotated| {
+        const hits = try a.alloc(types.SearchHit, 1);
+        hits[0] = .{ .id = try a.dupe(u8, "node"), .doc_ordinal = if (annotated) 1 else null };
+        var failure = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, db.finishGraphSearch(failure.allocator(), .{}, .{ .alloc = a, .hits = hits, .total_hits = 1 }));
+    }
+}
+
+test "db source visibility uses the requested hierarchy parent for single and batched children" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("parent-visibility");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    const duration = 60 * std.time.ns_per_s;
+    try db.setSchema(.{ .version = 1, .default_type = "_default", .ttl_duration_ns = duration });
+    try db.addEnrichment(.{ .name = "parts", .kind = .chunk, .field = "body", .chunk_size = 64 });
+    const old = "old";
+    const current = "current";
+    for ([_][]const u8{ old, current }, [_][]const u8{
+        "{\"parent_doc_key\":\"current\",\"title\":\"old\"}",
+        "{\"_parent_doc_key\":\"old\",\"title\":\"current\"}",
+    }) |key, value| {
+        const row = try internal_keys.documentKeyAlloc(a, key);
+        defer a.free(row);
+        const member = try internal_keys.chunkArtifactKeyAlloc(a, key, "parts", 0);
+        defer a.free(member);
+        try db.core.store.putBatch(&.{ .{ .key = row, .value = value }, .{ .key = member, .value = "words" } }, &.{});
+        try ttl_mod.writeTimestamp(db.core.store, key, if (std.mem.eql(u8, key, old)) currentTimeNs() - 2 * duration else currentTimeNs());
+    }
+    var request: types.SearchRequest = .{
+        .hierarchy_children = .{ .parent_id = old, .artifact_name = "parts" },
+        .order_by = &.{ .{ .field = "_hierarchy.position" }, .{ .field = "_id" } },
+        .return_mode = .member,
+        .include_stored = false,
+        .limit = 10,
+    };
+    for ([_][]const u8{ old, current, "" }, [_]usize{ 0, 1, 1 }) |parent, expected| {
+        request.hierarchy_children.?.parent_id = parent;
+        if (parent.len == 0) request.hierarchy_children.?.parent_ids = &.{ "missing", current, old };
+        for ([_][]const u8{ "", "{\"term\":{\"title\":\"current\"}}", "{\"term\":{\"title\":\"old\"}}" }, 0..) |filter, i| {
+            request.filter_query_json = filter;
+            var result = try db.navigateHierarchyChildren(a, request);
+            defer result.deinit();
+            try std.testing.expectEqual(if (i == 2) @as(usize, 0) else expected, result.hits.len);
+            if (result.hits.len != 0) try std.testing.expectEqualStrings(current, result.hits[0].artifact_ref.?.document_id);
+        }
+    }
+}
+
+test "db source visibility batches hierarchy parents and pins residuals across cleanup" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("hierarchy-parent-batch");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    const duration = 60 * std.time.ns_per_s;
+    try db.setSchema(.{ .version = 1, .default_type = "_default", .ttl_duration_ns = duration });
+
+    const count = types.max_canonical_hierarchy_groups;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const parents = try scratch.alloc([]const u8, count);
+    const writes = try scratch.alloc(docstore_mod.KVPair, count);
+    const pad = try scratch.alloc(u8, 16384);
+    @memset(pad, 'z');
+    const body = try std.mem.concat(scratch, u8, &.{ "{\"category\":\"garden\",\"pad\":\"", pad, "\"}" });
+    for (parents, writes, 0..) |*parent, *write, i| {
+        parent.* = try std.fmt.allocPrint(scratch, "doc-{d}", .{count - i});
+        write.* = .{
+            .key = try internal_keys.documentKeyAlloc(scratch, parent.*),
+            .value = body,
+        };
+    }
+    try db.core.store.putBatch(writes, &.{});
+    const target = parents[0];
+    const removed = writes[0].key;
+    const by_key = doc_set.ResolvedDocFilter{ .include = .{ .doc_keys = &.{ target, parents[1] } } };
+    DeleteAfterPresenceWindow.owner = &db;
+    DeleteAfterPresenceWindow.key = removed;
+    for ([_]types.SearchRequest{
+        .{},
+        .{
+            .filter_doc_ids = &.{ target, parents[1], parents[2] },
+            .exclude_doc_ids = &.{parents[1]},
+            .resolved_doc_filter = &by_key,
+            .filter_query_json = "{\"term\":{\"category\":\"garden\"}}",
+        },
+    }, 0..) |request, i| {
+        try db.core.store.put(removed, writes[0].value);
+        DeleteAfterPresenceWindow.windows = 0;
+        DeleteAfterPresenceWindow.failure = null;
+        test_presence_probe_hook = DeleteAfterPresenceWindow.observe;
+        defer test_presence_probe_hook = null;
+        var budget = @import("../lite/test_allocator.zig").BudgetAllocator{ .backing = a };
+        const alloc = budget.allocator();
+        var accepted: std.ArrayList([]const u8) = .empty;
+        defer accepted.deinit(alloc);
+        try std.testing.expectEqual(DB.ParentVisibility.visible, try db.filterHierarchyParents(alloc, request, parents, &accepted));
+        if (DeleteAfterPresenceWindow.failure) |err| return err;
+        try std.testing.expectEqual(1, DeleteAfterPresenceWindow.windows);
+        try std.testing.expectEqual(if (i == 0) count else @as(usize, 1), accepted.items.len);
+        for (accepted.items, 0..) |id, j| try std.testing.expect(id.ptr == parents[j].ptr);
+        // Reading or copying all 100 bodies would require over 1.5 MiB.
+        try std.testing.expect(budget.peak < 512 * 1024);
+        if (i == 0) try std.testing.expect(budget.alloc_calls < count / 2);
+        test_presence_probe_hook = null;
+        try std.testing.expectEqual(DB.ParentVisibility.missing, try db.artifactMemberParentVisibility(alloc, request, target));
+    }
+}
+
+test "db source visibility ignores arbitrary parent fields on ordinary vector and fused hits" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("vector-visibility");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    const duration = 60 * std.time.ns_per_s;
+    try db.setSchema(.{ .version = 1, .default_type = "_default", .ttl_duration_ns = duration });
+    const keys = [_][]const u8{ "expired", "live" };
+    const body = [_][]const u8{ "{\"parent_doc_key\":\"live\"}", "{\"_parent_doc_key\":\"expired\"}" };
+    for (keys, body, 0..) |id, value, i| {
+        const key = try internal_keys.documentKeyAlloc(a, id);
+        defer a.free(key);
+        try db.core.store.put(key, value);
+        try ttl_mod.writeTimestamp(db.core.store, id, if (i == 0) currentTimeNs() - 2 * duration else currentTimeNs());
+    }
+    var presence = VectorSearchPresenceContext{ .db = &db, .ordinary = true };
+    for ([_]bool{ false, true }) |projected| {
+        var hits: [keys.len]types.SearchHit = undefined;
+        for (keys, body, &hits) |key, value, *hit| hit.* = .{ .id = @constCast(key), .stored_data = if (projected) @constCast(value) else null };
+        const vectors = try filterVectorSearchCandidatesManyCallback(&presence, a, &hits);
+        defer a.free(vectors);
+        const fused = try filterVisibleSearchHitsMany(&db, a, &hits, null);
+        defer a.free(fused);
+        try std.testing.expectEqualSlices(bool, &.{ false, true }, vectors);
+        try std.testing.expectEqualSlices(bool, &.{ false, true }, fused);
+    }
+}
+
 test "db text totals require presence and TTL at the same cut as cleanup" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("visibility-cut");
@@ -118328,20 +118594,26 @@ test "db text totals require presence and TTL at the same cut as cleanup" {
         }
     };
     Cleanup.db_ptr = &db;
-    Cleanup.keys = .{ member, timestamp };
     var identity = try artifact_ids.resolvePublicArtifactIdentityAlloc(a, member);
     defer identity.deinit(a);
     const hits = [_]types.SearchHit{.{ .id = identity.id, .artifact_ref = identity.artifact_ref }};
-    const Mode = enum { count, page, vector, filtered };
+    const row = try internal_keys.documentKeyAlloc(a, "expired-row");
+    defer a.free(row);
+    const row_time = try internal_keys.ttlKeyAlloc(a, "expired-row");
+    defer a.free(row_time);
+    const Mode = enum { count, page, vector, filtered, single_member, single_row };
     var results: [std.meta.tags(Mode).len]u32 = undefined;
     for (std.meta.tags(Mode), &results) |mode, *observed| {
-        try db.core.store.put(member, "{}");
-        try ttl_mod.writeTimestamp(db.core.store, source, currentTimeNs() - 2 * duration);
+        Cleanup.keys = if (mode == .single_row) .{ row, row_time } else .{ member, timestamp };
+        try db.core.store.put(Cleanup.keys[0], "{}");
+        try ttl_mod.writeTimestamp(db.core.store, if (mode == .single_row) "expired-row" else source, currentTimeNs() - 2 * duration);
         Cleanup.ran = false;
         Cleanup.failure = null;
         test_presence_probe_hook = Cleanup.afterPresence;
         defer test_presence_probe_hook = null;
-        const kept = if (mode == .vector) blk: {
+        const kept = if (mode == .single_row or mode == .single_member)
+            @as(u32, @intFromBool(!try isNonvisibleStoredSearchKeyCallback(&db, a, if (mode == .single_row) "expired-row" else member)))
+        else if (mode == .vector) blk: {
             var ctx = VectorSearchPresenceContext{ .db = &db };
             const mask = try filterVectorSearchCandidatesManyCallback(&ctx, a, &hits);
             defer a.free(mask);
@@ -118363,7 +118635,7 @@ test "db text totals require presence and TTL at the same cut as cleanup" {
         try std.testing.expect(Cleanup.ran);
         observed.* = kept;
     }
-    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 0 }, &results);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 0, 0, 0 }, &results);
 }
 
 test "db text totals require presence with bounded source TTL verification" {
