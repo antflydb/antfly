@@ -17711,7 +17711,7 @@ pub const ApiHttpServer = struct {
             else => {
                 if (@import("antfly_local_sources").schema_relational_expression_errors.isInvalidInput(err)) return error.InvalidBatchRequest;
                 std.log.err("public table batch schema validation failed table={s} err={}", .{ table_name, err });
-                public_table_http.setLastBatchFailureName(err);
+                request.noteBatchFailure(err);
                 return error.InternalFailure;
             },
         };
@@ -17769,7 +17769,7 @@ pub const ApiHttpServer = struct {
             error.RequestFromFuture => return error.RequestFromFuture,
             error.IdentifiedBatchUnsupported, error.IdentifiedGraphRequired, error.UnsupportedTableCommand, error.UnsupportedWriteGuarantee => {
                 if (request.batch_identity != null) return error.IdentifiedBatchUnsupported;
-                public_table_http.setLastBatchFailureName(err);
+                request.noteBatchFailure(err);
                 return error.InternalFailure;
             },
             error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => return error.Forbidden,
@@ -17923,7 +17923,7 @@ pub const ApiHttpServer = struct {
                     },
                 };
                 std.log.err("public table batch failed table={s} err={}", .{ table_name, err });
-                public_table_http.setLastBatchFailureName(err);
+                request.noteBatchFailure(err);
                 return error.InternalFailure;
             },
         }) orelse return error.NotFound;

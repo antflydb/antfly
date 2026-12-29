@@ -36,33 +36,6 @@ const query_contract = @import("antfly_local_sources").api_query_contract;
 const operation = @import("antfly_local_sources").api_operation;
 const reranking_contract = @import("antfly_reranking");
 
-threadlocal var last_batch_failure_name: ?[]const u8 = null;
-threadlocal var last_ambiguous_batch_txn_id: ?[32]u8 = null;
-
-pub fn resetLastBatchFailureName() void {
-    last_batch_failure_name = null;
-}
-
-pub fn setLastAmbiguousBatchTxnId(txn_id_hex: [32]u8) void {
-    last_ambiguous_batch_txn_id = txn_id_hex;
-}
-
-fn takeLastAmbiguousBatchTxnId() ?[32]u8 {
-    const txn_id = last_ambiguous_batch_txn_id;
-    last_ambiguous_batch_txn_id = null;
-    return txn_id;
-}
-
-pub fn setLastBatchFailureName(err: anyerror) void {
-    last_batch_failure_name = @errorName(err);
-}
-
-fn takeLastBatchFailureName() ?[]const u8 {
-    const name = last_batch_failure_name;
-    last_batch_failure_name = null;
-    return name;
-}
-
 pub const DocumentArtifactManifestDetail = enum {
     summary,
     raw,
@@ -1806,8 +1779,6 @@ pub fn handleTableBatch(
     body: []const u8,
     api: TableApi,
 ) !OwnedResponse {
-    resetLastBatchFailureName();
-    last_ambiguous_batch_txn_id = null;
     var public_request = @import("antfly_local_sources").api_batch.parseBatchRequest(alloc, body) catch |err| {
         switch (err) {
             error.ValueTooLong => return .{ .status = 413, .body = try alloc.dupe(u8, "value too large") },
@@ -1825,8 +1796,6 @@ pub fn handleTableBatch(
 }
 
 pub fn handleRelationalRowsMutation(alloc: std.mem.Allocator, table_name: []const u8, body: []const u8, api: TableApi) !OwnedResponse {
-    resetLastBatchFailureName();
-    last_ambiguous_batch_txn_id = null;
     var parsed = std.json.parseFromSlice(@import("antfly_metadata_openapi").types.RelationalRowMutationRequest, alloc, body, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"invalid relational mutation request\"}"), .json = true },
@@ -1838,8 +1807,6 @@ pub fn handleRelationalRowsMutation(alloc: std.mem.Allocator, table_name: []cons
 /// Native callers share the exact public ownership/coordinator/outcome path
 /// without serializing and reparsing a request envelope.
 pub fn handleTypedRelationalRowsMutation(alloc: std.mem.Allocator, table_name: []const u8, request: @import("antfly_metadata_openapi").types.RelationalRowMutationRequest, api: TableApi) !OwnedResponse {
-    resetLastBatchFailureName();
-    last_ambiguous_batch_txn_id = null;
     var req = @import("relational_rows.zig").prepareMutation(alloc, request) catch |err| switch (err) {
         error.InvalidBatchRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"invalid relational mutation request\"}"), .json = true },
         else => return err,
@@ -1899,8 +1866,6 @@ fn executeRelationalLifecycle(alloc: std.mem.Allocator, table_name: []const u8, 
 /// Internal typed callers retain their request buffers for this synchronous
 /// call. In particular SQL predicate-only fences must not become deletes.
 pub fn handleNativeTableBatch(alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.BatchRequest, api: TableApi) !OwnedResponse {
-    resetLastBatchFailureName();
-    last_ambiguous_batch_txn_id = null;
     return executeOwnedTableBatch(alloc, table_name, .{ .req = req, .writes = @constCast(req.writes), .deletes = @constCast(req.deletes) }, api);
 }
 
@@ -1972,7 +1937,10 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
     defer seed_collector.deinit();
     var execute_req = batch_req.req;
     execute_req.seed_report = seed_collector.sink();
-    api.executeTableBatch(alloc, table_name, execute_req) catch |err| switch (batchFailureForRequest(api.request, err)) {
+    var failure: operation.BatchFailure = .{};
+    var caller = api;
+    caller.request.batch_failure = &failure;
+    caller.executeTableBatch(alloc, table_name, execute_req) catch |err| switch (batchFailureForRequest(api.request, err)) {
         error.RelationalIndexKeyTooLarge => return .{ .status = 413, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"RelationalIndexKeyTooLarge\",\"message\":\"encoded relational index keys, including the document ID, must not exceed 1048576 bytes\"}") },
         error.Forbidden => return .{ .status = 403, .body = try alloc.dupe(u8, "write permission required for every table affected by this mutation") },
         error.IdentifiedBatchUnsupported => return .{ .status = 400, .body = try alloc.dupe(u8, "Idempotency-Key requires a single document shard with idempotent writes enabled and sync_level=write") },
@@ -2074,7 +2042,7 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
             // outcome, not an internal server failure. Include the immutable
             // transaction identity for logs/support and reconciliation.
             .status = 409,
-            .body = if (takeLastAmbiguousBatchTxnId()) |txn_id| try std.json.Stringify.valueAlloc(alloc, .{
+            .body = if (failure.transaction_id) |txn_id| try std.json.Stringify.valueAlloc(alloc, .{
                 .code = "transaction_outcome_unknown",
                 .message = "transaction outcome is unknown; do not replay this stateless batch because it may already have committed",
                 .retryable = false,
@@ -2120,7 +2088,7 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
         error.Canceled => return error.Canceled,
         error.DeadlineExceeded => return error.DeadlineExceeded,
         error.InternalFailure => {
-            const error_name = takeLastBatchFailureName() orelse @errorName(error.InternalFailure);
+            const error_name = failure.error_name orelse @errorName(error.InternalFailure);
             return .{
                 .status = 500,
                 .body = try std.json.Stringify.valueAlloc(alloc, .{
@@ -4291,13 +4259,20 @@ test "public table batch handler maps write unavailable errors" {
             _: std.mem.Allocator,
             _: []const u8,
             _: db_mod.types.BatchRequest,
-            _: operation.RequestContext,
+            request: operation.RequestContext,
         ) TableApi.ExecuteBatchError!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.err == error.InternalFailure)
-                setLastBatchFailureName(error.InferenceProviderFailure);
-            if (self.err == error.OutcomeUnknown)
-                setLastAmbiguousBatchTxnId("00112233445566778899aabbccddeeff".*);
+                request.noteBatchFailure(error.InferenceProviderFailure);
+            if (self.err == error.OutcomeUnknown) {
+                const Report = struct {
+                    fn onWorker(failure: *operation.BatchFailure) void {
+                        failure.transaction_id = "00112233445566778899aabbccddeeff".*;
+                    }
+                };
+                const worker = std.Thread.spawn(.{}, Report.onWorker, .{request.batch_failure.?}) catch return error.InternalFailure;
+                worker.join();
+            }
             return self.err;
         }
     };

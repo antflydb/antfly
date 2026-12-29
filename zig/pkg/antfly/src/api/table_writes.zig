@@ -23675,8 +23675,7 @@ pub const ProvisionedTableWriteSource = struct {
         const txn_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
         const txn_id = nextTxnId(txn_io);
         return self.commitTransactionInCatalog(self.catalog, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, context, null) catch |err| {
-            if (err == error.CommitDecisionUnknown)
-                public_table_http.setLastAmbiguousBatchTxnId(distributed_txn.encodeTxnIdHex(txn_id));
+            observeBatchDecisionFailure(context, txn_id, err);
             return err;
         };
     }
@@ -28261,7 +28260,10 @@ pub const HostedProvisionedTableWriteSource = struct {
         if (try distributed_txn.executeNativeAtomicBatch(alloc, self.catalog, .{ .ptr = self, .apply = nativeAtomicApply }, tables, nextTxnTimestamp(atomic_io), sync_level, context)) |outcome| return outcome;
         const txn_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
         const txn_id = nextTxnId(txn_io);
-        return try commitHostedTransaction(self, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, context);
+        return commitHostedTransaction(self, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, context) catch |err| {
+            observeBatchDecisionFailure(context, txn_id, err);
+            return err;
+        };
     }
 
     fn batchGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, request: db_mod.types.BatchRequest, route: metadata_api.CatalogRouteFence) !?void {
@@ -29910,6 +29912,12 @@ fn appendJsonString(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), 
 const nextTxnTimestamp = @import("antfly_local_sources").api_local_table_writes.nextTxnTimestamp;
 
 const nextTxnId = @import("antfly_local_sources").api_local_table_writes.nextTxnId;
+
+fn observeBatchDecisionFailure(context: @import("antfly_local_sources").api_operation.RequestContext, txn_id: db_mod.types.TxnId, err: anyerror) void {
+    const failure = context.batch_failure orelse return;
+    if (err == error.CommitDecisionUnknown or err == error.AbortDecisionNotDurable)
+        failure.transaction_id = distributed_txn.encodeTxnIdHex(txn_id);
+}
 
 fn commitStatelessBatchWithRetries(
     source: anytype,
@@ -36224,6 +36232,18 @@ fn consumerTests() type {
             try std.testing.expectEqual(std.time.ns_per_ms, statelessBatchRetryDelayNs(0));
             try std.testing.expectEqual(2 * std.time.ns_per_ms, statelessBatchRetryDelayNs(1));
             try std.testing.expectEqual(@as(u8, 3), stateless_batch_max_attempts);
+
+            const operation = @import("antfly_local_sources").api_operation;
+            var first: operation.BatchFailure = .{};
+            var second: operation.BatchFailure = .{};
+            const id: db_mod.types.TxnId = @splat(0xac);
+            observeBatchDecisionFailure(.{ .batch_failure = &first }, id, error.CommitDecisionUnknown);
+            observeBatchDecisionFailure(.{ .batch_failure = &second }, @splat(0x17), error.PreDispatchDecisionAdmissionUnavailable);
+            try std.testing.expectEqual(distributed_txn.encodeTxnIdHex(id), first.transaction_id.?);
+            try std.testing.expect(second.transaction_id == null);
+            observeBatchDecisionFailure(.{ .batch_failure = &second }, @splat(0x17), error.AbortDecisionNotDurable);
+            try std.testing.expectEqual(distributed_txn.encodeTxnIdHex(@splat(0x17)), second.transaction_id.?);
+            try std.testing.expectEqual(distributed_txn.encodeTxnIdHex(id), first.transaction_id.?);
         }
 
         test "shared stateless batch retries borrow IO and preserve unknown outcomes" {
