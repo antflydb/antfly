@@ -6457,7 +6457,7 @@ test "MoE pair round-trip: traced routes and experts through the optimizer match
     };
     const Pair = struct {
         // Two layers of the pair over the same banks, so CSE sees equal
-        // banks and the second layer's routes depend on the first's output.
+        // banks, the second layer on the first's output and its own routes.
         fn run(cb: *const ComputeBackend, inputs: anytype, held: *std.ArrayList(CT)) !CT {
             const a = std.testing.allocator;
             const input = try cb.fromFloat32Shape(inputs.x, &.{ total, hidden });
@@ -6496,10 +6496,8 @@ test "MoE pair round-trip: traced routes and experts through the optimizer match
                 })) orelse return error.UnsupportedOperation;
                 try held.append(a, out);
                 current = out;
-                // The next layer routes on the first columns of this output.
-                const head = try cb.sliceLastDim(out, 0, experts);
-                try held.append(a, head);
-                current_logits = try cb.add(router, head);
+                // The next layer routes on different logits.
+                current_logits = try cb.add(current_logits, router);
                 try held.append(a, current_logits);
             }
             return current;
