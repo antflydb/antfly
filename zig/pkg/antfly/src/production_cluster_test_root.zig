@@ -24,6 +24,9 @@ pub const antfly_sources = @import("source_owner_control.zig");
 // implementations to the control catalog shared by native consumers.
 pub const lake_execution_backend = @import("api/lake_execution_build_impl.zig");
 
+// VoprIo owns the standby log's filesystem and clock. Pass the same
+// implementation to all users of the replication WAL in this test root.
+pub const simulation_wal = @import("antfly_local_sources").storage_wal;
 pub const consumer_tests_only = true;
 
 pub const linked_owner_fixture = @import("api/linked_owner_test_fixture.zig");

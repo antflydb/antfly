@@ -3228,6 +3228,9 @@ pub const ProvisionedTableWriteCache = struct {
     /// Publish worker stop flags without joining. The caller must own a paused
     /// borrowed scheduler, drain it, and only then call `deinit`.
     pub fn beginTeardown(self: *ProvisionedTableWriteCache) void {
+        // A control cache owns names and schemas only. Its entries have
+        // no DB workers. The linked owner drains them in its own context.
+        if (comptime control_only_storage_sources) return;
         for (self.entries.items) |entry| entry.db.beginTeardown();
         for (self.retired_entries.items) |entry| entry.db.beginTeardown();
         for (self.closing_entries.items) |entry| entry.db.beginTeardown();
