@@ -2761,7 +2761,7 @@ pub const first_prefill_flash_metal_check_command = "xcrun --toolchain Metal met
 /// `key_chunk=32` + `skip_rescale=false` (same arithmetic order as the
 /// hand-written dispatch); grid ((q_len+7)/8, heads), threadgroup memory
 /// 24*hd + 2016 bytes.
-pub const first_prefill_flash_metal_schedule = KernelSchedule{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree, .key_chunk = 32, .skip_rescale = false };
+pub const first_prefill_flash_metal_schedule = kernel_schedule.metal_prefill_flash_schedule;
 
 // Gemma4 global attention: the same paged flash semantics with a fixed
 // 256-thread / eight-simdgroup lowering that keeps head_dim=512 under portable
@@ -2770,7 +2770,7 @@ pub const first_prefill_flash_hd512_metal_kernel_id = "antfly_paged_attention_pr
 pub const first_prefill_flash_hd512_metal_source_path = "src/ops/metal/generated/attention_prefill_flash_hd512.metal";
 pub const first_prefill_flash_hd512_metal_air_path = "/tmp/antfly_paged_attention_prefill_flash_hd512_generated_msl_v1.air";
 pub const first_prefill_flash_hd512_metal_check_command = "xcrun --toolchain Metal metal -c src/ops/metal/generated/attention_prefill_flash_hd512.metal -o /tmp/antfly_paged_attention_prefill_flash_hd512_generated_msl_v1.air";
-pub const first_prefill_flash_hd512_metal_schedule = KernelSchedule{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree, .key_chunk = 64, .skip_rescale = false };
+pub const first_prefill_flash_hd512_metal_schedule = kernel_schedule.metal_prefill_flash_hd512_schedule;
 
 pub const first_general_metal_q4_0_kernel_id = "antfly_q4_0_small_batch_msl_v1";
 pub const first_general_metal_q4_0_source_path = "src/ops/metal/generated/quant_kernel_q4_0_small_batch.metal";
@@ -4473,49 +4473,11 @@ pub fn metalRuntimeKernelId(allocator: std.mem.Allocator, format: quant_matmul.F
     return std.fmt.allocPrint(allocator, "antfly_{s}_small_batch{s}_msl_v1", .{ @tagName(format), epi_suffix });
 }
 
-/// Renders the runtime-embedded quant kernel region of metal_kernels.m as
-/// Objective-C string fragment lines. Single-sourced: the MSL is produced by the
-/// descriptor-driven renderer from `metal_production_schedules` (schedule +
-/// FormatDecoder + epilogue), not from frozen body constants.
+/// The runtime quant region of metal_kernels.m is the tile region
+/// `quant_metal.runtime_region` (lib/tile quant_metal_renderer); its kernels
+/// are this registry's Metal artifacts in order, the Q4_0 route aside.
 pub fn renderMetalRuntimeQuantRegion(allocator: std.mem.Allocator) ![]u8 {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var kernels = std.ArrayListUnmanaged(metal_renderer.RegionKernel).empty;
-    for (first_generated_artifacts) |artifact| {
-        if (artifact.backend != .metal) continue;
-        switch (artifact.op) {
-            .small_batch_matmul => |op| {
-                // The Q4_0 route is the lib/tile family quant_metal.q4_0_small_batch.
-                if (std.mem.eql(u8, artifact.kernel_id, small_batch.q4_0_kernel_id)) continue;
-                const decoder = metal_renderer.decoderFor(op.format) orelse return error.MissingDecoder;
-                const schedule = metalRouteScheduleFor(op.format, op.row_bucket, op.epilogue) orelse
-                    return error.MissingMetalRouteSchedule;
-                try kernels.append(arena, .{
-                    .kernel_id = artifact.kernel_id,
-                    .decoder = decoder,
-                    .schedule = schedule,
-                    .epilogue = op.epilogue,
-                });
-            },
-            .microkernel => |op| try kernels.append(arena, .{
-                .kernel_id = artifact.kernel_id,
-                .op_kind = .microkernel,
-                .microkernel = op.kind,
-                .schedule = op.schedule,
-            }),
-            .attention => |op| try kernels.append(arena, .{
-                .kernel_id = artifact.kernel_id,
-                .op_kind = .attention,
-                .attention = op.kind,
-                .schedule = op.schedule,
-            }),
-        }
-    }
-    const body = try metal_renderer.renderRuntimeRegion(arena, kernels.items, small_batch.q4_0_region_names, true);
-    const florence = try metal_renderer.renderFlorenceNr4Compatibility(arena);
-    return encodeMetalRuntimeSource(allocator, try std.mem.concat(arena, u8, &.{ body, florence }));
+    return metal_renderer.renderRuntimeQuantRegion(allocator);
 }
 
 fn encodeMetalRuntimeSource(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
@@ -13000,4 +12962,53 @@ test "quant kernel compiler runtime-wired CUDA attention artifacts are the lib/t
         index += 1;
     }
     try std.testing.expectEqual(kernels.len, index);
+}
+
+test "quant kernel compiler Metal artifacts are the lib/tile runtime quant region kernels" {
+    const kernels = metal_renderer.runtime_region_kernels;
+    var index: usize = 0;
+    for (first_generated_artifacts) |artifact| {
+        if (artifact.backend != .metal) continue;
+        switch (artifact.op) {
+            .small_batch_matmul => |op| {
+                if (std.mem.eql(u8, artifact.kernel_id, small_batch.q4_0_kernel_id)) continue;
+                try std.testing.expect(index < kernels.len);
+                const route = kernels[index].small_batch;
+                try std.testing.expectEqual(route.format, op.format);
+                try std.testing.expectEqual(route.epilogue, op.epilogue);
+                try std.testing.expectEqual(quant_matmul.RowBucket.rows_2_8, op.row_bucket);
+                const kernel_id = try metal_renderer.smallBatchKernelId(std.testing.allocator, op.format, op.epilogue);
+                defer std.testing.allocator.free(kernel_id);
+                try std.testing.expectEqualStrings(artifact.kernel_id, kernel_id);
+            },
+            .attention => |op| {
+                try std.testing.expect(index < kernels.len);
+                const entry = kernels[index].attention;
+                try std.testing.expectEqualStrings(artifact.kernel_id, entry.kernel_id);
+                try std.testing.expectEqual(op.kind, entry.kind);
+                try std.testing.expect(std.meta.eql(op.schedule, entry.schedule));
+            },
+            else => return error.UnexpectedMetalArtifactOp,
+        }
+        index += 1;
+    }
+    try std.testing.expectEqual(kernels.len, index);
+}
+
+test "quant kernel compiler Metal external helpers sit outside the runtime quant region" {
+    const contents = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(16 * 1024 * 1024));
+    defer std.testing.allocator.free(contents);
+    const begin = std.mem.indexOf(u8, contents, "// tile-codegen:begin quant_metal.runtime_region family") orelse return error.MissingMetalRuntimeRegion;
+    const end = std.mem.indexOf(u8, contents, "// tile-codegen:end quant_metal.runtime_region family") orelse return error.MissingMetalRuntimeRegion;
+    const outside = [_][]const u8{ contents[0..begin], contents[end..] };
+    for (metal_runtime_external_helpers) |helper| {
+        const fragment = try std.fmt.allocPrint(std.testing.allocator, "           \"{s}\\n\"\n", .{helper});
+        defer std.testing.allocator.free(fragment);
+        if (std.mem.indexOf(u8, outside[0], fragment) != null or std.mem.indexOf(u8, outside[1], fragment) != null) continue;
+        // The schema declaration is valid outside the region through its
+        // native owner's include and binding.
+        try std.testing.expect(std.mem.eql(u8, helper, @import("antfly_tile").metal_param_abi.declaration("paged_attention")));
+        try std.testing.expect(std.mem.indexOf(u8, contents, "#include \"metal_param_abi.h\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, contents, "           ANTFLY_METAL_ABI_MSL(paged_attention)\n") != null);
+    }
 }

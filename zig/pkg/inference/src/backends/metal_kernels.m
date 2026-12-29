@@ -10811,7 +10811,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    antfly_projection_column<antfly_projection_decode_q4_0, antfly_projection_plain, 32u, 0u>(input, weight_q4_0, nullptr, output, rows, in_dim, out_dim, thread_pos, group_pos, 0, 0, nullptr);\n"
            "}\n"
            // tile-codegen:end quant_metal.q4_0_small_batch family
-           // quant-kernel-codegen:begin generated quant kernels (do not edit; run: zig build quant-kernel-codegen -- --write)
+           // tile-codegen:begin quant_metal.runtime_region family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "inline float antfly_qk_header_scale(device const uchar *block, int lane) {\n"
            "    int v0 = lane;\n"
            "    int v1 = 4;\n"
@@ -11959,7 +11959,7 @@ static NSString *antfly_metal_shader_source(void) {
            "kernel void antfly_florence_q4_k_mm_nr4(device const float *input [[buffer(0)]], device const uchar *weight_q4_k [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], ushort lane_id [[thread_index_in_simdgroup]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]]) {\n"
            "    antfly_projection_k_tile<antfly_projection_decode_q4_k, antfly_projection_plain, 4u, 4u, 4u>(input, weight_q4_k, nullptr, output, rows, in_dim, out_dim, lane_id, simdgroup_id, group_pos);\n"
            "}\n"
-           // quant-kernel-codegen:end generated quant kernels
+           // tile-codegen:end quant_metal.runtime_region family
            "// Keep Q4_K half staging and Q6_K float staging as distinct compile-time policies.\n"
            "template<typename Input, typename Tile, bool Q6> inline void antfly_k_mm_matrix_m64_n64(\n"
            "    device const Input *input, device const uchar *weight, device float *output,\n"

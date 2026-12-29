@@ -519,8 +519,6 @@ required_symbols=(
   antfly_linear_q4_0_q8_1_f32_tile4_w8_rows8_c4
   antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows
   antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1
-  antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1
-  antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1
   antfly_linear_q4_0_pair_activation_q8_1_f32_tile4_w5_e4b_ffn
   antfly_gemma4_small_ffn_pair_q8_1_f32
   antfly_gemma4_small_ffn_down_q8_1_f32

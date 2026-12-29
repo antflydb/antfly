@@ -16,8 +16,6 @@
 const std = @import("std");
 const quant_kernel_compiler = @import("graph/quant_kernel_compiler.zig");
 const cuda_renderer = @import("antfly_tile").quant_cuda_renderer;
-const source_regions = @import("graph/quant_kernel_source_regions.zig");
-const metal_param_abi = @import("antfly_tile").metal_param_abi;
 const wgsl_renderer = @import("graph/quant_kernel_wgsl_renderer.zig");
 const quant_kernel_compiler_renderer = @import("antfly_tile").quant_metal_renderer;
 const quant_kernel_model_catalog = @import("graph/quant_kernel_model_catalog.zig");
@@ -100,95 +98,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             .inspect_model, .check_model, .inventory, .emit_wgsl_fixtures => unreachable,
         }
     }
-    try processNativeOwnedSources(allocator, io, mode == .write);
     if (mode == .check_metal) try checkMetalArtifacts(allocator, io);
-    print("quant kernel generated sources {s}: {d} files + {d} native owned regions\n", .{ @tagName(mode), files.len, nativeOwnedRegionCount() });
+    print("quant kernel generated sources {s}: {d} files\n", .{ @tagName(mode), files.len });
 }
 
-// The runtime-embedded copy of the generated Metal quant kernels lives in
-// metal_kernels.m between these marker lines. The codegen tool owns the
-// markers and everything between them; the compiler's section table renders
-// the region content.
-const metal_runtime_source_path = "src/backends/metal_kernels.m";
-const metal_runtime_region_begin_marker = "           // quant-kernel-codegen:begin generated quant kernels (do not edit; run: zig build quant-kernel-codegen -- --write)";
-const metal_runtime_region_end_marker = "           // quant-kernel-codegen:end generated quant kernels";
-
-const MetalRuntimeRegionSplit = SourceRegion;
-
-fn splitMetalRuntimeRegion(contents: []const u8) !SourceRegion {
-    return splitSourceRegion(contents, metal_runtime_region_begin_marker, metal_runtime_region_end_marker) catch |err| switch (err) {
-        error.SourceRegionMarkerDuplicate => error.MetalRuntimeRegionMarkerDuplicate,
-        else => error.MetalRuntimeRegionMarkerMissing,
-    };
-}
-
-fn readMetalRuntimeSource(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
-    const path = try existingSourcePath(allocator, io, metal_runtime_source_path);
-    defer if (path.owned) allocator.free(path.value);
-    return std.Io.Dir.cwd().readFileAlloc(io, path.value, allocator, .limited(8 * 1024 * 1024));
-}
-
-// Helpers that live in metal_kernels.m outside the codegen-owned region but
-// are duplicated into standalone generated sources must keep matching the
-// compiler's copy byte-for-byte.
-fn checkMetalRuntimeExternalHelpers(allocator: std.mem.Allocator, split: MetalRuntimeRegionSplit) !void {
-    for (quant_kernel_compiler.metal_runtime_external_helpers) |helper| {
-        const fragment = try std.fmt.allocPrint(allocator, "           \"{s}\\n\"\n", .{helper});
-        defer allocator.free(fragment);
-        if (std.mem.indexOf(u8, split.prefix, fragment) == null and
-            std.mem.indexOf(u8, split.suffix, fragment) == null)
-        {
-            // A schema reference is valid only outside the generated region,
-            // with its native owner included. Standalone fields come from that
-            // same checked schema, preserving the reinterpret-cast ABI guard.
-            const include = "#include \"metal_param_abi.h\"";
-            const binding = "           ANTFLY_METAL_ABI_MSL(paged_attention)\n";
-            if (std.mem.eql(u8, helper, metal_param_abi.declaration("paged_attention")) and
-                (std.mem.indexOf(u8, split.prefix, include) != null or std.mem.indexOf(u8, split.suffix, include) != null) and
-                (std.mem.indexOf(u8, split.prefix, binding) != null or std.mem.indexOf(u8, split.suffix, binding) != null)) continue;
-            print(
-                "quant kernel Metal external helper drifted from compiler copy in {s}: {s}\n",
-                .{ metal_runtime_source_path, helper },
-            );
-            return error.MetalRuntimeExternalHelperDrift;
-        }
-    }
-}
-
-// Generated CUDA attention kernels are linked into the runtime artifact from
-// this marker-delimited region. The standalone candidate sources and embedded
-// bundle are both rendered from the compiler registry.
-const cuda_runtime_source_path = "src/ops/cuda/artifacts/inference_cuda_kernels.cu";
-
-const NativeSourceOwner = struct {
-    begin: []const u8,
-    render: *const fn (std.mem.Allocator) anyerror![]u8,
-    split: *const fn ([]const u8) anyerror!SourceRegion,
-    validate: ?*const fn (std.mem.Allocator, SourceRegion) anyerror!void = null,
-};
-fn nativeSourceOwner(comptime begin: []const u8, comptime end: []const u8, comptime render: anytype) NativeSourceOwner {
-    return .{ .begin = begin, .render = render, .split = struct {
-        fn split(contents: []const u8) !SourceRegion {
-            return splitSourceRegion(contents, begin, end);
-        }
-    }.split };
-}
-fn nativeSourceOwners(comptime owner_types: anytype) [owner_types.len]NativeSourceOwner {
-    var result: [owner_types.len]NativeSourceOwner = undefined;
-    for (owner_types, 0..) |Owner, index| result[index] = nativeSourceOwner(Owner.begin, Owner.end, Owner.render);
-    return result;
-}
-const metal_source_owners = [_]NativeSourceOwner{
-    .{ .begin = metal_runtime_region_begin_marker, .render = quant_kernel_compiler.renderMetalRuntimeQuantRegion, .split = splitMetalRuntimeRegion, .validate = checkMetalRuntimeExternalHelpers },
-};
-const native_source_files = [_]struct { path: []const u8, owners: []const NativeSourceOwner }{
-    .{ .path = "src/backends/metal_kernels.m", .owners = &metal_source_owners },
-};
-fn nativeOwnedRegionCount() usize {
-    var count: usize = 0;
-    for (native_source_files) |file| count += file.owners.len;
-    return count;
-}
 // Read the same owners that perform regeneration; no parallel dispatch catalog.
 fn renderOwnershipInventory(allocator: std.mem.Allocator) ![]u8 {
     const inventory = @import("tile/inventory.zig");
@@ -199,16 +112,6 @@ fn renderOwnershipInventory(allocator: std.mem.Allocator) ![]u8 {
         for (entries.items) |entry| allocator.free(entry.sha256);
         entries.deinit(allocator);
     }
-    for (native_source_files) |file| for (file.owners) |owner| {
-        const data = try owner.render(allocator);
-        defer allocator.free(data);
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
-        const hex = std.fmt.bytesToHex(digest, .lower);
-        const hash = try allocator.dupe(u8, &hex);
-        errdefer allocator.free(hash);
-        try entries.append(allocator, .{ .family_region = owner.begin, .output = file.path, .bytes = data.len, .sha256 = hash, .owner = .quant_region });
-    };
     for (files) |file| {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(file.data, &digest, .{});
@@ -241,74 +144,6 @@ fn renderOwnershipInventory(allocator: std.mem.Allocator) ![]u8 {
     const tile_regions = try @import("tile/families.zig").allRegions(allocator);
     defer @import("tile/families.zig").freeRegions(allocator, tile_regions);
     return inventory.render(allocator, tile_regions, entries.items);
-}
-
-fn processNativeOwnedSources(allocator: std.mem.Allocator, io: std.Io, write: bool) !void {
-    for (native_source_files) |file| try processOwnedSourceRegions(allocator, io, write, file.path, file.owners);
-}
-fn processOwnedSourceRegions(allocator: std.mem.Allocator, io: std.Io, write: bool, source_path: []const u8, owners: []const NativeSourceOwner) !void {
-    const path = try existingSourcePath(allocator, io, source_path);
-    defer if (path.owned) allocator.free(path.value);
-    const contents = try std.Io.Dir.cwd().readFileAlloc(io, path.value, allocator, .limited(8 * 1024 * 1024));
-    defer allocator.free(contents);
-    var changes: std.ArrayList(source_regions.Change) = .empty;
-    defer {
-        for (changes.items) |change| allocator.free(change.expected);
-        changes.deinit(allocator);
-    }
-    for (owners) |owner| {
-        const split = owner.split(contents) catch |err| {
-            print("Generated source region markers invalid: {s} ({s}): {s}\n", .{ source_path, owner.begin, @errorName(err) });
-            return err;
-        };
-        const expected = try owner.render(allocator);
-        errdefer allocator.free(expected);
-        try changes.append(allocator, .{ .start = split.prefix.len, .end = contents.len - split.suffix.len, .expected = expected, .owner = owner.begin });
-    }
-    try source_regions.sortAndValidate(changes.items, contents.len);
-    var dirty = false;
-    for (changes.items) |change| {
-        if (std.mem.eql(u8, contents[change.start..change.end], change.expected)) continue;
-        dirty = true;
-        if (!write) print("Generated source region stale: {s} ({s}); run `zig build quant-kernel-codegen -- --write`\n", .{ source_path, change.owner });
-    }
-    if (!dirty or !write) {
-        try validateOwnedSourceRegions(allocator, contents, owners);
-        if (dirty) return error.GeneratedQuantKernelSourceStale;
-        return;
-    }
-    const updated = try source_regions.merge(allocator, contents, changes.items);
-    defer allocator.free(updated);
-    // Owned helper regions may be refreshed in the same batch. Check the
-    // staged complete file before publishing any of its replacements.
-    try validateOwnedSourceRegions(allocator, updated, owners);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path.value, .data = updated });
-}
-
-fn validateOwnedSourceRegions(allocator: std.mem.Allocator, contents: []const u8, owners: []const NativeSourceOwner) !void {
-    for (owners) |owner| {
-        if (owner.validate) |validate| try validate(allocator, try owner.split(contents));
-    }
-}
-
-const SourceRegion = struct { prefix: []const u8, region: []const u8, suffix: []const u8 };
-
-fn splitSourceRegion(contents: []const u8, comptime begin_marker: []const u8, comptime end_marker: []const u8) !SourceRegion {
-    const begin_line = begin_marker ++ "\n";
-    const end_line = end_marker ++ "\n";
-    const begin_count = std.mem.count(u8, contents, begin_line);
-    const end_count = std.mem.count(u8, contents, end_line);
-    if (begin_count == 0 or end_count == 0) return error.SourceRegionMarkerMissing;
-    if (begin_count != 1 or end_count != 1) return error.SourceRegionMarkerDuplicate;
-    const begin = std.mem.indexOf(u8, contents, begin_line).? + begin_line.len;
-    const end = std.mem.indexOfPos(u8, contents, begin, end_line) orelse return error.SourceRegionMarkerMissing;
-    return .{ .prefix = contents[0..begin], .region = contents[begin..end], .suffix = contents[end..] };
-}
-
-fn readCudaRuntimeSource(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
-    const path = try existingSourcePath(allocator, io, cuda_runtime_source_path);
-    defer if (path.owned) allocator.free(path.value);
-    return std.Io.Dir.cwd().readFileAlloc(io, path.value, allocator, .limited(8 * 1024 * 1024));
 }
 
 fn parseMode(args: []const []const u8) !Mode {
@@ -611,35 +446,6 @@ fn metalCheckOutputPath(command: []const u8) ?[]const u8 {
         return tokens.next();
     }
     return null;
-}
-
-test "quant kernel codegen native owner registry matches every checked-in region" {
-    try processNativeOwnedSources(std.testing.allocator, std.testing.io, false);
-}
-
-test "quant kernel codegen splits the Metal runtime region on marker lines" {
-    const contents = "prefix\n" ++
-        metal_runtime_region_begin_marker ++ "\n" ++
-        "           \"kernel line\\n\"\n" ++
-        metal_runtime_region_end_marker ++ "\n" ++
-        "suffix\n";
-    const split = try splitMetalRuntimeRegion(contents);
-    try std.testing.expectEqualStrings("           \"kernel line\\n\"\n", split.region);
-    try std.testing.expect(std.mem.startsWith(u8, split.prefix, "prefix\n"));
-    try std.testing.expect(std.mem.startsWith(u8, split.suffix, metal_runtime_region_end_marker));
-    try std.testing.expectError(error.MetalRuntimeRegionMarkerMissing, splitMetalRuntimeRegion("no markers"));
-    try std.testing.expectError(error.MetalRuntimeRegionMarkerDuplicate, splitMetalRuntimeRegion(contents ++ metal_runtime_region_begin_marker ++ "\n"));
-    try std.testing.expectError(error.MetalRuntimeRegionMarkerDuplicate, splitMetalRuntimeRegion(metal_runtime_region_end_marker ++ "\n" ++ contents));
-}
-
-test "quant kernel codegen Metal runtime region matches the checked-in runtime source" {
-    const expected = try quant_kernel_compiler.renderMetalRuntimeQuantRegion(std.testing.allocator);
-    defer std.testing.allocator.free(expected);
-    const contents = try readMetalRuntimeSource(std.testing.allocator, std.testing.io);
-    defer std.testing.allocator.free(contents);
-    const split = try splitMetalRuntimeRegion(contents);
-    try std.testing.expectEqualStrings(expected, split.region);
-    try checkMetalRuntimeExternalHelpers(std.testing.allocator, split);
 }
 
 test "quant kernel codegen defaults to check mode" {

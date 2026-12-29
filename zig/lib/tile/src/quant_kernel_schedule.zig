@@ -233,3 +233,8 @@ pub fn metalRouteScheduleFor(
     }
     return null;
 }
+
+/// Schedules of the generated Metal paged flash prefill kernels of the
+/// runtime quant region, at head widths 256 and 512.
+pub const metal_prefill_flash_schedule = KernelSchedule{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree, .key_chunk = 32, .skip_rescale = false };
+pub const metal_prefill_flash_hd512_schedule = KernelSchedule{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree, .key_chunk = 64, .skip_rescale = false };

@@ -308,8 +308,9 @@ Whisper logits hook is qualified separately from the production library.
 
 `families/native.zig` registers native source specializations. Extend an existing
 operation-named owner, preserving its layout, precision and static schedule.
-`native_program.zig` expands descriptions before native compilation. Keep Tile
-regions disjoint from `quant-kernel-codegen` regions: each has one generator.
+`native_program.zig` expands descriptions before native compilation. Every
+native region has one generator, tile-kernel-codegen; quant-kernel-codegen owns
+no region any more, only its standalone candidate copies and manifests.
 Regions whose text needs run-time formatting (zig fmt) are listed in
 `families/rendered.zig` and rendered when the generator runs.
 Both freshness checks are required. New Tile files must enter the generated

@@ -37,6 +37,7 @@ const param_abi = @import("metal_param_abi.zig");
 const Epilogue = @import("quant_kernel_op.zig").Epilogue;
 const KernelSchedule = @import("quant_kernel_schedule.zig").KernelSchedule;
 const ReductionKind = @import("quant_kernel_schedule.zig").ReductionKind;
+const kernel_schedule = @import("quant_kernel_schedule.zig");
 const OpKind = quant_kernel_op.OpKind;
 const kernel_math = @import("native_math.zig");
 const quant_recipe = @import("quant_recipe.zig");
@@ -828,6 +829,86 @@ pub const RegionKernel = struct {
     epilogue: Epilogue = .none,
     microkernel: MicrokernelKind = .rms_norm,
     attention: AttentionKind = .decode_1x,
+};
+
+/// One kernel of the runtime quant region of metal_kernels.m.
+pub const RuntimeRegionEntry = union(enum) {
+    small_batch: struct { format: quant_matmul.Format, epilogue: Epilogue },
+    attention: struct { kernel_id: []const u8, kind: AttentionKind, schedule: KernelSchedule },
+};
+
+/// The runtime quant region's kernels in bundle order (the quant compiler's
+/// Metal artifacts must be exactly these, the Q4_0 small batch route aside:
+/// that one is the tile family quant_metal.q4_0_small_batch).
+pub const runtime_region_kernels = [_]RuntimeRegionEntry{
+    .{ .small_batch = .{ .format = .q4_k, .epilogue = .bias_gelu } },
+    .{ .small_batch = .{ .format = .q4_1, .epilogue = .none } },
+    .{ .small_batch = .{ .format = .q5_0, .epilogue = .none } },
+    .{ .small_batch = .{ .format = .q5_1, .epilogue = .none } },
+    .{ .small_batch = .{ .format = .q2_k, .epilogue = .none } },
+    .{ .small_batch = .{ .format = .q2_k, .epilogue = .bias } },
+    .{ .small_batch = .{ .format = .q2_k, .epilogue = .bias_gelu } },
+    .{ .small_batch = .{ .format = .q3_k, .epilogue = .none } },
+    .{ .small_batch = .{ .format = .q3_k, .epilogue = .bias } },
+    .{ .small_batch = .{ .format = .q3_k, .epilogue = .bias_gelu } },
+    .{ .small_batch = .{ .format = .q4_k, .epilogue = .bias } },
+    .{ .small_batch = .{ .format = .q4_k, .epilogue = .none } },
+    .{ .small_batch = .{ .format = .q8_0, .epilogue = .none } },
+    .{ .small_batch = .{ .format = .q8_0, .epilogue = .bias } },
+    .{ .small_batch = .{ .format = .q8_0, .epilogue = .bias_gelu } },
+    .{ .small_batch = .{ .format = .q8_0, .epilogue = .relu } },
+    .{ .small_batch = .{ .format = .q8_1, .epilogue = .none } },
+    .{ .small_batch = .{ .format = .q8_k, .epilogue = .none } },
+    .{ .small_batch = .{ .format = .q5_k, .epilogue = .none } },
+    .{ .small_batch = .{ .format = .q5_k, .epilogue = .bias } },
+    .{ .small_batch = .{ .format = .q5_k, .epilogue = .bias_gelu } },
+    .{ .small_batch = .{ .format = .q6_k, .epilogue = .none } },
+    .{ .small_batch = .{ .format = .q6_k, .epilogue = .bias } },
+    .{ .small_batch = .{ .format = .q6_k, .epilogue = .bias_gelu } },
+    .{ .attention = .{ .kernel_id = "antfly_paged_attention_prefill_flash_generated_msl_v1", .kind = .prefill_flash, .schedule = kernel_schedule.metal_prefill_flash_schedule } },
+    .{ .attention = .{ .kernel_id = "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1", .kind = .prefill_flash, .schedule = kernel_schedule.metal_prefill_flash_hd512_schedule } },
+};
+
+/// Stable kernel name for a small-batch route (matches the wired dispatch names).
+pub fn smallBatchKernelId(allocator: std.mem.Allocator, format: quant_matmul.Format, epilogue: Epilogue) ![]u8 {
+    const epi_suffix = switch (epilogue) {
+        .none => "",
+        .bias => "_bias",
+        .bias_gelu => "_bias_gelu",
+        .relu => "_relu",
+        else => return error.UnsupportedEpilogueForSection,
+    };
+    return std.fmt.allocPrint(allocator, "antfly_{s}_small_batch{s}_msl_v1", .{ @tagName(format), epi_suffix });
+}
+
+/// The runtime quant region of metal_kernels.m as Objective-C string lines:
+/// the descriptor-driven kernels of `runtime_region_kernels` and the Florence
+/// four-row compatibility kernel. A tile region rendered at generator run time
+/// (formerly quant-kernel-codegen).
+pub fn renderRuntimeQuantRegion(allocator: std.mem.Allocator) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kernels = std.ArrayListUnmanaged(RegionKernel).empty;
+    for (runtime_region_kernels) |entry| switch (entry) {
+        .small_batch => |route| try kernels.append(arena, .{
+            .kernel_id = try smallBatchKernelId(arena, route.format, route.epilogue),
+            .decoder = decoderFor(route.format) orelse return error.MissingDecoder,
+            .schedule = kernel_schedule.metalRouteScheduleFor(route.format, .rows_2_8, route.epilogue) orelse return error.MissingMetalRouteSchedule,
+            .epilogue = route.epilogue,
+        }),
+        .attention => |op| try kernels.append(arena, .{ .kernel_id = op.kernel_id, .op_kind = .attention, .attention = op.kind, .schedule = op.schedule }),
+    };
+    const body = try renderRuntimeRegion(arena, kernels.items, small_batch.q4_0_region_names, true);
+    const florence = try renderFlorenceNr4Compatibility(arena);
+    return encodeRuntimeRegion(allocator, try std.mem.concat(arena, u8, &.{ body, florence }));
+}
+
+pub const RuntimeQuantRegionOwner = struct {
+    pub const path = "src/backends/metal_kernels.m";
+    pub const indent = "           ";
+    pub const family = "quant_metal.runtime_region";
+    pub const render = renderRuntimeQuantRegion;
 };
 
 /// Retain Florence's wire signature and four-row schedule while using the
