@@ -26634,8 +26634,6 @@ def _reject_second_upload_part(endpoint):
 def test_bundle_restore_to_s3(
     tmp_path, monkeypatch, archive_format, representation, multipart
 ):
-    from test_encrypted_volume_recovery import keyring, lite_cli, recovery_cli
-
     if multipart and not _integration_enabled("ANTFLY_S3_MULTIPART_E2E"):
         pytest.skip("set ANTFLY_S3_MULTIPART_E2E=1 to qualify large portable shards")
     location = _remote_backup_location("s3")
@@ -26658,16 +26656,117 @@ def test_bundle_restore_to_s3(
         return result.stdout
 
     def objects():
-        return json.loads(
+        listing = json.loads(
             s3("list-objects-v2", "--bucket", bucket, "--prefix", prefix + "/")
-        ).get("Contents", [])
+        )
+        return [entry["Key"] for entry in listing.get("Contents", [])]
 
     def download_object(name):
         output = tmp_path / "verified-object"
         s3("get-object", "--bucket", bucket, "--key", f"{prefix}/{name}", str(output))
         return output
 
-    connection = f"{BACKUP_CONNECTION}-s3"
+    def check_multipart(name, size):
+        info = json.loads(
+            s3(
+                "head-object",
+                "--bucket",
+                bucket,
+                "--key",
+                f"{prefix}/{name}",
+            )
+        )
+        # Ask S3 for part 1. Its length is smaller than the full
+        # object only if the remote service retained multipart layout.
+        first = json.loads(
+            s3(
+                "head-object",
+                "--bucket",
+                bucket,
+                "--key",
+                f"{prefix}/{name}",
+                "--part-number",
+                "1",
+            )
+        )
+        assert info["ContentLength"] == size
+        assert first["PartsCount"] > 1
+        assert 0 < first["ContentLength"] < info["ContentLength"]
+
+    def interrupt(expect_rejection):
+        with _reject_second_upload_part(endpoint) as (proxy, events):
+            rejected = expect_rejection({"AWS_ENDPOINT_URL": proxy})
+        assert events == [
+            ("part", "1", 200),
+            ("part", "2", 400),
+            ("abort", None, 204),
+        ], (events, rejected.stderr)
+        uploads = json.loads(
+            s3(
+                "list-multipart-uploads",
+                "--bucket",
+                bucket,
+                "--prefix",
+                prefix + "/",
+            )
+        )
+        assert not uploads.get("Uploads"), uploads
+
+    rejected_endpoints = []
+    if classical := os.environ.get("ANTFLY_S3_CLASSICAL_TLS_TEST_ENDPOINT"):
+        rejected_endpoints = [classical]
+        for name in (
+            "ANTFLY_S3_MLKEM768_TEST_ENDPOINT",
+            "ANTFLY_S3_CLASSICAL_AUTH_TEST_ENDPOINT",
+        ):
+            if denied := os.environ.get(name):
+                rejected_endpoints.append(denied)
+        if control_endpoint and urlsplit(control_endpoint).scheme == "http":
+            rejected_endpoints.append(control_endpoint)
+    try:
+        _restore_remote_bundle(
+            tmp_path,
+            monkeypatch,
+            archive_format,
+            representation,
+            location,
+            objects=objects,
+            download_object=download_object,
+            rejected_environments=[
+                {"AWS_ENDPOINT_URL": value} for value in rejected_endpoints
+            ],
+            check_multipart=check_multipart if multipart else None,
+            interrupt=interrupt
+            if multipart
+            and s3_endpoint.hostname == "127.0.0.1"
+            and s3_endpoint.scheme == "http"
+            else None,
+        )
+    finally:
+        for key in objects():
+            s3("delete-object", "--bucket", bucket, "--key", key)
+
+
+def _restore_remote_bundle(
+    tmp_path,
+    monkeypatch,
+    archive_format,
+    representation,
+    location,
+    *,
+    objects: Callable[[], list[str]],
+    download_object: Callable[[str], Path],
+    rejected_environments: list[dict[str, str]],
+    check_multipart: Callable[[str, int], None] | None = None,
+    interrupt: Callable | None = None,
+):
+    """Check archive admission, staged shard hashes and all voters after a cold restart."""
+    from test_encrypted_volume_recovery import keyring, lite_cli, recovery_cli
+
+    remote = urlsplit(location)
+    prefix = remote.path.lstrip("/")
+    connection = f"{BACKUP_CONNECTION}-{remote.scheme}"
+    multipart = check_multipart is not None
 
     class RemoteRecoveryCluster(ThreeByThreeBackupCluster):
         def _write_config(self):
@@ -26808,72 +26907,32 @@ def test_bundle_restore_to_s3(
         assert objects() == []
         for url in target.data_api_urls:
             assert requests.get(f"{url}/tables/recovered", timeout=5).status_code == 404
-        if classical := os.environ.get("ANTFLY_S3_CLASSICAL_TLS_TEST_ENDPOINT"):
-            rejected_endpoints = [classical]
-            for name in (
-                "ANTFLY_S3_MLKEM768_TEST_ENDPOINT",
-                "ANTFLY_S3_CLASSICAL_AUTH_TEST_ENDPOINT",
-            ):
-                if endpoint := os.environ.get(name):
-                    rejected_endpoints.append(endpoint)
-            if control_endpoint and urlsplit(control_endpoint).scheme == "http":
-                rejected_endpoints.append(control_endpoint)
-            for rejected_endpoint in rejected_endpoints:
-                with monkeypatch.context() as failure_env:
-                    failure_env.setenv("AWS_ENDPOINT_URL", rejected_endpoint)
-                    rejected = recovery_cli(binary)(
-                        tmp_path,
-                        *restore,
-                        "--input",
-                        archive,
-                        check=False,
-                        timeout=timeout,
-                    )
-                assert rejected.returncode != 0, rejected.stdout
-                assert objects() == []
-                for url in target.data_api_urls:
-                    assert (
-                        requests.get(f"{url}/tables/recovered", timeout=5).status_code
-                        == 404
-                    )
-        if (
-            multipart
-            and s3_endpoint.hostname == "127.0.0.1"
-            and s3_endpoint.scheme == "http"
-        ):
-            with _reject_second_upload_part(endpoint) as (proxy, events):
-                with monkeypatch.context() as failure_env:
-                    failure_env.setenv("AWS_ENDPOINT_URL", proxy)
-                    rejected = recovery_cli(binary)(
-                        tmp_path,
-                        *restore,
-                        "--input",
-                        archive,
-                        check=False,
-                        timeout=timeout,
-                    )
-            assert rejected.returncode != 0, rejected.stdout
-            assert events == [
-                ("part", "1", 200),
-                ("part", "2", 400),
-                ("abort", None, 204),
-            ], (events, rejected.stderr)
-            assert objects() == []
-            uploads = json.loads(
-                s3(
-                    "list-multipart-uploads",
-                    "--bucket",
-                    bucket,
-                    "--prefix",
-                    prefix + "/",
+
+        def expect_rejection(overrides):
+            with monkeypatch.context() as environment:
+                for name, value in overrides.items():
+                    environment.setenv(name, value)
+                rejected = recovery_cli(binary)(
+                    tmp_path,
+                    *restore,
+                    "--input",
+                    archive,
+                    check=False,
+                    timeout=timeout,
                 )
-            )
-            assert not uploads.get("Uploads"), uploads
+            assert rejected.returncode != 0, rejected.stdout
+            assert objects() == []
             for url in target.data_api_urls:
                 assert (
                     requests.get(f"{url}/tables/recovered", timeout=5).status_code
                     == 404
                 )
+            return rejected
+
+        for overrides in rejected_environments:
+            expect_rejection(overrides)
+        if interrupt is not None:
+            interrupt(expect_rejection)
         recovered = cli(
             tmp_path, *restore, "--input", archive, check=False, timeout=timeout
         )
@@ -26885,9 +26944,9 @@ def test_bundle_restore_to_s3(
             if representation == "native":
                 tree_prefix = f"{prefix}/{shard['snapshot_path']}/"
                 files = sorted(
-                    item["Key"].removeprefix(tree_prefix)
+                    item.removeprefix(tree_prefix)
                     for item in native_objects
-                    if item["Key"].startswith(tree_prefix)
+                    if item.startswith(tree_prefix)
                 )
                 assert files
                 digest = hashlib.sha256(b"antfly-native-backup-tree-v1")
@@ -26916,31 +26975,7 @@ def test_bundle_restore_to_s3(
                     == shard["artifact_sha256"]
                 )
             if multipart and data.stat().st_size > 64 * 1024 * 1024:
-                info = json.loads(
-                    s3(
-                        "head-object",
-                        "--bucket",
-                        bucket,
-                        "--key",
-                        f"{prefix}/{shard['snapshot_path']}",
-                    )
-                )
-                # Ask S3 for part 1. Its length is smaller than the full
-                # object only if the remote service retained multipart layout.
-                first = json.loads(
-                    s3(
-                        "head-object",
-                        "--bucket",
-                        bucket,
-                        "--key",
-                        f"{prefix}/{shard['snapshot_path']}",
-                        "--part-number",
-                        "1",
-                    )
-                )
-                assert info["ContentLength"] == data.stat().st_size
-                assert first["PartsCount"] > 1
-                assert 0 < first["ContentLength"] < info["ContentLength"]
+                check_multipart(shard["snapshot_path"], data.stat().st_size)
                 multipart_objects += 1
         assert multipart_objects == int(multipart)
         if recovered.returncode != 0:
@@ -26971,8 +27006,6 @@ def test_bundle_restore_to_s3(
         _assert_group_local_rows(target, topology, documents)
     finally:
         target.stop()
-        for entry in objects():
-            s3("delete-object", "--bucket", bucket, "--key", entry["Key"])
 
 
 @pytest.mark.objectstore_integration

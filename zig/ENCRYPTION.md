@@ -4458,6 +4458,34 @@ MinIO and the AWS CLI on PATH with disposable credentials. Point
 The control endpoint and the proxy-to-MinIO connection use local HTTP.
 Only the Antfly-to-proxy leg exercises strict TLS.
 
+The [local GCS test](e2e/antfly/test_local_gcs_transport.py) uses
+`fake-gcs-server` on PATH. It runs the same encrypted portable archive
+restore as the MinIO test. Each fixture creates its own bucket, checks
+that a truncated input and rejected connections publish nothing, compares
+each staged shard with the manifest, removes the source archive and
+keyring, and reopens all three data voters. The GCS report requires an
+upload and a media read over the approved TLS profile. Listing the bucket
+alone cannot satisfy it.
+
+Build the fixture with Go 1.27 and run either focused check from the repository
+root after building Antfly. The GCS run does not require MinIO or the AWS CLI.
+
+```sh
+go build -trimpath -ldflags='-s -w' -o zig/zig-out/s3-tls-proxy \
+  zig/e2e/fixtures/s3_tls_proxy/main.go
+zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
+  --binary zig/zig-out/bin/antfly --focus gcs-loopback-tls
+zig/e2e/antfly/.venv/bin/python -m scripts.recovery.local_transport \
+  --binary zig/zig-out/bin/antfly --focus s3-loopback-tls
+```
+
+These checks use disposable loopback identities and a local HTTP upstream.
+They do not exercise a cloud workload identity, retention lock, hosted
+endpoint or provider-side conditional delete. Qualify those separately
+with an approved recovery inventory. In particular, the tested GCS
+emulator accepted a stale `ifGenerationMatch` on DELETE. Do not use that
+emulator to establish safe deletion or key retirement.
+
 Stripped macOS arm64 package `5fbe0fb171ee` passed both the local S3
 restore and the signed KMS archive recovery tests with three negative
 controls. The first two proxies kept the ML-DSA-87 certificate and

@@ -28,7 +28,7 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import loopback_s3
+from . import loopback_storage
 from .authority import digest_pinned, pin_file
 from .evidence import canonical_json_sha256, file_generation, unique_fields
 from .key_dependency import valid_nonempty_pin
@@ -306,7 +306,9 @@ CLUSTER_RELAY_TEST = (
 ISSUER_FOCUS = "oauth-issuer-tls"
 S3_FOCUS = "s3-loopback-tls"
 S3_CASES = {"test_local_s3_transport": {"test_local_strict_s3_transport": (None,)}}
-PROXY_FOCUSES = (ISSUER_FOCUS, S3_FOCUS)
+GCS_FOCUS = "gcs-loopback-tls"
+GCS_CASES = {"test_local_gcs_transport": {"test_local_strict_gcs_transport": (None,)}}
+PROXY_FOCUSES = (ISSUER_FOCUS, S3_FOCUS, GCS_FOCUS)
 RANKED_FOCUS = "ranked-grant-revocation"
 RANKED_PROOFS = {"local": "mapped-token-expired", "lite": "encrypted-lite-key-revoked"}
 RANKED_CASE = "test_standalone_ranked_grant_revocation"
@@ -777,6 +779,7 @@ FOCUSED = {
     CLUSTER_RELAY_FOCUS: {"test_post_quantum_ingress": {CLUSTER_RELAY_TEST: (None,)}},
     ISSUER_FOCUS: {"test_auth": ISSUER_CASES},
     S3_FOCUS: S3_CASES,
+    GCS_FOCUS: GCS_CASES,
     RANKED_FOCUS: {"test_auth": {RANKED_CASE: tuple(RANKED_PROOFS)}},
     REMOTE_DOCUMENT_FOCUS: {
         "test_remote_document_revocation": {
@@ -2324,6 +2327,7 @@ CASE_EVIDENCE = {
     "relay_": "relay",
     "native_manifest_": "native manifest",
     "loopback_s3_": "loopback S3 TLS",
+    "loopback_gcs_": "loopback GCS TLS",
     "managed_sql_grant": "managed SQL grant",
     "reclaim_quorum": "retirement quorum",
     "maintenance_job_recovery": "maintenance job recovery",
@@ -2668,13 +2672,16 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             for prop in case.findall("./properties/property")
         ):
             raise ValueError(f"misplaced remote document grant evidence: {name}")
-        if name == loopback_s3.CASE:
-            prop = case.find("./properties/property[@name='loopback_s3_tls']")
+        if backend := loopback_storage.CASES.get(name):
+            prefix = f"loopback_{backend}_"
+            field = prefix + "tls"
+            prop = case.find(f"./properties/property[@name='{field}']")
             if prop is None:
-                raise ValueError("missing loopback S3 TLS evidence")
-            pending["loopback_s3_"].remove(prop)
-            timings["loopback_s3_tls"] = loopback_s3.verify(
-                json.loads(prop.get("value", ""), object_pairs_hook=unique_fields)
+                raise ValueError(f"missing loopback {backend.upper()} TLS evidence")
+            pending[prefix].remove(prop)
+            timings[field] = loopback_storage.verify(
+                backend,
+                json.loads(prop.get("value", ""), object_pairs_hook=unique_fields),
             )
         if issuer := issuer_measurements(case, name):
             timings.setdefault("issuer_tls", {})[ISSUER_TESTS[name]] = issuer
@@ -2880,11 +2887,14 @@ def qualify_focused(
         required = (("go", "ANTFLY_ISSUER_GO"),)
     if focus in PROXY_FOCUSES:
         tools["proxy"] = (proxy or OUT / "s3-tls-proxy").resolve(strict=True)
-        required = (
-            (("go", "ANTFLY_ISSUER_GO"), ("openssl", "ANTFLY_PQ_OPENSSL"))
-            if focus == ISSUER_FOCUS
-            else (("minio", None), ("aws", None))
-        )
+        required = {
+            ISSUER_FOCUS: (
+                ("go", "ANTFLY_ISSUER_GO"),
+                ("openssl", "ANTFLY_PQ_OPENSSL"),
+            ),
+            S3_FOCUS: (("minio", None), ("aws", None)),
+            GCS_FOCUS: (("fake-gcs-server", None),),
+        }[focus]
     elif proxy is not None:
         raise ValueError("unexpected proxy for this focus")
     env = local_environment(tools, required)
@@ -2898,6 +2908,8 @@ def qualify_focused(
         env["ANTFLY_ISSUER_PROXY"] = str(tools["proxy"])
     if focus == S3_FOCUS:
         env["ANTFLY_S3_TEST_TLS_PROXY"] = str(tools["proxy"])
+    if focus == GCS_FOCUS:
+        env["ANTFLY_GCS_TEST_TLS_PROXY"] = str(tools["proxy"])
     if matrix is MANAGED_CHECKPOINTS or focus in (
         ROTATION_FOCUS,
         RECLAIM_FOCUS,
