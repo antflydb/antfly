@@ -4854,6 +4854,17 @@ test "ranges on one field in a disjunction share a scan" {
     it = expected.iterator();
     while (it.next()) |doc| try testing.expect(scoped.contains(doc));
 
+    // Every matching range counts toward min_should_match.
+    const overlapping = [_]Filter{
+        .{ .range = .{ .field = "price", .min_val = 100 } },
+        .{ .range = .{ .field = "price", .max_val = 200 } },
+        .match_none,
+    };
+    var both = try (Filter{ .bool_filter = .{ .must = &.{}, .should = &overlapping, .must_not = &.{}, .min_should_match = 2 } }).execute(alloc, seg);
+    defer both.deinit();
+    try testing.expectEqual(@as(usize, 100), both.cardinality());
+    try testing.expect(both.contains(100) and both.contains(199));
+
     const bad = [_]Filter{
         .{ .range = .{ .field = "missing", .min_val = 0 } },
         .{ .range = .{ .field = "missing", .min_val = 5, .require_numeric_column = true } },
