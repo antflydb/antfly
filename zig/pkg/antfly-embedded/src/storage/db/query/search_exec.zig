@@ -45141,6 +45141,24 @@ test "optional numeric range disjunction compiles one scan and preserves scoped 
     const exact_hits = try snapshot.executeFilter(a, exact);
     defer a.free(exact_hits);
     try std.testing.expectEqualSlices(u32, &.{ 0, 4 }, exact_hits);
+
+    // Interleaving a second condition must not turn a long point list into
+    // one comparison per clause per row. Keep both comparison modes separate.
+    clauses[4] = .{ .match_none = {} };
+    clauses[6] = .{ .numeric_range = .{ .field = "rank", .min = 1.5, .max = 2.5 } };
+    boolean.should = &clauses;
+    const mixed = try search_mod.searchQueryToFilterArena(scratch, .{ .bool_query = boolean });
+    const children = mixed.bool_filter.should;
+    try std.testing.expectEqual(@as(usize, 4), children.len);
+    try std.testing.expectEqual(@as(usize, 2), children[0].range.points.len);
+    try std.testing.expectEqual(@as(usize, 36), children[1].range.points.len);
+    try std.testing.expect(children[2] == .match_none and children[3].range.points.len == 0);
+    const mixed_hits = try snapshot.executeFilter(a, mixed);
+    defer a.free(mixed_hits);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 4 }, mixed_hits);
+    var mixed_limited = try mixed.executeWithinScope(a, &snapshot.segments[0], 0, &scope, .{});
+    defer mixed_limited.deinit();
+    try std.testing.expect(mixed_limited.cardinality() == 2 and mixed_limited.contains(1) and mixed_limited.contains(2));
 }
 
 test "cold numeric range proof contention preserves filtered ANN eligibility" {

@@ -2010,20 +2010,7 @@ pub const RangeFilter = struct {
         return typed_dv.compareNumericValues(a, b) == .lt;
     }
 
-    /// Only membership with one required vote may discard duplicate clauses.
-    pub fn fusePointsArena(arena: Allocator, clauses: []const Filter) !?RangeFilter {
-        if (clauses.len < 2 or clauses[0] != .range) return null;
-        var result = clauses[0].range;
-        for (clauses) |clause| {
-            if (clause != .range) return null;
-            const candidate = clause.range;
-            if (!std.mem.eql(u8, result.field, candidate.field) or
-                (result.exact_bounds != null) != (candidate.exact_bounds != null) or
-                result.require_numeric_column != candidate.require_numeric_column or
-                candidate.closedPoint() == null) return null;
-        }
-        const points = try arena.alloc(typed_dv.NumericValue, clauses.len);
-        for (clauses, points) |clause, *point| point.* = clause.range.closedPoint().?;
+    fn sortedUniquePoints(points: []typed_dv.NumericValue) []const typed_dv.NumericValue {
         std.sort.pdq(typed_dv.NumericValue, points, {}, pointLess);
         var len: usize = 0;
         for (points) |point| {
@@ -2031,8 +2018,64 @@ pub const RangeFilter = struct {
             points[len] = point;
             len += 1;
         }
-        result.points = points[0..len];
-        return result;
+        return points[0..len];
+    }
+
+    /// Only membership with one required vote may discard duplicate clauses.
+    /// Retain the first slot of each group so unrelated clauses stay in order.
+    pub fn fusePointsArena(arena: Allocator, clauses: []Filter) ![]Filter {
+        if (clauses.len < 2) return clauses;
+        // A plain list needs just one allocation and no grouping table.
+        if (clauses[0] == .range) {
+            const first = clauses[0].range;
+            for (clauses) |clause| {
+                if (clause != .range or clause.range.closedPoint() == null or
+                    !std.mem.eql(u8, first.field, clause.range.field) or
+                    (first.exact_bounds != null) != (clause.range.exact_bounds != null) or
+                    first.require_numeric_column != clause.range.require_numeric_column) break;
+            } else {
+                const points = try arena.alloc(typed_dv.NumericValue, clauses.len);
+                for (clauses, points) |clause, *point| point.* = clause.range.closedPoint().?;
+                clauses[0].range.points = sortedUniquePoints(points);
+                return clauses[0..1];
+            }
+        }
+
+        const Group = struct {
+            slot: usize,
+            points: std.ArrayListUnmanaged(typed_dv.NumericValue) = .empty,
+        };
+        // Legacy numeric ranges round stored integers to f64. They must never
+        // share a lookup with exact bounds, even on the same column.
+        var legacy: std.StringArrayHashMapUnmanaged(Group) = .empty;
+        var exact: std.StringArrayHashMapUnmanaged(Group) = .empty;
+        var kept: usize = 0;
+        for (clauses, 0..) |clause, i| {
+            if (clause == .range) {
+                const range = clause.range;
+                if (range.closedPoint()) |point| {
+                    const groups = if (range.exact_bounds != null) &exact else &legacy;
+                    const entry = try groups.getOrPut(arena, range.field);
+                    const group = entry.value_ptr;
+                    if (entry.found_existing) {
+                        const first = &clauses[group.slot].range;
+                        if (group.points.items.len == 0) try group.points.append(arena, first.closedPoint().?);
+                        try group.points.append(arena, point);
+                        first.require_numeric_column = first.require_numeric_column or range.require_numeric_column;
+                        continue;
+                    }
+                    group.* = .{ .slot = kept };
+                }
+            }
+            if (kept != i) clauses[kept] = clause;
+            kept += 1;
+        }
+        for ([_][]Group{ legacy.values(), exact.values() }) |groups| {
+            for (groups) |group| {
+                if (group.points.items.len != 0) clauses[group.slot].range.points = sortedUniquePoints(group.points.items);
+            }
+        }
+        return clauses[0..kept];
     }
 
     fn matchesNumeric(self: RangeFilter, value: typed_dv.NumericValue) bool {
