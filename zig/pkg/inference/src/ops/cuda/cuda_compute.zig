@@ -17346,12 +17346,20 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
     const waste_budget = if (tight_fit) cudaTempCacheBudgetBytes(self) else 0;
     if (reuse_cached) {
         for (self.temp_buffers.buffers.items, 0..) |buffer, i| {
-            if (stable_reuse) {
-                if (buffer.len == len) {
-                    best_index = i;
-                    break;
-                }
-            } else if (buffer.len < best_len and self.runtime_policy.tempFits(buffer.len, len) and
+            // Stable reuse takes the least recently used exact size, else
+            // (as ordinary reuse does) the smallest idle buffer that fits,
+            // up to twice the size:
+            // a request whose sizes follow its depth (prefill chunk plans)
+            // otherwise missed every time and left the last request's
+            // sizes idle beside its own.
+            if (stable_reuse and buffer.len == len) {
+                best_index = i;
+                break;
+            }
+            // Stable reuse falls back only to a buffer at most twice the
+            // size, so a small request does not take the one a large
+            // request will ask for again.
+            if (buffer.len < best_len and self.runtime_policy.tempFits(buffer.len, len) and (!stable_reuse or buffer.len / 2 <= len) and
                 (!tight_fit or request_high_water.fits(buffer.len, len, self.request_high_water.waste, waste_budget)))
             {
                 best_index = i;
@@ -17771,6 +17779,24 @@ test "a CUDA plan arena idle on an idle stream gives its buffer up while a new f
     releaseDeviceBuffer(&compute, &second);
     plan_arena.endForward(ctx, true);
     try std.testing.expectEqual(@as(u64, 0), plan_arena.divergence(&compute).count);
+}
+
+test "CUDA stable temporary reuse takes an idle buffer up to twice the size when no exact one is idle" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    try trimTemporaryCache(&compute, 0);
+    compute.runtime_policy.stable_temp_reuse = true;
+    var big = try allocDeviceBuffer(&compute, 3 << 20);
+    const address = big.ptr;
+    releaseDeviceBuffer(&compute, &big);
+    if (compute.temp_buffers.bytes != 3 << 20) return error.SkipZigTest;
+    // Half the size or less would take it from a larger request.
+    var small = try allocDeviceBuffer(&compute, 1 << 20);
+    try std.testing.expect(small.ptr != address);
+    releaseDeviceBuffer(&compute, &small);
+    var fits = try allocDeviceBuffer(&compute, 2 << 20);
+    try std.testing.expectEqual(address, fits.ptr);
+    releaseDeviceBuffer(&compute, &fits);
 }
 
 test "CUDA idle temporaries retire past the deferred-free budget without a forced drain" {
