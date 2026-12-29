@@ -699,10 +699,8 @@ pub const Registry = struct {
             .topology_epoch = 0,
         };
         var transport: ParticipantTransport = undefined;
-        try transport.init(self.server);
         const normalized = try context.platformDeadline();
-        transport.local_worker.recovery_deadline_ns = normalized.deadline_ns;
-        if (transport.hosted) transport.hosted_worker.recovery_deadline_ns = normalized.deadline_ns;
+        try transport.init(self.server, normalized.deadline_ns);
         const worker = transport.worker();
         (if (normalized.deadline_ns) |deadline|
             worker.resolveGroupUntil(a, part.route.route.group_id, part.table_name, request, deadline)
@@ -1261,12 +1259,8 @@ fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []co
                     return error.MetadataMutationOutcomeUnknown;
                 }
                 var transport: ParticipantTransport = undefined;
-                try transport.init(server);
-                const pass_deadline = @import("antfly_platform").time.monotonicNs() +| distributed.external_recovery_pass_timeout_ns;
-                const normalized = try context.platformDeadline();
-                const deadline = @min(normalized.deadline_ns orelse pass_deadline, pass_deadline);
-                transport.local_worker.recovery_deadline_ns = deadline;
-                if (transport.hosted) transport.hosted_worker.recovery_deadline_ns = deadline;
+                const deadline = try recoveryPassDeadline(context);
+                try transport.init(server, deadline);
                 _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), seal.identity.operation_id, @import("antfly_platform").time.realtimeNs(), .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = deadline }) catch |err| {
                     const classified = sessionPhysicalRecoveryFailure(err);
                     if (classified == error.MetadataMutationOutcomeUnknown) return classified;
@@ -1392,11 +1386,9 @@ pub fn advanceWork(server: *http.ApiHttpServer, after: *?[16]u8) !void {
         return;
     }
     if (server.table_writes == null) return;
-    const deadline = time.monotonicNs() +| distributed.external_recovery_pass_timeout_ns;
+    const deadline = try recoveryPassDeadline(source.context);
     var transport: ParticipantTransport = undefined;
-    try transport.init(server);
-    transport.local_worker.recovery_deadline_ns = deadline;
-    if (transport.hosted) transport.hosted_worker.recovery_deadline_ns = deadline;
+    try transport.init(server, deadline);
     _ = try distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), record.identity.operation_id, now_ns, .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = deadline });
 }
 const sql_session = local.sql_session;
@@ -1411,26 +1403,99 @@ fn databaseIdentity(root: *execution.Adapter, a: A) !u64 {
     return error.DatabaseNotFound;
 }
 
+// Each recovery pass gets a fresh delivery quantum, bounded by the
+// remaining caller or maintenance budget.
+fn recoveryPassDeadline(context: local.api_operation.RequestContext) !u64 {
+    const pass_deadline = @import("antfly_platform").time.monotonicNs() +| distributed.external_recovery_pass_timeout_ns;
+    const normalized = try context.platformDeadline();
+    return @min(normalized.deadline_ns orelse pass_deadline, pass_deadline);
+}
+
 const ParticipantTransport = struct {
     local_worker: distributed.LocalTableWriteParticipantWorker,
     hosted_worker: distributed.HostedParticipantWorker,
     fallback: @import("../../table_router.zig").CatalogBackedGroupRouter,
     hosted: bool,
 
-    fn init(self: *@This(), server: *http.ApiHttpServer) !void {
+    // Fanout checks its deadline between steps. Routing and terminal
+    // acknowledgements within a step must observe the same cutoff. Start
+    // each pass with a private copy of the original routing budget.
+    fn init(self: *@This(), server: *http.ApiHttpServer, platform_deadline_ns: ?u64) !void {
         const writes = server.table_writes orelse return error.UnsupportedSqlExecution;
         self.fallback = @import("../../table_router.zig").CatalogBackedGroupRouter.init(server.catalogSource(), server.localSessionNodeId());
         self.local_worker = distributed.LocalTableWriteParticipantWorker.init(writes);
+        self.local_worker.recovery_deadline_ns = platform_deadline_ns;
         self.hosted = server.cfg.deployment_mode != .standalone;
         if (self.hosted) {
             self.hosted_worker = distributed.HostedParticipantWorker.init(server.catalogSource(), server.cfg.session_router orelse self.fallback.router(), writes, server.cfg.session_executor orelse return error.UnsupportedSqlExecution);
+            self.hosted_worker.recovery_deadline_ns = platform_deadline_ns;
+            const clock = &self.hosted_worker.router.budget.clock;
+            if (clock.deadlineFrom(.{ .deadline_ns = platform_deadline_ns })) |end|
+                clock.deadline_ns = @min(clock.deadline_ns orelse end, end);
             _ = self.hosted_worker.withInternalServiceAuth(server.cfg.internal_service_secret, server.cfg.internal_service_issuer);
         }
     }
+
     fn worker(self: *@This()) distributed.ParticipantWorker {
         return if (self.hosted) self.hosted_worker.worker() else self.local_worker.worker();
     }
 };
+
+test "SQL prepared native retirement bounds recovery passes by the remaining caller budget" {
+    const time = @import("antfly_platform").time;
+    const borrow = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io);
+    try std.testing.expectError(error.DeadlineExceeded, recoveryPassDeadline(.{ .deadline_ns = 0, .deadline_io = borrow }));
+    const cap = distributed.external_recovery_pass_timeout_ns;
+    const before = time.monotonicNs();
+    const deadline = try recoveryPassDeadline(.{ .deadline_io = borrow });
+    try std.testing.expect(deadline >= before +| cap);
+    try std.testing.expect(deadline <= time.monotonicNs() +| cap);
+    const caller = time.monotonicNs() +| cap / 2;
+    try std.testing.expectEqual(caller, try recoveryPassDeadline(.{ .deadline_ns = caller }));
+}
+
+test "SQL prepared native retirement scopes participant acknowledgements to one delivery pass" {
+    const Probe = struct {
+        fn status(_: *anyopaque) !@import("../../../metadata/api.zig").MetadataStatus {
+            return error.UnexpectedDelivery;
+        }
+        fn batch(_: *anyopaque, _: A, _: []const u8, _: local.storage_db_types.BatchRequest) !?void {
+            return error.UnexpectedDelivery;
+        }
+        fn send(_: *anyopaque, _: A, _: local.common_http_http_common.HttpRequest) !local.common_http_http_common.HttpResponse {
+            return error.UnexpectedDelivery;
+        }
+    };
+    const catalog = @import("../../table_catalog.zig").emptyCatalogSource();
+    var routes = @import("../../table_router.zig").CatalogBackedGroupRouter.init(catalog, 1);
+    for ([_]bool{ false, true }) |hosted| {
+        var server = http.ApiHttpServer.init(std.testing.allocator, .{
+            .imported_runtime_io = .{ .api = std.testing.io },
+            .deployment_mode = if (hosted) .distributed else .standalone,
+            .session_router = routes.router().withBudget(.{ .clock = .{ .deadline_ns = 7 } }),
+            .session_executor = .{ .ptr = &routes, .vtable = &.{ .execute = Probe.send } },
+        }, .{ .ptr = &routes, .vtable = &.{ .status = Probe.status } }, null, .{ .ptr = &routes, .vtable = &.{ .batch = Probe.batch } });
+        defer server.deinit();
+        var transport: ParticipantTransport = undefined;
+        try transport.init(&server, 0);
+        try std.testing.expectEqual(hosted, transport.hosted);
+        if (hosted) try std.testing.expectEqual(@as(?u64, 0), transport.hosted_worker.router.budget.clock.deadline_ns);
+        const participant = transport.worker();
+        try std.testing.expectError(error.CommitDecisionUnknown, participant.acknowledgeGroup(std.testing.allocator, 1, "child", .{ .txn_id = @splat(1), .participant = "parent" }));
+        try std.testing.expectError(error.CommitDecisionUnknown, participant.acknowledgeManyGroup(std.testing.allocator, 1, "child", .{ .txn_id = @splat(1), .participants = &.{"parent"} }));
+
+        // A later retry gets its own cutoff and the original router budget.
+        for ([_]?u64{ 10, null }) |limit| {
+            try transport.init(&server, limit);
+            try std.testing.expectEqual(limit, transport.local_worker.recovery_deadline_ns);
+            if (hosted) {
+                try std.testing.expectEqual(limit, transport.hosted_worker.recovery_deadline_ns);
+                try std.testing.expectEqual(@as(?u64, 7), transport.hosted_worker.router.budget.clock.deadline_ns);
+            }
+        }
+        try std.testing.expectEqual(@as(?u64, 7), server.cfg.session_router.?.budget.clock.deadline_ns);
+    }
+}
 
 fn identifiedGraphOutcome(decision: registry.Decision, participant_count: usize) !distributed.CommitOutcome {
     if (decision.status == .committed) return .{ .committed = .{ .participant_count = participant_count } };
@@ -1454,8 +1519,8 @@ fn resumeIdentifiedGraph(source: *Registry, a: A, request: registry.GraphRequest
     if (!pending.identity.principal.eql(source.actor.principal()) or pending.identity.database_id != source.database_id) return error.Forbidden;
     if (!std.meta.eql(pending.identity.graph_request.?, request)) return error.RequestConflict;
     var transport: ParticipantTransport = undefined;
-    try transport.init(source.server);
     const deadline = try source.context.platformDeadline();
+    try transport.init(source.server, deadline.deadline_ns);
     const recovered = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), request.operationId(), @import("antfly_platform").time.realtimeNs(), .{
         .fanout_io = source.server.sharedApiIo(),
         .external_deadline_ns = deadline.deadline_ns,
@@ -1749,11 +1814,10 @@ fn commitStateless(
     };
     source.stateless_admission = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
     var transport: ParticipantTransport = undefined;
-    try transport.init(server);
+    const options = try preparationOptions(server, context);
+    try transport.init(server, options.external_deadline_ns);
     const worker = transport.worker();
     const authority = source.authority();
-    const normalized = try context.platformDeadline();
-    const options: distributed.ExecuteOptions = .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = normalized.deadline_ns };
     const prepared = cohort.prepare(scratch, worker, authority, identity, options) catch |err| {
         std.log.debug("Stateless transaction preparation failed err={s}", .{@errorName(err)});
         // Abort only a still-undecided preparation. A lost metadata response
@@ -1873,12 +1937,11 @@ fn commitGeneratedGraphPublication(
 ) !void {
     var source: Registry = .{ .server = server, .context = context, .database_id = 1 };
     var transport: ParticipantTransport = undefined;
-    try transport.init(server);
+    const options = try preparationOptions(server, context);
+    try transport.init(server, options.external_deadline_ns);
     const worker = transport.worker();
     var authority = source.authority();
     authority.generated_source_seal = source_seal;
-    const normalized = try context.platformDeadline();
-    const options: distributed.ExecuteOptions = .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = normalized.deadline_ns };
     const cut = try source.snapshot(a, .{ .operation = transaction });
     const now = @import("antfly_platform").time.realtimeNs();
     const incarnation = std.fmt.bytesToHex(cut.incarnation, .lower);
@@ -2015,7 +2078,8 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         return err;
     };
     var transport: ParticipantTransport = undefined;
-    if (cohort.manifest.len != 0) try transport.init(server);
+    const participant_options = try preparationOptions(server, context);
+    if (cohort.manifest.len != 0) try transport.init(server, participant_options.external_deadline_ns);
     // Ordinary COMMIT and ROLLBACK settle the already-owned command.
     // Explicit PREPARE TRANSACTION continues to require a catalog actor.
     const actor = try @import("../recovery/authorization_recovery.zig").lockActor(server, user);
@@ -2096,7 +2160,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         diagnoseScopedFailure(.command, err, @errorReturnTrace());
         return err;
     };
-    const participant_options = try preparationOptions(server, context);
+    try context.ensureActive();
     var rejection: SessionAbort = .{ .rollback_owner = if (abort) try identity.owner(a) else null };
     var plan = (server.txn_sessions.sealExternalPlanWithGuard(server.alloc, id, seal, encoded, guard) catch |err| {
         diagnoseScopedFailure(.seal, err, @errorReturnTrace());
@@ -2190,8 +2254,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     }, .constraint_failure = constraint_failure, .reconciliation_id = id };
 }
 
-// Convert before sealing. Explicit PREPARE and session COMMIT must
-// bound lock preparation and participant delivery by the same caller clock.
+// Convert once for both participant delivery and the enclosing fanout.
 fn preparationOptions(server: *http.ApiHttpServer, context: local.api_operation.RequestContext) !distributed.ExecuteOptions {
     return .{
         .fanout_io = server.sharedApiIo(),
@@ -2237,13 +2300,13 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
         if (record.decision == null or (record.decision.?.status == .committed) != committed) return error.ExternalTransactionDecisionChanged;
         root.outcome_transaction_id = std.fmt.bytesToHex(record.identity.txn_id, .lower);
         var transport: ParticipantTransport = undefined;
-        transport.init(server) catch return error.SqlTransactionOutcomeUnknown;
+        // All retries deliver the same durable decision. Apply the fallback
+        // only to an unbounded request, once for the whole resolution loop.
         const time = @import("antfly_platform").time;
         const deadline = context.deadline_ns orelse time.monotonicNs() +| 30 * std.time.ns_per_s;
         source.context.deadline_ns = deadline;
         source.context.deadline_io = null;
-        transport.local_worker.recovery_deadline_ns = deadline;
-        if (transport.hosted) transport.hosted_worker.recovery_deadline_ns = deadline;
+        transport.init(server, deadline) catch return error.SqlTransactionOutcomeUnknown;
         while (true) {
             source.context.ensureActive() catch return error.SqlTransactionOutcomeUnknown;
             const finished = pass: {
@@ -2344,7 +2407,8 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
     defer cohort.deinit(scratch);
     try @import("data_locks.zig").attachPreparation(server, scratch, root.context, id, &cohort);
     var transport: ParticipantTransport = undefined;
-    try transport.init(server);
+    const participant_options = try preparationOptions(server, root.context);
+    try transport.init(server, participant_options.external_deadline_ns);
     const encoded = try transactions.encodeExecutionPlan(server.alloc, signed);
     defer server.alloc.free(encoded);
     var source: Registry = .{ .server = server, .context = root.context, .database_id = try databaseIdentity(root, scratch) };
@@ -2357,7 +2421,7 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
     const now = @import("antfly_platform").time.realtimeNs();
     const identity: registry.Identity = .{ .history_completion = if (cohort.history) |history| history.plan.admission else null, .lock_scope = if (root.context.sql_command_fence) |fence| .{ .backend = fence.backend, .command = fence.command } else null, .session = .{ .owner_node_id = server.localSessionNodeId(), .connection_id = state.connection_id, .standalone = cut.standalone }, .gid = command.gid, .database_id = source.database_id, .native_service = root.context.native_service, .principal = actor.principal(), .txn_id = id, .operation_id = operation_id, .metadata_incarnation = std.fmt.bytesToHex(cut.incarnation, .lower), .begin_timestamp = info.begin_timestamp, .expires_at_unix_ns = try std.math.add(u64, now, 5 * std.time.ns_per_min), .plan_digest = try registry.planDigest(encoded), .manifest_digest = try registry.manifestDigest(scratch, cohort.manifest, std.fmt.bytesToHex(cut.incarnation, .lower)) };
     const seal: transactions.ExternalPreparationSeal = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
-    const participant_options = try preparationOptions(server, root.context);
+    try root.context.ensureActive();
     var plan = (try server.txn_sessions.sealExternalEncodedExecutionPlan(server.alloc, id, seal, encoded)) orelse return error.SqlTransactionNotActive;
     defer plan.deinit();
     sealed = true;
