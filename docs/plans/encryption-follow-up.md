@@ -1,4 +1,25 @@
-# Encryption qualification after [PR #2274](https://github.com/antflydb/antfly/pull/2274)
+# Encryption qualification after [PR #2289](https://github.com/antflydb/antfly/pull/2289)
+
+PR #2289 merged checkpoint `98a505915b` into main at `a41203f0dc` by
+admin override while checks were outstanding. The merge and checkpoint
+have identical file trees. The earlier evidence below remains scoped to
+the builds it names.
+
+## Checks for the #2289 checkpoint
+
+Use `-Dlocal-inference=false -Dstrip=true -j1` for encryption builds.
+Run focused correctness checks in Debug and measure performance in ReleaseFast.
+
+- [ ] Record the packaged CLI, shared library and managed recovery driver
+  results. Check live spool mount loss, offline rekey and voter replacement.
+- [ ] Verify the restore deadline and admitted-job receipt against the
+  packaged CLI. Check encrypted snapshot transfer and interrupted publication
+  on both consensus backends.
+- [ ] Reconcile outstanding CI results with the Linux owner and large
+  full-text qualification runs. Record the architecture and build identity
+  for each result.
+- [ ] Keep hosted GCP recovery and deployed hybrid TLS evidence separate
+  from local drills. Keep AWS qualification offline.
 
 [PR #2011](https://github.com/antflydb/antfly/pull/2011) established the
 original baseline at `2fd5922bae`. PR #2274 merged `dac7355183` at
