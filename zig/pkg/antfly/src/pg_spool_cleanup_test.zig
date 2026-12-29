@@ -39,6 +39,7 @@ pub const Service = struct {
     proposals: u64 = 0,
     lose_ack: bool = false,
     lose_ack_at: ?u64 = null,
+    unresolved_before_apply: bool = false,
     max_topology_protocol: u16 = control.protocol_version,
     pub fn ensureTableTopologyProtocolReadyWithContext(self: *@This(), _: anytype, version: u16) !void {
         try std.testing.expect(version >= control.protocol_version and version <= self.max_topology_protocol);
@@ -48,6 +49,7 @@ pub const Service = struct {
         return self.store;
     }
     pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: anytype) !u64 {
+        if (self.unresolved_before_apply) return error.MetadataMutationOutcomeUnknown;
         try self.store.applyStandaloneCommand(group, .{ .apply_changefeed_control = command.apply_changefeed_control });
         self.proposals += 1;
         return self.proposals;
