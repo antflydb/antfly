@@ -4053,6 +4053,52 @@ Still not done:
   the excess is a transient during the request that grows with depth. Not
   attributed.
 
+#### The transient at the window: attributed and removed
+
+`ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN=1` (32 MiB steps) on the head's
+server at 130,898 tokens named it (measured). The prompt's first write
+gave each E2B global layer one 127.91 MiB plane per key and value: the
+request replay capacity, `alignForward(prompt + 65, 16)` = 130,976
+tokens. The first planned decode step then reserved 256 tokens ahead of
+its row (`planned_step_reserve_tokens`), to 131,072, past the planes, so
+`CudaKvDeviceStorage.ensureLayer` doubled every global plane to 261,952
+tokens (+1,535 MiB) and kept the old ones in `retired_growth` until the
+sequence was released (+768 MiB): the whole transient. Prefill itself did
+not double.
+
+Fix (77e33f2a9b): `preparePromptState` reserves a replayed request's
+last-step pages, the replay capacity or the planned reserve past the last
+row where that is more, before its prompt
+(`NativeDecodeState.reserveFreshReplayKvCapacity`), and `ensureLayer`
+takes reserved pages in one allocation instead of doubling. The rest of
+the excess was the CUDA temporary cache: stable reuse took only an
+exact-size idle buffer, and the prefill scratch shrinks with depth (35,
+32.7 and 29.05 MiB groups of four at 4k, 31k and 131k), so a warm server
+kept every earlier request's sizes. The plan memory owner's bda18757c7
+lets stable reuse take the smallest idle buffer up to twice the size.
+
+Two warm servers, one request per depth in order, 65 greedy tokens, same
+nonce, quiet GPU except where noted (others up to 41%). Peak device MiB
+as nvidia-smi attributes it; llama.cpp's is its constant at `-c 131072`.
+Every row is the planned path; the 65-token texts of all three arms are
+identical at every depth.
+
+| Model | Tokens | Head | + KV reservation | + temp reuse | llama.cpp | Last / llama.cpp |
+|-------|--------|------|------------------|--------------|-----------|------------------|
+| E2B | 4,030 | 2,275 | 2,273 | 1,949 | 2,623 | 0.74 |
+| E2B | 31,768 | 2,811 | 2,440 | 2,117 | 2,623 | 0.81 |
+| E2B | 130,898 | 4,811 | 3,272 | 2,731 | 2,623 | 1.04 |
+| E4B | 4,030 | 4,404 | 4,402 | 3,936 | 5,345 | 0.74 |
+| E4B | 31,768 | 5,790 | 4,795 | 4,361 | 5,345 | 0.82 |
+| E4B | 130,898 | 10,692 | 6,656 | 5,929 | 5,345 | 1.11 |
+
+Prefill and decode times did not move outside noise (E2B 131k: 17.6 /
+17.5 s prefill, 18.1 / 18.2 ms a step without and with the temp reuse;
+E4B 131k: 30.3 / 30.0 s, 33.6 / 33.0 ms).
+Debug CUDA filters for KV capacity, prefill reservation, windowed layers,
+replay capacity and retired allocations: 30 passed, 2 skipped (Metal),
+including the new 131k one-allocation test.
+
 ## EmbeddingGemma 2, LightOnOCR-3 and Whisper against their references on Metal, 2026-12-22
 
 One M4 Max (36 GB, shared with other tenants; load average 3 to 6 during
