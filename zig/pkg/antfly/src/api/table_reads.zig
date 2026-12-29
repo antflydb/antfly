@@ -3716,7 +3716,7 @@ pub const ProvisionedTableReadSource = struct {
                 {
                     const start = platform_time.monotonicNs();
                     defer times.readers_ns = platform_time.monotonicNs() -| start;
-                    try validateStatementDelivery(self.pins.readers, req);
+                    try validateStatementDelivery(self.pins.alloc, self.pins.readers, req);
                 }
                 if (local) {
                     const authority_start = platform_time.monotonicNs();
@@ -7019,7 +7019,7 @@ pub const ProvisionedTableReadSource = struct {
         statementPhase(self, start_ns, "execute", 0);
         defer statementPhase(self, start_ns, "executed", 0);
         const pins = &handle.pins;
-        var meta: query_api.QueryResponseMeta = .{ .shard_count = @intCast(groups.len), .merged = true };
+        var meta: query_api.QueryResponseMeta = .{ .shard_count = @intCast(groups.len), .merged = groups.len > 1 };
         defer meta.deinit(alloc);
         const ranked = try statementWindow(statementRetrievalInput(req));
         const runtime = self.managedReadRuntimeConfig().forTable(table);
@@ -12495,6 +12495,43 @@ test "retained read client search cohort keeps typed count exclusions on the ind
     try std.testing.expectError(error.UnsupportedQueryRequest, textCountShardRequest(scratch.allocator(), req));
 }
 
+test "retained read client search cohort keeps scoped member count authority on direct and routed pins" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var parsed = try query_api.parsePublicQueryRequest(a, null, "docs",
+        \\{"full_text_index":"brief_search","full_text_search":{"field":"statement","match":"updated"},"highlight":{"fields":["statement"]},"count":true,"limit":0}
+    );
+    defer parsed.deinit(a);
+    var req = parsed.req;
+    req.authorization_filter_query_json = "{\"doc_id\":[\"allowed\"]}";
+    req.filter_query_json = req.authorization_filter_query_json;
+    req.recorded_context_audience = .{ .artifacts = &.{"brief"}, .allowed_source_ids = &.{"t:1"} };
+    req.index_alias_fences = &.{.{ .name = "brief_search", .incarnation = 91 }};
+    try std.testing.expect(!tables_api.activePrimaryRows(true, req));
+    const direct = (try directRankedShardRequest(scratch, true, req)) orelse return error.TestUnexpectedResult;
+    var routed = try textCountShardRequest(scratch, req);
+    try std.testing.expectEqualStrings(req.authorization_filter_query_json, routed.authorization_filter_query_json);
+    try prepareInlineAuthority(scratch, &routed);
+    for ([_]db_mod.types.SearchRequest{ direct, routed }) |owner| {
+        try std.testing.expect(owner.limit == 0 and owner.offset == 0 and !owner.count_only);
+        try std.testing.expect(owner.highlight == null and !owner.include_stored and owner.fields.len == 0);
+        try std.testing.expect(owner.authorization_filter_query_json.len == 0);
+        try std.testing.expectEqualStrings(req.authorization_filter_query_json, owner.filter_query_json);
+        try std.testing.expectEqualDeep(req.index_alias_fences, owner.index_alias_fences);
+        try std.testing.expectEqualDeep(req.recorded_context_audience, owner.recorded_context_audience);
+        try std.testing.expectEqualStrings("brief_search", owner.full_text_queries[0].index_name);
+    }
+    try std.testing.expect(req.highlight != null);
+    try std.testing.expect(try directRankedShardRequest(scratch, false, req) == null);
+    var parent = req;
+    parent.return_mode = .parent;
+    try std.testing.expectError(error.UnsupportedQueryRequest, textCountShardRequest(scratch, parent));
+    req.filter_query_json = "";
+    try std.testing.expectError(error.Forbidden, directRankedShardRequest(scratch, true, req));
+}
+
 test "retained read client search cohort direct sorted first page uses primary rows only on a live timeline" {
     const a = std.testing.allocator;
     var req = db_mod.types.SearchRequest{
@@ -12502,12 +12539,21 @@ test "retained read client search cohort direct sorted first page uses primary r
         .offset = 2,
         .order_by = &.{.{ .field = "_id" }},
         .filter_query_json = "{\"doc_id\":[\"allowed\"]}",
+        .authorization_filter_query_json = "{\"doc_id\":[\"allowed\"]}",
     };
     const direct = (try directRankedShardRequest(a, true, req)) orelse return error.TestUnexpectedResult;
     const routed = (try scopedRankedShardRequest(a, req, true)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualDeep(routed.order_by, direct.order_by);
     try std.testing.expectEqualStrings("_id", direct.order_by[0].field);
     try std.testing.expectEqualStrings(req.filter_query_json, direct.filter_query_json);
+    try std.testing.expect(direct.authorization_filter_query_json.len == 0);
+    try std.testing.expectEqualStrings(req.filter_query_json, req.authorization_filter_query_json);
+    var missing = req;
+    missing.filter_query_json = "";
+    try std.testing.expectError(error.Forbidden, directRankedShardRequest(a, true, missing));
+    var scoped_scan = req;
+    scoped_scan.value_search_execution.allow_scan = true;
+    try std.testing.expectError(error.UnsupportedQueryRequest, directRankedShardRequest(a, true, scoped_scan));
     try std.testing.expectEqual(5, direct.limit);
     try std.testing.expectEqual(0, direct.offset);
     try std.testing.expect(try directRankedShardRequest(a, false, req) == null);
@@ -12931,9 +12977,15 @@ pub fn ownerRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchReq
 }
 
 fn directRankedShardRequest(alloc: std.mem.Allocator, active: bool, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
-    // Direct provisioned reads have the same primary membership pages
-    // as routed owners, including the ascending ID order without an index.
-    return planShard(alloc, req, false, tables_api.activePrimaryRows(active, req));
+    // Direct pins carry the same filters and zero-window counts as routed
+    // owners. Graph predicates never reach this path.
+    const primary = tables_api.activePrimaryRows(active, req);
+    var shard = if (!primary and requiresStatementCount(active, req))
+        try textCountShardRequest(alloc, req)
+    else
+        (try planShard(alloc, req, false, primary)) orelse return null;
+    if (active) try prepareInlineAuthority(alloc, &shard);
+    return shard;
 }
 
 pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?db_mod.types.SearchRequest {
@@ -12966,14 +13018,18 @@ fn requiresStatementCount(active: bool, req: db_mod.types.SearchRequest) bool {
 fn textCountShardRequest(arena: std.mem.Allocator, req: db_mod.types.SearchRequest) !db_mod.types.SearchRequest {
     if (!requiresStatementCount(true, req) or !queryNeedsDistributedTextStats(req) or
         req.full_text_queries.len > 1 or req.order_by.len != 0 or req.merge_config != null or
-        req.highlight != null or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
+        (req.highlight != null and req.return_mode != .member) or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
         (req.return_mode != .parent and req.return_mode != .member)) return error.UnsupportedQueryRequest;
     if ((req.filter_text != null or req.exclusion_text != null) and
         (req.full_text_queries.len != 0 or req.query != .match_all or req.full_text == null))
         return error.UnsupportedQueryRequest;
     // Reuse the zero-window count plan. This also transfers any distributed
     // floor to the coordinator and removes coordinator-only grant callbacks.
-    return (try planShard(arena, req, true, true)) orelse error.UnsupportedQueryRequest;
+    // A member count returns no hits to highlight. Keep its selected list,
+    // filters, grants and source fences while dropping only hit decoration.
+    var input = req;
+    input.highlight = null;
+    return (try planShard(arena, input, true, true)) orelse error.UnsupportedQueryRequest;
 }
 
 fn scopedRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest, allow_primary: bool) !?db_mod.types.SearchRequest {
@@ -14089,7 +14145,7 @@ pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u
     errdefer pending.deinit(alloc);
     var result = try executeRankedStatement(.{}, null, alloc, group_ids, req, ranked, &pending, requested_limit, null, null);
     errdefer result.deinit();
-    try validateStatementDelivery(try ranked.orderedReaders(group_ids), req);
+    try validateStatementDelivery(alloc, try ranked.orderedReaders(group_ids), req);
     out.shard_count = pending.shard_count;
     out.shard_reads = pending.shard_reads;
     out.aggregation_execution = pending.aggregation_execution;
@@ -14112,10 +14168,16 @@ fn requireLiveStatementPolicy(a: std.mem.Allocator, catalog: table_catalog.Catal
     try checkQueryDeadline(req);
 }
 
-fn validateStatementDelivery(readers: anytype, req: db_mod.types.SearchRequest) !void {
+fn validateStatementDelivery(alloc: std.mem.Allocator, readers: anytype, req: db_mod.types.SearchRequest) !void {
     for (readers) |*entry| {
         try checkQueryDeadline(req);
-        try entry.value.validateCurrent();
+        // A remote validation RPC checks the owning statement at delivery.
+        // A direct pin must perform that same check before releasing a page.
+        if (comptime @hasDecl(@TypeOf(entry.value), "validateDelivery")) {
+            try entry.value.validateDelivery(alloc);
+        } else {
+            try entry.value.validateCurrent();
+        }
     }
     try checkQueryDeadline(req);
 }
@@ -14372,7 +14434,7 @@ fn executeRankedStatement(statement_id: StatementTrace, io_impl: ?FanoutIo, allo
         defer if (statement_id.stats) |stats| stats.observeMerge(platform_time.monotonicNs() -| merge_start, 0);
         break :merging if (fuse_lists)
             try statement_fusion.mergeCaptured(alloc, req, results, if (aggregate) &domain_rows else null, if (relation) |r| r.original.captured_relations else &.{})
-        else if ((req.count_only or req.limit == 0) and (local_query_contract.primaryStatementRows(req) or requiresStatementCount(routed_pins, req)))
+        else if ((req.count_only or req.limit == 0) and (local_query_contract.primaryStatementRows(req) or requiresStatementCount(routed_pins or ranked.read_time != null, req)))
             try mergeStatementCounts(alloc, results)
         else if (numeric and (req.count_only or req.limit == 0))
             db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = @intCast(total) }
@@ -38526,7 +38588,7 @@ fn implementationTests() type {
                 defer meta.deinit(a);
                 var result = try executeRankedCohort(a, &groups, req, &pins, &meta);
                 defer result.deinit();
-                try validateStatementDelivery(&readers, req);
+                try validateStatementDelivery(a, &readers, req);
                 try std.testing.expectEqual(2, meta.shard_reads.len);
                 try std.testing.expectEqual(0, result.hits.len);
                 try std.testing.expect(result.total_hits_relation == .exact);

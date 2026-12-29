@@ -2331,6 +2331,33 @@ pub fn activePrimaryRows(active: bool, req: db_mod.types.SearchRequest) bool {
     return liveDocumentStatement(active, req) and @import("antfly_local_sources").api_local_query_contract.primaryStatementRows(req);
 }
 
+// Filter-only member counts have an implicit match-all text list. When
+// the published default also indexes generated members, primary documents
+// alone cannot supply its cardinality. Use the same routes as source grants.
+fn defaultMemberCountIndex(
+    alloc: std.mem.Allocator,
+    table: *const metadata_table_manager.TableRecord,
+    req: db_mod.types.SearchRequest,
+) !?[]u8 {
+    if (req.return_mode != .member or (req.limit != 0 and !req.count_only) or req.order_by.len != 0 or
+        req.full_text == null or req.full_text.? != .match_all or table.indexes_json.len == 0 or
+        (req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0 and req.filter_text == null and req.exclusion_text == null) or
+        try @import("distributed_reachable.zig").hasPredicate(alloc, req)) return null;
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, table.indexes_json, .{});
+    if (catalog != .object) return error.InvalidTableIndexMetadata;
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    try index_metadata.aliases.addDefaultTextSources(a, catalog, &names);
+    if (names.count() == 0) return null;
+    const active = (try selectActiveFullTextIndexName(a, table)) orelse return error.UnsupportedQueryRequest;
+    const config = catalog.object.get(active) orelse return error.InvalidTableIndexMetadata;
+    if (!index_metadata.aliases.usesDefaultTextSources(config)) return null;
+    return try alloc.dupe(u8, active);
+}
+
 pub fn routeQueryRequestToActiveReadIndex(
     alloc: std.mem.Allocator,
     table: *const metadata_table_manager.TableRecord,
@@ -2341,15 +2368,19 @@ pub fn routeQueryRequestToActiveReadIndex(
     // The default text index is incidental for exact row reductions.
     // Binding it here changes owner admission and can force independent
     // shard reads. Explicit index selections still follow normal routing.
-    if (timelinePrimaryRows(table, req.*) or @import("antfly_local_sources").api_local_query_contract.primaryReduction(req.*) or try primaryReachablePage(alloc, req.*)) return;
-    const hybrid_background = try needsHybridBackground(alloc, req.*);
+    const primary = timelinePrimaryRows(table, req.*);
+    if (!primary and (@import("antfly_local_sources").api_local_query_contract.primaryReduction(req.*) or try primaryReachablePage(alloc, req.*))) return;
+    const hybrid_background = !primary and try needsHybridBackground(alloc, req.*);
     if (!hybrid_background and !queryNeedsPrimaryTextIndex(req.*)) return;
 
-    const active_name = (try selectActiveFullTextIndexName(alloc, table)) orelse {
-        if (hybrid_background) return error.UnsupportedQueryRequest;
-        if (req.full_text != null and req.primary_text_index_name == null) try checkAmbiguousTextIndex(alloc, table);
-        return;
-    };
+    const active_name = if (primary)
+        (try defaultMemberCountIndex(alloc, table, req.*)) orelse return
+    else
+        (try selectActiveFullTextIndexName(alloc, table)) orelse {
+            if (hybrid_background) return error.UnsupportedQueryRequest;
+            if (req.full_text != null and req.primary_text_index_name == null) try checkAmbiguousTextIndex(alloc, table);
+            return;
+        };
     errdefer alloc.free(active_name);
 
     if (hybrid_background) {
@@ -7138,6 +7169,57 @@ test "metadata.query routing selects read schema full text index" {
     defer if (reduction.primary_text_index_name) |name| std.testing.allocator.free(name);
     try routeQueryRequestToActiveReadIndex(std.testing.allocator, &table, &reduction);
     try std.testing.expect(reduction.index_name == null and reduction.primary_text_index_name == null);
+}
+
+test "metadata.query filtered member counts bind only the published mixed default list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var table: metadata_table_manager.TableRecord = .{
+        .table_id = 7,
+        .name = "docs",
+        .schema_json = default_schema_json,
+        .indexes_json =
+        \\{"full_text_index_v0":{"type":"full_text","_index_incarnation":7},
+        \\ "other_text":{"type":"full_text"},
+        \\ "public_text":{"type":"full_text","sources":[{"artifact":"public_chunks","field":"text"}]},
+        \\ "enrichments":[{"kind":"chunk","name":"passages","field":"statement","full_text_index":true},
+        \\                {"kind":"chunk","name":"public_chunks","field":"text"}]}
+        ,
+        .statement_timeline = .{ .lineage = @splat(1), .activation_epoch = 1 },
+    };
+    var parsed = try @import("antfly_local_sources").api_query.parsePublicQueryRequest(a, null, "docs",
+        \\{"filter_query":{"term":{"path":"/text","value":"coast"}},"count":true,"limit":0,"fields":[]}
+    );
+    defer parsed.deinit(a);
+    var filtered = parsed.req;
+    try std.testing.expect(timelinePrimaryRows(&table, filtered));
+    try routeQueryRequestToActiveReadIndex(a, &table, &filtered);
+    try std.testing.expectEqualStrings(default_full_text_index_name, filtered.index_name.?);
+    try std.testing.expectEqualStrings(default_full_text_index_name, filtered.primary_text_index_name.?);
+    try std.testing.expect(!timelinePrimaryRows(&table, filtered));
+    try std.testing.expectEqualStrings(parsed.req.filter_query_json, filtered.filter_query_json);
+
+    var parent = parsed.req;
+    parent.return_mode = .parent;
+    var page = parsed.req;
+    page.count_only = false;
+    page.limit = 10;
+    page.order_by = &.{.{ .field = "_id" }};
+    var unfiltered = db_mod.types.SearchRequest{ .return_mode = .member, .limit = 0 };
+    for ([_]*db_mod.types.SearchRequest{ &parent, &page, &unfiltered }) |req| {
+        try routeQueryRequestToActiveReadIndex(a, &table, req);
+        try std.testing.expect(timelinePrimaryRows(&table, req.*));
+    }
+    table.full_text_read_index = "public_text";
+    var independent = parsed.req;
+    try routeQueryRequestToActiveReadIndex(a, &table, &independent);
+    try std.testing.expect(timelinePrimaryRows(&table, independent));
+    table.full_text_read_index = null;
+    table.indexes_json = default_indexes_json;
+    var ordinary = parsed.req;
+    try routeQueryRequestToActiveReadIndex(a, &table, &ordinary);
+    try std.testing.expect(timelinePrimaryRows(&table, ordinary));
 }
 
 test "metadata.query routing preserves explicit text and retained reads on an active timeline" {

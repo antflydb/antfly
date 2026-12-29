@@ -7,6 +7,33 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m46 and 2127m47
+
+These checks used stripped serial debug builds on the merged main branch.
+Run the component targets with `-Dstrip=true -j1`. Use the matching
+binary for public encrypted tests with `ANTFLY_E2E_INDEX_STORAGE_ONLY=1`
+and `ANTFLY_E2E_QUEPAXA=1` to include both consensus backends.
+
+- Run 46 found a borrowed document key outliving an iterator refill in
+  merge validation. Run 47 on `289e296f56` used the owned key instead.
+  It passed 242 of 243 statement checks with no leaks. The remaining
+  rollback case attempted to enroll a vector without a primary row.
+  Use a real stale document in that case and retain the independent
+  orphan refusal test.
+- Encrypted direct-vector merge and cold restart passed on Raft and
+  QuePaxa. Online restored document merges passed on both. Mixed
+  direct and generated tests failed on the initial LEANN query with
+  HTTP 422 before any handoff. A diagnostic run excluding that query
+  saw HTTP 400 on the local posting check. Neither counts as evidence
+  of successful generated-vector transfer. Sorted member pagination
+  also returned 503 on both backends.
+- The simulator passed 26 production replay cases including the previous
+  frame 4586 failure, delayed split, restart during split, the non-host
+  split and seven storage lineage cases. Non-host public lifecycle
+  reached the single-shard profile assertion with a spurious merged
+  flag. Preserve the assertion. Repeat after fixing metadata and after
+  tightening the absence checks to require HTTP 404.
+
 ## Main runs 2127m41 through 2127m45
 
 All builds used `-Dstrip=true -j1` serially. The application fixtures use

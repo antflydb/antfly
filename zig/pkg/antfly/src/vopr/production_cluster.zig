@@ -4081,15 +4081,7 @@ pub const Fixture = struct {
         if (self.join_cancellation_owner_restart_enabled) {
             self.join_owner_restart_recovery_join = self.join_sound;
             if (!self.join_owner_restart_recovery_join) return false;
-            var rebuilt_read = self.client.fetchLookupResponse(
-                self.data_api_uris[self.join_owner_restart_target_index],
-                "tenant_b_docs",
-                "tenant:q",
-                null,
-            ) catch return false;
-            defer rebuilt_read.deinit(self.alloc);
-            self.join_owner_restart_post_reconstruction_read = rebuilt_read.status == 200 and
-                std.mem.indexOf(u8, rebuilt_read.body, "production-tenant") != null;
+            self.join_owner_restart_post_reconstruction_read = self.rebuiltJoinOwnerRead();
             self.join_owner_restart_sound =
                 self.join_owner_restart_post_reconstruction_read;
         }
@@ -4239,16 +4231,32 @@ pub const Fixture = struct {
         // Address the rebuilt endpoint directly. This is stronger than merely
         // observing the replacement worker: it proves the destroyed process
         // rebound its stable listener and can serve production routing again.
-        var rebuilt_read = self.client.fetchLookupResponse(
+        self.join_owner_restart_post_reconstruction_read = self.rebuiltJoinOwnerRead();
+        return self.join_owner_restart_post_reconstruction_read;
+    }
+
+    fn rebuiltJoinOwnerRead(self: *Fixture) bool {
+        // The replacement binds the same URL. Probe that listener once on
+        // a new connection, leaving the workload's keep-alive pool intact.
+        var executor = self.newPublicExecutor();
+        defer executor.deinit();
+        var client = self.client;
+        var auth: PublicAuthorizationExecutor = undefined;
+        if (self.liveAuthorizationEnabled()) {
+            auth = self.public_authorization_executor;
+            auth.inner = executor.executor();
+            client.executor = auth.iface();
+        } else {
+            client.executor = executor.executor();
+        }
+        var response = client.fetchLookupResponse(
             self.data_api_uris[self.join_owner_restart_target_index],
             "tenant_b_docs",
             "tenant:q",
             null,
         ) catch return false;
-        defer rebuilt_read.deinit(self.alloc);
-        self.join_owner_restart_post_reconstruction_read = rebuilt_read.status == 200 and
-            std.mem.indexOf(u8, rebuilt_read.body, "production-tenant") != null;
-        return self.join_owner_restart_post_reconstruction_read;
+        defer response.deinit(self.alloc);
+        return response.status == 200 and std.mem.indexOf(u8, response.body, "production-tenant") != null;
     }
 
     fn fetchJoinQuery(

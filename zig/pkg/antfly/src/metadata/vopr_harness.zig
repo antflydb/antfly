@@ -992,6 +992,12 @@ fn seedDefaultSplitCandidateDocs(
     try std.testing.expect(try waitForMedianKeyEquals(cluster, node, group_id, "doc:m", max_rounds));
 }
 
+fn expectDeletedDocument(client: *api_http_client.ApiHttpClient, client_base: []const u8, key: []const u8) !void {
+    var response = try client.fetchLookupResponse(client_base, "docs", key, null);
+    defer response.deinit(client.alloc);
+    try std.testing.expectEqual(@as(u16, 404), response.status);
+}
+
 fn expectCountProfile(
     client: *api_http_client.ApiHttpClient,
     client_base: []const u8,
@@ -7149,7 +7155,7 @@ const PublicApiStatusSource = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const target = authoritativePublicApiRoutingNode(
             self.node,
-            .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io },
+            .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation },
             self.linearizable_read_driver,
         ) catch |err| switch (err) {
             error.CatalogRoutingSnapshotTimeout => return error.MetadataLinearizableReadTimeout,
@@ -7432,7 +7438,7 @@ pub const MetadataAdminVoprSource = struct {
         // even when no descriptions have been installed.
         if (input == .sql_index_annotations)
             try @import("../system_catalog/replicated_reads.zig").authorize(context, input);
-        const target = try authoritativePublicApiRoutingNode(self.node, .{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }, null);
+        const target = try authoritativePublicApiRoutingNode(self.node, routingBudget(context), null);
         const store = target.sim().runtime.svc.host.owned_metadata_store orelse return error.MissingMetadataStore;
         const group_id = target.cluster.metadata_group_id;
         const result = switch (input) {
@@ -9147,7 +9153,7 @@ pub const VoprPublicClusterFixture = struct {
     fn retireTableSplit(self: *VoprPublicClusterFixture, expected_table: u64, transition_id: u64) !void {
         var owner = try StatementOwner.open(&self.cluster);
         defer owner.close();
-        const request = StatementRequest{ .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s };
+        const request = StatementService.statementRound(owner.statementIo(), api_operation.CancellationToken.fromAtomic(&owner.state.canceled));
         try owner.ensureLinearizableReadWithContext(request);
         var snapshot = try owner.node.adminSnapshot();
         defer owner.node.freeAdminSnapshot(&snapshot);
@@ -9457,22 +9463,18 @@ pub const VoprPublicClusterFixture = struct {
         };
         defer tenant_query.deinit(self.alloc);
         self.tenant_read_sound = std.mem.indexOf(u8, tenant_query.body, "\"_id\":\"tenant:z\"") != null;
-        if (self.client.fetchLookup(
+        var absence = self.client.fetchLookupResponse(
             self.api_base_uris[self.client_index],
             "docs",
             "tenant:z",
             null,
-        )) |response| {
-            var unexpected = response;
-            unexpected.deinit(self.alloc);
-        } else |err| {
-            if (err == error.UnexpectedHttpStatus) {
-                self.table_isolation_sound = self.tenant_read_sound;
-            } else {
-                self.request_errors +|= 1;
-                self.last_request_error_code = @intFromError(err);
-            }
-        }
+        ) catch |err| {
+            self.request_errors +|= 1;
+            self.last_request_error_code = @intFromError(err);
+            return;
+        };
+        defer absence.deinit(self.alloc);
+        self.table_isolation_sound = self.tenant_read_sound and absence.status == 404;
     }
 
     fn runGraphReader(self: *VoprPublicClusterFixture) void {
@@ -12506,7 +12508,7 @@ fn publicDocumentLifecycle(scenario: *PublicDocumentScenario) !void {
     );
     defer deleted.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, deleted.body, "\"deleted\":1") != null);
-    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchLookup(client_base, "docs", "doc:a", null));
+    try expectDeletedDocument(&client, client_base, "doc:a");
 
     var dropped_index = try client.deleteTableIndex(client_base, "docs", "embed_idx");
     defer dropped_index.deinit(std.heap.page_allocator);
@@ -12693,7 +12695,7 @@ fn publicDocumentSplit(scenario: *PublicDocumentScenario) !void {
     );
     defer deleted.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, deleted.body, "\"deleted\":2") != null);
-    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchLookup(client_base, "docs", "doc:z", null));
+    try expectDeletedDocument(&client, client_base, "doc:z");
 }
 
 test "metadata VOPR http cluster forwards public merge flow from a non-host node after public create" {
@@ -12929,7 +12931,7 @@ test "metadata VOPR http cluster forwards public merge flow from a non-host node
     try mirrorGroupBatchToActiveReplicas(&cluster, &client, api_base_uris[0..], left_group, "docs",
         \\{"deletes":["doc:z"]}
     );
-    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchLookup(client_base, "docs", "doc:z", null));
+    try expectDeletedDocument(&client, client_base, "doc:z");
 }
 
 test "metadata VOPR http cluster survives metadata leader restart during placement reconcile" {
@@ -16520,9 +16522,8 @@ const PublicDocumentScenario = struct {
     fn finishSplitWithin(self: *PublicDocumentScenario, id: u64, transition: u64, rounds: usize) !void {
         const metadata = self.fixture.metadata.?;
         errdefer self.traceSplitTransition(transition);
-        for (0..rounds) |round| {
+        for (0..rounds) |_| {
             if (try metadata.externalDataSplitFinalized(transition)) break;
-            if (round == 0 or (round >= 8 and round & (round - 1) == 0)) self.traceSplitTransition(transition);
             try self.fixture.runOneControlRound();
         } else return error.PublicScenarioSplitTimeout;
         try metadata.retireTableSplit(id, transition);
@@ -16606,7 +16607,7 @@ fn forwardPublicTableIo(scenario: *PublicDocumentScenario) !void {
     defer deleted.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, deleted.body, "\"deleted\":3") != null);
 
-    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchLookup(client_base, "docs", "doc:z", null));
+    try expectDeletedDocument(&client, client_base, "doc:z");
 }
 
 test "metadata VOPR http cluster forwards public table io across split ranges from a non-host node" {
@@ -16705,7 +16706,7 @@ fn forwardSplitPublicTableIo(scenario: *PublicDocumentScenario) !void {
     );
     defer deleted.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, deleted.body, "\"deleted\":3") != null);
-    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchLookup(client_base, "docs", "doc:z", null));
+    try expectDeletedDocument(&client, client_base, "doc:z");
 }
 
 test "metadata VOPR http cluster forwards public table io after merge finalization from a non-host node" {
@@ -16938,7 +16939,7 @@ test "metadata VOPR http cluster forwards public table io after merge finalizati
     );
     defer deleted.deinit(std.heap.page_allocator);
     try std.testing.expect(std.mem.indexOf(u8, deleted.body, "\"deleted\":1") != null);
-    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchLookup(client_base, "docs", "doc:z", null));
+    try expectDeletedDocument(&client, client_base, "doc:z");
 }
 
 test "metadata VOPR http cluster reconverges placement from committed node membership" {

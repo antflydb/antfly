@@ -47,7 +47,7 @@ if [[ "$stage" == release ]]; then
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
-        production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
+        vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
         antfly-inference-gateway-test antfly-metadata-admission-proof-test
         runtime-error-identities-test api-kernel-abi-test antfly-api-artifact-http-test
         common-http-retained-io-test antfly-api-execution-budget-test
@@ -56,6 +56,12 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
+        "shared network capacity wakes unrelated stream writers and rechecks disconnected peers"
+        "metadata.query filtered member counts bind only the published mixed default list"
+        "metadata.query routing preserves explicit text and retained reads on an active timeline"
+        "storage.db snapshot admission rechecks mixed member source grants at delivery"
+        "retained read client search cohort keeps scoped member count authority on direct and routed pins"
+        "retained read client search cohort direct sorted first page uses primary rows only on a live timeline"
         "db ordered timeline merge pages enforce byte and row bounds with exclusive binary cursors"
         "db ordered timeline merge verifies the complete frozen donor and publishes either retained slot atomically"
         "db ordered timeline merge charges both replay pages and recovers every donor row"
