@@ -3403,16 +3403,24 @@ pub const NativeGenerationPipeline = struct {
         const draft_requested = loaded_draft_requested or config.speculation_requested;
         try validateSpeculativeK(draft_requested or config.prompt_lookup, config.speculative_k);
         const speculation_policy = config.speculation_policy;
+        // Planned rounds choose their draft length from measured round and
+        // plain-step times (`speculative_round.Adaptive`), down to plain
+        // planned greedy steps, so the unplanned rounds' auto gates do not
+        // apply to them.
+        const adaptive_planned_rounds = config.planned_speculation and plannedSpeculationOptIn();
         const mtp_auto_uncalibrated =
             speculation_policy == .auto and
+            !adaptive_planned_rounds and
             draft_is_gemma4_mtp and
             config.speculation_calibration == .none;
         const mtp_auto_too_short =
             speculation_policy == .auto and
+            !adaptive_planned_rounds and
             draft_is_gemma4_mtp and
             requested_max_tokens < gemma4MtpAutoMinGenerationTokens();
         const mtp_metal_auto_disabled =
             speculation_policy == .auto and
+            !adaptive_planned_rounds and
             draft_is_gemma4_mtp and
             self.cb.kind() == .metal and
             !gemma4MtpMetalAutoEnabled();

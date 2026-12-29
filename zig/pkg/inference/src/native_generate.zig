@@ -451,7 +451,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         var draft_manifest = manifest_mod.loadFromDir(allocator, draft_model_dir) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
         defer draft_manifest.deinit();
         const draft_cfg = session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
-        if ((metal_auto and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) or
+        // Opted-in planned rounds take auto on their own (adaptive draft
+        // length): the unplanned rounds' auto gates do not skip the load.
+        const adaptive_planned_rounds = draft_cfg.gemma4_mtp_assistant and generation.plannedSpeculationOptIn() and
+            std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
+        if ((metal_auto and !adaptive_planned_rounds and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) or
             shouldSkipPlannedRouteDraftLoad(opts, draft_cfg))
         {
             preflight_draft_gpt_config = draft_cfg;
