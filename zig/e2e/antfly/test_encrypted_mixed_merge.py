@@ -27,8 +27,8 @@ import test_backup_restore as backups
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from recovery_files import assert_voter_no_cleartext, vector_markers
+from replication_recovery_workload import assert_generated_coverage
 from test_encrypted_mixed_rejoin import (
-    _check_generated_coverage,
     _interrupt_journal_publication,
     _check_local_postings,
     _ranges,
@@ -241,7 +241,7 @@ def _merge_and_rejoin(
             cluster, session, table, probes, apis=apis, retired_sources=retired
         )
         for api in apis:
-            _check_generated_coverage(
+            assert_generated_coverage(
                 session, api, table, len(profiles) + 1, len(generated)
             )
 

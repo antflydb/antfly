@@ -26,8 +26,8 @@ import test_backup_restore as backups
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from recovery_files import assert_voter_no_cleartext, vector_markers
+from replication_recovery_workload import assert_generated_coverage
 from test_encrypted_mixed_rejoin import (
-    _check_generated_coverage,
     _interrupt_journal_publication,
     _check_local_postings,
     _owned,
@@ -151,7 +151,7 @@ def test_split_posting_diagnostics(monkeypatch, recover, body, expected):
 def test_split_generated_coverage_requires_exact_shards(monkeypatch, case):
     from types import SimpleNamespace
 
-    import test_encrypted_mixed_rejoin as mixed
+    import replication_recovery_workload as workload
 
     def status(skipped, produced, healthy=True):
         return {
@@ -185,8 +185,8 @@ def test_split_generated_coverage_requires_exact_shards(monkeypatch, case):
         body["shard_status"] = correct
         return probe()
 
-    monkeypatch.setattr(mixed, "wait_until", settle)
-    _check_generated_coverage(
+    monkeypatch.setattr(workload, "wait_until", settle)
+    assert_generated_coverage(
         SimpleNamespace(get=lambda *args, **kwargs: response),
         "http://replica",
         "mixed",
@@ -376,7 +376,7 @@ def _split_and_recover(cluster, session, provider, *, rejoin, row_access=None):
         apis = [cluster.data_api_urls[i] for i in voters]
         for i, api in zip(voters, apis, strict=True):
             try:
-                _check_generated_coverage(
+                assert_generated_coverage(
                     session,
                     api,
                     table,

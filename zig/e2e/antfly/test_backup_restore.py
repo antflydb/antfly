@@ -93,6 +93,7 @@ from recovery_files import (
 )
 from replication_coverage import assert_catalog_outcome
 from replication_recovery_workload import (
+    assert_generated_coverage,
     assert_recovery_index,
     assert_strong_scan,
     assert_workload_state,
@@ -8325,6 +8326,41 @@ def test_vector_probe_reports_server_error_without_retry_or_payload(tmp_path):
     assert "query_failed_FileNotFound" in message
 
 
+def test_mixed_profile_probe_waits_for_majority_skip_after_restart(monkeypatch):
+    from types import SimpleNamespace
+
+    import replication_recovery_workload as workload
+
+    samples = iter(((34, 32, False), (35, 33, False), (35, 33, True)))
+
+    def status(url, *, timeout):
+        assert url == "http://replica/tables/mixed/indexes/generated"
+        assert 0 < timeout <= 5
+        covered, skipped, healthy = next(samples)
+        coverage = dict(
+            source_total=35,
+            covered=covered,
+            skipped=skipped,
+            produced=2,
+            healthy=healthy,
+        )
+        return SimpleNamespace(
+            status_code=200, json=lambda: {"status": {"coverage": coverage}}
+        )
+
+    def settle(probe, *, timeout_s):
+        assert timeout_s == 45
+        assert not probe()
+        assert not probe()
+        return probe()
+
+    monkeypatch.setattr(workload, "wait_until", settle)
+    assert_generated_coverage(
+        SimpleNamespace(get=status), "http://replica", "mixed", skipped=33, produced=2
+    )
+    assert next(samples, None) is None
+
+
 def test_mixed_profile_probe_waits_for_skip_coverage_then_checks_rank(monkeypatch):
     from types import SimpleNamespace
 
@@ -10928,15 +10964,9 @@ def _replace_vector_voter(cluster, session, provider, kind, outage, disks, *, ch
             total = len(profile_keys) + len(expected)
             produced = sum("content" in row for row in expected.values())
             for api in apis:
-                coverage = _check_response(
-                    session.get(f"{api}/tables/{table}/indexes/generated", timeout=10)
-                )["status"]["coverage"]
-                assert coverage["source_total"] == coverage["covered"] == total, (
-                    coverage
+                assert_generated_coverage(
+                    session, api, table, total - produced, produced
                 )
-                assert coverage["produced"] == produced, coverage
-                assert coverage["skipped"] == total - produced, coverage
-                assert coverage["healthy"] is True, coverage
         if leann:
             for node in voters:
                 _wait_for_active_leann(cluster, group, node, "profiles")
