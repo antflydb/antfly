@@ -259,19 +259,32 @@ pub fn collectObsoletePage(alloc: std.mem.Allocator, store: anytype, root: u128)
 /// Reads local acceptance, not transferable provenance. The caller retains
 /// the pinned snapshot and document slice; adoption must issue new evidence.
 pub fn readCurrent(txn: anytype, root: u128, document: []const u8, artifact: []const u8) !?Accepted {
-    if (root == 0) return null;
-    const authority = (try publication.authority(txn)) orelse return null;
+    return (try lookup(txn, root, document, artifact)).accepted;
+}
+
+/// A stalled census must distinguish a missing local certificate from a
+/// legitimately superseded one without logging document or vector data.
+pub const Lookup = struct {
+    pub const Status = enum { unbound, missing, catalog, input, output, accepted };
+    status: Status,
+    accepted: ?Accepted = null,
+};
+
+pub fn lookup(txn: anytype, root: u128, document: []const u8, artifact: []const u8) !Lookup {
+    if (root == 0) return .{ .status = .unbound };
+    const authority = (try publication.authority(txn)) orelse return .{ .status = .unbound };
     const selected = key(try acceptanceAuthority(txn, authority), root, artifact);
-    const raw = txn.get(&selected) catch |err| if (err == error.NotFound) return null else return err;
+    const raw = txn.get(&selected) catch |err| if (err == error.NotFound) return .{ .status = .missing } else return err;
     try validateRecord(&selected, raw);
     const revision_key = publication.artifactRevisionKey(authority.namespace, artifact);
     if (!std.mem.eql(u8, raw[173..205], revision_key[revision_key.len - 32 ..])) return error.ArtifactCatalogCorrupt;
-    if (!std.mem.eql(u8, raw[4..36], &authority.catalog_digest) or !std.mem.eql(u8, raw[36..68], &digest(document))) return null;
+    if (!std.mem.eql(u8, raw[4..36], &authority.catalog_digest) or !std.mem.eql(u8, raw[36..68], &digest(document))) return .{ .status = .catalog };
     const position = try publication.Position.decode(raw[108..141]);
-    const input = (try publication.inputRevision(txn, authority.namespace, document)) orelse return null;
-    const output = (try publication.artifactRevision(txn, authority.namespace, artifact)) orelse return null;
-    if (!std.meta.eql(position, input) or !std.meta.eql(position, output)) return null;
-    return .{ .source = .{ .document_key = document, .content_digest = raw[68..100].*, .timestamp = std.mem.readInt(u64, raw[100..108], .little), .input_position = position }, .output_digest = raw[141..173].*, .reference = selected, .record_digest = raw[checksum_offset..][0..32].* };
+    const input = (try publication.inputRevision(txn, authority.namespace, document)) orelse return .{ .status = .input };
+    if (!std.meta.eql(position, input)) return .{ .status = .input };
+    const output = (try publication.artifactRevision(txn, authority.namespace, artifact)) orelse return .{ .status = .output };
+    if (!std.meta.eql(position, output)) return .{ .status = .output };
+    return .{ .status = .accepted, .accepted = .{ .source = .{ .document_key = document, .content_digest = raw[68..100].*, .timestamp = std.mem.readInt(u64, raw[100..108], .little), .input_position = position }, .output_digest = raw[141..173].*, .reference = selected, .record_digest = raw[checksum_offset..][0..32].* } };
 }
 
 fn validateRecord(selected: *const Key, raw: []const u8) !void {

@@ -162158,6 +162158,18 @@ test "published text query pins multiple text indexes with vectors on LSM" {
     try checkMultipleTextIndexes(false, true);
 }
 
+// These component checks start from an admitted single-owner statement.
+// A maintenance writer can win tryAcquireCapture between assertions. Wait
+// without owning a fence, never retry the capture or query being checked.
+fn acquireFixtureStatementFence(db: *DB) !DB.StatementReadFence {
+    const until = platform_time.monotonicNs() +| std.time.ns_per_s;
+    while (true) {
+        if (try db.tryStatementReadFence()) |fence| return fence;
+        if (platform_time.monotonicNs() >= until) return error.MissingStatementFence;
+        sleepNs(std.time.ns_per_ms);
+    }
+}
+
 fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init(if (lite) "multi-text.aflite" else "multi-text");
@@ -162221,7 +162233,7 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
             profiled.full_text_queries = &.{};
         }
         var owner = blk: {
-            var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+            var fence = try acquireFixtureStatementFence(&db);
             defer fence.release();
             break :blk try db.captureRankedStatementAtFence(a, profiled, &fence);
         };
@@ -162285,7 +162297,7 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
     };
     component_request.list_filters = reserved_lists[0..if (vector) 3 else 2];
     var filtered = blk: {
-        var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+        var fence = try acquireFixtureStatementFence(&db);
         defer fence.release();
         var invalid = component_request;
         invalid.list_filters = &.{.{ .list = "unknown", .filter_query_json = "{\"match_all\":{}}" }};
@@ -162334,7 +162346,7 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
             invalid.exclusion_query_json = "";
             invalid.doc_filter_bindings = &.{ bad, valid };
             var rejected = blk: {
-                var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+                var fence = try acquireFixtureStatementFence(&db);
                 defer fence.release();
                 break :blk try db.captureRankedStatementAtFence(a, invalid, &fence);
             };
@@ -162369,7 +162381,7 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
                 try std.testing.expect(budget.tryReserve(spare));
                 defer budget.release(spare);
                 var pressured = blk: {
-                    var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+                    var fence = try acquireFixtureStatementFence(&db);
                     defer fence.release();
                     break :blk try db.captureRankedStatementAtFence(a, req, &fence);
                 };
@@ -162382,7 +162394,7 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
                 try std.testing.expectEqual(@as(u64, 1), fallback.revision());
             }
             var selected = blk: {
-                var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+                var fence = try acquireFixtureStatementFence(&db);
                 defer fence.release();
                 break :blk try db.captureRankedStatementAtFence(a, req, &fence);
             };
@@ -162390,7 +162402,7 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
             try std.testing.expect(selected.canAlign());
             try std.testing.expectEqual(selected.vectors.len, selected.reserved_vectors.len);
             {
-                var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+                var fence = try acquireFixtureStatementFence(&db);
                 defer fence.release();
                 aligning = try db.captureRankedStatementAtFence(a, req, &fence);
             }
@@ -162418,7 +162430,7 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
             var retained = blk: {
                 var owner_request = significant;
                 owner_request.aggregations_json = "";
-                var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+                var fence = try acquireFixtureStatementFence(&db);
                 defer fence.release();
                 break :blk try db.captureRankedStatementAtFence(a, owner_request, &fence);
             };

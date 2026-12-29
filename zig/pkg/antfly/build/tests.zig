@@ -9193,6 +9193,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db dense algebraic doc facts feed native dense and sparse symbolic filters",
             "db sparse vector index routes knn search",
             "LEANN statement reader ",
+            "protected rebuild state binds ",
+            "ordered artifact inventory completion checkpoint ",
             "statement reader ordered context work ",
             "stamped context effects ",
             "db algebraic relational replay materializes typed rows and preserves document replay across cold owners",

@@ -3454,6 +3454,20 @@ pub const Fixture = struct {
         // completes every post-recovery public read.
         self.topology_sound = self.metadata.?.cluster.currentMetadataLeaderIndex() != null and
             (!self.active_split_enabled or self.split_sound);
+        self.finishDriversAndRuntime();
+    }
+
+    /// Called on the public scenario's live simulator task. Store close can
+    /// still need an I/O wait while it drains its final durability ticket.
+    pub fn finishPublicScenario(self: *Fixture) !void {
+        std.debug.assert(self.workload_future == null);
+        self.workload_body_done = true;
+        self.workload_done = true;
+        self.finishDriversAndRuntime();
+        if (self.failure) |err| return err;
+    }
+
+    fn finishDriversAndRuntime(self: *Fixture) void {
         self.driver_stop = true;
         if (self.driver_future) |*future| {
             // The driver polls this stop bit at a 1 ms logical cadence. Join
@@ -6950,6 +6964,9 @@ pub const Fixture = struct {
 
     pub fn beginTeardown(self: *Fixture) void {
         if (self.teardown_started) return;
+        if (self.sim.firstCapabilityViolation()) |failure| {
+            std.debug.print("production data-plane VOPR capability violation operation={s} phase={s} round={d}\n", .{ @tagName(failure.operation), @tagName(self.phase), self.driver_rounds });
+        }
         if (!self.complete and self.phase != .created) std.debug.print(
             "production data-plane VOPR cutoff phase={s} driver_rounds={} workload_done={} split_finalized={} split_published={} failure={s} driver_failure={s}\n",
             .{

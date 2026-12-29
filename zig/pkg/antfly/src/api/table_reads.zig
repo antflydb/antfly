@@ -3758,7 +3758,7 @@ pub const ProvisionedTableReadSource = struct {
         graph_indexes: []const []const u8 = &.{},
         needs_primary: bool = false,
         published_admission: bool = false,
-        displaced: bool = false,
+        retry_route: ?enum { displaced, projection } = null,
         position_hint: sc.PositionHint = .{ .load = currentPosition },
         telemetry_statement_id: u128 = 0,
         admission_deadline_ns: ?u64,
@@ -3871,7 +3871,8 @@ pub const ProvisionedTableReadSource = struct {
                 .local => self.source.groupLocalSourceWithFence(self.catalog_fence).tryStatementReadFenceWithDescriptors(a, self.catalog_fence.route.group_id, self.table, opts, if (self.catalog_fence.route.execution == .native_local) .read_index else .stale, self.descriptors),
                 .remote => |remote| Client.captureRankedTraced(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, !self.needs_primary and self.graph_indexes.len == 0, self.telemetry_statement_id),
             } catch |err| {
-                if (err == error.PublishedOwnerDisplaced and opts.published_statement) self.displaced = true;
+                if (err == error.PublishedOwnerDisplaced and opts.published_statement) self.retry_route = .displaced;
+                if (err == error.IndexRebuilding and self.route == .local) self.retry_route = .projection;
                 return err;
             }) orelse return null;
             return .{ .ptr = raw, .remote = self.route == .remote, .cleanup_timeout_ms = if (self.route == .remote) Client.fenceCleanupTimeout(self.held.?) else null, .validate_fn = validate, .release_fn = release };
@@ -3889,7 +3890,7 @@ pub const ProvisionedTableReadSource = struct {
             const self = get(raw);
             const remote = if (self.prepared_remote) |*prepared| prepared else return error.SqlStatementSnapshotRequired;
             remote.pinPublished() catch |err| {
-                if (err == error.PublishedOwnerDisplaced) self.displaced = true;
+                if (err == error.PublishedOwnerDisplaced) self.retry_route = .displaced;
                 return err;
             };
             const entry = sc.Reader(RoutedRankedPin){
@@ -3928,7 +3929,10 @@ pub const ProvisionedTableReadSource = struct {
                 .schema_version = null,
                 .request = req,
                 .insufficient_prefix = if (self.publishedLocal()) &self.position_hint.insufficient_prefix else null,
-            });
+            }) catch |err| {
+                if (err == error.IndexRebuilding) self.retry_route = .projection;
+                return err;
+            };
             return .{ .value = .{ .request = req, .graph = graph, .owner = .{ .local = native } }, .proof = .{
                 .table_id = f.table_id,
                 .group_id = f.route.group_id,
@@ -4041,8 +4045,8 @@ pub const ProvisionedTableReadSource = struct {
         prepared.capture_turn = &turn;
         defer prepared.capture_turn = null;
         defer {
-            prepared.displaced.deinit(a);
-            prepared.displaced = .empty;
+            prepared.redirects.deinit(a);
+            prepared.redirects = .empty;
         }
         var queued_polls: usize = 0;
         var attempts: usize = 0;
@@ -4295,7 +4299,7 @@ pub const ProvisionedTableReadSource = struct {
             all_raft = all_raft and fence.route.execution == .replicated;
         }
         const router = if (self.distributed_router) |r| r.withBudget(.fromRequest(opts)) else null;
-        const batch_routes = if (router != null and all_raft and prepared.displaced.count() == 0 and router.?.vtable.resolve_group_routes != null) blk: {
+        const batch_routes = if (router != null and all_raft and !prepared.hasDisplacedOwner() and router.?.vtable.resolve_group_routes != null) blk: {
             const timer = CaptureQueue.RouteTimer.begin(prepared.capture_turn, .lookup);
             defer if (timer) |t| t.end();
             break :blk (try table_router.resolveGroupRoutes(a, self.catalog, router.?, prepared.group_ids, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
@@ -4304,12 +4308,14 @@ pub const ProvisionedTableReadSource = struct {
         for (groups, participants, 0..) |*state, *participant, i| {
             try checkQueryDeadline(admission);
             const f = prepared.fenceAt(i, admission_deadline, req.cancellation);
-            const route: table_router.GroupRoute = if (prepared.displaced.get(f.route.group_id)) |previous| blk: {
+            const redirect = prepared.redirects.get(f.route.group_id) orelse .none;
+            var route: table_router.GroupRoute = if (redirect == .displaced) blk: {
+                const previous = redirect.displaced;
                 const r = router orelse return error.GroupLeaderUnavailable;
                 if (try table_router.placementRoute(a, self.catalog, r, f.route.group_id, previous)) |next| break :blk next;
                 // The elected owner may remount on the only readable node.
                 // No alternate means re-resolve normally on the next turn.
-                _ = prepared.displaced.remove(f.route.group_id);
+                _ = prepared.redirects.remove(f.route.group_id);
                 return error.GroupLeaderUnavailable;
             } else if (batch_routes) |routes| blk: {
                 const owned = routes[i];
@@ -4320,9 +4326,13 @@ pub const ProvisionedTableReadSource = struct {
                 defer if (timer) |t| t.end();
                 break :blk (try table_router.resolveCapturedGroupRoute(a, self.catalog, r, f, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
             } else .local;
-            if (route == .local) {
-                if (router) |r| if (r.localNodeId() == 0)
-                    return error.CatalogGenerationChanged;
+            // A voter may hold the primary but lack the worker's generated
+            // projection. Consult the worker only for a shard that signalled
+            // lag. Healthy reads never perform per-shard owner discovery.
+            if (router) |r| {
+                if (redirect == .projection and f.route.execution == .replicated)
+                    try preferProjectionOwner(r, a, f.route.group_id, consistency, &route);
+                if (route == .local and r.localNodeId() == 0) return error.CatalogGenerationChanged;
             }
             state.* = .{ .alloc = if (parallel) |pool| pool.memory.allocator() else a, .source = self, .table = table, .route = route, .catalog_fence = f, .request = &req, .encoded = "", .graph_indexes = prepared.ranked_graph_indexes, .published_admission = prepared.published_admission, .telemetry_statement_id = prepared.telemetry_statement_id, .consistency = consistency, .admission_deadline_ns = admission_deadline, .lease_cleanup = cleanup, .cleanup_peers = if (parallel) |pool| pool.width else 1 };
             ready += 1;
@@ -4435,12 +4445,14 @@ pub const ProvisionedTableReadSource = struct {
             // All capture lanes have joined. Retry only through the normal
             // bounded admission path after releasing every partial reader.
             if (router) |r| for (groups) |*group| {
-                if (!group.displaced) continue;
-                const node = switch (group.route) {
-                    .remote => |remote| remote.node_id,
-                    .local => r.localNodeId(),
+                const next: PreparedSpanRead.Redirect = switch (group.retry_route orelse continue) {
+                    .projection => if (prepared.prefer_projection_owner and r.vtable.projection_work_route != null and consistency != .stale) .projection else continue,
+                    .displaced => .{ .displaced = switch (group.route) {
+                        .remote => |remote| remote.node_id,
+                        .local => r.localNodeId(),
+                    } },
                 };
-                try prepared.displaced.put(a, group.catalog_fence.route.group_id, node);
+                try prepared.redirects.put(a, group.catalog_fence.route.group_id, next);
             };
             return err;
         };
@@ -4544,14 +4556,23 @@ pub const ProvisionedTableReadSource = struct {
     }
 
     const PreparedSpanRead = struct {
+        const Redirect = union(enum) { none, displaced: u64, projection };
+
+        fn hasDisplacedOwner(self: *const PreparedSpanRead) bool {
+            var it = self.redirects.valueIterator();
+            while (it.next()) |route| if (route.* == .displaced) return true;
+            return false;
+        }
+
         // Populated only on an explicit pre-capture rejection. Never carry
         // endpoint choices across statements or poison a healthy peer globally.
-        displaced: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+        redirects: std.AutoHashMapUnmanaged(u64, Redirect) = .empty,
         statement_minimums: []const u64 = &.{},
         statement_floor_time: ?u128 = null,
         statement_floor_domain: ?[16]u8 = null,
         replay_budget: ?table_catalog.RoutingBudget = null,
         full_ranked_span: bool = false,
+        prefer_projection_owner: bool = false,
         capture_turn: ?*@import("search_cohort.zig").CaptureQueue.Turn = null,
         ranked_graph_indexes: []const []const u8 = &.{},
         allow_single_publication: bool = false,
@@ -6942,6 +6963,7 @@ pub const ProvisionedTableReadSource = struct {
         // Decide on the original request. The shard planner removes minimums
         // and rewrites at_least to published after assigning the floor to us.
         prepared.published_admission = !joining and ordinaryPublication(req, consistency);
+        prepared.prefer_projection_owner = if (comptime hosted) origin.prefer_projection_owner else needsProjectionOwner(req);
         prepared.ranked_graph_indexes = indexes;
         defer prepared.ranked_graph_indexes = &.{};
         var statement = coordinator.acquireStatement(false, ranges, alloc, table, prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency) catch |err| {
@@ -24507,6 +24529,59 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(u64, 7002), point.owner_proofs[0].fence.route.group_id);
             }
             try std.testing.expectEqual(@as(usize, 6), fixture.snapshot_closes);
+        }
+
+        test "retained read client search cohort consults the projection worker after a local bulk route" {
+            const Fixture = struct {
+                fn local(_: *anyopaque, alloc: std.mem.Allocator, groups: []const u64, policy: table_router.RoutePolicy, _: table_router.RouteBudget) !?[]table_router.GroupRoute {
+                    try std.testing.expectEqualSlices(u64, &.{7001}, groups);
+                    try std.testing.expect(policy == .prefer_leader);
+                    const routes = try alloc.alloc(table_router.GroupRoute, groups.len);
+                    @memset(routes, .local);
+                    return routes;
+                }
+
+                fn worker(_: *anyopaque, _: std.mem.Allocator, group: u64, _: table_router.RouteBudget) !?table_router.GroupRoute {
+                    try std.testing.expectEqual(@as(u64, 7001), group);
+                    // Surface discovery failures before opening a follower's
+                    // reader or attempting to consume its incomplete cut.
+                    return error.WorkerDiscoveryRejected;
+                }
+            };
+            const alloc = std.testing.allocator;
+            const catalog = SingleGroupReadTestCatalog.iface();
+            var backend = table_router.CatalogBackedGroupRouter.init(catalog, 1);
+            var router = backend.router();
+            var callbacks = router.vtable.*;
+            callbacks.resolve_group_routes = Fixture.local;
+            callbacks.projection_work_route = Fixture.worker;
+            router.vtable = &callbacks;
+            var source = ProvisionedTableReadSource.init("must-not-open", catalog, raft_mod.read_gate.alreadyReadSafeBarrier());
+            source.distributed_router = router;
+            const req: db_mod.types.SearchRequest = .{ .full_text = .match_all };
+            var groups = [_]u64{7001};
+            var routes = [_]table_catalog.CatalogGroupRoute{.{
+                .group_id = 7001,
+                .range_id = 7001,
+                .identity_namespace = .{ .table_id = 7, .shard_id = 7001, .range_id = 7001 },
+            }};
+            var prepared: ProvisionedTableReadSource.PreparedSpanRead = .{
+                .alloc = alloc,
+                .routes = &routes,
+                .group_ids = &groups,
+                .metadata_group_id = 1,
+                .metadata_incarnation = null,
+                .table_id = 7,
+                .catalog_revision = 1,
+                .topology_epoch = 1,
+                .activity = null,
+                .full_ranked_span = true,
+                .prefer_projection_owner = needsProjectionOwner(req),
+            };
+            defer prepared.redirects.deinit(alloc);
+            try prepared.redirects.put(alloc, 7001, .projection);
+            var cleanup: @import("search_cohort.zig").LeaseCleanup = .{};
+            try std.testing.expectError(error.WorkerDiscoveryRejected, source.acquireOwnerRankedCohort(alloc, "docs", &prepared, &.{}, req, .read_index, &cleanup));
         }
 
         test "graph projection routes preserve stale reads and existing remote routes" {

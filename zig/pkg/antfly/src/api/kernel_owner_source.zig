@@ -12551,11 +12551,48 @@ pub const ProvisionedKernelOwnerSource = struct {
             return binding;
         }
 
+        const InstalledCut = union(enum) {
+            baseline: @FieldType(visibility.Progress, "closed"),
+            successor: struct { parents: []const visibility.Progress, receiver: visibility.Receiver },
+
+            fn verify(cut: InstalledCut, timeline: anytype, entry: visibility.Entry, bounds: [32]u8) !visibility.InstalledBaseline {
+                return switch (cut) {
+                    .baseline => |instant| timeline.verifyOrderedTimelineBaseline(entry, instant, bounds),
+                    .successor => |next| timeline.verifyOrderedTimelineSuccessor(entry, bounds, next.parents, next.receiver),
+                };
+            }
+        };
+
+        /// The receipt is already committed. Recovery or replay can briefly
+        /// own apply exclusive while the read-only verifier probes its latch.
+        /// Drop the lease before yielding and revalidate the same descriptor,
+        /// entry and range on every attempt. Never retry a failed proof.
+        fn verifyInstalled(verifier: anytype, entry: visibility.Entry, bounds: [32]u8, cut: InstalledCut) !visibility.InstalledBaseline {
+            const controls = verifier.readControls();
+            const budget = verifier.budget;
+            var delay: u64 = std.time.ns_per_ms;
+            while (true) {
+                try controls.check();
+                const result: ?visibility.InstalledBaseline = probe: {
+                    var held = try verifier.acquireOwner();
+                    defer held.deinit();
+                    const timeline = try held.owner().timelineOwner(verifier.table, verifier.group);
+                    break :probe cut.verify(timeline, entry, bounds) catch |err| switch (err) {
+                        error.RaftApplyWriterUnavailable => null,
+                        else => return err,
+                    };
+                };
+                try controls.check();
+                if (result) |installed| return installed;
+                const deadline = budget.deadline_ns orelse return error.RaftApplyWriterUnavailable;
+                if (deadline -| budget.nowNs() <= delay) return error.RaftApplyWriterUnavailable;
+                try budget.sleepNs(delay);
+                delay = @min(delay * 2, 16 * std.time.ns_per_ms);
+            }
+        }
+
         pub fn verifyOrderedTimelineBaseline(self: StatementVerifier, entry: visibility.Entry, instant: @FieldType(visibility.Progress, "closed"), bounds: [32]u8) !visibility.InstalledBaseline {
-            var held = try self.acquireOwner();
-            defer held.deinit();
-            const timeline = try held.owner().timelineOwner(self.table, self.group);
-            return timeline.verifyOrderedTimelineBaseline(entry, instant, bounds);
+            return verifyInstalled(self, entry, bounds, .{ .baseline = instant });
         }
 
         pub fn checkOrderedTimelineSuccessor(self: StatementVerifier, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !void {
@@ -12567,10 +12604,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
 
         pub fn verifyOrderedTimelineSuccessor(self: StatementVerifier, entry: visibility.Entry, bounds: [32]u8, parents: []const visibility.Progress, receiver: visibility.Receiver) !visibility.InstalledBaseline {
-            var held = try self.acquireOwner();
-            defer held.deinit();
-            const timeline = try held.owner().timelineOwner(self.table, self.group);
-            return timeline.verifyOrderedTimelineSuccessor(entry, bounds, parents, receiver);
+            return verifyInstalled(self, entry, bounds, .{ .successor = .{ .parents = parents, .receiver = receiver } });
         }
 
         /// A rollback barrier preserves the current rows and clock. Unlike
@@ -21729,6 +21763,113 @@ const PublicationWaitTest = struct {
         return .{ .userdata = self, .vtable = vtable };
     }
 };
+
+test "owner descriptor admission verifies installed timelines without holding a lease across contention" {
+    const Source = ProvisionedKernelOwnerSource;
+    const Verifier = Source.StatementVerifier;
+    const V = Verifier.visibility;
+    const Time = @FieldType(V.Progress, "closed");
+    const Scenario = enum { baseline, successor, changed, missing, expired, busy, canceled, unbounded };
+    const Fixture = struct {
+        const Self = @This();
+        const Held = struct {
+            fixture: *Self,
+            previous_sleeps: usize,
+
+            fn owner(self: Held) *Self {
+                return self.fixture;
+            }
+            fn deinit(self: *Held) void {
+                const f = self.fixture;
+                if (f.clock.sleeps != self.previous_sleeps) f.slept_with_lease = true;
+                f.releases += 1;
+            }
+        };
+
+        budget: table_catalog.RoutingBudget,
+        clock: *PublicationWaitTest,
+        mode: Scenario,
+        table: []const u8 = "docs",
+        group: u64 = 7,
+        attempts: usize = 0,
+        releases: usize = 0,
+        slept_with_lease: bool = false,
+        entry: V.Entry,
+        bounds: [32]u8 = @splat(3),
+        expected: V.InstalledBaseline,
+
+        fn readControls(self: *Self) Source.ReadControls {
+            return .{ .execution_deadline_ns = self.budget.deadline_ns, .execution_io = self.budget.io, .cancellation = self.budget.cancellation };
+        }
+        fn acquireOwner(self: *Self) !Held {
+            try std.testing.expectEqual(self.attempts, self.releases);
+            self.attempts += 1;
+            if (self.mode == .changed and self.attempts == 2) return error.InvalidTimelineOwner;
+            return .{ .fixture = self, .previous_sleeps = self.clock.sleeps };
+        }
+        fn timelineOwner(self: *Self, name: []const u8, id: u64) !*Self {
+            try std.testing.expectEqualStrings(self.table, name);
+            try std.testing.expectEqual(self.group, id);
+            return self;
+        }
+        fn verifyOrderedTimelineBaseline(self: *Self, installed: V.Entry, instant: Time, range: [32]u8) !V.InstalledBaseline {
+            try std.testing.expect(self.mode != .successor);
+            try std.testing.expectEqual(self.expected.progress.closed, instant);
+            return self.verify(installed, range);
+        }
+        fn verifyOrderedTimelineSuccessor(self: *Self, installed: V.Entry, range: [32]u8, parents: []const V.Progress, receiver: V.Receiver) !V.InstalledBaseline {
+            try std.testing.expect(self.mode == .successor and receiver == .retained and receiver.retained == 0);
+            try std.testing.expectEqualDeep(@as([]const V.Progress, &.{self.expected.progress}), parents);
+            return self.verify(installed, range);
+        }
+        fn verify(self: *Self, installed: V.Entry, range: [32]u8) !V.InstalledBaseline {
+            try std.testing.expectEqualDeep(self.entry, installed);
+            try std.testing.expectEqualDeep(self.bounds, range);
+            if (self.mode == .missing) return error.MissingTimelineBaseline;
+            if (self.mode == .expired) self.clock.now_ns = self.budget.deadline_ns.?;
+            if (self.attempts == 1 or self.mode == .busy) return error.RaftApplyWriterUnavailable;
+            return self.expected;
+        }
+    };
+    const binding: V.Binding = .{ .root = 1, .namespace = .{ .table_id = 2, .shard_id = 7, .range_id = 7 } };
+    const entry: V.Entry = .{ .owner = .{ .lineage = @splat(4), .incarnation = binding.domain().? }, .term = 1, .index = 2, .predecessor = 0 };
+    const instant = Time.tick(4);
+    const expected: V.InstalledBaseline = .{ .binding = binding, .progress = .{ .owner = entry.owner, .position = .{ .term = entry.term, .index = entry.index }, .last = instant, .closed = instant } };
+    for ([_]Scenario{ .baseline, .successor, .changed, .missing, .expired, .busy, .canceled, .unbounded }) |mode| {
+        var canceled = std.atomic.Value(bool).init(false);
+        var clock: PublicationWaitTest = .{ .cancel = if (mode == .canceled) &canceled else null };
+        var vtable: std.Io.VTable = undefined;
+        var fixture: Fixture = .{
+            .budget = .initIo(if (mode == .unbounded) null else 2 * std.time.ns_per_ms, clock.io(&vtable)),
+            .clock = &clock,
+            .mode = mode,
+            .entry = entry,
+            .expected = expected,
+        };
+        fixture.budget.cancellation = .fromAtomic(&canceled);
+        const cut: Verifier.InstalledCut = if (mode == .successor)
+            .{ .successor = .{ .parents = &.{expected.progress}, .receiver = .{ .retained = 0 } } }
+        else
+            .{ .baseline = instant };
+        const result = Verifier.verifyInstalled(&fixture, entry, fixture.bounds, cut);
+        switch (mode) {
+            .baseline, .successor => try std.testing.expectEqualDeep(expected, try result),
+            .changed => try std.testing.expectError(error.InvalidTimelineOwner, result),
+            .missing => try std.testing.expectError(error.MissingTimelineBaseline, result),
+            .expired => try std.testing.expectError(error.Timeout, result),
+            .busy, .unbounded => try std.testing.expectError(error.RaftApplyWriterUnavailable, result),
+            .canceled => try std.testing.expectError(error.Cancelled, result),
+        }
+        const waits: usize = switch (mode) {
+            .expired, .missing, .unbounded => 0,
+            else => 1,
+        };
+        try std.testing.expectEqual(waits, clock.sleeps);
+        try std.testing.expectEqual(@as(usize, if (mode == .canceled) 1 else waits + 1), fixture.attempts);
+        try std.testing.expectEqual(fixture.attempts - @as(usize, @intFromBool(mode == .changed)), fixture.releases);
+        try std.testing.expect(!fixture.slept_with_lease);
+    }
+}
 
 test "prepared owner lease admission reports storage contention without Raft" {
     const Source = ProvisionedKernelOwnerSource;

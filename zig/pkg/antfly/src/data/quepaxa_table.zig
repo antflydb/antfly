@@ -528,6 +528,15 @@ pub const TableHost = struct {
         deadline_ns: u64,
         cancellation: types.CancellationToken = .none,
 
+        // All mounted probes use the original native deadline and owner
+        // cancellation, including retries while a receipt is being applied.
+        fn verifierFor(self: *const @This(), group: u64) KernelOwner.StatementVerifier {
+            return self.owner.statementVerifier(group, self.table, self.descriptor, .{
+                .deadline_ns = self.deadline_ns,
+                .cancellation = self.cancellation,
+            });
+        }
+
         fn recordChoice(self: *const @This(), epoch: u64, index: u64) void {
             if (self.work) |work| if (work.receipt) |out| {
                 out.* = .{ .term = work.token.configuration, .index = index };
@@ -588,7 +597,7 @@ pub const TableHost = struct {
             candidate.placement = initial.placement;
             candidate.primary_root = initial.primary_root;
             _ = try plan.validateMountedRange(candidate);
-            const candidate_verifier = read.owner.statementVerifier(route.group, read.table, read.descriptor, .init(read.deadline_ns));
+            const candidate_verifier = read.verifierFor(route.group);
             try candidate_verifier.verifyUninstalledRange((try plan.timeline()).lineage, route.bounds, initial.primary_root);
             return Activation.OwnerProof.signReplacement(accepted, plan.table, route.group, initial.placement, initial.primary_root, .{
                 .config = initial.config,
@@ -597,7 +606,7 @@ pub const TableHost = struct {
             }, signer);
         }
         try self.requireBaselinePlan(read, initial, plan, accepted);
-        const verifier = read.owner.statementVerifier(route.group, read.table, read.descriptor, .init(read.deadline_ns));
+        const verifier = read.verifierFor(route.group);
         try verifier.verifyUninstalledRange((try plan.timeline()).lineage, route.bounds, initial.primary_root);
         const ready = if (initial.batch_protocol >= protocol.statement_version) initial else try self.ensureBaselineProtocol(read, initial);
         _ = try self.drainBaseline(read, ready, plan, accepted);
@@ -634,7 +643,7 @@ pub const TableHost = struct {
         mounted_range.primary_root = cut.primary_root;
         mounted_range.quepaxa = cut.config;
         _ = try plan.validateMountedRange(mounted_range);
-        const verifier = read.owner.statementVerifier(group, read.table, read.descriptor, .init(read.deadline_ns));
+        const verifier = read.verifierFor(group);
         try verifier.verifyUninstalledRange((try plan.timeline()).lineage, mounted_range.bounds, cut.primary_root);
         return Activation.OwnerProof.signPrefix(accepted, plan.table, group, cut.placement, cut.primary_root, .{
             .config = cut.config,
@@ -2094,7 +2103,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const identity = if (request.role == .source) contract.source_identity else contract.target_identity;
             var descriptor = try owner.loadTransitionDescriptor(temp, group, contract, identity, storage);
             defer descriptor.deinit(temp);
-            var verifier = owner.statementVerifier(group, self.binding.table, descriptor, .init(deadline));
+            var verifier = owner.statementVerifier(group, self.binding.table, descriptor, .{ .deadline_ns = deadline, .cancellation = platform.cancellation });
             verifier.split_io = self.peer.io;
             const binding = try verifier.statementBindingWithCancellation(platform.cancellation);
             if (!binding.namespace.eql(.{ .table_id = scope.table_id, .shard_id = mounted.shard, .range_id = mounted.range })) return error.InvalidTimelineOwner;
@@ -2393,7 +2402,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             _ = try self.statementWait(&read);
             const admission = try self.mountedTarget(a, &read, before.admitted);
             const digest = try admission.admissionDigest(a);
-            const verifier = owner.statementVerifier(group, input.table, desc, .init(deadline));
+            const verifier = owner.statementVerifier(group, input.table, desc, .{ .deadline_ns = deadline, .cancellation = request.cancellation });
             const binding = try verifier.statementBindingWithCancellation(request.cancellation);
             if (!binding.namespace.eql(.{ .table_id = prior.table, .shard_id = route.shard, .range_id = route.range })) return error.InvalidTimelineOwner;
             var mounted = route;
@@ -2597,7 +2606,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             defer record.deinit();
             const target = @import("statement_entry.zig").Target{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
             if (!std.meta.eql(try record.value.target().admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
-            const verifier = read.owner.statementVerifier(group, read.table, read.descriptor, .init(read.deadline_ns));
+            const verifier = read.verifierFor(group);
             const prefix = Activation.QuePaxaPrefix{
                 .config = config,
                 .index = before.proof.applied_index,
@@ -2626,7 +2635,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const bounds = for (plan.ranges) |r| {
                 if (r.group == read.fence.route.group_id) break r.bounds;
             } else return error.InvalidTimelineOwner;
-            const verifier = read.owner.statementVerifier(read.fence.route.group_id, read.table, read.descriptor, .init(read.deadline_ns));
+            const verifier = read.verifierFor(read.fence.route.group_id);
             try verifier.verifyUninstalledRange((try plan.timeline()).lineage, bounds, current.primary_root);
             const bytes = try @import("statement_route.zig").encodeInstall(alloc, plan, accepted, .{
                 .table = read.table,
@@ -2690,7 +2699,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // contention within the original observation budget. Each
             // attempt releases its native lease before yielding. The final
             // quorum observation still has to match the original prefix.
-            const verifier = read.owner.statementVerifier(config.group, read.table, read.descriptor, .init(read.deadline_ns));
+            const verifier = read.verifierFor(config.group);
             var delay: u64 = std.time.ns_per_ms;
             const primary = while (true) {
                 break verifier.baseline() catch |err| switch (err) {
@@ -2787,7 +2796,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 !std.meta.eql(grant.round, barrier.round)) return error.InvalidTableTransitionFence;
             if (!std.meta.eql(grant.activation, installed.value.logical_digest)) return error.InvalidTableTransitionFence;
             const binding = current.observed.progress.binding;
-            const verifier = read.owner.statementVerifier(group, read.table, read.descriptor, .init(read.deadline_ns));
+            const verifier = read.verifierFor(group);
             const head = try verifier.rollbackHead(timeline.lineage, installed.value.bounds, binding);
             if (head.seal != null or !std.meta.eql(head.position, current.observed.progress.progress.position)) return error.PrefixChanged;
 

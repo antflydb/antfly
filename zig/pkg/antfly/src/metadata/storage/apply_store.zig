@@ -48538,6 +48538,28 @@ pub const ApplyStore = struct {
         return std.meta.eql(Birth.at(history, history.len / Birth.size - 1).decision, decision);
     }
 
+    /// Verify the committed merge and donor retirement in one snapshot,
+    /// including after removal of the terminal transition marker.
+    pub fn verifyMergePublicationForTest(self: *ApplyStore, group: u64, table: u64, receiver: u64, donor: u64, decision: [32]u8, epoch: u64, expected: StatementActivationReceipt.Encoded) !void {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var key: [192]u8 = undefined;
+        const raw = try stagingGet(&txn, try statementActivationKey(&key, group, table)) orelse return error.MergeReplayNotPublished;
+        const active = try StatementActivationReceipt.readHistory(raw) orelse return error.MergeReplayNotPublished;
+        const births = active.history.births;
+        const Birth = StatementActivationReceipt.Birth;
+        if (births.len == 0 or !std.meta.eql(active.receipt.encode(), expected)) return error.MergeActivationMismatch;
+        const last = Birth.at(births, births.len / Birth.size - 1);
+        if (last.kind != .merge or last.source != donor or last.child != receiver or last.next_epoch != epoch or
+            !std.meta.eql(last.decision, decision)) return error.MergePublicationMismatch;
+        const marker = try stagingGet(&txn, try retiredDonorKey(&key, group, donor)) orelse return error.MergeDonorNotRetired;
+        if (!std.mem.eql(u8, marker, &decision)) return error.MergeDonorRetirementMismatch;
+        if (try stagingGet(&txn, try rangeKeyForGroup(&key, group, donor)) != null) return error.MergeDonorStillRouted;
+        const prefix = try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ group, donor });
+        if (try txn.hasPrefix(prefix)) return error.MergeDonorStillPlaced;
+        if (try stagingGet(&txn, try statementSplitDecisionKey(&key, group, table)) != null) return error.MergeDecisionStillPending;
+    }
+
     pub fn statementActivationMatches(self: *ApplyStore, group: u64, table: u64, receipt: StatementActivationReceipt.Encoded, budget: StatementBudget) !bool {
         try budget.checkpoint();
         var txn = try self.store.beginReadTxn();

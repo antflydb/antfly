@@ -3454,14 +3454,30 @@ const DecoderActivation = @import("topology_protocol.zig").Activation;
 // the real activation, split and grant code with production. Only the Raft
 // driver, transport and simulated roster live here.
 const StatementRuntime = struct {
+    // Cursors, outstanding barriers and test delivery hooks belong to a
+    // particular coordinator. Transport, roster and the owner lock belong
+    // to the fixture and outlive authority transfers.
+    const Publication = struct {
+        index: usize,
+        term: u64,
+        table: u64,
+        decision: [32]u8,
+        owner: StatementActivation.Split.Installed,
+    };
+
+    const Coordinator = struct {
+        rounds: StatementService.SplitRounds = .{},
+        cursor: StatementService.ActivationCursor = .{},
+        parent_after: u64 = 0,
+        split_after: u64 = 0,
+        split_installer: ?StatementService.SplitInstaller = null,
+        observe_merge: ?*?Publication = null,
+    };
+
     executor: http_common.RequestExecutor,
     io: std.Io,
     activation: DecoderActivation,
-    rounds: StatementService.SplitRounds = .{},
-    cursor: StatementService.ActivationCursor = .{},
-    parent_after: u64 = 0,
-    split_after: u64 = 0,
-    split_installer: ?StatementService.SplitInstaller = null,
+    coordinator: Coordinator = .{},
     worker: std.atomic.Value(bool) = .init(false),
     owners: std.Io.RwLock = .init,
     catalog_mutation: std.Io.Mutex = .init,
@@ -3566,7 +3582,7 @@ const StatementOwner = struct {
     }
 
     pub fn statementRounds(self: *StatementOwner) *StatementService.SplitRounds {
-        return &self.state.rounds;
+        return &self.state.coordinator.rounds;
     }
 
     pub fn statementLeaderTerm(self: *StatementOwner, request: StatementRequest) !u64 {
@@ -3616,6 +3632,24 @@ const StatementOwner = struct {
         try self.requireDecoder(request);
         try self.node.proposeInTerm(&.{command}, self.term, request);
         _ = try self.statementLeaderTerm(request);
+        // Observe only the successful proposal. The recovery worker receives
+        // no cached receipt or instructions on how to find the decision.
+        if (self.state.coordinator.observe_merge) |observed| {
+            if (command != .publish_statement_split) return;
+            var arena = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena.deinit();
+            const publication = try StatementActivation.decode(arena.allocator(), StatementActivation.Split.Publication, command.publish_statement_split);
+            const store = self.projectedStore() orelse return error.MissingMetadataStore;
+            if (!try store.statementSplitPublished(self.metadata_group_id, publication.table, publication.decision, .{})) return;
+            if (observed.* != null or publication.owners.len != 1) return error.UnexpectedMergePublication;
+            observed.* = .{
+                .index = self.node.index,
+                .term = term,
+                .table = publication.table,
+                .decision = publication.decision,
+                .owner = publication.owners[0],
+            };
+        }
     }
 
     // Public CREATE reserves index names. Ordinary writes also need a
@@ -3730,10 +3764,10 @@ const StatementOwner = struct {
         const installer = StatementService.StatementInstaller{ .ptr = self, .deliver = deliver };
         try self.requireDecoder(.{});
         const cancellation = api_operation.CancellationToken.fromAtomic(&self.state.canceled);
-        const parents = StatementService.resumeStatementParents(self, &self.state.parent_after, null, installer, cancellation);
-        const split = StatementService.resumeStatementSplit(self, &self.state.split_after, self.state.split_installer, cancellation);
+        const parents = StatementService.resumeStatementParents(self, &self.state.coordinator.parent_after, null, installer, cancellation);
+        const split = StatementService.resumeStatementSplit(self, &self.state.coordinator.split_after, self.state.coordinator.split_installer, cancellation);
         stage = "resume";
-        try StatementService.resumeStatementFor(self, &self.state.cursor, installer, cancellation);
+        try StatementService.resumeStatementFor(self, &self.state.coordinator.cursor, installer, cancellation);
         stage = "split";
         try split;
         stage = "parents";
@@ -8846,7 +8880,9 @@ pub const VoprPublicClusterFixture = struct {
             // An install RPC can time out locally or return HTTP 503 when
             // the selected voter is still converging. Keep the durable
             // PREPARE for the next bounded control round.
-            error.GroupLeaderUnavailable, error.Timeout => false,
+            // A mounted owner can explicitly defer installation behind an
+            // ordered apply. Keep the same durable decision and route.
+            error.StorageBusy, error.GroupLeaderUnavailable, error.Timeout => false,
             error.NotLeader, error.ReadUnavailable, error.MetadataLinearizableReadTimeout, error.CatalogRoutingSnapshotTimeout, error.StatementPlacementChanged, error.InvalidTimelineOwner, error.SplitBootstrapIncomplete, error.MetadataMutationOutcomeUnknown, error.DeadlineExceeded, error.ConnectionRefused, error.ConnectionResetByPeer, error.EndOfStream => false,
             else => return err,
         };
@@ -15729,7 +15765,7 @@ const PublicDocumentScenario = struct {
             var task = try sim.io().concurrent(execute, .{ &test_case, scenario });
             defer {
                 if (test_case.non_host) |server| server.stop();
-                fixture.beginTeardown();
+                if (!fixture.cleanup_sound) fixture.beginTeardown();
                 _ = sim.cancelAndDrainTasksForTeardown(alloc, 100_000) catch |err|
                     std.debug.panic("public scenario teardown failed with {s}", .{@errorName(err)});
                 if (task.any_future != null) task.cancel(sim.io()) catch {};
@@ -15758,6 +15794,8 @@ const PublicDocumentScenario = struct {
             } else return error.PublicScenarioTransitionBudgetExceeded;
             try task.await(sim.io());
         }
+        if (sim.firstCapabilityViolation()) |failure|
+            std.debug.print("public document VOPR seed={d} first capability violation={s} sequence={d}\n", .{ seed, @tagName(failure.operation), failure.sequence });
         try sim.ensureNoCapabilityViolation();
         try std.testing.expect(sim.scheduler().quiescent());
     }
@@ -15771,6 +15809,15 @@ const PublicDocumentScenario = struct {
         }
         try scenario(self);
         if (self.fixture.driver_failure) |err| return err;
+
+        // Finish normally while the scheduler can still service waits. The
+        // harness keeps its bounded cancellation path for failed histories.
+        if (self.non_host) |gateway| {
+            gateway.stop();
+            gateway.deinit(self.fixture.alloc);
+            self.non_host = null;
+        }
+        try self.fixture.finishPublicScenario();
     }
 
     fn cluster(self: *PublicDocumentScenario) *MetadataHttpClusterVopr {
@@ -16145,20 +16192,24 @@ const PublicDocumentScenario = struct {
     const MergeReplyLoss = struct {
         scenario: *PublicDocumentScenario,
         receiver: u64,
+        transition: u64,
         metadata_index: usize = undefined,
-        replay_index: ?usize = null,
+        replacement_term: u64 = 0,
+        next_epoch: u64 = 0,
+        activation: StatementActivation.Receipt.Encoded = undefined,
         term: u64 = 0,
         digest: [32]u8 = @splat(0),
         lost: ?StatementActivation.Split.Installed = null,
-        replay: ?StatementActivation.Split.Installed = null,
-        replay_term: u64 = 0,
-        released: bool = false,
+        published: ?StatementRuntime.Publication = null,
 
         fn deliver(ptr: *anyopaque, node: u64, term: u64, name: []const u8, table: u64, group: u64, digest: [32]u8, request: StatementRequest) anyerror!?StatementActivation.Split.Installed {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (group != self.receiver or node == 0 or node > VoprPublicClusterFixture.node_count)
                 return error.UnexpectedMergeReceiver;
-            if (self.lost != null and !self.released) return error.Timeout;
+            if (self.lost != null) return error.Timeout;
+            const issuing = try self.scenario.leader();
+            const status = issuing.sim().raftStatus(issuing.cluster.metadata_group_id) orelse return error.NotLeader;
+            if (status.hard.current_term != term) return error.NotLeader;
             const fixture = self.scenario.fixture;
             // Use the same request lifetime as the production delivery loop.
             // The signed receipt is a value, independent of the HTTP buffers.
@@ -16179,20 +16230,11 @@ const PublicDocumentScenario = struct {
                     .cancellation = request.cancellation,
                 },
             );
-            if (self.lost == null) {
-                self.metadata_index = (try self.scenario.leader()).index;
-                self.term = term;
-                self.digest = digest;
-                self.lost = receipt;
-                return error.Timeout;
-            }
-            if (!std.meta.eql(self.digest, digest)) return error.MergeDecisionChanged;
-            if (self.replay == null) {
-                self.replay_index = (try self.scenario.leader()).index;
-                self.replay_term = term;
-                self.replay = receipt;
-            }
-            return receipt;
+            self.metadata_index = issuing.index;
+            self.term = term;
+            self.digest = digest;
+            self.lost = receipt;
+            return error.Timeout;
         }
 
         // Opening the immutable delivery requires ReadIndex on the owner being
@@ -16205,6 +16247,31 @@ const PublicDocumentScenario = struct {
             const point = try StatementService.loadStatementSplitDelivery(&owner, owner.alloc, term, table, self.receiver, self.digest, request);
             defer owner.alloc.free(point.decision);
             if (point.other_parent_key == null) return error.MergeReceiptMissingDonor;
+            if (self.next_epoch == 0) {
+                var arena = std.heap.ArenaAllocator.init(owner.alloc);
+                defer arena.deinit();
+                const decision = try StatementActivation.Split.Decision.read(arena.allocator(), point.decision);
+                const plan = try decision.split.prepare(arena.allocator(), StatementActivation.Receipt.from(decision.prior), decision.prior);
+                if (plan.kind != .merge or plan.destination != self.receiver or plan.source != self.receiver + 1 or
+                    plan.transition != self.transition or plan.prior.ranges.len != 2 or plan.next.ranges.len != 1 or
+                    plan.next_epoch == 0 or plan.next_epoch == plan.prior_epoch)
+                    return error.UnexpectedMergeDecision;
+                // The injected timeout deliberately bypasses normal publication
+                // validation. Verify that the dropped reply itself certifies
+                // this exact two-parent epoch and log position.
+                const first = self.lost orelse return error.MergeReceiptNotObserved;
+                const placement = first.mounted.placement;
+                const stores = try owner.node.listProjectedStores(owner.alloc);
+                defer owner.node.freeProjectedStores(owner.alloc, stores);
+                const signer = for (stores) |item| {
+                    if (item.node_id == placement.node and item.store_id == placement.store and
+                        item.replica_root_incarnation == placement.root) break item.replica_root_public_key;
+                } else return error.MergeReceiptSignerMissing;
+                const parents = try StatementActivation.Split.Parents.select(&plan, self.receiver, &decision, point.parent_key, point.other_parent_key);
+                try first.verifyPair(&plan, 0, parents.proofs[0..2].*, parents.keys, parents.sequence, signer);
+                self.next_epoch = plan.next_epoch;
+                self.activation = StatementActivation.Receipt.from(plan.next).encode();
+            }
             const store = owner.projectedStore() orelse return error.MissingMetadataStore;
             if (try store.statementSplitPublished(owner.metadata_group_id, table, self.digest, .{}))
                 return error.MergePublishedWithheldReceipt;
@@ -16239,6 +16306,14 @@ const PublicDocumentScenario = struct {
                     error.NotLeader, error.CatalogRoutingSnapshotTimeout => continue,
                     else => return err,
                 };
+                // Retire the old coordinator and injector together. Rebuild
+                // through the normal queue and authenticated peer transport.
+                const state = &quorum.statements.?;
+                state.owners.lockUncancelable(state.io);
+                defer state.owners.unlock(state.io);
+                if (state.worker.load(.acquire)) return error.MergeCoordinatorBusy;
+                state.coordinator = .{ .observe_merge = &self.published };
+                self.replacement_term = current.hard.current_term;
                 return;
             }
             return error.MergeMetadataTransferTimeout;
@@ -16268,16 +16343,18 @@ const PublicDocumentScenario = struct {
                 try fixture.sim.io().sleep(.fromMilliseconds(10), .awake);
             } else return error.MergeReceiverTransferTimeout;
             try self.transferMetadata(table);
-            self.released = true;
         }
 
-        fn verify(self: *@This(), table: u64) !void {
+        fn verify(self: *@This(), table: u64) !usize {
             const first = self.lost orelse return error.MergeReceiptNotObserved;
-            const second = self.replay orelse return error.MergeReplayNotObserved;
-            if (self.replay_term <= self.term) return error.MergeReplayUsedOldTerm;
+            const published = self.published orelse return error.MergeReplayNotObserved;
+            const second = published.owner;
             const next = (self.metadata_index + 1) % VoprPublicClusterFixture.node_count;
-            if (self.replay_index != next) return error.MergeReplayWrongCoordinator;
-            if (second.mounted.placement.node != first.mounted.placement.node % VoprPublicClusterFixture.node_count + 1)
+            if (published.index != next or published.term != self.replacement_term or published.term <= self.term)
+                return error.MergeReplayWrongCoordinator;
+            if (published.table != table or !std.meta.eql(published.decision, self.digest)) return error.MergeDecisionChanged;
+            if (second.mounted.group != self.receiver or
+                second.mounted.placement.node != first.mounted.placement.node % VoprPublicClusterFixture.node_count + 1)
                 return error.MergeReplayWrongReceiver;
             if (first.mounted.primary_root == second.mounted.primary_root) return error.MergeReplayReusedPrimaryRoot;
             try std.testing.expectEqual(first.ack.term, second.ack.term);
@@ -16287,8 +16364,20 @@ const PublicDocumentScenario = struct {
             if (owner.node.index == self.metadata_index) return error.MergePublicationOnOldCoordinator;
             try owner.ensureLinearizableReadWithContext(StatementService.statementRound(owner.statementIo(), .none));
             const store = owner.projectedStore() orelse return error.MissingMetadataStore;
-            if (!try store.statementSplitPublished(owner.metadata_group_id, table, self.digest, .{}))
-                return error.MergeReplayNotPublished;
+            try store.verifyMergePublicationForTest(owner.metadata_group_id, table, self.receiver, self.receiver + 1, self.digest, self.next_epoch, self.activation);
+            const index: usize = @intCast(second.mounted.placement.node - 1);
+            if (self.scenario.groupLeader(self.receiver, 3) != index) return error.MergeReplayWrongReceiver;
+            return index;
+        }
+
+        fn verifyRoute(self: *@This(), table: u64, index: usize) !void {
+            const fixture = self.scenario.fixture;
+            const catalog = fixture.data_servers[index].read_source.catalog;
+            var route = try api_table_catalog.captureTableRouting(fixture.alloc, catalog, "docs", .init(null), true) orelse return error.TableNotFound;
+            defer route.deinit(fixture.alloc);
+            if (route.table_id != table or route.ranges.len != 1 or route.ranges[0].group_id != self.receiver or
+                route.topology_epoch != self.next_epoch or route.statement_timeline == null)
+                return error.MergeWriteEpochMismatch;
         }
     };
 
@@ -16432,6 +16521,7 @@ const PublicDocumentScenario = struct {
             if (cfg.delayed_transport) quorum.virtual_network.delayNextTicks(2);
             var seed = try client.fetchBatch(fixture.data_api_uris[source], "docs", merge_seed_batch_body);
             defer seed.deinit(std.heap.page_allocator);
+            if (cfg.failure_mode == .replace_after_lost_reply) try std.testing.expectEqual(@as(u16, 201), seed.status);
             try expectBodyContainsAll(seed.body, &.{"\"inserted\":2"});
             if (cfg.delayed_transport) try std.testing.expect(quorum.virtual_network.delayed_count > delays);
             try self.publishAfterBatch();
@@ -16440,9 +16530,10 @@ const PublicDocumentScenario = struct {
 
         const transition = try self.nominateMerge(cfg.table_id, left);
         const owner = (try self.leader()).index;
-        var loss = MergeReplyLoss{ .scenario = self, .receiver = left };
+        var loss = MergeReplyLoss{ .scenario = self, .receiver = left, .transition = transition };
         defer if (cfg.failure_mode == .replace_after_lost_reply) {
-            quorum.statements.?.split_installer = null;
+            quorum.statements.?.coordinator.split_installer = null;
+            quorum.statements.?.coordinator.observe_merge = null;
         };
         switch (cfg.failure_mode) {
             .none => {},
@@ -16460,7 +16551,7 @@ const PublicDocumentScenario = struct {
                 _ = (try waitForMetadataLeaderExcluding(quorum, owner, cfg.post_failure_leader_wait_rounds)) orelse return error.TestExpectedEqual;
             },
             .replace_after_lost_reply => {
-                quorum.statements.?.split_installer = .{ .ptr = &loss, .deliver = MergeReplyLoss.deliver };
+                quorum.statements.?.coordinator.split_installer = .{ .ptr = &loss, .deliver = MergeReplyLoss.deliver };
                 try loss.replaceLeaders(cfg.table_id);
             },
         }
@@ -16470,13 +16561,22 @@ const PublicDocumentScenario = struct {
         }
         try self.finishMerge(cfg.table_id, left, transition, cfg.finalize_rounds, cfg.verify);
         if (cfg.failure_mode == .partition_metadata_leader) try self.verifyIsolatedCatalog(owner, 2, 1);
-        if (cfg.failure_mode == .replace_after_lost_reply) try loss.verify(cfg.table_id);
+        const replace = cfg.failure_mode == .replace_after_lost_reply;
+        const writer = if (replace) try loss.verify(cfg.table_id) else source;
+        if (replace and writer == source) return error.MergeWriteCoordinatorUnchanged;
 
         const base = fixture.data_api_uris[source];
         try self.verifyMergedDocuments(&fixture.data_servers[source], base, "docs", left, cfg.verify);
         var client = self.publicClient();
-        var inserted = try client.fetchBatch(base, "docs", merge_post_batch_body);
+        // Write once through the replacement and read back through the original
+        // ingress. Committed-pending HTTP 202 also reports the inserted count.
+        if (replace) try loss.verifyRoute(cfg.table_id, writer);
+        var inserted = try client.fetchBatch(fixture.data_api_uris[writer], "docs", merge_post_batch_body);
         defer inserted.deinit(std.heap.page_allocator);
+        if (replace) {
+            try std.testing.expectEqual(@as(u16, 201), inserted.status);
+            try loss.verifyRoute(cfg.table_id, writer);
+        }
         try expectBodyContainsAll(inserted.body, &.{"\"inserted\":1"});
         try self.publishAfterBatch();
         try std.testing.expect(try waitForQueryContainsAll(quorum, &client, base, "docs", shared_hello_query_body, &merge_query_needles, cfg.verify.lookup_rounds));
