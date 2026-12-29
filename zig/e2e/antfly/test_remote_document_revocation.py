@@ -235,8 +235,22 @@ def test_remote_document_grant_revocation(
         # Short unfiltered keys still take the GET transport during upgrades.
         # A credential alone must fence both the body and the absence result.
         owner_method = "GET" if key is not None and not filtered else "POST"
-        joining = surface in ("join_source", "join_unfiltered")
+        projected = surface == "join_left_reply"
+        joining = projected or surface in ("join_source", "join_unfiltered")
         ranked = surface in ("ranked_reply", "ranked_reply_unfiltered")
+        at_reply = ranked or projected
+        join_query = joined
+        if projected:
+            # Both join keys are execution inputs only. Even when row policy
+            # excludes every right match, the left sources remain visible.
+            join_query = {
+                **joined,
+                "join": {
+                    **joined["join"],
+                    "join_type": "left",
+                    "right_fields": ["title"],
+                },
+            }
         sources = {"doc-a": visible}
         if not filtered:
             sources["doc-b"] = hidden
@@ -244,6 +258,9 @@ def test_remote_document_grant_revocation(
         token = api.post(keys, {"name": f"remote-{surface}"})
 
         def replace_filter():
+            if projected:
+                api.put(policy, {"term": {"tier": "bronze"}})
+                return
             api.put(policy, {"term": {"tier": "silver"}})
             if filtered:
                 api.put(policy, {"term": {"tier": "gold"}})
@@ -251,18 +268,18 @@ def test_remote_document_grant_revocation(
                 api.delete(policy)
 
         def match(
-            path, body, *, key=key, owner_method=owner_method, ranked_rows=sources
+            path, body, *, key=key, owner_method=owner_method, owner_rows=sources
         ):
             if not path.startswith(prefix):
                 return False
-            if ranked:
-                # Change the gateway revision only after a successful remote
-                # ranking includes exactly the originally authorized hits.
+            if at_reply:
+                # Hold the completed owner result, including an empty right
+                # projection. A dispatch alone cannot prove late revocation.
                 if not path.endswith("/query"):
                     return False
                 page = json.loads(body)["responses"][0]
                 return sorted(h["_id"] for h in page["hits"]["hits"]) == sorted(
-                    ranked_rows
+                    owner_rows
                 )
             if joining:
                 return path.endswith("/query") and bool(body)
@@ -293,7 +310,9 @@ def test_remote_document_grant_revocation(
                 else {"headers": {"Authorization": f"Bearer {token['encoded']}"}}
             )
             if joining or ranked:
-                target, query = (orders, joined) if joining else (table, ranked_query)
+                target, query = (
+                    (orders, join_query) if joining else (table, ranked_query)
+                )
                 return requests.post(
                     f"{api.url}/tables/{target}/query", json=query, timeout=30, **creds
                 )
@@ -311,17 +330,17 @@ def test_remote_document_grant_revocation(
                 **creds,
             )
 
-        def allowed(response, *, ranked_rows=sources):
+        def allowed(response, *, owner_rows=sources):
             assert response.status_code == expected, response.text
             if filtered:
                 assert hidden["title"] not in response.text
             if ranked:
                 result = response.json()["responses"][0]
                 hits = result["hits"]["hits"]
-                assert int(result["hits"]["total"]["value"]) == len(ranked_rows)
-                assert sorted(h["_id"] for h in hits) == sorted(ranked_rows)
+                assert int(result["hits"]["total"]["value"]) == len(owner_rows)
+                assert sorted(h["_id"] for h in hits) == sorted(owner_rows)
                 for hit in hits:
-                    source = ranked_rows[hit["_id"]]
+                    source = owner_rows[hit["_id"]]
                     assert hit["_source"] == source
                     snippets = [
                         part["text"].lower() for part in hit["_highlights"]["title"]
@@ -332,11 +351,27 @@ def test_remote_document_grant_revocation(
                 buckets = result["aggregations"]["tiers"]["buckets"]
                 assert sorted(
                     (b["key"], int(b["doc_count"])) for b in buckets
-                ) == sorted((row["tier"], 1) for row in ranked_rows.values())
+                ) == sorted((row["tier"], 1) for row in owner_rows.values())
             elif joining:
                 result = response.json()["responses"][0]
                 profile = result["profile"]["join"]
                 assert profile["strategy_used"] == "broadcast"
+                if projected:
+                    expected_sources = {
+                        "order-a": {"body": "shipment"},
+                        "order-b": {"body": "shipment"},
+                    }
+                    if owner_rows:
+                        expected_sources["order-a"][f"{table}.title"] = visible["title"]
+                    else:
+                        assert visible["title"] not in response.text
+                    hits = result["hits"]["hits"]
+                    assert len(hits) == int(result["hits"]["total"]["value"]) == 2
+                    assert {h["_id"]: h["_source"] for h in hits} == expected_sources
+                    assert int(profile["right_rows_scanned"]) == len(owner_rows)
+                    assert int(profile["rows_matched"]) == len(owner_rows)
+                    assert int(profile["rows_unmatched_left"]) == 2 - len(owner_rows)
+                    return
                 want = {"order-a": (visible["tier"], visible["title"])}
                 if not filtered:
                     want["order-b"] = (hidden["tier"], hidden["title"])
@@ -374,6 +409,10 @@ def test_remote_document_grant_revocation(
                 '"_id"',
                 '"tier"',
                 '"rows_matched"',
+                '"rows_unmatched_left"',
+                '"customer_tier"',
+                f'"{table}.title"',
+                "bronze",
                 '"_score"',
                 '"doc_count"',
                 "gold",
@@ -383,10 +422,13 @@ def test_remote_document_grant_revocation(
 
         allowed(fetch())
         replaced = reads.during(
-            match, replace_filter, fetch, expected, owner_method, at_reply=ranked
+            match, replace_filter, fetch, expected, owner_method, at_reply=at_reply
         )
         denied(replaced, (403,))
-        allowed(fetch())
+        # The projected left join keeps the stricter policy in force. Require
+        # an authorized retry and then revoke the key on a completed empty page.
+        current_rows = {} if projected else sources
+        allowed(fetch(), owner_rows=current_rows)
 
         if surface == "ranked_reply_unfiltered":
             # Hold the completed two-hit owner page while narrowing the
@@ -403,14 +445,14 @@ def test_remote_document_grant_revocation(
             denied(changed, (403,))
             silver = {"doc-b": hidden}
             restricted = reads.during(
-                lambda path, body: match(path, body, ranked_rows=silver),
+                lambda path, body: match(path, body, owner_rows=silver),
                 lambda: None,
                 fetch,
                 200,
                 "POST",
                 at_reply=True,
             )
-            allowed(restricted, ranked_rows=silver)
+            allowed(restricted, owner_rows=silver)
             assert "doc-a" not in restricted.text
             assert "gold" not in restricted.text.lower()
             api.delete(policy)
@@ -469,7 +511,12 @@ def test_remote_document_grant_revocation(
             api.delete(f"{keys}/{token['key_id']}")
 
         withdrawn = reads.during(
-            match, revoke_key, fetch, expected, owner_method, at_reply=ranked
+            lambda path, body: match(path, body, owner_rows=current_rows),
+            revoke_key,
+            fetch,
+            expected,
+            owner_method,
+            at_reply=at_reply,
         )
         denied(withdrawn, (401, 403))
 
@@ -487,7 +534,7 @@ def test_remote_document_grant_revocation(
         )
         denied(retry, (401,))
         assert not dispatched.done(), surface
-        allowed(fetch(as_owner=True))
+        allowed(fetch(as_owner=True), owner_rows=current_rows)
         # Both intercepted owner replies matched the same status. Record it
         # alongside the gateway outcomes only after the fresh owner control.
         record_property(
@@ -503,6 +550,7 @@ def test_remote_document_grant_revocation(
     check("page")
     check("empty")
     check("join_source")
+    check("join_left_reply")
     api.delete(policy)
     check("ranked_reply_unfiltered", filtered=False)
     check("unfiltered", filtered=False)
