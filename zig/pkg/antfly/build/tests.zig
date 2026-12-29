@@ -843,12 +843,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = hidden_quepaxa_placement_filters,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    // Both runners exercise testInitialFkHiddenPlacement. Debug retains
-    // the catalog, cold owners and hybrid receipts in the same stack frame.
-    if (optimize == .debug) {
-        initial_fk_admission_tests.stack_size = 32 * 1024 * 1024;
-        hidden_quepaxa_placement_tests.stack_size = 32 * 1024 * 1024;
-    }
     const hidden_quepaxa_placement_run = addFilteredTestRunArtifactWithRuntimeFilters(b, hidden_quepaxa_placement_tests, hidden_quepaxa_placement_filters);
     hidden_quepaxa_placement_run.addArg("--require-no-skips");
     b.step("quepaxa-hidden-fk-placement-test", "Verify private QuePaxa placement admission and recovery").dependOn(&hidden_quepaxa_placement_run.step);
@@ -7835,6 +7829,22 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = system_catalog_standalone_test_mod,
         .filters = &.{"system catalog"},
     });
+    // The broad catalog filters also select testInitialFkHiddenPlacement.
+    // Debug retains the catalog, cold owners and hybrid receipts in one
+    // frame, exceeding the default 16 MiB main stack on macOS.
+    if (optimize == .debug) {
+        for ([_]*std.Build.Step.Compile{
+            initial_fk_admission_tests,
+            hidden_quepaxa_placement_tests,
+            system_catalog_tests,
+            relation_namespace_tests,
+            system_catalog_store_tests,
+            system_catalog_api_tests,
+            system_catalog_transport_tests,
+            api_http_runtime_tests,
+            system_catalog_standalone_tests,
+        }) |runner| runner.stack_size = 32 * 1024 * 1024;
+    }
     const memory_standalone_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = system_catalog_standalone_test_mod, .filters = &.{"native memory ownership"} });
     memory_metadata_step.dependOn(&b.addRunArtifact(memory_standalone_tests).step);
     const prepared_catalog_standalone_tests = b.addTest(.{

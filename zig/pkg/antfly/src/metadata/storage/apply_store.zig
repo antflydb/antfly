@@ -4397,17 +4397,28 @@ test "system catalog relation namespace transaction page intents preserve replic
             .{ .term = 1, .index = 3, .data = future },
             .{ .term = 1, .index = 4, .data = neighbor },
         };
+        // The owner receives both valid pages and the stale duplicate
+        // together. Use the peer's intervening durable cut to prepare
+        // the expected second page independently of delivery boundaries.
+        try T.apply(&peer, batch[0..2]);
+        try std.testing.expect(std.meta.eql(prepared.after, try T.state(&peer)));
+        var second = try peer.prepareRelationReconciliationPage(a, prepared.after);
+        defer second.deinit();
+        try T.apply(&peer, batch[2..]);
+        try T.apply(&owner, &batch);
         for ([_]*ApplyStore{ &owner, &peer }) |store| {
+            try std.testing.expect(std.meta.eql(second.after, try T.state(store)));
             try T.apply(store, &batch);
-            try T.apply(store, &batch);
-            try std.testing.expect(std.meta.eql(prepared.after, try T.state(store)));
+            try std.testing.expect(std.meta.eql(second.after, try T.state(store)));
             var read = try store.store.beginReadTxn();
             defer read.abort();
             var buf: [128]u8 = undefined;
             _ = try read.get(try nodeKeyForGroup(&buf, group, 99));
             try std.testing.expectEqual(@as(u64, 4), try ApplyStore.durableAppliedIndexTxn(&read, group));
         }
-        const intent_entries = [_]replication_apply.DecodedCommittedEntry{.{ .term = 1, .index = 5, .entry_type = .normal, .data = future }};
+        const next = try T.frame(.{ .advance = second.after });
+        defer a.free(next);
+        const intent_entries = [_]replication_apply.DecodedCommittedEntry{.{ .term = 1, .index = 5, .entry_type = .normal, .data = next }};
         var admission = try owner.prepareRelationBatch(group, &intent_entries);
         defer admission.deinit();
         try std.testing.expect(admission.page != null);
@@ -4432,12 +4443,12 @@ test "system catalog relation namespace transaction page intents preserve replic
         for ([_]*ApplyStore{ &owner, &peer }) |store| {
             // A preceding source mutation in THIS batch invalidates the page
             // before any candidate write, without rejecting its neighbors.
-            try T.apply(store, &.{ .{ .term = 1, .index = 6, .data = renamed }, .{ .term = 1, .index = 7, .data = future }, .{ .term = 1, .index = 8, .data = neighbor } });
-            try std.testing.expect(std.meta.eql(prepared.after, try T.state(store)));
+            try T.apply(store, &.{ .{ .term = 1, .index = 6, .data = renamed }, .{ .term = 1, .index = 7, .data = next }, .{ .term = 1, .index = 8, .data = neighbor } });
+            try std.testing.expect(std.meta.eql(second.after, try T.state(store)));
             try std.testing.expectEqual(@as(u64, 8), try store.durableAppliedIndex(group));
         }
         const successor = try r.State.init(group, try r.nextJobId(&initial), .{ .incarnation = initial.epoch.incarnation, .revision = 2 });
-        for ([_]*ApplyStore{ &owner, &peer }) |store| try T.control(store, .{ .start = .{ .next = successor, .prior = prepared.after } });
+        for ([_]*ApplyStore{ &owner, &peer }) |store| try T.control(store, .{ .start = .{ .next = successor, .prior = second.after } });
         var steps: u64 = 0;
         while (true) {
             const state = try T.state(&owner);
@@ -4508,16 +4519,26 @@ test "system catalog relation namespace transaction page intents preserve replic
         const gc_future = try T.frame(.{ .garbage = continuation });
         defer a.free(gc_future);
         try T.control(&owner, .{ .garbage = retired });
-        try T.apply(&peer, &.{ .{ .term = 1, .index = 16, .data = gc }, .{ .term = 1, .index = 17, .data = gc }, .{ .term = 1, .index = 18, .data = gc_future }, .{ .term = 1, .index = 19, .data = neighbor } });
-        for ([_]*ApplyStore{ &owner, &peer }) |store| {
-            var read = try store.store.beginReadTxn();
+        {
+            var read = try owner.store.beginReadTxn();
             defer read.abort();
             var buf: [128]u8 = undefined;
             try std.testing.expectEqualSlices(u8, &(try continuation.encode()), try read.get(try r.retirementKey(&buf, retired.generation)));
             try verifyReconciliationGroupTxn(&read, group);
         }
         try T.control(&owner, .{ .garbage = continuation });
+        // A single Raft delivery must consume both garbage pages in
+        // order, including a duplicate on either side of the cursor.
+        try T.apply(&peer, &.{ .{ .term = 1, .index = 16, .data = gc }, .{ .term = 1, .index = 17, .data = gc }, .{ .term = 1, .index = 18, .data = gc_future }, .{ .term = 1, .index = 19, .data = neighbor } });
+        try std.testing.expectEqual(@as(u64, 19), try peer.durableAppliedIndex(group));
+        {
+            var read = try peer.store.beginReadTxn();
+            defer read.abort();
+            var buf: [128]u8 = undefined;
+            try std.testing.expectError(error.NotFound, read.get(try r.retirementKey(&buf, retired.generation)));
+        }
         try T.apply(&peer, &.{ .{ .term = 1, .index = 20, .data = gc_future }, .{ .term = 1, .index = 21, .data = gc_future }, .{ .term = 1, .index = 22, .data = neighbor } });
+        try std.testing.expectEqual(@as(u64, 22), try peer.durableAppliedIndex(group));
         for ([_]*ApplyStore{ &owner, &peer }) |store| {
             var read = try store.store.beginReadTxn();
             defer read.abort();
@@ -5240,21 +5261,7 @@ test "system catalog relation namespace transaction snapshots and checkpoints re
     const r = relation_reconciliation;
     const a = std.testing.allocator;
     const group: u64 = 41;
-    const epoch: r.Epoch = .{ .incarnation = @splat(1), .revision = 17 };
-    const initial = try r.State.init(group, try r.nextJobId(null), epoch);
     const T = struct {
-        const Source = struct {
-            row: r.SourceRow,
-            pub fn nextAfter(self: *@This(), after: []const u8) !?r.SourceRow {
-                return if (std.mem.order(u8, after, self.row.key) == .lt) self.row else null;
-            }
-        };
-        const Candidates = struct {
-            row: r.CandidateRow,
-            pub fn nextAfter(self: *@This(), after: []const u8) !?r.CandidateRow {
-                return if (std.mem.order(u8, after, self.row.key) == .lt) self.row else null;
-            }
-        };
         fn alter(snapshot: []const u8, key: ?[]const u8, value: ?[]const u8) ![]u8 {
             const rows = try decodeMetadataSnapshotAlloc(std.testing.allocator, snapshot);
             defer freeMetadataSnapshotRows(std.testing.allocator, rows);
@@ -5294,47 +5301,34 @@ test "system catalog relation namespace transaction snapshots and checkpoints re
     const root_key = try r.rootKey(&root_key_buf, group);
     var candidate_buf: [r.max_cursor_bytes]u8 = undefined;
     const claim_key: relation_names.Key = .{ .namespace_id = system_catalog.default_namespace_id, .name = "items" };
-    const candidate_key = try r.candidateKey(&candidate_buf, &initial, claim_key);
+    var live_key_buf: [128]u8 = undefined;
+    const live_key = try r.liveKey(&live_key_buf, group);
     var cut = try relation_names.TableCut.init(a, .{ .namespace_id = system_catalog.default_namespace_id, .table_id = 7, .name = "items", .schema_json = "{}" });
     defer cut.deinit();
+    var published: r.State = undefined;
     const snapshot = blk: {
         var source = try ApplyStore.init(a, .{ .root_dir = source_root });
         defer source.deinit();
+        const identity = "01010101010101010101010101010101".*;
+        try source.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = identity });
         try source.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "items", .schema_json = "{}" } });
-        var physical_buf: [160]u8 = undefined;
-        var rows: T.Source = .{ .row = .{ .key = try tableKeyForGroup(&physical_buf, group, 7), .table_id = 7, .claims = cut.claims } };
-        var page = try r.Page.prepareSource(a, initial, epoch, &rows);
-        defer page.deinit();
-        var verified = try r.Page.prepareSource(a, page.after, epoch, &rows);
-        defer verified.deinit();
-        const owner = try (try cut.claims[0].entry()).encode();
-        var candidates: T.Candidates = .{ .row = .{ .key = candidate_key, .value = &owner } };
-        var ready = try r.Page.prepareCandidate(a, verified.after, epoch, &candidates);
-        defer ready.deinit();
-        {
-            var txn = try source.store.beginWriteTxn();
-            errdefer txn.abort();
-            try r.start(&txn, &initial, epoch, null);
-            try page.apply(&txn, epoch);
-            try verified.apply(&txn, epoch);
-            try ready.apply(&txn, epoch);
-            // Exercise retention of the root identity after the complete
-            // candidate protocol. This is not SQL serving/writer activation.
-            try txn.put(root_key, &(try r.Generation.of(&initial).encode()));
-            try txn.commit();
-        }
+        // Publication binds the root to its live claims, writer and source
+        // epoch. A hand-written generation alone is an invalid recovery cut.
+        published = try adoptLiveRelationWriterForTest(&source, a, group);
         var read = try source.store.beginReadTxn();
         defer read.abort();
         break :blk try source.buildMetadataSnapshotTxn(a, &read, group, null);
     };
     defer a.free(snapshot);
+    const epoch = published.epoch;
+    const candidate_key = try r.candidateKey(&candidate_buf, &published, claim_key);
     var retirement_buf: [128]u8 = undefined;
-    const retirement_key = try r.retirementKey(&retirement_buf, r.Generation.of(&initial));
-    const successor = try r.State.init(group, try r.nextJobId(&initial), epoch);
+    const retirement_key = try r.retirementKey(&retirement_buf, r.Generation.of(&published));
+    const successor = try r.State.init(group, try r.nextJobId(&published), epoch);
     const artifact = blk: {
         var target = try ApplyStore.init(a, .{ .root_dir = target_root });
         defer target.deinit();
-        for ([_]?[]const u8{ candidate_key, job_key }) |missing| {
+        for ([_]?[]const u8{ candidate_key, job_key, live_key, root_key }) |missing| {
             const bad = try T.alter(snapshot, missing, null);
             defer a.free(bad);
             try std.testing.expectError(error.InvalidMetadataSnapshot, ApplyStore.installSnapshotFromRaft(&target, a, group, 10, bad));
@@ -5345,7 +5339,7 @@ test "system catalog relation namespace transaction snapshots and checkpoints re
             var read = try target.store.beginReadTxn();
             defer read.abort();
             try verifyReconciliationCheckpointTxn(&read);
-            var claims: r.CandidateStore(docstore.DocStore.Txn) = .{ .txn = &read, .state = &initial };
+            var claims: r.CandidateStore(docstore.DocStore.Txn) = .{ .txn = &read, .state = &published };
             try std.testing.expect((try claims.getClaim(claim_key)).?.eql(cut.claims[0].owner));
         }
         const missing_high_water = try T.alter(snapshot, null, null);
@@ -5395,7 +5389,7 @@ test "system catalog relation namespace transaction snapshots and checkpoints re
         {
             var txn = try target.store.beginWriteTxn();
             errdefer txn.abort();
-            const retired = r.Retirement.init(r.Generation.of(&initial));
+            const retired = r.Retirement.init(r.Generation.of(&published));
             try txn.put(retirement_key, &(try retired.encode()));
             try txn.commit();
         }
@@ -5411,10 +5405,10 @@ test "system catalog relation namespace transaction snapshots and checkpoints re
     var read = try recovered.store.beginReadTxn();
     defer read.abort();
     try std.testing.expectEqualSlices(u8, &(try successor.encode()), try read.get(job_key));
-    try std.testing.expect((try r.Generation.decode(try read.get(root_key))).eql(r.Generation.of(&initial)));
+    try std.testing.expect((try r.Generation.decode(try read.get(root_key))).eql(r.Generation.of(&published)));
     const retired = try r.Retirement.decode(try read.get(retirement_key));
-    try std.testing.expect(retired.generation.eql(r.Generation.of(&initial)));
-    var claims: r.CandidateStore(docstore.DocStore.Txn) = .{ .txn = &read, .state = &initial };
+    try std.testing.expect(retired.generation.eql(r.Generation.of(&published)));
+    var claims: r.CandidateStore(docstore.DocStore.Txn) = .{ .txn = &read, .state = &published };
     try std.testing.expect((try claims.getClaim(claim_key)).?.eql(cut.claims[0].owner));
     try verifyReconciliationCheckpointTxn(&read);
 }
