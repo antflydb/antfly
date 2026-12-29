@@ -69,6 +69,14 @@ def protected_call(
         root._release()
 
 
+def decode_protected_response(value: bytes | None, raw: bool = False) -> Any:
+    # Only the separate private column buffer can be absent on a successful
+    # read. Missing keys are native errors and an empty receipt is not JSON.
+    if not value:
+        raise RuntimeError("native library returned an empty protected JSON response")
+    return decode_json_response(value, raw)
+
+
 def _key_dependency_report(result: bytes | None, include_descriptors: bool) -> dict:
     report = decode_json_response(result, False) if result else None
     if not isinstance(report, dict):
@@ -98,7 +106,7 @@ class ProtectedTable:
     def policy(self) -> dict:
         """Return the durable enrollment for a trusted proof issuer."""
         (value,) = protected_call(self._root, "protected_table_policy", self._name, outputs=1)
-        return decode_json_response(value, False)
+        return decode_protected_response(value)
 
     def put(self, proof: str | bytes, key: str | bytes, value: JSONInput, *, private_bytes: bytes = b"") -> None:
         """Write document JSON, or public relational JSON with its separate binary value."""
@@ -248,7 +256,7 @@ class ProtectedTable:
             version,
             outputs=1,
         )
-        return decode_json_response(value, raw), version.value
+        return decode_protected_response(value, raw), version.value
 
     def get(
         self, proof: str | bytes, key: str | bytes, *, decrypt: bool = False, raw: bool = False
@@ -257,7 +265,7 @@ class ProtectedTable:
         value, private_bytes = protected_call(
             self._root, "protected_get", self._name, encode_text(proof), encode_text(key), decrypt, outputs=2
         )
-        return decode_json_response(value, raw), private_bytes
+        return decode_protected_response(value, raw), private_bytes
 
     def key_dependencies(self, *, operator_secret: bytes, include_descriptors: bool = False) -> dict:
         """Report the active generation's ciphers and wrapping keys.
@@ -289,7 +297,7 @@ class ProtectedTable:
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
         (result,) = protected_call(self._root, "protected_inventory_files", self._name, operator_secret, outputs=1)
-        return decode_json_response(result, False)
+        return decode_protected_response(result)
 
     def verify_retired_file(self, version: str | None, *, operator_secret: bytes) -> None:
         """Authenticate a recorded predecessor and its historical file and field wrappers."""
@@ -316,7 +324,7 @@ class ProtectedTable:
             b"" if envelope_sha256 is None else envelope_sha256,
             outputs=1,
         )
-        return decode_json_response(result, False)
+        return decode_protected_response(result)
 
     def rekey_field(
         self,
@@ -348,7 +356,7 @@ class ProtectedTable:
             encode_json_input(request),
             outputs=1,
         )
-        return decode_json_response(result, False)
+        return decode_protected_response(result)
 
     def rewrap_key(self, scope: str, key_id: str, *, operator_secret: bytes, cancel: bool = False) -> bool:
         """Rotate a wrapping key or cancel a file rewrap before cutover.
@@ -369,7 +377,7 @@ class ProtectedTable:
             encode_json_input(request),
             outputs=1,
         )
-        return decode_json_response(result, False)
+        return decode_protected_response(result)
 
     def delete(self, proof: str | bytes, key: str | bytes) -> None:
         protected_call(self._root, "protected_delete", self._name, encode_text(proof), encode_text(key))
@@ -400,4 +408,4 @@ class ProtectedTable:
             encode_json_input(list(parameters)),
             outputs=1,
         )
-        return decode_json_response(value, raw)
+        return decode_protected_response(value, raw)

@@ -28,6 +28,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 from kms_fixture import BACKUP, RECOVERY, WRITER, kms_server
@@ -42,6 +43,21 @@ from test_protected_tables import (
 )
 
 import antfly_embedded as af
+
+
+class _DirectoryOptions(TypedDict):
+    storage: af.Storage
+    directory_owner: str
+
+
+class _KeyedDirectoryOptions(_DirectoryOptions):
+    directory_keyring: Path
+
+
+class _MigrationRequest(TypedDict):
+    source: str
+    source_sha256: str
+    operator_secret: bytes
 
 
 @pytest.fixture
@@ -347,7 +363,9 @@ def _directory_recovery(tmp_path, kms, *, strict_env=None):
     source, destination, archive = (tmp_path / name for name in ("source", "destination", "backup.afe"))
     stage = tmp_path / "stage"
     stage.write_bytes(b"no archive scratch")
-    options = dict(storage=af.Storage.DIRECTORY, directory_owner="source-id", directory_keyring=writer)
+    options = _KeyedDirectoryOptions(
+        storage=af.Storage.DIRECTORY, directory_owner="source-id", directory_keyring=writer
+    )
     with af.open(source, **options) as db:
         db.create_table("patients", {})
         with db.open_table("patients") as table:
@@ -368,7 +386,9 @@ def _directory_recovery(tmp_path, kms, *, strict_env=None):
         af.open(source, **options)
     if strict_env is not None:
         _use_recovery_identity(strict_env, recovery_env)
-    opts = dict(storage=af.Storage.DIRECTORY, directory_owner="destination-id", directory_keyring=recovery)
+    opts = _KeyedDirectoryOptions(
+        storage=af.Storage.DIRECTORY, directory_owner="destination-id", directory_keyring=recovery
+    )
     damaged = tmp_path / "truncated.afe"
     damaged.write_bytes(archive.read_bytes()[:-1])
     with af.open(destination, **opts) as restored:
@@ -429,7 +449,7 @@ def _check_directory_indexes(db, swapped):
             assert [h["_id"] for h in result["responses"][0]["hits"]["hits"]] == [expected], (name, i)
 
 
-def _cold_directory_read(root, recovery, options, first, second):
+def _cold_directory_read(root, recovery, options: _DirectoryOptions, first, second):
     with af.open(root, mode=af.OpenMode.READONLY, directory_keyring=recovery, **options) as db:
         assert db.lookup("patient")["version"] == (2 if second else 1)
         _check_directory_search(db, first, [] if second else ["patient"])
@@ -449,7 +469,7 @@ def _directory_rewrap(tmp_path, kms, *, strict_env=None):
     writer = ring("writer", WRITER)
     recovery = ring("recovery", RECOVERY, cipher="aes256-gcm")
     root = tmp_path / "primary"
-    options = dict(storage=af.Storage.DIRECTORY, directory_owner="rotation-fixture")
+    options = _DirectoryOptions(storage=af.Storage.DIRECTORY, directory_owner="rotation-fixture")
 
     def segment_hashes():
         return {
@@ -605,7 +625,7 @@ def test_sdk_strict_pq_field_rewrap_revocation(require_native, tmp_path, kms, mo
     private = secrets.token_bytes(32) if relational else None
     value = visible if relational else {**visible, "notes": secrets.token_hex(32)}
     expected = (value, private)
-    kwargs = {"private_bytes": private} if relational else {}
+    kwargs = {"private_bytes": private} if private is not None else {}
 
     original_ring = writer.read_text()
 
@@ -879,6 +899,7 @@ def test_sdk_strict_pq_resume_released_migration(require_native, tmp_path, kms, 
         source, digest = released_column_export(tmp_path)
         _, roles, schema = _column_schemas()
     else:
+        roles = None
         archive, digest = released_field_export()
         source = tmp_path / "released.afb"
         shutil.copyfile(archive, source)
@@ -896,6 +917,7 @@ def test_sdk_strict_pq_resume_released_migration(require_native, tmp_path, kms, 
             assert table.get(read, "a") == ({"count": 1}, None)
             assert table.get(decrypt, "a", decrypt=True) == ({"count": 1, "notes": "released-test-value"}, None)
             return
+        assert roles is not None
         assert policy["index_read_roles"] == schema["managed_encryption"]["index_read_roles"]
         read = _proof(secret, policy, roles[:1], "read", relational=True)
         indexed = _proof(secret, policy, [roles[0], "4" * 32], "read", relational=True)
@@ -908,10 +930,10 @@ def test_sdk_strict_pq_resume_released_migration(require_native, tmp_path, kms, 
             assert table.get(decrypt, key, decrypt=True) == ({"visits": i}, private)
 
 
-def _resume_migration(kms, monkeypatch, path, source, secret, options, schema, row_count, installed):
+def _resume_migration(kms, monkeypatch, path, source: Path, secret: bytes, options, schema, row_count, installed):
     ring, calls, denied, _, _, recovery_env = kms
     options.update(file_keyring=str(ring("file", BACKUP)), field_keyring=str(ring("fields", RECOVERY)))
-    request = dict(
+    request = _MigrationRequest(
         source=str(source), source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(), operator_secret=secret
     )
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
@@ -1086,6 +1108,7 @@ else:
             suffix: ("active" if published else "pending", "missing" if before_copy else "file"),
         }
         candidate = files / f"{policy['table_id']}-{suffix}.aflite"
+        inode = None
         if not before_copy:
             assert rejected and all(entry == candidate for entry in rejected)
             inode = candidate.stat().st_ino
@@ -1128,7 +1151,7 @@ else:
             before = calls.count(("TrentService.Encrypt", RECOVERY))
             assert table.rewrap_key("file", RECOVERY, operator_secret=secret)
             assert calls.count(("TrentService.Encrypt", RECOVERY)) == before
-            assert candidate.stat().st_ino == inode
+            assert inode is not None and candidate.stat().st_ino == inode
             assert table.policy()["file_rotation"] == pending["successor"]
             assert not table.rewrap_key("file", RECOVERY, operator_secret=secret)
         assert "file_rewrap" not in table.policy()
@@ -1150,7 +1173,7 @@ else:
             }
             with pytest.raises(af.errors.AntflyError):
                 table.reclaim_retired_file(suffix, operator_secret=secret)
-            assert candidate.stat().st_ino == inode
+            assert inode is not None and candidate.stat().st_ino == inode
             denied.remove(RECOVERY)
             assert table.rewrap_key("file", RECOVERY, operator_secret=secret)
             active_suffix = bytes(table.policy()["file_rotation"]["version"]).hex()

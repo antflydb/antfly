@@ -196,13 +196,14 @@ def test_released_plaintext_upgrade(require_native, tmp_path, source, target):
         shutil.rmtree(legacy)
 
     path = tmp_path / ("migrated.aflite" if target == af.Storage.LITE else "migrated")
-    if target == af.Storage.LITE:
-        credentials = {"file_keyring": recovery}
-        create = af.create
-    else:
-        credentials = {"directory_keyring": recovery, "directory_owner": "upgrade"}
-        create = af.open
-    with create(path, storage=target, **credentials) as db:
+
+    def open_target(mode: af.OpenMode = af.OpenMode.WRITER):
+        if target == af.Storage.LITE:
+            return af.open(path, storage=target, mode=mode, file_keyring=recovery)
+        return af.open(path, storage=target, mode=mode, directory_keyring=recovery, directory_owner="upgrade")
+
+    destination = af.create(path, storage=target, file_keyring=recovery) if target == af.Storage.LITE else open_target()
+    with destination as db:
         if source == "source.afb":
             data = original.read_bytes()
             assert all(marker in data for marker in MARKERS)
@@ -216,17 +217,17 @@ def test_released_plaintext_upgrade(require_native, tmp_path, source, target):
 
     with pytest.raises(af.errors.AntflyError):
         af.open(path, storage=target, mode=af.OpenMode.READONLY)
-    with af.open(path, storage=target, mode=af.OpenMode.READONLY, **credentials) as reader:
+    with open_target(af.OpenMode.READONLY) as reader:
         assert_rows(reader)
         assert_code_hit(reader)
         if target == af.Storage.LITE:
             assert reader.check()["valid"]
-    with af.open(path, storage=target, **credentials) as writer:
+    with open_target() as writer:
         with pytest.raises(SQLStateError) as duplicate:
             writer.sql("INSERT INTO entries (_id,id,code,summary) VALUES ('second',2,'legacycodevermilion','other')")
         assert duplicate.value.sqlstate == "23505"
         writer.batch_json({"inserts": {"later": {"note": "legacyrootvestibule"}}})
-    with af.open(path, storage=target, mode=af.OpenMode.READONLY, **credentials) as reader:
+    with open_target(af.OpenMode.READONLY) as reader:
         assert reader.lookup("later") == {"note": "legacyrootvestibule"}
         assert_rows(reader)
     assert_protected(path)

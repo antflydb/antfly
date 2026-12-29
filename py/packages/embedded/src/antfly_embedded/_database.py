@@ -43,7 +43,7 @@ from typing import Any
 
 from . import _ffi, errors
 from ._json import JSONInput, decode_json_response, encode_json_input, encode_text
-from ._protected import ProtectedTable, protected_call
+from ._protected import ProtectedTable, decode_protected_response, protected_call
 
 __all__ = [
     "TxnStatus",
@@ -387,7 +387,7 @@ class Database:
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
         (result,) = protected_call(self, "protected_pending_migrations", operator_secret, outputs=1)
-        return decode_json_response(result, False)
+        return decode_protected_response(result)
 
     def cancel_plaintext_copy(self, name: str, *, file_id: str, operator_secret: bytes) -> None:
         """Discard an interrupted, unverified import and release the reserved name.
@@ -438,7 +438,7 @@ class Database:
             encode_text(source_sha256),
             outputs=1,
         )
-        return decode_json_response(receipt, False)
+        return decode_protected_response(receipt)
 
     def protected_table(self, name: str) -> ProtectedTable:
         """Access an enrolled table by name. Each data operation accepts its own signed proof."""
@@ -1159,7 +1159,7 @@ def _build_write_intents(writes: Sequence[WriteIntent]):
     if not writes:
         return None, None
     arr = (_ffi.AntflyWriteIntent * len(writes))()
-    keep: list[object] = []
+    keep: list[ctypes.Array[ctypes.c_uint8] | None] = []
     for i, write in enumerate(writes):
         key_slice, key_keep = _ffi.make_slice(encode_text(write.key))
         value_slice, value_keep = (_ffi.AntflySlice(), None) if write.delete else _ffi.make_slice(write.value)

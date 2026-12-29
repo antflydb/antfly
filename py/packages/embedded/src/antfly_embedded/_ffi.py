@@ -604,8 +604,8 @@ def validate_abi() -> None:
         )
 
 
-def borrow_slice(data: bytes) -> AntflySlice:
-    """Pin immutable input for a synchronous, read-only antfly_slice call."""
+def borrow_slice(data: bytes | bytearray | memoryview) -> AntflySlice:
+    """Pin immutable bytes or copy other buffers for a synchronous read-only call."""
     if type(data) is not bytes:
         data = memoryview(data).tobytes()
     if not data:
@@ -618,7 +618,7 @@ def borrow_slice(data: bytes) -> AntflySlice:
     return AntflySlice(ptr=ptr, len=len(data))
 
 
-def make_slice(data: bytes) -> tuple[AntflySlice, object]:
+def make_slice(data: bytes) -> tuple[AntflySlice, ctypes.Array[ctypes.c_uint8] | None]:
     """Copy `data` into a writable buffer for an antfly_slice.
 
     Returns the slice and a keep-alive object; the caller must keep the
