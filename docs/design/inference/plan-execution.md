@@ -17370,6 +17370,122 @@ excess over the direct path is still to be attributed.
   with `ANTFLY_INFERENCE_CUDA_MEMORY_BREAKDOWN=1` (queued), then trim the
   surviving temporary cache at request end if that is the excess.
 
+## EmbeddingGemma 2 text on plans, 2026-12-29
+
+EmbeddingGemma 2's pooled text forward now runs through the model's plans. The
+forward covers token lookup through the truncated, normalized embeddings
+(`PooledText` in `pipelines/embedding_gemma2.zig`, keyed by batch, padded length,
+active rows and output width). It is the default for served text cohorts on
+Metal and native (`preparedTextsPlanned`, through the session's plan cache).
+`ANTFLY_INFERENCE_PLAN=0`, or the dev CLI's `--eager`, runs the old eager
+forward.
+
+### What failed first, and the fixes
+
+- The forward ran its own Metal command frames: a whole-encoder frame,
+  streamed or pipelined layer groups, and staged readback. Under a plan the
+  frame calls are regions, so the first planned request reran eagerly. The
+  forward now runs no frames of its own under a wrapping backend
+  (`modelFrames`). Instead the plan carries one Metal frame across the 24
+  attention calls (`carry_frames`).
+- `ComputeBackend.embeddingFFN` installed the request's control through
+  `regions.audio_execution.setControl`, an entry a plan cannot represent.
+  The plan then reported "unsupported entry" and ran the forward eagerly, so
+  every planned request paid for a recording plus an eager run. Under a
+  wrapper it installs nothing; the wrapped backend keeps its own control.
+- With frames on, 124 segments per forward (5.3 ms eager against 19.4
+  planned at 16 tokens). The segments were broken by host calls:
+  `embeddingModelWeight` x50, `embeddingModelScalar` x24 and the three
+  backend prepares. The fixes:
+  - The prepares and the 24 layer scalars run on the wrapped backend
+    before recording (`prepareBackend`, `Config.layer_scalars`).
+  - Weights come through the plan's own weight lookup.
+  - The backend's cached visibility (`embeddingCompactVisibility`,
+    `embeddingModelVisibility`) is computed on the host and uploaded under
+    a plan.
+  That left 49 segments, all ending at attention, and with carried frames
+  one submission.
+- At 8,192 tokens the layer's PLE slice went through
+  `freeProjectionInput`, a `sequence_projection` region. Under a plan it is
+  a plain free.
+- `linearPackedNamed` takes weight names, which a plan cannot represent.
+  Under a plan the forward uses `embeddingModelLinear` (packed Q/K/V and
+  gate/up by layer and kind; CUDA has it now). Without that entry it
+  projects Q, K and V separately.
+
+### Metal (stinkbug, M4 Max 36 GB), 2026-12-29
+
+Full ReleaseFast dev CLI (`antfly-inference-dev embedding_gemma2 embed
+--compare`): eager and planned arms interleaved in one process, medians of
+passes 3 to 5. PyTorch 2.16 MPS (transformers 5.27.1) was run on the same
+token ids (`scripts/embedding_gemma2/reference_ids.py`), warm, with
+synchronized readback. Padded cohorts give item `i` `N - i*N/(2B)` tokens;
+`--uniform` cohorts are unpadded.
+
+| case | eager, model frames (ms) | planned (ms) | PyTorch MPS f32 / bf16 (ms) | cosine to PyTorch f32 |
+|---|---|---|---|---|
+| 16 tokens x 1 | 5.49 | 5.51 | 8.59 / 9.81 | 1.000000 |
+| 16 tokens x 32 | 20.74 | 21.04 | 28.1 / 26.9 | 1.000000 |
+| 128 tokens x 8, padded | 38.5 | 37.7 | 57.4 / 49.3 | 1.000000 |
+| 512 x 1 | 25.99 | 25.69 | 41.2 / 34.2 | 1.000000 |
+| 2,048 x 1 | 123.4 | 120.5 | 332 / 164 | 1.000000 |
+| 8,192 x 1 | 702 | 663 | 4,287 / 1,612 | 1.000000 |
+
+Planned and eager embeddings are bit-identical at every row: same hash,
+largest difference 0. The 16 x 32 row is 1.5% slower planned. That is not
+a cache miss (plan cache hits, IR reused, 0 eager calls): the plan encodes
+446 nodes on the host in 3.4 ms before its single submit.
+
+Memory is peak process RSS (`peak_rss_mib`, one arm per process):
+
+| case | eager | planned | PyTorch MPS bf16 / f32 (driver allocated) |
+|---|---|---|---|
+| 16 tokens | 1,152 | 1,159 | 1,473 / 3,721 |
+| 8,192 tokens | 1,171 | 1,249 | 3,521 / 5,769 |
+
+### Native (stinkbug)
+
+Bit-identical to eager. Planned against eager, ms:
+
+| case | eager | planned |
+|---|---|---|
+| 16 x 1 | 15.7 | 16.0 |
+| 16 x 32 | 206 | 188 |
+| 512 x 1 | 209 | 193 |
+| 2,048 x 1 | 1,066 | 1,030 |
+
+### CUDA
+
+CUDA serving still uses the resident text engine (`runEmbeddingGemma2`).
+The ops forward runs on CUDA once the backend has the compact entries:
+- `segmentAttentionGrouped`: ranged compact items through the grouped flash
+  kernels (lib/tile owner).
+- `embeddingHeadPrepare`, `maskedMeanSegments`, `maskedMeanBatch`:
+  `lib/tile/src/compact_rows.zig` rendered into `ops/cuda/compact_rows.cu`.
+- `embeddingModelLinear`.
+
+Qualification against the resident engine and PyTorch on the GB10 was
+still queued behind the GPU lock when this was written.
+
+### Not done
+
+- The CUDA rows above: equality against the resident engine and PyTorch,
+  time and memory at 16 to 8,192 tokens. Then plans on by default for CUDA
+  text, and deletion of the resident text engine (`runEmbeddingGemma2`,
+  `backends/embedding_gemma2_cuda.zig`'s encoder invocation and the
+  text-only kernels in `encoder_multimodal_programs.cuh` /
+  `encoder_fused_programs.cuh`).
+- The Metal model-frame code (whole-encoder frames, streamed and pipelined
+  layer groups, `metalStreamLayers`/`metalFrameRows` and their environment
+  switches) stays. The image, audio and video EmbeddingGemma 2 paths still
+  call the eager forward and use it. It goes when their owners move those
+  callers onto plans.
+- `archEmbeddingProgramForward` (the captured model program) and the
+  `preparedText` callers in `web/embedding_decisions.zig` and
+  `server/gemmarilla_service.zig` still run eagerly.
+- A pruned `-Ddev-architectures=embedding_gemma2` build failed to create
+  the session (fixed separately on plan-2106-prunefix). These rows are from
+  full builds.
 
 ## Not done
 
