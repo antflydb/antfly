@@ -56,6 +56,22 @@ pub fn parseValidatedTableSchema(alloc: std.mem.Allocator, schema_json: []const 
     return try schema_mod.parseValidatedTableSchema(alloc, schema_json);
 }
 
+pub fn validatePrimaryWriteSchema(alloc: std.mem.Allocator, owner_prepares: bool, schema_json: []const u8, writes: anytype) !void {
+    if (schema_json.len == 0) return;
+    if (owner_prepares and std.mem.eql(u8, schema_json, default_schema_json)) return;
+    var schema = try parseValidatedTableSchema(alloc, schema_json);
+    defer schema.deinit(alloc);
+    // A mounted shard's preparation schema can lag a completed remote DDL.
+    // Validate plain documents and row-local CHECKs against the current
+    // catalog before a hosted proposal can acknowledge the write.
+    // Native preparation alone evaluates defaults and generated values so
+    // a volatile expression never runs on a discarded preflight copy.
+    const check_rows = schema.storage_mode == .relational and schema.checks != null and schema.checks.?.value.len != 0;
+    if (owner_prepares and ((schema.storage_mode != .document and !check_rows) or schema.column_defaults != null or
+        schema.generated_columns != null or schema.external_base_source != null)) return;
+    try validateWritesAgainstTableSchema(alloc, schema, writes);
+}
+
 pub fn validateWritesAgainstTableSchema(
     alloc: std.mem.Allocator,
     schema: ParsedTableSchema,

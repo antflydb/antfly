@@ -423,7 +423,7 @@ pub const Participant = struct {
                 const proposed = std.mem.readInt(u128, &p.proposed, .big);
                 if (p.physical == 0 or proposed == std.math.maxInt(u128) or
                     proposed < (@as(u128, p.physical) << 64) or proposed <= std.mem.readInt(u128, &p.dependency, .big) or
-                    (p.writes.len == 0 and p.deletes.len == 0 and (p.prepared_v1 == null or p.prepared_v1.?.transforms.len == 0)))
+                    !visibility.PreparedVoteV1.hasInput(p.writes.len, p.deletes.len, p.prepared_v1))
                     return error.InvalidTimelineVote;
                 var keys: std.StringHashMapUnmanaged(void) = .empty;
                 defer keys.deinit(a);
@@ -468,8 +468,13 @@ pub const Participant = struct {
             packet.graph_writes.len != 0 or packet.graph_deletes.len != 0 or
             (packet.mode == .seeds and packet.producers.len != 0)) return error.InvalidTimelineVote;
 
-        // The private packet cannot introduce a second primary key space,
-        // duplicate an intent or vote for an empty mutation.
+        // A predicate-only shard owns a read dependency. Its frozen
+        // packet can carry guards, never hidden producer or row effects.
+        if (keys.count() == 0 and (packet.artifact_writes.len != 0 or packet.artifact_deletes.len != 0 or
+            packet.pending.len != 0 or packet.pending_children or packet.coverage.len != 0 or packet.producers.len != 0 or
+            packet.seed_only_documents.len != 0 or packet.seeds.len != 0)) return error.InvalidTimelineVote;
+        // The private packet cannot introduce a second primary key space
+        // or duplicate an intent.
         if (packet.deletes.len != deletes.len) return error.InvalidTimelineVote;
         for (packet.deletes, deletes) |actual, expected| {
             if (!std.mem.eql(u8, actual, expected) or !keys.remove(actual)) return error.InvalidTimelineVote;
@@ -2237,7 +2242,17 @@ pub const MutationAttempt = struct {
     before: Proof,
     probe: visibility.TimelineProbe,
     key: Key,
-    intent: ?mutation.Intent,
+    /// Every answer, including a rejection from optimistic preparation,
+    /// belongs to the same conditional predecessor as a successful append.
+    action: union(enum) { replay, submit: mutation.Intent, reject: anyerror },
+    pub const Answer = enum { replay, rejection };
+
+    /// Only a proven receipt miss may enter here. The authoritative
+    /// definition can be newer than the installed storage descriptor.
+    pub fn validateFreshClient(a: std.mem.Allocator, intent: mutation.Intent, constraints: mutation.Constraints, schema: []const u8, rows: Request) !void {
+        try intent.validate(constraints);
+        if (rows.writes.len != 0) try local.api_local_tables.validatePrimaryWriteSchema(a, true, schema, rows.writes);
+    }
 
     /// Sample history first. Replays and reservations have no new row
     /// postimages. Only fresh mutations examine mappings or run inference.
@@ -2253,11 +2268,25 @@ pub const MutationAttempt = struct {
             .durable => |client| if (probe.client_history == .absent) client.submission.intent else null,
             .windowed, .anonymous => .rows,
         };
-        const attempt: MutationAttempt = .{ .before = before, .probe = probe, .key = key, .intent = intent };
+        var attempt: MutationAttempt = .{ .before = before, .probe = probe, .key = key, .action = .replay };
         const effect = intent orelse return attempt;
-        try port.preflight(effect, rows.*);
-        if (effect != .rows) return attempt;
-        const packet = required.packet(rows.*, true);
+        attempt.action = .{ .submit = effect };
+        // Another copy may apply between receipt absence and evaluating
+        // a precondition. Do not report its postimage as a fresh conflict.
+        const packet = if (effect == .rows) required.packet(rows.*, true) else .none;
+        prepareEffect(effect, rows, packet, port) catch |err| {
+            if (key == .anonymous) return err;
+            switch (err) {
+                error.Cancelled, error.DeadlineExceeded, error.OutOfMemory => return err,
+                else => attempt.action = .{ .reject = err },
+            }
+        };
+        return attempt;
+    }
+
+    fn prepareEffect(effect: mutation.Intent, rows: *Request, packet: requirements.BatchRequirements.Packet, port: anytype) !void {
+        try port.preflight(effect, rows.*, packet != .none);
+
         const freeze = switch (packet) {
             .none => false,
             .required => true,
@@ -2268,7 +2297,6 @@ pub const MutationAttempt = struct {
             try port.freeze(rows, packet == .required);
             if (rows.prepared_enrichments_json == null) return error.UnsupportedRaftBatchProtocolVersion;
         }
-        return attempt;
     }
 
     fn proposal(self: *const MutationAttempt, a: std.mem.Allocator, at: Position, rows: Request) !ClientProposal {
@@ -2290,7 +2318,16 @@ pub const MutationAttempt = struct {
     /// conditionally on this exact prefix. It may borrow bytes only until
     /// submit returns. Raft reports acceptance and confirms after its waiter.
     pub fn order(self: *const MutationAttempt, a: std.mem.Allocator, at: Position, rows: Request, port: anytype) !Result {
-        if (self.intent == null) try port.authorizeReplay(rows);
+        switch (self.action) {
+            .replay => try port.authorizeResult(rows, .replay),
+            .reject => |cause| {
+                try port.authorizeResult(rows, .rejection);
+                admitMutation(at.target, self.before, self.probe, at.current, at.last_index, at.clock) catch |err|
+                    return .{ .before_dispatch = err };
+                return .{ .before_dispatch = cause };
+            },
+            .submit => {},
+        }
         const proposed = self.proposal(a, at, rows) catch |err| return .{ .before_dispatch = err };
         switch (proposed) {
             .replay => |claim| {
@@ -2312,7 +2349,8 @@ pub const MutationAttempt = struct {
     }
 
     pub fn confirm(self: *const MutationAttempt) !void {
-        if (self.key == .durable) try self.key.durable.receipts().complete((self.intent orelse return error.InvalidRequestIdentity).applied());
+        if (self.action != .submit) return error.InvalidRequestIdentity;
+        if (self.key == .durable) try self.key.durable.receipts().complete(self.action.submit.applied());
     }
 };
 
@@ -2724,10 +2762,11 @@ fn checkMutationExecutor(a: std.mem.Allocator, target: Target, proof: Proof, pro
         rechecks: usize = 0,
         frozen: usize = 0,
         denied: bool = false,
+        freeze_error: ?anyerror = null,
         failure: ?anyerror = null,
         result: MutationAttempt.Dispatch = .{ .accepted = 8 },
 
-        pub fn preflight(self: *@This(), _: mutation.Intent, _: Request) !void {
+        pub fn preflight(self: *@This(), _: mutation.Intent, _: Request, _: bool) !void {
             self.preflights += 1;
         }
         pub fn hasMappings(_: *@This()) !bool {
@@ -2735,9 +2774,10 @@ fn checkMutationExecutor(a: std.mem.Allocator, target: Target, proof: Proof, pro
         }
         pub fn freeze(self: *@This(), rows: *Request, _: bool) !void {
             self.frozen += 1;
+            if (self.freeze_error) |err| return err;
             rows.prepared_enrichments_json = "{}";
         }
-        pub fn authorizeReplay(self: *@This(), _: Request) !void {
+        pub fn authorizeResult(self: *@This(), _: Request, _: MutationAttempt.Answer) !void {
             self.rechecks += 1;
             if (self.denied) return error.TopologyChanged;
         }
@@ -2774,6 +2814,31 @@ fn checkMutationExecutor(a: std.mem.Allocator, target: Target, proof: Proof, pro
     try std.testing.expectEqual(0, port.preflights + port.frozen + port.dispatched);
     request.result = null;
     cut.client_history = .absent;
+    {
+        // The first conditional write won its slot during a duplicate's
+        // owner preflight. A stable cut may reject. An accepted suffix or
+        // a newly applied position must instead resample the receipt.
+        var race: Port = .{ .freeze_error = error.VersionConflict };
+        const failed = try MutationAttempt.prepare(proof, cut, key, &rows, required, &race);
+        try std.testing.expect((try failed.order(a, at, rows, &race)).before_dispatch == error.VersionConflict);
+        var next = at;
+        next.last_index = 8;
+        try std.testing.expect((try failed.order(a, next, rows, &race)).before_dispatch == error.ReadUnavailable);
+        var advanced = proof;
+        advanced.applied_index = 8;
+        next.current = admission.Admission.atRaftBarrier(2, target.fence.statement_timeline.?, advanced, 8, true);
+        try std.testing.expect((try failed.order(a, next, rows, &race)).before_dispatch == error.ReadUnavailable);
+        try std.testing.expect(request.result == null);
+        var committed = cut;
+        committed.progress.position.index = 8;
+        committed.client_history = .{ .committed = fp };
+        const winner = try MutationAttempt.prepare(advanced, committed, key, &rows, required, &race);
+        try std.testing.expectEqual(8, (try winner.order(a, next, rows, &race)).applied);
+        try request.requireRows();
+        try std.testing.expectEqual(1, race.frozen);
+        try std.testing.expectEqual(0, race.dispatched);
+        request.result = null;
+    }
     const fresh = try MutationAttempt.prepare(proof, cut, key, &rows, ordinary, &port);
     at.last_index = 8;
     try std.testing.expect((try fresh.order(a, at, rows, &port)).before_dispatch == error.ReadUnavailable);
@@ -2946,6 +3011,36 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     const json = try std.json.Stringify.valueAlloc(a, packet, .{});
     defer a.free(json);
     req.prepared_enrichments_json = json;
+    {
+        // A second table may be the transaction's only writer. The read
+        // set on this participant still owns its ordered predicate vote.
+        var guard = req;
+        guard.transforms = &.{};
+        var frozen = packet;
+        frozen.writes = &.{};
+        frozen.seed_only_documents = &.{};
+        frozen.request_digest = try Packet.requestDigest(a, guard);
+        const bytes = try std.json.Stringify.valueAlloc(a, frozen, .{});
+        defer a.free(bytes);
+        guard.prepared_enrichments_json = bytes;
+        const encoded = try encodePrepare(a, target, probe, clock, guard, observed);
+        defer a.free(encoded.bytes);
+        var reader = try decode(a, target, encoded.bytes);
+        defer reader.deinit(a);
+        try std.testing.expect(reader.participant_effect == .frozen_prepare);
+        const unbound = try literalEnvelope(guard);
+        try std.testing.expectError(error.UnsupportedTimelineEffect, visibility.MetadataReceipt.requireRowEffect(&unbound));
+        var invalid = guard;
+        invalid.predicates = &.{};
+        try std.testing.expectError(error.UnsupportedTimelineEffect, encodePrepare(a, target, probe, clock, invalid, observed));
+        invalid.predicates = &.{.{ .key = "x", .expected_version = 3 }};
+        try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, invalid, observed));
+        frozen.pending_children = true;
+        const hidden = try std.json.Stringify.valueAlloc(a, frozen, .{});
+        defer a.free(hidden);
+        guard.prepared_enrichments_json = hidden;
+        try std.testing.expectError(error.InvalidTimelineVote, encodePrepare(a, target, probe, clock, guard, observed));
+    }
     // PREPARE-specific validation must not open the generic metadata envelope.
     const isolated = try literalEnvelope(req);
     try std.testing.expectError(error.UnsupportedTimelineEffect, visibility.MetadataReceipt.requireEnvelope(&isolated));

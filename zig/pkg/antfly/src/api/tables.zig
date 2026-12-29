@@ -1840,6 +1840,7 @@ pub fn validateBatchWritesAgainstTableSchema(
     try schema_mod.validateBatchWritesAgainstTableSchema(alloc, schema, writes);
 }
 
+pub const validatePrimaryWriteSchema = @import("antfly_local_sources").api_local_tables.validatePrimaryWriteSchema;
 pub const validateWritesAgainstTableSchema = @import("antfly_local_sources").api_local_tables.validateWritesAgainstTableSchema;
 
 pub const deriveRuntimeTableSchema = @import("antfly_local_sources").api_local_tables.deriveRuntimeTableSchema;

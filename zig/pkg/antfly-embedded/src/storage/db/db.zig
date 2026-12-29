@@ -38046,7 +38046,7 @@ pub const DB = struct {
     pub fn prepareTimelineIntentVote(self: *DB, txn_id: types.TxnId, writes: []const types.TransactionWrite, deletes: []const []const u8, prepared: ?apply_receipts.visibility.PreparedVoteV1, vote: transactions_mod.TimelinePrepare) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         if (prepared != null and vote.roster == null) return error.InvalidTimelineVote;
-        if (writes.len == 0 and deletes.len == 0 and (prepared == null or prepared.?.transforms.len == 0)) return error.InvalidTimelineVote;
+        if (!apply_receipts.visibility.PreparedVoteV1.hasInput(writes.len, deletes.len, prepared)) return error.InvalidTimelineVote;
         if (!std.meta.eql(vote.entry.owner.incarnation, self.statementBinding().domain() orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
         const identity: OrderedApplyReceipt = .{ .term = vote.entry.term, .index = vote.entry.index };
@@ -108166,18 +108166,56 @@ test "text live visibility avoids broad cache rebuilds after writes and a real d
     try db.batch(.{ .deletes = &.{"doc:1"}, .sync_level = .full_index });
     // Cross the 1024-candidate threshold after each new publication. Moving
     // the same ID in and out of the postings also exercises stale text rows.
+    // Keep the cardinality unchanged. A filter reopened against current
+    // storage can appear correct while swapping the two visible identities.
+    {
+        const request: types.SearchRequest = .{
+            .index_name = "text",
+            .full_text = .{ .match = .{ .field = "body", .text = "common" } },
+            .limit = @intCast(writes.len + 1),
+            .include_stored = false,
+            .read_mode = .published,
+        };
+        var retained = try db.captureRankedStatement(a, request, null);
+        defer retained.deinit();
+        try db.batch(.{ .deletes = &.{"doc:3"}, .writes = &.{writes[1]}, .sync_level = .full_index });
+        var old = try retained.search(a, &.{});
+        defer old.result.deinit();
+        var current = try db.search(a, request);
+        defer current.deinit();
+        try std.testing.expect(old.result.read_revision.? < current.read_revision.?);
+        for ([_]@TypeOf(current.hits){ old.result.hits, current.hits }, 0..) |hits, generation| {
+            try std.testing.expectEqual(writes.len - 1, hits.len);
+            const live = if (generation == 0) "doc:3" else "doc:1";
+            const deleted = if (generation == 0) "doc:1" else "doc:3";
+            var seen: usize = 0;
+            for (hits) |hit| {
+                try std.testing.expect(!std.mem.eql(u8, hit.id, deleted));
+                if (std.mem.eql(u8, hit.id, live)) seen += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 1), seen);
+        }
+    }
+    try db.batch(.{ .deletes = &.{"doc:1"}, .writes = &.{writes[3]}, .sync_level = .full_index });
     for ([_][]const u8{ "doc:2", "doc:2", "doc:new", "doc:1" }, 0..) |key, i| {
         try db.batch(.{
             .writes = &.{.{ .key = key, .value = if (i == 0) "{\"body\":\"rare\"}" else "{\"body\":\"common\"}" }},
             .sync_level = .full_index,
         });
-        var result = try db.search(a, .{
+        const request: types.SearchRequest = .{
             .full_text = .{ .match = .{ .field = "body", .text = "common" } },
             .limit = @intCast(writes.len + 1),
             .include_stored = false,
-        });
+        };
+        var result = try db.search(a, request);
         defer result.deinit();
+        try std.testing.expect(result.read_revision != null);
         try std.testing.expectEqual(1198 + i, result.hits.len);
+        // Exercise the execution-context callback independently of the
+        // default pinned reader, which never consults this DB-wide cache.
+        var guarded = try db.searchWithExecutionContext(a, request, .{ .max_parallelism = 1 });
+        defer guarded.deinit();
+        try std.testing.expectEqual(result.hits.len, guarded.hits.len);
         try std.testing.expect(db.core.identity_visibility.live_set == null);
         try std.testing.expect(db.core.identity_visibility.text_live_set == null);
     }
@@ -108217,8 +108255,15 @@ test "db broad text search after deletions uses visibility chunks" {
     };
     for (steps) |step| {
         try db.batch(step.batch);
+        var pinned = try db.search(alloc, request);
+        defer pinned.deinit();
+        try std.testing.expect(pinned.read_revision != null);
+        try std.testing.expectEqual(step.hits, pinned.hits.len);
+        for (pinned.hits) |hit| for (step.missing) |id| try std.testing.expect(!std.mem.eql(u8, hit.id, id));
+        // The live callback owns the current-generation cache. The
+        // statement's mask must continue to belong to its native read.
         for (0..2) |_| {
-            var result = try db.search(alloc, request);
+            var result = try db.searchWithExecutionContext(alloc, request, .{ .max_parallelism = 1 });
             defer result.deinit();
             try std.testing.expectEqual(step.hits, result.hits.len);
             for (result.hits) |hit| for (step.missing) |id| try std.testing.expect(!std.mem.eql(u8, hit.id, id));

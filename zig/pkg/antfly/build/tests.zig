@@ -9222,6 +9222,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.hot_standby normalizes client receipts",
             "mutation admission preserves original",
             "mutation admission binds replay",
+            "mutation admission resolves sealed",
             "db ordered timeline rejects legacy publication ",
             "db ordered timeline DAG ",
             "directory LEANN statement pin ",

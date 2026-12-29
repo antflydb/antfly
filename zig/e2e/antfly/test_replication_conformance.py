@@ -307,7 +307,10 @@ def test_identified_increment_survives_lost_reply_and_restart(replication_backen
     _assert_replay(backend, "acknowledged", first, {"counter": 2})
 
 
-@pytest.mark.parametrize("replication_backend", ["standalone"], indirect=True)
+# The hot standby fixture does not support online schema changes.
+@pytest.mark.parametrize(
+    "replication_backend", ["standalone", "raft", "quepaxa"], indirect=True
+)
 def test_identified_insert_replays_after_schema_change(replication_backend):
     backend = replication_backend
     original = {"sync_level": "write", "inserts": {"source": {"title": 1}}}
@@ -329,6 +332,9 @@ def test_identified_insert_replays_after_schema_change(replication_backend):
         return info["schema"]["version"] == version and not info.get("migration")
 
     assert wait_until(migrated, timeout_s=120, interval_s=0.2)
+    if backend.supports_dag:
+        # Retry through a different ingress, including the forwarded check.
+        backend.api_url = backend.owner.data_api_urls[1]
     before = backend.lookup("source")
     assert before[0] == current
     replay = backend.batch(original, key="before")
@@ -342,6 +348,11 @@ def test_identified_insert_replays_after_schema_change(replication_backend):
     assert fresh.status_code == 400, fresh.text
     assert fresh.text == "invalid batch request"
     assert backend.lookup("source") == before
+    # A schema rejection must not consume an id or reserve an authority.
+    valid = {"sync_level": "write", "inserts": {"source": {"title": "ok"}}}
+    accepted = backend.batch(valid, key="fresh")
+    assert accepted.status_code == 201, accepted.text
+    assert backend.lookup("source")[0] == {"title": "ok"}
 
 
 class _ConcurrentBatch:

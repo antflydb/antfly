@@ -5944,6 +5944,26 @@ const QuePaxaWorkHandoff = struct {
 
     fn checkMountedCompletion(io: std.Io, voter: *Voter, incoming: [2]mounted.TableHost.StatementRead) !void {
         const host = voter.table_host;
+        // Fail scope before consulting a missing producer. A failed
+        // wrong-shard preflight owns neither a slot nor a request receipt.
+        {
+            var wrong = incoming[0];
+            var submission = app.db.types.mutation_admission.Submission{ .id = 4550, .intent = .rows };
+            const rows: app.db.types.BatchRequest = .{
+                .source_producer = .ordinary,
+                .sync_level = .write,
+                .writes = &.{.{ .key = "z", .value = "{\"body\":\"x\",\"_artifacts\":{\"missing_v1\":{\"value\":[1,2,3]}}}" }},
+            };
+            try std.testing.expect((try runtime.DataServer.sharedBatchRequirements(a, rows)).seed_preparation == .explicit);
+            const misplaced = try identifiedAction(&wrong, rows, &submission);
+            const before = try host.observeStatement(wrong);
+            try std.testing.expectError(error.TopologyChanged, host.submitStatement(wrong, before, misplaced));
+            try std.testing.expect(submission.result == null);
+            const after = try host.observeStatement(wrong);
+            try std.testing.expectEqualDeep(before.proof, after.proof);
+            try std.testing.expect(after.observed.progress.client_history == .absent);
+            try voter.expectRowInGroup(io, incoming[1].fence.route.group_id, "z", "{\"count\":1}");
+        }
         var reads = incoming;
         var row: [1]app.db.types.BatchWrite = undefined;
         var first_order = app.db.types.mutation_admission.Submission{ .id = 4551, .intent = .rows };
@@ -8242,12 +8262,15 @@ const QuePaxaWorkHandoff = struct {
 
         fn expectReplay(self: *@This(), canonical: []const u8, index: u64) !void {
             const before = try self.durable().storage().lastIndex();
-            const replay = (try self.host().replayReturnedRequest(group, return_request, canonical)) orelse return error.MissingReturnReceipt;
-            try std.testing.expectEqual(index, try replay.requireSuccess());
+            const history: app.raft.Host.ReturnedHistory = .{ .host = self.host(), .group = group, .id = return_request };
+            var client: app.db.types.mutation_admission.ReceiptResolver = .{ .fingerprint = app.db.types.mutation_admission.fingerprintOf(canonical), .submission = null };
+            const replay = try client.resolve(.sealed, history) orelse return error.MissingReturnReceipt;
+            try std.testing.expectEqual(index, replay);
             var write: [1]app.db.types.BatchWrite = undefined;
             const changed = try raft_batch.encodeIdentifiedRows(a, binding.table, batch("{\"count\":99}", &write));
             defer a.free(changed);
-            try std.testing.expectError(error.RequestConflict, self.host().replayReturnedRequest(group, return_request, changed));
+            client.fingerprint = app.db.types.mutation_admission.fingerprintOf(changed);
+            try std.testing.expectError(error.RequestConflict, client.resolve(.sealed, history));
             try std.testing.expectEqual(before, try self.durable().storage().lastIndex());
         }
 

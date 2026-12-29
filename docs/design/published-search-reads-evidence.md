@@ -39,6 +39,20 @@ when a new regression runs on a prior binary.
   27 owner checks, 15 apply checks, 11 runtime adapter checks and the
   server build passed on that revision.
 
+* 766adecb2a passed bounded replay after losing both quorums, standalone
+  replay after a schema change and recovery of two independent standby
+  acknowledgements. The extended fixtures from a4ede1b9c6 exposed
+  `graph_constraint_not_ready` on both distributed engines for the
+  cross-table read guard and the empty batch after graph activation.
+* a4ede1b9c6 passed the runtime compile check, 15 apply tests, 11 adapter
+  tests, 309 admission tests, eight Raft checks and the QuePaxa graph
+  admission case. The guarded write on
+  QuePaxa then failed during PREPARE with `UnsupportedTimelineEffect`.
+  Both the wire decoder and storage required a row change even when the
+  participant held a version predicate. The batch-hook selection against
+  the broad API target matched no runnable test. Use
+  `antfly-api-execution-budget-test` for that case.
+
 ## Main runs 2127m87 through 2127m92
 
 Use the bounded Zig build wrapper on one host with `-Dstrip=true -j1`.

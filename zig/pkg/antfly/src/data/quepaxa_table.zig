@@ -2874,9 +2874,16 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 self.packet.deinit(self.alloc);
             }
 
-            pub fn preflight(self: *@This(), _: types.mutation_admission.Intent, _: types.BatchRequest) !void {
+            pub fn preflight(self: *@This(), intent: types.mutation_admission.Intent, rows: types.BatchRequest, prepares: bool) !void {
                 try self.read.cancellation.check();
                 _ = try self.quorum.nextWait();
+                // A wrong owner must never run a producer. Drop this short
+                // lease before inference. chooseStatement must revalidate the
+                // prepared bytes under the final prefix and route guard.
+                if ((prepares or rows.writes.len != 0) and (self.id == .identified or self.id == .windowed)) {
+                    var gate = try self.owner.admitStatement(self.alloc, self.read, &rows, self.target, .{ .client = intent });
+                    gate.deinit();
+                }
             }
 
             pub fn hasMappings(self: *@This()) !bool {
@@ -2893,7 +2900,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     return error.UnsupportedRaftBatchProtocolVersion;
             }
 
-            pub fn authorizeReplay(self: *@This(), rows: types.BatchRequest) !void {
+            pub fn authorizeResult(self: *@This(), rows: types.BatchRequest, answer: @import("statement_entry.zig").MutationAttempt.Answer) !void {
+                if (answer == .rejection) {
+                    // A failed preparation skips chooseAtPrefix, so check the
+                    // current quorum cut here before returning a local error.
+                    var current: Peer.AppliedPrefix = undefined;
+                    _ = try captureMountedStatement(self.owner, self.read, &current);
+                    if (!std.meta.eql(self.prefix, current)) return error.PrefixChanged;
+                    return;
+                }
                 self.replay = try self.owner.admitStatement(self.alloc, self.read, &rows, self.target, .committed_receipt);
             }
 
@@ -3004,7 +3019,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else .anonymous;
             var request = write.rows;
             const attempt = try commands.MutationAttempt.prepare(expected.proof, probe, execution_key, &request, requirements, &port);
-            const admitted = if (attempt.intent == .rows) try runtime.DataServer.raftBatchRequestForActiveProtocol(request, active, write.clock.physical) else request;
+            const admitted = if (attempt.action == .submit and attempt.action.submit == .rows) try runtime.DataServer.raftBatchRequestForActiveProtocol(request, active, write.clock.physical) else request;
             return switch (try attempt.order(alloc, .{
                 .target = target,
                 .current = now,
@@ -3126,7 +3141,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const ordered_control = read.control != null or predecessor != null or rows.group_source != null;
                 // Replays and reservations check the original keys without
                 // authorizing a new row mutation against today's DAG.
-                if (purpose == .client) try purpose.client.validate(.{ .graph = routing.has_dag });
+                if (purpose == .client) {
+                    const record = catalog.findTableByName(routing.snapshot.value.tables, read.table) orelse return error.TopologyChanged;
+                    try @import("statement_entry.zig").MutationAttempt.validateFreshClient(alloc, purpose.client, .{ .graph = routing.has_dag }, record.schema_json, rows);
+                }
                 const reserve = purpose == .client and purpose.client == .reserve_graph;
                 const proposal = purpose != .committed_receipt and !reserve;
                 _ = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or !proposal);
@@ -5004,7 +5022,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             error.PrefixChanged => continue,
                             else => return err,
                         }) |_| return;
-                        if (!self.binding.native_first) try identity.intent().validate(.{ .graph = routing.has_dag });
+                        if (!self.binding.native_first) {
+                            const definition = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
+                            try @import("statement_entry.zig").MutationAttempt.validateFreshClient(a, identity.intent(), .{ .graph = routing.has_dag }, definition.schema_json, req);
+                        }
                     }
                     const reserve = work.identity != null and work.identity.?.intent() == .reserve_graph;
                     const online_merge = if (work.control) |private| private.* == .merge else false;

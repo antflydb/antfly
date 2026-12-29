@@ -21243,6 +21243,7 @@ pub const ProvisionedTableWriteSource = struct {
         return .{
             .ptr = self,
             .prepares_rows_atomically = if (self.groupLocalWriteSource()) |local| local.prepares_rows_atomically else !control_only_storage_sources and self.write_cache != null,
+            .validates_identified_at_owner = self.replicated_batcher != null,
             .supports_transaction_producers = true,
             .supports_sql_range_guards = if (self.replicated_batcher) |batcher|
                 batcher.vtable.batch_group_routed_with_cancellation != null

@@ -46,7 +46,7 @@ if [[ "$stage" == release ]]; then
     targets+=(grepaf sparse-incarnation-test lite-query-reader-test lake-integration-test antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test quepaxa-successor-reconciliation-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
-        antfly-api-transactions-test antfly-metadata-sql-prepared-test
+        antfly-api-transactions-test antfly-metadata-sql-prepared-test antfly-metadata-graph-logical-test
         antfly-api-restore-jobs-test antfly-metadata-restore-staging-test antfly-rewrite-admission-contract-test
         vopr-engine-test production-cluster-baseline-vopr-test production-cluster-public-document-vopr-test
         production-cluster-join-split-vopr-test
@@ -964,7 +964,8 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_increment_across_graph_admission receipt-constraints test_replication_conformance 4
         ANTFLY_E2E_QUEPAXA=1 run_case test_concurrent_statement_consistency concurrent-statements test_replication_conformance 4
         run_case test_standalone_identified_increment_recovers_after_restart local-reopen test_standalone_identified_batch
-        run_case test_identified_insert_replays_after_schema_change receipt-schema test_replication_conformance
+        ANTFLY_E2E_QUEPAXA=1 run_case test_identified_insert_replays_after_schema_change receipt-schema test_replication_conformance 3
+        ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_dag_backfill_publishes_existing_edges predicate-guard test_graph 2
         run_case test_standby_promotion_recovers_lost_identified_increment_reply standby-fenced test_standby_identified_batch
         run_case test_standby_identified_receipts_track_independent_acknowledgements standby-acknowledgements test_standby_identified_batch
         ANTFLY_E2E_QUEPAXA=1 run_case test_windowed_batch_replays_through_nonvoter_after_cold_quorums receipt-window test_replication_recovery

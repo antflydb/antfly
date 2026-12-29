@@ -158,6 +158,31 @@ of the prior prefix for the same logical key. The handoff permit and
 incarnation fence still apply to the first new proposal. Return history
 cannot authorize a different command or a new durable identity.
 
+A preparation failure also depends on the observed prefix. Suppose two
+copies see no receipt for a conditional increment. The first command
+reaches storage before the second evaluates its condition. The duplicate
+now sees a version conflict. Before exposing that rejection, Raft checks
+the original mount, applied and committed positions and the absence of an
+accepted suffix. QuePaxa rechecks its applied quorum prefix. If the cut
+changed, observe history again under the same deadline. Never use this
+rule to redispatch an ambiguous proposal.
+
+Validate current access, route and key ownership on every attempt. Check
+the primary document schema and new constraint requirements **after**
+establishing receipt absence. An acknowledged insert must replay after a
+schema change. A new invalid insert consumes neither an id nor a graph
+reservation. The writer declares whether it can make this check at the
+authoritative owner. Ingress keeps extension and access checks.
+
+Read dependencies are participants too. A guarded read on a graph table
+and an update to a second table require a predicate vote on the first
+and a row vote on the second. Only changed graph sources enlist graph
+authority. Retain the exact predicates in the existing frozen PREPARE
+packet, validate their digest and reject hidden write effects. Standalone
+row stamps cannot contain predicates. For an identified graph operation,
+both fresh planning and recovered manifests require exactly one source
+on the claimed group and one table across source and authority votes.
+
 For a time-limited key the authoritative history is the issuing quorum
 log. Both local and forwarded writes use the same stamped statement
 admission. Check group, incarnation, expiry and the original fingerprint

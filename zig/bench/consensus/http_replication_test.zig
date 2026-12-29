@@ -2302,10 +2302,15 @@ fn expectReturnedRaftReplay(voter: *ReturnedRaftVoter, command: []const u8, cano
     try std.testing.expectEqual(antfly.replication.request_identity.digest(canonical), record.fingerprint.?);
     try std.testing.expectEqual(1, try record.outcome.requireSuccess());
     try std.testing.expect((try host.lookupReturnedRequest(group_id, 99)) == null);
-    const logical = (try host.replayReturnedRequest(group_id, 11, canonical)) orelse return error.MissingReturnReceipt;
-    try std.testing.expectEqual(1, try logical.requireSuccess());
-    try std.testing.expectError(error.RequestConflict, host.replayReturnedRequest(group_id, 11, command));
-    try std.testing.expect((try host.replayReturnedRequest(group_id, 99, canonical)) == null);
+    const history: antfly.raft.Host.ReturnedHistory = .{ .host = host, .group = group_id, .id = 11 };
+    var resolver: antfly.db.types.mutation_admission.ReceiptResolver = .{
+        .fingerprint = antfly.replication.request_identity.digest(canonical),
+        .submission = null,
+    };
+    try std.testing.expectEqual(1, (try resolver.resolve(.sealed, history)) orelse return error.MissingReturnReceipt);
+    try std.testing.expect(try resolver.resolve(.sealed, antfly.raft.Host.ReturnedHistory{ .host = host, .group = group_id, .id = 99 }) == null);
+    resolver.fingerprint = antfly.replication.request_identity.digest(command);
+    try std.testing.expectError(error.RequestConflict, resolver.resolve(.sealed, history));
     try std.testing.expectError(error.RequestConflict, host.proposeIdentified(group_id, .{ .request_id = 11, .bytes = "put:retained=bad" }));
     try std.testing.expectError(error.ReturnRequestIdentityRequired, host.propose(group_id, command));
     var first: ?u64 = null;

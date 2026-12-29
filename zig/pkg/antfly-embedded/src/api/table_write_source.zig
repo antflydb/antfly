@@ -95,6 +95,9 @@ pub const TableWriteSource = struct {
     /// preparation/commit boundary. Ingress must not evaluate volatile defaults
     /// in a disposable validation copy before invoking that owner.
     prepares_rows_atomically: bool = false,
+    /// The routed owner checks the current primary schema on a proven
+    /// request miss, including before a durable constraint reservation.
+    validates_identified_at_owner: bool = false,
     /// Understood on supported transaction shapes; unsupported shapes fail
     /// explicitly rather than dropping an origin in a legacy fallback.
     supports_transaction_producers: bool = false,

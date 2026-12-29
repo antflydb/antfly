@@ -12607,33 +12607,22 @@ pub const ApiHttpServer = struct {
         return self.validateTableWritesAgainstSchemaWithContext(.{}, table_name, writes);
     }
 
-    fn validatePrimaryWriteSchema(alloc: std.mem.Allocator, owner_prepares: bool, schema_json: []const u8, writes: anytype) !void {
-        if (schema_json.len == 0) return;
-        if (owner_prepares and std.mem.eql(u8, schema_json, tables_api.default_schema_json)) return;
-        var schema = try tables_api.parseValidatedTableSchema(alloc, schema_json);
-        defer schema.deinit(alloc);
-        // A mounted shard's preparation schema can lag a completed remote DDL.
-        // Validate plain documents and row-local CHECKs against the current
-        // catalog before a hosted proposal can acknowledge the write.
-        // Native preparation alone evaluates defaults and generated values so
-        // a volatile expression never runs on a discarded preflight copy.
-        const check_rows = schema.storage_mode == .relational and schema.checks != null and schema.checks.?.value.len != 0;
-        if (owner_prepares and ((schema.storage_mode != .document and !check_rows) or schema.column_defaults != null or
-            schema.generated_columns != null or schema.external_base_source != null)) return;
-        try tables_api.validateWritesAgainstTableSchema(alloc, schema, writes);
-    }
-
     pub fn validateTableWritesAgainstSchemaWithContext(self: *ApiHttpServer, context: api_operation.RequestContext, table_name: []const u8, writes: anytype) !void {
         try context.ensureActive();
         if (writes.len == 0) return;
         const owner_prepares = if (self.table_writes) |owner| owner.prepares_rows_atomically else false;
+        // A durable retry can predate the current document schema. Only a
+        // routed owner with receipt-first admission may defer the primary
+        // check. Access and extension data policies still run on ingress.
+        const check_primary = context.batch_identity == null or context.batch_identity.?.windowed_incarnation != null or
+            self.table_writes == null or !self.table_writes.?.validates_identified_at_owner;
         if (self.source.vtable.system_catalog != null) {
             const bytes = try self.source.systemCatalog(self.alloc, context, .{ .write_validation = table_name });
             defer self.alloc.free(bytes);
             var parsed = try std.json.parseFromSlice(@import("../system_catalog/projection.zig").WriteValidation, self.alloc, bytes, .{});
             defer parsed.deinit();
             try context.ensureActive();
-            try validatePrimaryWriteSchema(self.alloc, owner_prepares, parsed.value.schema_json, writes);
+            if (check_primary) try tables_api.validatePrimaryWriteSchema(self.alloc, owner_prepares, parsed.value.schema_json, writes);
             for (parsed.value.data_shapes) |shape| {
                 try context.ensureActive();
                 try validateExtensionDataShapeSchema(self.alloc, shape);
@@ -12652,7 +12641,7 @@ pub const ApiHttpServer = struct {
         var snapshot = snapshot_opt orelse return;
         defer self.source.freeAdminSnapshot(&snapshot);
         const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        try validatePrimaryWriteSchema(self.alloc, owner_prepares, table.schema_json, writes);
+        if (check_primary) try tables_api.validatePrimaryWriteSchema(self.alloc, owner_prepares, table.schema_json, writes);
         try validateWritesAgainstExtensionDataShapes(self.alloc, &snapshot, table_name, writes);
         try context.ensureActive();
     }
@@ -44586,8 +44575,8 @@ test "catalog document validation precedes native batch and transaction preparat
             .{ .key = "stale", .value = "{\"value\":2}" },
         };
         for ([_]bool{ false, true }) |native| {
-            try ApiHttpServer.validatePrimaryWriteSchema(alloc, native, schema, writes[0..1]);
-            try std.testing.expectError(error.InvalidBatchRequest, ApiHttpServer.validatePrimaryWriteSchema(alloc, native, schema, &writes));
+            try tables_api.validatePrimaryWriteSchema(alloc, native, schema, writes[0..1]);
+            try std.testing.expectError(error.InvalidBatchRequest, tables_api.validatePrimaryWriteSchema(alloc, native, schema, &writes));
         }
     }
 }
@@ -44602,8 +44591,8 @@ test "catalog CHECK validation precedes native batch and transaction preparation
             .{ .key = "valid", .value = "{\"id\":1}" },
             .{ .key = "invalid", .value = "{\"id\":-1}" },
         };
-        try ApiHttpServer.validatePrimaryWriteSchema(alloc, true, schema, writes[0..1]);
-        try std.testing.expectError(error.RelationalCheckViolation, ApiHttpServer.validatePrimaryWriteSchema(alloc, true, schema, &writes));
+        try tables_api.validatePrimaryWriteSchema(alloc, true, schema, writes[0..1]);
+        try std.testing.expectError(error.RelationalCheckViolation, tables_api.validatePrimaryWriteSchema(alloc, true, schema, &writes));
     }
 }
 

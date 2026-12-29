@@ -1582,12 +1582,32 @@ pub const ParticipantPlan = struct {
         return self.authority;
     }
 
+    /// A logical request owns exactly one source on one table. Its
+    /// authority may be co-located or reside on separate voting groups.
+    /// Validate both fresh plans and recovered manifests against this rule.
+    pub fn claimedTable(manifest: anytype, group: u64) !u64 {
+        if (manifest.len == 0) return error.GraphConstraintNotReady;
+        const first = manifest[0];
+        var captured = false;
+        for (manifest) |part| {
+            if (part.route.table_id != first.route.table_id or !std.mem.eql(u8, part.table_name, first.table_name))
+                return error.TopologyChanged;
+            const dag = part.dag orelse return error.TopologyChanged;
+            if (!dag.capturesSource()) continue;
+            if (captured or part.route.route.group_id != group) return error.TopologyChanged;
+            captured = true;
+        }
+        if (!captured) return error.GraphConstraintNotReady;
+        return first.route.table_id;
+    }
+
     /// Validate the fresh, measured cohort before BEGIN. Every table must
     /// still be present, including ordinary rows and predicate-only inputs.
     /// A different source cannot spend a reservation, even if the original
     /// group still votes as an authority. Prior decisions bypass planning.
     pub fn validate(self: *@This(), manifest: anytype, claim: ?Claim) !void {
         if (!self.needsAuthority()) return error.GraphConstraintNotReady;
+        if (claim) |owner| if (try claimedTable(manifest, owner.group) != owner.table) return error.TopologyChanged;
         var required = self.tables.valueIterator();
         while (required.next()) |entry| {
             entry.seen = false;
@@ -1598,11 +1618,9 @@ pub const ParticipantPlan = struct {
             const entry = self.tables.getPtr(table) orelse return error.TopologyChanged;
             if (!std.mem.eql(u8, part.table_name, entry.table)) return error.TopologyChanged;
             entry.seen = true;
-            if (claim) |owner| if (table != owner.table or part.dag == null) return error.TopologyChanged;
             const dag = part.dag orelse continue;
             if (entry.authority != .dag) return error.GraphConstraintNotReady;
             if (!dag.capturesSource()) continue;
-            if (claim) |owner| if (part.route.route.group_id != owner.group) return error.TopologyChanged;
             entry.captured = true;
         }
         var requirements = self.tables.valueIterator();

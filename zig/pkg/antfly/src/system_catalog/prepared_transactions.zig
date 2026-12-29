@@ -1057,9 +1057,8 @@ pub const Record = struct {
         };
         if (self.identity.graph_request) |request| {
             if (self.hasGeneratedDagUpload()) return error.InvalidCatalogRecord;
-            for (self.participants) |part| {
-                if (part.route.route.group_id == request.shard_group) break;
-            } else return error.InvalidCatalogRecord;
+            _ = local.api_local_table_writes.ParticipantPlan.claimedTable(self.participants, request.shard_group) catch
+                return error.InvalidCatalogRecord;
         }
         if (self.identity.kind == .graph_commit) {
             const Roles = struct { source: bool = false, authority: bool = false };
@@ -3419,6 +3418,21 @@ test "SQL prepared graph request retains exact committed and aborted outcomes af
             .manifest_digest = try manifestDigest(a, &participants, hex),
         };
         const owner = try identity.owner(a);
+        // Recompute a valid manifest digest for every shape. Only the source
+        // may spend the request, even if its old group is still a voter.
+        var split = [_]Participant{ participants[0], participants[0] };
+        split[0].dag = .{ .role = .source };
+        split[1].dag.?.role = .authority;
+        split[1].route.route = .{ .group_id = 8, .range_id = 9, .identity_namespace = .{ .table_id = 3, .shard_id = 8, .range_id = 9 } };
+        var recovered: Record = .{ .identity = identity, .participants = &split };
+        recovered.identity.manifest_digest = try manifestDigest(a, &split, hex);
+        try recovered.validate(a);
+        std.mem.swap(?Participant.DagParticipant, &split[0].dag, &split[1].dag);
+        recovered.identity.manifest_digest = try manifestDigest(a, &split, hex);
+        try std.testing.expectError(error.InvalidCatalogRecord, recovered.validate(a));
+        split[0].dag.?.role = .source_and_authority;
+        recovered.identity.manifest_digest = try manifestDigest(a, &split, hex);
+        try std.testing.expectError(error.InvalidCatalogRecord, recovered.validate(a));
         var wrong_scope = identity;
         wrong_scope.graph_request.?.shard_group += 1;
         try std.testing.expectError(error.InvalidCatalogMutation, wrong_scope.validate());

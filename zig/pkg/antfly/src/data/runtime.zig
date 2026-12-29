@@ -35496,7 +35496,11 @@ pub const DataServer = struct {
         // A Raft receiver must lead locally. A source without a local
         // replica can use placement discovery to reach either engine.
         // Receiving peers do not campaign or relay identified batches.
-        const forwarded_cancellation = if (cancellation.ptr != null) cancellation else fence.admission_cancellation;
+        const pair = antfly.public_api.table_catalog.AdmissionCancellation{
+            .request = cancellation,
+            .admission = fence.admission_cancellation,
+        };
+        const forwarded_cancellation = pair.token();
         var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(forwarded_cancellation);
         self.proposeRaftBatchGroup(alloc, group, table_name, rows, .{
             .admission_deadline_ns = deadline,
@@ -39211,9 +39215,9 @@ pub const DataServer = struct {
         prepared: *PreparedRows,
         allowed: bool,
 
-        pub fn preflight(self: @This(), effect: antfly.db.types.mutation_admission.Intent, rows: antfly.db.types.BatchRequest) !void {
+        pub fn preflight(self: @This(), effect: antfly.db.types.mutation_admission.Intent, rows: antfly.db.types.BatchRequest, _: bool) !void {
             if (self.route.write_identity == null) return; // checked by routed admission
-            try effect.validate(self.constraints orelse return error.TopologyChanged);
+            try StatementMutation.validateFreshClient(self.alloc, effect, self.constraints orelse return error.TopologyChanged, self.descriptor.schema_json, rows);
             if (effect != .rows) return;
             const owners = self.server.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
             try owners.preflightReplicatedWrite(self.alloc, self.fence.route.group_id, self.table, self.descriptor, rows, self.context);
@@ -39255,7 +39259,7 @@ pub const DataServer = struct {
             if (self.server.dataRaftMonotonicNs() >= self.deadline_ns) return error.DeadlineExceeded;
         }
 
-        pub fn authorizeReplay(self: @This(), _: antfly.db.types.BatchRequest) !void {
+        pub fn authorizeResult(self: @This(), _: antfly.db.types.BatchRequest, _: StatementMutation.Answer) !void {
             // Both the route lease and the current leader lock are still held.
             try self.check();
         }
@@ -39335,10 +39339,6 @@ pub const DataServer = struct {
         const source_permit = req.replicationSourcePermit();
         var prepared: PreparedRows = .{};
         defer prepared.deinit(alloc);
-        // Leader seed preparation (#1791) for explicit seeds, or for any
-        // document write to a table whose enrichments map fields to seeds.
-        // Decided once, on the preflighted leader.
-        var seed_preparation: ?bool = null;
         try @import("../api/sql/execution/graph_vote.zig").require(alloc, self.write_source.catalog, table_name, req, platform_time.monotonicNs() +| leader_wait_ns);
         try antfly.db.types.validateContextArtifactOutputBinding(req);
         try @import("antfly_local_sources").storage_db_artifact_publication.validateRequest(alloc, req);
@@ -39445,11 +39445,14 @@ pub const DataServer = struct {
         var resample_admission = false;
         var admission_backoff: u64 = std.time.ns_per_ms;
         const replay_target: AppliedTarget = proposal_attempt: while (true) {
-            if (prepared.bytes != null and (route.write_identity != null or (route.write_route_fence != null and route.write_route_fence.?.statement_timeline != null))) {
+            if (route.write_identity != null or (route.write_route_fence != null and route.write_route_fence.?.statement_timeline != null)) {
                 // An intervening append invalidates BOTH receipt absence and
                 // the prepared postimage of a conditional transform.
                 prepared.deinit(alloc);
                 req = incoming_req;
+                seeds.started = false;
+                seeds.preparing = false;
+                seeds.packet_required = requirements.seed_preparation == .vote;
             }
             // Proposal decoration and borrowed rows belong to this attempt.
             // A different leader always receives the original client packet.
@@ -39671,23 +39674,22 @@ pub const DataServer = struct {
                         required_protocol_version = protocol.batch_context_inherited_rows_protocol_version;
                     }
                 }
-                // A raw-first statement cannot defer transform resolution
-                // to apply. It would leave split projection without a row.
+                // Native mutations decide this from the observed receipt.
+                // Only unversioned internal batches need the earlier floor.
                 const statement_packet = proposal_fence != null and proposal_fence.?.statement_timeline != null;
-                if (comptime linked_storage) {
-                    if (!statement_packet and seed_preparation == null) {
-                        const packet = requirements.packet(req, false);
-                        const needs_seed = req.commit_requires != .direct_enrichments and route.write_identity == null;
-                        seeds.packet_required = needs_seed and packet == .required;
-                        seed_preparation = needs_seed and seeds.allowed and switch (packet) {
-                            .none => false,
-                            .explicit, .required => true,
-                            .mapped => seedMappingsSignal(self, group_id, table_name),
-                        };
-                    }
-                    if (seed_preparation.?)
-                        required_protocol_version = @max(required_protocol_version, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
-                }
+                const prepare_unstamped = if (comptime linked_storage) seed: {
+                    if (statement_packet or route.write_identity != null or req.commit_requires == .direct_enrichments)
+                        break :seed false;
+                    const packet = requirements.packet(req, false);
+                    seeds.packet_required = packet == .required;
+                    break :seed seeds.allowed and switch (packet) {
+                        .none => false,
+                        .explicit, .required => true,
+                        .mapped => self.seedMappingsSignal(group_id, table_name),
+                    };
+                } else false;
+                if (prepare_unstamped)
+                    required_protocol_version = @max(required_protocol_version, protocol.batch_seed_preparation_protocol_version);
                 // Reuse the membership-bound decoder preflight. Never publish
                 // portable native snapshots until the barrier has committed.
                 if (raft.host.http_host.server.cfg.raft_directory_transfer)
@@ -39816,7 +39818,7 @@ pub const DataServer = struct {
                 // Leader seed preparation (#1791): accept the write's seeds once,
                 // here, without inference, and propose the accepted output.
                 // Only when every applying peer decodes the packet.
-                if (comptime linked_storage) if (route.write_identity == null and (seed_preparation orelse false)) if (req.prepared_enrichments_json == null) if (protocol_activation_entry) |activation| {
+                if (comptime linked_storage) if (prepare_unstamped) if (req.prepared_enrichments_json == null) if (protocol_activation_entry) |activation| {
                     const seed_version = @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version;
                     if (activation.protocol_version.load(.acquire) >= seed_version or protocol_preflight.activatable_version >= seed_version or activation.pending_version.load(.acquire) >= seed_version) {
                         if (protocol_activation_lock_owned) {
@@ -39851,7 +39853,7 @@ pub const DataServer = struct {
                 const paired_begin = phase == .begin and admission_source.catalog.vtable.table_routing_snapshot_with_budget != null;
                 const bind_projection = req.restore_staging_scope == null and route.initial_child_bootstrap == null and !completion_command and proposal_fence != null and
                     (route.write_identity != null or (linked_storage and proposal_fence.?.statement_timeline != null and
-                        (paired_begin or req.prepared_enrichments_json != null or (req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
+                        (paired_begin or requirements.packet(req, true) != .none or req.prepared_enrichments_json != null or (req.transaction != null and req.transaction.? == .prepare) or req.artifact_catalog != null or
                             req.artifact_publication != null or req.artifact_publication_transport != null or req.leann_record != null or
                             req.context_dependency != null or req.group_source != null or req.dag_source_fence != null)));
                 var projection: ?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot = null;
@@ -39910,6 +39912,9 @@ pub const DataServer = struct {
                             &point,
                         );
                         projection = point;
+                        const revision = point.snapshot.value.catalog_revision;
+                        if (revision == 0 or revision < fence.catalog_revision) return error.StorageReadTemporarilyUnavailable;
+                        proposal_fence.?.catalog_revision = revision;
                         if (route.write_identity) |client| {
                             try client.checkScope(&point, fence, incoming_req);
                             // A handed-off prefix participates in this same
@@ -39922,6 +39927,7 @@ pub const DataServer = struct {
                                 try fence.admission_cancellation.check();
                                 try ensureDataRaftBatchRouteActive(route);
                                 if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;
+                                if (self.quepaxa_shards) |shards| if (shards.route(group_id) != .raft) return error.TopologyChanged;
                                 const host = raft.host.http_host.host;
                                 if (!host.isLocalLeader(group_id)) continue :proposal_attempt;
                                 const history: antfly.raft.Host.ReturnedHistory = .{ .host = host, .group = group_id, .id = client.submission.id };
@@ -39931,13 +39937,14 @@ pub const DataServer = struct {
                             };
                             if (fence.statement_timeline != null) {
                                 client_constraints = .{ .graph = point.has_dag };
-                            } else if (client.submission.intent != .rows) return error.IdentifiedBatchUnsupported;
+                            } else {
+                                if (client.submission.intent != .rows) return error.IdentifiedBatchUnsupported;
+                                const table = antfly.public_api.table_catalog.findTableByName(point.snapshot.value.tables, table_name) orelse return error.TopologyChanged;
+                                try StatementMutation.validateFreshClient(alloc, .rows, .{ .graph = point.has_dag }, table.schema_json, incoming_req);
+                            }
                         }
                         if (req.group_source) |command|
                             try @import("statement_entry.zig").checkGroupSourceKey(alloc, &point, fence, command);
-                        const revision = point.snapshot.value.catalog_revision;
-                        if (revision == 0 or revision < fence.catalog_revision) return error.StorageReadTemporarilyUnavailable;
-                        proposal_fence.?.catalog_revision = revision;
                     } else routed_write_admission = try admission_source.acquireProposalAdmission(
                         alloc,
                         table_name,
@@ -74848,6 +74855,29 @@ fn consumerTests() type {
                 try std.testing.expectEqual(before, host.raftStatus(77).?.last_index);
             }
             const fence = try DataServer.captureShardWriteFence(a, catalog, 77, "docs", .{});
+            for ([_]bool{ true, false }) |cancel_route| {
+                const Probe = struct {
+                    fn reach(_: *anyopaque, event: DataRequestLifecycleEvent) !void {
+                        if (event.phase == .routing_started) return error.UnexpectedRouting;
+                    }
+                };
+                const Cancellation = antfly.raft.transport.http_common.RequestCancellation;
+                var request: Cancellation = .{};
+                var admission: Cancellation = .{};
+                var bounded = fence;
+                bounded.admission_cancellation = admission.token();
+                if (cancel_route) admission.cancel() else request.cancel();
+                const host = server.data_raft.?.host.http_host.host;
+                const before = host.raftStatus(77).?.last_index;
+                server.data_request_lifecycle_hook = .{ .ptr = &server, .reach_fn = Probe.reach };
+                defer server.data_request_lifecycle_hook = null;
+                try std.testing.expectError(error.Cancelled, server.replicatedBatcher().batchGroupIdentified(a, bounded, "docs", .{
+                    .source_producer = .ordinary,
+                    .sync_level = .write,
+                    .deletes = &.{"absent"},
+                }, request.token(), .{ .group = 77, .id = 505 }));
+                try std.testing.expectEqual(before, host.raftStatus(77).?.last_index);
+            }
             var driver = antfly.raft.ManagedProgressDriver.init(std.testing.io, server.raftProgressSource(), 20 * std.time.ns_per_ms);
             // A deferred apply must resume the same accepted slot. Install
             // the fault before starting the concurrent progress driver.

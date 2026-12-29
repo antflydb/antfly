@@ -274,13 +274,21 @@ pub const PreparedVoteV1 = struct {
     transforms: @FieldType(types.BatchRequest, "transforms"),
     predicates: @FieldType(types.BatchRequest, "predicates"),
 
+    /// Predicates are durable PREPARE inputs even on a shard with no
+    /// postimages. They never authorize a standalone row or an empty vote.
+    pub fn hasInput(writes: usize, deletes: usize, prepared: ?PreparedVoteV1) bool {
+        if (writes != 0 or deletes != 0) return true;
+        const vote = prepared orelse return false;
+        return vote.transforms.len != 0 or vote.predicates.len != 0;
+    }
+
     pub fn capture(input: types.BatchRequest) !PreparedVoteV1 {
         const packet = input.prepared_enrichments_json orelse return error.InvalidTimelineVote;
         if (packet.len == 0 or input.document_version_scheme != .revision_v1) return error.InvalidTimelineVote;
         var literal = input;
         literal.prepared_enrichments_json = null;
         literal.commit_requires = null;
-        try MetadataReceipt.requireLiteralRowEffect(&literal);
+        try MetadataReceipt.requireLiteralInput(&literal, .participant);
         if (literal.schema_version != null or literal.row_policy_principal_proof.len != 0 or
             literal.row_policy_database.len != 0 or literal.row_policy_admitted_at_seconds != 0 or
             literal.source_producer != .ordinary) return error.UnsupportedTimelineEffect;
@@ -765,7 +773,7 @@ pub const MetadataReceipt = struct {
             _ = try captureFrozenRow(batch.*);
             return;
         }
-        try requireLiteralRowEffect(batch);
+        try requireLiteralInput(batch, .row);
     }
 
     pub fn captureFrozenRow(batch: @import("db/types.zig").BatchRequest) !PreparedVoteV1 {
@@ -775,8 +783,9 @@ pub const MetadataReceipt = struct {
         return PreparedVoteV1.capture(batch);
     }
 
-    fn requireLiteralRowEffect(batch: *const @import("db/types.zig").BatchRequest) !void {
-        if (batch.writes.len == 0 and batch.deletes.len == 0 and batch.transforms.len == 0) return error.UnsupportedTimelineEffect;
+    fn requireLiteralInput(batch: *const @import("db/types.zig").BatchRequest, kind: enum { row, participant }) !void {
+        if (batch.writes.len == 0 and batch.deletes.len == 0 and batch.transforms.len == 0 and
+            (kind == .row or batch.predicates.len == 0)) return error.UnsupportedTimelineEffect;
         if (batch.timestamp_ns == 0) return error.MissingTimelineClock;
         try requireEnvelope(batch);
     }

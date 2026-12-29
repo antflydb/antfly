@@ -1405,16 +1405,6 @@ pub const Host = struct {
         }
     };
 
-    /// Exact canonical replay for raw clients. Graph coordination belongs
-    /// to the mutation admission policy on the routed document path.
-    pub fn replayReturnedRequest(self: *Host, group_id: u64, request_id: u128, canonical: []const u8) !?writes.CommandResult {
-        const record = (try self.lookupReturnedRequest(group_id, request_id)) orelse return null;
-        const fingerprint = record.fingerprint orelse return error.RequestConflict;
-        if (!std.mem.eql(u8, &fingerprint, &@import("../replication/request_identity.zig").digest(canonical)))
-            return error.RequestConflict;
-        return record.outcome;
-    }
-
     fn acceptLocalProposal(self: *Host, group_id: u64, data: []const u8, request_id: ?u128) !writes.AcceptedProposal {
         var index: ?u64 = null;
         const proposal = if (request_id) |id|
