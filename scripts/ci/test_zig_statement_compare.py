@@ -17,6 +17,7 @@ import importlib.util
 import io
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -159,7 +160,7 @@ class ComparisonTests(unittest.TestCase):
         }
         self.disabled_ancestors = {"base"}
         self.dirty = None
-        self.ancestors = {"base", "release"}
+        self.ancestors = {"base", "release", compare.DISABLED_COMMIT}
 
     def test_build_cleanup_keeps_each_local_cache_in_its_source_worktree(self):
         # Simulate the wrapper. Never start a compiler from the harness tests.
@@ -207,11 +208,12 @@ class ComparisonTests(unittest.TestCase):
             return str(path)
         if args == ("rev-parse", "HEAD"):
             return self.heads[path]
-        if args[0] == "merge-base" and path == self.root / "disabled":
-            self.assertEqual(args[2], compare.DISABLED_COMMIT)
-            return args[1] if args[1] in self.disabled_ancestors else "fork"
         self.assertEqual(path, compare.ROOT)
         if args[0] == "merge-base":
+            if args[2] == compare.DISABLED_COMMIT:
+                if self.disabled_ancestors is None:
+                    raise subprocess.CalledProcessError(1, ["git", *args])
+                return args[1] if args[1] in self.disabled_ancestors else "fork"
             self.assertEqual(args[2], self.heads[compare.ROOT])
             return args[1] if args[1] in self.ancestors else "fork"
         self.assertEqual(args[:2], ("rev-parse", "--verify"))
@@ -260,7 +262,10 @@ class ComparisonTests(unittest.TestCase):
                 host_sample=lambda: dict(zig_processes=0, load=[0, 0, 0]),
                 platform=SimpleNamespace(platform=lambda: "os", node=lambda: "node"),
                 subprocess=SimpleNamespace(
-                    check_output=lambda *a, **k: "version", run=self.measure, STDOUT=-2
+                    check_output=lambda *a, **k: "version",
+                    run=self.measure,
+                    STDOUT=-2,
+                    CalledProcessError=subprocess.CalledProcessError,
                 ),
             ),
             patch.object(
@@ -283,6 +288,9 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(self.builds, ["upstream", "off", "fresh"])
         with self.assertRaises(SystemExit):
             self.invoke("release", "--size", "release", "--base-ref", revision[:10])
+        self.disabled_ancestors.clear()
+        with self.assertRaises(SystemExit):
+            self.invoke("unrelated", "--base-ref", revision[:10])
 
     def test_native_candidate_and_historical_control_have_separate_sources(self):
         self.report = release_report
@@ -301,6 +309,8 @@ class ComparisonTests(unittest.TestCase):
         )
         self.assertEqual(self.builds, list(compare.ARMS))
         self.assertEqual(result["disabled_commit"], compare.DISABLED_COMMIT)
+        self.assertEqual(result["disabled_merge_base"], "base")
+        self.assertIsNone(result["disabled_caveat"])
         self.assertEqual(
             [r["arm"] for r in result["runs"]], self.builds + self.builds[::-1]
         )
@@ -339,15 +349,33 @@ class ComparisonTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.invoke("invalid")
         self.heads[compare.ROOT] = "candidate"
-        self.disabled_ancestors.clear()
+        for revision in ("base", compare.DISABLED_COMMIT):
+            self.ancestors.remove(revision)
+            with self.subTest(revision=revision), self.assertRaises(SystemExit):
+                self.invoke("invalid")
+            self.ancestors.add(revision)
+        self.disabled_ancestors = None
         with self.assertRaises(SystemExit):
             self.invoke("invalid")
         self.assertFalse(self.builds)
         self.assertFalse((self.root / "invalid").exists())
 
+    def test_main_can_advance_after_the_pinned_disabled_revision(self):
+        self.disabled_ancestors.clear()
+        self.report = release_report
+        with patch.dict(compare.SIZES, release=(120000, 16, 100)):
+            result = self.invoke("advanced", "--size", "release", expected=0)
+        self.assertEqual(result["disabled_merge_base"], "fork")
+        self.assertIn("intervening upstream changes", result["disabled_caveat"])
+        self.assertIn(result["disabled_caveat"], self.message)
+        self.assertTrue(result["build_verified"])
+        self.assertTrue(result["complete"])
+        self.assertEqual(self.builds, list(compare.ARMS))
+
     def test_release_baseline_uses_v03_and_historical_control(self):
         self.heads[self.root / "base"] = "release"
         self.ancestors.remove("base")
+        self.ancestors.remove(compare.DISABLED_COMMIT)
         self.report = release_report
         args = ("--size", "release", "--base-ref", "origin/v0.3.x")
         prior = self.root / "backport"
@@ -360,6 +388,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(result["base_commit"], "release")
         self.assertEqual(result["release_line"], "release")
         self.assertIsNone(result["upstream"])
+        self.assertIsNone(result["disabled_merge_base"])
         self.assertTrue(result["enforce_targets"])
         self.assertTrue(result["build_verified"])
         self.assertEqual(self.builds, ["v03", "off", "fresh"])
@@ -529,6 +558,7 @@ class ComparisonTests(unittest.TestCase):
             base_commit="old",
             upstream="old",
             disabled_commit="old",
+            disabled_merge_base="wrong-fork",
             release_line="other",
             host_id="other",
             host="linux",

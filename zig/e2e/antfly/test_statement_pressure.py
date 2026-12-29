@@ -22,7 +22,7 @@ import time
 
 import pytest
 from conftest import finish_create_table
-from test_hourly_statement import activated_read, enroll_local_owner
+from test_hourly_statement import activated_read
 
 
 @pytest.fixture
@@ -34,13 +34,12 @@ def pressure_owner(request, monkeypatch):
     assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
     # Set the reserve on this server only. Allocate scratch *after* startup
     # so that the only refusal under test is a real postings spill.
-    assert os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE") == "hourly_activation"
     free = shutil.disk_usage(tempfile.gettempdir()).free
     assert free > 20 * 1024**3
     floor = free - 768 * 1024**2
     monkeypatch.setenv("ANTFLY_DISK_SAFETY_FLOOR_BYTES", str(floor))
     api = request.getfixturevalue("stateful_api")
-    enroll_local_owner(api)
+    assert api.uses_stateful_raft
     return api, floor
 
 
@@ -54,14 +53,8 @@ def test_capacity_recovers_on_same_owner(pressure_owner):
         "limit": 5,
         "profile": True,
     }
-    deadline = time.monotonic() + 90
-    while True:
-        probe = api.s.post(api.url + table + "/query", json=query, timeout=10)
-        state = activated_read(probe, 16)
-        if state == "active":
-            break
-        assert state == "legacy" and time.monotonic() < deadline, state
-        time.sleep(0.25)
+    probe = api.s.post(api.url + table + "/query", json=query, timeout=10)
+    assert activated_read(probe, 16) == "active"
     # Small or repetitive batches can stay entirely in memory. Keep the
     # distinct terms on one range to force the scratch-backed path.
     rows = {

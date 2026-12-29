@@ -306,7 +306,7 @@ pub fn Protocol(comptime voters: usize) type {
             /// Keep this tag distinct so an old receiver cannot acknowledge it.
             capability_read_probe: struct { nonce: [32]u8, required: u64 },
             statement_probe: [32]u8,
-            statement_capability: struct { decoder: u16, profile: u16, install_format: u16 },
+            statement_capability: u16,
 
             pub fn isRequest(self: Message) bool {
                 return switch (self) {
@@ -344,8 +344,7 @@ pub fn Protocol(comptime voters: usize) type {
                 .learn, .learned, .content => |c| try std.math.add(usize, 48, c.bytes.len),
                 .fetch, .read_probe, .decoder_probe, .successor_plan_probe, .maintenance_probe, .statement_probe => 32,
                 .capability_read_probe => 40,
-                .decoder_version => 2,
-                .statement_capability => 6,
+                .decoder_version, .statement_capability => 2,
                 .handoff_snapshot => 4,
                 .handoff_image => |bytes| bytes.len,
                 .handoff_snapshot_chunk, .voter_snapshot_chunk, .learner_snapshot_chunk => |chunk| if (chunk.image_id == null) 20 else 52,
@@ -401,12 +400,7 @@ pub fn Protocol(comptime voters: usize) type {
                     try w.writeAll(&probe.nonce);
                     try w.writeInt(u64, probe.required, .little);
                 },
-                .decoder_version => |version| try w.writeInt(u16, version, .little),
-                .statement_capability => |capability| {
-                    try w.writeInt(u16, capability.decoder, .little);
-                    try w.writeInt(u16, capability.profile, .little);
-                    try w.writeInt(u16, capability.install_format, .little);
-                },
+                .decoder_version, .statement_capability => |version| try w.writeInt(u16, version, .little),
                 .handoff_snapshot => |limit| {
                     if (limit == 0) return error.InvalidFrame;
                     try w.writeInt(u32, limit, .little);
@@ -600,7 +594,7 @@ pub fn Protocol(comptime voters: usize) type {
                 .maintenance_probe => .{ .maintenance_probe = (try r.take(32)).* },
                 .decoder_version => .{ .decoder_version = try r.int(u16) },
                 .statement_probe => .{ .statement_probe = (try r.take(32)).* },
-                .statement_capability => .{ .statement_capability = .{ .decoder = try r.int(u16), .profile = try r.int(u16), .install_format = try r.int(u16) } },
+                .statement_capability => .{ .statement_capability = try r.int(u16) },
                 .successor_plan_probe => .{ .successor_plan_probe = (try r.take(32)).* },
                 .capability_read_probe => blk: {
                     const nonce = (try r.take(32)).*;
@@ -844,7 +838,7 @@ test "statement probes preserve the tenant capability wire tag" {
     try std.testing.expectEqual(46, @backingInt(W.Kind.statement_capability));
 }
 
-test "statement profile replies require their own fresh probe" {
+test "statement version replies require their own fresh probe" {
     const W = Protocol(3);
     const key: [32]u8 = @splat(41);
     const a = std.testing.allocator;
@@ -857,7 +851,7 @@ test "statement profile replies require their own fresh probe" {
     const request = try W.encode(a, &key, 512, probe);
     defer a.free(request);
     try std.testing.expectEqualDeep(probe, try W.decode(&key, 512, request));
-    var ack: W.Frame = .{ .from = 21, .to = 18, .slot = probe.slot, .correlation = try W.tag(request), .message = .{ .statement_capability = .{ .decoder = 83, .profile = 13, .install_format = 5 } } };
+    var ack: W.Frame = .{ .from = 21, .to = 18, .slot = probe.slot, .correlation = try W.tag(request), .message = .{ .statement_capability = 83 } };
     const bytes = try W.encode(a, &key, 512, ack);
     defer a.free(bytes);
     const decoded = try W.decode(&key, 512, bytes);

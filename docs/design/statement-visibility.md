@@ -1330,13 +1330,12 @@ before it can initialize any destinations.
 ## Establishing and recovering the first read cut
 
 The metadata cluster must support the entire statement protocol before
-accepting a fresh reservation. Data replicas independently negotiate the
-ordered entry format in `common/data_raft_protocol.zig`. A numeric version
-alone is insufficient because the release branches can assign different
-meanings to it. Raft requires the matching `statement_v1` profile and
-batch floor. QuePaxa requires the mounted profile and its own floor.
-Both must support installation, resolution and retirement before
-the first transaction. Check the profile, floor and authoritative lineage
+accepting a fresh reservation. Both backends require the exact same
+ordered entry decoder from `common/data_raft_protocol.zig`. Raft reports
+it through `statement_v1` and QuePaxa through `statement_decoder`.
+Neither infers support from a numeric batch ceiling. Each backend also
+checks its own activation floor. Installation, resolution and retirement
+are part of that one decoder. Check the decoder, floor and authoritative lineage
 at admission, apply and snapshot import. An unsupported process advertises
 zero. Reject a missing clock proof even if all replacement replicas omit it.
 
@@ -1349,7 +1348,7 @@ follower the barrier and install can share a Ready. Check the floor in log
 order inside the projection transaction. A later barrier cannot admit an
 earlier command.
 
-Collect these profiles in the existing batch capability round across
+Check the decoder in the existing batch capability round across
 the union of current and outgoing voters, learners and next learners.
 Never cache a positive result across attempts. Under proposal
 serialization recheck membership, leader term, mount and deadline.
@@ -1434,8 +1433,7 @@ original baseline. The current membership count alone cannot prove it.
 Legacy range commands cannot transfer that proof. Keep the range cover
 fixed across prepare and activation until a successor protocol installs
 and verifies a replacement cut. Replaying an already materialized split
-or merge must leave the active ranges unchanged. This guard still leaves
-online splits and merges of active tables as a release dependency.
+or merge must leave the active ranges unchanged. Only the ordered successor path can change an active cover.
 
 A recovery job can advance the coordinator log itself by sealing a
 decision and retiring it. Check the current completed position against
@@ -1858,8 +1856,40 @@ parents and recompute the physical and logical cuts. Existing lineage
 must be an exact prefix. The first new record must consume any local
 decision. A cold replica validates the partition and the lineage from
 Raft state alone. The size is bounded by the 4096-range cover limit.
-These records cover split-only growth. Merges require separate lineage
-handling. No query or ordinary write creates a topology record.
+A split records its parent and both children. A merge records both
+adjacent parents and the retained receiver. The next transition checks
+the bounded, reversible lineage before reserving space. No query or
+ordinary write creates a topology record.
+
+### Two-parent merge
+
+The metadata leader nominates adjacent ranges from a single installed
+cover. Both must use the same consensus engine. A committed freeze binds
+the previous cover, attempt and both roles. The donor seals first. Its
+signed progress includes the copy digest, ordered position and placement.
+The receiver obtains pages only for that frozen donor and checks the
+ordered primary bytes, original timestamp and version information. An
+empty donor still carries the high-water mark for deleted versions.
+
+The receiver keeps its old public bounds. An ordered checkpoint reserves
+the disjoint interval and clears abandoned private rows before accepting
+the first page. Each ordered page commits its last key with the rows.
+Reacquiring the same attempt resumes at that durable key. Before sealing
+the receiver, the storage owner checks the complete copy with one pinned
+read. The signed proof binds the source cut and receiver progress. Both
+consensus engines use this protocol and check their own leadership or
+quorum prefix. A fresh metadata leader recovers the work from the
+replicated transition, freeze, decision and per-owner progress.
+
+A transient failure leaves the attempt resumable. Unsupported auxiliary
+rows cannot be dropped to make a copy fit. A verified incompatible-image
+reply from a selected parent can start rollback before the decision.
+Rollback releases the receiver seal and invalidates its staged attempt
+before the donor resumes. After the decision only forward recovery is
+legal. Publication requires receipts for the exact successor cover.
+It retires the old donor placement and publishes the enlarged receiver
+atomically. A cold metadata install must validate both parents, including
+the donor absent from the successor cover.
 
 Raft and QuePaxa record the same native statement format in the metadata
 incarnation at the first reservation. Extension 14 has a fixed two-byte
@@ -1939,9 +1969,9 @@ the ordinary placement checks.
 Before freezing, record the complete decoder vote as
 `statement_decoder_v1` in the topology activation with the numeric
 floor, cluster incarnation, protected member count and membership
-fingerprint. A mounted split also requires `mounted_split_v1`. A generic
-numeric proposal cannot create either capability or erase one for the
-same roster. QuePaxa certifies the mounted pair through its own enrollment.
+fingerprint. One statement decoder covers the complete native protocol.
+A generic numeric proposal cannot create or erase the vote for the same
+roster. QuePaxa certifies its mounted quorum through its own enrollment.
 
 Once a freeze is durable, an election can leave the previous leader
 unreachable while the source is already sealed. Allow a replacement to
@@ -2048,15 +2078,13 @@ a decision is already durable. Check leadership before and after this
 read. Duplicate delivery can acknowledge the same state without adding
 a new admission or consuming another attempt.
 
-The main branch uses decoder format 6 for drain, installation, successor
-and the persistent route record. A restored voter rechecks the format
-before applying any command. Raft profile 20 and mounted profile 21
-both require the complete native contract. On a mounted owner, barrier
-133 covers the initial drain, work transfer and split successors. Peers
-prove support before the drain or before installing a hidden daughter.
-Recovery can then use an eligible quorum without another protocol
-upgrade during a freeze. Barriers 127 through 132 are invalid on replay
-and restore. This pre-release change leaves existing Lite roots unchanged.
+The data-plane statement version is 134. A single exact version covers
+drain, installation, persistent routes, ordered copies and successor
+publication on Raft and QuePaxa. An ordinary decoder vote cannot prove
+statement support. Each mounted peer answers a dedicated probe and the
+resulting barrier survives recovery. A voter verifies the same version
+on restart. Versions 127 through 133 are invalid barriers. This protocol
+change leaves existing Lite roots unchanged.
 
 Every applying replica checks the daughter checkpoint position and
 narrows the range atomically. Rollback restores the raw source range.

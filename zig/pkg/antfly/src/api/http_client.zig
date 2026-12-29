@@ -712,15 +712,17 @@ pub const ApiHttpClient = struct {
     };
 
     test "statement decoder capability is independent of numeric batch version" {
+        const current = @import("../common/data_raft_protocol.zig").statement_version;
         for ([_][]const u8{
             "{\"data_raft_batch_protocol_version\":65535}",
             "{\"data_raft_batch_protocol_version\":82,\"statement_v1\":0}",
             "{\"data_raft_batch_protocol_version\":31,\"statement_v1\":1}",
             "{\"data_raft_batch_protocol_version\":99,\"artifact_effect_protocol\":1}",
+            std.fmt.comptimePrint("{{\"data_raft_batch_protocol_version\":31,\"statement_v1\":{d}}}", .{current}),
         }, 0..) |body, i| {
             const parsed = try std.json.parseFromSlice(DataRaftCapabilities, std.testing.allocator, body, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
-            try std.testing.expectEqual(@as(u16, @intFromBool(i == 2)), parsed.value.statement_v1);
+            try std.testing.expectEqual(if (i == 4) current else @as(u16, @intFromBool(i == 2)), parsed.value.statement_v1);
             try std.testing.expectEqual(@as(u16, @intFromBool(i == 3)), parsed.value.artifact_effect_protocol);
         }
     }

@@ -11792,7 +11792,7 @@ pub const DataServer = struct {
     group_source_retry_at_ns: std.atomic.Value(u64) = .init(0),
     group_source_attempts: std.atomic.Value(u64) = .init(0),
     group_source_worker: ?@import("antfly_local_sources").storage_db_group_source_worker.Worker = null,
-    initial_fk_retirement_last_at_ms: u64 = 0,
+    initial_fk_retirement_last_at_ms: ?u64 = null,
     initial_fk_retirement_deadline_ns: u64 = 0,
     initial_fk_retirement_recovery_cursor: @import("fk_retirement_worker.zig").RecoveryCursor = .{},
     initial_fk_retirement_gc_cursor: @import("fk_retirement_worker.zig").RecoveryCursor = .{},
@@ -13018,12 +13018,25 @@ pub const DataServer = struct {
         _ = try raft.host.http_host.host.commitReplicaCatalog(point.token, &.{}, &.{ticket.replica.group_id});
     }
 
+    // Snapshot, page discovery and acknowledgments share the metadata
+    // transport's awake clock. Reading a different clock between RPCs
+    // would change both the remaining wire budget and the worker cutoff.
+    fn initialFkRetirementContext(self: *DataServer, remote: *RemoteMetadataSource) antfly.public_api.operation.RequestContext {
+        return .{
+            .cancellation = .fromAtomic(&self.background_jobs_shutdown),
+            .deadline_ns = self.initial_fk_retirement_deadline_ns,
+            .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&remote.io),
+        };
+    }
+
     fn acknowledgeInitialFkRetirement(ptr: *anyopaque, signed: @import("../metadata/fk_initial_retirement_auth.zig").SignedReceipt) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const remote = self.remote_metadata orelse return error.MetadataUnavailable;
         const wire = @import("../metadata/fk_initial_retirement_wire.zig");
         const request: wire.AckRequest = .{ .signed = signed };
-        const bytes = try RemoteMetadataSource.remoteSystemCatalog(remote, self.alloc, .{ .cancellation = .fromAtomic(&self.background_jobs_shutdown), .deadline_ns = @min(self.initial_fk_retirement_deadline_ns, platform_time.monotonicNs() +| 100 * std.time.ns_per_ms) }, .{ .fk_initial_retirement_ack = request });
+        var context = self.initialFkRetirementContext(remote);
+        context.deadline_ns = @min(self.initial_fk_retirement_deadline_ns, remote.awakeNs() +| 100 * std.time.ns_per_ms);
+        const bytes = try RemoteMetadataSource.remoteSystemCatalog(remote, self.alloc, context, .{ .fk_initial_retirement_ack = request });
         defer self.alloc.free(bytes);
         var response = try std.json.parseFromSlice(wire.AckResponse, self.alloc, bytes, .{});
         defer response.deinit();
@@ -13032,7 +13045,8 @@ pub const DataServer = struct {
 
     fn continueInitialFkRetirement(ptr: *anyopaque) bool {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        return !self.background_jobs_shutdown.load(.acquire) and platform_time.monotonicNs() < self.initial_fk_retirement_deadline_ns;
+        const remote = self.remote_metadata orelse return false;
+        return !self.initialFkRetirementContext(remote).isCancellationRequested();
     }
 
     const GroupSourceJob = struct {
@@ -20281,11 +20295,15 @@ pub const DataServer = struct {
         const registration = self.store_registration orelse return;
         if (self.initial_fk_retirement_running.swap(true, .acq_rel)) return;
         defer self.initial_fk_retirement_running.store(false, .release);
-        const now = self.backgroundMonotonicMs();
-        if (self.initial_fk_retirement_last_at_ms != 0 and now -| self.initial_fk_retirement_last_at_ms < 5000) return;
-        self.initial_fk_retirement_last_at_ms = now;
-        self.initial_fk_retirement_deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s;
-        var snapshot = (try RemoteMetadataSource.remoteLinearizableSnapshot(remote, .{ .cancellation = .fromAtomic(&self.background_jobs_shutdown), .deadline_ns = self.initial_fk_retirement_deadline_ns })) orelse return error.MetadataUnavailable;
+        const now_ns = remote.awakeNs();
+        const now_ms = now_ns / std.time.ns_per_ms;
+        if (self.initial_fk_retirement_last_at_ms) |last| {
+            if (now_ms -| last < 5000) return;
+        }
+        self.initial_fk_retirement_last_at_ms = now_ms;
+        self.initial_fk_retirement_deadline_ns = now_ns +| std.time.ns_per_s;
+        const context = self.initialFkRetirementContext(remote);
+        var snapshot = (try RemoteMetadataSource.remoteLinearizableSnapshot(remote, context)) orelse return error.MetadataUnavailable;
         defer freeAdminSnapshotOwned(self.alloc, &snapshot);
         const root_incarnation = self.confirmedHiddenInitialStoreRoot(&snapshot, registration);
         if (root_incarnation == 0) return;
@@ -20317,10 +20335,7 @@ pub const DataServer = struct {
         }, .reporter_incarnation = self.reporter_incarnation, .page = page_request, .root = &root };
         // Page authorization proves enrollment before any local destructive
         // action, including replay of a durable prepared journal.
-        var authorized = self.initial_fk_page_auth.fetch(self.alloc, io, self.write_source.replica_root_dir, snapshot.status.metadata_group_id, remote.statusSource(), .{
-            .cancellation = .fromAtomic(&self.background_jobs_shutdown),
-            .deadline_ns = self.initial_fk_retirement_deadline_ns,
-        }, discovery) catch |err| switch (err) {
+        var authorized = self.initial_fk_page_auth.fetch(self.alloc, io, self.write_source.replica_root_dir, snapshot.status.metadata_group_id, remote.statusSource(), context, discovery) catch |err| switch (err) {
             // Stores with no retired replicas may never have enrolled.
             error.StoreRootEnrollmentChanged, error.InitialFkRetirementSigningKeyUnavailable => if (self.initial_fk_page_auth.pin == null) return else return err,
             else => return err,
@@ -20728,7 +20743,7 @@ pub const DataServer = struct {
         self.attachHotStandbyExecutors(&api_server_cfg);
         if (comptime linked_storage) if (self.data_raft != null) {
             api_server_cfg.statement_participant = .{ .ptr = self, .read = readStatementParticipant, .assignment = readStatementClock, .handoff = .{ .ptr = self, .submit = submitCommittedDecision } };
-            api_server_cfg.statement_install = .{ .ptr = self, .install = receiveStatementInstall, .inspect = inspectStatementOwner, .barrier = inspectStatementBarrier, .copy = inspectStatementCopy, .successor = receiveStatementSuccessor, .parent = receiveStatementParent };
+            api_server_cfg.statement_install = .{ .ptr = self, .install = receiveStatementInstall, .inspect = inspectStatementOwner, .barrier = inspectStatementBarrier, .copy = inspectStatementCopy, .successor = receiveStatementSuccessor, .parent = receiveStatementParent, .merge_page = receiveMergePage };
         };
         if (self.backend_runtime) |runtime| {
             const io = runtime.apiIo() orelse return error.HttpRuntimeUnavailable;
@@ -27555,7 +27570,7 @@ pub const DataServer = struct {
         index: u64,
         bytes: []const u8,
         previous: ?[32]u8,
-        kind: enum { successor, freeze, release, close, source } = .successor,
+        kind: enum { successor, freeze, release, close, source, merge_copy } = .successor,
 
         fn matchesRetirement(self: @This(), observed: @import("merge_membership_admission.zig").Observation, native: anytype) !bool {
             const raw = observed.statement_head orelse return error.InvalidTimelineOwner;
@@ -27714,7 +27729,7 @@ pub const DataServer = struct {
         const previous = try storePriorTarget(a, store, group, &plan);
         if (!previous.installed) {
             const protocol = @import("../common/data_raft_protocol.zig");
-            const floor = if (plan.prior.usesQuePaxa() or plan.next.usesQuePaxa()) protocol.mounted_statement_floor else protocol.statement_v1_batch_floor;
+            const floor = if (plan.prior.usesQuePaxa() or plan.next.usesQuePaxa()) protocol.statement_version else protocol.statement_v1_batch_floor;
             const preflight = try self.preflightStatementFloor(a, group, deadline, floor);
             const bytes = try installation.preflight(a, store, verifier, target, mounted, before.term, before.applied_index);
             const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = bytes, .previous = previous.target };
@@ -27949,7 +27964,74 @@ pub const DataServer = struct {
         }
     };
 
+    pub fn readMergeCertificate(self: *DataServer, a: std.mem.Allocator, input: ParentRequest, donor: ActivationControl.Range, endpoint: ActivationControl.Split.Donor, request: antfly.public_api.operation.RequestContext) !ActivationControl.Split.Frozen {
+        const deadline = request.deadline_ns orelse return error.InvalidInstallRequest;
+        try request.ensureActive();
+        const reply = if (self.store_registration != null and self.store_registration.?.node_id == donor.placement.node)
+            try receiveStatementParent(self, a, donor.group, input.table, input.table_id, input.digest, deadline, false)
+        else remote: {
+            var client = try self.statementPeerClient(a);
+            break :remote try @import("../api/distributed_txn.zig").fetchStatementParent(&client, endpoint.uri, donor.group, input.table, input.table_id, input.digest, deadline, false);
+        };
+        if (reply != .frozen) return error.StatementPlacementChanged;
+        return reply.frozen;
+    }
+
+    pub fn readMergePage(self: *DataServer, a: std.mem.Allocator, input: ParentRequest, donor: ActivationControl.Range, endpoint: ActivationControl.Split.Donor, read: @import("../api/distributed_txn.zig").MergePageRead, request: antfly.public_api.operation.RequestContext) ![]const u8 {
+        const deadline = request.deadline_ns orelse return error.InvalidInstallRequest;
+        try request.ensureActive();
+        if (comptime statement_test_faults) {
+            if (read.after_base64.len != 0) self.requireTestDelivery("ANTFLY_TEST_INELIGIBLE_MERGE_PAGE") catch |err| {
+                if (err != error.ReadUnavailable) return err;
+                std.log.warn("ordered merge page ineligible table={d} donor={d} index={d} cursor_bytes={d}", .{ input.table_id, donor.group, read.index, read.after_base64.len });
+                return error.UnsupportedTimelineEffect;
+            };
+            if (read.after_base64.len != 0) self.requireTestDelivery("ANTFLY_TEST_HOLD_MERGE_PAGE") catch |err| {
+                if (err == error.ReadUnavailable) std.log.warn("ordered merge page held table={d} donor={d} index={d} cursor_bytes={d}", .{ input.table_id, donor.group, read.index, read.after_base64.len });
+                return err;
+            };
+        }
+        if (self.store_registration != null and self.store_registration.?.node_id == donor.placement.node)
+            return receiveMergePage(self, a, donor.group, input.table, input.table_id, input.digest, deadline, read);
+        var client = try self.statementPeerClient(a);
+        return try @import("../api/distributed_txn.zig").fetchMergePage(&client, endpoint.uri, donor.group, input.table, input.table_id, input.digest, deadline, read);
+    }
+
+    fn receiveMergePage(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, request_id: [32]u8, deadline: u64, read: @import("../api/distributed_txn.zig").MergePageRead) anyerror![]const u8 {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
+        const input = ParentRequest{ .table = table, .table_id = table_id, .digest = request_id, .retire = false };
+        const request = antfly.public_api.operation.RequestContext{ .deadline_ns = deadline };
+        try request.ensureActive();
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const grant = try input.load(self, a, group, request);
+        if (grant.descriptor != .frozen or grant.retirement != null or grant.donor != null)
+            return error.InvalidInstallRequest;
+        const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        const until = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
+        var desc = try owner.loadDescriptorWithDeadline(a, group, table, until);
+        defer desc.deinit(a);
+        const verifier = owner.statementVerifier(group, table, desc, deadline);
+        const bytes = try @import("statement_merge.zig").serve(a, verifier, grant.descriptor.frozen, group, read, request);
+        try request.ensureActive();
+        return try alloc.dupe(u8, bytes);
+    }
+
     fn receiveStatementParent(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, request_id: [32]u8, deadline: u64, retire: bool) anyerror!ParentReply {
+        while (platform_time.monotonicNs() < deadline) {
+            return receiveParentStep(ptr, group, table, table_id, request_id, deadline, retire) catch |err| switch (err) {
+                // The last durable page is the only cursor. Release the
+                // allocator, grant and owner before acquiring a new prefix.
+                error.StatementMergeAdvanced => continue,
+                else => return err,
+            };
+        }
+        return error.Timeout;
+    }
+
+    fn receiveParentStep(ptr: *anyopaque, group: u64, table: []const u8, table_id: u64, request_id: [32]u8, deadline: u64, retire: bool) anyerror!ParentReply {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
         const input = ParentRequest{ .table = table, .table_id = table_id, .digest = request_id, .retire = retire };
@@ -28028,7 +28110,7 @@ pub const DataServer = struct {
         const sealing = !retire;
         // An early abort has no authority to release any seal.
         if (early and point.seal != null) return error.InvalidTableTransitionFence;
-        if (sealing and point.seal == null and group == authorization.frozen.split.source) {
+        if (sealing and point.seal == null and authorization.frozen.split.kind == .split and group == authorization.frozen.split.source) {
             const cut = authorization.frozen.split;
             var copy = try store.observeSplitControl(a, group);
             defer copy.deinit(a);
@@ -28046,13 +28128,35 @@ pub const DataServer = struct {
                 return .{ .advanced = try ActivationControl.Split.CopyProof.sign(.advanced, copy.delta_sequence, request_id, table_id, group, placement, binding.root, before.term, signer) };
             }
         }
+        const transfer = @import("statement_merge.zig");
+        const step = if (plan) |*change| transfer.prepare(a, self, input, grant, verifier, target, point, change, route, request) catch |err| {
+            if (input.retire or change.kind != .merge or !transfer.incompatible(err)) return err;
+            if (!std.meta.eql(placement, try self.statementPlacement(group, before, deadline) orelse return error.InvalidTimelineOwner))
+                return error.InvalidTimelineOwner;
+            try request.ensureActive();
+            return .{ .ineligible = try ActivationControl.Split.CopyProof.sign(.ineligible, 0, request_id, table_id, group, placement, binding.root, before.term, signer) };
+        } else transfer.Step{};
+        if (step.stage) |bytes| {
+            try store.checkStatementHandoff(a, group, before.term, before.applied_index + 1, bytes);
+            const still = try input.load(self, a, group, request);
+            if (!std.meta.eql(still.retirement, grant.retirement) or !std.mem.eql(u8, try still.descriptor.encode(a), try authorization.encode(a))) return error.InvalidTableTransitionFence;
+            try request.ensureActive();
+            try self.applyStatementBarrier(a, group, before, apply, plan.?.plan, .{
+                .term = before.term,
+                .index = before.applied_index + 1,
+                .bytes = bytes,
+                .previous = digest,
+                .kind = .merge_copy,
+            }, deadline);
+            return error.StatementMergeAdvanced;
+        }
         const already_sealed = sealing and point.seal != null;
         const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = if (already_sealed) "" else blk: {
             const inner = if (retire and point.seal == null)
                 try entries.encode(a, target, .{ .close = point.closed }, null)
             else
-                try (try entries.SealCommand.forMountedSplit(&plan.?, group, authorization.frozen.sequence, point, if (sealing) .freeze else .release, if (retire) binding.root else null)).encode(a, target);
-            const source_abort = retire and group == (if (early) authorization.aborting.header.source else authorization.frozen.split.source);
+                try (try entries.SealCommand.forParent(&plan.?, group, step.sequence, step.copy, point, if (sealing) .freeze else .release, if (retire) binding.root else null)).encode(a, target);
+            const source_abort = retire and (early or authorization.frozen.split.kind == .split) and group == (if (early) authorization.aborting.header.source else authorization.frozen.split.source);
             const encoded = if (source_abort) try (entries.SourceControl{
                 .transition = if (early) authorization.aborting.header.transition else authorization.frozen.split.transition,
                 .attempt = if (early) authorization.aborting.header.attempt else authorization.frozen.split.attempt,
@@ -28068,6 +28172,8 @@ pub const DataServer = struct {
         }, .previous = digest, .kind = if (sealing) .freeze else if (point.seal != null) .release else .close };
         const challenge = if (sealing) plan.?.plan else try Retirement.mountedChallenge(grant.retirement orelse return error.InvalidTableTransitionFence, route, mounted);
         if (!already_sealed) try self.applyStatementBarrier(a, group, before, apply, challenge, permit, deadline);
+        if (retire and point.seal != null and !early and plan.?.kind == .merge and group == plan.?.destination)
+            return error.StatementMergeAdvanced;
         if (sealing) {
             const after = try store.observeMergeMembership(a, group);
             const raw = after.statement_head orelse return error.InvalidTimelineOwner;
@@ -28079,7 +28185,7 @@ pub const DataServer = struct {
             const still = (try input.load(self, a, group, request)).descriptor;
             if (!std.mem.eql(u8, try still.encode(a), try authorization.encode(a))) return error.InvalidTableTransitionFence;
             try request.ensureActive();
-            return .{ .frozen = try ActivationControl.Split.Frozen.sign(&plan.?, ordinal, placement, native, raw, authorization.frozen.sequence, signer) };
+            return .{ .frozen = try ActivationControl.Split.Frozen.sign(&plan.?, ordinal, placement, native, raw, step.sequence, signer) };
         }
         // A later close or write can overtake readback. Resample only
         // the two heads under the original deadline. Never propose twice.
@@ -28182,7 +28288,8 @@ pub const DataServer = struct {
                 .freeze => if (authorized.previous == null or entries.sealAction(bytes) != .freeze) return error.InvalidTableTransitionFence,
                 .release => if (authorized.previous == null or entries.sealAction(bytes) != .release) return error.InvalidTableTransitionFence,
                 .source => if (authorized.previous == null or !entries.sourceStep(bytes)) return error.InvalidTableTransitionFence,
-                .close => if (authorized.previous == null or entries.sourceStep(bytes) or !entries.looksLikeEntry(bytes) or entries.sealAction(bytes) != null) return error.InvalidTableTransitionFence,
+                .merge_copy => if (authorized.previous == null or !entries.isMergeCopy(bytes)) return error.InvalidTableTransitionFence,
+                .close => if (authorized.previous == null or entries.isMergeCopy(bytes) or entries.sourceStep(bytes) or !entries.looksLikeEntry(bytes) or entries.sealAction(bytes) != null) return error.InvalidTableTransitionFence,
             }
         } else {
             const install = try @import("statement_route.zig").decodeInstall(self.alloc, group, .{
@@ -36712,7 +36819,7 @@ pub const DataServer = struct {
         var compatible = true;
         for (plan.peers) |peer| {
             const capabilities = self.probeDataRaftCapabilities(alloc, peer.node_id, peer.raft_url, deadline_ns, cancellation);
-            compatible = compatible and capabilities.statement_v1 == @import("../common/data_raft_protocol.zig").statement_v1_profile;
+            compatible = compatible and capabilities.statement_v1 == @import("../common/data_raft_protocol.zig").statement_version;
             const version = capabilities.data_raft_batch_protocol_version;
             // The directory transfer capability is distinct from statement and successor probes.
             if (version != 0 and protocol.supportsRaftPortableSnapshotFloor(required_version) and !protocol.supportsRaftPortableSnapshotFloor(version))
@@ -72482,6 +72589,41 @@ fn consumerTests() type {
             try server.runInitialFkRetirementRound();
         }
 
+        test "data runtime hosted FK retirement shares one metadata deadline and cancellation" {
+            var clock = try @import("vopr").vopr_io.VoprIo.init(.{});
+            defer clock.deinit();
+            var remote: RemoteMetadataSource = undefined;
+            remote.io = clock.io();
+            // Only presence is consulted. Shutdown stops the snapshot before
+            // endpoint selection and before either replica host is touched.
+            var host: antfly.raft.ManagedHttpHostService = undefined;
+            var server: DataServer = undefined;
+            server.data_raft = &host;
+            server.quepaxa_shards = null;
+            server.store_registration_confirmed = true;
+            server.store_registration = .{ .node_id = 1, .store_id = 2 };
+            server.remote_metadata = &remote;
+            server.initial_fk_retirement_running = .init(false);
+            server.initial_fk_retirement_last_at_ms = null;
+            server.background_jobs_shutdown = .init(true);
+            clock.monotonic_ns = 0;
+            try std.testing.expectError(error.Canceled, server.runInitialFkRetirementRound());
+            try std.testing.expect(!DataServer.continueInitialFkRetirement(&server));
+            // Zero is a real start time. Do not open a new slice on every tick.
+            clock.monotonic_ns = 200 * std.time.ns_per_ms;
+            try server.runInitialFkRetirementRound();
+            server.background_jobs_shutdown.store(false, .release);
+            const context = server.initialFkRetirementContext(&remote);
+            try std.testing.expect(DataServer.continueInitialFkRetirement(&server));
+            const until = try RemoteMetadataSource.requestDeadlineOnClock(context, remote.awakeNs(), 5 * std.time.ns_per_s);
+            try std.testing.expectEqual(@as(u64, 800), (until - remote.awakeNs()) / std.time.ns_per_ms);
+            clock.monotonic_ns = std.time.ns_per_s;
+            try std.testing.expect(!DataServer.continueInitialFkRetirement(&server));
+            try std.testing.expectError(error.DeadlineExceeded, context.ensureActive());
+            server.background_jobs_shutdown.store(true, .release);
+            try std.testing.expectError(error.Canceled, context.ensureActive());
+        }
+
         test "data runtime retirement scope survives post-drop snapshot removal" {
             const dropped_snapshot: antfly.metadata_api.AdminSnapshot = .{
                 .status = .{ .metadata_group_id = 9, .metadata_epoch = 2, .metrics = .{} },
@@ -80893,7 +81035,7 @@ fn consumerTests() type {
             const alloc = std.testing.allocator;
             const cleanup = @import("../common/data_raft_protocol.zig").batch_graph_cleanup_neutral_protocol_version;
             const Fake = struct {
-                const profile = @import("../common/data_raft_protocol.zig").statement_v1_profile;
+                const profile = @import("../common/data_raft_protocol.zig").statement_version;
                 versions: [3]u16 = .{ cleanup, cleanup - 1, cleanup },
                 decoders: [3]u16 = .{ profile, profile, 0 },
                 probes: [3]usize = @splat(0),
@@ -80963,20 +81105,14 @@ fn consumerTests() type {
             const lagging = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
             try std.testing.expect(!lagging.admitsStatementInstall(plan.conf_state_fingerprint));
             fake.versions[2] = floor;
-            // A peer which understands the original activation baseline
-            // may still lack the frozen owner and checkpoint formats.
-            fake.decoders[2] = @import("../common/data_raft_protocol.zig").statement_install_format;
-            const legacy = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
-            try std.testing.expect(!legacy.peers_statement_v1);
-            try std.testing.expect(!legacy.admitsStatementInstall(plan.conf_state_fingerprint));
-            fake.decoders[2] = 6;
-            const seals_only = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
-            try std.testing.expect(!seals_only.peers_statement_v1);
-            try std.testing.expect(!seals_only.admitsStatementInstall(plan.conf_state_fingerprint));
-            fake.decoders[2] = 7;
-            const unbound_copy = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
-            try std.testing.expect(!unbound_copy.peers_statement_v1);
-            try std.testing.expect(!unbound_copy.admitsStatementInstall(plan.conf_state_fingerprint));
+            // Neither an obsolete statement decoder nor an unknown future
+            // protocol can authorize this binary's ordered handoff.
+            for ([_]u16{ 6, 7, 20, 21, Fake.profile - 1, Fake.profile + 1 }) |incompatible| {
+                fake.decoders[2] = incompatible;
+                const mismatch = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
+                try std.testing.expect(!mismatch.peers_statement_v1);
+                try std.testing.expect(!mismatch.admitsStatementInstall(plan.conf_state_fingerprint));
+            }
             fake.decoders[2] = Fake.profile;
             const ready = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
             try std.testing.expect(ready.peers_statement_v1);
@@ -80987,7 +81123,7 @@ fn consumerTests() type {
                 const saved = fake.versions;
                 defer fake.versions = saved;
                 fake.versions = @splat(protocol.batch_protocol_version);
-                const mounted = protocol.mounted_statement_floor;
+                const mounted = protocol.statement_version;
                 try std.testing.expectEqual(mounted, server.dataRaftBatchProtocolPreflight(alloc, plan, mounted, deadline, null).activatable_version);
                 fake.decoders[2] = Fake.profile - 1;
                 try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, plan, mounted, deadline, null).activatable_version);

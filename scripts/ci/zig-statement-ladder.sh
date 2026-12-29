@@ -30,6 +30,7 @@ for key in "${!ANTFLY_EXPERIMENT_@}" "${!ANTFLY_BENCH_@}" "${!ANTFLY_STATEMENT_@
     "${!ANTFLY_HOURLY_@}" "${!ANTFLY_COMPARISON_@}"; do
     unset "$key"
 done
+unset ANTFLY_TEST_HOLD_MERGE_PAGE ANTFLY_TEST_INELIGIBLE_MERGE_PAGE
 unset ANTFLY_TEST_DISABLE_DECISION_HANDOFF ANTFLY_TEST_LOSE_RETIREMENT_HINT \
     ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY ANTFLY_TEST_HOLD_COORDINATOR_SEAL \
     ANTFLY_TEST_PARK_ORDERED_COMMIT ANTFLY_TEST_PARK_ORDERED_CONTROL ANTFLY_TEST_PARK_ORDERED_ROWS ANTFLY_TEST_PARK_ORDERED_PROJECTION \
@@ -54,6 +55,13 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner")
     release_checks+=(
+        "db ordered timeline merge pages enforce byte and row bounds with exclusive binary cursors"
+        "db ordered timeline merge verifies the complete frozen donor and publishes either retained slot atomically"
+        "db ordered timeline merge cancellation releases only the matching unsealed copy"
+        "db ordered timeline merge resumes only beyond the durable cursor and restarts cleanup on a new attempt"
+        "db ordered timeline merge preserves the floor of a fully deleted donor at successor publication"
+        "db ordered timeline merge admission retains unresolved vote debt"
+        "ordered merge pages bind bounds, ordering, versions and binary values"
         "metadata VOPR statement activation requires the exact stable voter roster"
         "metadata VOPR canceled statement read stops before entering Raft"
         "metadata-only cluster preserves external data placements without shadow replicas"
@@ -278,6 +286,8 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     -Dtest-filter="local raft admission leaves global metadata refresh to control" \
     -Dtest-filter="protocol preflight" \
     -Dtest-filter="system catalog read peer routing retains healthy relocation views" \
+    -Dtest-filter="data raft apply completion notifications fence reuse deadlines and bounded ownership" \
+    -Dtest-filter="data runtime hosted FK retirement shares one metadata deadline and cancellation" \
     -Dtest-filter="data runtime indexed acknowledgement " \
     -Dtest-filter="data runtime repair " \
     -Dtest-filter="data runtime preserves causal repair handoff" \
@@ -422,6 +432,16 @@ for required in \
     "io threaded replay keeps the target sampled before source capture" \
     "interactive replay yields only after publication and advances under continuous foreground demand" \
     "db dense checkpoint persistence serializes with index apply" \
+    "data raft apply completion notifications fence reuse deadlines and bounded ownership" \
+    "data runtime hosted FK retirement shares one metadata deadline and cancellation" \
+    "metadata raft apply store statement frontier replays a frozen merge and fences rollback" \
+    "metadata raft apply store statement frontier derives only the adjacent native merge cover" \
+    "metadata raft apply store statement frontier binds one native merge decision to both frozen images" \
+    "metadata raft apply store statement frontier installs and recovers a two-parent native merge" \
+    "metadata raft apply store statement frontier retains bounded reversible native merge lineage" \
+    "retained read client search cohort requires exact ranked mode and reply shape" \
+    "retained read client search cohort disambiguates published pins from exported fences" \
+    "retained read client search cohort binds exported ranked windows to the catalog lineage" \
     "data runtime indexed acknowledgement binds delivered projections to committed participants" \
     "data runtime indexed acknowledgement schedules a full report without structural refresh" \
     "data runtime repair backoff allows discovery alongside parked debt" \
@@ -715,13 +735,13 @@ run_case() {
     local report="$reports/$2.xml"
     "${runner[@]}" -m pytest -qs --junitxml="$report" \
         "e2e/antfly/${3:-test_hourly_statement}.py::$1"
-    "${runner[@]}" - "$report" <<'PY'
+    "${runner[@]}" - "$report" "${4:-1}" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
 
 cases = ET.parse(sys.argv[1]).findall(".//testcase")
-if len(cases) != 1 or cases[0].find("skipped") is not None:
-    sys.exit("Expected exactly one executed workload")
+if len(cases) != int(sys.argv[2]) or any(case.find("skipped") is not None for case in cases):
+    sys.exit(f"Expected exactly {sys.argv[2]} executed workload(s)")
 PY
 }
 run_profile() {
@@ -792,6 +812,10 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
 # Run both native consensus engines, including single-range CREATE.
 (
     unset ANTFLY_E2E_STATEFUL_RAFT
+    ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sorted_first_page_uses_typed_statement_window sorted-first-page test_distributed_query_finalization 2
+    ANTFLY_E2E_QUEPAXA=1 run_case test_statement_merge_survives_cold_quorums merge-cold test_statement_merge 4
+    ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_HOLD_MERGE_PAGE=1 run_case test_statement_merge_resumes_after_metadata_owner_loss merge-interrupted test_statement_merge 4
+    ANTFLY_E2E_QUEPAXA=1 ANTFLY_TEST_INELIGIBLE_MERGE_PAGE=1 run_case test_statement_merge_rolls_back_ineligible_page merge-rollback test_statement_merge 2
     run_case 'test_single_range_hourly_activation[raft]' single-raft test_mounted_statement
     ANTFLY_E2E_QUEPAXA=1 run_case 'test_single_range_hourly_activation[quepaxa]' single-quepaxa test_mounted_statement
     run_case test_raft_hourly_activation raft-voters test_mounted_statement
@@ -812,14 +836,14 @@ ANTFLY_HOURLY_PENDING=1 run_profile distributed_fallback-960-16-20 pending-delta
 # retire on both indexed and scan routes. Include replacement through DDL.
 # Reproduce the single-shard backfill before comparing distributed reads.
 # The fixed timeline fixture is valid only for multi-shard tables.
-ANTFLY_HOURLY_TIMELINE_TABLE= ANTFLY_HOURLY_ENROLL_LOCAL=1 run_profile backfill-8192-1-0
+ANTFLY_HOURLY_TIMELINE_TABLE= run_profile backfill-8192-1-0
 for profile in tagged-960-16-10 empty_ranges-960-4-0 backfill-8192-4-0 \
     indexed-8192-4-40 bounded_scan-8192-4-40 plain-8192-4-40; do
     run_profile "$profile"
 done
-ANTFLY_HOURLY_ENROLL_LOCAL=1 run_case test_statement_late_enrollment late-enrollment
+run_case test_statement_late_enrollment late-enrollment
 for phase in initial late; do
-    ANTFLY_HOURLY_ENROLL_LOCAL=1 run_case "test_hourly_index_activation_write[$phase]" "index-$phase"
+    run_case "test_hourly_index_activation_write[$phase]" "index-$phase"
 done
 # Constrain crash injection to a disposable tagged fixture. Require proof
 # of the exact cut and recovery even if pytest selects a passing control.
@@ -907,7 +931,7 @@ run_convergence release-drain release concurrent 100
 # Reproduce the single-range controls from #2164 before the 16-shard soak.
 # A seed write with an ambiguous outcome fails both profiles immediately.
 for profile in plain-32000-1-80 indexed-32000-1-80; do
-    ANTFLY_HOURLY_TIMELINE_TABLE= ANTFLY_HOURLY_ENROLL_LOCAL=1 run_profile "$profile"
+    ANTFLY_HOURLY_TIMELINE_TABLE= run_profile "$profile"
 done
 # With no temporal index, the bounded histogram must stream beyond the
 # flat candidate budget and exclude rows outside the requested window.

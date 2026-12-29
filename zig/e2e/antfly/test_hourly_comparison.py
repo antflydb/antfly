@@ -30,8 +30,7 @@ from threading import Barrier, Event, Lock
 
 import pytest
 import requests
-from conftest import data_control_tick_ms, finish_create_table
-from helpers import write_private_fixture
+from conftest import comparison_progress, data_control_tick_ms, finish_create_table
 from test_hourly_statement import (
     recovery_evidence,
     ADMISSION_MISS_FIELDS,
@@ -44,7 +43,6 @@ from test_hourly_statement import (
     admission_wait_samples,
     alignment_counts,
     confirm_batch,
-    enroll_local_owner,
     execution_timings,
     check_execution_clocks,
     temporal_coverage,
@@ -6079,15 +6077,6 @@ def between_receipts_ns(receipts):
     ]
 
 
-def comparison_progress(phase, **fields):
-    # Keep the last observation independent of the final report. Only the
-    # host monitor publishes during timed traffic, never a reader or writer.
-    if path := os.getenv("ANTFLY_COMPARISON_PROGRESS"):
-        write_private_fixture(
-            Path(path), dict(phase=phase, sampled_ns=time.monotonic_ns(), **fields)
-        )
-
-
 def sampled_progress(receipts, deliveries, *, draining):
     count = len(receipts)
     pending = count > 0 and "confirmed_ns" not in receipts[count - 1]
@@ -6183,10 +6172,9 @@ def test_hourly_comparison(stateful_api):
     active = arm == "fresh"
     api.s.headers["Connection"] = "keep-alive"
     require_disk_headroom(api._server.root)
-    comparison_progress("enrollment")
-    enroll_start = time.monotonic_ns()
-    enroll_local_owner(api)
-    enrollment_ns = time.monotonic_ns() - enroll_start
+    assert api.uses_stateful_raft
+    enrollment_ns = api._server.root_enrollment_ns
+    assert enrollment_ns is not None
     config, _ = hourly_config(shards, "distributed")
     table = f"/tables/{name}"
     comparison_progress("activation")
@@ -7002,7 +6990,7 @@ def test_hourly_decision_floor(request, tmp_path, monkeypatch, crash):
     name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
     assert name == "hourly_activation"
     require_disk_headroom(api._server.root)
-    enroll_local_owner(api)
+    assert api.uses_stateful_raft
     hours, prefixes = hourly_fields()
     config, _ = hourly_config(4, "distributed")
     table = f"/tables/{name}"

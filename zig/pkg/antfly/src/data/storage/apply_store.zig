@@ -3730,7 +3730,7 @@ pub const ApplyStore = struct {
                             // donor before treating the enlarged image as raw.
                             if (cut.plan.kind == .merge and cut.plan.destination == owner.group) invalidate_projection = true;
                             if (cut.plan.prior.usesQuePaxa() or cut.plan.next.usesQuePaxa()) {
-                                const floor = @import("../../common/data_raft_protocol.zig").mounted_statement_floor;
+                                const floor = @import("../../common/data_raft_protocol.zig").statement_version;
                                 if (try shard_state_store.currentRaftBatchProtocolVersion(owner.store, alloc, owner.group) < floor)
                                     try operations.append(alloc, .{ .set_raft_batch_protocol = floor });
                             }
@@ -3767,7 +3767,7 @@ pub const ApplyStore = struct {
                         var stamped = try @import("../statement_entry.zig").decode(alloc, target, entry.data);
                         defer stamped.deinit(alloc);
                         if (shard_work.Claim.isStatement(entry.data))
-                            try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").mounted_statement_floor });
+                            try operations.append(alloc, .{ .require_batch_protocol = @import("../../common/data_raft_protocol.zig").statement_version });
                         if (stamped.source) |step| {
                             if (!std.meta.eql(step.prior, record.logical_digest)) return error.InvalidTimelineOwner;
                             if (operations.items.len != 0 or invalidate_projection) return error.SplitSourceProjectionNotReady;
@@ -5827,9 +5827,11 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
             },
             .sync_level = .write,
             .timestamp_ns = 20,
-            .writes = &.{.{ .key = "hidden", .value = "{}" }},
         };
-        const staged = try ordered.MergeCopy.encode(alloc, target, prior, route.bounds, copy_request);
+        const donor_rows = [_]@import("antfly_local_sources").storage_db_merge_contract.TimelineDocument{
+            .{ .key = "hidden", .value = "{}", .timestamp = null },
+        };
+        const staged = try ordered.MergeCopy.encodeDocuments(alloc, target, prior, route.bounds, copy_request, &donor_rows);
         defer alloc.free(staged);
         var effect = replication_apply.DecodedCommittedEntry{ .term = 2, .index = 31, .entry_type = .normal, .data = staged };
         try ApplyStore.checkHandoffAtPrefix(prefix, alloc, effect);
@@ -5838,7 +5840,7 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         try std.testing.expect(fresh.invalidate_projection);
         try std.testing.expectEqual(0, fresh.operations.len);
         try std.testing.expectEqual(31, fresh.statement_effect.?.index);
-        const wrong = try ordered.MergeCopy.encode(alloc, target, prior, @splat(2), copy_request);
+        const wrong = try ordered.MergeCopy.encodeDocuments(alloc, target, prior, @splat(2), copy_request, &donor_rows);
         defer alloc.free(wrong);
         effect.data = wrong;
         try std.testing.expectError(error.InvalidTimelineOwner, ApplyStore.checkHandoffAtPrefix(prefix, alloc, effect));
@@ -5882,7 +5884,7 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
         defer alloc.free(install);
         try std.testing.expectError(error.InvalidTimelineRecord, control.decodeInstall(alloc, 92, route.installed, install));
         const first = replication_apply.DecodedCommittedEntry{ .term = 1, .index = 30, .entry_type = .normal, .data = install };
-        const stop = try std.json.Stringify.valueAlloc(alloc, control.Drain{ .group = 91, .table_id = intent.table, .logical = intent.logicalDigest(), .preparation = try intent.digest(alloc) }, .{});
+        const stop = try std.json.Stringify.valueAlloc(alloc, control.Drain{ .decoder = @import("../../common/data_raft_protocol.zig").statement_version, .group = 91, .table_id = intent.table, .logical = intent.logicalDigest(), .preparation = try intent.digest(alloc) }, .{});
         defer alloc.free(stop);
         try std.testing.expectError(error.InvalidTimelineRecord, control.decodeDrain(alloc, 92, stop));
         const gate = @TypeOf(first){ .term = 1, .index = 29, .entry_type = .normal, .data = stop };

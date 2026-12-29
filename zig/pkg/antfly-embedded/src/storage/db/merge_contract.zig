@@ -26,14 +26,22 @@ const doc_identity = @import("doc_identity_namespace.zig");
 /// the proof independent of page boundaries, including an empty interval.
 pub const CopyHasher = struct {
     hash: std.crypto.hash.Blake3,
+    max_version: u64 = 0,
 
     pub fn init() CopyHasher {
         var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update("antfly/merge-rows/v1");
+        hash.update("antfly/merge-rows/v2");
         return .{ .hash = hash };
     }
 
-    pub fn update(self: *CopyHasher, key: []const u8, value: []const u8) void {
+    pub fn update(self: *CopyHasher, row: TimelineDocument) void {
+        self.document(row.key, row.value);
+        self.timestamp(row.timestamp);
+    }
+
+    /// The native verifier consumes adjacent physical records in one pass,
+    /// without copying row bodies or doing point reads under the apply lock.
+    pub fn document(self: *CopyHasher, key: []const u8, value: []const u8) void {
         for ([_][]const u8{ key, value }) |bytes| {
             var length: [8]u8 = undefined;
             std.mem.writeInt(u64, &length, bytes.len, .big);
@@ -42,7 +50,21 @@ pub const CopyHasher = struct {
         }
     }
 
-    pub fn final(self: *CopyHasher) [32]u8 {
+    pub fn timestamp(self: *CopyHasher, value: ?TimelineTimestamp) void {
+        self.hash.update(&.{@intFromBool(value != null)});
+        if (value) |at| {
+            self.max_version = @max(self.max_version, at.version);
+            var version: [8]u8 = undefined;
+            std.mem.writeInt(u64, &version, at.version, .big);
+            self.hash.update(&version);
+            self.hash.update(&at.source);
+        }
+    }
+
+    pub fn final(self: *CopyHasher, version_floor: u64) [32]u8 {
+        var floor: [8]u8 = undefined;
+        std.mem.writeInt(u64, &floor, version_floor, .big);
+        self.hash.update(&floor);
         var digest: [32]u8 = undefined;
         self.hash.final(&digest);
         return digest;
@@ -88,11 +110,39 @@ pub const State = struct {
     }
 };
 
-/// A bounded native copy contains exactly the logical id and stored bytes.
-/// No prepared-domain pointers, generated values or projected JSON.
+/// Signed TTL source instants use all 128 bits on the internal wire.
+/// Absence is separate from a stored zero or a pre-epoch timestamp.
+pub const TimelineTimestamp = struct {
+    version: u64,
+    source: [16]u8,
+
+    pub fn init(version: u64, instant: i128) TimelineTimestamp {
+        var result: TimelineTimestamp = .{ .version = version, .source = undefined };
+        std.mem.writeInt(i128, &result.source, instant, .little);
+        return result;
+    }
+
+    pub fn sourceNs(self: TimelineTimestamp) i128 {
+        return std.mem.readInt(i128, &self.source, .little);
+    }
+};
+
+pub const TimelinePage = struct {
+    rows: []const TimelineDocument,
+    /// Covers deleted documents too. Present on the terminal empty page.
+    version_floor: u64,
+};
+
+/// Exact primary afterimage without mapper or projection fields.
 pub const TimelineDocument = struct {
     key: []const u8,
     value: []const u8,
+    timestamp: ?TimelineTimestamp,
+
+    pub fn size(key: []const u8, value: []const u8) usize {
+        // Reserve the largest timestamp before consuming its physical record.
+        return key.len +| value.len +| 25;
+    }
 
     pub const max_rows = @import("merge_page_contract.zig").max_rows;
     pub const max_bytes = @import("merge_page_contract.zig").max_bytes;
@@ -113,6 +163,16 @@ pub const TimelineCopy = struct {
     state: State,
     donor_namespace: doc_identity.Namespace,
     donor_copy: [32]u8,
+    version_floor: u64,
+    last_key: ?[]const u8 = null,
+
+    /// For owned records returned by load. Checkpoint constructions borrow
+    /// the caller's bounds and do not need deinitialization.
+    pub fn deinit(self: *TimelineCopy, alloc: std.mem.Allocator) void {
+        if (self.last_key) |cursor| alloc.free(cursor);
+        self.state.deinit(alloc);
+        self.* = undefined;
+    }
 
     /// The caller owns the checkpoint slices. A restart must supply the same
     /// source cut even if the leader's current term has changed.
@@ -136,7 +196,7 @@ pub const TimelineCopy = struct {
         var state = stateFromCheckpoint(checkpoint, .accepting, false, source.applied_index);
         if (!copyAllowed(state, context)) return error.MergeCopyFenced;
         state.bootstrap_complete = complete;
-        const copy = TimelineCopy{ .state = state, .donor_namespace = source.namespace, .donor_copy = source.pin_digest };
+        const copy = TimelineCopy{ .state = state, .donor_namespace = source.namespace, .donor_copy = source.pin_digest, .version_floor = checkpoint.timeline_version_floor };
         _ = try copy.donorRange(active);
         return copy;
     }
@@ -145,6 +205,7 @@ pub const TimelineCopy = struct {
         const a = self.state;
         const b = requested.state;
         if (!self.donor_namespace.eql(requested.donor_namespace) or !std.meta.eql(self.donor_copy, requested.donor_copy) or
+            self.version_floor != requested.version_floor or
             a.transition_id != b.transition_id or a.receiver_group_id != b.receiver_group_id or a.donor_group_id != b.donor_group_id or
             a.copy_attempt.order(b.copy_attempt) != .eq or a.bootstrap_applied_index != b.bootstrap_applied_index or
             !rangesEqual(a.receiver_base_range, b.receiver_base_range) or !rangesEqual(a.merged_range.?, b.merged_range.?))
@@ -190,16 +251,26 @@ pub const TimelineCopy = struct {
             !std.meta.eql(receiver_seal.copy, try self.sealCopy(active))) return error.InvalidTimelineBaseline;
     }
 
-    pub fn store(self: TimelineCopy, alloc: std.mem.Allocator, txn: anytype) !void {
+    fn encodeAlloc(self: TimelineCopy, alloc: std.mem.Allocator) ![]u8 {
+        const cursor = self.last_key orelse "";
+        if (cursor.len > TimelineDocument.max_cursor_bytes) return error.InvalidMergeState;
         var buffer = std.ArrayListUnmanaged(u8).empty;
         defer buffer.deinit(alloc);
-        try buffer.append(alloc, 1);
+        try buffer.append(alloc, 2);
         try buffer.appendSlice(alloc, &self.donor_copy);
         const ns = self.donor_namespace;
-        for ([_]u64{ ns.table_id, ns.shard_id, ns.range_id }) |id|
+        for ([_]u64{ ns.table_id, ns.shard_id, ns.range_id, self.version_floor }) |id|
             try buffer.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u64, id)));
+        try buffer.appendSlice(alloc, std.mem.asBytes(&std.mem.nativeToLittle(u32, @intCast(cursor.len))));
+        try buffer.appendSlice(alloc, cursor);
         try encode(&buffer, alloc, self.state);
-        try txn.put(key, buffer.items);
+        return buffer.toOwnedSlice(alloc);
+    }
+
+    pub fn store(self: TimelineCopy, alloc: std.mem.Allocator, txn: anytype) !void {
+        const encoded = try self.encodeAlloc(alloc);
+        defer alloc.free(encoded);
+        try txn.put(key, encoded);
     }
 
     pub fn load(alloc: std.mem.Allocator, txn: anytype) !?TimelineCopy {
@@ -207,28 +278,51 @@ pub const TimelineCopy = struct {
             error.NotFound => return null,
             else => return err,
         };
-        if (bytes.len <= 57 or bytes[0] != 1 or std.mem.allEqual(u8, bytes[1..33], 0)) return error.InvalidMergeState;
+        if (bytes.len <= 69 or bytes[0] != 2 or std.mem.allEqual(u8, bytes[1..33], 0)) return error.InvalidMergeState;
         const ns = doc_identity.Namespace{
             .table_id = std.mem.readInt(u64, bytes[33..41], .little),
             .shard_id = std.mem.readInt(u64, bytes[41..49], .little),
             .range_id = std.mem.readInt(u64, bytes[49..57], .little),
         };
         if (ns.table_id == 0 or ns.shard_id == 0 or ns.range_id == 0) return error.InvalidMergeState;
-        var state = try decodeAlloc(alloc, bytes[57..]);
+        const len: usize = std.mem.readInt(u32, bytes[65..69], .little);
+        if (len > TimelineDocument.max_cursor_bytes or len >= bytes.len - 69) return error.InvalidMergeState;
+        var state = try decodeAlloc(alloc, bytes[69 + len ..]);
         errdefer state.deinit(alloc);
-        const copy = TimelineCopy{ .state = state, .donor_namespace = ns, .donor_copy = bytes[1..33].* };
-        _ = try copy.donorRange(state.receiver_base_range);
+        var copy = TimelineCopy{
+            .state = state,
+            .donor_namespace = ns,
+            .donor_copy = bytes[1..33].*,
+            .version_floor = std.mem.readInt(u64, bytes[57..65], .little),
+        };
+        const donor = try copy.donorRange(state.receiver_base_range);
+        if (len != 0) {
+            const cursor = bytes[69..][0..len];
+            if (!donor.contains(cursor)) return error.InvalidMergeState;
+            copy.last_key = try alloc.dupe(u8, cursor);
+        }
         return copy;
     }
 
-    pub fn requirePage(alloc: std.mem.Allocator, txn: anytype, active: db_types.ByteRange, namespace: doc_identity.Namespace, req: db_types.BatchRequest) !void {
+    /// Prepare the cursor change under the same apply lock as the row batch.
+    /// Cleanup restarts at the beginning until the first copied row arrives.
+    pub fn advancePageAlloc(alloc: std.mem.Allocator, txn: anytype, active: db_types.ByteRange, namespace: doc_identity.Namespace, req: db_types.BatchRequest) !?[]u8 {
         var copy = try load(alloc, txn) orelse return error.MergeCopyFenced;
-        defer copy.state.deinit(alloc);
+        defer copy.deinit(alloc);
         const context = req.merge_replication orelse return error.InvalidBatchRequest;
         if (!context.identity_namespace.eql(namespace) or !copyAllowed(copy.state, context)) return error.MergeCopyFenced;
         const donor = try copy.donorRange(active);
+        if (req.deletes.len != 0) {
+            if (copy.last_key != null) return error.MergeCopyFenced;
+            for (req.deletes) |document| if (!donor.contains(document)) return error.KeyOutOfRange;
+            return null;
+        }
+        if (req.writes.len == 0) return error.InvalidBatchRequest;
         for (req.writes) |row| if (!donor.contains(row.key)) return error.KeyOutOfRange;
-        for (req.deletes) |document| if (!donor.contains(document)) return error.KeyOutOfRange;
+        if (copy.last_key) |last| if (!std.mem.lessThan(u8, last, req.writes[0].key)) return error.MergeCopyFenced;
+        var next = copy;
+        next.last_key = req.writes[req.writes.len - 1].key;
+        return try next.encodeAlloc(alloc);
     }
 };
 

@@ -187,8 +187,7 @@ pub fn Peer(comptime Log: type) type {
             /// Maximum application command version this binary can decode.
             decoder_version: u16 = 0,
             // Independent of the ordinary row decoder ceiling.
-            statement_profile: u16 = 0,
-            statement_install_format: u16 = 0,
+            statement_decoder: u16 = 0,
             maintenance_decoder_version: ?u16 = null,
             /// Reversible read features, independent of durable command versions.
             read_capabilities: u64 = 0,
@@ -373,11 +372,7 @@ pub fn Peer(comptime Log: type) type {
                     .statement_probe => {
                         _ = try self.log.readUpperBound();
                         if (self.log.sealed != null) return error.ConfigurationSealed;
-                        break :blk .{ .statement_capability = .{
-                            .decoder = @import("../common/data_raft_protocol.zig").mountedStatementDecoder(self.config.decoder_version, self.config.statement_profile, self.config.statement_install_format),
-                            .profile = self.config.statement_profile,
-                            .install_format = self.config.statement_install_format,
-                        } };
+                        break :blk .{ .statement_capability = @import("../common/data_raft_protocol.zig").mountedStatementDecoder(self.config.decoder_version, self.config.statement_decoder) };
                     },
                     .successor_plan_probe => {
                         _ = try self.log.readUpperBound();
@@ -1862,9 +1857,7 @@ pub fn Peer(comptime Log: type) type {
                     else => return error.ApplicationDecoderUnavailable,
                 };
                 defer got.response.deinit(self.alloc);
-                const capability = got.message.statement_capability;
-                if (!protocol.isMountedStatementFloor(capability.decoder) or capability.profile != protocol.mounted_timeline_profile or
-                    capability.install_format != protocol.statement_install_format)
+                if (!protocol.isMountedStatementFloor(got.message.statement_capability))
                     return error.ApplicationDecoderUnavailable;
             }
         }

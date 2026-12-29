@@ -34,7 +34,14 @@ ROOT = Path(__file__).resolve().parents[2]
 DISABLED_COMMIT = "5edb82f4737bfcd66c1a6d04cf3677881129b846"
 ARMS = ("upstream", "off", "fresh")
 BASE_ARMS = {"origin/main": "upstream", "origin/v0.3.x": "v03"}
-BASELINE_FIELDS = ("base_ref", "base_arm", "base_commit", "upstream", "disabled_commit")
+BASELINE_FIELDS = (
+    "base_ref",
+    "base_arm",
+    "base_commit",
+    "upstream",
+    "disabled_commit",
+    "disabled_merge_base",
+)
 # Rows, ranges, replacement rounds. Change the data volume independently
 # of run length for the isolated and single-client controls.
 SIZES = {
@@ -882,15 +889,31 @@ def main():
         parser.error("Each comparison arm requires a distinct checkout and revision")
     if not sources_unchanged(sources):
         parser.error("Supply clean checkout roots matching the requested revisions")
-    if git(ROOT, "merge-base", base, candidate) != base:
-        parser.error("The candidate must contain the baseline commit")
-    # A v0.3.x backport has its own baseline. The historical off binary
-    # always comes from main, including when comparing a backport.
-    if (
-        base_arm == "upstream"
-        and git(disabled, "merge-base", base, DISABLED_COMMIT) != base
-    ):
-        parser.error("The disabled control must contain the upstream baseline commit")
+    disabled_merge_base = None
+    disabled_caveat = None
+    try:
+        if git(ROOT, "merge-base", base, candidate) != base:
+            parser.error("The candidate must contain the baseline commit")
+        # Main can advance after the last switchable revision. Check the two
+        # parents independently in the candidate checkout. A v0.3.x backport
+        # only needs its release baseline in its own history.
+        if base_arm == "upstream":
+            if git(ROOT, "merge-base", DISABLED_COMMIT, candidate) != DISABLED_COMMIT:
+                parser.error("The main candidate must contain the disabled control")
+            disabled_merge_base = git(ROOT, "merge-base", base, DISABLED_COMMIT)
+            if disabled_merge_base != base:
+                if historic:
+                    parser.error(
+                        "The disabled control must contain the historical baseline"
+                    )
+                disabled_caveat = (
+                    f"The historical off control and upstream share {disabled_merge_base}. "
+                    "Differences include intervening upstream changes and cannot "
+                    "isolate the cost of activation."
+                )
+                print(disabled_caveat, flush=True)
+    except subprocess.CalledProcessError:
+        parser.error("Cannot verify the comparison revisions' common history")
     output.mkdir(parents=True, exist_ok=False)
     env = {k: v for k, v in os.environ.items() if not k.startswith("ANTFLY_")}
     optimized = args.optimized or args.size == "release"
@@ -903,6 +926,8 @@ def main():
         upstream=base if base_arm == "upstream" else None,
         release_line=sources["v03"][1] if "v03" in sources else None,
         disabled_commit=DISABLED_COMMIT,
+        disabled_merge_base=disabled_merge_base,
+        disabled_caveat=disabled_caveat,
         candidate=candidate,
         size=args.size,
         layout=args.layout,

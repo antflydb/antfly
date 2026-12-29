@@ -500,21 +500,31 @@ pub const Receipt = struct {
         _ = try reserve(previous, cut);
     }
 
+    // Nomination has the validated receipt and the divide before it can
+    // bind a new owner cover. Check the same space as publication.
+    pub fn checkSuccessorCapacity(previous: []const u8, boundary_len: usize) !void {
+        _ = try successorLength(try historyParts(previous), boundary_len);
+    }
+
+    fn successorLength(old: History, extra: usize) !usize {
+        const count = old.births.len / Birth.size;
+        if (count >= max_changes) return error.InvalidTableTransitionFence;
+        const length = 128 + (count + 1) * (Birth.size + 32) + old.keys.len;
+        if (length > Split.Decision.limit or extra > Split.Decision.limit - length) return error.InvalidTableTransitionFence;
+        return length + extra;
+    }
+
     fn reserve(previous: []const u8, cut: Split) !struct { prior: Receipt, history: History, length: usize } {
         const prior = try read(previous) orelse return error.InvalidTableTransitionFence;
         try cut.validateTransition(prior.generation);
         const old = try historyParts(previous);
         const count = old.births.len / Birth.size;
-        if (count >= max_changes) return error.InvalidTableTransitionFence;
         if (count != 0) {
             const last = Birth.at(old.births, count - 1);
             if (last.next_epoch != cut.prior_epoch or cut.fence_generation -| last.fence < 2)
                 return error.InvalidTableTransitionFence;
         }
-        const length = 128 + (count + 1) * (Birth.size + 32) + old.keys.len;
-        const extra = if (cut.kind == .merge) cut.boundary.len else 0;
-        if (length > Split.Decision.limit or extra > Split.Decision.limit - length) return error.InvalidTableTransitionFence;
-        return .{ .prior = prior, .history = old, .length = length + extra };
+        return .{ .prior = prior, .history = old, .length = try successorLength(old, if (cut.kind == .merge) cut.boundary.len else 0) };
     }
 
     pub fn successorWithFreeze(self: @This(), a: std.mem.Allocator, previous: []const u8, cut: Split, decision: [32]u8, freeze: ?[32]u8) ![]u8 {
@@ -765,7 +775,7 @@ pub const Split = struct {
         sequence: u64,
         owner: OwnerProof,
 
-        pub const Role = enum { advanced, source, destination };
+        pub const Role = enum { advanced, source, destination, ineligible };
 
         // Each side derives this from its own linearizable row. Neither
         // an old attempt nor the opposite side can answer the challenge.
@@ -799,11 +809,13 @@ pub const Split = struct {
             // roles separate from that API even on the same mounted prefix.
             if (self.owner.quepaxa != null) return self.owner.prefixDomainMessage(digest, table, group, switch (role) {
                 .advanced => "antfly/statement-quepaxa-copy-advanced/v1",
+                .ineligible => "antfly/statement-quepaxa-merge-ineligible/v1",
                 .source => "antfly/statement-quepaxa-copy-source/v1",
                 .destination => "antfly/statement-quepaxa-copy-destination/v1",
             });
             return self.owner.domainMessage(digest, table, group, switch (role) {
                 .advanced => "antfly/statement-copy-advanced/v1",
+                .ineligible => "antfly/statement-merge-ineligible/v1",
                 .source => "antfly/statement-copy-source/v1",
                 .destination => "antfly/statement-copy-destination/v1",
             });
@@ -841,10 +853,19 @@ pub const Split = struct {
         }
 
         pub fn verifyAdvance(self: @This(), id: [32]u8, table: u64, route: Range, selected: u64, key: [32]u8) !void {
-            if (self.sequence <= selected or self.owner.primary_root != route.primary_root or
-                !std.meta.eql(self.owner.placement, route.placement)) return error.InvalidTimelineOwner;
-            if (route.quepaxa) |expected| return self.verifyPrefix(.advanced, id, table, route.group, key, expected);
-            try self.verify(.advanced, id, table, route.group, key);
+            if (self.sequence <= selected) return error.InvalidTimelineOwner;
+            try self.verifyParent(.advanced, id, table, route, key);
+        }
+
+        pub fn verifyIneligible(self: @This(), id: [32]u8, table: u64, route: Range, key: [32]u8) !void {
+            if (self.sequence != 0) return error.InvalidTimelineOwner;
+            try self.verifyParent(.ineligible, id, table, route, key);
+        }
+
+        fn verifyParent(self: @This(), role: Role, id: [32]u8, table: u64, route: Range, key: [32]u8) !void {
+            if (self.owner.primary_root != route.primary_root or !std.meta.eql(self.owner.placement, route.placement)) return error.InvalidTimelineOwner;
+            if (route.quepaxa) |expected| return self.verifyPrefix(role, id, table, route.group, key, expected);
+            try self.verify(role, id, table, route.group, key);
         }
     };
 
@@ -2501,6 +2522,9 @@ test "metadata raft apply store statement frontier retains bounded reversible na
         try Receipt.checkSuccessor(&previous, f.cut);
         try std.testing.expectError(error.InvalidTableTransitionFence, after.successor(a, &previous, f.cut, id));
         const raw = try after.successorWithFreeze(a, &previous, f.cut, id, freeze);
+        const remaining = Split.Decision.limit - raw.len - Receipt.Birth.size - 32;
+        try Receipt.checkSuccessorCapacity(raw, remaining);
+        try std.testing.expectError(error.InvalidTableTransitionFence, Receipt.checkSuccessorCapacity(raw, remaining + 1));
         try std.testing.expectEqualDeep(after, (try Receipt.read(raw)).?);
         const lineage = try Receipt.lineage(raw);
         const removed = Receipt.Birth.at(lineage, 0);
@@ -2543,6 +2567,8 @@ test "metadata raft apply store statement frontier retains bounded reversible na
         @memset(raw[124 + Receipt.Birth.size ..][0..32], 0);
         try std.testing.expectError(error.InvalidTableTransitionFence, Receipt.read(raw));
         if (left) {
+            const full = Receipt.History{ .births = try a.alloc(u8, Receipt.max_changes * Receipt.Birth.size) };
+            try std.testing.expectError(error.InvalidTableTransitionFence, Receipt.successorLength(full, 1));
             var oversized = f.cut;
             const boundary = try a.alloc(u8, Split.Decision.limit);
             @memset(boundary, 0x80);
@@ -2826,7 +2852,7 @@ test "metadata raft apply store statement frontier binds mounted split copies an
     try std.testing.expectError(error.InvalidTimelineOwner, prior.mountedRange(8, alternate, 12, other));
     const challenge = try prior.digest(a);
     const Copy = Split.CopyProof;
-    const roles = [_]Copy.Role{ .source, .destination, .advanced };
+    const roles = [_]Copy.Role{ .source, .destination, .advanced, .ineligible };
     const key = signer.public_key;
     var probe_hash = std.crypto.hash.Blake3.init(.{});
     probe_hash.update(&challenge);
@@ -2858,7 +2884,11 @@ test "metadata raft apply store statement frontier binds mounted split copies an
     remounted.primary_root += 1;
     var wrong_owner = route;
     wrong_owner.quepaxa = other;
+    const ineligible = try Copy.signPrefix(.ineligible, 0, challenge, 9, 8, placement, 11, prefix, signer);
+    try ineligible.verifyIneligible(challenge, 9, route, key);
+    try std.testing.expectError(error.InvalidTimelineOwner, ineligible.verifyIneligible(@splat(9), 9, route, key));
     const advanced = try Copy.signPrefix(.advanced, 41, challenge, 9, 8, placement, 11, prefix, signer);
+    try std.testing.expectError(error.InvalidTimelineOwner, advanced.verifyIneligible(challenge, 9, route, key));
     try advanced.verifyAdvance(challenge, 9, route, 40, key);
     try std.testing.expectError(error.InvalidTimelineOwner, advanced.verifyAdvance(challenge, 9, route, 41, key));
     try std.testing.expectError(error.InvalidTimelineOwner, advanced.verifyAdvance(challenge, 9, remounted, 40, key));

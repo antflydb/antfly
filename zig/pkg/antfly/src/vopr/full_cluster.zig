@@ -2406,20 +2406,13 @@ pub const Scenario = struct {
         }
     };
 
-    pub const World = struct { state: *State, packet_probe: ?*PacketProbe = null };
+    pub const World = struct { state: *State };
 
     pub fn init(allocator: std.mem.Allocator) !World {
         return .{ .state = try State.init(allocator) };
     }
 
-    pub fn initWithContext(allocator: std.mem.Allocator, context: ?*anyopaque) !World {
-        var world = try init(allocator);
-        if (context) |ptr| world.packet_probe = @as(*PacketProbe, @ptrCast(@alignCast(ptr)));
-        return world;
-    }
-
     pub fn deinit(world: *World, _: std.mem.Allocator) void {
-        if (world.packet_probe) |probe| probe.capture(&world.state.sim, probe.id);
         world.state.deinit();
         world.* = undefined;
     }
@@ -2456,9 +2449,6 @@ pub const Scenario = struct {
             };
             if (!found) return error.InvalidFullClusterMode;
         } else {
-            if (world.packet_probe) |probe| {
-                if (std.mem.eql(u8, selected.name, "vopr-io.packet_deliver")) probe.capture(&state.sim, selected.id);
-            }
             try state.sim.scheduler().executeReady(selected.id, events, allocator);
         }
         const requests_ok = if (state.clusterHealth()) |snapshot| snapshot.requests_ok else false;
@@ -3457,109 +3447,6 @@ test "production standby scaling VOPR exact replays standby promotion automatic 
     defer replayed.deinit();
 }
 
-// Test-only side sink. A packet may diverge in choice validation, before
-// execute runs. Inspect the pending packet again before tearing down that world.
-// Never format wire bytes, paths, header values or document keys as output.
-const PacketProbe = struct {
-    const Request = struct { socket: u64, id: u64, route: []const u8 };
-
-    id: u64,
-    prefix: [4096]u8 = undefined,
-    length: ?usize = null,
-    request_id: ?u64 = null,
-    route: []const u8 = "unclassified",
-    client: bool = false,
-    recent: [64]?Request = @splat(null),
-
-    fn classify(bytes: []const u8) []const u8 {
-        const Routes = @import("../metadata/http_routes.zig").Routes;
-        const first = std.mem.indexOfScalar(u8, bytes, ' ') orelse return "unclassified";
-        const path = std.mem.sliceTo(std.mem.sliceTo(bytes[first + 1 ..], ' '), '?');
-        inline for (.{
-            "health",                         "head",                     "capabilities",                       "status",                                   "admin_snapshot",                               "runtime_topology",
-            "routing_snapshot",               "active_transitions",       "internal_linearizable_head",         "internal_linearizable_snapshot",           "internal_linearizable_routing_snapshot",       "internal_routing_token",
-            "internal_statement_preparation", "internal_owner_readiness", "internal_raft_snapshot_policy",      "internal_table_routing_snapshot",          "internal_linearizable_table_routing_snapshot", "internal_routing_change",
-            "internal_routing_authority",     "internal_await_route",     "internal_catalog_publication_check", "internal_catalog_table_publication_check", "internal_catalog_group_retirement_check",      "internal_nodes",
-            "internal_table_retirement",
-        }) |name| if (std.mem.eql(u8, path, @field(Routes, name))) return name;
-        if (std.mem.startsWith(u8, path, Routes.group_placement_prefix)) return "group_placement";
-        if (std.mem.startsWith(u8, path, Routes.table_ranges_prefix)) return "table_ranges";
-        if (std.mem.startsWith(u8, path, Routes.internal_nodes_prefix)) return "internal_node";
-        if (std.mem.startsWith(u8, path, "/internal/v1/groups/")) return "internal_group";
-        if (std.mem.startsWith(u8, path, "/metadata/")) return "metadata";
-        if (std.mem.startsWith(u8, path, "/internal/")) return "internal";
-        return "other";
-    }
-
-    fn capture(self: *PacketProbe, sim: *vopr.vopr_io.VoprIo, id: u64) void {
-        if (self.length != null) return;
-        for (sim.network.packets.items) |packet| {
-            if (packet.id != id) continue;
-            const source = sim.network.sockets.get(packet.source) orelse return;
-            const destination = sim.network.sockets.get(packet.destination) orelse return;
-            const socket = if (source.connection_client) source.id else destination.id;
-            const recent = &self.recent[socket % self.recent.len];
-            if (source.connection_client and std.mem.indexOf(u8, packet.bytes, " HTTP/1.") != null)
-                recent.* = .{ .socket = socket, .id = id, .route = classify(packet.bytes) };
-            if (id != self.id) return;
-            if (recent.*) |request| {
-                if (request.socket == socket) {
-                    self.route = request.route;
-                    self.request_id = request.id;
-                }
-            }
-            self.client = source.connection_client;
-            self.length = packet.bytes.len;
-            const n = @min(self.prefix.len, packet.bytes.len);
-            @memcpy(self.prefix[0..n], packet.bytes[0..n]);
-            return;
-        }
-    }
-
-    fn bytesOf(self: *const PacketProbe) []const u8 {
-        return self.prefix[0..@min(self.prefix.len, self.length orelse 0)];
-    }
-
-    fn bodyStart(bytes: []const u8) usize {
-        return if (std.mem.indexOf(u8, bytes, "\r\n\r\n")) |end| end + 4 else 0;
-    }
-
-    fn field(bytes: []const u8, pos: usize) []const u8 {
-        if (pos == bytes.len) return "end_or_truncated";
-        const offset = bodyStart(bytes);
-        if (pos < offset) {
-            const line = std.mem.lastIndexOf(u8, bytes[0..pos], "\r\n") orelse return "start_line";
-            const name = std.mem.sliceTo(bytes[line + 2 ..], ':');
-            for ([_][]const u8{ "X-Antfly-Trusted-Principal", "Authorization", "X-Antfly-Routing-Remaining-Ms", "X-Antfly-Raft-Mutation-Remaining-Ms", "Date", "Content-Length", "Host" }) |allowed| {
-                if (std.ascii.eqlIgnoreCase(name, allowed)) return allowed;
-            }
-            return "other_header";
-        }
-        const body = bytes[offset..pos];
-        const end = std.mem.lastIndexOf(u8, body, "\":") orelse return "body";
-        const start = std.mem.lastIndexOfScalar(u8, body[0..end], '"') orelse return "body";
-        const key = body[start + 1 .. end];
-        for ([_][]const u8{ "signature", "nonce", "challenge", "deadline_ns", "timestamp", "timestamp_ns", "root_incarnation", "reporter_incarnation", "replica_root_incarnation", "updated_at", "observed_at_ns", "last_heartbeat_ms", "remaining_ms", "store_id", "version", "generation", "term", "index", "proof", "digest" }) |allowed| {
-            if (std.mem.eql(u8, key, allowed)) return allowed;
-        }
-        return "other_body";
-    }
-
-    fn compare(self: *const PacketProbe, replay: *const PacketProbe) void {
-        if (self.id == 0 or self.length == null or replay.length == null) return;
-        const a = self.bytesOf();
-        const b = replay.bytesOf();
-        var pos: usize = 0;
-        while (pos < @min(a.len, b.len) and a[pos] == b[pos]) pos += 1;
-        const ha = bodyStart(a);
-        const hb = bodyStart(b);
-        std.debug.print("VOPR packet={d} request={?d}/{?d} route={s}/{s} client={}/{} length={d}/{d} header_length={d}/{d} captured={d}/{d} headers_equal={} body_prefix_equal={} first_diff={d} field={s}/{s}\n", .{
-            self.id,                             self.request_id,                   replay.request_id, self.route,    replay.route,  self.client, replay.client, self.length.?, replay.length.?, ha, hb, a.len, b.len,
-            std.mem.eql(u8, a[0..ha], b[0..hb]), std.mem.eql(u8, a[ha..], b[hb..]), pos,               field(a, pos), field(b, pos),
-        });
-    }
-};
-
 const CompletionExpectation = enum {
     complete,
     bounded_lifecycle,
@@ -3686,11 +3573,7 @@ fn runExactMode(
         cooperative_choices.source()
     else
         fair_choices.source();
-    const packet_id = if (std.c.getenv("ANTFLY_VOPR_COMPARE_PACKET")) |raw| std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 0 else 0;
-    var original = PacketProbe{ .id = packet_id };
-    defer std.crypto.secureZero(u8, &original.prefix);
     var recorded = try vopr.runner.run(Scenario, history_alloc, choice_source, .{
-        .scenario_context = if (packet_id == 0) null else &original,
         .system = "antfly",
         .transition_budget = transition_budget,
         .resource_budget = if (production_mode) 256 else 96,
@@ -3812,10 +3695,7 @@ fn runExactMode(
     // Reproducibility is a prerequisite for interpreting either a passing or
     // failing property result. Replay before asserting the scenario oracle so
     // newly discovered failures cannot bypass the exact-replay gate.
-    var comparison = PacketProbe{ .id = packet_id };
-    defer std.crypto.secureZero(u8, &comparison.prefix);
-    var replayed = vopr.replay.exactWithContext(Scenario, history_alloc, &recorded, if (packet_id == 0) null else &comparison) catch |err| {
-        if (err == error.ReplaySelectedTransitionDiverged) original.compare(&comparison);
+    var replayed = vopr.replay.exact(Scenario, history_alloc, &recorded) catch |err| {
         std.debug.print("full cluster mode={s} exact replay failed: {s}\n", .{
             Scenario.mode_names[mode_ordinal],
             @errorName(err),

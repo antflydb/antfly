@@ -8043,8 +8043,8 @@ pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kern
             return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
         return .ok;
     }
-    var rows = ordered.decodeRows(handle.alloc, payload, if (entry.request_json.len == 0) null else entry.request_json.slice()) catch |err| return storageOwnerStatusFromError(err);
-    defer if (rows) |*r| r.deinit(handle.alloc);
+    const rows = ordered.decodeRows(handle.alloc, payload, if (entry.request_json.len == 0) null else entry.request_json.slice()) catch |err| return storageOwnerStatusFromError(err);
+    defer ordered.freeRows(handle.alloc, rows);
     const committed = ordered.applyMutationWithAdmission(&handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, if (rows) |r| r.req else null, true, entry._reserved0 != 0) catch |err| {
         return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
     };
@@ -13049,8 +13049,22 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
         .timeline_merge_documents => |page| {
             if (page.group == 0 or page.group != handle.storage_owner_group_id)
                 return storageOwnerStatusFromError(error.IdentityNamespaceMismatch);
-            const rows = handle.db.timelineMergeDocumentsPage(alloc, page.group, page.range, page.after_key) catch |err| return storageOwnerStatusFromError(err);
+            // Null is a deterministic refusal. Keep it distinct from an empty
+            // (complete) page and from transient storage failures across the ABI.
+            const rows = handle.db.timelineMergeDocumentsPage(alloc, page.group, page.range, page.after_key) catch |err| switch (err) {
+                error.UnsupportedTimelineEffect, error.InvalidMergePage, error.InvalidTimestamp, error.InvalidInternalUserKey => null,
+                else => return storageOwnerStatusFromError(err),
+            };
             antfly.capi_dependencies.storage_db_relational_integrity_json.writeCompact(rows, &stream) catch |err| return storageOwnerStatusFromError(err);
+        },
+        .timeline_merge_digest => |query| {
+            if (query.group == 0 or query.group != handle.storage_owner_group_id)
+                return storageOwnerStatusFromError(error.IdentityNamespaceMismatch);
+            const result = handle.db.timelineMergeDigest(alloc, query.group, query.range, query.version_floor, query.deadline_ns) catch |err| switch (err) {
+                error.UnsupportedTimelineEffect, error.InvalidMergePage, error.InvalidTimestamp, error.InvalidInternalUserKey => null,
+                else => return storageOwnerStatusFromError(err),
+            };
+            antfly.capi_dependencies.storage_db_relational_integrity_json.write(result, &stream) catch |err| return storageOwnerStatusFromError(err);
         },
         .timeline_merge_progress => |group| {
             if (group == 0 or group != handle.storage_owner_group_id)
@@ -13183,6 +13197,12 @@ test "storage owner merge transition reads preserve logical bytes and reject ano
     defer a.free(key);
     const raw = "{\"n\":1.00e-3}";
     try handle.db.core.store.put(key, raw);
+    const ttl_key = try local.storage_internal_keys.ttlKeyAlloc(a, "a\x00\xff");
+    defer a.free(ttl_key);
+    const timestamp = try local.storage_ttl.encodeTimestampAlloc(a, 87, -234);
+    defer a.free(timestamp);
+    try handle.db.core.store.put(ttl_key, timestamp);
+    try handle.db.core.store.put(local.storage_ttl.document_version_watermark_key, std.mem.asBytes(&std.mem.nativeToLittle(u64, 999)));
     _ = try handle.db.applyOrderedTimelineBaseline(.{
         .owner = .{ .lineage = @splat(1), .incarnation = handle.db.statementBinding().domain().? },
         .term = 1,
@@ -13206,11 +13226,15 @@ test "storage owner merge transition reads preserve logical bytes and reject ano
             .request_json = .fromSlice(input),
         }, &result));
         defer storageOwnerBufferDestroy(&result);
-        var rows = try std.json.parseFromSlice([]const local.storage_db_merge_contract.TimelineDocument, a, result.slice(), .{});
-        defer rows.deinit();
-        try std.testing.expectEqual(@as(usize, 1), rows.value.len);
-        try std.testing.expectEqualSlices(u8, "a\x00\xff", rows.value[0].key);
-        try std.testing.expectEqualStrings(raw, rows.value[0].value);
+        var decoded = try std.json.parseFromSlice(local.storage_db_merge_contract.TimelinePage, a, result.slice(), .{});
+        defer decoded.deinit();
+        try std.testing.expectEqual(@as(u64, 999), decoded.value.version_floor);
+        try std.testing.expectEqual(@as(usize, 1), decoded.value.rows.len);
+        const row = decoded.value.rows[0];
+        try std.testing.expectEqualSlices(u8, "a\x00\xff", row.key);
+        try std.testing.expectEqualStrings(raw, row.value);
+        try std.testing.expectEqual(@as(u64, 87), row.timestamp.?.version);
+        try std.testing.expectEqual(@as(i128, -234), row.timestamp.?.sourceNs());
     }
     {
         const progress = try encode(a, @as(Request, .{ .timeline_merge_progress = handle.storage_owner_group_id }));

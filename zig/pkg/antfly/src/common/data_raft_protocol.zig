@@ -103,13 +103,10 @@ pub fn changesStatementRoute(bytes: []const u8) bool {
     return isStatementInstall(bytes) or @import("std").mem.startsWith(u8, bytes, "{\"statement_v1\":\"successor\",");
 }
 
-// The same discriminator fences drain, install, successor and the
-// persisted owner record. A restarted voter must understand typed controls.
-pub const statement_install_format: u16 = 6;
-// Raft data peers prove support for the complete native statement
-// contract, including typed owner controls and mounted split successors.
-// Ordinary payload codecs still have independent version requirements.
-pub const statement_v1_profile: u16 = 20;
+// One exact discriminator for ordered installation, handoff and mounted
+// work. Both engines advertise this independently of generic batch support.
+// Reserve 127..133 permanently for partial pre-release implementations.
+pub const statement_version: u16 = 134;
 /// Every replica must decode recovery-bearing document units before
 /// installing the corresponding ordered catalog.
 pub const batch_ocr_recovery_protocol_version: u16 = 83;
@@ -220,16 +217,10 @@ pub const raft_portable_native_snapshot_protocol_version: u16 = 125;
 // Probe-only generation capability. Keep these assignments independent
 // of ordinary batch and protected snapshot negotiation.
 pub const quepaxa_generation_successor_decoder_version: u16 = 126;
-// One durable barrier covers mounted preparation, work transfer and
-// split successors. Reserve 127..132 permanently. Accepting a partial
-// profile would allow a voter to drain before it could replay a seal.
-// Mounted admission also verifies ordered membership and the work prefix.
-pub const mounted_timeline_profile: u16 = 21;
-pub const mounted_statement_floor: u16 = 133;
-pub const maximum_decodable_batch_protocol_version: u16 = mounted_statement_floor;
+pub const maximum_decodable_batch_protocol_version: u16 = statement_version;
 
 pub fn isMountedStatementFloor(version: u16) bool {
-    return version == mounted_statement_floor;
+    return version == statement_version;
 }
 
 pub fn validBatchBarrier(version: u16) bool {
@@ -246,10 +237,10 @@ pub fn supportsRaftPortableSnapshotFloor(version: u16) bool {
 
 // Only the named statement probe can advertise these higher floors.
 // A protected checkpoint or generation probe never grants that authority.
-pub fn mountedStatementDecoder(decoder: u16, profile: u16, format: u16) u16 {
-    if (profile != mounted_timeline_profile or format != statement_install_format) return 0;
+pub fn mountedStatementDecoder(decoder: u16, version: u16) u16 {
+    if (version != statement_version) return 0;
     return switch (decoder) {
-        batch_protocol_version, quepaxa_generation_successor_decoder_version, mounted_statement_floor => mounted_statement_floor,
+        batch_protocol_version, quepaxa_generation_successor_decoder_version, statement_version => statement_version,
         else => 0,
     };
 }
@@ -466,22 +457,21 @@ test "upstream split finalization and draft artifact gates use distinct protocol
     try testing.expect(batch_context_artifact_output_binding_protocol_version > batch_retained_literal_protocol_version);
     try testing.expectEqual(batch_restore_query_lineage_protocol_version, batch_protocol_version);
     try testing.expect(raft_portable_native_snapshot_protocol_version < quepaxa_generation_successor_decoder_version);
-    try testing.expect(quepaxa_generation_successor_decoder_version < mounted_statement_floor);
+    try testing.expect(quepaxa_generation_successor_decoder_version < statement_version);
     try testing.expect(!validBatchBarrier(0));
     try testing.expect(validBatchBarrier(raft_portable_native_snapshot_protocol_version));
     try testing.expect(!validBatchBarrier(quepaxa_generation_successor_decoder_version));
     try testing.expect(!validBatchBarrier(maximum_decodable_batch_protocol_version + 1));
-    try testing.expect(validBatchBarrier(mounted_statement_floor));
-    try testing.expect(!supportsPortableSnapshotFloor(mounted_statement_floor));
-    for ([_]u16{ 127, 128, 129, 130, 131, 132 }) |obsolete| {
+    try testing.expect(validBatchBarrier(statement_version));
+    try testing.expect(!supportsPortableSnapshotFloor(statement_version));
+    for ([_]u16{ 127, 128, 129, 130, 131, 132, 133 }) |obsolete| {
         try testing.expect(!validBatchBarrier(obsolete));
-        try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(obsolete, mounted_timeline_profile, statement_install_format));
+        try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(obsolete, statement_version));
     }
-    try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(batch_protocol_version, 19, statement_install_format));
-    try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(batch_protocol_version, mounted_timeline_profile, 5));
-    try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(batch_protocol_version, statement_v1_profile, statement_install_format));
-    try testing.expectEqual(mounted_statement_floor, mountedStatementDecoder(batch_protocol_version, mounted_timeline_profile, statement_install_format));
-    try testing.expectEqual(mounted_statement_floor, mountedStatementDecoder(mounted_statement_floor, mounted_timeline_profile, statement_install_format));
+    try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(batch_protocol_version, statement_version - 1));
+    try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(batch_protocol_version, statement_version + 1));
+    try testing.expectEqual(statement_version, mountedStatementDecoder(batch_protocol_version, statement_version));
+    try testing.expectEqual(statement_version, mountedStatementDecoder(statement_version, statement_version));
 }
 /// Version 25 carries leader-planned LEANN records (`_leann_record`), which
 /// replicas persist and apply verbatim in log order. Older peers cannot

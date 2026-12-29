@@ -1468,6 +1468,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
 
             var dag_merge_copy: ?@import("../artifact_input_capture.zig").DagMergeCopy = null;
+            var timeline_cursor: ?[]u8 = null;
+            defer if (timeline_cursor) |value| S.ownerField(self, "alloc").*.free(value);
             var merge_page_value: ?[]u8 = null;
             defer if (merge_page_value) |value| S.ownerField(self, "alloc").*.free(value);
             var merge_source_catalog_value: ?[]u8 = null;
@@ -1482,7 +1484,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const core = S.ownerField(self, "core").*;
                 var read = try core.store.beginProbeTxn();
                 defer read.abort();
-                try @import("merge_contract.zig").TimelineCopy.requirePage(S.ownerField(self, "alloc").*, &read, core.byteRange(), core.identity_namespace, incoming_req);
+                timeline_cursor = try @import("merge_contract.zig").TimelineCopy.advancePageAlloc(S.ownerField(self, "alloc").*, &read, core.byteRange(), core.identity_namespace, incoming_req);
             } else if (req.merge_replication) |replication| if (req.merge_checkpoint == null) {
                 const raw = try merge_state_mod.loadRawAlloc(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store);
                 defer if (raw) |value| S.ownerField(self, "alloc").*.free(value);
@@ -1860,7 +1862,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Untagged historical commands retain their original semantics.
             const document_revisions = effective_req.document_version_scheme != .legacy;
             if (reserved_document_versions.count() != 0 and (!document_revisions or relationalColumns(self) != null or opts.restore_timestamps != null or opts.restore_document_version_floor != 0)) return error.InvalidTxnRecord;
-            const document_version = if (reserved_document_versions.count() == 0 and document_revisions and relationalColumns(self) == null)
+            // Hidden merge pages restore the signed donor versions. The live
+            // receiver allocator advances only when the successor is installed.
+            const document_version = if (!timeline_merge and reserved_document_versions.count() == 0 and document_revisions and relationalColumns(self) == null)
                 try @import("../ttl.zig").nextDocumentVersionTxn(try batchProbe(&batch_probe, self), S.ownerField(self, "alloc").*, batch_timestamp_ns, effective_req.writes, effective_req.deletes)
             else
                 null;
@@ -2011,7 +2015,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // state on only the upgraded replicas of a rolling deployment.
             // Copy senders carry an explicit protected floor; local/current
             // admissions already require the document revision protocol.
-            if (document_revisions or incoming_floor != 0) if (opts.restore_timestamps) |timestamps| {
+            if (!timeline_merge and (document_revisions or incoming_floor != 0)) if (opts.restore_timestamps) |timestamps| {
                 var versions = timestamps.valueIterator();
                 while (versions.next()) |version| incoming_floor = @max(incoming_floor, version.*);
             };
@@ -3851,6 +3855,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer if (merge_range_value) |value| S.ownerField(self, "alloc").*.free(value);
             var merge_state_value = std.ArrayListUnmanaged(u8).empty;
             defer merge_state_value.deinit(S.ownerField(self, "alloc").*);
+            // Row effects, continuation and ordered receipt must survive or
+            // roll back as one primary batch, including a lost acknowledgment.
+            if (timeline_cursor) |value| try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{
+                .key = @import("merge_contract.zig").TimelineCopy.key,
+                .value = value,
+            });
             if (merge_page_value) |value| try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = @import("merge_page_contract.zig").key, .value = value });
             var ordered_artifact_value: ?[]u8 = null;
             defer if (ordered_artifact_value) |value| S.ownerField(self, "alloc").*.free(value);

@@ -7961,7 +7961,7 @@ fn lockProjectionForBudget(mutex: *std.Io.Mutex, budget: @import("../api/table_c
     }
 }
 
-fn selectedOwnersAllowIdentityRead(service: anytype, request: metadata_api.OwnerReadinessRequest, budget: @import("../api/table_catalog.zig").RoutingBudget) !bool {
+pub fn selectedOwnersAllowIdentityRead(service: anytype, request: metadata_api.OwnerReadinessRequest, budget: @import("../api/table_catalog.zig").RoutingBudget) !bool {
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     const checks = try store.ownerReadinessTransitions(service.alloc, service.metadata_group_id, request, budget);
     defer service.alloc.free(checks);
@@ -11929,11 +11929,23 @@ pub const MetadataHttpService = struct {
     // deadline or carry an unused retry allowance to the next range.
     const SplitDeliveryBudget = struct {
         started: ?u64 = null,
+        limit: u64 = attempt_ns,
+
         const attempt_ns = 2 * std.time.ns_per_s;
+        const verification_ns = 30 * std.time.ns_per_s;
+
+        // Freezing the donor or confirming the staged receiver streams a
+        // complete range. Keep these background scans out of the RPC budget
+        // for small certificates, split delivery and unrelated voters.
+        fn init(request: *api_operation.RequestContext, verifies_image: bool) @This() {
+            if (!verifies_image) return .{};
+            request.deadline_ns = request.deadline_ns.? +| (verification_ns - attempt_ns);
+            return .{ .limit = verification_ns };
+        }
 
         fn next(self: *@This(), request: *api_operation.RequestContext, now: u64) void {
             if (self.started) |previous| {
-                request.deadline_ns = request.deadline_ns.? +| @min(now -| previous, attempt_ns);
+                request.deadline_ns = request.deadline_ns.? +| @min(now -| previous, self.limit);
             }
             self.started = now;
         }
@@ -12042,7 +12054,8 @@ pub const MetadataHttpService = struct {
         for (0..ranges.len) |offset| {
             const ordinal = (first + offset) % ranges.len;
             const route = ranges[ordinal];
-            var delivery: SplitDeliveryBudget = .{};
+            const verifies_image = merging and !retire and (route.group == row.donor_group_id or route.group == row.receiver_group_id);
+            var delivery = SplitDeliveryBudget.init(&request, verifies_image);
             var failure: anyerror = error.InvalidTimelineOwner;
             for (placements) |member| {
                 if (!StatementActivationDriver.Selection.accepts(.{ .selected = route }, member, route.group)) continue;
@@ -12055,7 +12068,7 @@ pub const MetadataHttpService = struct {
                 delivery.next(&request, platform_time.monotonicNs());
                 try request.ensureActive();
                 if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
-                const until = @min(request.deadline_ns.?, platform_time.monotonicNs() +| SplitDeliveryBudget.attempt_ns);
+                const until = @min(request.deadline_ns.?, platform_time.monotonicNs() +| delivery.limit);
                 const reply = (if (parents != null and candidate.node_id == parents.?.node)
                     parents.?.deliver(parents.?.ptr, a, route.group, name, table, id, until, retire)
                 else
@@ -12066,7 +12079,7 @@ pub const MetadataHttpService = struct {
                 };
                 const actual = switch (reply) {
                     .retired => |receipt| receipt.placement,
-                    .advanced => |proof| proof.owner.placement,
+                    .advanced, .ineligible => |proof| proof.owner.placement,
                     .moved => |proof| proof.placement,
                     .frozen => route.placement,
                 };
@@ -12085,10 +12098,15 @@ pub const MetadataHttpService = struct {
                     try reply.retired.ack.verifyPlacement(try Split.Retirement.mountedChallenge(digest, route, mounted), mounted, key);
                     mounts[ordinal] = mounted;
                     replies[ordinal] = reply.retired.ack;
+                } else if (reply == .ineligible) {
+                    // The owner found a permanent copy incompatibility. Only
+                    // a signer from this merge can unwind its staged prefix.
+                    if (!merging or (route.group != descriptor.frozen.split.source and route.group != descriptor.frozen.split.destination.group))
+                        return error.InvalidTimelineOwner;
+                    try reply.ineligible.verifyIneligible(id, table, route, key);
+                    return beginParentRollback(self, term, descriptor, row, request);
                 } else if (reply == .moved or reply == .advanced) {
-                    // Only an authenticated current voter can cancel SSF1.
-                    // A changed signer or a later source cursor invalidates
-                    // this cut. A missing reply leaves the round retryable.
+                    // A missing reply leaves the round retryable.
                     if (reply == .advanced) {
                         if (merging or route.group != descriptor.frozen.split.source) return error.InvalidTimelineOwner;
                         try reply.advanced.verifyAdvance(id, table, route, descriptor.frozen.sequence, key);
@@ -12181,7 +12199,7 @@ pub const MetadataHttpService = struct {
             // The frozen signer may have lost leadership. Route to current
             // voting owners. The publication CAS verifies every signature
             // and enrollment again under one metadata transaction.
-            var delivery: SplitDeliveryBudget = .{};
+            var delivery = SplitDeliveryBudget.init(&request, plan.kind == .merge and range.group == plan.destination);
             var failure: anyerror = error.InvalidTimelineOwner;
             for (placements) |member| {
                 if (!StatementActivationDriver.Selection.accepts(.{ .selected = range }, member, range.group)) continue;
@@ -12192,7 +12210,7 @@ pub const MetadataHttpService = struct {
                 try request.ensureActive();
                 if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
                 var attempt = request;
-                attempt.deadline_ns = @min(request.deadline_ns.?, platform_time.monotonicNs() +| SplitDeliveryBudget.attempt_ns);
+                attempt.deadline_ns = @min(request.deadline_ns.?, platform_time.monotonicNs() +| delivery.limit);
                 const local = if (installer) |host| host.deliver(host.ptr, candidate.node_id, term, current.name, table, range.group, id, attempt) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     failure = err;
@@ -23912,6 +23930,13 @@ test "statement recovery preserves later split ranges after slow nonleaders" {
         try std.testing.expect(now < request.deadline_ns.?);
     }
     try std.testing.expectEqual(69 * std.time.ns_per_s, request.deadline_ns.?);
+    const Budget = MetadataHttpService.SplitDeliveryBudget;
+    var verify = Budget.init(&request, true);
+    verify.next(&request, now);
+    now += 9 * std.time.ns_per_s;
+    verify.next(&request, now);
+    try std.testing.expectEqual((69 + 28 + 9) * std.time.ns_per_s, request.deadline_ns.?);
+    try std.testing.expectEqual(Budget.attempt_ns, Budget.init(&request, false).limit);
 }
 
 test "statement recovery starts only on a marked eligible CREATE" {
@@ -24306,6 +24331,9 @@ fn checkMetadataPublication(comptime check_timeline: bool) !void {
         const selected = try splitPlanCommand(&svc, step.record, 0, request);
         try std.testing.expect(selected == .advance_statement_split);
         try std.testing.expectEqualDeep(step, selected.advance_statement_split);
+        const split_store = @import("storage/apply_store.zig");
+        _ = try split_store.statementSplitStepCheck(a, step);
+        try std.testing.expectError(error.InvalidSplitAdmission, split_store.validateTransitionCommandDataGroupIds(selected));
         try std.testing.expectError(error.InvalidTableTransitionFence, DecoderProbe.inspect(a, &.{selected}));
         var rollback = selected;
         rollback.advance_statement_split.previous = .cutover_pending;
@@ -28219,14 +28247,15 @@ test "metadata http service linearizable reads leave elections to the cadence dr
     try std.testing.expectEqual(before_read, svc.raft.host.http_host.host.runtime_host.virtualTimeMs());
     try svc.ensureCatalogWorkflowLease();
     try std.testing.expectEqual(before_read, svc.raft.host.http_host.host.runtime_host.virtualTimeMs());
-    try svc.upsertTable(.{ .table_id = 99, .requires_statement_timeline = true, .name = "cadence_contract" });
-    try svc.runRaftProgressOnly();
     // The topology decoder gate requires the cluster incarnation normally
     // established by the lifecycle driver. Initialize it through progress-only
     // work here so the test keeps ownership of election cadence explicit.
     _ = try svc.ensureMetadataIncarnation();
     try svc.runRaftProgressOnly();
     try std.testing.expect(try svc.metadataIncarnation() != null);
+    try svc.upsertTable(.{ .table_id = 99, .requires_statement_timeline = true, .name = "cadence_contract" });
+    try svc.runRaftProgressOnly();
+    try std.testing.expectEqual(before_read, svc.raft.host.http_host.host.runtime_host.virtualTimeMs());
 
     {
         // Keep the driver busy beyond a short local budget. The caller has

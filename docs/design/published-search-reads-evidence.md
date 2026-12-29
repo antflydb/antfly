@@ -7,6 +7,29 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Main runs 2127m15 through 2127m25
+
+All component builds used `python3 tools/run_bounded_zig_build.py -- build`
+from `zig` with `-Dstrip=true -j1`. The numbered runs on Stinkbug
+used statement trace and test fault instrumentation. Passing groups apply
+only to the named revision.
+
+* `1ab6c4b1cc` passed four rewrite checks and 37 cohort checks.
+  Five split and single-range cases passed across Raft and QuePaxa.
+  The ranked group still failed a projection guard.
+* `60394b56bd` exposed a generation change at revocation.
+  `3f234d9a0a` passed all 144 ranked tests, including revocation. An
+  owner test still made an outdated queue assertion.
+* `1f9c9de412` passed 50 proof, 55 owner, 41 history and 513 recovery
+  checks. This includes the repaired native owner fixtures from 2127m12.
+* `6835de4b38` passed the frontier group (42 tests), QuePaxa delivery,
+  ranked and cohort groups and produced the server binary. The ordered
+  merge envelope hit the stack guard, the baseline replay diverged at
+  choice 12024 on a 626-byte packet, and the public cluster reported two
+  unexpected HTTP statuses and nine setup timeouts. A server binary and
+  correct certificates alone do not qualify the range transfer. Recheck
+  the complete transfer and crash paths with the linked DataServer.
+
 ## Main run 2127m12
 
 The stripped serial build at `9b6affe399` includes upstream

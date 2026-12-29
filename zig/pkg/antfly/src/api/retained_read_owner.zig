@@ -111,6 +111,10 @@ pub const Owner = struct {
         rows: []const Native.RankedRead.UnitEvidence,
     };
 
+    /// A scoped preparation borrows an exported fence and blocks execution
+    /// until bind. A published one owns its short-lived capture.
+    pub const RankedMode = enum { fenced, scoped, published };
+
     const Ranked = struct {
         alloc: std.mem.Allocator,
         budget: @import("antfly_local_sources").sql_memory_budget,
@@ -121,7 +125,8 @@ pub const Owner = struct {
         query: Query.OwnedQueryRequest,
         read: ?Native.RankedRead = null,
         executing: bool = false,
-        scope_pending: bool = false,
+        mode: RankedMode,
+        scope_pending: bool,
         connection: u128,
         graph_keys_started: bool = false,
         unit_offset: ?usize = null,
@@ -157,19 +162,6 @@ pub const Owner = struct {
         publication: ?[16]u8 = null,
         sequence_domain: ?[16]u8 = null,
         visibility_window: ?@import("antfly_local_sources").storage_statement_read_fence.timeline.Window = null,
-
-        // Old coordinators use strict JSON decoding. Even a null field
-        // would invalidate an otherwise usable legacy reader.
-        pub fn jsonStringify(self: @This(), writer: anytype) !void {
-            try writer.beginObject();
-            inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-                if (!std.mem.eql(u8, field, "visibility_window") or self.visibility_window != null) {
-                    try writer.objectField(field);
-                    try writer.write(@field(self, field));
-                }
-            }
-            try writer.endObject();
-        }
     };
 
     fn ResourceType(comptime kind: registry_mod.Kind) type {
@@ -246,14 +238,11 @@ pub const Owner = struct {
 
     /// Parse before freezing any owner. Neither the HTTP body nor the
     /// short capture's controls are borrowed by the delayed query.
-    pub fn prepareRanked(self: Owner, scope: registry_mod.Scope, connection: u128, table: []const u8, body: []const u8, deadline_ns: u64) !registry_mod.Token {
-        return self.prepareRankedFor(scope, connection, table, body, deadline_ns, false);
-    }
-
-    pub fn prepareRankedFor(self: Owner, scope: registry_mod.Scope, connection: u128, table: []const u8, body: []const u8, deadline_ns: u64, reserve_scope: bool) !registry_mod.Token {
+    pub fn prepareRanked(self: Owner, scope: registry_mod.Scope, connection: u128, table: []const u8, body: []const u8, deadline_ns: u64, mode: RankedMode) !registry_mod.Token {
+        if (mode == .published) _ = try self.publishedPinRoute();
         if (table.len == 0 or body.len == 0 or body.len > 4 << 20) return error.InvalidRetainedReadQuery;
         const alloc = self.registry.alloc;
-        var admission = try Admission(.ranked).begin(self, scope, connection, deadline_ns, .{ .alloc = alloc, .budget = .{ .backing = alloc, .limit = 16 << 20 }, .table = undefined, .body = undefined, .query = undefined, .scope_pending = reserve_scope, .connection = connection });
+        var admission = try Admission(.ranked).begin(self, scope, connection, deadline_ns, .{ .alloc = alloc, .budget = .{ .backing = alloc, .limit = 16 << 20 }, .table = undefined, .body = undefined, .query = undefined, .mode = mode, .scope_pending = mode == .scoped, .connection = connection });
         defer admission.deinit();
         const value = admission.value;
         const a = value.budget.allocator();
@@ -267,16 +256,16 @@ pub const Owner = struct {
         return admission.publish();
     }
 
-    pub fn pinRanked(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, capture_token: registry_mod.Token) !RankedRevision {
+    pub fn pinRanked(self: Owner, scope: registry_mod.Scope, token: registry_mod.Token, capture_token: registry_mod.Token, mode: RankedMode) !RankedRevision {
         var lease = try self.borrowIssued(token, scope, .ranked);
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
-        if (value.read != null) return error.RetainedReadSequenceMismatch;
+        if (value.read != null or value.mode != mode or mode == .published) return error.RetainedReadSequenceMismatch;
         return self.pinWithCapture(scope, &lease, value, capture_token, null);
     }
 
-    // Advertise only the operation this owner can admit. Recheck the
-    // current route on pin because the preparation can outlive a handoff.
+    // Check at prepare and again at pin. A handoff may change the route
+    // while the caller is admitting the other groups.
     pub fn publishedPinRoute(self: Owner) !metadata.CatalogRouteFence {
         if (!self.source.remote_statement_fences_safe) return error.SqlStatementSnapshotRequired;
         const route = self.source.route_fence orelse return error.CatalogRouteFenceRequired;
@@ -292,7 +281,7 @@ pub const Owner = struct {
         defer lease.deinit();
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         if (value.connection != connection) return error.RetainedReadScopeChanged;
-        if (value.read != null or value.scope_pending) return error.RetainedReadSequenceMismatch;
+        if (value.read != null or value.mode != .published) return error.RetainedReadSequenceMismatch;
         const short = try self.captureMode(scope, connection, route, value.table, deadline, .published) orelse return error.Backpressured;
         return self.pinWithCapture(scope, &lease, value, short, deadline);
     }
@@ -1023,7 +1012,7 @@ fn consumerTests() type {
             ;
             var fixture = Fixture{};
             const owner = Owner{ .registry = &registry, .source = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined } } };
-            const token = try owner.prepareRanked(scope, 17, "rows", body, time.monotonicNs() + 5 * std.time.ns_per_s);
+            const token = try owner.prepareRanked(scope, 17, "rows", body, time.monotonicNs() + 5 * std.time.ns_per_s, .fenced);
             defer registry.close(token, scope) catch unreachable;
             {
                 var lease = try registry.borrow(token, scope, .ranked, time.monotonicNs());
@@ -1236,7 +1225,8 @@ fn consumerTests() type {
             const deadline = time.monotonicNs() + 5 * std.time.ns_per_s;
             const a = std.testing.allocator;
             var body = "{\"full_text_search\":{\"match\":\"needle\",\"field\":\"body\"}}".*;
-            const ranked = try owner.prepareRanked(scope, 2, "rows", &body, deadline);
+            const ranked = try owner.prepareRanked(scope, 2, "rows", &body, deadline, .fenced);
+            try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.pinRanked(scope, ranked, ranked, .scoped));
             @memset(&body, 0);
             try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.rankedStats(scope, ranked, a, 0));
             const capture = (try owner.capture(scope, 1, route, "rows", deadline)).?;
@@ -1246,7 +1236,7 @@ fn consumerTests() type {
                 const limit = state.budget.limit;
                 state.budget.limit = state.budget.live;
                 borrowed.deinit();
-                try std.testing.expectError(error.RetainedReadAdmissionExceeded, owner.pinRanked(scope, ranked, capture));
+                try std.testing.expectError(error.RetainedReadAdmissionExceeded, owner.pinRanked(scope, ranked, capture, .fenced));
                 var retry = try registry.borrow(ranked, scope, .ranked, time.monotonicNs());
                 defer retry.deinit();
                 const ready: *Owner.Ranked = @ptrCast(@alignCast(retry.resource.ptr));
@@ -1255,7 +1245,7 @@ fn consumerTests() type {
             }
             const resolved = Owner.RankedScope{ .filter_query_json = "positive", .exclusion_query_json = "negative", .doc_filter_bindings = &.{.{ .name = "binding", .filter_query_json = "{}" }}, .list_filters = &.{.{ .list = "list", .filter_query_json = "{}" }} };
             const before_external = fixture.fence_validations;
-            const revision = try owner.pinRanked(scope, ranked, capture);
+            const revision = try owner.pinRanked(scope, ranked, capture, .fenced);
             try std.testing.expectEqual(before_external + 2, fixture.fence_validations);
             try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.bindRankedScope(scope, ranked, resolved));
             try std.testing.expectEqual(6, revision.read_revision);
@@ -1276,7 +1266,7 @@ fn consumerTests() type {
                 const current: *Owner.Ranked = @ptrCast(@alignCast(again.resource.ptr));
                 current.read = saved;
             }
-            try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.pinRanked(scope, ranked, capture));
+            try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.pinRanked(scope, ranked, capture, .fenced));
             try owner.validateCapture(scope, capture);
             const snapshot = try owner.captureSnapshot(scope, capture, 1, deadline);
             const cursor = try owner.open(scope, capture, 1, "", "", .{ .relational_query = .{ .fields = &.{} } }, deadline);
@@ -1331,6 +1321,7 @@ fn consumerTests() type {
                 local: Owner,
                 bound: registry_mod.Scope,
                 last_statement: u128 = 0,
+                stale_prepare_reply: bool = false,
                 stale_fence_reply: bool = false,
                 fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(raw));
@@ -1343,8 +1334,15 @@ fn consumerTests() type {
                     }
                     var bytes = try rpc.execute(alloc, self.local, self.bound, "rows", packet.value);
                     errdefer alloc.free(bytes);
+                    if (self.stale_prepare_reply and packet.value.operation == .ranked_prepare) {
+                        const reply = try std.json.parseFromSlice(rpc.Response, alloc, bytes, .{});
+                        defer reply.deinit();
+                        const stale = try rpc.encode(alloc, .{ .token = reply.value.token, .sequence = 7 });
+                        alloc.free(bytes);
+                        bytes = stale;
+                    }
                     if (self.stale_fence_reply and packet.value.operation == .ranked_fence) {
-                        const stale = try std.json.Stringify.valueAlloc(alloc, rpc.Response{ .busy = true, .sequence = rpc.ranked_published_capability }, .{});
+                        const stale = try std.json.Stringify.valueAlloc(alloc, rpc.Response{ .busy = true, .sequence = 32 }, .{});
                         alloc.free(bytes);
                         bytes = stale;
                     }
@@ -1363,7 +1361,18 @@ fn consumerTests() type {
             const Client = @import("retained_read_client.zig").Client;
             const payload = "{\"full_text_search\":{\"match\":\"needle\",\"field\":\"body\"}}";
             {
-                var remote = try Client.Ranked.prepare(a, transport, "http://peer", "rows", route, 5, payload, time.monotonicNs() + 5 * std.time.ns_per_s, null, null);
+                // A former mask is not an acknowledgement. Even if the
+                // owner issued a token, reject it and retire the connection.
+                peer.stale_prepare_reply = true;
+                const rejected = registry.sequence + 1;
+                try std.testing.expectError(error.InvalidRetainedReadResponse, Client.Ranked.prepare(a, transport, "http://peer", "rows", route, 5, payload, deadline, null, null, .fenced, 0));
+                try std.testing.expectEqual(rejected, registry.sequence);
+                for (registry.slots) |slot| if (slot.entry) |live|
+                    try std.testing.expect(live.token.sequence != rejected);
+                peer.stale_prepare_reply = false;
+            }
+            {
+                var remote = try Client.Ranked.prepare(a, transport, "http://peer", "rows", route, 5, payload, time.monotonicNs() + 5 * std.time.ns_per_s, null, null, .fenced, 0);
                 defer remote.deinit();
                 {
                     const fence = (try Client.capture(a, transport, "http://peer", "rows", route, 5, null)).?;
@@ -1386,9 +1395,11 @@ fn consumerTests() type {
                 peer.bound.authorization_revision -= 1;
             }
             {
-                var remote = try Client.Ranked.prepareForScope(a, transport, "http://peer", "rows", route, 5, payload, time.monotonicNs() + 5 * std.time.ns_per_s, null, null);
+                var remote = try Client.Ranked.prepare(a, transport, "http://peer", "rows", route, 5, payload, time.monotonicNs() + 5 * std.time.ns_per_s, null, null, .scoped, 0);
                 defer remote.deinit();
                 const token = remote.client.token;
+                try std.testing.expectError(error.RetainedReadSequenceMismatch, remote.pinPublished());
+                try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.pinRanked(scope, token, token, .fenced));
                 try std.testing.expectError(error.RetainedReadSequenceMismatch, owner.bindRankedScope(scope, token, resolved));
                 {
                     const fence = (try Client.capture(a, transport, "http://peer", "rows", route, 5, null)).?;
@@ -1449,7 +1460,7 @@ fn consumerTests() type {
                 // The old exported publication and unknown controls must
                 // fail before reserving an apply fence on a capable owner.
                 const before_invalid = registry.sequence;
-                for ([_]u64{ Peer.rpc.ranked_published_capability, Peer.rpc.ranked_window_capability, std.math.maxInt(u64) }) |control| {
+                for ([_]u64{ 32, 4, std.math.maxInt(u64) }) |control| {
                     try std.testing.expectError(error.InvalidRetainedReadQuery, Peer.rpc.execute(a, peer.local, scope, "rows", .{
                         .operation = .ranked_fence,
                         .connection = 9,
@@ -1466,10 +1477,19 @@ fn consumerTests() type {
                 try std.testing.expectEqual(before_stale + 1, fixture.captures_closed);
                 peer.stale_fence_reply = false;
                 const statement_id = std.math.maxInt(u128);
-                var negotiated = try Client.Ranked.prepareTraced(a, transport, "http://peer", "rows", active_route, 5, payload, deadline, null, null, false, statement_id);
+                var negotiated = try Client.Ranked.prepare(a, transport, "http://peer", "rows", active_route, 5, payload, deadline, null, null, .published, statement_id);
                 defer negotiated.deinit();
                 try std.testing.expectEqual(statement_id, peer.last_statement);
-                try std.testing.expect(negotiated.local_pin_supported);
+                try std.testing.expect(negotiated.mode == .published);
+                // Neither direction can exchange the prepared mode, even
+                // against a route that currently permits both operations.
+                const token = negotiated.client.token;
+                try std.testing.expectError(error.RetainedReadSequenceMismatch, peer.local.pinRanked(scope, token, token, .fenced));
+                {
+                    const other = try peer.local.prepareRanked(scope, 9, "rows", payload, deadline, .fenced);
+                    defer registry.close(other, scope) catch unreachable;
+                    try std.testing.expectError(error.RetainedReadSequenceMismatch, peer.local.pinPublished(scope, other, 9, deadline));
+                }
                 const released = fixture.captures_closed;
                 const before_published = fixture.fence_validations;
                 try std.testing.expectError(error.RetainedReadScopeChanged, peer.local.pinPublished(scope, negotiated.client.token, negotiated.client.connection ^ 1, deadline));
@@ -1482,7 +1502,7 @@ fn consumerTests() type {
                     fixture.displace_published = true;
                     try std.testing.expectError(error.PublishedOwnerDisplaced, rpc.execute(a, peer.local, scope, "rows", .{
                         .operation = .ranked_pin,
-                        .sequence = rpc.ranked_window_capability | rpc.ranked_local_pin_capability,
+                        .ranked_v1 = .published,
                         .token = negotiated.client.token,
                         .connection = negotiated.client.connection,
                         .schema_version = scope.schema_version,
@@ -1544,7 +1564,7 @@ fn consumerTests() type {
             // Disconnect after the native callback's last cancellation
             // check. The ranked lease must still reject publication and
             // reclaim both the short fence and its unpublished reader.
-            const pending = try peer.local.prepareRanked(scope, 2, "rows", payload, deadline);
+            const pending = try peer.local.prepareRanked(scope, 2, "rows", payload, deadline, .published);
             const before_disconnect = fixture.captures_closed;
             fixture.revoke = .{ .registry = &registry, .scope = scope };
             try std.testing.expectError(error.RetainedReadExpired, peer.local.pinPublished(scope, pending, 2, deadline));
@@ -1555,7 +1575,7 @@ fn consumerTests() type {
 
             // The same prepared token must remain unpinned after each
             // rejection. Expire just the short lease during native pinning.
-            const probe_token = try peer.local.prepareRanked(scope, 3, "rows", payload, deadline);
+            const probe_token = try peer.local.prepareRanked(scope, 3, "rows", payload, deadline, .published);
             defer registry.close(probe_token, scope) catch unreachable;
             const before_fences = fixture.fence_validations;
             const before_captures = fixture.captures_closed;

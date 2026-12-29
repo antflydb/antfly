@@ -3734,7 +3734,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const statement_worker_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],
-        .filters = &.{ "statement recovery", "metadata split admission", "metadata http service linearizable reads leave elections", "metadata read batches close before submission", "linearizable metadata read tracker", "metadata service cancels read barriers", "transition service invalidates completed observations", "metadata table topology protocol requires", "statement split reply binds the receiver", "restore staging authority HTTP rejects unscoped requests" },
+        .filters = &.{ "statement recovery", "metadata split admission", "metadata merge admission", "metadata reconciler nominates a statement merge", "metadata http service linearizable reads leave elections", "metadata read batches close before submission", "linearizable metadata read tracker", "metadata service cancels read barriers", "transition service invalidates completed observations", "metadata table topology protocol requires", "statement split reply binds the receiver", "restore staging authority HTTP rejects unscoped requests" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const statement_worker_run = addFilteredTestRunArtifact(b, statement_worker_tests);
@@ -6728,9 +6728,20 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("full-cluster-resource-pressure-vopr-test", "Replay public admission denial and recovery under node memory pressure")
         .dependOn(&b.addRunArtifact(resource_pressure_vopr_tests).step);
 
+    const production_cluster_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/production_cluster_test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = options.strip,
+    });
+    test_imports.configureConsumer(b, production_cluster_mod);
+    production_cluster_mod.addImport("quepaxa", options.quepaxa);
+    production_cluster_mod.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
+    production_cluster_mod.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
+
     const production_cluster_service_rate_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production service rates compose heal and exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6743,7 +6754,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_query_cache_service_rate_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production query embedding cache deadline owner restart and exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6756,7 +6767,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_serverless_fencing_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production generation progress conflict exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6769,7 +6780,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_authenticated_tenant_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production authenticated tenant isolation exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6782,7 +6793,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_disk_capacity_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production disk capacity pressure exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6795,7 +6806,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_managed_index_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production managed index publication bounded lifecycle exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6808,7 +6819,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_replication_backfill_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production replication backfill crosses public data raft and exact replays"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6821,7 +6832,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_replication_schema_change_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production replication schema change resumes through public data raft and exact replays"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6834,7 +6845,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_replication_owner_restart_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production replication target owner restarts resumes and exact replays"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6847,7 +6858,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_replication_source_crash_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production replication source session crashes resumes and exact replays"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6860,7 +6871,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_replication_cancellation_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production replication durable cancellation resumes and exact replays"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6873,7 +6884,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_replication_stale_owner_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production replication stale owner replays undurable batch and exact replays"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6886,7 +6897,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_replication_topology_change_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production replication metadata topology rotates cutover authority and exact replays"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6899,7 +6910,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_graph_hydration_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production public graph hydration exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6912,7 +6923,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_graph_cancellation_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production public graph cancellation exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6925,7 +6936,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_graph_cancellation_transport_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production public graph cancellation under transport fault exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6942,7 +6953,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const global_revocation = "full cluster production public global query inflight authorization revocation exact replay";
     const production_revocation_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{ graph_revocation, global_revocation },
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6955,7 +6966,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_graph_stale_snapshot_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production public graph stale snapshot retry exhaustion exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6968,7 +6979,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_global_query_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production public global query exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -6981,7 +6992,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_global_query_cancellation_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production public global query cancellation exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -7001,7 +7012,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_global_query_transport_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production public global query transport failure exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -7014,7 +7025,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_global_query_owner_restart_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production public global query owner restart exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -7031,8 +7042,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         b.path("pkg/antfly-embedded/src/test_runner.zig");
     const production_cluster_baseline_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = statement_vopr_runner, .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{
+            "ordered merge pages bind bounds",
             "metadata VOPR statement activation requires the exact stable voter roster",
             "metadata VOPR canceled statement read stops before entering Raft",
             "metadata-only cluster preserves external data placements without shadow replicas",
@@ -7044,7 +7056,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("production-cluster-baseline-vopr-test", "Exact-replay the production DataServer baseline").dependOn(&run_production_cluster_baseline_vopr_tests.step);
     const public_document_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = statement_vopr_runner, .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{
             "metadata VOPR http cluster serves public lifecycle from a non-host node after public create",
             "metadata VOPR http cluster forwards public split flow from a non-host node after public create",
@@ -7065,7 +7077,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const production_cluster_bounded_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production data plane VOPR bounded cutoff exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -7076,56 +7088,56 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     run_production_cluster_bounded_vopr_tests.step.dependOn(&run_production_cluster_baseline_vopr_tests.step);
     const production_cluster_deep_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production data plane VOPR active split exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_deep_vopr_tests = b.addRunArtifact(production_cluster_deep_vopr_tests);
     const production_cluster_graph_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production data plane graph exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_graph_vopr_tests = b.addRunArtifact(production_cluster_graph_vopr_tests);
     const production_cluster_graph_split_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production data plane graph active split exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_graph_split_vopr_tests = b.addRunArtifact(production_cluster_graph_split_vopr_tests);
     const production_cluster_graph_split_transport_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production data plane graph active split transport failure exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_graph_split_transport_vopr_tests = b.addRunArtifact(production_cluster_graph_split_transport_vopr_tests);
     const production_cluster_graph_split_owner_restart_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production data plane graph active split owner restart exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_graph_split_owner_restart_vopr_tests = b.addRunArtifact(production_cluster_graph_split_owner_restart_vopr_tests);
     const production_cluster_graph_split_partial_write_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production data plane graph active split partial write exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_graph_split_partial_write_vopr_tests = b.addRunArtifact(production_cluster_graph_split_partial_write_vopr_tests);
     const production_cluster_graph_split_resource_pressure_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production data plane graph active split resource pressure exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_graph_split_resource_pressure_vopr_tests = b.addRunArtifact(production_cluster_graph_split_resource_pressure_vopr_tests);
     const production_cluster_join_split_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{
             "full cluster production data plane distributed join active split exact replay",
             "production distributed join oracle accepts broadcast without a shuffle ledger",
@@ -7135,63 +7147,63 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_production_cluster_join_split_vopr_tests = b.addRunArtifact(production_cluster_join_split_vopr_tests);
     const production_cluster_durable_join_takeover_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production data plane durable shuffle join finalizer takeover exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_durable_join_takeover_vopr_tests = b.addRunArtifact(production_cluster_durable_join_takeover_vopr_tests);
     const production_cluster_durable_join_cancellation_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production durable shuffle join cancellation exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_durable_join_cancellation_vopr_tests = b.addRunArtifact(production_cluster_durable_join_cancellation_vopr_tests);
     const production_cluster_durable_join_worker_retry_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production durable shuffle partition worker failover exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_durable_join_worker_retry_vopr_tests = b.addRunArtifact(production_cluster_durable_join_worker_retry_vopr_tests);
     const production_cluster_durable_join_owner_restart_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production durable shuffle partition owner reconstruction exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_durable_join_owner_restart_vopr_tests = b.addRunArtifact(production_cluster_durable_join_owner_restart_vopr_tests);
     const production_cluster_durable_join_retry_exhaustion_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production durable shuffle overlapping fault retry exhaustion exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_durable_join_retry_exhaustion_vopr_tests = b.addRunArtifact(production_cluster_durable_join_retry_exhaustion_vopr_tests);
     const production_cluster_durable_join_cancellation_overlap_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production durable shuffle cancellation under overlapping faults exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_durable_join_cancellation_overlap_vopr_tests = b.addRunArtifact(production_cluster_durable_join_cancellation_overlap_vopr_tests);
     const production_cluster_durable_join_cancellation_owner_restart_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production durable shuffle cancellation with owner reconstruction exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_durable_join_cancellation_owner_restart_vopr_tests = b.addRunArtifact(production_cluster_durable_join_cancellation_owner_restart_vopr_tests);
     const production_cluster_graph_split_overlapping_faults_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production data plane graph active split overlapping link resource faults exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_graph_split_overlapping_faults_vopr_tests = b.addRunArtifact(production_cluster_graph_split_overlapping_faults_vopr_tests);
     const production_cluster_graph_split_socket_pressure_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .root_module = full_cluster_vopr_consumer_mod,
+        .root_module = production_cluster_mod,
         .filters = &.{"full cluster production data plane graph active split socket pressure exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
@@ -9117,6 +9129,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "time series pinned scalar coverage ",
             "time series pinned numeric ",
             "dense query bundle ",
+            "db ordered timeline merge ",
             "db algebraic relational replay materializes typed rows and preserves document replay across cold owners",
             "cold algebraic schema reconciliation shares unchanged catalog",
             "db query capture yields ",
@@ -11716,13 +11729,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .storage_test_step = lib_storage_test_step,
         // Runtime/restore and VOPR CLI/meta/registry slices each share a root.
         // Register both roots once to link their production ABI providers.
-        // The full-cluster/production-cluster VOPR family (vopr_runtime_regression_tests
-        // onward) shares one clone of antfly_test_mod, full_cluster_vopr_consumer_mod;
-        // registering any one of its compiles here links the storage-kernel,
-        // enrichment-compute, and inference provider archives onto that whole family.
+        // Co-located fixtures and the linked DataServer cluster each have
+        // a dedicated source profile. Register one executable per module.
         // The metadata storage rotation test opens a checkpoint through the
         // kernel ABI. Both lane A and its storage inventory need the providers.
-        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ unit_metadata_tests[0], unit_metadata_baseline_tests[8], lib_metadata_logic_tests.executable, catalog_remote_tests.executable, managed_raft_recovery_tests, quepaxa_mounted_tests.executable, mounted_batch_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
+        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ unit_metadata_tests[0], unit_metadata_baseline_tests[8], lib_metadata_logic_tests.executable, catalog_remote_tests.executable, managed_raft_recovery_tests, quepaxa_mounted_tests.executable, mounted_batch_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests, production_cluster_baseline_vopr_tests } }) catch @panic("OOM"),
     };
 }
 

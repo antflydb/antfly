@@ -59,7 +59,7 @@ from urllib.parse import quote, unquote, urlparse
 
 import pytest
 import requests
-from helpers import create_index_with_retry, start_http_server
+from helpers import create_index_with_retry, start_http_server, write_private_fixture
 from port_reservations import LoopbackPortReservations, find_free_port
 
 pytest_plugins = ("e2e_scheduler",)
@@ -439,15 +439,20 @@ def wait_for_listener(url: str, timeout: float = 5.0) -> bool:
     return False
 
 
-def explicit_statement_enrollment() -> bool:
-    return (
-        bool(os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE"))
-        or os.getenv("ANTFLY_HOURLY_ENROLL_LOCAL") == "1"
-    )
+def comparison_progress(phase, **fields):
+    # Preserve the last observation separately from a completed report.
+    if path := os.getenv("ANTFLY_COMPARISON_PROGRESS"):
+        write_private_fixture(
+            Path(path), dict(phase=phase, sampled_ns=time.monotonic_ns(), **fields)
+        )
 
 
 def _start_stateful_server_with_retry(
-    binary: str, port: int, *, raft_data_config: dict | None = None
+    binary: str,
+    port: int,
+    *,
+    raft_data_config: dict | None = None,
+    enroll_store_root: bool = True,
 ) -> PublicAntflyServer | StandaloneAntflyServer | StatefulAntflyServer:
     if Path(binary).name != "antfly":
         return PublicAntflyServer(binary, "127.0.0.1", port)
@@ -464,9 +469,9 @@ def _start_stateful_server_with_retry(
                     "127.0.0.1",
                     port,
                     data_config=raft_data_config,
-                    # Explicit statement tests own their enrollment timing.
+                    # A withheld root must still have an authenticated admin.
                     metadata_auth_enabled=True,
-                    enroll_store_root=not explicit_statement_enrollment(),
+                    enroll_store_root=enroll_store_root,
                 )
             return StandaloneAntflyServer(binary, "127.0.0.1", port)
         except RuntimeError as exc:
@@ -1407,7 +1412,7 @@ class StatefulAntflyServer:
         self.metadata_auth_enabled = metadata_auth_enabled or (
             enroll_store_root and not auth_enabled
         )
-        self._root_enrolled = False
+        self.root_enrollment_ns: int | None = None
         self._bootstrap_admin_instance = secrets.token_hex(16)
         # Both roles must recognize prepared SQL and Cypher writes across
         # restarts. Keep this test authority private to this cluster.
@@ -1494,9 +1499,11 @@ class StatefulAntflyServer:
         # it. A restart must recover the approval without a second POST.
         from store_root_fixture import enroll_local_root
 
-        if not self._root_enrolled:
+        if self.root_enrollment_ns is None:
+            comparison_progress("enrollment")
+            started = time.monotonic_ns()
             enroll_local_root(self)
-            self._root_enrolled = True
+            self.root_enrollment_ns = time.monotonic_ns() - started
 
     def _start_processes(self, *, truncate_logs: bool) -> None:
         env = os.environ.copy()
@@ -3649,12 +3656,12 @@ def stateful_api(request: pytest.FixtureRequest):
             if not Path(binary).exists():
                 pytest.skip(f"Public API binary not found: {binary}")
             fresh = request.node.get_closest_marker("fresh_antfly_process")
+            options = fresh.kwargs if fresh else {}
             server = _start_stateful_server_with_retry(
                 binary,
                 find_free_port(),
-                raft_data_config=fresh.kwargs.get("raft_data_config")
-                if fresh
-                else None,
+                raft_data_config=options.get("raft_data_config"),
+                enroll_store_root=options.get("enroll_store_root", True),
             )
         base_url = server.url
         if default_root is None and Path(binary).name == "antfly":

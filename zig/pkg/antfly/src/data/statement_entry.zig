@@ -616,6 +616,9 @@ pub const SealCommand = struct {
     prior_cut: [32]u8,
     predecessor: local.storage_db_apply_receipts.OrderedApplyReceipt,
     seal: visibility.SourceSeal,
+    // A merge parent attests an actual donor image. It cannot use the
+    // delta receipt of a split destination.
+    merge: bool = false,
     split: ?struct {
         transition_id: u64,
         attempt_epoch: u64,
@@ -632,6 +635,10 @@ pub const SealCommand = struct {
     }
 
     pub fn forMountedSplit(plan: *const @import("../metadata/storage/statement_activation.zig").Split.Prepared, group: u64, sequence: u64, point: visibility.Progress, action: visibility.SealAction, release_root: ?u128) !SealCommand {
+        return forParent(plan, group, sequence, null, point, action, release_root);
+    }
+
+    pub fn forParent(plan: *const @import("../metadata/storage/statement_activation.zig").Split.Prepared, group: u64, sequence: u64, donor_copy: ?[32]u8, point: visibility.Progress, action: visibility.SealAction, release_root: ?u128) !SealCommand {
         const split = @import("../metadata/storage/statement_activation.zig").Split;
         const parent = for (plan.prior.ranges) |r| {
             if (r.group == group) break r;
@@ -643,7 +650,18 @@ pub const SealCommand = struct {
         }
         if (!std.meta.eql(point.owner.lineage, (try plan.prior.timeline()).lineage) or
             !std.meta.eql(point.owner.incarnation, try local_parent.domain(plan.prior.table))) return error.InvalidTimelineOwner;
-        const expected = try split.Frozen.expectedSeal(plan, parent, sequence);
+        const merging = plan.kind == .merge and (plan.source == group or plan.destination == group);
+        if ((merging and action == .freeze) != (donor_copy != null)) return error.InvalidTimelineOwner;
+        const expected = if (donor_copy) |copy|
+            try split.Frozen.mergeSeal(plan, parent, sequence, copy)
+        else if (merging) release: {
+            // The rollback grant fences this plan. Use the exact ordered
+            // receipt even if the donor or its leader is no longer available.
+            const held = point.seal orelse return error.InvalidTimelineOwner;
+            if (!std.meta.eql(held.plan, plan.plan) or !std.meta.eql(held.bounds, parent.bounds))
+                return error.InvalidTimelineOwner;
+            break :release held;
+        } else try split.Frozen.expectedSeal(plan, parent, sequence);
         switch (action) {
             .freeze => if (point.seal != null) return error.TimelineSealed,
             .release => if (!std.meta.eql(point.seal orelse return error.InvalidTimelineOwner, expected)) return error.InvalidTimelineOwner,
@@ -653,7 +671,8 @@ pub const SealCommand = struct {
             .predecessor = point.position,
             .action = action,
             .seal = expected,
-            .split = if (group == plan.source) .{
+            .merge = merging,
+            .split = if (plan.kind == .split and group == plan.source) .{
                 .transition_id = plan.transition,
                 .attempt_epoch = plan.attempt,
                 .destination_group_id = plan.destination,
@@ -669,6 +688,10 @@ pub const SealCommand = struct {
         try self.seal.validate();
         if (self.predecessor.term == 0 or self.predecessor.index == 0 or std.mem.allEqual(u8, &self.prior_cut, 0))
             return error.InvalidTimelineRecord;
+        if (self.merge) {
+            if (self.split != null or std.mem.allEqual(u8, &self.seal.copy, 0)) return error.InvalidTimelineRecord;
+            return;
+        }
         const expected = if (self.split) |cut| try visibility.SourceSeal.splitCopy(cut.destination_bounds, .{
             .marker = .{ .transition_id = cut.transition_id, .attempt_epoch = cut.attempt_epoch, .source_group_id = group, .destination_group_id = cut.destination_group_id, .bootstrap_complete = true },
             .sequence = cut.delta_sequence,
@@ -831,9 +854,11 @@ pub fn applyBackup(a: std.mem.Allocator, db: anytype, fence: *const Fence, recei
 pub const MergeCopy = struct {
     const types = local.storage_db_selected_root.db.types;
     const Position = local.storage_db_apply_receipts.OrderedApplyReceipt;
-    const max_rows = 128;
-    const page_bytes = 1024 * 1024;
-    const max_body = max_bytes - 1024;
+    const Document = local.storage_db_merge_contract.TimelineDocument;
+    const Timestamp = local.storage_db_merge_contract.TimelineTimestamp;
+    const max_rows = Document.max_rows;
+    const page_bytes = Document.max_bytes;
+    const max_body = Document.max_row_bytes;
     const Envelope = struct { statement_merge_copy: Wire };
 
     pub const Prefix = struct {
@@ -865,10 +890,11 @@ pub const MergeCopy = struct {
         donor: @FieldType(types.MergeReplicationContext, "identity_namespace"),
         donor_index: u64,
         donor_copy: [32]u8,
+        version_floor: u64,
     };
     const Effect = union(enum) {
         checkpoint: Control,
-        writes: []const Participant.Write,
+        writes: []const Document,
         deletes: []const []const u8,
     };
 
@@ -880,16 +906,41 @@ pub const MergeCopy = struct {
     effect: Effect,
 
     pub fn encode(a: std.mem.Allocator, target: Target, prior: visibility.Progress, bounds: [32]u8, req: Request) ![]u8 {
+        return encodeBatch(a, target, prior, bounds, req, &.{});
+    }
+
+    pub fn encodeDocuments(a: std.mem.Allocator, target: Target, prior: visibility.Progress, bounds: [32]u8, req: Request, rows: []const Document) ![]u8 {
+        if (rows.len == 0) return error.InvalidReplicatedBatch;
+        return encodeBatch(a, target, prior, bounds, req, rows);
+    }
+
+    fn bindDocuments(arena: std.mem.Allocator, req: *Request, rows: []const Document) !void {
+        if (rows.len == 0 or rows.len > max_rows) return error.InvalidReplicatedBatch;
+        const writes = try arena.alloc(types.BatchWrite, rows.len);
+        const timestamps = try arena.alloc(?Timestamp, rows.len);
+        for (rows, writes, timestamps) |row, *write, *at| {
+            write.* = .{ .key = row.key, .value = row.value };
+            at.* = row.timestamp;
+        }
+        req.writes = writes;
+        req.timeline_merge_timestamps = timestamps;
+    }
+
+    fn encodeBatch(a: std.mem.Allocator, target: Target, prior: visibility.Progress, bounds: [32]u8, base: Request, rows: []const Document) ![]u8 {
         try target.validate();
         const timeline = target.fence.statement_timeline orelse return error.MissingTimelineBaseline;
         if (prior.seal != null) return error.TimelineSealed;
         if (!std.meta.eql(prior.owner.lineage, timeline.lineage) or std.mem.allEqual(u8, &prior.owner.incarnation, 0))
             return error.InvalidTimelineOwner;
-        try req.requireTimelineMerge();
-        if (req.writes.len > max_rows or req.deletes.len > max_rows) return error.InvalidReplicatedBatch;
+        // No path may implicitly drop or invent the source timestamps.
+        if (base.writes.len != 0 or base.timeline_merge_timestamps.len != 0) return error.InvalidBatchRequest;
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
         const arena = scratch.allocator();
+        const req = try arena.create(Request);
+        req.* = base;
+        if (rows.len != 0) try bindDocuments(arena, req, rows);
+        try req.requireTimelineMerge();
         const effect: Effect = if (req.merge_checkpoint) |cp| .{ .checkpoint = .{
             .kind = cp.kind,
             .base_start = cp.receiver_base_start,
@@ -899,11 +950,8 @@ pub const MergeCopy = struct {
             .donor = cp.page_source.?.namespace,
             .donor_index = cp.page_source.?.applied_index,
             .donor_copy = cp.page_source.?.pin_digest,
-        } } else if (req.writes.len == 0) .{ .deletes = req.deletes } else writes: {
-            const rows = try arena.alloc(Participant.Write, req.writes.len);
-            for (rows, req.writes) |*out, row| out.* = .{ .key = row.key, .value = row.value };
-            break :writes .{ .writes = rows };
-        };
+            .version_floor = cp.timeline_version_floor,
+        } } else if (rows.len == 0) .{ .deletes = req.deletes } else .{ .writes = rows };
         const cmd = MergeCopy{
             .prefix = .{ .predecessor = prior.position, .bounds = bounds, .last = encodeTime(prior.last), .closed = encodeTime(prior.closed) },
             .context = req.merge_replication.?,
@@ -923,7 +971,7 @@ pub const MergeCopy = struct {
         return bytes;
     }
 
-    fn request(self: MergeCopy, arena: std.mem.Allocator, fence: *const Fence) !Request {
+    fn request(self: *const MergeCopy, arena: std.mem.Allocator, fence: *const Fence) !*Request {
         const ns = fence.route.identity_namespace;
         if (self.context.receiver_group_id != fence.route.group_id or
             !self.context.identity_namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }) or
@@ -931,7 +979,8 @@ pub const MergeCopy = struct {
         if (self.prefix.predecessor.term == 0 or self.prefix.predecessor.index == 0) return error.InvalidTimelinePosition;
         for ([_][16]u8{ self.prefix.last, self.prefix.closed }) |instant|
             if (std.mem.allEqual(u8, &instant, 0) or std.mem.allEqual(u8, &instant, 0xff)) return error.InvalidTimelineRecord;
-        var req = Request{
+        const req = try arena.create(Request);
+        req.* = .{
             .sync_level = .write,
             .timestamp_ns = self.timestamp_ns,
             .source_producer = self.producer,
@@ -955,19 +1004,17 @@ pub const MergeCopy = struct {
                     .merged_start = cp.merged_start,
                     .merged_end = cp.merged_end,
                     .bootstrap_applied_index = if (cp.kind == .bootstrap_complete) cp.donor_index else 0,
+                    .timeline_version_floor = cp.version_floor,
                     .page_source = .{ .namespace = cp.donor, .applied_index = cp.donor_index, .pin_digest = cp.donor_copy },
                     .page_receiver_namespace = self.context.identity_namespace,
                 };
             },
             .writes => |rows| {
-                if (rows.len == 0 or rows.len > max_rows) return error.InvalidReplicatedBatch;
-                const writes = try arena.alloc(types.BatchWrite, rows.len);
-                for (rows, writes) |row, *out| {
-                    size +|= row.key.len +| row.value.len;
+                try bindDocuments(arena, req, rows);
+                for (rows) |row| {
+                    size +|= Document.size(row.key, row.value);
                     if (size > max_body or !try std.json.validate(arena, row.value)) return error.InvalidReplicatedBatch;
-                    out.* = .{ .key = row.key, .value = row.value };
                 }
-                req.writes = writes;
             },
             .deletes => |keys| {
                 if (keys.len == 0 or keys.len > max_rows) return error.InvalidReplicatedBatch;
@@ -985,7 +1032,7 @@ pub const MergeCopy = struct {
         return req;
     }
 
-    fn parse(arena: std.mem.Allocator, fence: *const Fence, digest: [32]u8, body: []const u8) !struct { prefix: Prefix, request: Request } {
+    fn parse(arena: std.mem.Allocator, fence: *const Fence, digest: [32]u8, body: []const u8) !struct { prefix: Prefix, request: *const Request } {
         if (body.len == 0 or body.len > max_body or !std.meta.eql(Participant.digest(body), digest)) return error.InvalidTimelineRecord;
         const cmd = try std.json.parseFromSliceLeaky(MergeCopy, arena, body, .{ .duplicate_field_behavior = .@"error", .ignore_unknown_fields = false });
         const req = try cmd.request(arena, fence);
@@ -1025,7 +1072,7 @@ pub fn applyMergeCopy(a: std.mem.Allocator, db: anytype, fence: *const Fence, re
     if (try expected.current(prior.position, receipt)) {
         if (!std.meta.eql(expected.last, encodeTime(prior.last)) or !std.meta.eql(expected.closed, encodeTime(prior.closed)))
             return error.InvalidTimelineRecord;
-        const assigned = db.applyOrderedTimelineMutationWithAdmission(parsed.request, receipt, .{ .lineage = lineage, .physical = parsed.request.timestamp_ns }, bypass, worker) catch |err| switch (err) {
+        const assigned = db.applyOrderedTimelineMutationWithAdmission(parsed.request.*, receipt, .{ .lineage = lineage, .physical = parsed.request.timestamp_ns }, bypass, worker) catch |err| switch (err) {
             error.MergeCopyFenced, error.TimelineDrainRequired => {
                 try db.recordTimelineRejectionWithAdmission(receipt, lineage, .version_conflict, worker);
                 return error.TimelineVersionConflict;
@@ -1064,7 +1111,9 @@ pub const Owned = struct {
 
     coordinator_event: if (trace_enabled) ?CoordinatorEvent else void = if (trace_enabled) null else {},
     stamp: Stamp.Bytes,
-    rows: ?batch.OwnedBatchRequest,
+    // Row decoders own large relational, policy and graph payloads. Keep that
+    // storage out of the control envelope and the replicated apply stack.
+    rows: ?*batch.OwnedBatchRequest,
 
     const trace_enabled = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
 
@@ -1090,7 +1139,7 @@ pub const Owned = struct {
         if (self.merge_copy_body) |body| a.free(body);
         if (self.owner_control_body) |body| a.free(body);
         if (self.participant_body) |body| a.free(body);
-        if (self.rows) |*r| r.deinit(a);
+        freeRows(a, self.rows);
         self.* = undefined;
     }
 };
@@ -1139,10 +1188,18 @@ fn check(payload: Stamp.Payload, rows: ?Request) !void {
     }
 }
 
-pub fn decodeRows(a: std.mem.Allocator, payload: Stamp.Payload, body: ?[]const u8) !?batch.OwnedBatchRequest {
+pub fn freeRows(a: std.mem.Allocator, rows: ?*batch.OwnedBatchRequest) void {
+    const parsed = rows orelse return;
+    parsed.deinit(a);
+    a.destroy(parsed);
+}
+
+pub fn decodeRows(a: std.mem.Allocator, payload: Stamp.Payload, body: ?[]const u8) !?*batch.OwnedBatchRequest {
     if (body) |json| {
         if (payload != .rows) return error.UnsupportedTimelineEffect;
-        var parsed = try batch.parseInternalBatchRequest(a, json);
+        const parsed = try a.create(batch.OwnedBatchRequest);
+        errdefer a.destroy(parsed);
+        parsed.* = try batch.parseInternalBatchRequest(a, json);
         errdefer parsed.deinit(a);
         try checkMutation(a, payload, parsed.req);
         // Reject keys ignored or normalized away by the legacy parser.
@@ -1689,10 +1746,7 @@ pub fn encode(a: std.mem.Allocator, target: Target, payload: Stamp.Payload, inco
     const body = if (rows) |req| try batch.encodeBatchRequest(a, req) else null;
     defer if (body) |json| a.free(json);
     // Never append an entry which the corresponding reader would reject.
-    if (try decodeRows(a, payload, body)) |owned| {
-        var parsed = owned;
-        parsed.deinit(a);
-    }
+    freeRows(a, try decodeRows(a, payload, body));
     const wire = Wire.init(target, header, descriptor, body);
     const out = try std.json.Stringify.valueAlloc(a, wire, .{ .emit_null_optional_fields = true });
     errdefer a.free(out);
@@ -1842,8 +1896,8 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
             .coordinator_event = if (Owned.trace_enabled) phase.value.coordinatorEvent(target.fence.route.group_id) else {},
         };
     }
-    var rows = try decodeRows(a, payload, wire.statement_rows);
-    errdefer if (rows) |*parsed| parsed.deinit(a);
+    const rows = try decodeRows(a, payload, wire.statement_rows);
+    errdefer freeRows(a, rows);
     if (rows) |parsed| try checkOwner(target.fence, parsed.req);
     return .{ .stamp = wire.statement_v1, .operation_tag = @tagName(payload), .closes_frontier = payload == .close, .rows = rows };
 }
@@ -2152,8 +2206,37 @@ pub fn checkOrderedEnvelope() !void {
     try checkOrderedRows(a, target);
 }
 
+fn checkMergeCheckpoints(temp: std.mem.Allocator, target: Target, prior: visibility.Progress, bounds: [32]u8, context: MergeCopy.types.MergeReplicationContext) !void {
+    var request = Request{ .sync_level = .write, .timestamp_ns = 5, .merge_replication = context };
+    for ([_]MergeCopy.types.MergeReplicationCheckpoint.Kind{ .begin_copy, .bootstrap_complete, .rollback }) |kind| {
+        request.merge_checkpoint = .{
+            .kind = kind,
+            .transition_id = 8,
+            .donor_group_id = 3,
+            .receiver_group_id = 2,
+            .receiver_base_start = "",
+            .receiver_base_end = "m",
+            .merged_start = "",
+            .merged_end = "",
+            .copy_attempt = context.copy_attempt,
+            .bootstrap_applied_index = if (kind == .bootstrap_complete) 55 else 0,
+            .timeline_version_floor = 9007199254740995,
+            .page_source = .{ .namespace = namespace, .applied_index = 55, .pin_digest = @splat(8) },
+            .page_receiver_namespace = namespace,
+        };
+        const control = try MergeCopy.encode(temp, target, prior, bounds, request);
+        try std.testing.expect(isMergeCopy(control) and looksLikeEntry(control));
+        var checked = try decode(temp, target, control);
+        defer checked.deinit(temp);
+        const payload = try Stamp.decode(&checked.stamp, target.fence);
+        const captured = try MergeCopy.parse(temp, target.fence, payload.merge_copy, checked.merge_copy_body.?);
+        try std.testing.expectEqualDeep(request.merge_checkpoint, captured.request.merge_checkpoint);
+        try std.testing.expect(checked.rows == null and !checked.closes_frontier and checked.independentStorageApply());
+    }
+    try std.testing.expectError(error.InvalidTimelineOwner, MergeCopy.encode(temp, target, prior, @splat(7), request));
+}
+
 fn checkMergeCopy(a: std.mem.Allocator, target: Target) !void {
-    const Position = local.storage_db_apply_receipts.OrderedApplyReceipt;
     const namespace = local.storage_db_doc_identity_namespace.Namespace{ .table_id = 1, .shard_id = 2, .range_id = 3 };
     const binding = visibility.Binding{ .root = 44, .namespace = namespace };
     const prior = visibility.Progress{
@@ -2174,32 +2257,7 @@ fn checkMergeCopy(a: std.mem.Allocator, target: Target) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const temp = arena.allocator();
-    for ([_]MergeCopy.types.MergeReplicationCheckpoint.Kind{ .begin_copy, .bootstrap_complete, .rollback }) |kind| {
-        request.merge_checkpoint = .{
-            .kind = kind,
-            .transition_id = 8,
-            .donor_group_id = 3,
-            .receiver_group_id = 2,
-            .receiver_base_start = "",
-            .receiver_base_end = "m",
-            .merged_start = "",
-            .merged_end = "",
-            .copy_attempt = context.copy_attempt,
-            .bootstrap_applied_index = if (kind == .bootstrap_complete) 55 else 0,
-            .page_source = .{ .namespace = namespace, .applied_index = 55, .pin_digest = @splat(8) },
-            .page_receiver_namespace = namespace,
-        };
-        const control = try MergeCopy.encode(temp, target, prior, bounds, request);
-        try std.testing.expect(isMergeCopy(control) and looksLikeEntry(control));
-        var checked = try decode(a, target, control);
-        defer checked.deinit(a);
-        const payload = try Stamp.decode(&checked.stamp, target.fence);
-        const captured = try MergeCopy.parse(temp, target.fence, payload.merge_copy, checked.merge_copy_body.?);
-        try std.testing.expectEqualDeep(request.merge_checkpoint, captured.request.merge_checkpoint);
-        try std.testing.expect(checked.rows == null and !checked.closes_frontier and checked.independentStorageApply());
-    }
-    try std.testing.expectError(error.InvalidTimelineOwner, MergeCopy.encode(temp, target, prior, @splat(7), request));
-    request.merge_checkpoint = null;
+    try checkMergeCheckpoints(temp, target, prior, bounds, context);
     request.deletes = &.{ "s", "t" };
     const cleanup = try MergeCopy.encode(temp, target, prior, bounds, request);
     var deletion = try decode(a, target, cleanup);
@@ -2208,13 +2266,20 @@ fn checkMergeCopy(a: std.mem.Allocator, target: Target) !void {
     request.writes = &.{.{ .key = "x\x00y", .value = original }};
     try std.testing.expectError(error.InvalidBatchRequest, MergeCopy.encode(temp, target, prior, bounds, request));
     request.deletes = &.{};
-    request.activate_range_tracking = true;
     try std.testing.expectError(error.InvalidBatchRequest, MergeCopy.encode(temp, target, prior, bounds, request));
+    request.writes = &.{};
+    const documents = [_]MergeCopy.Document{
+        .{ .key = "x\x00y", .value = original, .timestamp = MergeCopy.Timestamp.init(9007199254740994, -(@as(i128, 1) << 83)) },
+        .{ .key = "z", .value = "{}", .timestamp = null },
+    };
+    request.activate_range_tracking = true;
+    try std.testing.expectError(error.InvalidBatchRequest, MergeCopy.encodeDocuments(temp, target, prior, bounds, request, &documents));
     request.activate_range_tracking = false;
     request.merge_replication.?.identity_namespace.range_id += 1;
-    try std.testing.expectError(error.InvalidTimelineOwner, MergeCopy.encode(temp, target, prior, bounds, request));
+    try std.testing.expectError(error.InvalidTimelineOwner, MergeCopy.encodeDocuments(temp, target, prior, bounds, request, &documents));
     request.merge_replication = context;
-    const page = try MergeCopy.encode(temp, target, prior, bounds, request);
+    try std.testing.expectError(error.InvalidReplicatedBatch, MergeCopy.encodeDocuments(temp, target, prior, bounds, request, &.{}));
+    const page = try MergeCopy.encodeDocuments(temp, target, prior, bounds, request, &documents);
     var decoded = try decode(a, target, page);
     defer decoded.deinit(a);
     const body = decoded.merge_copy_body.?;
@@ -2225,6 +2290,12 @@ fn checkMergeCopy(a: std.mem.Allocator, target: Target) !void {
     try std.testing.expectError(error.InvalidTimelineRecord, decode(a, target, bare));
     try std.testing.expectError(error.UnsupportedTimelineEffect, decodeRows(a, .{ .merge_copy = hash }, body));
 
+    try checkMergeReplay(a, target, binding, prior, bounds, &decoded, original);
+}
+
+fn checkMergeReplay(a: std.mem.Allocator, target: Target, binding: visibility.Binding, prior: visibility.Progress, bounds: [32]u8, decoded: *const Owned, comptime original: []const u8) !void {
+    const Position = local.storage_db_apply_receipts.OrderedApplyReceipt;
+    const body = decoded.merge_copy_body.?;
     const Owner = struct {
         mounted: visibility.TimelineProbe,
         expected_bounds: [32]u8,
@@ -2250,6 +2321,10 @@ fn checkMergeCopy(a: std.mem.Allocator, target: Target) !void {
             try std.testing.expectEqual(rows.timestamp_ns, clock.physical);
             try std.testing.expectEqualStrings("x\x00y", rows.writes[0].key);
             try std.testing.expectEqualStrings(original, rows.writes[0].value);
+            try std.testing.expectEqual(@as(usize, 2), rows.timeline_merge_timestamps.len);
+            try std.testing.expectEqual(@as(u64, 9007199254740994), rows.timeline_merge_timestamps[0].?.version);
+            try std.testing.expectEqual(-(@as(i128, 1) << 83), rows.timeline_merge_timestamps[0].?.sourceNs());
+            try std.testing.expect(rows.timeline_merge_timestamps[1] == null);
             self.applied += 1;
             self.mounted.progress.position = position;
             return null;

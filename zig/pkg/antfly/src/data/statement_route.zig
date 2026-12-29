@@ -212,7 +212,7 @@ const max_body = 16 * 1024 * 1024;
 // consults a newer catalog. No leader-supplied Raft position is accepted.
 // The leader must authorize these exact bytes against the frozen cut.
 const Intent = @import("../metadata/storage/statement_activation.zig").Intent;
-const install_format = @import("../common/data_raft_protocol.zig").statement_install_format;
+const install_format = @import("../common/data_raft_protocol.zig").statement_version;
 const Install = struct {
     statement_v1: []const u8,
     table: []const u8,
@@ -228,7 +228,7 @@ const Install = struct {
 /// QuePaxa work-prefix seal. No primary position is assigned.
 pub const Drain = struct {
     statement_v1: []const u8 = "drain",
-    decoder: u16 = install_format,
+    decoder: u16,
     group: u64,
     table_id: u64,
     logical: [32]u8,

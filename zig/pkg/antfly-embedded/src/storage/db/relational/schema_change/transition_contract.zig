@@ -47,6 +47,12 @@ pub const Request = union(enum) {
         range: @import("../../../byte_range.zig").ByteRange,
         after_key: ?[]const u8,
     },
+    timeline_merge_digest: struct {
+        group: u64,
+        range: @import("../../../byte_range.zig").ByteRange,
+        version_floor: ?u64,
+        deadline_ns: u64,
+    },
     timeline_merge_progress: u64,
     split_vectors: @import("../../split_embeddings.zig").Capture,
     sql_relation_binding: void,

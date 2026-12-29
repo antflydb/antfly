@@ -4278,16 +4278,13 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         /// Use a fresh arena for each transition page. The final logical id
         /// is an exclusive cursor. Only an empty page proves exhaustion.
-        pub fn mergeDocumentsPage(self: *TransitionLease, alloc: std.mem.Allocator, range: db_types.ByteRange, after_key: ?[]const u8) ![]db_types.BatchWrite {
-            const Document = @import("antfly_local_sources").storage_db_merge_contract.TimelineDocument;
-            const documents = try self.relationalRead([]const Document, alloc, .{ .timeline_merge_documents = .{
+        pub fn mergeDocumentsPage(self: *TransitionLease, alloc: std.mem.Allocator, range: db_types.ByteRange, after_key: ?[]const u8) !@import("antfly_local_sources").storage_db_merge_contract.TimelinePage {
+            const Page = @import("antfly_local_sources").storage_db_merge_contract.TimelinePage;
+            return (try self.relationalRead(?Page, alloc, .{ .timeline_merge_documents = .{
                 .group = self.lease.entry.group_id,
                 .range = range,
                 .after_key = after_key,
-            } });
-            const rows = try alloc.alloc(db_types.BatchWrite, documents.len);
-            for (documents, rows) |doc, *row| row.* = .{ .key = doc.key, .value = doc.value };
-            return rows;
+            } })) orelse error.UnsupportedTimelineEffect;
         }
 
         /// Read only the durable receiver attempt on the leased generation.
@@ -12364,6 +12361,33 @@ pub const ProvisionedKernelOwnerSource = struct {
             };
             if (point.seal != null) return error.InvalidTableTransitionFence;
             return true;
+        }
+
+        pub fn mergeDigest(self: StatementVerifier, a: std.mem.Allocator, range: db_types.ByteRange, version_floor: ?u64) ![32]u8 {
+            var held = TransitionLease{ .lease = try self.acquireOwner() };
+            defer held.deinit();
+            const image = try held.relationalRead(?[32]u8, a, .{ .timeline_merge_digest = .{
+                .group = self.group,
+                .range = range,
+                .version_floor = version_floor,
+                .deadline_ns = self.deadline,
+            } });
+            try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
+            return image orelse error.UnsupportedTimelineEffect;
+        }
+
+        pub fn mergePage(self: StatementVerifier, a: std.mem.Allocator, range: db_types.ByteRange, after: ?[]const u8) !@import("antfly_local_sources").storage_db_merge_contract.TimelinePage {
+            var held = TransitionLease{ .lease = try self.acquireOwner() };
+            defer held.deinit();
+            const page = try held.mergeDocumentsPage(a, range, after);
+            try (ReadControls{ .execution_deadline_ns = self.deadline }).check();
+            return page;
+        }
+
+        pub fn mergeProgress(self: StatementVerifier, a: std.mem.Allocator) !?@import("antfly_local_sources").storage_db_merge_contract.TimelineCopy {
+            var held = TransitionLease{ .lease = try self.acquireOwner() };
+            defer held.deinit();
+            return held.timelineMergeProgress(a);
         }
 
         pub fn drainedParent(self: StatementVerifier, lineage: [16]u8, bounds: [32]u8) !visibility.Progress {

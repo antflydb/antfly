@@ -23,11 +23,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import requests
-from conftest import explicit_statement_enrollment, finish_create_table
+from conftest import finish_create_table
 from helpers import independent_batch, read_during_write, wait_until
 from test_hourly_statement import (
     confirm_batch,
-    enroll_local_owner,
     hourly_config,
     hourly_fields,
     shard_proof_error,
@@ -866,8 +865,6 @@ def test_distributed_minimum_revisions(stateful_api, shards):
     """Reuse one opaque bound across ranking, hybrid and aggregate requests."""
     api = stateful_api
     name = f"minimum_{time.time_ns()}"
-    if api.uses_stateful_raft and explicit_statement_enrollment():
-        enroll_local_owner(api)
     _create_domain_table(api, name, shards, _spread_key)
     timeline = api.get_table(name).get("statement_ready") is True
     if api.uses_stateful_raft:
@@ -1039,8 +1036,6 @@ def test_distributed_minimum_revisions(stateful_api, shards):
 def test_grouped_hourly_statement(stateful_api, shards):
     """Rank the merged series and count every matching row at one revision."""
     api = stateful_api
-    if api.uses_stateful_raft and explicit_statement_enrollment():
-        enroll_local_owner(api)
     name = f"grouped_hourly_{shards}_{time.time_ns()}"
     config, recipe = hourly_config(shards, "indexed")
     properties = config["schema"]["document_schemas"]["trip"]["schema"]["properties"]

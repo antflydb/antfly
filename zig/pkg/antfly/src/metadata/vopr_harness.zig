@@ -65,6 +65,7 @@ const std_http_executor = @import("../raft/transport/std_http_executor.zig");
 const common_config = @import("antfly_local_sources").common_config;
 const docstore_mod = @import("antfly_local_sources").storage_docstore;
 const db_mod = @import("antfly_source_root").antfly_sources.selected_db;
+const control_only_storage_sources = @import("storage_source_options").control_only;
 const db_root_identity = @import("antfly_local_sources").storage_db_root_identity;
 const internal_keys = @import("antfly_local_sources").storage_internal_keys;
 const storage_sim = @import("antfly_local_sources").storage_sim_runtime;
@@ -3429,8 +3430,10 @@ const TestDescriptorFactory = struct {
     alloc: std.mem.Allocator,
     store: *raft_engine.core.MemoryStorage,
     peers: []const raft_engine.core.types.NodeId,
-    split_runtime: VoprSplitRuntime = .{},
-    merge_runtime: VoprMergeRuntime = .{},
+    // External DataServers own their transitions. The consumer module must
+    // never instantiate the co-located DB runtimes, even during teardown.
+    split_runtime: if (control_only_storage_sources) struct {} else VoprSplitRuntime = .{},
+    merge_runtime: if (control_only_storage_sources) struct {} else VoprMergeRuntime = .{},
     group_stores: std.AutoHashMapUnmanaged(u64, *raft_engine.core.MemoryStorage) = .empty,
     primary_group_id: ?u64 = null,
     trace_group_id: ?u64 = null,
@@ -3439,6 +3442,7 @@ const TestDescriptorFactory = struct {
     retain_transition_runtimes: bool = false,
 
     fn deinitTransitionRuntimes(self: *@This()) void {
+        if (comptime control_only_storage_sources) return;
         self.split_runtime.deinit();
         self.merge_runtime.deinit();
     }
@@ -3572,7 +3576,7 @@ fn makeHostVoprDepsWithTransportExecutor(
             },
         },
         .service = .{
-            .transition_runtime = .{
+            .transition_runtime = if (control_only_storage_sources) null else .{
                 .split = factory.split_runtime.iface(),
                 .merge = factory.merge_runtime.iface(),
             },
@@ -3747,6 +3751,13 @@ const StatementOwner = struct {
         return self.node.sim().runtime.svc.host.owned_metadata_store;
     }
 
+    pub fn observeMergeTransitionWithBudget(self: *StatementOwner, id: u64, budget: api_table_catalog.RoutingBudget) !?transition_state.MergeObservation {
+        try budget.checkpoint();
+        const observation = try self.node.observeMergeTransition(id);
+        try budget.checkpoint();
+        return observation;
+    }
+
     pub fn statementExecutor(self: *StatementOwner) http_common.RequestExecutor {
         return self.state.executor;
     }
@@ -3806,6 +3817,37 @@ const StatementOwner = struct {
         try self.requireDecoder(request);
         try self.node.proposeInTerm(&.{command}, self.term, request);
         _ = try self.statementLeaderTerm(request);
+    }
+
+    // The public CREATE path reserves the default index name. Drive the
+    // same bounded reconciliation and proof as the metadata controller,
+    // committing every command through the elected Raft leader.
+    fn publishCatalogNames(self: *StatementOwner) !void {
+        const worker = @import("relation_reconciliation_worker.zig");
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        // Occupancy commands attest their own decoder floor. A statement
+        // decoder vote is valid only at the full statement version.
+        const proof: DecoderActivation = .{
+            .version = @import("topology_protocol.zig").constraint_occupancy_version,
+            .incarnation = self.state.activation.incarnation,
+            .member_count = self.state.activation.member_count,
+            .membership_fingerprint = self.state.activation.membership_fingerprint,
+        };
+        for (0..128) |_| {
+            try self.requireDecoder(.{});
+            const work = try store.relationReconciliationWork(self.metadata_group_id);
+            if (@import("standalone_relation_reconciliation.zig").startupPublicationReady(work)) return;
+            const command = switch (try worker.plan(store, work, self.metadata_group_id, proof, false, platform_time.monotonicNs())) {
+                .idle => return error.CatalogOccupancyNotReady,
+                .scanning => continue,
+                .command => |value| value,
+            };
+            try command.validateCapabilityAdmission(self.state.activation);
+            const bytes = try command.encodeAlloc(self.alloc);
+            defer self.alloc.free(bytes);
+            try self.submitStatement(self.term, .{ .apply_relation_reconciliation = bytes }, .{});
+        }
+        return error.CatalogOccupancyNotReady;
     }
 
     // Adapt the production catalog workflow to the simulated Raft owner.
@@ -3971,16 +4013,29 @@ pub const MetadataHttpNodeVopr = struct {
         deadline_ns: ?u64,
         deadline_io: ?@import("antfly_runtime_abi").io_abi.Borrow,
     ) !metadata_api.CatalogRoutingSnapshot {
+        return self.captureRoutingSnapshot(null, .{ .deadline_ns = deadline_ns, .io = deadline_io }, true);
+    }
+
+    fn captureRoutingSnapshot(
+        self: MetadataHttpNodeVopr,
+        table_name: ?[]const u8,
+        budget: api_table_catalog.RoutingBudget,
+        comptime with_definition: bool,
+    ) !metadata_api.CatalogRoutingSnapshot {
+        try budget.checkpoint();
         self.cluster.scheduler_gate.lock();
         defer self.cluster.scheduler_gate.unlock();
         const store = self.sim().runtime.svc.host.owned_metadata_store orelse
             return error.MissingMetadataStore;
-        const projection = try store.captureCatalogProjectionWithClock(
-            self.cluster.alloc,
-            self.cluster.metadata_group_id,
-            deadline_ns,
-            deadline_io,
-        );
+        const alloc = self.cluster.alloc;
+        const group = self.cluster.metadata_group_id;
+        const projection = if (table_name) |name| point: {
+            const deadline = (api_table_catalog.RoutingBudget{}).deadlineFrom(budget);
+            break :point if (with_definition)
+                try store.captureCatalogTableDefinition(alloc, group, name, deadline)
+            else
+                try store.captureCatalogTableProjection(alloc, group, name, deadline);
+        } else try store.captureCatalogProjectionWithBudget(alloc, group, budget);
         return .{
             .metadata_group_id = self.cluster.metadata_group_id,
             .metadata_incarnation = projection.metadata_incarnation,
@@ -4021,6 +4076,7 @@ pub const MetadataHttpNodeVopr = struct {
             const adapter = cluster.external_shard_db_adapter orelse return error.ExternalShardDbAdapterUnavailable;
             return try adapter.fetchMedianKey(alloc, group_id);
         }
+        if (comptime control_only_storage_sources) return error.ExternalShardDbAdapterUnavailable;
         const preferred_index = currentGroupLeaderIndex(cluster, group_id);
         if (preferred_index) |index| {
             if (try fetchMedianKeyFromReplica(cluster, alloc, index, group_id)) |median| return median;
@@ -7213,7 +7269,14 @@ pub const MetadataAdminVoprSource = struct {
                 .status = status,
                 .admin_snapshot = adminSnapshot,
                 .routing_snapshot = routingSnapshot,
+                .table_routing_snapshot = tableRoutingSnapshot,
                 .linearizable_routing_snapshot = linearizableRoutingSnapshot,
+                .linearizable_table_routing_snapshot = linearizableTableRoutingSnapshot,
+                .linearizable_table_projection = linearizableTableProjection,
+                .linearizable_routing_token = linearizableRoutingToken,
+                .owner_readiness = ownerReadiness,
+                .decision_admission = decisionAdmission,
+                .raft_snapshot_policy = raftSnapshotPolicy,
                 .free_routing_snapshot = freeRoutingSnapshot,
                 .privacy_policy_binding = privacyPolicyBinding,
                 .validate_publication = validatePublication,
@@ -7287,19 +7350,56 @@ pub const MetadataAdminVoprSource = struct {
         };
     }
 
+    fn routingBudget(request: api_operation.RequestContext) api_table_catalog.RoutingBudget {
+        return .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation };
+    }
+
+    fn ownerReadiness(ptr: *anyopaque, input: metadata_api.OwnerReadinessRequest, request: api_operation.RequestContext) !metadata_api.OwnerReadiness {
+        var owner = try statementOwner(ptr, request);
+        defer owner.close();
+        try owner.ensureLinearizableReadWithContext(request);
+        const store = owner.projectedStore() orelse return error.MissingMetadataStore;
+        const budget = routingBudget(try request.platformDeadline());
+        const allowed = try metadata_service.selectedOwnersAllowIdentityRead(&owner, input, budget);
+        var result = try store.ownerReadiness(owner.alloc, owner.metadata_group_id, input, budget);
+        if (result.status == .ready and !allowed) result.status = .identity_unavailable;
+        _ = try owner.statementLeaderTerm(request);
+        return result;
+    }
+
+    fn decisionAdmission(ptr: *anyopaque, input: metadata_api.DecisionAdmissionRequest, request: api_operation.RequestContext) !metadata_api.DecisionAdmission {
+        var owner = try statementOwner(ptr, request);
+        defer owner.close();
+        try owner.ensureLinearizableReadWithContext(request);
+        const store = owner.projectedStore() orelse return error.MissingMetadataStore;
+        const result = try store.decisionAdmission(owner.alloc, owner.metadata_group_id, input, routingBudget(try request.platformDeadline()));
+        _ = try owner.statementLeaderTerm(request);
+        return result;
+    }
+
+    fn raftSnapshotPolicy(ptr: *anyopaque, group: u64, request: api_operation.RequestContext) !metadata_api.RaftSnapshotPolicy {
+        var owner = try statementOwner(ptr, request);
+        defer owner.close();
+        try owner.ensureLinearizableReadWithContext(request);
+        const store = owner.projectedStore() orelse return error.MissingMetadataStore;
+        return store.raftSnapshotPolicy(owner.alloc, owner.metadata_group_id, group);
+    }
+
     fn privacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, request: api_operation.RequestContext) !metadata_api.PrivacyPolicyBinding {
-        try request.ensureActive();
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        const budget: api_table_catalog.RoutingBudget = .{
-            .deadline_ns = request.deadline_ns,
-            .io = request.deadline_io,
-            .cancellation = request.cancellation,
+        var cut = try linearizableTableRoutingSnapshot(ptr, table_name, request);
+        defer self.node.freeCatalogRoutingSnapshot(&cut);
+        const version = if (cut.tables.len == 0) @as([64]u8, @splat(0)) else @import("antfly_local_sources").privacy_catalog.policyBinding(self.node.cluster.alloc, cut.tables[0].indexes_json) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidPrivacyCatalog,
         };
-        const target = try authoritativePublicApiRoutingNode(self.node, budget, null);
-        target.cluster.scheduler_gate.lock();
-        defer target.cluster.scheduler_gate.unlock();
-        const store = target.sim().runtime.svc.host.owned_metadata_store orelse return error.MissingMetadataStore;
-        return store.capturePrivacyPolicyBinding(target.cluster.alloc, target.cluster.metadata_group_id, table_name, budget);
+        try request.ensureActive();
+        return .{
+            .metadata_group_id = cut.metadata_group_id,
+            .metadata_incarnation = cut.metadata_incarnation,
+            .catalog_revision = cut.catalog_revision,
+            .policy_version = version,
+        };
     }
 
     fn systemCatalog(ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
@@ -7622,15 +7722,38 @@ pub const MetadataAdminVoprSource = struct {
         return try self.node.catalogRoutingSnapshot(deadline_ns);
     }
 
-    fn linearizableRoutingSnapshot(
-        ptr: *anyopaque,
-        request: api_operation.RequestContext,
-    ) !metadata_api.CatalogRoutingSnapshot {
+    fn tableRoutingSnapshot(ptr: *anyopaque, name: []const u8, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        return self.node.captureRoutingSnapshot(name, .{ .deadline_ns = deadline_ns }, true);
+    }
+
+    fn readAuthority(ptr: *anyopaque, request: api_operation.RequestContext) !MetadataHttpNodeVopr {
         try request.ensureActive();
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        const target = currentMetadataMutationNode(self.node);
-        if (target.index != self.node.index) return error.NotLeader;
-        return try target.catalogRoutingSnapshot(request.deadline_ns);
+        return authoritativePublicApiRoutingNode(self.node, routingBudget(request), null);
+    }
+
+    fn linearizableRoutingSnapshot(ptr: *anyopaque, request: api_operation.RequestContext) !metadata_api.CatalogRoutingSnapshot {
+        const target = try readAuthority(ptr, request);
+        return target.captureRoutingSnapshot(null, routingBudget(request), true);
+    }
+
+    fn linearizableTableRoutingSnapshot(ptr: *anyopaque, name: []const u8, request: api_operation.RequestContext) !metadata_api.CatalogRoutingSnapshot {
+        const target = try readAuthority(ptr, request);
+        return target.captureRoutingSnapshot(name, routingBudget(request), true);
+    }
+
+    fn linearizableTableProjection(ptr: *anyopaque, name: []const u8, request: api_operation.RequestContext) !metadata_api.CatalogRoutingSnapshot {
+        const target = try readAuthority(ptr, request);
+        return target.captureRoutingSnapshot(name, routingBudget(request), false);
+    }
+
+    fn linearizableRoutingToken(ptr: *anyopaque, request: api_operation.RequestContext) !metadata_api.CatalogRoutingChangeToken {
+        const target = try readAuthority(ptr, request);
+        target.cluster.scheduler_gate.lock();
+        defer target.cluster.scheduler_gate.unlock();
+        const store = target.sim().runtime.svc.host.owned_metadata_store orelse return error.MissingMetadataStore;
+        return @import("catalog_watch.zig").routingToken(target.cluster.metadata_group_id, store);
     }
 
     fn freeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -8361,7 +8484,7 @@ pub const VoprPublicClusterFixture = struct {
     fn initWithDataPlaneOwnership(
         alloc: std.mem.Allocator,
         sim: *vopr.vopr_io.VoprIo,
-        data_plane_ownership: MetadataHttpClusterVopr.DataPlaneOwnership,
+        comptime data_plane_ownership: MetadataHttpClusterVopr.DataPlaneOwnership,
     ) !*VoprPublicClusterFixture {
         const self = try create(alloc, sim);
         errdefer self.deinit();
@@ -8396,7 +8519,7 @@ pub const VoprPublicClusterFixture = struct {
 
     fn bootstrapQuorum(
         self: *VoprPublicClusterFixture,
-        data_plane_ownership: MetadataHttpClusterVopr.DataPlaneOwnership,
+        comptime data_plane_ownership: MetadataHttpClusterVopr.DataPlaneOwnership,
     ) !void {
         if (self.bootstrap_phase != .created) return error.PublicClusterFixtureAlreadyBootstrapped;
         const alloc = self.alloc;
@@ -8451,8 +8574,10 @@ pub const VoprPublicClusterFixture = struct {
                 .retain_transition_runtimes = true,
             };
             self.factory_count += 1;
-            self.factories[index].split_runtime.replica_root_dir = self.roots[index];
-            self.factories[index].merge_runtime.replica_root_dir = self.roots[index];
+            if (data_plane_ownership == .co_located) {
+                self.factories[index].split_runtime.replica_root_dir = self.roots[index];
+                self.factories[index].merge_runtime.replica_root_dir = self.roots[index];
+            }
         }
         self.bootstrap_phase = .local_resources_ready;
 
@@ -8523,10 +8648,12 @@ pub const VoprPublicClusterFixture = struct {
             );
         }
         self.bootstrap_phase = .raft_wire_ready;
-        for (0..node_count) |index| {
-            self.cluster.backendRuntime(index).setDbOpenConfigurator(self.modeled_configurators[index].iface());
-            self.factories[index].split_runtime.backend_runtime = self.cluster.backendRuntime(index);
-            self.factories[index].merge_runtime.backend_runtime = self.cluster.backendRuntime(index);
+        if (data_plane_ownership == .co_located) {
+            for (0..node_count) |index| {
+                self.cluster.backendRuntime(index).setDbOpenConfigurator(self.modeled_configurators[index].iface());
+                self.factories[index].split_runtime.backend_runtime = self.cluster.backendRuntime(index);
+                self.factories[index].merge_runtime.backend_runtime = self.cluster.backendRuntime(index);
+            }
         }
         self.metadata_leader_index = try finishBootstrappedMetadataCluster(&self.cluster, 48, true);
         self.bootstrap_phase = .metadata_quorum_ready;
@@ -8534,8 +8661,10 @@ pub const VoprPublicClusterFixture = struct {
 
     fn bootstrapWithDataPlaneOwnership(
         self: *VoprPublicClusterFixture,
-        data_plane_ownership: MetadataHttpClusterVopr.DataPlaneOwnership,
+        comptime data_plane_ownership: MetadataHttpClusterVopr.DataPlaneOwnership,
     ) !void {
+        if (comptime control_only_storage_sources and data_plane_ownership == .co_located)
+            return error.CoLocatedDataPlaneRequiresPhysicalStorage;
         try self.bootstrapQuorum(data_plane_ownership);
         const alloc = self.alloc;
         const sim = self.sim;
@@ -9075,6 +9204,7 @@ pub const VoprPublicClusterFixture = struct {
     }
 
     pub fn start(self: *VoprPublicClusterFixture, mode: FaultMode) !void {
+        if (comptime control_only_storage_sources) return error.CoLocatedDataPlaneRequiresPhysicalStorage;
         self.fault_mode = mode;
         if (mode != .graph_transport_failure) self.graph_fault_workload_ready.set(self.sim.io());
         switch (mode) {
@@ -15930,6 +16060,11 @@ const PublicDocumentScenario = struct {
 
     fn execute(self: *PublicDocumentScenario, scenario: Scenario) anyerror!void {
         try self.fixture.startPublicScenario();
+        for (&self.fixture.data_servers) |*server| {
+            const http = if (server.http_server) |*value| value else return error.PublicScenarioServerMissing;
+            if (http.cfg.statement_install == null or http.cfg.statement_participant == null)
+                return error.PublicScenarioStatementTransportMissing;
+        }
         try scenario(self);
         if (self.fixture.driver_failure) |err| return err;
     }
@@ -15966,6 +16101,11 @@ const PublicDocumentScenario = struct {
     // Public CREATE waits for the timeline. Drive placement and activation
     // while the request is outstanding, as the production controllers do.
     fn createPublicRange(self: *PublicDocumentScenario, description: []const u8) !CreatedRange {
+        {
+            var owner = try StatementOwner.open(self.cluster());
+            defer owner.close();
+            try owner.publishCatalogNames();
+        }
         const io = self.fixture.sim.io();
         var task = try io.concurrent(submitPublicCreate, .{ self, description });
         defer if (task.any_future != null) task.cancel(io) catch {};

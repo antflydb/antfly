@@ -110,11 +110,30 @@ def test_enrollment_waits_for_owner_registration(monkeypatch):
         registered_local_incarnation(server)
 
 
-def enroll_local_owner(api):
+@pytest.mark.parametrize("elapsed", [0, 13])
+def test_fixture_times_only_the_first_successful_root_enrollment(monkeypatch, elapsed):
     from conftest import StatefulAntflyServer
 
-    assert isinstance(api._server, StatefulAntflyServer)
-    api._server.enroll_local_root()
+    server = StatefulAntflyServer.__new__(StatefulAntflyServer)
+    server.root_enrollment_ns = None
+    calls = []
+
+    def enroll(owner):
+        calls.append(owner)
+        if len(calls) == 1:
+            raise RuntimeError("owner unavailable")
+
+    monkeypatch.delenv("ANTFLY_COMPARISON_PROGRESS", raising=False)
+    monkeypatch.setattr("store_root_fixture.enroll_local_root", enroll)
+    ticks = iter([10, 20, 20 + elapsed])
+    monkeypatch.setattr(time, "monotonic_ns", lambda: next(ticks))
+    with pytest.raises(RuntimeError, match="owner unavailable"):
+        server.enroll_local_root()
+    assert server.root_enrollment_ns is None
+    server.enroll_local_root()
+    assert server.root_enrollment_ns == elapsed
+    server.enroll_local_root()
+    assert calls == [server, server]
 
 
 def pending_primary_rows(api, name, docs, deadline):
@@ -3397,23 +3416,17 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
     requested = os.environ.get("ANTFLY_HOURLY_TIMELINE_TABLE")
     if requested:
         assert re.fullmatch(r"hourly_[a-z0-9_]+", requested) and shards > 1
-    name = requested or f"hourly_{mode}_{time.time_ns()}"
-    table = f"/tables/{name}"
-    config, recipe = hourly_config(shards, mode)
-    # Distributed fixtures need a registered store root for every table.
-    # Check distributed revision proofs for every multi-shard case.
-    from conftest import explicit_statement_enrollment
-
-    enroll = explicit_statement_enrollment()
-    if enroll:
         assert not os.getenv("ANTFLY_STATEFUL_URL")
         assert os.getenv("ANTFLY_E2E_STATEFUL_RAFT") == "1"
         assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
-        enroll_local_owner(api)
+        assert api.uses_stateful_raft
+    name = requested or f"hourly_{mode}_{time.time_ns()}"
+    table = f"/tables/{name}"
+    config, recipe = hourly_config(shards, mode)
     finish_create_table(api, name, api._request("POST", table, config))
     # Derive the expected protocol from the fixture. A missing readiness
     # marker must fail qualification before the first write.
-    owns_raft = enroll or api.uses_stateful_raft
+    owns_raft = api.uses_stateful_raft
     if owns_raft:
         assert api.get_table(name).get("statement_ready") is True
     qualified = shards > 1 and owns_raft
@@ -4461,7 +4474,7 @@ def test_ordered_storage_managed_isolation(stateful_api):
     api = stateful_api
     assert os.environ["ANTFLY_E2E_DISABLE_PROCESS_REUSE"] == "1"
     assert not os.getenv("ANTFLY_STATEFUL_URL")
-    enroll_local_owner(api)
+    assert api.uses_stateful_raft
     stages = [
         operation
         for operation in ("commit", "rows", "projection")
@@ -4695,15 +4708,13 @@ def parked_worker_recorded(evidence, operation, group, position):
 
 
 @pytest.mark.skipif(
-    os.getenv("ANTFLY_HOURLY_ENROLL_LOCAL") != "1",
-    reason="requires a disposable Raft fixture without an enrolled store root",
+    bool(os.getenv("ANTFLY_STATEFUL_URL")), reason="requires a disposable local root"
 )
+@pytest.mark.fresh_antfly_process(raft_data_config={}, enroll_store_root=False)
 def test_statement_late_enrollment(stateful_api):
     """Registration cannot activate a table. Enrollment resumes the same CREATE."""
-    assert not os.getenv("ANTFLY_STATEFUL_URL")
-    assert os.getenv("ANTFLY_E2E_STATEFUL_RAFT") == "1"
-    assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
     api = stateful_api
+    assert api.uses_stateful_raft and api._server.root_enrollment_ns is None
     name = "hourly_late_enrollment"
     path = f"/tables/{name}"
     config, _ = hourly_config(2, "distributed")
@@ -4732,7 +4743,7 @@ def test_statement_late_enrollment(stateful_api):
         assert not any(b"operation=runLeannReplicationJob" in line for line in log)
     api.restart_server()
     assert observe_pending() == identity
-    enroll_local_owner(api)
+    api._server.enroll_local_root()
     ready = finish_create_table(api, name, pending)
     assert ready["table_id"] == identity and ready["statement_ready"] is True
     hours, _ = hourly_fields()
@@ -4744,21 +4755,19 @@ def test_statement_late_enrollment(stateful_api):
 
 
 @pytest.mark.skipif(
-    os.getenv("ANTFLY_HOURLY_ENROLL_LOCAL") != "1",
-    reason="requires a disposable enrolled Raft fixture",
+    bool(os.getenv("ANTFLY_STATEFUL_URL")), reason="requires a disposable local root"
 )
+@pytest.mark.fresh_antfly_process(raft_data_config={})
 @pytest.mark.parametrize("create_late", [False, True], ids=["initial", "late"])
 def test_hourly_index_activation_write(stateful_api, create_late):
-    assert not os.getenv("ANTFLY_STATEFUL_URL")
-    assert os.getenv("ANTFLY_E2E_STATEFUL_RAFT") == "1"
-    assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
     api = stateful_api
-    enroll_local_owner(api)
+    assert api.uses_stateful_raft and api._server.root_enrollment_ns is not None
     hours, _ = hourly_fields()
     name = f"hourly_activation_{time.time_ns()}"
     path = f"/tables/{name}"
     config, recipe = hourly_config(1, "backfill" if create_late else "indexed")
     finish_create_table(api, name, api._request("POST", path, config))
+    assert api.get_table(name).get("statement_ready") is True
     confirm_batch(api, name, {"first": {"at": hours[0]}}, indexed=not create_late)
     if create_late:
         api._request("POST", path + "/indexes/counts", recipe).raise_for_status()

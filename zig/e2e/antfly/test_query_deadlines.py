@@ -65,15 +65,10 @@ def _timeout_count(server):
 
 @pytest.mark.parametrize("num_shards", [1, 2])
 def test_query_timeout_budget_survives_routing(stateful_api, num_shards):
-    if os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"):
-        from test_hourly_statement import enroll_local_owner
-
-        assert os.getenv("ANTFLY_E2E_STATEFUL_RAFT") == "1"
-        assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
-        assert not os.getenv("ANTFLY_STATEFUL_URL")
-        enroll_local_owner(stateful_api)
     table = f"query_deadline_{num_shards}"
     stateful_api.create_table(table, num_shards=num_shards)
+    if stateful_api.uses_stateful_raft:
+        assert stateful_api.get_table(table).get("statement_ready") is True
     # A write acknowledgement does not guarantee full-text visibility. Wait
     # for the searched index before asserting deadline behavior.
     stateful_api.batch_write(

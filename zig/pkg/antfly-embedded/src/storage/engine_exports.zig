@@ -1200,7 +1200,11 @@ fn exportBackupCohortPortable(self: *DB, handle: @import("db/native_backup_seal.
     return .{ .value = {} };
 }
 
-fn timelineMergeDocumentsPage(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, after_key: ?[]const u8) engine.Outcome([]const @import("db/merge_contract.zig").TimelineDocument) {
+fn timelineMergeDigest(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, version_floor: ?u64, deadline_ns: u64) engine.Outcome([32]u8) {
+    return .{ .value = self.timelineMergeDigest(alloc, group, range, version_floor, deadline_ns) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn timelineMergeDocumentsPage(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, after_key: ?[]const u8) engine.Outcome(@import("db/merge_contract.zig").TimelinePage) {
     return .{ .value = self.timelineMergeDocumentsPage(alloc, group, range, after_key) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 

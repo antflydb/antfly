@@ -19,9 +19,10 @@ to look up prior results and superseded designs.
 
 | Capability | Main implementation | Evidence still required |
 | --- | --- | --- |
-| Simplification | Main uses one decoder vote, durable format and decision path. There is no query publication archive or cross-shard migration round. CREATE publishes one complete, signed cover. | Test direct Raft install, QuePaxa prefix handoff and both engines after owner loss. Require zero query-driven metadata writes, one native lifetime per statement and no leaked ownership on error. Verify Lite independently. |
+| Simplification | Main uses one decoder vote, durable format and decision path. One operation identifies the required installation action. There is no query publication archive or cross-shard migration round. CREATE publishes one complete, signed cover. | Test direct Raft install, QuePaxa prefix handoff and both engines after owner loss. Require zero query-driven metadata writes, one native lifetime per statement and no leaked ownership on error. Verify Lite independently. |
+| Topology | Merge uses the split successor protocol with two parents. A private receiver cursor survives leader change. Only the signed successor replaces both parents. | Require exact donor and receiver inventories on every voter, no partial publication, donor retirement, full recovery after interruption and safe rollback on incompatible rows. |
 | Native visibility | Raft and QuePaxa initialize a durable timeline on CREATE. Lite keeps its existing native path. | Fresh Raft and QuePaxa clusters must survive split, failover, restart and lost acknowledgments without consulting earlier queries. |
-| Statement execution | Primary, index and temporal readers belong to one statement. Exact fallback keeps the same cut. | Repeat #2164 with one proof per shard, exact hourly buckets and one batch version. Cover hybrid, scoped, Lake replacement, graphs, joins and deferred fetches. No avoidable 503s or timeouts. |
+| Statement execution | Primary, index and temporal readers belong to one statement. Sorted first pages and exact fallback keep the same cut. Retained page replay has a separate explicit lifetime. | Repeat #2164 with one proof per shard, exact hourly buckets and one batch version. Cover hybrid, scoped, Lake replacement, graphs, joins and deferred fetches. No avoidable 503s or timeouts. |
 | Commit completion | A durable decision, participant visibility and derived coverage have distinct guarantees. | Verify coordinator projection can depend on followers. Confirm recovery at write level cannot satisfy a later indexed barrier prematurely. |
 | Bounded lifetime | Sealed windows coalesce independently of active writes. Maintenance shares bounded worker capacity. | Require writer progress, release on cancellation or failure, and two independent zero-debt observations within 30 seconds after the last confirmed write. Check memory, WAL and compaction pressure. |
 | Diagnostics and speed | Query profiles and transaction timings feed the local qualification harness. | Correlate slow requests and their critical workers. Compare identical optimized 120k workloads without competing builds. Report cold and steady-state latency separately. |
@@ -45,12 +46,14 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Run 2127m12](published-search-reads-evidence.md#main-run-2127m12)
-passed the Lite, graph, hourly, ranked, recovery and join groups. Two
-compiled storage-owner fixtures still created an unmarked table and then
-asked for its timeline. Recheck those fixtures alongside rejection of
-unmarked creates, split admission before PREPARE, rewrites, and grouped
-unit reads on different posting and payload owners.
+[Qualification through 2127m25](published-search-reads-evidence.md#main-runs-2127m15-through-2127m25)
+covers the owner fixture repairs, ordered visibility, ranked reads and
+two-parent certificate validation. Outstanding gates include the ordered
+copy stack failure, production replay divergence, the public cluster's
+installation failures and the wired two-parent transfer. Rerun sorted
+first pages against retained continuations, restore and schema admission,
+then verify both merge directions on Raft and QuePaxa with a lost reply,
+an interrupted transfer, ordered rollback and a cold restart.
 
 The [pre-cutover checks](published-search-reads-evidence.md#main-runs-2127m6-through-2127m9)
 are reference results. Requalify the native build with the standard test

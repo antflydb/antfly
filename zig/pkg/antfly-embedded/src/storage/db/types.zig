@@ -273,6 +273,12 @@ pub const MergeReplicationCheckpoint = struct {
     page_receiver_namespace: ?doc_identity_mod.Namespace = null,
     /// Exact source layouts installed once with the protocol-15 copy receipt.
     page_source_catalogs: ?@import("artifact_inventory.zig").Catalogs = null,
+    /// Statement copies carry the frozen allocator even if no row survives.
+    timeline_version_floor: u64 = 0,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "timeline_version_floor") and self.timeline_version_floor == 0;
+    }
 };
 
 /// Private data-Raft command used by the distributed transaction protocol.
@@ -571,6 +577,9 @@ pub const BatchRequest = struct {
     /// Internal identity context for receiver-side merge copy and rollback
     /// batches. Public batch parsing never sets it.
     merge_replication: ?MergeReplicationContext = null,
+    /// One exact timestamp (or explicit absence) per ordered merge write.
+    /// Only the typed merge envelope can populate these during replay.
+    timeline_merge_timestamps: []const ?@import("merge_contract.zig").TimelineTimestamp = &.{},
     /// Separate effect-bearing command; never combined with a checkpoint.
     merge_page: ?@import("merge_page_contract.zig").Command = null,
     /// Private ordered receiver-local certification of one imported proof.
@@ -674,6 +683,8 @@ pub const BatchRequest = struct {
         var rest = self;
         rest.merge_checkpoint = null;
         rest.merge_replication = null;
+        if (self.timeline_merge_timestamps.len != self.writes.len) return error.InvalidBatchRequest;
+        rest.timeline_merge_timestamps = &.{};
         rest.writes = &.{};
         rest.deletes = &.{};
         if (rest.source_producer == .ordinary) rest.source_producer = .unlabelled;
@@ -688,10 +699,16 @@ pub const BatchRequest = struct {
         }
         if ((self.writes.len == 0) == (self.deletes.len == 0)) return error.InvalidBatchRequest;
         const keys = @import("../internal_keys.zig");
-        for (self.deletes) |document| if (keys.isMutationMetadataKey(document) or keys.isControlRecordKey(document))
-            return error.InvalidBatchRequest;
+        const limits = @import("merge_contract.zig").TimelineDocument;
+        if (self.writes.len > limits.max_rows or self.deletes.len > limits.max_rows) return error.InvalidBatchRequest;
+        for (self.deletes, 0..) |document, i| {
+            if (document.len == 0 or document.len > limits.max_cursor_bytes or
+                keys.isMutationMetadataKey(document) or keys.isControlRecordKey(document) or
+                (i != 0 and !std.mem.lessThan(u8, self.deletes[i - 1], document))) return error.InvalidBatchRequest;
+        }
         for (self.writes, 0..) |row, i| {
-            if (keys.isMutationMetadataKey(row.key) or keys.isControlRecordKey(row.key) or
+            if (row.key.len == 0 or row.key.len > limits.max_cursor_bytes or
+                keys.isMutationMetadataKey(row.key) or keys.isControlRecordKey(row.key) or
                 row.prepared_domain != null or row.json_null_fields.len != 0 or
                 (i != 0 and !std.mem.lessThan(u8, self.writes[i - 1].key, row.key))) return error.InvalidBatchRequest;
         }
@@ -763,6 +780,13 @@ pub const BatchRequest = struct {
         inline for (comptime std.meta.fieldNames(@This())) |reflected_name| {
             // Process-local; the wire carries no field for it.
             if (comptime std.mem.eql(u8, reflected_name, "seed_report")) continue;
+            if (comptime std.mem.eql(u8, reflected_name, "timeline_merge_timestamps")) {
+                if (self.timeline_merge_timestamps.len != 0) {
+                    try jw.objectField(reflected_name);
+                    try jw.write(self.timeline_merge_timestamps);
+                }
+                continue;
+            }
             // Old typed readers expect this field to be absent from legacy
             // batches. The versioned envelopes carry it only when selected.
             if (comptime std.mem.eql(u8, reflected_name, "bind_context_artifact_output") or

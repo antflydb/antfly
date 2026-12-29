@@ -3797,12 +3797,16 @@ pub const ProvisionedTableReadSource = struct {
                     // A failed capture can leave an unconsumed remote
                     // preparation. A successful pin transferred ownership.
                     self.releasePreparation();
-                    self.prepared_remote = try Client.Ranked.prepareTraced(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation, self.graph_indexes.len != 0, self.telemetry_statement_id);
-                    // An independent publication never falls back to an exported
-                    // fence. Joins and graph reads acquire their companion proof.
-                    if (self.publishedRemote()) {
-                        if (!self.prepared_remote.?.local_pin_supported) return error.UnsupportedQueryRequest;
-                    } else if (self.consistency != .stale) try Client.admitTraced(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, self.telemetry_statement_id);
+                    const mode: Client.Ranked.Mode = if (self.graph_indexes.len != 0)
+                        .scoped
+                    else if (self.publishedRemote())
+                        .published
+                    else
+                        .fenced;
+                    self.prepared_remote = try Client.Ranked.prepare(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.encoded, req.execution_deadline_ns, self.admission_deadline_ns, req.cancellation, mode, self.telemetry_statement_id);
+                    // A published pin admits its own prefix. Joins and graph
+                    // reads acquire the companion proof before capture.
+                    if (mode != .published and self.consistency != .stale) try Client.admitTraced(self.alloc, executor, remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, self.telemetry_statement_id);
                 },
             }
         }
