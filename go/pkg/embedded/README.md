@@ -53,15 +53,15 @@ metadata without a library; that setup cannot run or link an application.
 
 ### Embedded inference
 
-`libantfly` always links the inference runtime and executes it in-process (see `zig/COMPILATION.md`'s "C API
+The default `libantfly` build links the inference runtime and executes it in-process (see `zig/COMPILATION.md`'s "C API
 composition" section and `zig/LITE.md`'s "Local Embedded Inference"
 section). Setting `LocalRuntimeConfigured` (below) yields `local_embedded`
 behavior -- an embedded model runtime that runs chunker, embedder, and
 extractor producers configured with `"provider": "antfly"` and no `api_url`
 locally instead of failing or requiring a remote URL -- with the standard
-library and no extra link flags. This makes `libantfly` a much larger shared
-library than before inference was embedded by default; there is no smaller
-inference-free variant to link against instead.
+library and no extra link flags. For remote inference or
+caller-supplied vectors, build `libantfly` with `-Dlocal-inference=false`.
+The same bindings work with either build.
 
 Normal `go test ./...` does not run the C ABI smoke test. The `libantfly`
 build tag means "a built `libantfly` is available to link"; it is not
