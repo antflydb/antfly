@@ -1589,6 +1589,21 @@ fn hasGroundedDescription(u: Unit) bool {
     return std.mem.indexOf(u8, u.grounded_page_json orelse "", "\"generated\":[{") != null;
 }
 
+// Some scans emit a vertical rule as one isolated "I" per line.
+// Only use this shape to request better evidence. Never erase those
+// glyphs, infer a blank page or corroborate them with a footer.
+fn isolatedScanMarks(prefix: []const u8) bool {
+    var lines = std.mem.tokenizeAny(u8, prefix, "\r\n");
+    var count: usize = 0;
+    while (lines.next()) |line| {
+        const mark = std.mem.trim(u8, line, " \t");
+        if (mark.len == 0) continue;
+        if (mark.len != 1 or std.mem.indexOfScalar(u8, "Ii)(", mark[0]) == null or count == 4) return false;
+        count += 1;
+    }
+    return count != 0;
+}
+
 // Hidden marks can mask an otherwise isolated footer. Preserve the
 // native reading while deciding whether to request a review suggestion.
 pub fn sparseHiddenStamp(u: Unit) ?[]const u8 {
@@ -1636,8 +1651,9 @@ pub fn marginOnlyStamp(u: Unit) bool {
     const id = @import("pdf_evidence.zig").nativeStamp(text) orelse return false;
     if (!std.mem.endsWith(u8, text, id)) return false;
     const header = std.mem.trimEnd(u8, text[0 .. text.len - id.len], &std.ascii.whitespace);
-    const edge_mark = header.len == 1 and std.ascii.isAlphabetic(header[0]);
-    if (header.len == 0 or header.len > 48 or std.mem.indexOfAny(u8, header, "\r\n\t|<>[]") != null or
+    const isolated = isolatedScanMarks(header);
+    const edge_mark = isolated or (header.len == 1 and std.ascii.isAlphabetic(header[0]));
+    if (header.len == 0 or header.len > 48 or (!isolated and std.mem.indexOfAny(u8, header, "\r\n\t|<>[]") != null) or
         (!edge_mark and !hasMeaningfulOcrContent(header)) or std.ascii.findIgnoreCase(header, "redact") != null) return false;
     const id_start = std.mem.trimEnd(u8, u.text, &std.ascii.whitespace).len - id.len;
     var end: usize = 0;
@@ -1650,7 +1666,9 @@ pub fn marginOnlyStamp(u: Unit) bool {
         if (next <= id_start) {
             // Font ascenders and side bearings may overhang the media
             // box slightly. Require real overlap and bound the overhang.
-            const slack = @min(2.0, height / 256);
+            // A narrow rule can extend beyond the edge by its own
+            // width. Never apply that allowance to a word or number.
+            const slack = if (isolated) @min(b[2] - b[0], @min(6.0, height / 96)) else @min(2.0, height / 256);
             if (b[0] < bounds[0] - slack or b[2] > bounds[2] + slack or b[1] < bounds[1] or b[3] > bounds[3] + slack) return false;
             if (edge_mark) {
                 const edge = (bounds[2] - bounds[0]) / 64;
@@ -1751,7 +1769,7 @@ pub fn missingContactLabels(text: []const u8) bool {
 pub fn numberedLabel(word: []const u8) bool {
     const dot = std.mem.lastIndexOfScalar(u8, word, '.') orelse return false;
     if (dot == 0 or !std.ascii.isDigit(word[dot - 1])) return false;
-    for ([_][]const u8{ "jpg", "jpeg", "png", "tif", "tiff", "gif", "bmp", "heic", "webp", "cr2", "cr3", "nef", "arw", "dng", "psd" }) |ext| {
+    for ([_][]const u8{ "jpg", "jpeg", "png", "tif", "tiff", "gif", "bmp", "heic", "webp", "cr2", "cr3", "nef", "arw", "dng", "psd", "dcr" }) |ext| {
         if (std.ascii.eqlIgnoreCase(word[dot + 1 ..], ext)) return true;
     }
     return false;
@@ -1828,31 +1846,58 @@ pub fn hasNumberedPhotoLabels(text: []const u8) bool {
     return contactCounts(text).labels >= 4;
 }
 
-/// A strict fall in the number of printed labels is evidence of loss
-/// even when the reader produced a syntactically successful answer.
-/// Ignore placeholder targets. A count alone never authorizes replacement.
+/// An unchanged count can conceal a duplicate replacing a different
+/// printed name. Check ordered coverage, including multiplicity. A gap
+/// only records a disagreement and never authorizes text substitution.
 pub fn contactLabelsLost(before: []const u8, after: []const u8) bool {
     if (std.mem.indexOfScalar(u8, before, '.') == null) return false;
-    const frozen = contactCounts(before);
-    return frozen.labels >= 4 and frozen.images >= 4 and contactCounts(after).labels < frozen.labels;
+    var old = ContactLabels{ .rest = before };
+    var current = ContactLabels{ .rest = after };
+    var count: usize = 0;
+    var lost = false;
+    while (old.next()) |expected| {
+        count += 1;
+        if (!lost) {
+            while (current.next()) |actual| {
+                if (std.mem.eql(u8, expected, actual)) break;
+            } else lost = true;
+        }
+        if (lost and count >= 4 and old.images >= 4) return true;
+    }
+    return lost and count >= 4 and old.images >= 4;
 }
 
-fn contactCounts(text: []const u8) struct { images: usize, labels: usize } {
-    var rest = text;
-    var images: usize = 0;
-    var labels: usize = 0;
-    while (nextContactToken(&rest)) |token| {
-        if (token[0] == '<') continue;
-        if (std.mem.startsWith(u8, token, "![")) {
-            if (std.mem.indexOf(u8, token, "](") != null and token[token.len - 1] == ')') images += 1;
-            continue;
-        }
-        var words = std.mem.tokenizeAny(u8, token, "|,;()[]\"");
-        while (words.next()) |word| {
-            if (numberedLabel(word)) labels += 1;
+// Both the router and the witness check must skip markup and synthetic
+// attachment targets identically. Borrow each token without a label array.
+const ContactLabels = struct {
+    rest: []const u8,
+    word: []const u8 = "",
+    images: usize = 0,
+
+    fn next(self: *@This()) ?[]const u8 {
+        while (true) {
+            while (self.word.len != 0) {
+                const end = std.mem.indexOfAny(u8, self.word, "|,;()[]\"") orelse self.word.len;
+                const label = self.word[0..end];
+                self.word = if (end < self.word.len) self.word[end + 1 ..] else "";
+                if (numberedLabel(label)) return label;
+            }
+            const token = nextContactToken(&self.rest) orelse return null;
+            if (token[0] == '<') continue;
+            if (std.mem.startsWith(u8, token, "![")) {
+                if (std.mem.indexOf(u8, token, "](") != null and token[token.len - 1] == ')') self.images += 1;
+                continue;
+            }
+            self.word = token;
         }
     }
-    return .{ .images = images, .labels = labels };
+};
+
+fn contactCounts(text: []const u8) struct { images: usize, labels: usize } {
+    var it = ContactLabels{ .rest = text };
+    var labels: usize = 0;
+    while (it.next()) |_| labels += 1;
+    return .{ .images = it.images, .labels = labels };
 }
 
 test "OCR resume contact sheet placeholders are not labels" {
@@ -3312,11 +3357,23 @@ pub fn hasSheetGap(u: Unit) bool {
 
 pub fn sheetGap(u: Unit, images: usize, literal: []const u8, embedded: bool) bool {
     if (images < 4 or u.page_number == null or u.tables_json != null or
-        !std.mem.eql(u8, u.ocr_trigger_reasons orelse "", "too_short") or
         (@hasField(Unit, "page_review") and u.page_review != null)) return false;
+    const trigger = u.ocr_trigger_reasons orelse return false;
+    if (!std.mem.eql(u8, trigger, "too_short") and
+        !(std.mem.eql(u8, trigger, "garbled") and @import("pdf_corroboration.zig").suspect(u.native_text_diagnostics orelse return false))) return false;
     const stamp = @import("pdf_evidence.zig").nativeStamp(literal) orelse return false;
     if (!std.mem.endsWith(u8, std.mem.trimEnd(u8, literal, &std.ascii.whitespace), stamp)) return false;
-    if (embedded) return sparseHiddenStamp(u) != null;
+    // A complete visual response can still omit every filename. The
+    // receipt only routes a bounded alternate read and flags the gap.
+    // Preserve the embedded path's stricter hidden-layer requirements.
+    if (embedded and sparseHiddenStamp(u) != null) return true;
+    const body = std.mem.trimEnd(u8, literal, &std.ascii.whitespace);
+    const prefix = std.mem.trim(u8, body[0 .. body.len - stamp.len], &std.ascii.whitespace);
+    if (prefix.len == 0) return true;
+    // Multiple independently grounded images supply the evidence
+    // missing on a lone scan mark. Outside a sheet require margin geometry.
+    if (prefix.len <= 48 and isolatedScanMarks(prefix) and
+        (!embedded or @import("pdf_corroboration.zig").eligible(u.native_text_diagnostics orelse return false))) return true;
     const counts = contactCounts(literal);
     return counts.labels != 0 and counts.labels < images;
 }

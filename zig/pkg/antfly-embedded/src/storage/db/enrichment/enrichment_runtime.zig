@@ -64827,7 +64827,7 @@ test "content aware OCR requests a private page suggestion for a partially label
     const config = doc.Config{ .pinned_ocr_reader = true, .ocr_model = pin, .ocr_recovery_model = "reader@1", .content_aware = true, .ocr_prompt = "grounding", .max_ocr_recovery_regions = 1 };
     const frames = "![image](0,100,450,430) Photo\n![image](500,100,950,430) Photo\n![image](0,500,450,830) Photo\n![image](500,500,950,830) Photo\n";
     const stamp = "ABCD00000012";
-    for ([_][]const u8{ "01.JPG\n03.JPG\n", "01.JPG\n02.JPG\n03.JPG\n04.JPG\n", "" }, 0..) |labels, index| {
+    for ([_][]const u8{ "01.JPG\n03.JPG\n", "01.JPG\n02.JPG\n03.JPG\n04.JPG\n", "", "", "" }, 0..) |labels, index| {
         var unit = try cloneDocumentExtractionUnit(a, .{
             .unit_id = @constCast("page:1"),
             .unit_type = @constCast("page"),
@@ -64837,7 +64837,7 @@ test "content aware OCR requests a private page suggestion for a partially label
             .native_text_diagnostics = .{ .source_run_count = 2, .emitted_run_count = 2, .invisible_runs = 1, .semantic_coverage = .partial, .has_nontext_visual = true, .glyph_mappings = .{ .fallback = 15 } },
             .ocr_rendered_width = 512,
             .ocr_rendered_height = 512,
-            .text = @constCast(if (index == 2) "IN\n" ++ stamp else stamp),
+            .text = @constCast(if (index == 2) "IN\n" ++ stamp else if (index == 4) "I\n" ++ stamp else stamp),
             .ocr_attempted = true,
             .ocr_trigger_reasons = @constCast("too_short"),
         });
@@ -64847,6 +64847,15 @@ test "content aware OCR requests a private page suggestion for a partially label
         const response = try std.json.Stringify.valueAlloc(a, .{.{ .text = text, .completion = "complete" }}, .{});
         try applyRuntimeGeneratedUnitText(a, a, &unit, response, "ocr_text", "completed", .ocr, .structured_reader, .{ .grounded_reader = pin }, "grounding");
         try std.testing.expectEqual(index != 1, doc.hasSheetGap(unit));
+        try std.testing.expect(!doc.sheetGap(unit, 3, stamp, false));
+        try std.testing.expect(!doc.sheetGap(unit, 9, "The gallery\n" ++ stamp, false));
+        try std.testing.expect(!doc.sheetGap(unit, 9, "123\n" ++ stamp, false));
+        try std.testing.expect(doc.sheetGap(unit, 9, "I\n" ++ stamp, false));
+        var noisy = unit;
+        noisy.ocr_trigger_reasons = @constCast("garbled");
+        try std.testing.expect(doc.sheetGap(noisy, 9, "IM012.DCR\n" ++ stamp, false));
+        noisy.native_text_diagnostics.?.invisible_runs = 0;
+        try std.testing.expect(!doc.sheetGap(noisy, 9, "IM012.DCR\n" ++ stamp, false));
         var nested = unit;
         nested.ocr_output_quality = @constCast("{\"prior\":{\"grounded_sheet_gap\":true}}");
         try std.testing.expect(!doc.hasSheetGap(nested));
@@ -64895,7 +64904,7 @@ test "content aware OCR hidden marks cannot prevent review of a grounded footer"
         } else try std.testing.expect(recoveryRoute(conf, failed) == .quality_retry);
         failed.extraction_warning = @constCast("ReadExecutionTimeout");
         try std.testing.expect(recoveryRoute(conf, failed) == null);
-        for ([_][]const u8{ "42.3", "A", "2025 •", "表", "10 | •" }) |body| {
+        for ([_][]const u8{ "42.3", "A", "2025 •", "表", "10 | •", "II", "1", "I\n1", "I\nI\nI\nI\nI" }) |body| {
             const text = try std.mem.concat(a, u8, &.{ body, "\nABCD00000012" });
             defer a.free(text);
             var other = unit;
@@ -64988,6 +64997,20 @@ test "PDF evidence margin-only native spans cannot corroborate bands in the body
     try std.testing.expect(failedStampReview(conf, unit));
     regions[0].bbox = .{ 240, 240, 242, 252 };
     try std.testing.expect(recoveryRoute(conf, unit) == .regions);
+    unit.text = @constCast("I\ni\nAB00000012\n");
+    regions[0] = .{ .span = .{ 0, 1 }, .bbox = .{ 790, 240, 796, 252 } };
+    regions[1] = .{ .span = .{ 2, 3 }, .bbox = .{ 790, 120, 794, 130 } };
+    regions[2] = .{ .span = .{ 4, 14 }, .bbox = .{ 700, -14, 784, 2 } };
+    unit.text_regions = &regions;
+    try std.testing.expect(failedStampReview(conf, unit));
+    regions[1].bbox = .{ 240, 120, 242, 130 };
+    try std.testing.expect(!failedStampReview(conf, unit));
+    regions[1].bbox = .{ 790, 120, 794, 130 };
+    regions[0].bbox[2] = 805;
+    try std.testing.expect(!failedStampReview(conf, unit));
+    regions[0].bbox[2] = 796;
+    unit.extraction_warning = @constCast("ReadExecutionTimeout");
+    try std.testing.expect(recoveryRoute(conf, unit) == null);
 }
 
 test "PDF evidence failed contact sheets use one private plain suggestion without a detector frame" {
@@ -66000,6 +66023,15 @@ test "content aware OCR retains a verified literal without contaminating groundi
         try std.testing.expectEqualStrings("Album of photographs 01.JPG 02.JPG 03-partial", abbreviated.text);
         abbreviated.text = @constCast("01.JPG 02.JPG 03.JPG 04.JPG");
         try std.testing.expect(try missingContactReceipt(old, abbreviated, "units", 7, "fp", digest) == null);
+        abbreviated.text = @constCast("01.JPG | 02.JPG 01.JPG 02.JPG");
+        try std.testing.expect(try missingContactReceipt(old, abbreviated, "units", 7, "fp", digest) != null);
+        abbreviated.text = @constCast("01.JPG 03.JPG 02.JPG 04.JPG");
+        try std.testing.expect(try missingContactReceipt(old, abbreviated, "units", 7, "fp", digest) != null);
+        abbreviated.text = @constCast("00.JPG 01.JPG 02.JPG 03.JPG 04.JPG");
+        try std.testing.expect(try missingContactReceipt(old, abbreviated, "units", 7, "fp", digest) == null);
+        old.text = @constCast(tile ++ tile ++ tile ++ tile ++ "01.JPG 01.JPG 02.JPG 04.JPG");
+        abbreviated.text = @constCast("01.JPG 02.JPG 04.JPG ![image](01.JPG)");
+        try std.testing.expect(try missingContactReceipt(old, abbreviated, "units", 7, "fp", digest) != null);
         old.source_sha256 = null;
         try std.testing.expect(try missingContactReceipt(old, candidate, "units", 7, "fp", digest) == null);
     }

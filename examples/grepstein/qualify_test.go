@@ -878,7 +878,7 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 				}
 				return
 			}
-			if err != nil || q.Compared != 2 || q.SecondaryCompared != 2 || q.Complete || q.IncompleteUnits != 1 || len(issues) != 2 || issues[0] != (literalIssue{ID: "pdf", Page: 26, Generation: 3, Reason: "failed_ocr", V1Issue: "new_ocr_failure"}) || issues[1] != (literalIssue{ID: "pdf", Page: 27, Generation: 3, Reason: "both_literal_regression", V1Issue: "literal_regression"}) {
+			if err != nil || q.Compared != 2 || q.SecondaryCompared != 2 || q.Complete || q.IncompleteUnits != 1 || len(issues) != 2 || issues[0] != (literalIssue{ID: "pdf", Page: 26, Generation: 3, Reason: "failed_ocr", V1Text: "unchanged", V1Issue: "new_ocr_failure"}) || issues[1] != (literalIssue{ID: "pdf", Page: 27, Generation: 3, Reason: "both_literal_regression", V1Issue: "literal_regression"}) {
 				t.Fatalf("queue=%+v counts=%+v error=%v", issues, q, err)
 			}
 			for _, available := range []bool{false, true} {

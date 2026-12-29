@@ -23,15 +23,15 @@ import (
 
 // The queue can explain a legacy contact sheet without changing a single
 // byte of either transcript, the comparison hash or the decision to review.
-// Only inspect a bounded, machine-marked hybrid with a grid of attachments.
+// Only inspect a bounded machine reading with a grid of attachments.
 const embeddedRows = "\n\n--- Embedded PDF rows preserved for numeric accuracy ---\n"
 
-var numberedPhoto = regexp.MustCompile(`(?i)\b[a-z0-9_-]*[0-9]\.(?:jpe?g|png|tiff?|gif|bmp|heic|webp|cr[23]|nef|arw|dng|psd)\b`)
+var numberedPhoto = regexp.MustCompile(`(?i)\b[a-z0-9_-]*[0-9]\.(?:jpe?g|png|tiff?|gif|bmp|heic|webp|cr[23]|dcr|nef|arw|dng|psd)\b`)
 var sheetAttachment = regexp.MustCompile(legacyAttachment)
 var sheetMarkup = regexp.MustCompile(`!\[[^]\n]*\]\([^()\n]*\)|<[^<>]*>`)
 
 func (ref *literalBaseline) contactHint(n int, candidate string) string {
-	if ref == nil || n < 1 || n > len(ref.pages) || !ref.hybrids[n] {
+	if ref == nil || n < 1 || n > len(ref.pages) || (!ref.hybrids[n] && !ref.sheets[n]) {
 		return ""
 	}
 	text := ref.pages[n-1]
@@ -39,7 +39,7 @@ func (ref *literalBaseline) contactHint(n int, candidate string) string {
 		return ""
 	}
 	grid, extra, ok := strings.Cut(text, embeddedRows)
-	if !ok || strings.Contains(extra, embeddedRows) || !strings.Contains(grid, "<table>") ||
+	if ok != ref.hybrids[n] || strings.Contains(extra, embeddedRows) || !strings.Contains(grid, "<table>") ||
 		!strings.Contains(grid, "</table>") || len(sheetAttachment.FindAllStringIndex(grid, 4)) < 4 {
 		return ""
 	}
@@ -63,6 +63,9 @@ func (ref *literalBaseline) contactHint(n int, candidate string) string {
 	// run down columns. Confirm multiplicity before calling it a repeat.
 	if !slices.Equal(names, labels(candidate)) {
 		return "check_grid_labels"
+	}
+	if !ok {
+		return "check_grid_positions"
 	}
 	appended := labels(extra)
 	slices.Sort(names)

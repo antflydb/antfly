@@ -40,12 +40,15 @@ const (
 // A worker retains at most one source window per frozen producer. Neither a generated
 // description nor a stamp establishes that the literal page survived.
 type literalOrigin struct {
-	legacyHybrid bool
-	nativeText   bool
+	legacyMachine bool
+	legacyHybrid  bool
+	nativeText    bool
 }
 type literalVisitor func(page int, text string, origin literalOrigin) error
 
 type literalBaseline struct {
+	machine      []bool
+	sheets       map[int]bool
 	hybrids      map[int]bool
 	native       []bool
 	newFailures  []int
@@ -60,7 +63,7 @@ type literalBaseline struct {
 // Failures remain fatal for qualification and whole-page verification.
 type failureReport struct {
 	pages   []int
-	add     func(page int, reason string, solidPanel bool, primaryIssue string)
+	add     func(page int, issue literalIssue)
 	preview *repairPreview
 	// Enabled only for a completed page in a window with inherited failures.
 	// Any unsafe failed unit, including one after the selected page, vetoes it.
@@ -116,12 +119,19 @@ func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, 
 	remaining := 8 << 20
 	_, err = walkLiteralPages(ctx, client, tableURL, record.ID, ref.snapshot.URL, ref.snapshot.Count, profile, name, *old.Attempted, true, old.Pages, &old, nil, func(n int, text string, origin literalOrigin) error {
 		// Bound both backing bytes and per-page entries, including blank pages.
-		if len(text)+17 > remaining {
+		if len(text)+18 > remaining {
 			return fmt.Errorf("%s: baseline window too large", record.ID)
 		}
-		remaining -= len(text) + 17
+		remaining -= len(text) + 18
 		ref.native = append(ref.native, origin.nativeText)
-		if origin.legacyHybrid {
+		ref.machine = append(ref.machine, origin.legacyMachine)
+		if origin.legacyMachine && !origin.legacyHybrid && len(text) <= maxSheetBytes && strings.Contains(text, "<table>") && strings.Contains(text, "![image](image_") {
+			if ref.sheets == nil {
+				ref.sheets = make(map[int]bool)
+			}
+			ref.sheets[n] = true
+		}
+		if origin.legacyHybrid && origin.legacyMachine {
 			if ref.hybrids == nil {
 				ref.hybrids = make(map[int]bool)
 			}

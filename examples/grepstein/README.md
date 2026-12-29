@@ -1551,14 +1551,55 @@ Qualification retries an interrupted manifest or unit read at most twice
 with the same cursor and snapshot. It stops on a changed generation or a
 conflict. It never replays an export, review or write.
 
+A failed page can include `error_code`, `recovery_result` and
+`v1_text_change`. The last field compares fallback bytes to the frozen
+literal baseline. Values are `unchanged`, `shorter`, `longer` and `changed`
+for different text of equal size. A length change tells you where to
+investigate. It provides no evidence of correctness. An unchanged
+transcript with a new failure still blocks publication.
+
 On older contact sheets, `v1_contact_labels` and `v2_contact_labels`
 can help explain a discrepancy. With `repeated_layer_labels`, numbered
 filenames match the OCR grid in order and recur in the appended text
 layer. Check the other text, cell positions and original page too.
 `check_grid_labels` flags a difference from the grid. With
 `check_layer_labels` the extra layer has different filenames or counts.
+`check_grid_positions` means the printed names match a simple grid
+in order. Check the layout and any surrounding text against the PDF.
 These are hints for reviewers. The complete readings still determine
 the comparison and its fingerprint.
+
+For `available` against serving v1, a machine-generated attachment grid
+can become one line per filename. Each row must have matching placeholder
+and label counts. The candidate must preserve every numbered filename,
+its order, repeated entries, the heading, any credit and the footer.
+PDF text spans must cover every line within the unrotated page and put labels in the same rows
+from left to right. Missing boxes, mixed cells and appended layers keep
+the discrepancy open. An exact retained OCR transcript can also preserve
+a bare less-than sign or a standard unchecked checkbox in a valid table.
+These checks leave review fingerprints, warnings, corrections and the
+`complete` policy intact.
+
+To replay a private, independently checked snapshot without serving data,
+run this from `examples/grepstein` on each target branch.
+
+```sh
+GOWORK=off GOEXPERIMENT=simd GREPSTEIN_FROZEN_PDF=/private/path/windows.ndjson \
+  go test -run '^TestFrozenPDFQualification$' -count=1 -timeout 20m -v .
+```
+
+Start the newline-delimited file with `{"records":1,"pages":2}` using
+the totals for the capture. Supply one line per record with `id`, `doc`
+(the frozen document), `pages`, `previous` and `candidate` (relative
+directories), `expected` (sorted distinct blocked original page numbers,
+including `[]` for clear records), and `rejected` (whether a refresh was
+rejected). Keep all files private. Use `v1` and `v2` in the previous
+directory and `v3_preserved` in the candidate directory. Each stem needs
+a `.json` page array in source order and a `-receipt.json` raw artifact
+response. Compare changes against the prior capture before updating the
+expected pages. The test supplies empty journal heads, runs entirely
+in process and has no promotion or inference path. Run live qualification
+separately to check current generations, reviews and indexed search.
 
 A quality issue can also carry a `recovery_interruption` code, even when
 the manifest reports zero failed OCR pages. Check reader readiness and

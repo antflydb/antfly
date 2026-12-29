@@ -62,6 +62,32 @@ func recoveryInterruption(warning string, receipt recoveryReceipt) string {
 	return m[1]
 }
 
+// Emit only known machine codes, never the page text or an arbitrary
+// upstream diagnostic. Size describes the fallback, not its accuracy.
+var terminalRecovery = regexp.MustCompile(`; region_recovery=(footer_echo|generated_description|missing_reference|insufficient_band_reference|reference_mismatch|partial|no_supported_layout|unsupported_geometry|output_limit|ReadOutputTruncated|DocumentUnresolved|review_only|unpinned_reader)(?:; region_preflight=true)?; region_calls=[0-8]$`)
+
+func failedReading(old, text, warning string) literalIssue {
+	issue := literalIssue{Reason: "failed_ocr"}
+	switch {
+	case old == text:
+		issue.V1Text = "unchanged"
+	case len(text) < len(old):
+		issue.V1Text = "shorter"
+	case len(text) > len(old):
+		issue.V1Text = "longer"
+	default:
+		issue.V1Text = "changed"
+	}
+	f := ocrFailure{Message: warning}
+	if f.guidance() != "" {
+		issue.ErrorCode = f.code()
+	}
+	if result := terminalRecovery.FindStringSubmatch(warning); result != nil {
+		issue.Recovery = result[1]
+	}
+	return issue
+}
+
 var errPublicationFailed = errors.New("document_artifact_publication_failed")
 
 // Standalone returns a coded conflict. Hosted deployments may wrap it in
@@ -149,13 +175,16 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		}
 		if profile.Evidence == pdfPageEvidence && !visual && (unitsArtifact != corpusUnits || visit != nil) {
 			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status", "provenance.tasks", "provenance.quality"}
-			if baseline != nil && len(comparisons) != 0 && comparisons[0].report != nil {
+			if baseline != nil && (unitsArtifact == corpusUnits || unitsArtifact == secondaryUnits) {
 				body["fields"] = append(body["fields"].([]string), "provenance.extraction_warning")
 			} else if review != nil || unitsArtifact == correctedUnits {
 				body["fields"] = append(body["fields"].([]string), "provenance.extraction_warning", "provenance.ocr_recovery")
 			}
 			if unitsArtifact == correctedUnits {
 				body["fields"] = append(body["fields"].([]string), "provenance.ocr_output_quality", "provenance.native_text_diagnostics", "provenance.ocr_trigger_reasons")
+				if len(comparisons) != 0 && comparisons[0].needsSheetRegions(units, pageSize) {
+					body["fields"] = append(body["fields"].([]string), "provenance.text_regions", "provenance.page_bbox", "provenance.page_rotation")
+				}
 				// A failed window has a mandatory preview. For ordinary
 				// comparisons, inspect the lightweight fields first. Avoid
 				// downloading every sibling's frame on an unrelated review.
@@ -217,6 +246,8 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 									Partial  bool     `json:"partial_review"`
 								} `json:"quality"`
 								Method          string          `json:"method"`
+								PageBox         json.RawMessage `json:"page_bbox"`
+								Rotation        *int            `json:"page_rotation"`
 								Regions         json.RawMessage `json:"text_regions"`
 								Model           string          `json:"reader_model"`
 								Revision        string          `json:"reader_revision"`
@@ -335,7 +366,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					if len(comparisons) == 0 || comparisons[0].report == nil || comparisons[0].report.add == nil {
 						return false
 					}
-					comparisons[0].report.add(units+1, code, false, "")
+					comparisons[0].report.add(units+1, literalIssue{Reason: code})
 					return true
 				}
 				var reason string
@@ -381,6 +412,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						// A completed legacy read can have a partial quality task.
 						// Its standalone attachment markers are still synthetic.
 						text = legacyLiteral(text)
+						origin.legacyMachine = !p.Quality.Verified && !p.Quality.Partial && !slices.Contains(p.Quality.Reasons, "partial_review") && !slices.Contains(p.Quality.Reasons, "reviewed_transcript")
 						for token := range strings.SplitSeq(p.Warning, ";") {
 							if strings.TrimSpace(token) == "ocr_numeric_table_hybrid" {
 								origin.legacyHybrid = true
@@ -459,6 +491,20 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						}
 						report := comparisons[0].report
 						human := p.Quality.Verified || p.Quality.Partial || slices.Contains(p.Quality.Reasons, "partial_review") || slices.Contains(p.Quality.Reasons, "reviewed_transcript")
+						// Preserve the strict two-reference change and binding in
+						// the journal. Only serving-v1 availability can use a
+						// representation proof, never a failed or reviewed read.
+						if comparisons[0].availableV1 && issue != "" && !human && proof.Correction == nil &&
+							p.Status == "completed" && p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed {
+							ref, n := comparisons[0].primary, units+1
+							if issue == "literal_regression" && p.Method == "ocr_text" && p.Tasks.OCR == "completed" &&
+								ref.sheets[n] && p.Rotation != nil && *p.Rotation == 0 && sheetPreserved(ref.pages[units], text, p.Regions, p.PageBox) {
+								issue = ""
+							} else if issue == "literal_comparison_unsupported" && p.Method == "ocr_retained" &&
+								n <= len(ref.machine) && ref.machine[n-1] && retainedSyntax(ref.pages[units], text) {
+								issue = ""
+							}
+						}
 						if report != nil && report.preview != nil && comparisons[0].previewPage == units+1 {
 							// A failure may authorize a repair only. It never passes
 							// through the verification callback or public export.
@@ -492,9 +538,12 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 								if _, newFailure := slices.BinarySearch(comparisons[0].primary.newFailures, units+1); newFailure {
 									failure = "new_ocr_failure"
 								}
-								report.add(units+1, "failed_ocr", solidPanelHint(p.Trigger, text), failure)
+								detail := failedReading(comparisons[0].primary.pages[units], text, p.Warning)
+								detail.V1Issue = failure
+								detail.SolidPanel = solidPanelHint(p.Trigger, text)
+								report.add(units+1, detail)
 								if change != "" {
-									report.add(units+1, change, false, issue)
+									report.add(units+1, literalIssue{Reason: change, V1Issue: issue, V1Labels: comparisons[0].primary.contactHint(units+1, text), V2Labels: comparisons[0].secondary.contactHint(units+1, text)})
 								}
 							}
 							units++
