@@ -102,6 +102,82 @@ pub const View = struct {
     };
     const Abi = callbacks.Boundary(VTable);
 
+    pub const RequestContext = @import("../api/operation.zig").RequestContext;
+
+    /// Embed in a stable local owner. The request is borrowed only during
+    /// nextControlled, never stored with the snapshot or a suspended portal.
+    /// Keep the compiled View, VTable and foreign callback signature intact.
+    pub const Controlled = struct {
+        owner: *anyopaque,
+        methods: *const Methods,
+        discarded: bool = false,
+
+        pub const Methods = struct {
+            next: *const fn (*anyopaque, std.mem.Allocator, u32, *const RequestContext) anyerror!Page,
+            close: @FieldType(VTable, "close"),
+            range_proofs: @FieldType(VTable, "range_proofs") = null,
+            count_rows: @FieldType(VTable, "count_rows") = null,
+            normalize: @FieldType(VTable, "normalize") = null,
+        };
+        const local: VTable = .{ .next = pull, .close = close, .range_proofs = proofs, .count_rows = count, .normalize = writes };
+
+        pub fn bind(self: *Controlled, owner: *anyopaque, methods: *const Methods, text: ?[32]u8, indexes: ?[32]u8) View {
+            self.* = .{ .owner = owner, .methods = methods };
+            return .{ .ptr = self, .vtable = &local, .text_filter_digest = text, .required_indexes_digest = indexes };
+        }
+        fn cast(raw: *anyopaque) *Controlled {
+            return @ptrCast(@alignCast(raw));
+        }
+        fn read(self: *Controlled, alloc: std.mem.Allocator, limit: u32, request: *const RequestContext) !Page {
+            if (self.discarded) return error.InvalidSqlCursor;
+            return self.methods.next(self.owner, alloc, limit, request);
+        }
+        fn pull(raw: *anyopaque, alloc: std.mem.Allocator, limit: u32) !Page {
+            return cast(raw).read(alloc, limit, &.{});
+        }
+        fn close(raw: *anyopaque) void {
+            const self = cast(raw);
+            self.methods.close(self.owner);
+        }
+        fn count(raw: *anyopaque) !?u64 {
+            const self = cast(raw);
+            const callback = self.methods.count_rows orelse return null;
+            return callback(self.owner);
+        }
+        fn proofs(raw: *anyopaque, alloc: std.mem.Allocator) ![]@import("range_protection.zig").Proof {
+            const self = cast(raw);
+            const callback = self.methods.range_proofs orelse return error.SqlRangeTrackingRequired;
+            return callback(self.owner, alloc);
+        }
+        fn writes(raw: *anyopaque, alloc: std.mem.Allocator, rows: []const types.BatchWrite) ![]types.BatchWrite {
+            const self = cast(raw);
+            const callback = self.methods.normalize orelse return error.UnsupportedSqlExecution;
+            return callback(self.owner, alloc, rows);
+        }
+    };
+
+    /// Foreign and older views keep their original ABI. They can only be
+    /// checked before and after the synchronous call, including at EOF.
+    pub fn nextControlled(self: View, alloc: std.mem.Allocator, limit: u32, request: *const RequestContext) !Page {
+        try request.ensureActive();
+        const local = if (self.boundary_dispatch == Abi.local_dispatch and self.vtable == &Controlled.local) Controlled.cast(self.ptr) else null;
+        const result: anyerror!Page = if (local) |slot| slot.read(alloc, limit, request) else self.next(alloc, limit);
+        var page = result catch |err| {
+            request.ensureActive() catch |inactive| return switch (err) {
+                error.Unauthorized, error.Forbidden, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => err,
+                else => inactive,
+            };
+            return err;
+        };
+        errdefer {
+            // A delivered page may have advanced a stateful owner.
+            if (local) |slot| slot.discarded = true;
+            page.deinit();
+        }
+        try request.ensureActive();
+        return page;
+    }
+
     pub fn countRows(self: View) !?u64 {
         const callback = self.vtable.count_rows orelse return null;
         return Abi.call("count_rows", self.boundary_dispatch, callback, .{self.ptr});

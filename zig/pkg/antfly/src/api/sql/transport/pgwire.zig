@@ -2551,6 +2551,7 @@ const OwnedRead = struct {
     identity: ?http.AuthenticatedIdentity,
     authority: Authority,
     native_adapter: execution.Adapter,
+    page_request: execution.Adapter.PageRequest,
     native_cut: ?*@import("../execution/retained_snapshot.zig").Shared = null,
     decision_runtime: ?@import("antfly_local_sources").functions_runtime.Runtime = null,
     session_id: ?[]u8 = null,
@@ -2653,6 +2654,8 @@ const OwnedRead = struct {
         try credential.bindReadOwner(&self.native_adapter);
         if (request.session_id == null and request.capture_cursor_authority == .none and request.retained_result_allocator == null)
             @import("../execution/managed_relation.zig").configurePlaintextRead(&self.native_adapter, plan.compiled().statement);
+        self.page_request = .{};
+        self.native_adapter.page_request = &self.page_request;
         self.native_adapter.prepared_bindings = try viewBindings(arena, self.authority.request.binding_guard);
         var captured_authorities: std.ArrayListUnmanaged(*const @import("../execution/read_authority.zig").Context) = .empty;
         self.native_adapter.setting_baseline = self.authority.request.setting_baseline;
@@ -2872,6 +2875,11 @@ const OwnedRead = struct {
 
     fn pull(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request, limit: u32) !wire.StreamPage {
         if (self.detached) return error.InvalidSqlBackendResponse;
+        // The guarded backend also checks the statement capsule. Borrow
+        // this Execute's signal without replacing the admission deadline.
+        const previous = self.authority.request.cancel_requested;
+        self.authority.request.cancel_requested = request.cancel_requested;
+        defer self.authority.request.cancel_requested = previous;
         // Retained snapshots have a hard initial statement deadline, even if
         // later Execute messages carry a newer per-request deadline.
         try self.authority.request.check();
@@ -2885,8 +2893,27 @@ const OwnedRead = struct {
             self.native_adapter.active_subtransaction = state.current_subtransaction;
         }
         const revision = self.authority.credential.readRevision();
-        try self.checkPageAccess(alloc, request, null);
-        return self.publishPage(alloc, request, revision, try self.stream.nextBatch(limit));
+        var current = self.native_adapter.context;
+        try self.checkPageAccess(alloc, request, null, &current);
+        return self.publishPage(alloc, request, revision, try self.pullBatch(request, limit, &current));
+    }
+
+    fn pullBatch(self: *OwnedRead, request: wire.Request, limit: u32, current: *const operation.RequestContext) !Pull.BatchPage {
+        try request.check();
+        current.ensureActive() catch |err| return requestError(request, err);
+        self.page_request.active = current;
+        defer self.page_request.active = null;
+        var page = self.stream.nextBatch(limit) catch |err| {
+            current.ensureActive() catch |inactive| return switch (err) {
+                error.Unauthorized, error.Forbidden, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => err,
+                else => requestError(request, inactive),
+            };
+            return requestError(request, err);
+        };
+        errdefer page.deinit();
+        try request.check();
+        current.ensureActive() catch |err| return requestError(request, err);
+        return page;
     }
 
     fn publishPage(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request, revision: ReadRevision, pulled: Pull.BatchPage) !wire.StreamPage {
@@ -2894,7 +2921,7 @@ const OwnedRead = struct {
         errdefer page.deinit();
         // Pulling a page can wait on spill or a remote source. Revalidate
         // while the page is still owned here, before exposing any cells.
-        try self.checkPageAccess(alloc, request, revision);
+        try self.checkPageAccess(alloc, request, revision, null);
         const owner = try alloc.create(PageOwner);
         owner.* = .{ .alloc = alloc, .page = page };
         return .{ .exhausted = page.exhausted, .result = .{
@@ -2923,11 +2950,18 @@ const OwnedRead = struct {
         return context;
     }
 
-    fn checkPageAccess(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request, before_pull: ?ReadRevision) !void {
+    fn checkPageAccess(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request, before_pull: ?ReadRevision, pull_request: ?*operation.RequestContext) !void {
         try self.authority.request.check();
         var authority = self.authority;
         authority.request = request;
         const context = try self.validationContext(alloc, &authority);
+        if (pull_request) |active| {
+            // The full validation context points into this stack frame.
+            // Forward only its platform cutoff and caller-owned signal.
+            active.deadline_ns = context.deadline_ns;
+            active.deadline_io = null;
+            active.cancellation = context.cancellation;
+        }
         const credential = authority.credential;
         // Only plain native grants and filters share this revision. Views,
         // SQL privileges and trusted identities retain their own authorities.
@@ -7414,9 +7448,26 @@ test "SQL pgwire native prepared streams validate catalog changes without a redu
         const owner: *OwnedRead = @ptrCast(@alignCast(stream.context));
         const initial = owner.native_adapter.context.deadline_ns orelse return error.TestUnexpectedResult;
         var resumed = owner.authority;
+        var resume_signal = std.atomic.Value(bool).init(false);
+        resumed.request.cancel_requested = &resume_signal;
         resumed.request.deadline.raw = now.addDuration(.fromSeconds(60));
         const shorter = try owner.validationContext(arena.allocator(), &resumed);
         try std.testing.expect(shorter.deadline_io == null and shorter.deadline_ns.? < initial);
+        var current = owner.native_adapter.context;
+        try owner.checkPageAccess(arena.allocator(), resumed.request, null, &current);
+        try std.testing.expect(current.deadline_io == null and current.deadline_ns.? < initial);
+        resume_signal.store(true, .release);
+        try std.testing.expectError(error.Canceled, current.ensureActive());
+        try owner.native_adapter.context.ensureActive();
+        resume_signal.store(false, .release);
+        {
+            var second = try stream.next(stream.context, arena.allocator(), resumed.request, 1);
+            defer second.result.deinit();
+            try std.testing.expectEqual(1, second.result.rowCount());
+        }
+        try std.testing.expect(owner.page_request.active == null);
+        try std.testing.expect(owner.authority.request.cancel_requested == &canceled);
+        try std.testing.expectEqual(initial, owner.native_adapter.context.deadline_ns.?);
         resumed.request.deadline.raw.nanoseconds = std.math.maxInt(i96);
         const longer = try owner.validationContext(arena.allocator(), &resumed);
         try std.testing.expectEqual(initial, longer.deadline_ns.?);
@@ -7673,10 +7724,10 @@ test "SQL pgwire native COPY originals stream PostgreSQL byte contracts over dur
                     var region: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
                     defer region.deinit();
                     const revision = credential.readRevision();
-                    try owner.checkPageAccess(region.allocator(), req, null);
+                    try owner.checkPageAccess(region.allocator(), req, null, null);
                     var batch = try owner.stream.nextBatch(size);
                     defer batch.deinit();
-                    if (variant == 1) try owner.checkPageAccess(region.allocator(), req, revision);
+                    if (variant == 1) try owner.checkPageAccess(region.allocator(), req, revision, null);
                     count += batch.values.len();
                     if (batch.exhausted) break;
                 }

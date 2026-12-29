@@ -51,6 +51,7 @@ pub const Client = struct {
     connection: u128,
     sequence: u64 = 0,
     poisoned: std.atomic.Value(bool) = .init(false),
+    pages: reads.RelationalReadView.Controlled = undefined,
     native_descriptor: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null,
     owner_minter: ?@import("antfly_local_sources").common_relation_owner_authority.Minter = null,
     table_id: u64 = 0,
@@ -123,7 +124,7 @@ pub const Client = struct {
         var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();
         self.token = parsed.value.token orelse return error.InvalidRetainedReadResponse;
-        return .{ .ptr = self, .vtable = &.{ .next = next, .close = close } };
+        return self.pages.bind(self, &.{ .next = next, .close = close }, null, null);
     }
 
     pub fn admitGraph(alloc: std.mem.Allocator, executor: http.RequestExecutor, base_uri: []const u8, table: []const u8, route: metadata.CatalogRouteFence, schema_version: u32, deadline_ns: ?u64) !void {
@@ -438,15 +439,24 @@ pub const Client = struct {
         } else if (parsed.value.text_filter_digest != null) return error.InvalidRetainedReadResponse;
         try types.sql_view_index_requirements.requireDigest(opts.required_sql_indexes, parsed.value.required_indexes_digest);
         cursor.* = .{ .alloc = alloc, .executor = self.executor, .uri = uri, .route = route, .schema_version = self.schema_version, .deadline_ns = deadline_ns, .token = parsed.value.token orelse return error.InvalidRetainedReadResponse, .connection = connection, .native_descriptor = self.native_descriptor, .owner_minter = self.owner_minter, .table_id = self.table_id, .group_id = self.group_id };
-        return .{ .text_filter_digest = parsed.value.text_filter_digest, .required_indexes_digest = parsed.value.required_indexes_digest, .ptr = cursor, .vtable = &.{ .next = next, .close = close, .normalize = normalize, .range_proofs = rangeProofs } };
+        return cursor.pages.bind(cursor, &.{ .next = next, .close = close, .normalize = normalize, .range_proofs = rangeProofs }, parsed.value.text_filter_digest, parsed.value.required_indexes_digest);
     }
 
-    fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !reads.RelationalReadView.Page {
+    fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32, request: *const reads.RelationalReadView.RequestContext) !reads.RelationalReadView.Page {
         const self: *Client = @ptrCast(@alignCast(ptr));
+        // A later Execute can narrow, never renew, this cursor's budget.
+        // Borrow only during this RPC. Cleanup owns its separate deadline.
+        var current = try request.platformDeadline();
+        const deadline = @min(self.deadline_ns, current.deadline_ns orelse self.deadline_ns);
+        current.deadline_ns = deadline;
+        try current.ensureDeadlineActive();
         errdefer self.poisoned.store(true, .release);
-        var response = try self.call(.{ .operation = .next, .schema_version = self.schema_version, .token = self.token, .sequence = self.sequence, .limit = limit });
+        var response = try self.callUntil(self.alloc, .{ .operation = .next, .schema_version = self.schema_version, .token = self.token, .sequence = self.sequence, .limit = limit }, current.deadlineCancellation(), deadline);
         defer response.deinit(self.alloc);
-        const page = try rpc.decodePage(alloc, response.body, self.sequence, self.schema_version, limit);
+        try current.ensureActive();
+        var page = try rpc.decodePage(alloc, response.body, self.sequence, self.schema_version, limit);
+        errdefer page.deinit();
+        try current.ensureActive();
         self.sequence += 1;
         return page;
     }
@@ -649,9 +659,58 @@ fn consumerTests() type {
             defer client.destroy();
             client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
             try std.testing.expect(std.mem.endsWith(u8, client.uri, "/tables/a%2Fb/retained-read"));
-            try std.testing.expectError(error.ConnectionResetByPeer, Client.next(client, alloc, 1));
-            try std.testing.expectError(error.RetainedReadRestartRequired, Client.next(client, alloc, 1));
+            try std.testing.expectError(error.ConnectionResetByPeer, Client.next(client, alloc, 1, &.{}));
+            try std.testing.expectError(error.RetainedReadRestartRequired, Client.next(client, alloc, 1, &.{}));
             try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+        }
+
+        test "retained read client never replays an ambiguous page after Execute cancellation" {
+            const Fixture = struct {
+                stop: std.atomic.Value(bool) = .init(false),
+                calls: usize = 0,
+                closed: usize = 0,
+                deny: bool,
+                fn execute(raw: *anyopaque, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    var parsed = try std.json.parseFromSlice(rpc.Request, a, req.body, .{});
+                    defer parsed.deinit();
+                    if (parsed.value.operation == .close) {
+                        if (req.cancellation != null or req.timeout_ms != 100) return error.InvalidCleanup;
+                        self.closed += 1;
+                        return error.ConnectionResetByPeer;
+                    }
+                    if (parsed.value.operation != .next or parsed.value.sequence != 0) return error.UnexpectedRequest;
+                    const guard = req.cancellation orelse return error.MissingCancellation;
+                    const timeout = req.timeout_ms orelse return error.MissingDeadline;
+                    if (timeout == 0 or timeout > 3000 or guard.isCancelled()) return error.InvalidDeadline;
+                    self.stop.store(true, .release);
+                    if (!guard.isCancelled()) return error.InactiveCancellation;
+                    self.calls += 1;
+                    if (self.deny) return .{ .status = 403, .body = try a.dupe(u8, ""), .headers = try a.alloc(http.Header, 0) };
+                    return error.ConnectionResetByPeer;
+                }
+            };
+            const a = std.testing.allocator;
+            for ([_]bool{ false, true }) |deny| {
+                var fixture: Fixture = .{ .deny = deny };
+                const client = try Client.create(a, .{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } }, "http://peer", "rows", .{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } }, 5, null);
+                client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
+                const view = client.pages.bind(client, &.{ .next = Client.next, .close = Client.close }, null, null);
+                {
+                    defer view.deinit();
+                    try std.testing.expectError(error.DeadlineExceeded, view.nextControlled(a, 1, &.{ .deadline_ns = 0 }));
+                    try std.testing.expect(!client.poisoned.load(.acquire));
+                    const current: reads.RelationalReadView.RequestContext = .{
+                        .deadline_ns = time.monotonicNs() +| 3 * std.time.ns_per_s,
+                        .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&fixture.stop),
+                    };
+                    try std.testing.expectError(if (deny) error.Forbidden else error.Canceled, view.nextControlled(a, 1, &current));
+                    try std.testing.expect(client.poisoned.load(.acquire));
+                    try std.testing.expectError(error.RetainedReadRestartRequired, view.next(a, 1));
+                    try std.testing.expectEqual(1, fixture.calls);
+                }
+                try std.testing.expectEqual(1, fixture.closed);
+            }
         }
 
         test "retained read client preserves canonical vector normalization and graph failures without replay" {

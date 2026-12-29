@@ -758,6 +758,10 @@ pub const Adapter = struct {
     notification_interest: ?*bool = null,
     identity: *?http_server.AuthenticatedIdentity,
     context: operation.RequestContext,
+    /// The stream owns this slot for as long as its linked cursors. Only
+    /// the active, synchronous pull borrows a request. Keep the original
+    /// statement's identity, grants and hard deadline intact on suspension.
+    page_request: ?*const PageRequest = null,
     database: []const u8 = "default",
     namespace: []const u8 = "public",
     /// Borrowed from the pinned connection request, never retained by a plan.
@@ -2736,6 +2740,23 @@ pub const Adapter = struct {
         return scan_request;
     }
 
+    pub const PageRequest = struct {
+        active: ?*const operation.RequestContext = null,
+
+        pub fn current(slot: ?*const PageRequest, base: operation.RequestContext) !operation.RequestContext {
+            const owner = slot orelse return base;
+            const active_pull = owner.active orelse return base;
+            // Individual scans can have narrower policy or deadline than
+            // the root adapter. Only borrow the normalized pull controls.
+            std.debug.assert(active_pull.deadline_io == null);
+            var page = base;
+            page.cancellation = active_pull.cancellation;
+            if (page.deadline_io != null) page = try page.platformDeadline();
+            if (active_pull.deadline_ns) |cutoff| page.deadline_ns = @min(page.deadline_ns orelse cutoff, cutoff);
+            return page;
+        }
+    };
+
     const ReadCursor = struct {
         alloc: std.mem.Allocator,
         adapter: *Adapter,
@@ -2746,6 +2767,7 @@ pub const Adapter = struct {
         frozen_archive: bool = false,
         projection: @import("antfly_local_sources").sql_document_row.Projection,
         view: @import("antfly_local_sources").api_table_read_source.RelationalReadView,
+        failed: bool = false,
         column_page: ?catalog.Page = null,
         statistics_arena: ?std.heap.ArenaAllocator = null,
         fn retireStatistics(self: *@This()) void {
@@ -2758,10 +2780,12 @@ pub const Adapter = struct {
         }
         fn countRows(ptr: *anyopaque) !?u64 {
             const self: *ReadCursor = @ptrCast(@alignCast(ptr));
-            try self.adapter.context.ensureActive();
+            const request = try PageRequest.current(self.adapter.page_request, self.adapter.context);
+            try request.ensureActive();
+            if (self.failed) return error.InvalidSqlCursor;
             if (self.require_primary_digest or self.frozen_archive) return null;
             const count = try self.view.countRows();
-            try self.adapter.context.ensureActive();
+            try request.ensureActive();
             return count;
         }
         fn nextColumns(ptr: *anyopaque, _: std.mem.Allocator, limit: u32) !catalog.ColumnPage {
@@ -2808,8 +2832,12 @@ pub const Adapter = struct {
         fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !catalog.Page {
             const self: *ReadCursor = @ptrCast(@alignCast(ptr));
             self.retireColumns();
-            try self.adapter.context.ensureActive();
-            var page = try self.view.next(alloc, limit);
+            if (self.failed) return error.InvalidSqlCursor;
+            const request = try PageRequest.current(self.adapter.page_request, self.adapter.context);
+            // Foreign callbacks may have advanced even if a late completion
+            // had to be discarded. Never retry a partially consumed cursor.
+            errdefer self.failed = true;
+            var page = try self.view.nextControlled(alloc, limit, &request);
             errdefer page.deinit();
             if (page.rows.len > limit) return error.InvalidSqlBackendResponse;
             const rows = try page.arena.allocator().alloc(catalog.Row, page.rows.len);
@@ -2828,6 +2856,7 @@ pub const Adapter = struct {
                     out.id = try birth.logicalAlloc(page.arena.allocator());
                 }
             }
+            try request.ensureActive();
             return .{ .rows = rows, .after = page.after, .storage_page = page };
         }
 
@@ -8145,6 +8174,7 @@ test "SQL pgwire native read cursor keeps transported JSON encoded through colum
     var fixture: Fixture = .{ .bytes = encoded_page };
     var adapter: Adapter = undefined;
     adapter.context = .{};
+    adapter.page_request = null;
     const table: catalog.Table = .{ .id = 1, .physical_name = "docs", .schema_version = 3, .columns = &.{.{ .name = "j", .path = "j", .type = .json }} };
     var projection = try Sources.sql_document_row.Projection.init(a, table, &.{"j"});
     defer projection.deinit(a);

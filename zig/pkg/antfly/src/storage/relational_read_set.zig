@@ -23,6 +23,7 @@ const types = @import("antfly_local_sources").storage_db_types;
 pub const Set = struct {
     alloc: std.mem.Allocator,
     owners: []Owner,
+    pages: View.Controlled = undefined,
     heap: []usize,
     heap_len: usize = 0,
     initialized: bool = false,
@@ -56,7 +57,7 @@ pub const Set = struct {
         const heap = try alloc.alloc(usize, views.len);
         for (owners, views) |*owner, view| owner.* = .{ .view = view };
         self.* = .{ .alloc = alloc, .owners = owners, .heap = heap, .primary_order = primary_order, .fetch_rows = @intCast(@max(1, 256 / views.len)) };
-        return .{ .text_filter_digest = text_digest, .required_indexes_digest = required_indexes_digest, .ptr = self, .vtable = &.{ .count_rows = countRows, .next = next, .close = close, .normalize = normalize } };
+        return self.pages.bind(self, &.{ .count_rows = countRows, .next = next, .close = close, .normalize = normalize }, text_digest, required_indexes_digest);
     }
 
     fn countRows(ptr: *anyopaque) !?u64 {
@@ -73,7 +74,7 @@ pub const Set = struct {
         return total;
     }
 
-    fn ensure(self: *Set, index: usize) !bool {
+    fn ensure(self: *Set, index: usize, request: *const View.RequestContext) !bool {
         const owner = &self.owners[index];
         while (true) {
             if (owner.page) |*page| {
@@ -88,7 +89,7 @@ pub const Set = struct {
             if (owner.done) return false;
             self.fetched_pages += 1;
             if (self.fetched_pages > 4096) return error.SqlProgramLimitExceeded;
-            owner.page = try owner.view.next(self.alloc, self.fetch_rows);
+            owner.page = try owner.view.nextControlled(self.alloc, self.fetch_rows, request);
             owner.position = 0;
             if (owner.page.?.rows.len > self.fetch_rows) return error.InvalidSqlBackendResponse;
             // RLS/TTL filtering can produce an empty page with a physical
@@ -118,11 +119,11 @@ pub const Set = struct {
         }
     }
 
-    fn initialize(self: *Set) !void {
+    fn initialize(self: *Set, request: *const View.RequestContext) !void {
         if (self.initialized) return;
         self.initialized = true;
         if (!self.primary_order) return;
-        for (self.owners, 0..) |_, index| if (try self.ensure(index)) {
+        for (self.owners, 0..) |_, index| if (try self.ensure(index, request)) {
             self.heap[self.heap_len] = index;
             self.heap_len += 1;
         };
@@ -133,18 +134,18 @@ pub const Set = struct {
         }
     }
 
-    fn selected(self: *Set) !?usize {
+    fn selected(self: *Set, request: *const View.RequestContext) !?usize {
         if (self.primary_order) return if (self.heap_len == 0) null else self.heap[0];
         while (self.current < self.owners.len) : (self.current += 1) {
-            if (try self.ensure(self.current)) return self.current;
+            if (try self.ensure(self.current, request)) return self.current;
         }
         return null;
     }
 
-    fn advance(self: *Set, index: usize, prior_key: []const u8) !void {
+    fn advance(self: *Set, index: usize, prior_key: []const u8, request: *const View.RequestContext) !void {
         self.owners[index].position += 1;
         if (!self.primary_order) return;
-        if (try self.ensure(index)) {
+        if (try self.ensure(index, request)) {
             if (std.mem.order(u8, prior_key, self.row(index).id) != .lt) return error.InvalidSqlBackendResponse;
         } else {
             self.heap_len -= 1;
@@ -157,7 +158,7 @@ pub const Set = struct {
         if (self.heap_len != 0 and std.mem.order(u8, prior_key, self.row(self.heap[0]).id) != .lt) return error.InvalidSqlBackendResponse;
     }
 
-    fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !View.Page {
+    fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32, request: *const View.RequestContext) !View.Page {
         const self: *Set = @ptrCast(@alignCast(ptr));
         if (self.failed) return error.InvalidSqlCursor;
         if (limit == 0 or limit > 4096) return error.InvalidSqlLimit;
@@ -171,9 +172,9 @@ pub const Set = struct {
         var retained: std.ArrayList(View.Page) = .empty;
         errdefer for (retained.items) |*page| page.deinit();
         var retained_leases: std.AutoHashMapUnmanaged(usize, void) = .empty;
-        try self.initialize();
+        try self.initialize(request);
         while (rows.items.len < limit) {
-            const index = (try self.selected()) orelse break;
+            const index = (try self.selected(request)) orelse break;
             const source = self.row(index);
             // Pin a source page once per delivery page. Rows, column blocks,
             // directories and large arrays remain borrowed instead of cloned.
@@ -188,9 +189,9 @@ pub const Set = struct {
             }
             try rows.append(owned, source);
             const id = source.id;
-            try self.advance(index, id);
+            try self.advance(index, id, request);
         }
-        const more = (try self.selected()) != null;
+        const more = (try self.selected(request)) != null;
         self.failed = false;
         return .{ .arena = arena, .rows = rows.items, .retained_pages = retained.items, .after = if (more) rows.items[rows.items.len - 1].id else null };
     }
@@ -365,6 +366,91 @@ test "relational index system coordinated read set follows empty filtered contin
     try std.testing.expectEqualStrings("b", page.rows[1].id);
     try std.testing.expectEqualStrings("c", page.rows[2].id);
     try std.testing.expect(page.after == null);
+}
+
+test "relational index system coordinated read set borrows each Execute across empty refills and merge prefetch" {
+    const Source = struct {
+        rows: Fixture = .{ .ids = &.{ "a", "b", "c", "d" }, .empty_pages = 1 },
+        pages: View.Controlled = undefined,
+        cutoff: u64 = std.math.maxInt(u64),
+        calls: usize = 0,
+        abort: ?*std.atomic.Value(bool) = null,
+
+        fn next(raw: *anyopaque, a: std.mem.Allocator, n: u32, request: *const View.RequestContext) !View.Page {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(self.cutoff, request.deadline_ns.?);
+            try request.ensureActive();
+            self.calls += 1;
+            if (self.abort) |signal| signal.store(true, .release);
+            return Fixture.next(&self.rows, a, n);
+        }
+        fn close(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            Fixture.close(&self.rows);
+        }
+    };
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |ordered| {
+        var source: Source = .{};
+        const view = source.pages.bind(&source, &.{ .next = Source.next, .close = Source.close }, null, null);
+        const merged = try Set.create(a, &.{view}, ordered);
+        defer merged.deinit();
+        var first = std.atomic.Value(bool).init(false);
+        var second = std.atomic.Value(bool).init(false);
+        const Token = @import("antfly_local_sources").api_operation.CancellationToken;
+        var page = try merged.nextControlled(a, 1, &.{ .cancellation = Token.fromAtomic(&first), .deadline_ns = source.cutoff });
+        defer page.deinit();
+        try std.testing.expectEqualStrings("a", page.rows[0].id);
+        // The empty physical continuation and the lookahead both belong to
+        // the first call. Its signal and cutoff must not govern the next.
+        try std.testing.expectEqual(3, source.calls);
+        first.store(true, .release);
+        source.cutoff -= 1;
+        const resumed: View.RequestContext = .{ .cancellation = Token.fromAtomic(&second), .deadline_ns = source.cutoff };
+        var another = try merged.nextControlled(a, 1, &resumed);
+        defer another.deinit();
+        try std.testing.expectEqualStrings("b", another.rows[0].id);
+        source.abort = &second;
+        try std.testing.expectError(error.Canceled, merged.nextControlled(a, 1, &resumed));
+        try std.testing.expectError(error.InvalidSqlCursor, merged.next(a, 1));
+        try std.testing.expectEqual(5, source.calls);
+        try std.testing.expectEqualStrings("a", page.rows[0].id);
+    }
+}
+
+test "relational index system coordinated read set checks older page owners on error and releases late EOF" {
+    const Legacy = struct {
+        calls: usize = 0,
+        releases: usize = 0,
+        cancel: std.atomic.Value(bool) = .init(false),
+        fn next(raw: *anyopaque, a: std.mem.Allocator, _: u32) !View.Page {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            self.cancel.store(true, .release);
+            if (self.calls == 1) return error.ReadUnavailable;
+            if (self.calls == 2) return error.Forbidden;
+            return .{ .owner_release = .{ .context = self, .release = release }, .arena = .init(a), .rows = &.{}, .after = null };
+        }
+        fn release(raw: *anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.releases += 1;
+        }
+        fn close(_: *anyopaque) void {}
+    };
+    const a = std.testing.allocator;
+    var source: Legacy = .{};
+    const view: View = .{ .ptr = &source, .vtable = &.{ .next = Legacy.next, .close = Legacy.close } };
+    defer view.deinit();
+    const active: View.RequestContext = .{ .cancellation = @import("antfly_local_sources").api_operation.CancellationToken.fromAtomic(&source.cancel) };
+    try std.testing.expectError(error.DeadlineExceeded, view.nextControlled(a, 1, &.{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(0, source.calls);
+    try std.testing.expectError(error.Canceled, view.nextControlled(a, 1, &active));
+    source.cancel.store(false, .release);
+    try std.testing.expectError(error.Forbidden, view.nextControlled(a, 1, &active));
+    source.cancel.store(false, .release);
+    try std.testing.expectError(error.Canceled, view.nextControlled(a, 1, &active));
+    try std.testing.expectEqual(3, source.calls);
+    try std.testing.expectEqual(1, source.releases);
 }
 
 fn nativeMergeFixture(alloc: std.mem.Allocator) !void {

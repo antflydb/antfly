@@ -1514,6 +1514,7 @@ const Range = struct {
     alloc: A,
     admitted: api.ManagedSqlRange,
     context: local.api_operation.RequestContext,
+    page_request: ?*const Adapter.PageRequest,
     columns: []const catalog.Column,
     private_names: []const []const u8,
     captures: []range_wire.Client.Capture,
@@ -1569,6 +1570,24 @@ const Range = struct {
 
     fn next(raw: *anyopaque, alloc: A, limit: u32) !catalog.Page {
         const self: *Range = @ptrCast(@alignCast(raw));
+        const request = try Adapter.PageRequest.current(self.page_request, self.context);
+        try request.ensureActive();
+        const page = self.readPage(alloc, limit, &request) catch |err| {
+            request.ensureActive() catch |inactive| return switch (err) {
+                error.Unauthorized, error.Forbidden, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => err,
+                else => inactive,
+            };
+            return err;
+        };
+        errdefer {
+            self.failed = true;
+            page.deinit();
+        }
+        try request.ensureActive();
+        return page;
+    }
+
+    fn readPage(self: *Range, alloc: A, limit: u32, request: *const local.api_operation.RequestContext) !catalog.Page {
         if (self.failed) return error.SqlStatementSnapshotRequired;
         if (limit == 0 or self.shard == self.initialized) return .{ .rows = &.{} };
         errdefer self.failed = true;
@@ -1580,17 +1599,19 @@ const Range = struct {
         errdefer erasePrivateCopies(page.copies.items);
 
         while (self.shard < self.initialized) {
+            try request.ensureActive();
             const more = self.admitted.readPage(
                 self.shard,
                 self.captures[self.shard],
                 self.sequence,
                 page_rows,
                 .{ .ptr = &page, .row = PageBuilder.append },
-                self.context,
+                request.*,
             ) catch |err| {
                 traceManagedReadFailure("page", err);
                 return err;
             };
+            try request.ensureActive();
             if (more) {
                 self.sequence += 1;
             } else {
@@ -1669,6 +1690,7 @@ fn captureRange(root: *Adapter, a: A, identity: *const @import("../../http_serve
             .alloc = alloc,
             .admitted = admitted,
             .context = root.context,
+            .page_request = root.page_request,
             .columns = entry.table.columns,
             .private_names = entry.table.managed_private_columns,
             .captures = &.{},
@@ -2514,6 +2536,53 @@ test "managed pgcrypto AES binds data key IV and mode before opening scans" {
     const nested: Scalar = .{ .call = .{ .name = "count", .star = true, .args = &.{} } };
     const invalid: Scalar = .{ .call = .{ .name = "decrypt_iv", .args = &.{ &data, &key, &nested, &mode } } };
     try std.testing.expectError(error.Forbidden, ScalarInputs.visitProjection(inputs, &invalid));
+}
+
+test "managed page delivery keeps narrower scan authority and lifetime across Execute" {
+    var stale = std.atomic.Value(bool).init(true);
+    const original: local.api_operation.RequestContext = .{
+        .deadline_ns = std.math.maxInt(u64) - 1,
+        .cancellation = local.api_operation.CancellationToken.fromAtomic(&stale),
+        .forbid_managed_field_decryption = true,
+    };
+    const execute: local.api_operation.RequestContext = .{ .deadline_ns = std.math.maxInt(u64) };
+    var slot: Adapter.PageRequest = .{ .active = &execute };
+    const page = try Adapter.PageRequest.current(&slot, original);
+    try page.ensureActive();
+    try std.testing.expect(page.forbid_managed_field_decryption);
+    try std.testing.expectEqual(original.deadline_ns, page.deadline_ns);
+    slot.active = null;
+    const inactive = try Adapter.PageRequest.current(&slot, original);
+    try std.testing.expectError(error.Canceled, inactive.ensureActive());
+}
+
+test "managed page delivery checks the current Execute even at EOF and releases its borrow" {
+    const Check = struct {
+        calls: usize = 0,
+        fn check(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.calls += 1;
+            if (self.calls == 2) return error.DeadlineExceeded;
+        }
+    };
+    var check: Check = .{};
+    const active: local.api_operation.RequestContext = .{ .cancellation = .{ .ptr = &check, .check_fn = Check.check } };
+    var request: Adapter.PageRequest = .{ .active = &active };
+    var range: Range = .{
+        .alloc = std.testing.allocator,
+        .admitted = undefined,
+        .context = .{},
+        .page_request = &request,
+        .columns = &.{},
+        .private_names = &.{},
+        .captures = &.{},
+        .cursor = undefined,
+    };
+    try std.testing.expectError(error.DeadlineExceeded, Range.next(&range, std.testing.allocator, 1));
+    try std.testing.expectEqual(2, check.calls);
+    request.active = null;
+    try std.testing.expectError(error.SqlStatementSnapshotRequired, Range.next(&range, std.testing.allocator, 1));
+    try std.testing.expectEqual(2, check.calls);
 }
 
 test "managed page projection narrows each joined range without changing retained permissions" {
