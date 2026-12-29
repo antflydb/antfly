@@ -5836,12 +5836,7 @@ pub fn searchQueryToFilterWithPreparation(alloc: Allocator, sq: SearchQuery, pre
                 bq.min_should == 0 and
                 filter_must.len == 0 and
                 !bq.pure_should_optional) 1 else bq.min_should;
-            if (effective_min_should == 1) {
-                if (try query_mod.RangeFilter.fusePointsArena(alloc, should)) |range| {
-                    should[0] = .{ .range = range };
-                    should = should[0..1];
-                }
-            }
+            if (effective_min_should == 1) should = try query_mod.RangeFilter.fusePointsArena(alloc, should);
             break :blk .{
                 .bool_filter = .{
                     // Preserve optional should, empty Boolean and pure exclusion
