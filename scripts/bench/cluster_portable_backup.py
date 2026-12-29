@@ -631,6 +631,9 @@ def run(args, root, report):
                 batch_times.append(time.monotonic() - batch_started)
                 update_fixture_digest(fixture_digest, batch)
                 offset += len(batch)
+            # Account for the last batch digest as well as the preceding
+            # digests. Per-batch admission latency still excludes hashing.
+            seed_report["seconds"] = time.monotonic() - seed_started
             assert offset == size, (offset, size)
             ordered_times = sorted(batch_times)
             shard_result = {

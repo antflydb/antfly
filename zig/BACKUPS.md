@@ -887,6 +887,8 @@ existing job and checks alternate coordinators if needed. It records the job's
 phase and recovery counts before stopping that fixture and running the
 remaining trials on fresh clusters. Each verified sample is also written to
 standard error. A timed-out sample still fails qualification.
+When a wait fails, the diagnostic server RSS includes follow-up status
+requests. These samples are excluded from the paired performance report.
 
 With `--backend quepaxa`, pass `--protect-quepaxa-replicas` to also enroll
 engine-level storage encryption on the source and destination voters. The
@@ -912,6 +914,14 @@ deadline to the backup CLI and server. The CLI allows the usual socket
 read window for delivery after that deadline.
 
 Use a stripped ReleaseFast package for the 768-document qualification.
+For an encryption-only build, run this command in `zig/`.
+
+```sh
+python3 tools/run_bounded_zig_build.py -- build antfly libantfly \
+  -Doptimize=ReleaseFast -Dlocal-inference=false -Dstrip=true \
+  -Dmetal=false -Dcuda=false -j1
+```
+
 Each trial restores one AFB and one AFE archive and alternates the order.
 Source seeding and snapshot capture run once per invocation. For a
 volume-only comparison, run the same command with a separate output
@@ -1396,6 +1406,49 @@ clusters had nine consensus WALs and 30 other directories each. All 117
 store IDs were distinct across clusters. The AFB and AFE restores each
 retried once after an intentional owner rejection and passed 108 local
 replica reads with recovery inputs removed and scratch unavailable.
+
+#### QuePaxa paired recovery on December 29 UTC
+
+Two new runs completed the 3,072-document comparison on an Apple M4
+with 16 GiB RAM and FileVault. Both used CLI `adc9a347dd90` (SHA-256
+prefix), Zig 0.17.0 and the stripped ReleaseFast configuration above.
+The source diff over `9db1f584e8` had SHA-256 prefix `f919619c2618`.
+The Python benchmark diff had prefix `f1181807505b`. This package
+predates the later changes to the polling deadline and native checkpoint
+receiver. These trials measure portable restore.
+
+Each run used a fresh three-shard, three-voter source and two independent
+restore clusters. Use the following arguments in addition to the CLI and
+work directory paths, reversing the last argument for the second run.
+
+```sh
+--backend quepaxa --protect-quepaxa-replicas --identified-seed \
+  --scratchless-plaintext --rows 3072 --value-bytes 65536 --trials 1 \
+  --backup-deadline-seconds 600 --restore-wait-seconds 2400 --first-archive afe
+```
+
+The source data digest began with `00d452768a07` in both runs. The AFE
+and AFB payload digests matched within each pair. Each source and each
+cold restore passed all 9,216 replica reads and the identity audit of
+nine consensus WALs and 33 other protected stores. The input archive,
+archive key and staging repository were gone before each cold reopen.
+No large trial retried admission. A separate 12-document run forced
+owner handoff. Each format reselected the owner exactly once and
+passed 36 cold replica reads.
+
+| Order | Archive | Export MiB/s | Inspect s | Restore s | Peak restore CLI MiB | Sampled server peak MiB | Cold reopen s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| First pair, first | AFE | 937.9 | 2.67 | 82.27 | 27.52 | 5,721 | 1.57 |
+| First pair, second | AFB | 1,531.6 | 2.09 | 90.73 | 26.89 | 5,792 | 1.49 |
+| Second pair, first | AFB | 1,614.8 | 2.02 | 95.23 | 26.95 | 5,405 | 1.37 |
+| Second pair, second | AFE | 957.9 | 2.61 | 93.60 | 27.50 | 5,400 | 1.41 |
+
+Export rates use 269,182,108 AFE bytes or 269,159,932 AFB bytes.
+Snapshot capture took 3.64 and 2.51 seconds separately. The server
+peak is the highest simultaneous sum of RSS on the three metadata and
+three data processes sampled at 250 ms intervals. It excludes the CLI.
+Shared pages can appear in more than one process. The four trials do
+not establish a restore speed advantage for either format.
 
 The series measures complete local recovery on one macOS host. Isolating
 cipher overhead requires controlling consensus, host load, and filesystem
