@@ -44,7 +44,7 @@ TABLE_MUTATION = "/internal/v1/raft-mutations/table-topology"
 class CatalogReply:
     upstream: str
     mutation: dict
-    success: dict
+    success: dict | bool
     replayed: bool = False
     decoder_prepared: bool = False
 
@@ -65,6 +65,8 @@ def metadata_transport_fault(monkeypatch, request):
         "prepared_abort_unconfirmed": "abort",
     }.get(mode)
     withhold_prepared_outcome = mode == "prepared_abort_unconfirmed"
+    drop_cohort = mode == "cohort_reply"
+    refused_cohort_read = False
     drop_sequence = mode == "sequence_reply"
     drop_schema = mode in ("schema_reply", "schema_rediscovery")
     rejected = set()
@@ -87,7 +89,7 @@ def metadata_transport_fault(monkeypatch, request):
 
     class Proxy(BaseHTTPRequestHandler):
         def forward(self):
-            nonlocal handoff_operation
+            nonlocal handoff_operation, refused_cohort_read
             with fault_lock:
                 if (
                     self.command == "GET"
@@ -97,7 +99,9 @@ def metadata_transport_fault(monkeypatch, request):
                     rediscovered.add(self.server.upstream)
                 stall = (
                     enabled.is_set()
-                    and not (prepared_action or drop_sequence or table_reply)
+                    and not (
+                        prepared_action or drop_sequence or table_reply or drop_cohort
+                    )
                     and (stall_all or not observed.is_set())
                     and self.command == "GET"
                     and self.path == fault_path
@@ -115,19 +119,38 @@ def metadata_transport_fault(monkeypatch, request):
             # progress even when catalog requests have ordinary network latency.
             if (
                 enabled.is_set()
-                and not (drop_sequence or table_reply)
+                and not (drop_sequence or table_reply or drop_cohort)
                 and self.path.startswith("/internal/v2/catalog/")
             ):
                 time.sleep(0.05)
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             call = (
                 json.loads(body)
-                if (prepared_action or drop_sequence or drop_create)
+                if (prepared_action or drop_sequence or drop_create or drop_cohort)
                 and (enabled.is_set() or (drop_create and observed.is_set()))
                 and self.command == "POST"
                 and self.path == "/internal/v1/system-catalog"
                 else {}
             )
+            cohort = call.get("backup_cohort_write", {})
+            cohort_admission = drop_cohort and cohort.get("expected_revision") == 0
+            cohort_read = False
+            if drop_cohort and (cohort_admission or "backup_cohort_read" in call):
+                refuse_read = False
+                with fault_lock:
+                    if committed_reply:
+                        if cohort_admission:
+                            committed_reply[0].replayed = True
+                        cohort_read = (
+                            call.get("backup_cohort_read")
+                            == committed_reply[0].mutation["job_id"]
+                        )
+                        if cohort_read and not refused_cohort_read:
+                            refused_cohort_read = True
+                            refuse_read = True
+                if refuse_read:
+                    self.send_error(503)
+                    return
             create = call.get("mutate", {}).get("mutation", {})
             create_request = (
                 drop_create
@@ -232,6 +255,26 @@ def metadata_transport_fault(monkeypatch, request):
                             return
                 if call and response.ok:
                     with fault_lock:
+                        if cohort_admission and committed_reply:
+                            # Also catch attempts which overlapped the lost reply.
+                            committed_reply[0].replayed = True
+                        elif cohort_admission:
+                            committed_reply.append(
+                                CatalogReply(
+                                    self.server.upstream, cohort, response.json()
+                                )
+                            )
+                            observed.set()
+                            self.close_connection = True
+                            return
+                        if cohort_read and refused_cohort_read:
+                            actual = response.json()
+                            if (
+                                actual
+                                and actual.get("id")
+                                == committed_reply[0].mutation["job_id"]
+                            ):
+                                exact_outcome.set()
                         admitted = operation.get("admit", {}).get("identity", {})
                         if (
                             prepared_action == "handoff"
@@ -377,6 +420,52 @@ def test_backup_restore_discovers_leader_past_stalled_topology(
         exc.add_note(stalled_discovery_backup_cluster.debug_logs()[-24000:])
         raise
     assert metadata_transport_fault[1].is_set()
+
+
+@backups.both_replication_backends
+@pytest.mark.parametrize("metadata_transport_fault", ["cohort_reply"], indirect=True)
+def test_backup_observes_admitted_cohort_after_reply_and_read_loss(
+    stalled_discovery_backup_cluster, metadata_transport_fault
+):
+    cluster = stalled_discovery_backup_cluster
+    _, lost, confirmed, receipts = metadata_transport_fault
+    table = "cohort_source"
+    root = cluster.root / "cohort-reply"
+    root.mkdir()
+    repository = {
+        "location": backups._file_location(root),
+        "connection": backups.BACKUP_CONNECTION,
+    }
+    with requests.Session() as session:
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, table, {"row": {"title": "before"}}
+        )
+        reply = session.post(
+            cluster.data_api_urls[0] + "/backup",
+            json=dict(
+                repository, backup_id="first", table_names=[table], format="portable"
+            ),
+            timeout=90,
+        )
+        assert lost.is_set(), (reply.text, cluster.debug_logs())
+        assert confirmed.is_set(), (reply.text, cluster.debug_logs())
+        (admission,) = receipts
+        assert admission.success is True and not admission.replayed
+        assert backups._check_response(reply)["status"] == "completed"
+        cluster.restart_cold_majority(metadata=True)
+        listing = session.get(
+            cluster.data_api_urls[1] + "/backups", params=repository, timeout=30
+        )
+        (item,) = backups._check_response(listing)["backups"]
+        assert item["backup_id"] == "first" and item["tables"] == [table]
+        assert not admission.replayed
 
 
 @backups.both_replication_backends

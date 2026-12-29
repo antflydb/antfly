@@ -15008,8 +15008,12 @@ pub const ApiHttpServer = struct {
         try context.ensureActive();
         const head = (try backups_api.readClusterBackupAttemptHead(self.alloc, io, location)) orelse return;
         defer head.deinit();
-        if (head.value.state != .active) return;
-        try self.reconcileBackupCohortInContext(io, location, head.value.attempt_id, context, repository);
+        // Object cleanup can mark the head failed (or a publisher can mark
+        // it committed) before the catalog releases the table locks. Keep
+        // this pointer until the predecessor has crossed that boundary.
+        var predecessor = repository;
+        predecessor.head = head.value;
+        try self.reconcileBackupCohortInContext(io, location, head.value.attempt_id, context, predecessor);
     }
 
     fn reconcileBackupCohortInContext(self: *ApiHttpServer, io: std.Io, location: *backups_api.BackupLocation, attempt_id: []const u8, context: api_operation.RequestContext, previous: ?PriorBackupRepository) !void {
@@ -15020,14 +15024,23 @@ pub const ApiHttpServer = struct {
         if (!std.mem.eql(u8, session.parsed.value.attempt_id, attempt_id)) return error.BackupCohortChanged;
         // An object supplied by a different repository cannot authorize
         // progress on this cohort, even if it names an existing attempt.
-        if (previous) |repository| try repository.requireCurrent(session.parsed.value, session.plan_digest);
+        if (previous) |repository| {
+            try repository.requireCurrent(session.parsed.value, session.plan_digest);
+            // After lock release, background recovery owns any remaining
+            // pin cleanup and no longer needs the repository head.
+            if (repository.head != null and !@import("antfly_local_sources").metadata_backup_cohort.locksTables(session.parsed.value.state.phase)) return;
+        }
         var manifest = backups_api.readClusterManifestFromLocation(self.alloc, location, session.parsed.value.backup_id) catch |err| switch (err) {
             error.FileNotFound => {
                 try context.ensureActive();
                 var checked = context;
                 if (context.metadata_work != null and !try self.bindPublicationWork(&checked)) return error.NotLeader;
                 const now: u64 = @intCast(std.Io.Timestamp.now(io, .real).toNanoseconds());
-                if (try backups_api.fenceUnpublishedCohortAttempt(self.alloc, io, location, session.parsed.value.backup_id, attempt_id, now)) try session.canceledAfterPublicationFence();
+                const head = if (previous) |repository| repository.head else null;
+                if (head) |predecessor| {
+                    try predecessor.fenceBeforeReplacement(self.alloc, io, location, session.parsed.value.backup_id, now);
+                } else if (!try backups_api.fenceUnpublishedCohortAttempt(self.alloc, io, location, session.parsed.value.backup_id, attempt_id, now)) return;
+                try session.canceledAfterPublicationFence();
                 return;
             },
             else => return err,
@@ -25686,9 +25699,17 @@ pub const ApiHttpServer = struct {
         if (remote_repository) self.reconcilePreviousRemoteBackup(backup_io, location, operation_request, .{
             .location = req.location,
             .connection = connection,
-        }) catch |err| return trace.internal(err) catch |failure| {
-            zig017_return_error = failure;
-            return failure;
+        }) catch |err| {
+            // No new head, admission, or artifact was submitted. A bounded
+            // cleanup pass can safely leave the previous attempt discoverable.
+            if (err == error.BackupRepositoryBusy) {
+                zig017_return_error = error.BackupRepositoryBusy;
+                return error.BackupRepositoryBusy;
+            }
+            return trace.internal(err) catch |failure| {
+                zig017_return_error = failure;
+                return failure;
+            };
         };
         backups_api.writeClusterBackupAttemptHeadWithCancellation(
             op_alloc,
