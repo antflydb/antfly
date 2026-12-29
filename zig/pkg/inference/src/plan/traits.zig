@@ -223,6 +223,7 @@ pub fn stepOperands(comptime op: Op) []const []const u8 {
         .rope => &.{"#7"},
         .ropeScaled => &.{"#8"},
         .rmsNormHeadsRope => &.{"#10"},
+        .rmsNormQkvHeadsRope => &.{"position_offset"},
         // row
         .cacheWrite => &.{"#3"},
         .kvCacheWrite => &.{"#5"},
