@@ -35701,20 +35701,23 @@ fn waitForTerminalRestoreJobAlloc(alloc: std.mem.Allocator, server: *ApiHttpServ
     defer response.deinit();
     const job_id = try std.fmt.parseUnsigned(u64, response.value.job_id, 10);
 
+    var last_phase: restore_jobs.Phase = .queued;
     var attempts: usize = 0;
     while (attempts < 5000) : (attempts += 1) {
-        const encoded = (try server.restore_job_store.load(alloc, job_id)) orelse return error.TestUnexpectedResult;
+        const encoded = (try server.restore_job_store.load(alloc, job_id)) orelse return error.RestoreJobNotFound;
         var state = std.json.parseFromSlice(restore_jobs.JobState, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| {
             alloc.free(encoded);
             return err;
         };
+        last_phase = state.value.phase;
         const terminal = restore_jobs.isTerminal(state.value.phase);
         state.deinit();
         if (terminal) return encoded;
         alloc.free(encoded);
         sleepNs(std.time.ns_per_ms);
     }
-    return error.TestUnexpectedResult;
+    std.log.err("restore job did not finish job_id={d} phase={s}", .{ job_id, @tagName(last_phase) });
+    return error.RestoreJobWaitTimedOut;
 }
 
 fn sleepNs(duration_ns: u64) void {
@@ -66354,6 +66357,41 @@ test "restore job list bounds authorization scans with an empty continuation pag
     try std.testing.expectEqualStrings("visible", jobs[0].object.get("backup_id").?.string);
 }
 
+// Both restore fixtures model the same catalog projection, including the
+// default schema and replication sources supplied on create.
+fn testRestoreCatalogSnapshot(created: bool) metadata_api.AdminSnapshot {
+    const tables = if (created)
+        @constCast((&[_]metadata_table_manager.TableRecord{.{
+            .table_id = 1,
+            .name = "docs",
+            .description = "docs table",
+            .schema_json = tables_api.default_schema_json,
+            .indexes_json = tables_api.default_indexes_json,
+            .replication_sources_json = "[]",
+            .placement_role = "data",
+        }})[0..])
+    else
+        @constCast((&[_]metadata_table_manager.TableRecord{})[0..]);
+    const ranges = if (created)
+        @constCast((&[_]metadata_table_manager.RangeRecord{.{
+            .group_id = 1,
+            .table_id = 1,
+            .start_key = "",
+            .end_key = null,
+        }})[0..])
+    else
+        @constCast((&[_]metadata_table_manager.RangeRecord{})[0..]);
+    return .{
+        .status = .{ .metadata_group_id = 1, .metrics = .{} },
+        .tables = tables,
+        .ranges = ranges,
+        .stores = @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
+        .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
+        .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
+        .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
+    };
+}
+
 test "api http server backs up and restores a table through public routes" {
     const alloc = std.testing.allocator;
     const StoredTitle = struct {
@@ -66407,34 +66445,7 @@ test "api http server backs up and restores a table through public routes" {
 
         fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            const tables = if (self.created)
-                @constCast((&[_]metadata_table_manager.TableRecord{.{
-                    .table_id = 1,
-                    .name = "docs",
-                    .description = "docs table",
-                    .indexes_json = tables_api.default_indexes_json,
-                    .placement_role = "data",
-                }})[0..])
-            else
-                @constCast((&[_]metadata_table_manager.TableRecord{})[0..]);
-            const ranges = if (self.created)
-                @constCast((&[_]metadata_table_manager.RangeRecord{.{
-                    .group_id = 1,
-                    .table_id = 1,
-                    .start_key = "",
-                    .end_key = null,
-                }})[0..])
-            else
-                @constCast((&[_]metadata_table_manager.RangeRecord{})[0..]);
-            return .{
-                .status = .{ .metadata_group_id = 1, .metrics = .{} },
-                .tables = tables,
-                .ranges = ranges,
-                .stores = @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
-                .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
-                .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
-                .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
-            };
+            return testRestoreCatalogSnapshot(self.created);
         }
 
         fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
@@ -66506,7 +66517,10 @@ test "api http server backs up and restores a table through public routes" {
     var parsed_restore = try std.json.parseFromSlice(restore_jobs.JobState, alloc, terminal_restore, .{ .ignore_unknown_fields = true });
     defer parsed_restore.deinit();
     try std.testing.expectEqual(restore_jobs.Phase.succeeded, parsed_restore.value.phase);
-    try std.testing.expect(std.mem.indexOf(u8, parsed_restore.value.result_json orelse "", "\"triggered\"") != null);
+    const result_json = parsed_restore.value.result_json orelse return error.MissingRestoreResult;
+    var result = try std.json.parseFromSlice(struct { restore: []const u8 }, alloc, result_json, .{ .ignore_unknown_fields = true });
+    defer result.deinit();
+    try std.testing.expectEqualStrings("triggered", result.value.restore);
 
     var lookup = (try read_source.source().lookup(alloc, "docs", "doc:a", .{}, .read_index)).?;
     defer lookup.deinit(alloc);
@@ -66605,36 +66619,7 @@ test "api http server durability-pending restore preserves committed metadata" {
 
         fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            const tables = if (self.created)
-                @constCast((&[_]metadata_table_manager.TableRecord{.{
-                    .table_id = 1,
-                    .name = "docs",
-                    .description = "docs table",
-                    .schema_json = tables_api.default_schema_json,
-                    .indexes_json = tables_api.default_indexes_json,
-                    .replication_sources_json = "[]",
-                    .placement_role = "data",
-                }})[0..])
-            else
-                @constCast((&[_]metadata_table_manager.TableRecord{})[0..]);
-            const ranges = if (self.created)
-                @constCast((&[_]metadata_table_manager.RangeRecord{.{
-                    .group_id = 1,
-                    .table_id = 1,
-                    .start_key = "",
-                    .end_key = null,
-                }})[0..])
-            else
-                @constCast((&[_]metadata_table_manager.RangeRecord{})[0..]);
-            return .{
-                .status = .{ .metadata_group_id = 1, .metrics = .{} },
-                .tables = tables,
-                .ranges = ranges,
-                .stores = @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
-                .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
-                .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
-                .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
-            };
+            return testRestoreCatalogSnapshot(self.created);
         }
 
         fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
