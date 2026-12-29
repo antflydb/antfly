@@ -202,6 +202,68 @@ def test_distributed_member_cursor_preserves_matching_parent(distributed_api_url
     assert excluded["hits"]["hits"] == []
 
 
+def test_distributed_member_sort_cursor_keeps_both_identities(distributed_api_url):
+    api = distributed_api_url
+    table = f"member_sort_{time.time_ns()}"
+    url = f"{api}/tables/{table}"
+    requests.post(url, json={"num_shards": 3}, timeout=30).raise_for_status()
+    requests.put(
+        url + "/artifacts/body_chunks/enrichment",
+        json={
+            "kind": "chunk",
+            "field": "body",
+            "chunk_size": 64,
+            "full_text_index": True,
+        },
+        timeout=30,
+    ).raise_for_status()
+    # The literal key is also the public ID of the generated body chunk.
+    alias = "af1:chunk:ZG9j:Ym9keV9jaHVua3M:0"
+    docs = {"doc": {"body": "triangularkey"}, alias: {"title": "triangularkey"}}
+    requests.post(
+        url + "/batch", json={"inserts": docs, "sync_level": "full_index"}, timeout=60
+    ).raise_for_status()
+    query = {
+        "full_text_index": "full_text_index_v0",
+        "full_text_search": {"field": "_all", "match": "triangularkey"},
+        "hierarchy": {},
+        "fields": ["body", "title"],
+        "limit": 3,
+    }
+    assert wait_until(lambda: len(_hits(api, table, query)) == 3, timeout_s=30)
+    ordered = {**query, "order_by": [{"field": "_id"}]}
+    # Snapshot capture can report a retryable index_rebuilding while the
+    # last replica catches up. Replay every page on the first ready snapshot.
+    response = wait_until(lambda: _query(api, table, ordered), timeout_s=30)
+    assert response is not None
+    expected = response["hits"]["hits"]
+    assert [h["_id"] for h in expected] == [alias, alias, "doc"]
+    assert expected[0]["_source"] == docs[alias]
+    assert expected[1]["hierarchy"]["parent_doc_key"] == "doc"
+    assert expected[0]["_sort"] != expected[1]["_sort"]
+    token = response["remote_snapshot"]
+    for direction in ("search_after", "search_before"):
+        for i, hit in enumerate(expected):
+            page = _query(
+                api,
+                table,
+                {
+                    **ordered,
+                    "remote_snapshot": token,
+                    direction: hit["_sort"],
+                    "limit": 1,
+                },
+            )
+            assert page["remote_snapshot"] == token
+            assert page["hits"]["total"] == {"value": 3, "relation": "exact"}
+            neighbor = (
+                expected[i + 1 : i + 2]
+                if direction == "search_after"
+                else expected[max(0, i - 1) : i]
+            )
+            assert page["hits"]["hits"] == neighbor
+
+
 @pytest.mark.parametrize("num_shards", [1, 2])
 def test_distributed_query_applies_reranker(
     distributed_api_url, inference_reranker, num_shards

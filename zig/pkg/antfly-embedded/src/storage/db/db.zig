@@ -111663,6 +111663,43 @@ test "db shared chunk-backed index checks an artifact-shaped document key under 
         try std.testing.expectEqual(@as(usize, @intFromBool(count != 1)), primaries);
         try std.testing.expectEqual(primaries, chunks);
     }
+
+    // Distinct typed hits can share every user sort field, including the
+    // public ID. Both directions must traverse the same two members.
+    for ([_]types.ReturnMode{ .member, .chunk }) |mode| {
+        var req: types.SearchRequest = .{
+            .index_name = "full_text_index_v0",
+            .full_text = exact,
+            .order_by = &.{.{ .field = "_id" }},
+            .return_mode = mode,
+            .limit = 1,
+        };
+        var first = try db.search(alloc, req);
+        defer first.deinit();
+        try std.testing.expectEqual(1, first.hits.len);
+        req.search_after = first.hits[0].sort_values;
+        var next = try db.search(alloc, req);
+        defer next.deinit();
+        try std.testing.expectEqual(1, next.hits.len);
+        try std.testing.expectEqualStrings(shaped_key, first.hits[0].id);
+        try std.testing.expectEqualStrings(shaped_key, next.hits[0].id);
+        try std.testing.expect(first.hits[0].artifact_ref == null);
+        try std.testing.expect(next.hits[0].artifact_ref != null);
+        try std.testing.expectEqual(1, next.hits[0].sort_values.len);
+        try std.testing.expectEqualStrings(shaped_key, next.hits[0].sort_values[0].string);
+
+        req.search_after = &.{};
+        req.search_before = next.hits[0].sort_values;
+        var previous = try db.search(alloc, req);
+        defer previous.deinit();
+        try std.testing.expectEqual(1, previous.hits.len);
+        try std.testing.expect(previous.hits[0].artifact_ref == null);
+        try std.testing.expectEqualStrings(shaped_key, previous.hits[0].id);
+        req.search_before = previous.hits[0].sort_values;
+        var start = try db.search(alloc, req);
+        defer start.deinit();
+        try std.testing.expectEqual(0, start.hits.len);
+    }
 }
 
 test "db full-text ttl filters before pagination and count-only totals" {

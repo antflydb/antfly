@@ -1859,7 +1859,7 @@ fn metadataSortCursorFeedback(
     const path = if (query_request.search_after != null) "query_request.search_after" else "query_request.search_before";
 
     const field_count = metadataEffectiveSortFieldCount(query_request);
-    if (cursor.len != field_count) {
+    if (!db_mod.types.SortTuple.validWidth(cursor, field_count)) {
         return .{
             .path = path,
             .message = try std.fmt.allocPrint(
@@ -1908,7 +1908,7 @@ fn metadataSortCursorShapeInvalid(query_request: metadata_openapi.QueryRequest) 
         values
     else
         return false;
-    return cursor.len != metadataEffectiveSortFieldCount(query_request);
+    return !db_mod.types.SortTuple.validWidth(cursor, metadataEffectiveSortFieldCount(query_request));
 }
 
 fn metadataEffectiveSortFieldCount(query_request: metadata_openapi.QueryRequest) usize {

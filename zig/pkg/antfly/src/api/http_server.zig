@@ -28688,7 +28688,7 @@ fn validatePublicSortCursorContract(query_req: db_mod.types.SearchRequest) !void
         recordPublicSortCapabilityRejection("*", "invalid_cursor_arity", "invalid_cursor_arity");
         return error.InvalidQueryRequest;
     }
-    if (cursor.len > 0 and cursor.len != field_count) {
+    if (cursor.len > 0 and !db_mod.types.SortTuple.validCursor(&query_req, cursor, field_count)) {
         recordPublicSortCapabilityRejection("*", "invalid_cursor_arity", "invalid_cursor_arity");
         return error.InvalidQueryRequest;
     }
