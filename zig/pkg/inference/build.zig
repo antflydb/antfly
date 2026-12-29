@@ -2011,8 +2011,9 @@ pub fn build(b: *std.Build) void {
         .test_runner = .{ .path = b.path("src/test_runner_filter.zig"), .mode = .simple },
     });
     b.step("test-memory-admission", "Run memory-policy, contention and recovery contracts without server discovery").dependOn(&b.addRunArtifact(memory_admission_tests).step);
-    b.step("test-embeddinggemma2", "Run the filtered inference suite for EmbeddingGemma 2 qualification").dependOn(&suite.run_tests.step);
-    b.step("install-embeddinggemma2-tests", "Install the filtered EmbeddingGemma2 suite for execution on another host").dependOn(&b.addInstallArtifact(tests, .{ .dest_sub_path = "embeddinggemma2-tests" }).step);
+    // The main inference suite alone (no companion roots); `test-bin` installs
+    // the same binary as zig-out/bin/antfly-inference-tests for another host.
+    b.step("test-inference", "Run the main inference test binary (accepts test filters)").dependOn(&suite.run_tests.step);
     const video_model_root = b.createModule(.{ .root_source_file = b.path("src/inference_internal.zig"), .target = target, .optimize = optimize });
     var video_imports = inference_internal_mod.import_table.iterator();
     while (video_imports.next()) |entry| video_model_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
@@ -2140,7 +2141,7 @@ pub fn build(b: *std.Build) void {
     const install_tests = b.addInstallArtifact(tests, .{
         .dest_sub_path = "antfly-inference-tests",
     });
-    const test_bin_step = b.step("test-bin", "Build unit test binary without running");
+    const test_bin_step = b.step("test-bin", "Install the main inference test binary as zig-out/bin/antfly-inference-tests without running it");
     test_bin_step.dependOn(&install_tests.step);
 
     const wasm_compute_tests = b.addTest(.{

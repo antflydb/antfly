@@ -219,7 +219,7 @@ including `execution/executable.zig`, `execution/model_candidate.zig`,
 scopes from the inference package with the pinned Zig compiler, for example:
 
 ```sh
-zig build test-embeddinggemma2 -Dmetal=false -Dcuda=false \
+zig build test-inference -Dmetal=false -Dcuda=false \
   -Dtest-filter='ModelProgram' -Dtest-filter='prepared physical'
 zig build check-kernel-ownership test-tile-kernels
 ```
