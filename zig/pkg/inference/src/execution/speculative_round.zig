@@ -47,8 +47,10 @@ pub fn matchedDrafts(drafts: []const i64, choices: []const u32) usize {
 /// `probe_k`, so a recovered acceptance can be seen.
 pub const Adaptive = struct {
     max_k: usize,
-    /// Per-draft acceptance (EMA).
-    acceptance: f64 = 0.5,
+    /// Per-draft acceptance (EMA). Unmeasured, a request steps plainly until
+    /// its first probe: a round that drafts costs more than a plain step, so
+    /// the default never loses to greedy by more than its probes.
+    acceptance: f64 = 0,
     /// Seconds per round of `k` drafts (EMA); 0 until measured.
     round_s: [max_drafts + 1]f64 = @splat(0),
     /// Rounds of `k` drafts seen; the first is not timed (a planned round's
@@ -58,11 +60,14 @@ pub const Adaptive = struct {
     /// Plain steps between probes: doubles (to `max_probe_after`) each time a
     /// probe finds drafting still slower, and returns to `min_probe_after`
     /// when it pays.
-    probe_after: usize = 16,
-    min_probe_after: usize = 16,
-    max_probe_after: usize = 256,
+    probe_after: usize = 32,
+    min_probe_after: usize = 32,
+    max_probe_after: usize = 1024,
     /// The last round was a probe.
     probed: bool = false,
+    /// Rounds that drafted: the first one's acceptance replaces the
+    /// unmeasured starting value instead of averaging with it.
+    drafted_rounds: usize = 0,
     probe_k: usize = 2,
     /// EMA weight of a new sample.
     weight: f64 = 0.3,
@@ -131,7 +136,8 @@ pub const Adaptive = struct {
         // and, unless all were kept, one rejection.
         const trials = @min(k, matched + 1);
         const rate = @as(f64, @floatFromInt(matched)) / @as(f64, @floatFromInt(trials));
-        self.acceptance = (1 - self.weight) * self.acceptance + self.weight * rate;
+        self.acceptance = if (self.drafted_rounds == 0) rate else (1 - self.weight) * self.acceptance + self.weight * rate;
+        self.drafted_rounds += 1;
     }
 
     /// Record `tokens` plain greedy steps that took `seconds` in all.
@@ -193,11 +199,21 @@ test "adaptive draft length drafts while it pays and steps plainly when it does 
     // A probe that finds drafting still slower doubles the wait for the next.
     policy.observe(policy.probe_k, 0, 0.018);
     try std.testing.expectEqual(@as(usize, 0), policy.choose(100));
-    try std.testing.expectEqual(@as(usize, 32), policy.probe_after);
+    try std.testing.expectEqual(@as(usize, 64), policy.probe_after);
     // Never more drafts than tokens left after the newest.
     policy.acceptance = 0.95;
     try std.testing.expect(policy.choose(2) <= 1);
     try std.testing.expectEqual(@as(usize, 0), policy.choose(1));
+}
+
+test "an unmeasured request steps plainly until its first probe, which sets the acceptance" {
+    var policy = Adaptive.init(3);
+    policy.observePlain(1, 0.010);
+    try std.testing.expectEqual(@as(usize, 0), policy.choose(100));
+    policy.observePlain(policy.probe_after, 0.010 * @as(f64, @floatFromInt(policy.probe_after)));
+    try std.testing.expectEqual(policy.probe_k, policy.choose(100));
+    policy.observe(policy.probe_k, policy.probe_k, 0.020);
+    try std.testing.expectEqual(@as(f64, 1), policy.acceptance);
 }
 
 test "adaptive acceptance follows kept prefixes" {

@@ -4499,6 +4499,7 @@ pub const NativeGenerationPipeline = struct {
                 // Planned rounds choose their draft length from measured
                 // round and plain-step times; a draft length of 0 runs
                 // pipelined planned greedy steps until the next probe.
+                var deferred_k: ?usize = null;
                 var planned_policy: ?speculative_round.Adaptive = if (planned_mtp != null and speculation_policy == .auto)
                     speculative_round.Adaptive.init(@min(mtp_policy_max_k, planned_speculation.maxDrafts(self.gpt_config)))
                 else
@@ -4511,21 +4512,28 @@ pub const NativeGenerationPipeline = struct {
                     if (self.failure_trace) |trace| trace.decoded_tokens = tokens_generated;
                     if (self.execution_control) |control| try control.update(.executing, @intCast(tokens_generated), @intCast(max_tokens));
                     const remaining = max_tokens - tokens_generated;
-                    const step_k = if (planned_mtp != null and planned_mtp.?.pending != null)
+                    // The policy's choice; a round that drafts after prefill or
+                    // plain steps first needs a round without drafts to seed
+                    // its activation, and takes the choice after it.
+                    const chosen_k: usize = if (planned_mtp != null and planned_mtp.?.pending != null)
                         planned_mtp.?.pending.?.k
-                    else if (planned_policy != null and planned_mtp.?.activation == null)
-                        // A round without drafts seeds the next one's activation
-                        // (after prefill or plain steps); the policy's choice,
-                        // a probe included, waits for that round.
-                        0
-                    else if (planned_policy) |*policy|
+                    else if (deferred_k) |k| deferred: {
+                        deferred_k = null;
+                        break :deferred k;
+                    } else if (planned_policy) |*policy|
                         policy.choose(remaining)
+                    else
+                        0;
+                    const seeding = planned_policy != null and chosen_k > 0 and planned_mtp.?.pending == null and planned_mtp.?.activation == null;
+                    if (seeding) deferred_k = chosen_k;
+                    const step_k = if (planned_policy != null)
+                        (if (seeding) 0 else chosen_k)
                     else if (use_gemma4_mtp)
                         mtp_adaptive_k.nextK(remaining)
                     else
                         @min(@as(usize, @intCast(config.speculative_k)), remaining);
 
-                    if (planned_policy) |*policy| if (step_k == 0 and planned_mtp.?.activation != null) {
+                    if (planned_policy) |*policy| if (step_k == 0 and !seeding) {
                         // The rounds' frames are finished and the plan steps
                         // unpipelined, as the plain steps begin from it.
                         if (self.plain_kv) |plain| try plain.plan.setPipelined(false);
@@ -4562,7 +4570,7 @@ pub const NativeGenerationPipeline = struct {
                         speculative_stats.planned_plain_tokens += stepped;
                         tokens_generated = plain.tokens_generated;
                         // The next round seeds itself from the newest token.
-                        self.cb.free(planned_mtp.?.activation.?);
+                        if (planned_mtp.?.activation) |activation| self.cb.free(activation);
                         planned_mtp.?.activation = null;
                         if (std.mem.eql(u8, plain.finish_reason, "stop") or stepped == 0) {
                             finish_reason = plain.finish_reason;
