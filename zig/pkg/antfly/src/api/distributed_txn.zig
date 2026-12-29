@@ -562,6 +562,21 @@ pub const HostedParticipantWorker = struct {
         return client;
     }
 
+    // Rediscovery changes the destination, not the authority for the
+    // frozen request. Mint the grant over the exact body on every attempt.
+    fn preDecisionClient(self: *HostedParticipantWorker, alloc: std.mem.Allocator, req: anytype) http_client_mod.ApiHttpClient {
+        var client = self.httpClient(alloc);
+        client.relation_owner_purpose = .prepare;
+        client.relation_owner_route = switch (@TypeOf(req)) {
+            TxnBeginRequest => req.route_fence,
+            // Existing prepared-owner activation is phase two. It uses
+            // node authority and does not require an expiring user grant.
+            TxnPrepareRequest => if (req.req.asBatch(req.txn_id, req.topology_epoch).externalActivationOwner() != null) null else req.route_fence,
+            else => @compileError("unexpected pre-decision request"),
+        };
+        return client;
+    }
+
     pub fn worker(self: *HostedParticipantWorker) ParticipantWorker {
         return .{
             .supports_transaction_producers = true,
@@ -620,9 +635,7 @@ pub const HostedParticipantWorker = struct {
                     return try self.beginGroupFromCandidates(alloc, group_id, table_name, req, attempted_node_id, null, deadline_ns);
             },
             .remote => |remote| {
-                var client = self.httpClient(alloc);
-                client.relation_owner_route = req.route_fence;
-                client.relation_owner_purpose = .prepare;
+                var client = self.preDecisionClient(alloc, req);
                 const body = encodeTxnBeginRequest(alloc, req) catch |err|
                     return preDecisionSetupNotProposed(group_id, "initial-request-encoding", err);
                 defer alloc.free(body);
@@ -677,11 +690,7 @@ pub const HostedParticipantWorker = struct {
                     return try self.prepareGroupFromCandidates(alloc, group_id, table_name, req, attempted_node_id, null, deadline_ns);
             },
             .remote => |remote| {
-                var client = self.httpClient(alloc);
-                // Existing prepared-owner activation is phase two, not a new
-                // user vote. No expiring TEMP user delegation is required.
-                client.relation_owner_route = if (req.req.asBatch(req.txn_id, req.topology_epoch).externalActivationOwner() != null) null else req.route_fence;
-                client.relation_owner_purpose = .prepare;
+                var client = self.preDecisionClient(alloc, req);
                 const body = try encodeTxnPrepareRequest(alloc, req);
                 defer alloc.free(body);
                 var delivery_tracker: http_common.RequestDeliveryTracker = .{};
@@ -792,7 +801,7 @@ pub const HostedParticipantWorker = struct {
             return false;
         }) orelse return false;
         defer alloc.free(base_uri);
-        var client = self.httpClient(alloc);
+        var client = self.preDecisionClient(alloc, req);
         var delivery_tracker: http_common.RequestDeliveryTracker = .{};
         const budget = self.remainingPreDecisionAttemptBudget(deadline_ns) catch |err| {
             if (err == error.Timeout) return false;
@@ -880,7 +889,7 @@ pub const HostedParticipantWorker = struct {
         }
         const base_uri = (try self.router.nodeBaseUriForGroup(alloc, group_id, node_id)) orelse return false;
         defer alloc.free(base_uri);
-        var client = self.httpClient(alloc);
+        var client = self.preDecisionClient(alloc, req);
         var delivery_tracker: http_common.RequestDeliveryTracker = .{};
         const budget = try self.remainingPreDecisionAttemptBudget(deadline_ns);
         const outcome = client.fetchGroupTxnPrepareOutcomeWithDeliveryTracking(
@@ -7533,6 +7542,7 @@ fn consumerTests() type {
         test "hosted participant rediscovery retries only pre-decision leader unavailability" {
             const FakeRouter = ParticipantTestRouter;
             const FakeExecutor = struct {
+                const trigger = @import("antfly_local_sources").common_trigger_preparation_authority;
                 const FirstOutcome = enum {
                     marked_not_proposed,
                     unmarked_unavailable,
@@ -7553,11 +7563,22 @@ fn consumerTests() type {
                 first_expected_node_id: u64 = 1,
                 fallback_expected_node_id: u64 = 2,
                 expect_service_auth: bool = false,
+                expect_trigger_grant: bool = false,
+                signed_body: ?[32]u8 = null,
+
                 calls: usize = 0,
                 first_body: [4096]u8 = undefined,
                 first_body_len: usize = 0,
                 first_body_ptr: ?[*]const u8 = null,
                 first_timeout_ms: ?u32 = null,
+
+                fn sign(ptr: *anyopaque, alloc: std.mem.Allocator, scope: trigger.Scope) ![]u8 {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqual(trigger.Purpose.prepare, scope.purpose);
+                    try std.testing.expectEqual(@as(u64, 7), scope.group_id);
+                    self.signed_body = scope.body_digest;
+                    return alloc.dupe(u8, "test-prepare-grant");
+                }
 
                 fn iface(self: *@This()) http_common.RequestExecutor {
                     return .{ .ptr = self, .vtable = &.{ .execute = execute } };
@@ -7581,6 +7602,11 @@ fn consumerTests() type {
                         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, header.value, "."));
                     }
                     try std.testing.expectEqual(@as(usize, if (self.expect_service_auth) 1 else 0), service_auth_headers);
+                    if (self.expect_trigger_grant) {
+                        try std.testing.expectEqualStrings("test-prepare-grant", req.header(trigger.header) orelse return error.MissingTriggerGrant);
+                        try std.testing.expectEqual(trigger.bodyDigest(req.body), self.signed_body orelse return error.MissingBodyBinding);
+                        self.signed_body = null;
+                    }
                     if (self.calls == 1) {
                         var expected_uri_buf: [64]u8 = undefined;
                         const expected_uri = try std.fmt.bufPrint(&expected_uri_buf, "http://node-{d}/", .{self.first_expected_node_id});
@@ -7710,6 +7736,36 @@ fn consumerTests() type {
                 .req = .{ .writes = &.{.{ .key = "doc:1", .value = "{}" }} },
             });
             try std.testing.expectEqual(@as(usize, 2), prepare_executor.calls);
+
+            // A leader miss cannot discard the captured signing authority.
+            // The alternate must authorize the same frozen participant body.
+            var signed = FakeExecutor{ .expect_service_auth = true, .expect_trigger_grant = true };
+            var signed_worker = HostedParticipantWorker.init(unsupportedTestCatalog(), FakeRouter.iface(), undefined, signed.iface());
+            _ = signed_worker.withInternalServiceAuth("cluster-secret", "cluster-a");
+            try signed_worker.worker().prepareGroup(std.testing.allocator, 7, "docs", .{
+                .txn_id = txn_id,
+                .topology_epoch = 4,
+                .route_fence = .{
+                    .metadata_group_id = 1,
+                    .catalog_revision = 2,
+                    .table_id = 3,
+                    .topology_epoch = 4,
+                    .route = .{
+                        .group_id = 7,
+                        .range_id = 6,
+                        .identity_namespace = .{ .table_id = 3, .shard_id = 5, .range_id = 6 },
+                    },
+                    .admission_trigger_minter = .{
+                        .ptr = &signed,
+                        .table_id = 3,
+                        .table_fingerprint = @splat(8),
+                        .receipts_digest = @splat(9),
+                        .sign_fn = FakeExecutor.sign,
+                    },
+                },
+                .req = .{ .writes = &.{.{ .key = "doc:1", .value = "{}" }} },
+            });
+            try std.testing.expectEqual(@as(usize, 2), signed.calls);
 
             var authenticated_executor = FakeExecutor{ .expect_service_auth = true };
             var authenticated_worker = HostedParticipantWorker.init(unsupportedTestCatalog(), FakeRouter.iface(), undefined, authenticated_executor.iface());

@@ -36,6 +36,7 @@ const platform_time = @import("antfly_platform").time;
 
 // Bound diagnostics for repeatedly retried private lifecycle operations. Never
 // include request bodies, credentials, or user rows in this diagnostic.
+var txn_prepare_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
 var next_unknown_transition_log_ns: std.atomic.Value(u64) = .init(0);
 var next_unknown_topology_read_log_ns: std.atomic.Value(u64) = .init(0);
 
@@ -975,6 +976,8 @@ pub const Operations = struct {
                     if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
                     if (@import("source_transaction_errors.zig").classify(err)) |reason| return reason;
                     if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
+                    if (txn_prepare_diagnostic_gate.admit(platform_time.monotonicNs()))
+                        std.log.warn("transaction prepare failed phase=validation group_id={d} err={s}", .{ group_id, @errorName(err) });
                     return error.Internal;
                 },
             };
@@ -1024,6 +1027,8 @@ pub const Operations = struct {
                 if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
                 if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_integrity_errors.zig").classify(err)) |reason| return reason;
+                if (txn_prepare_diagnostic_gate.admit(platform_time.monotonicNs()))
+                    std.log.warn("transaction prepare failed phase=participant group_id={d} err={s}", .{ group_id, @errorName(err) });
                 return error.Internal;
             },
         }) orelse return error.NotFound;

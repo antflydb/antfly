@@ -5367,7 +5367,16 @@ pub const ApiHttpClient = struct {
             409 => return remoteGroupTxnPrepareConflictError(resp.body),
             400 => return error.InvalidBatchRequest,
             413 => return error.TransactionTooLarge,
-            else => return error.UnexpectedHttpStatus,
+            else => {
+                // A response without an admission proof cannot authorize a
+                // retry. Record its status without logging participant data.
+                const Diagnostic = struct {
+                    var gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
+                };
+                if (Diagnostic.gate.admit(platform_time.monotonicNs()))
+                    std.log.warn("unexpected transaction prepare response group_id={d} status={d}", .{ group_id, resp.status });
+                return error.UnexpectedHttpStatus;
+            },
         }
     }
 
