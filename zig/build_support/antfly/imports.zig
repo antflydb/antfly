@@ -52,6 +52,7 @@ pub const AntflyRootImports = struct {
     inference_query_embedding_cache: *std.Build.Module,
     inference_host: *std.Build.Module,
     inference_engine: *std.Build.Module,
+    local_inference: bool = true,
     shared_inference_core: bool = false,
     darwin_release_memory: bool = false,
     linux_cpu_debug_archives: bool = false,
@@ -71,7 +72,7 @@ pub const AntflyRootImports = struct {
     image_facade: ?*std.Build.Module = null,
     image_implementation: ?*std.Build.Module = null,
     media_implementation_imports: ?*const @This() = null,
-    lite_options: *std.Build.Module,
+    build_capabilities: *std.Build.Module,
     // HTTP schema serving is opt-in at the owning compilation roots.
     embedded_openapi: *std.Build.Module,
     raft_engine: *std.Build.Module,
@@ -250,7 +251,7 @@ pub const AntflyRootImports = struct {
         mod.addImport("antfly_inference_host", self.inference_host);
         mod.addImport("antfly_inference_engine", self.inference_engine);
         self.configureServerContracts(mod);
-        mod.addImport("antfly_lite_options", self.lite_options);
+        mod.addImport("antfly_build_capabilities", self.build_capabilities);
         inline for (import_table) |entry| mod.addImport(entry.name, @field(self, entry.field));
         addSnowballModule(b, mod);
         mod.addImport("build_info", self.build_info.module);
@@ -402,7 +403,7 @@ pub const AntflyRootImports = struct {
             "matcher",          "middleware_openapi", "s3_openapi",
             "scraping_openapi", "vectorindex",
         }) |field| self.addImport(mod, field);
-        mod.addImport("antfly_lite_options", self.lite_options);
+        mod.addImport("antfly_build_capabilities", self.build_capabilities);
         mod.addImport("antfly_font", self.font);
         addSnowballModule(b, mod);
     }
@@ -415,7 +416,7 @@ pub const AntflyRootImports = struct {
 
     pub fn configureStorage(self: @This(), b: *std.Build, mod: *std.Build.Module, link_libc: bool) void {
         self.configureStorageDependencies(b, mod, link_libc);
-        mod.addImport("antfly_lite_options", self.lite_options);
+        mod.addImport("antfly_build_capabilities", self.build_capabilities);
     }
 
     fn configureStorageDependencies(self: @This(), b: *std.Build, mod: *std.Build.Module, link_libc: bool) void {
