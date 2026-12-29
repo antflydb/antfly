@@ -180,13 +180,25 @@ pub const BackendSelection = struct {
     simd_target_supported: bool,
 };
 
+/// Defaults for the unconfigured slice APIs. Compile only the scanner for
+/// Debug typed records and x86 Debug trees. Configured calls can still
+/// exercise either implementation, including in differential tests.
+pub fn defaultSliceConfig(comptime T: type) BackendConfig {
+    if (!simdTargetSupported() or (builtin.mode == .debug and
+        (T != Value or builtin.target.cpu.arch == .x86_64))) return .{ .preferred_backend = .stdlib };
+    if (T != Value and simd_typed.containsCustomJsonParseType(T)) return .{ .preferred_backend = .stdlib };
+    return .{};
+}
+
 pub fn parseFromSlice(
     comptime T: type,
     allocator: Allocator,
     s: []const u8,
     options: ParseOptions,
 ) ParseError(Scanner)!Parsed(T) {
-    return parseFromSliceWithConfig(T, allocator, s, options, .{});
+    const config = comptime defaultSliceConfig(T);
+    if (config.preferred_backend == .stdlib) return std.json.parseFromSlice(T, allocator, s, options);
+    return parseFromSliceWithConfig(T, allocator, s, options, config);
 }
 
 pub fn parseFromSliceWithConfig(
@@ -209,7 +221,9 @@ pub fn parseFromSliceLeaky(
     s: []const u8,
     options: ParseOptions,
 ) ParseError(Scanner)!T {
-    return parseFromSliceLeakyWithConfig(T, allocator, s, options, .{});
+    const config = comptime defaultSliceConfig(T);
+    if (config.preferred_backend == .stdlib) return std.json.parseFromSliceLeaky(T, allocator, s, options);
+    return parseFromSliceLeakyWithConfig(T, allocator, s, options, config);
 }
 
 pub fn parseFromSliceLeakyWithConfig(
@@ -817,4 +831,42 @@ test "small RPC dispatch respects the architecture default and explicit minimum"
     try std.testing.expectEqual(expected, backendSelectionForSlice(input, .{}).selected);
     try std.testing.expectEqual(.simd, backendSelectionForSlice(input, .{ .simd_min_input_len = 256 }).selected);
     try std.testing.expectEqual(.simd, backendSelectionForSlice(&@as([512]u8, @splat(' ')), .{}).selected);
+}
+
+test "unconfigured Debug calls use the scanner for typed records and x86 trees" {
+    if (builtin.mode != .debug) return;
+    const T = struct { count: u32 };
+    try std.testing.expectEqual(.stdlib, defaultSliceConfig(T).preferred_backend);
+    if (builtin.target.cpu.arch == .x86_64) try std.testing.expectEqual(.stdlib, defaultSliceConfig(Value).preferred_backend);
+    const raw = &repeatBytesComptime(" ", 600) ++ "{\"count\":42}";
+    const decoded = try parseFromSlice(T, std.testing.allocator, raw, .{});
+    defer decoded.deinit();
+    try std.testing.expectEqual(42, decoded.value.count);
+    try std.testing.expectEqual(42, (try parseFromSliceLeaky(T, std.testing.allocator, raw, .{})).count);
+    if (simdTargetSupported()) try std.testing.expectEqual(.simd, backendSelectionForTypedSlice(T, raw, .{ .preferred_backend = .simd }).selected);
+}
+
+test "shared string decoding agrees across indexed trees, typed records and the scanner" {
+    const a = std.testing.allocator;
+    const T = struct { a: []const u8, b: []const u8 };
+    const config: BackendConfig = .{ .preferred_backend = .simd, .simd_min_input_len = 0 };
+    for ([_][]const u8{
+        \\{"b":"\\\n\t\u0000","a":"\uD83C\uDFB5"}
+        ,
+        \\{"\u0061":"a\"b","b":"unescaped"}
+        ,
+        \\{"a":"first","b":"b","a":"\u0061"}
+    }) |raw| {
+        for ([_]ParseOptions{ .{ .duplicate_field_behavior = .use_last }, .{ .duplicate_field_behavior = .use_first, .allocate = .alloc_always } }) |opts| {
+            const reference = try std.json.parseFromSlice(T, a, raw, opts);
+            defer reference.deinit();
+            const typed = try parseFromSliceWithConfig(T, a, raw, opts, config);
+            defer typed.deinit();
+            const tree = try parseFromSliceWithConfig(Value, a, raw, opts, config);
+            defer tree.deinit();
+            try std.testing.expectEqualDeep(reference.value, typed.value);
+            try std.testing.expectEqualStrings(reference.value.a, tree.value.object.get("a").?.string);
+            try std.testing.expectEqualStrings(reference.value.b, tree.value.object.get("b").?.string);
+        }
+    }
 }

@@ -57,6 +57,8 @@ fn measure(comptime T: type, input: []const u8, expected: T, n: usize) !void {
 }
 
 pub fn main() !void {
+    if (opts.components) return measureComponents();
+    if (opts.corpus) return measureCorpus();
     const n = if (builtin.mode == .debug) 2000 else 30000;
     const request =
         \\{"future":{"note":"a\nb"},"payload":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"batch","shard_id":42,"table_id":5,"sync_policy":{"mode":"sync","selection":"any","required":1,"standby_names":["a","b"]}}
@@ -84,4 +86,115 @@ pub fn main() !void {
     try measure(api.StandbyCurrentFenceResponse,
         \\{"schema_version":1,"held":false}
     , .{ .schema_version = 1, .held = false }, n);
+}
+
+// Construct valid immutable values at compile time. Exercise populated scalar
+// optionals, empty collections and the first case of each required union.
+fn sample(comptime T: type) T {
+    if (T == std.json.Value) return .null;
+    if (T == []const u8) return "wire\nfield";
+    return switch (@typeInfo(T)) {
+        .optional => |o| switch (@typeInfo(o.child)) {
+            .int, .float, .bool => sample(o.child),
+            .pointer => |ptr| if (ptr.size == .slice) sample(o.child) else null,
+            else => null,
+        },
+        .pointer => &.{},
+        .int, .float => 1,
+        .bool => true,
+        .@"enum" => |e| @field(T, e.field_names[0]),
+        .@"union" => |u| @unionInit(T, u.field_names[0], sample(u.field_types[0])),
+        .void => {},
+        .@"struct" => |s| blk: {
+            var result: T = undefined;
+            inline for (s.field_names, s.field_types, s.field_attrs) |name, F, attrs| @field(result, name) = if (@typeInfo(F) == .optional) sample(F) else attrs.defaultValue(F) orelse sample(F);
+            break :blk result;
+        },
+        else => @compileError(@typeName(T)),
+    };
+}
+
+fn recordWriter(comptime T: type) *const fn () anyerror!u64 {
+    return struct {
+        fn emit() !u64 {
+            const obj = comptime sample(T);
+            const bytes = try std.json.Stringify.valueAlloc(alloc, obj, .{ .emit_null_optional_fields = false });
+            defer alloc.free(bytes);
+            return std.hash.Wyhash.hash(0, bytes);
+        }
+    }.emit;
+}
+
+fn measureCorpus() !void {
+    @setEvalBranchQuota(2_000_000);
+    const schema = @import("corpus");
+    const writers = comptime blk: {
+        const names = std.meta.declarations(schema);
+        var all: [names.len]*const fn () anyerror!u64 = undefined;
+        var count = 0;
+        for (names) |name| {
+            const T = @field(schema, name);
+            if (@TypeOf(T) != type or @typeInfo(T) != .@"struct" or !@hasDecl(T, "openApiFieldMetadata") or !@hasDecl(T, "jsonStringify")) continue;
+            all[count] = recordWriter(T);
+            count += 1;
+        }
+        if (count < 200) @compileError("writer corpus too small");
+        break :blk all[0..count].*;
+    };
+    const rounds = if (builtin.mode == .debug) 30 else 300;
+    var checksum: u64 = 0;
+    const start = nowNs();
+    for (0..rounds) |_| {
+        for (writers) |write| checksum = std.math.rotl(u64, checksum, 1) +% try write();
+    }
+    std.debug.print("Corpus{d} {d} {d}\n", .{ writers.len, (nowNs() - start) / (rounds * writers.len), checksum });
+}
+
+const probe = @import("probe");
+const Component = enum { index_heap, index_fixed, fields, reordered, plain, escaped, owned };
+
+fn component(comptime which: Component, comptime T: type, input: []const u8, n: usize) !void {
+    var storage: [32768]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var index = try probe.index(alloc, input);
+    defer index.deinit(alloc);
+    const start = nowNs();
+    for (0..n) |_| {
+        fixed.reset();
+        const a = if (which == .index_heap) alloc else fixed.allocator();
+        if (which == .index_heap or which == .index_fixed) {
+            var built = try probe.index(a, input);
+            defer built.deinit(a);
+            std.mem.doNotOptimizeAway(&built);
+        } else {
+            const result = try probe.decode(T, a, input, .{ .allocate = if (which == .owned) .alloc_always else .alloc_if_needed }, index);
+            std.mem.doNotOptimizeAway(&result);
+        }
+    }
+    const elapsed = nowNs() - start;
+    fixed.reset();
+    const result = try probe.decode(T, fixed.allocator(), input, .{ .allocate = if (which == .owned) .alloc_always else .alloc_if_needed }, index);
+    const canonical = try std.json.Stringify.valueAlloc(alloc, result, .{});
+    defer alloc.free(canonical);
+    std.debug.print("{s} {d} {d}\n", .{ @tagName(which), elapsed / n, std.hash.Wyhash.hash(0, canonical) });
+}
+
+fn measureComponents() !void {
+    const Row = struct { a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32, j: u32 };
+    const row =
+        \\{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10}
+    ;
+    const reverse =
+        \\{"j":10,"i":9,"h":8,"g":7,"f":6,"e":5,"d":4,"c":3,"b":2,"a":1}
+    ;
+    const rows = "[" ++ row ++ "," ++ row ++ "," ++ row ++ "," ++ row ++ "]";
+    const n = if (builtin.mode == .debug) 2000 else 30000;
+    try component(.index_heap, [4]Row, rows, n);
+    try component(.index_fixed, [4]Row, rows, n);
+    try component(.fields, [4]Row, rows, n);
+    try component(.reordered, [4]Row, "[" ++ reverse ++ "," ++ reverse ++ "," ++ reverse ++ "," ++ reverse ++ "]", n);
+    const plain = "\"A short line with a newline then another one\"";
+    try component(.plain, []const u8, plain, n);
+    try component(.owned, []const u8, plain, n);
+    try component(.escaped, []const u8, "\"A short line with a newline\\nthen another one\"", n);
 }

@@ -306,7 +306,7 @@ fn parseTyped(comptime T: type, mode: ParseMode, raw: []const u8, options: std.j
             std.mem.doNotOptimizeAway(parsed.value);
         },
         .auto => {
-            var parsed = try antjson.parseFromSliceWithConfig(T, std.heap.page_allocator, raw, options, .{});
+            var parsed = try antjson.parseFromSlice(T, std.heap.page_allocator, raw, options);
             defer parsed.deinit();
             std.mem.doNotOptimizeAway(parsed.value);
         },
@@ -329,7 +329,7 @@ fn parseValue(mode: ParseMode, raw: []const u8) !void {
             std.mem.doNotOptimizeAway(parsed.value);
         },
         .auto => {
-            var parsed = try antjson.parseFromSliceWithConfig(std.json.Value, std.heap.page_allocator, raw, .{}, .{});
+            var parsed = try antjson.parseFromSlice(std.json.Value, std.heap.page_allocator, raw, .{});
             defer parsed.deinit();
             std.mem.doNotOptimizeAway(parsed.value);
         },
@@ -345,7 +345,7 @@ fn parseValue(mode: ParseMode, raw: []const u8) !void {
 }
 
 fn printSelections(raw: []const u8) void {
-    const auto_sel = antjson.backendSelectionForSlice(raw, .{});
+    const auto_sel = antjson.backendSelectionForSlice(raw, comptime antjson.defaultSliceConfig(std.json.Value));
     const simd_sel = antjson.backendSelectionForSlice(raw, .{
         .preferred_backend = .simd,
         .simd_min_input_len = 0,
@@ -359,7 +359,7 @@ fn printSelections(raw: []const u8) void {
 }
 
 fn printTypedSelections(comptime T: type, raw: []const u8, options: std.json.ParseOptions) void {
-    const auto_sel = antjson.backendSelectionForTypedSliceWithOptions(T, raw, options, .{});
+    const auto_sel = antjson.backendSelectionForTypedSliceWithOptions(T, raw, options, comptime antjson.defaultSliceConfig(T));
     const simd_sel = antjson.backendSelectionForTypedSliceWithOptions(T, raw, options, .{
         .preferred_backend = .simd,
         .simd_min_input_len = 0,

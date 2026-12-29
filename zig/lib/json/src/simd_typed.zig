@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const strings = @import("simd_string.zig");
 const simd_stage1 = @import("simd_stage1.zig");
 
 const Allocator = std.mem.Allocator;
@@ -130,12 +131,6 @@ pub fn parseFromSliceLeaky(
 }
 
 const Parser = struct {
-    const StructFieldCacheEntry = struct {
-        type_name: []const u8,
-        field_name: []const u8,
-        field_index: usize,
-    };
-
     allocator: Allocator,
     input: []const u8,
     pos: usize,
@@ -149,8 +144,6 @@ const Parser = struct {
     has_string_controls: bool,
     structural_offsets: []const u32,
     structural_index: simd_stage1.StructuralIndex,
-    struct_field_cache_len: usize,
-    struct_field_cache: [8]StructFieldCacheEntry,
 
     fn init(
         allocator: Allocator,
@@ -172,8 +165,6 @@ const Parser = struct {
             .has_string_controls = structural_index.has_string_controls,
             .structural_offsets = structural_index.offsets,
             .structural_index = structural_index,
-            .struct_field_cache_len = 0,
-            .struct_field_cache = undefined,
         };
     }
 
@@ -305,13 +296,9 @@ const Parser = struct {
             self.skipWhitespace();
 
             var matched = false;
-            if (self.cachedStructFieldIndex(T, field_name.slice())) |i| {
-                try self.parseStructFieldAtIndex(T, info, &result, &seen, i);
-                matched = true;
-            } else inline for (info.field_names, info.field_types, 0..) |field_name_zig, Field, i| {
+            inline for (info.field_names, info.field_types, 0..) |field_name_zig, Field, i| {
                 const json_field_name = comptime structFieldJsonName(T, field_name_zig, i);
                 if (std.mem.eql(u8, json_field_name, field_name.slice())) {
-                    self.rememberStructField(T, json_field_name, i);
                     if (comptime structFieldRejectsNull(T, field_name_zig, i)) {
                         if (self.startsWith("null")) return error.UnexpectedToken;
                     }
@@ -358,37 +345,6 @@ const Parser = struct {
         }
     }
 
-    fn parseStructFieldAtIndex(
-        self: *Parser,
-        comptime T: type,
-        comptime info: std.builtin.Type.Struct,
-        result: *T,
-        seen: []bool,
-        field_index: usize,
-    ) json.ParseError(json.Scanner)!void {
-        inline for (info.field_names, info.field_types, 0..) |field_name_zig, Field, i| {
-            if (field_index == i) {
-                if (comptime structFieldRejectsNull(T, field_name_zig, i)) {
-                    if (self.startsWith("null")) return error.UnexpectedToken;
-                }
-                if (seen[i]) {
-                    switch (self.options.duplicate_field_behavior) {
-                        .use_first => {
-                            _ = try self.parseType(Field);
-                            return;
-                        },
-                        .@"error" => return error.DuplicateField,
-                        .use_last => {},
-                    }
-                }
-                @field(result.*, field_name_zig) = try self.parseType(Field);
-                seen[i] = true;
-                return;
-            }
-        }
-        unreachable;
-    }
-
     fn structFieldJsonName(comptime T: type, comptime zig_name: []const u8, comptime field_index: usize) []const u8 {
         if (!hasOpenApiFieldMetadata(T)) return zig_name;
         const metadata = T.openApiFieldMetadata;
@@ -404,35 +360,6 @@ const Parser = struct {
         if (!hasOpenApiFieldMetadata(T)) return false;
         _ = structFieldJsonName(T, zig_name, field_index);
         return T.openApiFieldMetadata[field_index][2];
-    }
-
-    fn cachedStructFieldIndex(self: *const Parser, comptime T: type, field_name: []const u8) ?usize {
-        const type_name = @typeName(T);
-        var i: usize = self.struct_field_cache_len;
-        while (i > 0) {
-            i -= 1;
-            const entry = self.struct_field_cache[i];
-            if (std.mem.eql(u8, entry.type_name, type_name) and std.mem.eql(u8, entry.field_name, field_name)) {
-                return entry.field_index;
-            }
-        }
-        return null;
-    }
-
-    fn rememberStructField(self: *Parser, comptime T: type, field_name: []const u8, field_index: usize) void {
-        const entry: StructFieldCacheEntry = .{
-            .type_name = @typeName(T),
-            .field_name = field_name,
-            .field_index = field_index,
-        };
-        if (self.struct_field_cache_len < self.struct_field_cache.len) {
-            self.struct_field_cache[self.struct_field_cache_len] = entry;
-            self.struct_field_cache_len += 1;
-            return;
-        }
-
-        std.mem.copyBackwards(StructFieldCacheEntry, self.struct_field_cache[0 .. self.struct_field_cache.len - 1], self.struct_field_cache[1..]);
-        self.struct_field_cache[self.struct_field_cache.len - 1] = entry;
     }
 
     fn parseTupleStruct(self: *Parser, comptime T: type, comptime info: std.builtin.Type.Struct) json.ParseError(json.Scanner)!T {
@@ -771,7 +698,7 @@ const Parser = struct {
         const closing_quote = try self.currentStringClosingQuote();
         const direct_content = self.input[self.pos + 1 .. closing_quote];
 
-        if (ptr_info.attrs.@"const" and ptr_info.sentinel() == null and self.allocate_strings == .alloc_if_needed and self.canDirectCopyString(direct_content)) {
+        if (ptr_info.attrs.@"const" and ptr_info.sentinel() == null and self.allocate_strings == .alloc_if_needed and strings.canBorrow(self.has_escapes, self.has_string_controls, direct_content)) {
             if (direct_content.len > self.max_value_len) return error.ValueTooLong;
             self.pos = closing_quote + 1;
             self.quote_cursor += 2;
@@ -793,7 +720,7 @@ const Parser = struct {
 
         const closing_quote = try self.currentStringClosingQuote();
         const direct_content = self.input[self.pos + 1 .. closing_quote];
-        if (self.canDirectCopyString(direct_content)) {
+        if (strings.canBorrow(self.has_escapes, self.has_string_controls, direct_content)) {
             if (direct_content.len > self.max_value_len) return error.ValueTooLong;
             self.pos = closing_quote + 1;
             self.quote_cursor += 2;
@@ -809,8 +736,8 @@ const Parser = struct {
         const closing_quote = try self.currentStringClosingQuote();
         const content = self.input[self.pos + 1 .. closing_quote];
 
-        if (!self.canDirectCopyString(content)) {
-            try self.validateEscapedStringContent(content);
+        if (!strings.canBorrow(self.has_escapes, self.has_string_controls, content)) {
+            try validateEscapedStringContent(content);
         }
 
         if (content.len > self.max_value_len) return error.ValueTooLong;
@@ -823,93 +750,17 @@ const Parser = struct {
 
         const closing_quote = try self.currentStringClosingQuote();
         const direct_content = self.input[self.pos + 1 .. closing_quote];
-        if (self.canDirectCopyString(direct_content)) {
+        if (strings.canBorrow(self.has_escapes, self.has_string_controls, direct_content)) {
             if (direct_content.len > self.max_value_len) return error.ValueTooLong;
             self.pos = closing_quote + 1;
             self.quote_cursor += 2;
             return try self.allocator.dupe(u8, direct_content);
         }
 
-        var out = std.ArrayListUnmanaged(u8).empty;
-        errdefer out.deinit(self.allocator);
-        try out.ensureTotalCapacityPrecise(self.allocator, direct_content.len);
-
-        var i: usize = 0;
-        while (i < direct_content.len) {
-            const plain_start = i;
-            while (i < direct_content.len and direct_content[i] != '\\' and direct_content[i] > 0x1F) : (i += 1) {}
-            out.appendSliceAssumeCapacity(direct_content[plain_start..i]);
-            if (out.items.len > self.max_value_len) return error.ValueTooLong;
-            if (i == direct_content.len) break;
-
-            if (direct_content[i] <= 0x1F) return error.SyntaxError;
-            i += 1;
-            try self.appendEscapeSequenceFromSlice(&out, direct_content, &i);
-            if (out.items.len > self.max_value_len) return error.ValueTooLong;
-        }
-
+        const decoded = try strings.decodeAlloc(self.allocator, direct_content, self.max_value_len);
         self.pos = closing_quote + 1;
         self.quote_cursor += 2;
-        return try out.toOwnedSlice(self.allocator);
-    }
-
-    fn appendEscapeSequenceFromSlice(
-        self: *Parser,
-        out: *std.ArrayListUnmanaged(u8),
-        content: []const u8,
-        index: *usize,
-    ) json.ParseError(json.Scanner)!void {
-        if (index.* >= content.len) return error.SyntaxError;
-
-        const b = content[index.*];
-        switch (b) {
-            '"', '\\', '/' => {
-                out.appendAssumeCapacity(b);
-                index.* += 1;
-            },
-            'b' => {
-                out.appendAssumeCapacity(0x08);
-                index.* += 1;
-            },
-            'f' => {
-                out.appendAssumeCapacity(0x0C);
-                index.* += 1;
-            },
-            'n' => {
-                out.appendAssumeCapacity('\n');
-                index.* += 1;
-            },
-            'r' => {
-                out.appendAssumeCapacity('\r');
-                index.* += 1;
-            },
-            't' => {
-                out.appendAssumeCapacity('\t');
-                index.* += 1;
-            },
-            'u' => {
-                index.* += 1;
-                const codepoint = try self.decodeUnicodeEscapeFromSlice(content, index);
-                var buf: [4]u8 = undefined;
-                const len = std.unicode.utf8Encode(codepoint, &buf) catch unreachable;
-                out.appendSliceAssumeCapacity(buf[0..len]);
-            },
-            else => return error.SyntaxError,
-        }
-    }
-
-    fn decodeUnicodeEscapeFromSlice(self: *Parser, content: []const u8, index: *usize) json.ParseError(json.Scanner)!u21 {
-        const first = try self.parseHexQuadFromSlice(content, index);
-        if (first >= 0xD800 and first <= 0xDBFF) {
-            if (index.* + 2 > content.len) return error.SyntaxError;
-            if (content[index.*] != '\\' or content[index.* + 1] != 'u') return error.SyntaxError;
-            index.* += 2;
-            const second = try self.parseHexQuadFromSlice(content, index);
-            if (second < 0xDC00 or second > 0xDFFF) return error.SyntaxError;
-            return 0x10000 + ((@as(u21, first - 0xD800) << 10) | @as(u21, second - 0xDC00));
-        }
-        if (first >= 0xDC00 and first <= 0xDFFF) return error.SyntaxError;
-        return @intCast(first);
+        return decoded;
     }
 
     fn skipWhitespace(self: *Parser) void {
@@ -934,16 +785,7 @@ const Parser = struct {
         return self.quote_offsets[self.quote_cursor + 1];
     }
 
-    fn canDirectCopyString(self: *const Parser, content: []const u8) bool {
-        if (!self.has_escapes and !self.has_string_controls) return true;
-        for (content) |b| {
-            if (self.has_escapes and b == '\\') return false;
-            if (b <= 0x1F) return false;
-        }
-        return true;
-    }
-
-    fn validateEscapedStringContent(self: *Parser, content: []const u8) json.ParseError(json.Scanner)!void {
+    fn validateEscapedStringContent(content: []const u8) json.ParseError(json.Scanner)!void {
         var i: usize = 0;
         while (i < content.len) {
             const b = content[i];
@@ -955,16 +797,7 @@ const Parser = struct {
                         '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => i += 1,
                         'u' => {
                             i += 1;
-                            const first = try self.parseHexQuadFromSlice(content, &i);
-                            if (first >= 0xD800 and first <= 0xDBFF) {
-                                if (i + 2 > content.len) return error.SyntaxError;
-                                if (content[i] != '\\' or content[i + 1] != 'u') return error.SyntaxError;
-                                i += 2;
-                                const second = try self.parseHexQuadFromSlice(content, &i);
-                                if (second < 0xDC00 or second > 0xDFFF) return error.SyntaxError;
-                            } else if (first >= 0xDC00 and first <= 0xDFFF) {
-                                return error.SyntaxError;
-                            }
+                            _ = try strings.decodeUnicodeEscapeFromSlice(content, &i);
                         },
                         else => return error.SyntaxError,
                     }
@@ -973,24 +806,6 @@ const Parser = struct {
                 else => i += 1,
             }
         }
-    }
-
-    fn parseHexQuadFromSlice(self: *Parser, content: []const u8, index: *usize) json.ParseError(json.Scanner)!u16 {
-        _ = self;
-        if (index.* + 4 > content.len) return error.SyntaxError;
-
-        var value: u16 = 0;
-        for (content[index.* .. index.* + 4]) |c| {
-            const digit: u16 = switch (c) {
-                '0'...'9' => c - '0',
-                'a'...'f' => c - 'a' + 10,
-                'A'...'F' => c - 'A' + 10,
-                else => return error.SyntaxError,
-            };
-            value = (value << 4) | digit;
-        }
-        index.* += 4;
-        return value;
     }
 
     fn syncQuoteCursor(self: *Parser) void {

@@ -101,7 +101,7 @@ Rules:
 - `parseFromTokenSource*` stays a straight pass-through to `std.json`
 - small inputs and documents larger than the 32-bit index range use the scalar path
 - unsupported targets always fall back to `stdlib`
-- explicit `.simd` and large-slice `.auto` use the partial SIMD backend
+- explicit `.simd` and eligible large-slice `.auto` use the partial SIMD backend
 - typed objects containing dynamic `Value` fields reuse the outer structural
   index and quote cursor. The dynamic parser consumes exactly one field
 - automatic parsing with `ignore_unknown_fields` validates skipped escapes
@@ -185,35 +185,48 @@ The first `zig build json-bench && ./zig-out/bin/json_bench` run on local
 That is enough signal to justify the current architecture; further parser work
 should be driven by benchmark deltas rather than only by API coverage.
 
-Automatic selection starts at 512 bytes on x86_64 and 256 bytes on
-AArch64. The small request and four-request batch in the wire probe
-exercise opposite sides of the x86_64 threshold. Callers can explicitly
-set `simd_min_input_len` to override the default.
+The unconfigured slice functions select their parser at compile time
+when possible. In Debug, typed records and x86_64 dynamic trees use the
+standard scanner. AArch64 dynamic trees retain automatic dispatch. This
+keeps the second implementation out of Debug units that only need the
+scanner. `defaultSliceConfig(T)` reports this policy. Configured calls
+honor the supplied backend in all modes, so differential tests can force
+SIMD. Automatic dispatch starts at 512 bytes on x86_64 and 256 bytes on
+AArch64 unless `simd_min_input_len` overrides it.
 
 ## Measuring JSON changes without the server
 
-From `zig/`, use a Git commit containing the reference admin OpenAPI types.
-For a quick serialization check or the complete matrix, run
+From `zig/`, choose a Git commit with compatible generated OpenAPI types
+and JSON sources. Run a single comparison or the complete matrix with
 
 ```sh
-python3 tools/measure_json_wire.py origin/main --mode debug --operation write
+python3 tools/measure_json_wire.py origin/main --quick --mode debug --operation corpus
 python3 tools/measure_json_wire.py origin/main --rounds 7
 ```
 
-The standalone build needs only Zig and Python. Use the pinned Nix Zig on
-Linux. The **Zig JSON wire measurements** workflow runs on changes to the
-probe and writer template. It can also be dispatched with a baseline SHA.
+The standalone build uses Git, Zig and Python. Use the pinned Nix Zig on
+Linux. The **Zig JSON wire measurements** workflow runs on relevant parser,
+benchmark and generator changes. It also accepts a baseline SHA manually.
+Use `--summary report.md` to append comparison tables to a local report.
 
-Each JSON line compares a reference executable with the working tree in
-one mode and direction. Both compile with `-Dstrip=true`. The reader
-compares `std.json` on the reference types with automatic `antfly-json`
-selection. The writer compares generated serializers via the same
-`std.json.Stringify` API. Use wire-compatible fixtures on both revisions.
+Each JSON line compares two stripped native executables. The five
+operations separate migration overhead from changes to existing callers.
+
+| Operation | Reference and workload |
+|---|---|
+| `read` | Direct `std.json` versus the current default parser for admin requests, a response and a dynamic batch |
+| `existing` | The reference revision's `antfly-json` versus the same current reader, reused when running the matrix |
+| `write` | Four admin serializers through `std.json.Stringify` |
+| `corpus` | All OpenAI object types with field metadata and custom serializers, currently 337. Compile-time fixtures populate scalar optionals and use empty collections. Time is per record |
+| `components` | SIMD index construction with heap and fixed storage, then separate decoding on a prebuilt index for ordered and reversed fields, borrowed and copied strings, and escaped text |
+
 Reader fixtures check decoded fields before timing. Writer timings include
 allocation, hashing the bytes and freeing them. A checksum mismatch fails
 the run. Lower median nanoseconds per operation means higher throughput.
 
-The first build uses an empty local cache with the global toolchain cache
+Use `--quick` to reuse local outputs and skip the forced rebuild. Cached
+steps are labeled and excluded from compiler comparisons. By default,
+the first build uses an empty local cache with the global toolchain cache
 retained. The second forces recompilation by editing an options module
 with warm dependencies. This measures a one-shot rebuild, distinct from
 incremental watch mode. Each entry reports wrapper wall time, compiler

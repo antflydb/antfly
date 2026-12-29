@@ -17,6 +17,7 @@
 """Compare isolated stripped JSON readers and writers against a Git revision."""
 
 import argparse
+import contextlib
 import json
 import platform
 import re
@@ -42,7 +43,7 @@ def run(*args):
     ).stdout
 
 
-def measure(mode, write, baseline, rounds, cache):
+def measure(mode, op, baseline, rounds, cache):
     cmd = [
         sys.executable,
         "tools/run_bounded_zig_build.py",
@@ -50,22 +51,27 @@ def measure(mode, write, baseline, rounds, cache):
         "build",
         "--build-file",
         "json_wire.build.zig",
-        "--cache-dir",
-        cache,
+        *(["--cache-dir", cache] if cache else []),
         "-Dstrip=true",
         f"-Doptimize={mode}",
-        f"-Dwrite={str(write).lower()}",
+        f"-Dwrite={str(op == 'write').lower()}",
+        f"-Dexisting={str(op == 'existing').lower()}",
+        f"-Dcomponents={str(op == 'components').lower()}",
+        f"-Dcorpus={str(op == 'corpus').lower()}",
         f"-Dbaseline={str(baseline).lower()}",
         "--summary",
         "all",
     ]
     builds = []
-    for _ in range(2):
+    for _ in range(2 if cache else 1):
         # A different options source forces the unit to recompile, keeping dependencies warm.
         start = time.monotonic()
-        log = run(*cmd, f"-Drevision={time.time_ns()}")
+        log = run(*cmd, f"-Drevision={time.time_ns()}") if cache else run(*cmd)
         wall = time.monotonic() - start
         match = re.search(r"compile exe json-wire .*? success (\S+) MaxRSS:(\S+)", log)
+        if not cache and re.search(r"compile exe json-wire .*? cached", log):
+            builds.append({"cached": True, "wall_s": round(wall, 3)})
+            continue
         if not match:
             raise RuntimeError(log)
         builds.append(
@@ -81,7 +87,10 @@ def measure(mode, write, baseline, rounds, cache):
             if hashes.setdefault(key, checksum) != checksum:
                 raise RuntimeError(f"unstable output for {key}")
             samples.setdefault(key, []).append(int(ns))
-    if len(samples) != (4 if write else 6):
+    if (
+        len(samples)
+        != {"write": 4, "read": 6, "existing": 6, "corpus": 1, "components": 7}[op]
+    ):
         raise RuntimeError("incomplete JSON wire benchmark")
     return {
         "bytes": exe.stat().st_size,
@@ -91,12 +100,50 @@ def measure(mode, write, baseline, rounds, cache):
     }
 
 
+def summary(path, mode, op, before, after):
+    def change(a, b):
+        return f"{a} → {b} ({(b / a - 1):+.1%})" if a else f"{a} → {b}"
+
+    with path.open("a") as report:
+        print(f"### {mode} / {op}\n", file=report)
+        print("| Metric | Reference → candidate |\n|---|---:|", file=report)
+        print(
+            f"| Stripped bytes | {change(before['bytes'], after['bytes'])} |",
+            file=report,
+        )
+        for name, a, b in zip(
+            ("Build", "Rebuild"), before["builds"], after["builds"], strict=False
+        ):
+            if a.get("cached") or b.get("cached"):
+                continue
+            print(
+                f"| {name} seconds | {change(a['wall_s'], b['wall_s'])} |", file=report
+            )
+            print(f"| {name} compiler peak | {a['peak']} → {b['peak']} |", file=report)
+        for label, elapsed in before["ns_per_op"].items():
+            print(
+                f"| {label} ns/op | {change(elapsed, after['ns_per_op'][label])} |",
+                file=report,
+            )
+        print(file=report)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="Git ref with original generated serializers")
+    parser.add_argument(
+        "--summary", type=Path, help="Append Markdown comparison tables"
+    )
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--mode", choices=["debug", "fast"])
-    parser.add_argument("--operation", choices=["read", "write"])
+    parser.add_argument(
+        "--operation", choices=["read", "existing", "write", "corpus", "components"]
+    )
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Reuse the normal cache and skip the forced rebuild",
+    )
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
@@ -108,6 +155,25 @@ def main():
     (cache / "json-wire-reference/types.zig").write_text(
         run("git", "show", f"{ref}:{TYPES}")
     )
+    if args.operation in (None, "corpus"):
+        source = "zig/pkg/antfly-embedded/src/openapi/generated/openai_api/types.zig"
+        output = cache / "json-wire-reference/openai/types.zig"
+        output.parent.mkdir(exist_ok=True)
+        output.write_text(run("git", "show", f"{ref}:{source}"))
+    if args.operation in (None, "components", "existing"):
+        src = cache / "json-wire-reference/src"
+        src.mkdir(exist_ok=True)
+        names = run(
+            "git", "ls-tree", "--full-tree", "--name-only", f"{ref}:zig/lib/json/src"
+        ).splitlines()
+        for filename in names:
+            if filename.endswith(".zig") and filename != "wire_probe.zig":
+                (src / filename).write_text(
+                    run("git", "show", f"{ref}:zig/lib/json/src/{filename}")
+                )
+        (src / "wire_probe.zig").write_text(
+            (ROOT / "lib/json/src/wire_probe.zig").read_text()
+        )
     # Bootstrap the build runner before measuring either side on a fresh CI host.
     run(
         sys.executable,
@@ -119,18 +185,32 @@ def main():
         "--help",
     )
     for mode in [args.mode] if args.mode else ["debug", "fast"]:
-        for op in [args.operation] if args.operation else ["read", "write"]:
+        candidate_reader = None
+        for op in (
+            [args.operation]
+            if args.operation
+            else ["read", "existing", "write", "corpus", "components"]
+        ):
             pair = []
             for baseline in (True, False):
-                with tempfile.TemporaryDirectory(
-                    dir=cache, prefix="json-wire-"
-                ) as local:
-                    pair.append(
-                        measure(mode, op == "write", baseline, args.rounds, local)
-                    )
+                if op == "existing" and not baseline and candidate_reader is not None:
+                    pair.append(candidate_reader.copy())
+                    continue
+                with (
+                    contextlib.nullcontext()
+                    if args.quick
+                    else tempfile.TemporaryDirectory(
+                        dir=cache, prefix="json-wire-"
+                    ) as local
+                ):
+                    pair.append(measure(mode, op, baseline, args.rounds, local))
             before, after = pair
+            if op == "read":
+                candidate_reader = after.copy()
             if before.pop("hashes") != after.pop("hashes"):
                 raise RuntimeError("wire checksum mismatch")
+            if args.summary:
+                summary(args.summary, mode, op, before, after)
             print(
                 json.dumps(
                     {

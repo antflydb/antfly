@@ -6,6 +6,10 @@ on:
       - '.github/workflows/zig-json-wire.yml'
       - 'zig/json_wire.build.zig'
       - 'zig/lib/json/bench/wire.zig'
+      - 'zig/lib/json/src/mod.zig'
+      - 'zig/lib/json/src/simd_*.zig'
+      - 'zig/lib/json/src/wire_probe.zig'
+      - 'zig/lib/openapi/src/codegen_types.zig'
       - 'zig/lib/openapi/src/object_writer.zig.txt'
       - 'zig/tools/measure_json_wire.py'
   workflow_dispatch:
@@ -43,5 +47,5 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || inputs.baseline }}
         run: |
-          python3 zig/tools/measure_json_wire.py "$BASE" --rounds 7 | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 zig/tools/measure_json_wire.py "$BASE" --rounds 7 --summary "$GITHUB_STEP_SUMMARY"
         shell: bash

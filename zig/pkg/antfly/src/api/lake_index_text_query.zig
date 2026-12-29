@@ -16,6 +16,7 @@
 //! Native text, dense, and sparse execution over one leased remote publication. Candidate payloads
 //! hydrate in physical batches through the same delete-aware Parquet cursor.
 const std = @import("std");
+const ant_json = @import("antfly-json");
 const local = @import("antfly_local_sources");
 const server_api = @import("http_server.zig");
 const corpus = @import("lake_index_native_text.zig");
@@ -187,7 +188,7 @@ pub const Scope = struct {
     /// Turn only capabilities referenced by the returned continuation durable.
     /// Internal probes/refills never publish their own cursor objects.
     pub fn publishCursorSources(self: *Scope, a: A, server: *server_api.ApiHttpServer, payload: []const u8) ![]const u8 {
-        var root = try std.json.parseFromSlice(std.json.Value, a, payload, .{ .allocate = .alloc_always });
+        var root = try ant_json.parseFromSlice(ant_json.Value, a, payload, .{ .allocate = .alloc_always });
         defer root.deinit();
         if (root.value != .object) return error.InvalidQueryRequest;
         const sources = root.value.object.getPtr("sources") orelse return error.InvalidQueryRequest;
@@ -207,7 +208,7 @@ pub const Scope = struct {
         const signer = while (reader_iterator.next()) |entry| {
             if (entry.native_cut != null and entry.native_owner != null) break entry;
         } else return null;
-        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, payload, .{});
+        const root = try ant_json.parseFromSliceLeaky(ant_json.Value, a, payload, .{});
         const positions = root.object.get("sources").?.array.items;
         var expiry = signer.native_expires_ms;
         for (positions) |position| {
@@ -898,8 +899,8 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
     if (build_recent) return null;
     if (has_vectors) {
         const resolver: @import("lake_index_text_predicate.zig").PhysicalResolver = .{ .server = server, .table = sql_table, .source = source, .context = normalized, .store = store.artifactStore(), .cache_scope = store.cache_identity, .read_context = context, .pinned = .{ .artifacts = store.artifactStore(), .cache_scope = store.cache_identity, .domain = owner.domain, .declarations = owner.declarations, .read_context = context } };
-        owner.vector_filter = if (effective.filter_query_json.len != 0) try std.json.parseFromSliceLeaky(std.json.Value, ca, effective.filter_query_json, .{}) else null;
-        owner.vector_exclusion = if (effective.exclusion_query_json.len != 0) try std.json.parseFromSliceLeaky(std.json.Value, ca, effective.exclusion_query_json, .{}) else null;
+        owner.vector_filter = if (effective.filter_query_json.len != 0) try ant_json.parseFromSliceLeaky(ant_json.Value, ca, effective.filter_query_json, .{}) else null;
+        owner.vector_exclusion = if (effective.exclusion_query_json.len != 0) try ant_json.parseFromSliceLeaky(ant_json.Value, ca, effective.exclusion_query_json, .{}) else null;
         if (owner.overlay) |pending_overlay| {
             _ = pending_overlay;
             try owner.resolveOverlayPhysical();
@@ -1653,7 +1654,7 @@ const Execution = struct {
         defer metadata.release();
         const root = metadata.value.root;
         if (!std.mem.eql(u8, &root.domain, &self.domain) or !@import("../serverless/build/lake_rebuild.zig").bindingsEqual(root.binding, selected.binding)) return error.InvalidNativeLakeTextCorpus;
-        const config = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, root.config_json, .{ .allocate = .alloc_always });
+        const config = try ant_json.parseFromSliceLeaky(ant_json.Value, self.arena, root.config_json, .{ .allocate = .alloc_always });
         var schema_ = try local.schema_mod.parseValidatedTableSchema(self.arena, self.schema_json);
         defer schema_.deinit(self.arena);
         const runtime = try local.schema_mod.deriveRuntimeTableSchema(self.arena, schema_);
@@ -1699,7 +1700,7 @@ const Execution = struct {
         const root = metadata.value.root;
         if (!std.mem.eql(u8, &root.domain, &self.domain)) return error.InvalidNativeLakeTextCorpus;
         if (!@import("../serverless/build/lake_rebuild.zig").bindingsEqual(root.binding, selected.binding)) return error.InvalidNativeLakeTextCorpus;
-        const config = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, root.config_json, .{});
+        const config = try ant_json.parseFromSliceLeaky(ant_json.Value, self.arena, root.config_json, .{});
         const stores_source = try corpus.storesSource(config) and std.mem.eql(u8, &try corpus.sourceRecipe(self.arena, .{ .table_id = self.table.id, .name = self.table.physical_name, .schema_json = self.schema_json }, root.config_json, true), &root.recipe);
         try self.text_stores_source.put(self.arena, selected.name, stores_source);
         var selection = self.forced_selection;
@@ -2308,7 +2309,7 @@ const Execution = struct {
             errdefer result.deinit();
             var temporary = std.heap.ArenaAllocator.init(a);
             defer temporary.deinit();
-            const filter = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, json, .{});
+            const filter = try ant_json.parseFromSliceLeaky(ant_json.Value, self.arena, json, .{});
             var ordinal: u32 = 0;
             for (snapshot.segments) |segment| for (0..segment.reader.doc_count) |_| {
                 try self.context.ensureActive();
@@ -2331,7 +2332,7 @@ const Execution = struct {
             }
             var recent = local.encoding_roaring.RoaringBitmap.init(a);
             defer recent.deinit();
-            const filter = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, json, .{});
+            const filter = try ant_json.parseFromSliceLeaky(ant_json.Value, self.arena, json, .{});
             var offset: u32 = 0;
             for (snapshot.segments, 0..) |segment, ordinal| {
                 if (ordinal < identities.offsets.len - 1) {
@@ -2408,7 +2409,7 @@ const Execution = struct {
         const sql_rows = @import("lake_index_sql_rows.zig");
         var conditions: std.ArrayList(local.sql_catalog.Condition) = .empty;
         if (req.filter_query_json.len != 0) {
-            const parsed = try std.json.parseFromSlice(std.json.Value, a, req.filter_query_json, .{});
+            const parsed = try ant_json.parseFromSlice(ant_json.Value, a, req.filter_query_json, .{});
             const compiled = try local.storage_db_query_graph_exec.compilePatternFilter(a, parsed.value);
             var required: std.ArrayList(local.sql_catalog.Condition) = .empty;
             try @import("lake_index_text_predicate.zig").requiredConditionsForTable(a, compiled, &required, 0, self.table);
@@ -2869,7 +2870,7 @@ const Execution = struct {
         // Keep that small metadata in the request arena so final hydration never
         // reacquires every segment after the bounded search has completed.
         if (req.highlight != null and self.highlight_queries == null) {
-            const config = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, root.config_json, .{ .allocate = .alloc_always });
+            const config = try ant_json.parseFromSliceLeaky(ant_json.Value, self.arena, root.config_json, .{ .allocate = .alloc_always });
             const field: ?[]const u8 = if (config == .object) if (config.object.get("field")) |value| if (value == .string) value.string else null else null else null;
             const queries = try self.arena.alloc(search.HighlightQuery, 1);
             queries[0] = .{ .query = text, .text_analysis = try local.storage_db_catalog_index_manager.parseTextAnalysisForIndexConfig(self.arena, root.config_json, runtime), .runtime_schema = runtime, .selected_field = field };
@@ -2878,7 +2879,7 @@ const Execution = struct {
         var recent: ?search.PinnedTextSource = null;
         defer if (recent) |*pin| pin.deinit();
         if (self.overlay) |overlay| {
-            const config = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, root.config_json, .{});
+            const config = try ant_json.parseFromSliceLeaky(ant_json.Value, self.arena, root.config_json, .{});
             const field: ?[]const u8 = if (config == .object) if (config.object.get("field")) |value| if (value == .string) value.string else null else null else null;
             const analysis = try local.storage_db_catalog_index_manager.parseTextAnalysisForIndexConfig(self.arena, root.config_json, runtime);
             var pin = try self.server.lake_recent_text.acquireFamily(@import("lake_recent_text_cache.zig").Cache.key(self.store.cache_identity, self.table.id, if (self.table.external_indexes) |indexes_| indexes_.object_generation else 0, self.source.inventory.source_id, self.source.inventory.snapshot_id, self.schema_json, root.config_json, selected.name, overlay), @import("lake_recent_text_cache.zig").Cache.family(self.store.cache_identity, self.table.id, if (self.table.external_indexes) |indexes_| indexes_.object_generation else 0, self.source.inventory.source_id, self.source.inventory.snapshot_id, self.schema_json, root.config_json, selected.name), overlay, selected.name, analysis, runtime, field, self.context);
@@ -4611,7 +4612,7 @@ const Execution = struct {
         defer arena.deinit();
         const pa = arena.allocator();
         const source_name = try std.fmt.allocPrint(pa, "{s}_sources", .{entry_name});
-        var value = try std.json.parseFromSliceLeaky(std.json.Value, pa, bytes, .{});
+        var value = try ant_json.parseFromSliceLeaky(ant_json.Value, pa, bytes, .{});
         if (value != .object) return error.InvalidChunkArtifact;
         try value.object.put(pa, "_parent_doc_key", .{ .string = item.parent });
         if (!item.unit) {
@@ -4639,7 +4640,7 @@ const Execution = struct {
     fn planTransformInputs(self: *Execution, req: types.SearchRequest) !TransformInputs {
         var fields: std.ArrayList([]const u8) = .empty;
         if (req.hasHitEvaluation()) {
-            const raw = try std.json.parseFromSliceLeaky(std.json.Value, self.arena, req.evaluation_json, .{});
+            const raw = try ant_json.parseFromSliceLeaky(ant_json.Value, self.arena, req.evaluation_json, .{});
             const plan = try local.functions_expressions.Plan.parse(self.arena, raw);
             for (plan.required_fields) |path| try appendHydrationPath(self.arena, self.table, &fields, path);
         }
@@ -4750,7 +4751,7 @@ const Execution = struct {
                     if (T == types.ColumnSource) return error.UnsupportedSqlExecution;
                     const bytes = try self.unitPayload(a, key);
                     if (T == std.json.Value) {
-                        result[position] = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .allocate = .alloc_always });
+                        result[position] = try ant_json.parseFromSliceLeaky(ant_json.Value, a, bytes, .{ .allocate = .alloc_always });
                         a.free(bytes);
                     } else result[position] = bytes;
                 }
