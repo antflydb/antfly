@@ -60,10 +60,7 @@ fn baselineLinuxDebug(profile: CompileMemoryProfile) bool {
     if (target.cpu.arch != .x86_64 or target.os.tag != .linux or target.abi != .gnu or
         profile.optimize != .debug or !profile.cpu_inference or profile.sanitize_thread or
         !std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0")) return false;
-    const baseline = std.Target.Cpu.baseline(.x86_64, target.os);
-    var features = baseline.features;
-    features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
-    return target.cpu.model == baseline.model and target.cpu.features.eql(features);
+    return @import("../../../build_support/compile_memory.zig").linuxBaselineCx16(target);
 }
 
 pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProfile) usize {
