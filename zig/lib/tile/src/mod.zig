@@ -75,6 +75,8 @@ pub const quant_metal_small_batch = @import("quant_metal_small_batch.zig");
 pub const quant_cpu = @import("quant_cpu.zig");
 pub const boundary_operators = @import("boundary_operators.zig");
 pub const quant_wgsl = @import("quant_wgsl.zig");
+pub const source_boundary = @import("source_boundary.zig");
+pub const metal_param_abi = @import("metal_param_abi.zig");
 pub const training_attention_replay = @import("training_attention_replay.zig");
 pub const metal_attention_phases = @import("metal_attention_phases.zig");
 /// GPU source owners rendered at run time: each has `path`, `indent`,

@@ -33,7 +33,7 @@ const quant_kernel_op = @import("quant_kernel_op.zig");
 const quant_matmul = @import("quant_matmul.zig");
 const attention_phases = @import("antfly_tile").metal_attention_phases;
 const CausalWindow = @import("antfly_tile").native_attention.CausalWindow;
-const param_abi = @import("quant_kernel_metal_param_abi.zig");
+const param_abi = @import("antfly_tile").metal_param_abi;
 
 const Epilogue = compiler.Epilogue;
 const KernelSchedule = compiler.KernelSchedule;

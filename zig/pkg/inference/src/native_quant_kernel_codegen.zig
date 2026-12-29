@@ -17,7 +17,7 @@ const std = @import("std");
 const quant_kernel_compiler = @import("graph/quant_kernel_compiler.zig");
 const cuda_renderer = @import("graph/quant_kernel_cuda_renderer.zig");
 const source_regions = @import("graph/quant_kernel_source_regions.zig");
-const metal_param_abi = @import("graph/quant_kernel_metal_param_abi.zig");
+const metal_param_abi = @import("antfly_tile").metal_param_abi;
 const wgsl_renderer = @import("graph/quant_kernel_wgsl_renderer.zig");
 const quant_kernel_compiler_renderer = @import("graph/quant_kernel_metal_renderer.zig");
 const quant_kernel_model_catalog = @import("graph/quant_kernel_model_catalog.zig");
@@ -240,9 +240,12 @@ fn renderOwnershipInventory(allocator: std.mem.Allocator) ![]u8 {
         errdefer allocator.free(hash);
         try entries.append(allocator, .{ .family_region = file.path, .output = file.path, .bytes = file.data.len, .sha256 = hash, .owner = .generated_file });
     }
-    const quant_shaders = try @import("antfly_tile").quant_wgsl.renderAll(allocator);
-    defer for (quant_shaders) |file| allocator.free(file.data);
-    for (quant_shaders) |file| {
+    const tile_rendered = try @import("tile/codegen_main.zig").renderedFiles(allocator);
+    defer {
+        for (tile_rendered) |file| allocator.free(file.data);
+        allocator.free(tile_rendered);
+    }
+    for (tile_rendered) |file| {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(file.data, &digest, .{});
         const hex = std.fmt.bytesToHex(digest, .lower);
@@ -396,7 +399,7 @@ fn printUsage() void {
 fn generatedFiles(allocator: std.mem.Allocator) ![]GeneratedFile {
     try quant_kernel_compiler.validateGeneratedArtifactRegistry();
     const source_count = generatedSourceFileCount();
-    const files = try allocator.alloc(GeneratedFile, source_count + 5);
+    const files = try allocator.alloc(GeneratedFile, source_count + 4);
     @memset(files, .{ .path = "", .data = "" });
     errdefer freeGeneratedFiles(allocator, files);
     var index: usize = 0;
@@ -410,8 +413,7 @@ fn generatedFiles(allocator: std.mem.Allocator) ![]GeneratedFile {
         index += 1;
     }
     if (index != source_count) return error.GeneratedQuantKernelSourceCountMismatch;
-    files[index] = .{ .path = metal_param_abi.header_path, .data = try metal_param_abi.renderHeader(allocator), .owned = true };
-    var manifest_index = index + 1;
+    var manifest_index = index;
     files[manifest_index] = .{
         .path = quant_kernel_compiler.first_spec_manifest_path,
         .data = try quant_kernel_compiler.specManifestJson(allocator),
@@ -820,7 +822,7 @@ test "quant kernel codegen sources map to compiler artifacts" {
     defer freeGeneratedFiles(std.testing.allocator, sources);
 
     // The header and four manifests follow the sources; the WGSL kernels trail them.
-    try std.testing.expectEqual(generatedSourceFileCount() + 5, sources.len);
+    try std.testing.expectEqual(generatedSourceFileCount() + 4, sources.len);
     const manifests = sources[generatedSourceFileCount() + 1 ..][0..4];
     for (quant_kernel_compiler.first_generated_artifacts, sources[0..quant_kernel_compiler.first_generated_artifacts.len]) |artifact, source| {
         try std.testing.expectEqualStrings(artifact.source_path, source.path);

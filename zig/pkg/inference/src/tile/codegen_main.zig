@@ -29,7 +29,7 @@ const web_attention = @import("attention_web.zig");
 const fexpr = @import("antfly_tile").fexpr;
 const whisper_model = @import("whisper_model.zig");
 
-const File = struct { path: []const u8, data: []const u8 };
+pub const File = struct { path: []const u8, data: []const u8 };
 
 pub const files = [_]File{
     .{ .path = "src/graph/templates/metal_projection_native.metal", .data = @import("antfly_tile").quant_metal_small_batch.projection_native },
@@ -101,6 +101,18 @@ pub const files = [_]File{
     .{ .path = "web/shaders/generated/tile_cached_attention_polar4.wgsl", .data = web_attention.source(web_attention.cached_polar4) },
     .{ .path = "web/shaders/generated/tile_cached_attention_turbo3.wgsl", .data = web_attention.source(web_attention.cached_turbo3) },
 };
+
+/// Whole files rendered at run time (formerly quant-kernel-codegen outputs):
+/// the WebGPU quant shaders and the scalar Metal parameter ABI header. The
+/// caller owns the slice and each file's data.
+pub fn renderedFiles(allocator: std.mem.Allocator) ![]File {
+    const tile = @import("antfly_tile");
+    const shaders = try tile.quant_wgsl.renderAll(allocator);
+    const result = try allocator.alloc(File, shaders.len + 1);
+    for (shaders, result[0..shaders.len]) |shader, *file| file.* = .{ .path = shader.path, .data = shader.data };
+    result[shaders.len] = .{ .path = tile.metal_param_abi.header_path, .data = try tile.metal_param_abi.renderHeader(allocator) };
+    return result;
+}
 
 const opencl_source = gpu_model.renderModule(whisper_model.kernels, .opencl, "src/tile/whisper_model.zig");
 
@@ -246,10 +258,10 @@ pub fn main(init: std.process.Init) !void {
             stale += 1;
         }
     }
-    const quant_shaders = try @import("antfly_tile").quant_wgsl.renderAll(allocator);
-    const all_files = try allocator.alloc(File, files.len + quant_shaders.len);
+    const rendered = try renderedFiles(allocator);
+    const all_files = try allocator.alloc(File, files.len + rendered.len);
     @memcpy(all_files[0..files.len], &files);
-    for (quant_shaders, all_files[files.len..]) |shader, *file| file.* = .{ .path = shader.path, .data = shader.data };
+    @memcpy(all_files[files.len..], rendered);
     for (all_files) |f| {
         if (write) {
             try cwd.writeFile(io, .{ .sub_path = f.path, .data = f.data });

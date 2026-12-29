@@ -56,7 +56,6 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
         .metal => &.{
             "src/backends/metal_runtime.zig",
             "src/graph/quant_kernel_metal_renderer.zig",
-            "src/graph/quant_kernel_metal_param_abi.zig",
             "src/graph/templates/metal_paged_prefill_compat.metal",
             "src/graph/templates/metal_projection_native.metal",
             "src/graph/templates/metal_paged_decode_native.metal",
