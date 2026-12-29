@@ -2799,7 +2799,8 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     const native_initial = command.requiresNativeChildActivation();
     const proof_minimum = @max(if (command.parent_boot_loss != null) protocol.parent_boot_loss_version else if (command.remote_parent_loss) protocol.remote_parent_loss_version else if (command.lost_native_boot != null) protocol.lost_initial_child_version else @as(u16, 0), if (native_initial) ProofPolicy.native_initial_child.version() else @as(u16, 0), if (command.hasHybridChildProof()) GroupFloor.initial_child.version() else @as(u16, 0), fkGenerationProofMinimum(null, command.parent_receipt));
     const minimum = @max(ordinary_minimum, owner_minimum, guarded_minimum, fence_minimum, proof_minimum, receipt_minimum, cancel_minimum, native_begin_minimum, adoption_minimum);
-    if (proof_minimum != 0) try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, proof_minimum);
+    const activation = @max(proof_minimum, command.recoveryDecoderVersion(0));
+    if (activation != 0) try @import("../metadata/service.zig").ensureDurableDecoderActivation(svc, context, activation);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, minimum);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();

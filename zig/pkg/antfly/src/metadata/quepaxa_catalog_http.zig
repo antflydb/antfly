@@ -1523,20 +1523,8 @@ fn AdapterFor(comptime Group: type) type {
             defer a.free(bytes);
             if (bytes.len > @import("fk_generation_publication.zig").max_bytes) return error.CatalogCommandTooLarge;
             const command_decoder = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = bytes });
-            // Partition birth can outlive the current catalog quorum. Enable
-            // its parent owner's signed replay assignments before accepting a
-            // plan that will need them during recovery.
-            const native_begin = command.action == .begin and command.plan.?.child.sql_persistence != null;
-            const requires_quepaxa_prefix = session.group.initial_placement_backend == .quepaxa and
-                command.action == .begin and command.plan.?.partition_birth != null;
-            const required = if (native_begin)
-                // Enroll the decoder for recovery before reserving a root.
-                // A clean successor can then recover on a surviving quorum.
-                @max(command_decoder, topology_protocol.native_initial_fk_provision_recovery_version)
-            else if (requires_quepaxa_prefix)
-                @max(command_decoder, topology_protocol.consensus_proof_version)
-            else
-                command_decoder;
+            const parent_version: u16 = if (session.group.initial_placement_backend == .quepaxa) topology_protocol.consensus_proof_version else 0;
+            const required = @max(command_decoder, command.recoveryDecoderVersion(parent_version));
             // Enrollment and preflight compete with store reports for the
             // same prefix. Retry the immutable step here, never the enclosing
             // SQL statement or a workflow whose submission is uncertain.
