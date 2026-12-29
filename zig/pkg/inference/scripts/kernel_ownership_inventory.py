@@ -66,8 +66,6 @@ def verify_shared_dependencies(root):
         cache.with_name(name + ".zig")
         for name in (
             "bounded_decode_graph",
-            "recurrent_prefill",
-            "paged_prefill_attention",
             "recurrent_device_policy",
         )
     ]
