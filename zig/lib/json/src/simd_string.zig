@@ -13,12 +13,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const json = std.json;
 
 pub fn canBorrow(has_escapes: bool, has_string_controls: bool, content: []const u8) bool {
-    if (!has_string_controls) {
-        return !has_escapes or std.mem.indexOfScalar(u8, content, '\\') == null;
+    if (!has_string_controls and !has_escapes) return true;
+    // The x86 Debug backend lowers the vector search to costly scalar work.
+    if (!has_string_controls and !(builtin.mode == .debug and builtin.target.cpu.arch == .x86_64)) {
+        return std.mem.indexOfScalar(u8, content, '\\') == null;
     }
     for (content) |b| {
         if (has_escapes and b == '\\') return false;

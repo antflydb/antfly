@@ -286,7 +286,7 @@ const Parser = struct {
             if (self.atEnd()) return error.UnexpectedEndOfInput;
             if (self.input[self.pos] != '"') return error.UnexpectedToken;
 
-            const field_name = try self.parseFieldNameForMatch();
+            const field_name = try self.parseString();
             defer field_name.deinit(self.allocator);
 
             self.skipWhitespace();
@@ -406,7 +406,7 @@ const Parser = struct {
         if (self.atEnd()) return error.UnexpectedEndOfInput;
         if (self.input[self.pos] != '"') return error.UnexpectedToken;
 
-        const field_name = try self.parseFieldNameForMatch();
+        const field_name = try self.parseString();
         defer field_name.deinit(self.allocator);
 
         self.skipWhitespace();
@@ -444,18 +444,18 @@ const Parser = struct {
         return @unionInit(T, field_name, {});
     }
 
-    const ParsedFieldName = union(enum) {
+    const ParsedString = union(enum) {
         direct: []const u8,
         allocated: []u8,
 
-        fn slice(self: ParsedFieldName) []const u8 {
+        fn slice(self: ParsedString) []const u8 {
             return switch (self) {
                 .direct => |s| s,
                 .allocated => |s| s,
             };
         }
 
-        pub fn deinit(self: ParsedFieldName, allocator: Allocator) void {
+        pub fn deinit(self: ParsedString, allocator: Allocator) void {
             switch (self) {
                 .direct => {},
                 .allocated => |s| allocator.free(s),
@@ -695,14 +695,9 @@ const Parser = struct {
         const ptr_info = @typeInfo(T).pointer;
         std.debug.assert(ptr_info.size == .slice and ptr_info.child == u8);
 
-        const closing_quote = try self.currentStringClosingQuote();
-        const direct_content = self.input[self.pos + 1 .. closing_quote];
-
-        if (ptr_info.attrs.@"const" and ptr_info.sentinel() == null and self.allocate_strings == .alloc_if_needed and strings.canBorrow(self.has_escapes, self.has_string_controls, direct_content)) {
-            if (direct_content.len > self.max_value_len) return error.ValueTooLong;
-            self.pos = closing_quote + 1;
-            self.quote_cursor += 2;
-            return direct_content;
+        if (ptr_info.attrs.@"const" and ptr_info.sentinel() == null and self.allocate_strings == .alloc_if_needed) {
+            // The caller retains any allocation made while decoding escapes.
+            return (try self.parseString()).slice();
         }
 
         const owned = try self.parseStringAlloc();
@@ -715,7 +710,7 @@ const Parser = struct {
         return owned;
     }
 
-    fn parseFieldNameForMatch(self: *Parser) json.ParseError(json.Scanner)!ParsedFieldName {
+    fn parseString(self: *Parser) json.ParseError(json.Scanner)!ParsedString {
         std.debug.assert(self.input[self.pos] == '"');
 
         const closing_quote = try self.currentStringClosingQuote();
@@ -727,7 +722,10 @@ const Parser = struct {
             return .{ .direct = direct_content };
         }
 
-        return .{ .allocated = try self.parseStringAlloc() };
+        const decoded = try strings.decodeAlloc(self.allocator, direct_content, self.max_value_len);
+        self.pos = closing_quote + 1;
+        self.quote_cursor += 2;
+        return .{ .allocated = decoded };
     }
 
     fn skipString(self: *Parser) json.ParseError(json.Scanner)!void {
@@ -746,21 +744,10 @@ const Parser = struct {
     }
 
     fn parseStringAlloc(self: *Parser) json.ParseError(json.Scanner)![]u8 {
-        std.debug.assert(self.input[self.pos] == '"');
-
-        const closing_quote = try self.currentStringClosingQuote();
-        const direct_content = self.input[self.pos + 1 .. closing_quote];
-        if (strings.canBorrow(self.has_escapes, self.has_string_controls, direct_content)) {
-            if (direct_content.len > self.max_value_len) return error.ValueTooLong;
-            self.pos = closing_quote + 1;
-            self.quote_cursor += 2;
-            return try self.allocator.dupe(u8, direct_content);
-        }
-
-        const decoded = try strings.decodeAlloc(self.allocator, direct_content, self.max_value_len);
-        self.pos = closing_quote + 1;
-        self.quote_cursor += 2;
-        return decoded;
+        return switch (try self.parseString()) {
+            .direct => |content| self.allocator.dupe(u8, content),
+            .allocated => |decoded| decoded,
+        };
     }
 
     fn skipWhitespace(self: *Parser) void {
