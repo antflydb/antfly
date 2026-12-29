@@ -238,6 +238,7 @@ class Recorder:
                 yield
             return
         for name in (
+            "catalog_cluster",
             "drain_scaling_cluster",
             "scale_out_scaling_cluster",
             "split_scaling_cluster",

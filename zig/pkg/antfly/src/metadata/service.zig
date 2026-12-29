@@ -14521,24 +14521,8 @@ pub const MetadataHttpService = struct {
             try store_view.materialize(self.alloc);
             snapshot.stores = try self.cloneProjectedStoresWithActivityLocked(self.alloc, store_view.stores);
         } else {
-            var control_groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
-            defer control_groups.deinit(self.alloc);
-            for (snapshot.ranges) |range| try control_groups.put(self.alloc, range.group_id, {});
-            for (snapshot.placement_intents) |intent| try control_groups.put(self.alloc, intent.record.group_id, {});
-            for (snapshot.split_transitions) |transition| {
-                try control_groups.put(self.alloc, transition.source_group_id, {});
-                try control_groups.put(self.alloc, transition.destination_group_id, {});
-            }
-            for (snapshot.merge_transitions) |transition| {
-                try control_groups.put(self.alloc, transition.donor_group_id, {});
-                try control_groups.put(self.alloc, transition.receiver_group_id, {});
-            }
-            const ids = try self.alloc.alloc(u64, control_groups.count());
-            defer self.alloc.free(ids);
-            var it = control_groups.keyIterator();
-            for (ids) |*id| id.* = it.next().?.*;
             const store = self.projectedStore() orelse return error.MissingMetadataStore;
-            snapshot.stores = try store.readControlStores(self.alloc, self.metadata_group_id, ids);
+            snapshot.stores = try metadata_api.readControlStores(self.alloc, store, &snapshot);
         }
         try budget.checkpoint();
         snapshot.local_bootstrap_statuses = try self.listLocalBootstrapStatuses(self.alloc);

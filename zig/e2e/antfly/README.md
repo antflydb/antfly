@@ -543,6 +543,13 @@ Add new scenarios using pytest node IDs with `{engine}` in place of the
 fixture's `raft` or `quepaxa` parameter. A passing inventory still needs the
 separate fault, SQL semantics and durability suites.
 
+The paired [catalog scenarios](test_catalog_resilience.py) run on three
+metadata and three data voters with production election timing. They submit
+10,000 groups through the resumable reporting protocol, then check that
+control reads stay below 1 MiB while diagnostic reads retain all 10,000
+runtime reports. They also exercise schema progress replay, concurrent
+tenant migrations and foreground traffic during a skewed migration.
+
 For release qualification, set `ANTFLY_WASMTIME_LIB` to the Wasmtime shared
 library and add `--include-recovery` to the same command. This also runs
 [additional paired workflows](replication_recovery_matrix.txt) covering PDF region

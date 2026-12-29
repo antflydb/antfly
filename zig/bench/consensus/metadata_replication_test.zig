@@ -2710,6 +2710,25 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
         report.status_generation += 1;
         try Fixture.apply(&survivor, .{ .register_store = report });
     }
+    {
+        // Keep evidence for the active split, even though the control view
+        // must not copy the per-index diagnostics used by the admin view.
+        const read_control = admin.vtable.control_snapshot orelse return error.MissingControlSnapshot;
+        var control = try read_control(admin.ptr);
+        defer admin.freeAdminSnapshot(&control);
+        try std.testing.expectEqual(data_voters.len, control.stores.len);
+        for (control.stores) |store_record| {
+            try std.testing.expectEqual(0, store_record.runtime_statuses.len);
+            try std.testing.expectEqual(1, store_record.group_statuses.len);
+            try std.testing.expectEqual(source, store_record.group_statuses[0].group_id);
+        }
+        var detailed = try admin.adminSnapshot();
+        defer admin.freeAdminSnapshot(&detailed);
+        for (detailed.stores) |store_record| {
+            try std.testing.expectEqual(1, store_record.runtime_statuses.len);
+            try std.testing.expect(store_record.runtime_statuses[0].doc_identity.rebuild_required);
+        }
+    }
     const Data = struct {
         observed: bool = false,
         rolled_back: bool = false,
@@ -5186,7 +5205,18 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     try std.testing.expectEqualStrings("draining", admin.value.nodes[0].lifecycle);
     try std.testing.expect(admin.value.stores[0].drain_requested);
     try std.testing.expect(antfly.metadata.table_manager.storeRegistrationVisible(admin.value.stores, registration));
-    try std.testing.expectEqual(3, admin.value.stores[0].group_statuses[0].raft_term);
+    // Group 700 has a durable report but no catalog route. Control reads
+    // retain the registered store and omit its unrelated report. A diagnostic
+    // read at the same voter still returns the report in full.
+    try std.testing.expect(selected_range.group_id != group_facts[0].group_id);
+    try std.testing.expectEqual(0, admin.value.stores[0].group_statuses.len);
+    try std.testing.expectEqual(0, admin.value.stores[0].runtime_statuses.len);
+    var diagnostic = try client.fetchPagedSnapshot(follower_uri, false, false, null);
+    defer diagnostic.deinit();
+    try std.testing.expectEqual(1, diagnostic.value.stores.len);
+    try std.testing.expectEqual(1, diagnostic.value.stores[0].group_statuses.len);
+    try std.testing.expectEqual(700, diagnostic.value.stores[0].group_statuses[0].group_id);
+    try std.testing.expectEqual(3, diagnostic.value.stores[0].group_statuses[0].raft_term);
     try std.testing.expectEqualDeep(@as(?@TypeOf(replacement), replacement), try hosts[1].?.voter.catalog.store.reportCursor(group, registration.store_id));
     group_facts[0].raft_term = 4;
     try client.reportNodeHeartbeat(follower_uri, try std.json.Stringify.valueAlloc(tmp, report, .{}));

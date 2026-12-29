@@ -465,7 +465,7 @@ fn AdapterFor(comptime Group: type) type {
             pub const PublicProjection = struct {
                 pub const status = Adapter.status;
                 pub const adminSnapshot = Adapter.adminSnapshot;
-                pub const controlSnapshot = Adapter.adminSnapshot;
+                pub const controlSnapshot = Adapter.controlSnapshot;
                 pub const nativeOwnerDataUri = Adapter.nativeOwnerDataUri;
                 pub const linearizableSnapshot = Adapter.optionalAdminSnapshot;
                 pub const freeAdminSnapshot = Adapter.freeAdminSnapshot;
@@ -2146,6 +2146,7 @@ fn AdapterFor(comptime Group: type) type {
         const AdminCapture = struct {
             const View = union(enum) {
                 full,
+                control,
                 compact: compact_snapshot.View,
                 definition: []const u8,
             };
@@ -2186,8 +2187,11 @@ fn AdapterFor(comptime Group: type) type {
                     };
                     return;
                 }
-                if (self.view == .full) {
-                    self.result = try api.captureSnapshotProjection(a, source, capture_budget);
+                if (self.view == .full or self.view == .control) {
+                    self.result = if (self.view == .full)
+                        try api.captureSnapshotProjection(a, source, capture_budget, .full)
+                    else
+                        try api.captureSnapshotProjection(a, source, capture_budget, .control);
                     return;
                 }
                 const view = self.view.compact;
@@ -2228,6 +2232,11 @@ fn AdapterFor(comptime Group: type) type {
             return captureSnapshot(self, request, cut, .full, null);
         }
 
+        fn controlSnapshot(raw: *anyopaque) !api.AdminSnapshot {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            return captureSnapshot(self, .{}, null, .control, null);
+        }
+
         fn compactSnapshot(raw: *anyopaque, request: operation.RequestContext, view: compact_snapshot.View) !api.AdminSnapshot {
             const self: *Group = @ptrCast(@alignCast(raw));
             return captureSnapshot(self, request, null, .{ .compact = view }, null);
@@ -2251,7 +2260,7 @@ fn AdapterFor(comptime Group: type) type {
                 try inputs.finish(self.peer.alloc, result);
                 try capture.budget.checkpoint();
             } else {
-                self.embedding_activity_cache.overlay(self.peer.alloc, result.stores, platform_time.monotonicNs());
+                if (view == .full) self.embedding_activity_cache.overlay(self.peer.alloc, result.stores, platform_time.monotonicNs());
                 try api.finishSnapshot(self.peer.alloc, result, capture.budget);
             }
             if (cut) |out| out.* = observed;
@@ -2320,7 +2329,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .restore_staging_authority = Adapter.restoreStagingAuthority,
             .admin_snapshot = Adapter.adminSnapshot,
             .compact_snapshot = Adapter.compactSnapshot,
-            .control_snapshot = Adapter.adminSnapshot,
+            .control_snapshot = Adapter.controlSnapshot,
             .linearizable_snapshot = Adapter.linearizableAdminSnapshot,
             .ensure_store_root_readiness = Adapter.storeDecoderReadiness(topology_protocol.privacy_version),
             .ensure_store_root_signing_readiness = Adapter.storeDecoderReadiness(topology_protocol.store_root_signing_decoder_version),
