@@ -13,6 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
+import hashlib
+import json
+import random
 import subprocess
 from io import BytesIO
 from types import SimpleNamespace
@@ -105,14 +109,85 @@ def test_refuse_unbound_or_incomplete_archive(section, field, bad):
 
 
 def test_fixture_identity_includes_canary_and_key():
+    def identity(documents):
+        digest = hashlib.sha256()
+        bench.update_fixture_digest(digest, documents)
+        return digest.hexdigest()
+
     rows = {"a": {"value": 1}, "b": {"protection_canary": "marker", "value": 2}}
-    digest = bench.fixture_sha256(rows)
-    assert digest == bench.fixture_sha256(dict(reversed(rows.items())))
+    digest = identity(rows)
+    assert digest == identity(dict(reversed(rows.items())))
     rows["b"]["protection_canary"] = "changed"
-    assert digest != bench.fixture_sha256(rows)
+    assert digest != identity(rows)
     rows["b"]["protection_canary"] = "marker"
     rows["c"] = rows.pop("b")
-    assert digest != bench.fixture_sha256(rows)
+    assert digest != identity(rows)
+
+
+@pytest.mark.parametrize("rows", [3, 4, 5, 6, 7, 8, 51, 52, 53])
+def test_batched_seed_and_voter_reads_match_original_fixture(monkeypatch, rows):
+    # Preserve historical comparison with the complete in-memory fixture.
+    data = random.Random(1)
+    expected = {}
+    for index in range(rows):
+        key = f"{'08z'[index % 3]}:row-{index:08x}"
+        expected[key] = {"value": base64.b64encode(data.randbytes(7)).decode()}
+        if index < 3:
+            expected[key]["protection_canary"] = hashlib.sha256(
+                f"restore benchmark canary {key}".encode()
+            ).hexdigest()
+    original = hashlib.sha256()
+    for key in sorted(expected):
+        row = json.dumps([key, expected[key]], sort_keys=True, separators=(",", ":"))
+        original.update(row.encode() + b"\n")
+
+    fixture = bench.Fixture(rows, 7)
+    ranges = [
+        {"group_id": 3, "start_key": "b", "end_key": None},
+        {"group_id": 5, "start_key": "", "end_key": "4"},
+        {"group_id": 2, "start_key": "4", "end_key": "b"},
+    ]
+    shards = list(fixture.shards(ranges))
+    assert [group for group, _ in shards] == [5, 2, 3]
+    digest = hashlib.sha256()
+    for shard, (_, size) in enumerate(shards):
+        keys = []
+        for batch in fixture.batches(shard=shard):
+            assert 0 < len(batch) <= 16
+            bench.update_fixture_digest(digest, batch)
+            keys.extend(batch)
+        assert len(keys) == size
+        assert keys == list(expected)[shard::3]
+    assert digest.hexdigest() == original.hexdigest()
+
+    # Force small batches. The shared group-local checker needs all three
+    # shards in each call, even if the final round has only one row.
+    monkeypatch.setattr(bench, "VERIFY_BATCH_BYTES", 21)
+    read = Mock()
+    monkeypatch.setattr(bench, "_assert_group_local_rows", read)
+    fixture.verify("cluster", "topology")
+    verified = []
+    for call in read.call_args_list:
+        cluster, topology, batch = call.args
+        assert (cluster, topology) == ("cluster", "topology")
+        assert 3 <= len(batch) <= 5
+        assert {key[0] for key in batch} == set("08z")
+        verified.extend(batch.items())
+    assert verified == list(expected.items())
+
+
+def test_batched_seed_generates_only_one_batch_before_first_write(monkeypatch):
+    generator = Mock(wraps=random.Random(1))
+    monkeypatch.setattr(bench.random, "Random", lambda _: generator)
+    fixture = bench.Fixture(100, 65536)
+    assert len(next(fixture.batches(shard=0))) == 4
+    # One interleaved stream, through indexes 0, 3, 6 and 9.
+    assert generator.randbytes.call_count == 10
+
+
+def test_verification_also_bounds_tiny_row_objects():
+    fixture = bench.Fixture(8192, 1)
+    assert len(next(fixture.batches())) == 1023
 
 
 def test_cluster_rejects_changed_executable_before_launch(tmp_path, monkeypatch):
@@ -128,25 +203,93 @@ def test_cluster_rejects_changed_executable_before_launch(tmp_path, monkeypatch)
         bench.run(SimpleNamespace(binary=binary), tmp_path, {})
 
 
-def test_server_rss_includes_terminal_sample_and_requires_all_voters(monkeypatch):
-    cluster = SimpleNamespace(
+def test_report_preserves_trial_settings_on_interruption(tmp_path, monkeypatch):
+    binary = tmp_path / "binary"
+    binary.write_bytes(b"fixture")
+    args = SimpleNamespace(
+        binary=binary,
+        backend="quepaxa",
+        protect_quepaxa_replicas=True,
+        rows=12,
+        value_bytes=1024,
+        trials=3,
+        first_archive="afe",
+        scratchless_plaintext=True,
+        backup_deadline_seconds=300,
+        restore_wait_seconds=600,
+        exercise_restore_owner_handoff=False,
+        identified_seed=True,
+    )
+    monkeypatch.setattr(
+        bench, "running_cluster", Mock(side_effect=RuntimeError("interrupted"))
+    )
+    report = {}
+    with pytest.raises(RuntimeError, match="interrupted"):
+        bench.run(args, tmp_path, report)
+    assert report["trials"] == 3
+    assert report["first_archive"] == "afe"
+    assert report["scratchless_plaintext"] is True
+    assert report["raw_value_bytes"] == 12 * 1024
+    assert report["server_rss_poll_interval_seconds"] == 0.25
+
+
+@pytest.fixture
+def rss_cluster():
+    return SimpleNamespace(
         metadata_procs=[SimpleNamespace(pid=1)],
         data_procs=[SimpleNamespace(pid=2)],
+        data_node_ids=[4],
         assert_processes_alive=Mock(),
     )
-    monkeypatch.setattr(bench, "Event", lambda: Mock(wait=lambda _: True))
+
+
+def test_server_rss_tracks_each_process_and_simultaneous_peak(monkeypatch, rss_cluster):
     monkeypatch.setattr(
-        subprocess, "check_output", Mock(side_effect=["10\n20\n", "20\n40\n", "30\n"])
+        bench, "Event", lambda: Mock(wait=Mock(side_effect=[False, True]))
     )
-    with bench.sample_server_rss(cluster) as rss:
+    ps = Mock(side_effect=["1 10\n2 20\n", "2 15\n1 50\n", "1 5\n2 55\n"])
+    monkeypatch.setattr(subprocess, "check_output", ps)
+    with bench.sample_server_rss(rss_cluster) as rss:
         pass
+    rss_cluster.assert_processes_alive.assert_called_once()
+    ps.assert_called_with(["ps", "-o", "pid=", "-o", "rss=", "-p", "1,2"], text=True)
     assert rss == {
         "server_rss_start_bytes": 30 * 1024,
-        "server_rss_sampled_peak_bytes": 60 * 1024,
-        "server_rss_samples": 2,
+        "server_rss_sampled_peak_bytes": 65 * 1024,
+        "server_rss_samples": 3,
+        "server_rss_by_process": {
+            "metadata-1": {
+                "start_bytes": 10 * 1024,
+                "sampled_peak_bytes": 50 * 1024,
+                "at_server_peak_bytes": 50 * 1024,
+            },
+            "data-4": {
+                "start_bytes": 20 * 1024,
+                "sampled_peak_bytes": 55 * 1024,
+                "at_server_peak_bytes": 15 * 1024,
+            },
+        },
     }
-    with pytest.raises(ValueError, match="missing server RSS"):
-        with bench.sample_server_rss(cluster):
+
+
+@pytest.mark.parametrize(
+    ("sample", "error"),
+    [
+        ("1 10\n", "missing server RSS"),
+        ("2 10\n2 20\n", "unexpected or duplicate"),
+        ("1 10\n3 20\n", "unexpected or duplicate"),
+        ("1 10\n2 0\n", "invalid benchmark byte count"),
+    ],
+)
+def test_server_rss_requires_all_voters_at_exit(
+    monkeypatch, rss_cluster, sample, error
+):
+    monkeypatch.setattr(bench, "Event", lambda: Mock(wait=lambda _: True))
+    monkeypatch.setattr(
+        subprocess, "check_output", Mock(side_effect=["1 10\n2 20\n", sample])
+    )
+    with pytest.raises(ValueError, match=error):
+        with bench.sample_server_rss(rss_cluster):
             pass
 
 
@@ -301,13 +444,13 @@ def test_restore_owner_skips_unreachable_metadata_node(monkeypatch, failure):
 def test_verified_store_counts_cover_each_voter_and_group():
     groups = {71, 72, 73}
     voters = (4, 5, 6)
-    stores = {f"directory-{n}": n for n in range(30)}
+    stores = {f"directory-{n}": n for n in range(33)}
     for group in groups:
         for voter in voters:
             stores[f"quepaxa-wal/abcd/12/{group}/1/{voter}"] = len(stores)
     assert bench.verified_store_counts(stores, groups, voters) == {
         "consensus_wal": 9,
-        "other_directories": 30,
+        "other_directories": 33,
     }
     with pytest.raises(ValueError, match="duplicate protected"):
         bench.verified_store_counts(stores | {"directory-1": 0}, groups, voters)
@@ -317,9 +460,9 @@ def test_verified_store_counts_cover_each_voter_and_group():
     stores["directory-1"] = 1
     del stores["quepaxa-wal/abcd/12/71/1/4"]
     with pytest.raises(ValueError, match="missing consensus"):
-        bench.verified_store_counts(stores | {"other": 30}, groups, voters)
+        bench.verified_store_counts(stores | {"other": 33}, groups, voters)
     for wrong in ("71/2/4", "71/1/5", "74/1/4", "71/1/7"):
         with pytest.raises(ValueError, match="unexpected or duplicate"):
             bench.verified_store_counts(
-                stores | {f"quepaxa-wal/abcd/13/{wrong}": 30}, groups, voters
+                stores | {f"quepaxa-wal/abcd/13/{wrong}": 33}, groups, voters
             )

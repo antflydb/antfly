@@ -901,8 +901,10 @@ use distinct store IDs from the protected source and earlier restores.
 The JSON report counts verified directories without collecting key
 material. The totals include WALs. The `source_verified_store_counts`
 and `verified_store_counts_after_restart` fields separate consensus WALs
-from other directories. The audit requires one WAL per voter and shard,
-three root projections and three additional directories per replica.
+from other directories. With three shards on three voters the audit
+checks 42 stores per cluster. Each voter has a session store and a root
+projection. Each of the nine replicas has a group projection, primary,
+change journal and consensus WAL.
 These checks establish store identity and successful key unwrap.
 They do not compare raw data keys. The audits run outside the timers.
 For larger snapshots, `--backup-deadline-seconds` passes an explicit
@@ -938,6 +940,15 @@ restored topology is present again. Document validation runs outside both
 timers. The CLI peak RSS comes from the operating system. The
 server RSS figure sums samples from all six server processes every 250 ms
 and can miss shorter spikes. It may count shared pages in multiple processes.
+`server_rss_by_process` records each server's starting RSS, its own sampled
+peak and its RSS at the highest simultaneous total. Use the simultaneous
+total for the cluster peak. Individual peaks can occur at different times.
+
+The runner generates deterministic batches on demand and records the
+SHA-256 of the ordered fixture. It regenerates the expected values in
+bounded batches for source and cold reads. This keeps the Python driver
+from holding all base64 values during restore. Source seeding wall time
+includes generation and hashing. Individual write timings exclude both.
 
 Source seeding reports the median, nearest-rank 95th percentile and maximum
 batch completion time per shard. These times include any reads needed to
