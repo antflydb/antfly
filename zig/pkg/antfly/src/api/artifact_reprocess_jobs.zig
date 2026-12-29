@@ -80,6 +80,9 @@ pub const JobState = struct {
     reasons: []const db_mod.types.ReviewReason = &.{},
     job_id: u64,
     attempt_id: u64 = 0,
+    /// Private catalog identity captured by the issuer. The request cannot
+    /// choose it and a later table with this name cannot inherit the job.
+    owner_table_id: ?u64 = null,
     table_name: []const u8,
     artifact_name: []const u8,
     phase: []const u8,
@@ -222,6 +225,17 @@ pub const Store = struct {
         artifact_name: []const u8,
         req: StartRequest,
     ) ![]u8 {
+        return self.startJobForTable(alloc, table_name, null, artifact_name, req);
+    }
+
+    pub fn startJobForTable(
+        self: *Store,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        owner_table_id: ?u64,
+        artifact_name: []const u8,
+        req: StartRequest,
+    ) ![]u8 {
         const now_ms = nowMillis();
         const reserved = try self.reserveJobId();
         const expires = now_ms +| self.retentionMillis();
@@ -240,6 +254,7 @@ pub const Store = struct {
         const encoded = try encodeState(alloc, .{
             .job_id = reserved.job_id,
             .attempt_id = 0,
+            .owner_table_id = owner_table_id,
             .table_name = table_name,
             .artifact_name = artifact_name,
             .phase = phaseString(.queued),
@@ -296,6 +311,7 @@ pub const Store = struct {
         const record = try self.currentLocked(previous.job_id);
         defer record.deinit(self.alloc);
         var job = record.state.value;
+        if (!sameJobOwner(job, previous)) return error.NotFound;
         if (!jobStateTransitionTokenMatches(job, previous)) return alloc.dupe(u8, record.read.bytes);
         job.cancel_requested = job.cancel_requested or previous.cancel_requested or phase == .cancelled;
         job.last_error = if (job.cancel_requested) "cancel_requested" else last_error;
@@ -322,6 +338,7 @@ pub const Store = struct {
         const record = try self.currentLocked(previous.job_id);
         defer record.deinit(self.alloc);
         var job = record.state.value;
+        if (!sameJobOwner(job, previous)) return error.NotFound;
         if (!jobStateTransitionTokenMatches(job, previous)) return alloc.dupe(u8, record.read.bytes);
         // pass.limit aggregates participating shards, while the configured
         // job limit stays per shard across advances.
@@ -346,6 +363,7 @@ pub const Store = struct {
         const record = try self.currentLocked(expected.job_id);
         defer record.deinit(self.alloc);
         var job = record.state.value;
+        if (!sameJobOwner(job, expected)) return error.NotFound;
         const running = std.mem.eql(u8, job.phase, phaseString(.running));
         const leased = running and !leaseExpired(now_ms, job.last_updated_at_millis, running_lease_timeout_ms);
         if (isTerminalPhase(job.phase) or leased or self.advances.contains(job.job_id))
@@ -372,7 +390,7 @@ pub const Store = struct {
         const record = try self.currentLocked(expected.job_id);
         defer record.deinit(self.alloc);
         var job = record.state.value;
-        if (!std.mem.eql(u8, job.table_name, expected.table_name) or !std.mem.eql(u8, job.artifact_name, expected.artifact_name)) return error.NotFound;
+        if (!sameJobOwner(job, expected)) return error.NotFound;
         if (isTerminalPhase(job.phase) or job.cancel_requested) return alloc.dupe(u8, record.read.bytes);
         const phase: JobPhase = if (std.mem.eql(u8, job.phase, phaseString(.running))) .running else .cancelled;
         job.last_error = "cancel_requested";
@@ -640,6 +658,13 @@ pub const Store = struct {
 
 const running_lease_timeout_ms: u64 = 300_000;
 
+fn sameJobOwner(current: JobState, expected: JobState) bool {
+    return current.job_id == expected.job_id and
+        current.owner_table_id == expected.owner_table_id and
+        std.mem.eql(u8, current.table_name, expected.table_name) and
+        std.mem.eql(u8, current.artifact_name, expected.artifact_name);
+}
+
 fn jobStateTransitionTokenMatches(current: JobState, expected: JobState) bool {
     return current.job_id == expected.job_id and
         std.mem.eql(u8, current.phase, expected.phase) and
@@ -789,10 +814,18 @@ test "artifact reprocess job before routing leaves the original bound and respec
     const a = std.testing.allocator;
     var store = Store.init(a, .{});
     defer store.deinit();
-    const initial = try store.startJob(a, "docs", "advice", .{ .from_key = "abc", .limit = 7 });
+    const initial = try store.startJobForTable(a, "docs", 7, "advice", .{ .from_key = "abc", .limit = 7 });
     defer a.free(initial);
     var queued = try std.json.parseFromSlice(JobState, a, initial, .{});
     defer queued.deinit();
+    try std.testing.expectEqual(@as(?u64, 7), queued.value.owner_table_id);
+    for ([_]?u64{ null, 8 }) |other| {
+        var stale = queued.value;
+        stale.owner_table_id = other;
+        try std.testing.expectError(error.NotFound, store.beginAdvance(a, stale));
+        try std.testing.expectError(error.NotFound, store.requestCancel(a, stale));
+        try std.testing.expectError(error.NotFound, store.markPhase(a, stale, .failed, "stale"));
+    }
     const deferred = blk: {
         const first = try store.beginAdvance(a, queued.value);
         defer first.deinit(a);
@@ -803,6 +836,7 @@ test "artifact reprocess job before routing leaves the original bound and respec
     defer a.free(deferred);
     var waiting = try std.json.parseFromSlice(JobState, a, deferred, .{});
     defer waiting.deinit();
+    try std.testing.expectEqual(@as(?u64, 7), waiting.value.owner_table_id);
     try std.testing.expectEqualStrings("queued", waiting.value.phase);
     try std.testing.expectEqualStrings("abc", waiting.value.from_key);
     try std.testing.expect(waiting.value.next_key == null and waiting.value.scanned == 0);
@@ -927,7 +961,7 @@ test "artifact reprocess job store recovers durable jobs and reseeds ids" {
         defer store.deinit();
         try store.attachOpenedStore(opened);
 
-        const started = try store.startJob(alloc, "docs", "document_units_v1", .{ .limit = 1, .selection = .needs_review, .reasons = &.{ .footer_only, .low_confidence, .footer_only }, .model_binding = @splat(2) });
+        const started = try store.startJobForTable(alloc, "docs", 9007199254740993, "document_units_v1", .{ .limit = 1, .selection = .needs_review, .reasons = &.{ .footer_only, .low_confidence, .footer_only }, .model_binding = @splat(2) });
         defer alloc.free(started);
         var parsed = try std.json.parseFromSlice(JobState, alloc, started, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
@@ -957,6 +991,9 @@ test "artifact reprocess job store recovers durable jobs and reseeds ids" {
         defer parsed_first.deinit();
         try std.testing.expectEqual(@as(u64, 1), parsed_first.value.job_id);
         try std.testing.expectEqualStrings("queued", parsed_first.value.phase);
+        // The durable owner is an exact integer, including past the JSON
+        // safe-integer range. Restart must not drop or round the binding.
+        try std.testing.expectEqual(@as(?u64, 9007199254740993), parsed_first.value.owner_table_id);
         try std.testing.expectEqual(.needs_review, parsed_first.value.selection);
         try std.testing.expectEqual(@as(db_mod.types.ModelRotation.Binding, @splat(2)), parsed_first.value.model_binding.?);
         try std.testing.expectEqualSlices(db_mod.types.ReviewReason, &.{ .footer_only, .low_confidence }, parsed_first.value.reasons);

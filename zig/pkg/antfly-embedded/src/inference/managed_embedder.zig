@@ -3512,7 +3512,7 @@ pub fn translateEmbeddingsIndexConfigJsonWithOptions(
                 try appendJsonString(alloc, &out, source_template);
             }
             try out.appendSlice(alloc, ",\"artifact_name\":");
-            const artifact_name = try std.fmt.allocPrint(alloc, "{s}_chunks", .{index_name});
+            const artifact_name = try index_metadata.embeddingChunkNameAlloc(alloc, index_name);
             defer alloc.free(artifact_name);
             try appendJsonString(alloc, &out, artifact_name);
             try out.appendSlice(alloc, ",\"embedding_name\":");
@@ -3594,7 +3594,7 @@ pub fn translateEmbeddingsIndexConfigJsonWithOptions(
             try appendJsonString(alloc, &out, source_template);
         }
         try out.appendSlice(alloc, ",\"artifact_name\":");
-        const artifact_name = try std.fmt.allocPrint(alloc, "{s}_chunks", .{index_name});
+        const artifact_name = try index_metadata.embeddingChunkNameAlloc(alloc, index_name);
         defer alloc.free(artifact_name);
         try appendJsonString(alloc, &out, artifact_name);
         try out.appendSlice(alloc, ",\"embedding_name\":");

@@ -128,8 +128,9 @@ pub fn collectArtifactEnrichmentsFromValueWithOptions(
                     }
                     if (owned.kind == .embedding) {
                         if (embedding_producer_json) |raw| {
+                            const replacement = try alloc.dupe(u8, raw);
                             if (owned.producer_json.len > 0) alloc.free(owned.producer_json);
-                            owned.producer_json = try alloc.dupe(u8, raw);
+                            owned.producer_json = replacement;
                         }
                     }
                     try out.append(alloc, owned);
@@ -146,6 +147,29 @@ pub fn collectArtifactEnrichmentsFromValueWithOptions(
         },
         else => {},
     }
+}
+
+test "inline embedding enrichment owns catalog producer on allocation failure" {
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator, value: std.json.Value) !void {
+            var out: std.ArrayListUnmanaged(db_mod.types.EnrichmentConfig) = .empty;
+            defer {
+                for (out.items) |*cfg| cfg.deinit(alloc);
+                out.deinit(alloc);
+            }
+            try collectArtifactEnrichmentsFromValueWithOptions(alloc, value, .{ .inference_api_url = "http://127.0.0.1:1" }, &out);
+            try std.testing.expectEqual(1, out.items.len);
+            try std.testing.expect(std.mem.indexOf(u8, out.items[0].producer_json, "model-a") != null);
+        }
+    };
+    const json =
+        \\{"type":"embeddings","field":"body","dimension":3,"validation":"defer_probe","embedder":{"provider":"antfly","model":"model-a"},
+        \\ "enrichments":[{"kind":"embedding","name":"vector","field":"body","producer_json":"{}"}]}
+    ;
+    const a = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    try std.testing.checkAllAllocationFailures(a, Check.run, .{parsed.value});
 }
 
 pub fn artifactEnrichmentLessThan(_: void, lhs: db_mod.types.EnrichmentConfig, rhs: db_mod.types.EnrichmentConfig) bool {
@@ -303,9 +327,7 @@ pub fn indexesJsonSource(indexes_json: []const u8) []const u8 {
     return if (indexes_json.len > 0) indexes_json else tables_api.default_indexes_json;
 }
 
-pub fn isReservedIndexMetadataEntry(name: []const u8) bool {
-    return std.mem.eql(u8, name, "resolvers") or std.mem.eql(u8, name, "enrichments") or index_metadata.isOpaqueEntry(name);
-}
+pub const isReservedIndexMetadataEntry = index_metadata.isReservedEntry;
 
 fn optionalPriorContextsEqual(alloc: std.mem.Allocator, a: ?@import("../storage/db/group_sources.zig").PriorContext, b: ?@import("../storage/db/group_sources.zig").PriorContext) !bool {
     if (a == null or b == null) return a == null and b == null;

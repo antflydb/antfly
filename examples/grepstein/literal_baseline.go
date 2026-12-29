@@ -22,7 +22,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/antflydb/antfly/go/pkg/sdk/evidence"
 )
@@ -35,10 +39,16 @@ const (
 
 // A worker retains at most one source window per frozen producer. Neither a generated
 // description nor a stamp establishes that the literal page survived.
-type literalVisitor func(page int, text string, legacyHybrid bool) error
+type literalOrigin struct {
+	legacyHybrid bool
+	nativeText   bool
+}
+type literalVisitor func(page int, text string, origin literalOrigin) error
 
 type literalBaseline struct {
 	hybrids      map[int]bool
+	native       []bool
+	newFailures  []int
 	snapshot     ocrSnapshot
 	manifestHash string
 	endpoint     string
@@ -50,8 +60,11 @@ type literalBaseline struct {
 // Failures remain fatal for qualification and whole-page verification.
 type failureReport struct {
 	pages   []int
-	add     func(page int, reason string, solidPanel bool)
+	add     func(page int, reason string, solidPanel bool, primaryIssue string)
 	preview *repairPreview
+	// Enabled only for a completed page in a window with inherited failures.
+	// Any unsafe failed unit, including one after the selected page, vetoes it.
+	canVerifySibling bool
 }
 
 func (r *failureReport) includes(page int) bool {
@@ -62,7 +75,7 @@ func (r *failureReport) includes(page int) bool {
 	return found
 }
 
-func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte, report *failureReport) (*literalBaseline, error) {
+func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte, report *failureReport, advisory bool) (*literalBaseline, error) {
 	ref := &literalBaseline{endpoint: tableURL + "/documents/" + url.PathEscape(record.ID) + "/artifacts/" + name + "?detail=raw"}
 	raw, err := qualificationGet(manifestCtx, client, ref.endpoint)
 	if err != nil {
@@ -83,7 +96,7 @@ func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, 
 		return nil, fmt.Errorf("%s: compare %s: %w", record.ID, name, err)
 	}
 	for _, page := range diff.NewlyFailed {
-		if !report.includes(page) {
+		if !advisory && !report.includes(page) {
 			return nil, fmt.Errorf("%s: new OCR failure on page %d", record.ID, page)
 		}
 	}
@@ -99,14 +112,16 @@ func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, 
 	}
 	ref.manifestHash = reviewHash([]byte(ref.snapshot.Raw))
 	ref.failures = len(old.Pages)
+	ref.newFailures = diff.NewlyFailed
 	remaining := 8 << 20
-	_, err = walkLiteralPages(ctx, client, tableURL, record.ID, ref.snapshot.URL, ref.snapshot.Count, profile, name, *old.Attempted, true, old.Pages, &old, nil, func(n int, text string, hybrid bool) error {
+	_, err = walkLiteralPages(ctx, client, tableURL, record.ID, ref.snapshot.URL, ref.snapshot.Count, profile, name, *old.Attempted, true, old.Pages, &old, nil, func(n int, text string, origin literalOrigin) error {
 		// Bound both backing bytes and per-page entries, including blank pages.
-		if len(text)+16 > remaining {
+		if len(text)+17 > remaining {
 			return fmt.Errorf("%s: baseline window too large", record.ID)
 		}
-		remaining -= len(text) + 16
-		if hybrid {
+		remaining -= len(text) + 17
+		ref.native = append(ref.native, origin.nativeText)
+		if origin.legacyHybrid {
 			if ref.hybrids == nil {
 				ref.hybrids = make(map[int]bool)
 			}
@@ -163,26 +178,33 @@ func (ref *literalBaseline) verify(ctx context.Context, client *http.Client) err
 // alias points at only one. A proof includes BOTH manifest and page hashes.
 // No text or model output from a sibling is ever copied into the candidate.
 type comparisonSet struct {
+	// Available coverage against v1 still binds both frozen references for
+	// review. Only v1 is the serving baseline in this comparison.
+	availableV1        bool
 	report             *failureReport
 	primary, secondary *literalBaseline
 	previewPage        int
 }
 
-func loadComparisons(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte, report *failureReport) (comparisonSet, error) {
+func loadComparisons(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte, report *failureReport, availableV1 bool) (comparisonSet, error) {
 	set := comparisonSet{report: report}
 	var err error
 	if record.unitsArtifact == correctedUnits {
 		if name != "" && name != corpusUnits && name != secondaryUnits {
 			return set, fmt.Errorf("expected v1 or v2 before v3_preserved")
 		}
+		set.availableV1 = availableV1
 		name = corpusUnits
-		set.secondary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, secondaryUnits, candidate, report)
+		set.secondary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, secondaryUnits, candidate, report, set.availableV1)
 		if err != nil {
 			return set, err
 		}
 	}
 	if name != "" {
-		set.primary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, name, candidate, report)
+		set.primary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, name, candidate, report, false)
+	}
+	if err == nil && report != nil && len(report.pages) != 0 && set.secondary != nil {
+		report.canVerifySibling = len(set.primary.newFailures) == 0
 	}
 	return set, err
 }
@@ -198,25 +220,91 @@ func (s comparisonSet) verify(ctx context.Context, client *http.Client) error {
 	return nil
 }
 
-func (s comparisonSet) assess(n int, text string) (reason, proof string, err error) {
+// When the structured comparison cannot parse either page, an independently
+// identifiable plain-text pair can still prove preservation. Never change the
+// strict review reason, decision hash, text or markup seen by a reviewer.
+var structuralMarkup = regexp.MustCompile(`(?i)<(?:/?(?:table|thead|tbody|tfoot|tr|td|th|caption|colgroup|col|script|style|input|form|iframe|svg|html|figure|img)\b|!--)`)
+
+// Some printed identifiers use angle brackets, e.g. <No. 14A>. Keep
+// brackets, case, signs and every identifier. Reject all other markup.
+var bracketNumber = regexp.MustCompile(`^<No\. +[0-9]+[A-Za-z]? *>`)
+
+func numberedProse(text string) bool {
+	if strings.ContainsAny(text, "|\t") {
+		return false
+	}
+	seen := false
+	for {
+		i := strings.IndexAny(text, "<>")
+		if i < 0 {
+			return seen
+		}
+		loc := bracketNumber.FindStringIndex(text[i:])
+		if loc == nil {
+			return false
+		}
+		text = text[i+loc[1]:]
+		seen = true
+	}
+}
+
+func (ref *literalBaseline) plainPreserved(n int, text string, native bool) bool {
+	if n < 1 || n > len(ref.pages) {
+		return false
+	}
+	old := ref.pages[n-1]
+	if len(text) == 0 || len(text) > 2<<20 || len(old) > 2<<20 || !utf8.ValidString(text) || !utf8.ValidString(old) {
+		return false
+	}
+	if native && n <= len(ref.native) && ref.native[n-1] && text == old && !structuralMarkup.MatchString(text) {
+		return true
+	}
+	if !numberedProse(old) || !numberedProse(text) {
+		return false
+	}
+	// Preserve exact tokens in both directions, including punctuation. Model
+	// line wrapping may differ. Never interpret strings as HTML or entities.
+	for token := range strings.FieldsSeq(old) {
+		text = strings.TrimLeftFunc(text, unicode.IsSpace)
+		word := text
+		if i := strings.IndexFunc(text, unicode.IsSpace); i >= 0 {
+			word = text[:i]
+		}
+		if word != token {
+			return false
+		}
+		text = text[len(word):]
+	}
+	return strings.TrimSpace(text) == ""
+}
+
+func (s comparisonSet) assess(n int, text string, nativeText bool) (reason, proof string, primaryIssue string, err error) {
 	if s.primary == nil {
-		return "", "", nil
+		return "", "", "", nil
 	}
 	if s.secondary == nil {
-		return "", "", s.primary.compare(n, text)
+		return "", "", "", s.primary.compare(n, text)
 	}
 	var hashes [4]string
 	var changed, unsupported bool
 	for i, ref := range []*literalBaseline{s.primary, s.secondary} {
 		if n < 1 || n > len(ref.pages) {
-			return "", "", fmt.Errorf("unbound baseline page %d", n)
+			return "", "", "", fmt.Errorf("unbound baseline page %d", n)
 		}
 		hashes[2*i], hashes[2*i+1] = ref.manifestHash, reviewHash([]byte(ref.pages[n-1]))
 		// Ordered coverage catches losses but can also pass an invented
 		// identifier, a new negation or text added to a redaction.
 		changed = changed || !sameFrozenLiteral(ref.pages[n-1], text)
-		if err := ref.compare(n, text); err != nil {
-			if errors.Is(err, evidence.ErrUnsupportedLiteral) {
+		comparisonErr := ref.compare(n, text)
+		if i == 0 && comparisonErr != nil {
+			// Keep this independent of the combined reason. For example, an
+			// unsupported v1 page can also have a proven loss against v2.
+			if !errors.Is(comparisonErr, evidence.ErrUnsupportedLiteral) || !ref.plainPreserved(n, text, nativeText) {
+				primaryIssue = comparisonReason(comparisonErr)
+			}
+		}
+		if comparisonErr != nil {
+			if errors.Is(comparisonErr, evidence.ErrUnsupportedLiteral) {
 				unsupported = true
 				continue
 			}
@@ -239,5 +327,5 @@ func (s comparisonSet) assess(n int, text string) (reason, proof string, err err
 		}
 	}
 	raw, _ := json.Marshal(hashes)
-	return reason, reviewHash(raw), nil
+	return reason, reviewHash(raw), primaryIssue, nil
 }

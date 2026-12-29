@@ -1891,6 +1891,9 @@ pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, pre
 
 pub const DocumentArtifactTableReprocessRequest = struct {
     model_binding: ?ModelRotation.Binding = null,
+    /// Coordinator-only job binding. Check the issuing table and shard
+    /// selection together without changing the v0.3.x group wire format.
+    owner_table_id: ?u64 = null,
     /// Coordinator only. A job can persist unadmitted shards for another pass.
     defer_unassigned: bool = false,
     // Internal owner-wire flag. Both bounds carry the same nonempty ID so
@@ -1911,7 +1914,7 @@ pub const DocumentArtifactTableReprocessRequest = struct {
         // Preserve the legacy initial-request envelope. Only actual resumes
         // add the marker; an empty cursor remains distinct from an open bound.
         inline for (comptime std.meta.fieldNames(@This())) |name| {
-            if (comptime std.mem.eql(u8, name, "defer_unassigned")) continue;
+            if (comptime std.mem.eql(u8, name, "defer_unassigned") or std.mem.eql(u8, name, "owner_table_id")) continue;
             const emit = if (comptime std.mem.eql(u8, name, "model_binding")) self.model_binding != null else if (comptime std.mem.eql(u8, name, "exact")) self.exact else if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else if (comptime std.mem.eql(u8, name, "reasons")) self.reasons.len != 0 else true;
             if (emit) {
                 try writer.objectField(name);
@@ -2344,6 +2347,9 @@ pub const SearchRequest = struct {
     hierarchy_match_fields: []const []const u8 = &.{},
     hierarchy_match_include_all_fields: bool = true,
     hierarchy_grouped_matches: bool = false,
+    /// Sorted physical unit keys for the expansion of a selected page.
+    /// These constrain members independently of predicates on their source.
+    hierarchy_unit_keys: []const []const u8 = &.{},
     hierarchy_group_level: HierarchyGroupLevel = .source,
     hierarchy_children: ?HierarchyChildrenRequest = null,
     /// Internal distributed-planning control. Parent-owned navigation and
@@ -2517,6 +2523,7 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "hierarchy_include_unit",
     "hierarchy_omit_implicit_source_ancestor_document",
     "hierarchy_match_fields",
+    "hierarchy_unit_keys",
     "hierarchy_match_include_all_fields",
     "hierarchy_group_level",
     "hierarchy_source_fields",
@@ -2773,6 +2780,42 @@ pub const GraphTableReadAuthorizer = struct {
 pub const SortField = struct {
     field: []const u8,
     desc: bool = false,
+};
+
+/// A literal document and a generated member can have identical public IDs.
+/// Keep the normal tuple (including the exact public ID) for artifacts. On a
+/// mixed text index only, tag literal documents in the artifact namespace.
+/// This must be decided per hit, even when the other hit is on another shard.
+pub const SortTuple = struct {
+    pub fn literalDocument(hit: *const SearchHit) bool {
+        return hit.artifact_ref == null and @import("artifact_ids.zig").isPublicArtifactId(hit.id);
+    }
+
+    /// The HTTP decoder checks the shape before it binds hierarchy controls.
+    pub fn validWidth(values: []const std.json.Value, fields: usize) bool {
+        if (values.len == fields) return true;
+        if (fields == 0 or values.len != fields + 1) return false;
+        return values[fields] == .bool and values[fields].bool and
+            values[fields - 1] == .string and @import("artifact_ids.zig").isPublicArtifactId(values[fields - 1].string);
+    }
+
+    pub fn validCursor(req: *const SearchRequest, values: []const std.json.Value, fields: usize) bool {
+        return values.len == fields or (req.hierarchy_children == null and
+            (req.return_mode == .member or req.return_mode == .chunk) and validWidth(values, fields));
+    }
+
+    pub fn validHit(req: *const SearchRequest, hit: *const SearchHit, fields: usize) bool {
+        return hit.sort_values.len == fields or (literalDocument(hit) and validCursor(req, hit.sort_values, fields));
+    }
+
+    /// Compare only after an equal public ID. A tagged literal sorts first.
+    /// Partial native keys may omit JSON values. Check for the tag explicitly.
+    pub fn compareNamespace(left: []const std.json.Value, right: []const std.json.Value, fields: usize) std.math.Order {
+        if (left.len == right.len) return .eq;
+        const lhs = left.len > fields and validWidth(left, fields);
+        const rhs = right.len > fields and validWidth(right, fields);
+        return std.math.order(@intFromBool(rhs), @intFromBool(lhs));
+    }
 };
 
 pub const ResolvedDocFilterWireContext = struct {
@@ -3061,6 +3104,33 @@ pub const FinalizedSource = struct {
     }
 };
 
+/// Hierarchy fields, unlike deferred top-level fields, travel to the
+/// worker unchanged. An ancestor decoded from its response already has
+/// that request's mask. Track the two bodies independently because the
+/// coordinator may hydrate either one after selecting groups.
+pub const ProjectedAncestors = packed struct {
+    source: bool = false,
+    unit: bool = false,
+
+    pub fn markWorkerOutput(req: SearchRequest, hits: []SearchHit) void {
+        if (!req.hierarchy_include_source and !req.hierarchy_include_unit and !req.hierarchy_grouped_matches) return;
+        for (hits) |*hit| {
+            hit.projected_ancestors = fromHit(&req, hit);
+            for (hit.chunk_hits) |*match| {
+                match.projected_ancestors = fromHit(&req, match);
+                match.projected_match = req.hierarchy_grouped_matches and !req.hierarchy_match_include_all_fields and match.stored_data != null;
+            }
+        }
+    }
+
+    fn fromHit(req: *const SearchRequest, hit: anytype) @This() {
+        return .{
+            .source = req.hierarchy_include_source and hit.ancestor_source_data != null,
+            .unit = req.hierarchy_include_unit and hit.ancestor_unit_data != null,
+        };
+    }
+};
+
 pub const SearchHit = struct {
     /// Owned internal selection proof; absent on ordinary/public results.
     document_authority: ?*const @import("query/document_authority.zig").Authority = null,
@@ -3092,6 +3162,10 @@ pub const SearchHit = struct {
     column_source: ?ColumnSource = null,
     ancestor_source_data: ?[]u8 = null,
     ancestor_unit_data: ?[]u8 = null,
+    /// Public unit metadata from a projected shard response. The projected
+    /// passage may no longer contain the fields needed to reconstruct it.
+    unit_metadata_json: []const u8 = "",
+    projected_ancestors: ProjectedAncestors = .{},
     artifact_ref: ?ArtifactRef = null,
     chunk_hits: []ChunkHit = &.{},
     /// Highlighted fragments keyed by source field, present only when the
@@ -3114,6 +3188,7 @@ pub const SearchHit = struct {
             if (cloned.column_source) |source| source.deinit();
             if (cloned.ancestor_source_data) |data| alloc.free(data);
             if (cloned.ancestor_unit_data) |data| alloc.free(data);
+            alloc.free(cloned.unit_metadata_json);
             if (cloned.artifact_ref) |*artifact_ref| artifact_ref.deinit(alloc);
             freeHighlights(alloc, cloned.highlights);
         }
@@ -3148,6 +3223,8 @@ pub const SearchHit = struct {
         cloned.column_source = if (self.column_source) |source| try source.cloneInto(alloc) else null;
         cloned.ancestor_source_data = if (self.ancestor_source_data) |data| try alloc.dupe(u8, data) else null;
         cloned.ancestor_unit_data = if (self.ancestor_unit_data) |data| try alloc.dupe(u8, data) else null;
+        cloned.unit_metadata_json = try alloc.dupe(u8, self.unit_metadata_json);
+        cloned.projected_ancestors = self.projected_ancestors;
         cloned.artifact_ref = if (self.artifact_ref) |artifact_ref| try artifact_ref.clone(alloc) else null;
         cloned.highlights = try cloneHighlights(alloc, self.highlights);
 
@@ -3191,6 +3268,7 @@ pub const SearchHit = struct {
         if (self.column_source) |source| source.deinit();
         if (self.ancestor_source_data) |data| alloc.free(data);
         if (self.ancestor_unit_data) |data| alloc.free(data);
+        alloc.free(self.unit_metadata_json);
         if (self.artifact_ref) |*artifact_ref| artifact_ref.deinit(alloc);
         for (self.chunk_hits) |*chunk| chunk.deinit(alloc);
         if (self.chunk_hits.len > 0) alloc.free(self.chunk_hits);
@@ -3329,7 +3407,13 @@ pub const ChunkHit = struct {
     stored_data: ?[]u8 = null,
     ancestor_source_data: ?[]u8 = null,
     ancestor_unit_data: ?[]u8 = null,
+    /// Public unit metadata from a projected shard response. The projected
+    /// passage may no longer contain the fields needed to reconstruct it.
+    unit_metadata_json: []const u8 = "",
+    projected_ancestors: ProjectedAncestors = .{},
     artifact_ref: ?ArtifactRef = null,
+
+    projected_match: bool = false,
 
     pub fn clone(self: ChunkHit, alloc: Allocator) !ChunkHit {
         var cloned: ChunkHit = .{ .id = try alloc.dupe(u8, self.id) };
@@ -3340,6 +3424,9 @@ pub const ChunkHit = struct {
         cloned.stored_data = if (self.stored_data) |data| try alloc.dupe(u8, data) else null;
         cloned.ancestor_source_data = if (self.ancestor_source_data) |data| try alloc.dupe(u8, data) else null;
         cloned.ancestor_unit_data = if (self.ancestor_unit_data) |data| try alloc.dupe(u8, data) else null;
+        cloned.unit_metadata_json = try alloc.dupe(u8, self.unit_metadata_json);
+        cloned.projected_ancestors = self.projected_ancestors;
+        cloned.projected_match = self.projected_match;
         cloned.artifact_ref = if (self.artifact_ref) |artifact_ref| try artifact_ref.clone(alloc) else null;
         return cloned;
     }
@@ -3350,6 +3437,7 @@ pub const ChunkHit = struct {
         if (self.stored_data) |data| alloc.free(data);
         if (self.ancestor_source_data) |data| alloc.free(data);
         if (self.ancestor_unit_data) |data| alloc.free(data);
+        alloc.free(self.unit_metadata_json);
         if (self.artifact_ref) |*artifact_ref| artifact_ref.deinit(alloc);
         self.* = undefined;
     }
@@ -3491,16 +3579,19 @@ pub const SearchResult = struct {
         self.sort_profile = owned;
     }
 
+    /// A hydration worker can hand off bodies independently of its metadata.
+    pub fn deinitHit(self: *const SearchResult, hit: *SearchHit) void {
+        if (self.stored_data_allocator) |body_allocator| {
+            if (hit.stored_data) |body| body_allocator.free(body);
+            hit.stored_data = null;
+        }
+        hit.deinit(self.alloc);
+    }
+
     pub fn deinit(self: *SearchResult) void {
         if (self.value_search_profile_json) |json| self.alloc.free(json);
         if (self.sort_profile_storage) |storage| self.alloc.free(storage);
-        for (self.hits) |*hit| {
-            if (self.stored_data_allocator) |body_allocator| {
-                if (hit.stored_data) |body| body_allocator.free(body);
-                hit.stored_data = null;
-            }
-            hit.deinit(self.alloc);
-        }
+        for (self.hits) |*hit| self.deinitHit(hit);
         if (self.hits.len > 0) self.alloc.free(self.hits);
         for (self.graph_results) |*graph_result| graph_result.deinit(self.alloc);
         if (self.graph_results.len > 0) self.alloc.free(self.graph_results);

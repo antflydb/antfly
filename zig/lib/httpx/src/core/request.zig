@@ -80,6 +80,9 @@ pub const Request = struct {
     pub const BodyStream = struct {
         context: *anyopaque,
         read: *const fn (*anyopaque, []u8) anyerror!usize,
+        /// Called once on the upload task if sending fails or is cancelled.
+        /// Wake blocked producers here. They may be the response consumer.
+        on_abort: ?*const fn (*anyopaque, anyerror) void = null,
     };
 
     pub fn setBodyStream(self: *Self, source: BodyStream) !void {

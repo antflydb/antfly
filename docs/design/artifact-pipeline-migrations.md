@@ -291,6 +291,21 @@ boundary change separately before sending content.
    job and retained reader. Remove dependencies in reverse order. No automatic
    deletion or garbage collection runs as part of promotion.
 
+## Retiring default text sources
+
+An artifact with `full_text_index: true` feeds every full-text index that
+has no explicit artifact sources. This includes the automatically created
+`full_text_index_v0`. A chunker's inline full-text configuration also opts in,
+including when an embedding index owns the chunker. In that case dropping
+the embedding index also removes a text source.
+
+Keep the route enabled when adjusting chunk size or reprocessing existing
+documents. The catalog returns HTTP 409 if a request removes the producer
+or disables the route while a dependent index remains. To withdraw the
+route, move serving reads to a replacement with explicit sources, retire
+each dependent index, then update the producer. Recreate any default
+indexes still needed and wait for backfill before switching reads back.
+
 ## Creating indexes on a populated table
 
 Managed admission records one resumable source scan for each new consumer.
@@ -309,6 +324,23 @@ The worker batches disjoint documents. If another build selects a document
 already in the batch, the worker ends the batch before the new selection.
 Each parked retry can then recover its exact scope from one journal entry.
 A new consumer that depends on a delayed producer shares its retry deadline.
+
+An index scan may encounter an already published PDF with failed pages.
+For the same source and execution configuration, reuse a converged
+publication when its inventory accounts for every terminal failure.
+An unresolved reading or invalid visual description requires an explicit
+nonretryable result. A truncated diagnostic sample cannot establish that
+all failures are terminal. Retain failure status, repair visibility and
+the option to retry explicitly. Index completion alone cannot qualify OCR.
+
+When a background retry does need inference for the same bound PDF,
+resume incomplete pages. Check the PDF digest, source fingerprint,
+descriptors and page sequence before replacing the publication. Reuse
+successful siblings, including native pages and reviewed text. Check
+failed pages against any existing fallback text before publication.
+Reject a broken binding or evidence regression. A changed source or
+explicit full reprocess follows its own extraction policy.
+
 An explicit reprocess also includes the requested producer's
 downstream consumers. An ordinary source mutation still runs the full plan.
 Opening the table after a catalog change does not start a second scan.
@@ -371,6 +403,19 @@ blocks. A missing explicit stream returns no pages. Unscoped requests retain the
 combined view for compatibility and may show multiple versions of a page.
 Restart on `hierarchy_cursor_stale`. To keep separate requests on one generation
 during a cutover, pin a physical target and producer together.
+
+For ordered artifact members, the first page pins the primary data and
+catalog that contain the published member keys and payloads. Source admission
+and subsequent pages use the same retained generation. A plain member read
+can proceed while unrelated indexes rebuild or have outstanding repairs.
+It does not advance producer checkpoints or certify extraction coverage.
+
+A retained member cursor binds this selection to its physical ranges.
+Requests with filters, row restrictions or literal index hints keep the
+full index snapshot. Restart pagination if the required selection changes
+or a coordinator cannot resume the cursor. Older full snapshots retain
+their original selection. Ranked searches and backups keep their usual
+readiness checks.
 
 An alias switches one index. Independent grep bindings, embedding indexes,
 materialized graphs and external caches have their own publication boundaries.

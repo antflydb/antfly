@@ -391,14 +391,18 @@ const RerankerDocuments = struct {
         if (req.hierarchy_grouped_matches and cfg.template.len == 0 and hit.chunk_hits.len > 0) {
             const best = hit.chunk_hits[0];
             if (best.stored_data) |stored| {
-                var projected = try local.api_query_contract.projectHierarchyMemberSource(self.alloc, stored, best.artifact_ref, .{
-                    .fields = req.hierarchy_match_fields,
-                    .include_all_fields = req.hierarchy_match_include_all_fields,
-                });
-                defer db_mod.types.deinitJsonValue(self.alloc, &projected);
-                const raw = try std.json.Stringify.valueAlloc(self.alloc, projected, .{});
-                defer self.alloc.free(raw);
-                if (try self.render(doc_template, raw, config)) return true;
+                if (best.projected_match) {
+                    if (try self.render(doc_template, stored, config)) return true;
+                } else {
+                    var projected = try local.api_query_contract.projectHierarchyMemberSource(self.alloc, stored, best.artifact_ref, .{
+                        .fields = req.hierarchy_match_fields,
+                        .include_all_fields = req.hierarchy_match_include_all_fields,
+                    });
+                    defer db_mod.types.deinitJsonValue(self.alloc, &projected);
+                    const raw = try std.json.Stringify.valueAlloc(self.alloc, projected, .{});
+                    defer self.alloc.free(raw);
+                    if (try self.render(doc_template, raw, config)) return true;
+                }
             }
         }
         return self.render(doc_template, hit.stored_data orelse return false, config);

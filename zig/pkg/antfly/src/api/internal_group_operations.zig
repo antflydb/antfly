@@ -60,6 +60,7 @@ pub const Error = operation.ApiError || @import("relational_integrity_errors.zig
     IncompletePublishedSnapshot,
     GenerationTransitionActive,
     HierarchyCursorStale,
+    UnsupportedHierarchyGrouping,
     DocumentArtifactPublicationFailed,
     ArtifactPublicationPending,
     DocIdentityNamespaceMismatch,
@@ -1243,6 +1244,7 @@ pub const Operations = struct {
             if (mapCommonReadError(err)) |mapped| return mapped;
             return switch (err) {
                 error.HierarchyCursorStale => error.HierarchyCursorStale,
+                error.UnsupportedHierarchyGrouping => error.UnsupportedHierarchyGrouping,
                 error.UnsupportedQueryRequest => error.UnsupportedQueryRequest,
                 error.ValueSearchLimitExceeded => error.ValueSearchLimitExceeded,
                 error.ValueSearchRequiresScan => error.ValueSearchRequiresScan,
@@ -2188,6 +2190,7 @@ fn consumerTests() type {
                         if (std.mem.eql(u8, navigation.parent_id, "doc:failed")) return error.DocumentArtifactPublicationFailed;
                         return error.HierarchyCursorStale;
                     }
+                    if (req.hierarchy_group_level == .unit) return error.UnsupportedHierarchyGrouping;
                     return error.UnsupportedQueryRequest;
                 }
 
@@ -2211,6 +2214,13 @@ fn consumerTests() type {
                 17,
                 "documents",
                 .{ .identity_read_generation = 12345 },
+            ));
+            try std.testing.expectError(error.UnsupportedHierarchyGrouping, operations.query(
+                std.testing.allocator,
+                .{},
+                17,
+                "documents",
+                .{ .identity_read_generation = 12345, .return_mode = .unit, .hierarchy_group_level = .unit },
             ));
             try std.testing.expectError(error.HierarchyCursorStale, operations.query(
                 std.testing.allocator,

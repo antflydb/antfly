@@ -10397,7 +10397,10 @@ pub const ApiHttpServer = struct {
                 std.log.warn("retained native query capability validation failed err={s}", .{@errorName(err)});
                 return err;
             };
-            query_req.native_query_cut = .{ .id = cut.id, .table_id = cut.table_id, .expires_ms = cut.expires_ms, .cover = cut.cover, .recipe = .{ .schema_json = table.schema_json, .read_schema_json = table.read_schema_json, .indexes_json = table.indexes_json }, .create = captured_here, .timeout_ms = if (query_req.execution_deadline_ns) |deadline| (deadline -| @import("antfly_platform").time.monotonicNs()) / std.time.ns_per_ms else null };
+            const Selection = @import("native_retained_cut.zig").Selection;
+            const members_only = cut.version == @backingInt(Selection.published_members);
+            if (members_only and Selection.forQuery(query_req, null) != .published_members) return error.RetainedQuerySnapshotUnavailable;
+            query_req.native_query_cut = .{ .id = cut.id, .indexes = if (members_only) &.{} else null, .table_id = cut.table_id, .expires_ms = cut.expires_ms, .cover = cut.cover, .recipe = .{ .schema_json = table.schema_json, .read_schema_json = table.read_schema_json, .indexes_json = table.indexes_json }, .create = captured_here, .timeout_ms = if (query_req.execution_deadline_ns) |deadline| (deadline -| @import("antfly_platform").time.monotonicNs()) / std.time.ns_per_ms else null };
             const remaining = cut.expires_ms -| (@import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms);
             const cut_deadline = @import("antfly_platform").time.monotonicNs() +| remaining * std.time.ns_per_ms;
             query_req.execution_deadline_ns = if (query_req.execution_deadline_ns) |deadline| @min(deadline, cut_deadline) else cut_deadline;
@@ -10922,6 +10925,22 @@ pub const ApiHttpServer = struct {
         table_name: []const u8,
     ) !?metadata_table_manager.TableRecord {
         return self.source.tableRecord(alloc, table_name);
+    }
+
+    // Capture the issuer's physical table identity. Catalog-less embedded
+    // owners have no authenticated table namespace to rebind.
+    fn catalogJobOwner(self: *ApiHttpServer, table_name: []const u8) !?u64 {
+        if (!self.cfg.auth_enabled and self.source.vtable.table_record == null and self.source.vtable.admin_snapshot == null) return null;
+        const table = (try self.loadOwnedTableRecord(self.alloc, table_name)) orelse return error.NotFound;
+        defer metadata_table_manager.freeTable(self.alloc, table);
+        return table.table_id;
+    }
+
+    fn requireCatalogJobOwner(self: *ApiHttpServer, table_name: []const u8, owner_table_id: ?u64) !void {
+        // Legacy jobs retain the v0.3.x compatibility policy. Never
+        // infer a durable owner from the current holder of a table name.
+        const expected = owner_table_id orelse return;
+        if ((try self.catalogJobOwner(table_name)) != expected) return error.NotFound;
     }
 
     pub fn docMatchesRowFilter(
@@ -16670,7 +16689,8 @@ pub const ApiHttpServer = struct {
                     var capture = (try self.source.linearizableSnapshot(context)) orelse return error.CatalogGenerationChanged;
                     defer self.source.freeAdminSnapshot(&capture);
                     const cover = try @import("native_retained_cut.zig").captureCover(resolver.arena, capture, table_name, table.table_id);
-                    query_req.req.remote_snapshot = try @import("native_query_repository.zig").saveWithCover(alloc, &store, self.embedding_provider_runtime.io, table, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, @import("lake_retained_cut.zig").configuredTtl(self.cfg.node_config), cover, context.cancellation);
+                    const selection = @import("native_retained_cut.zig").Selection.forQuery(&query_req.req, row_filter_json);
+                    query_req.req.remote_snapshot = try @import("native_query_repository.zig").saveSelectedWithCover(alloc, &store, self.embedding_provider_runtime.io, table, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, @import("lake_retained_cut.zig").configuredTtl(self.cfg.node_config), cover, selection, context.cancellation);
                     resolver.native_capture_token = query_req.req.remote_snapshot;
                     resolver.readiness.captured = true;
                 }
@@ -16687,6 +16707,9 @@ pub const ApiHttpServer = struct {
             else => return err,
         };
         if (row_filter_json) |value| {
+            // Row authorization is attached after schema binding. A previous
+            // primary-only cursor cannot admit a new predicate plan.
+            if (query_req.req.native_query_cut) |cut| if (cut.indexes != null) return error.RetainedQuerySnapshotUnavailable;
             injectRowFilterIntoSearchRequest(alloc, &query_req.req, value) catch return error.InvalidQueryRequest;
         }
         var graph_binding = CatalogGraphReadContext{
@@ -18606,7 +18629,7 @@ pub const ApiHttpServer = struct {
             error.MetadataMutationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
             error.TableNotFound => return error.NotFound,
-            error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => return error.Conflict,
+            error.EnrichmentInUse, error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => return error.Conflict,
             error.ExtensionOwnedObject => return error.MethodNotAllowed,
             error.UnsupportedOperation => return error.MethodNotAllowed,
             error.InvalidTableIndexMetadata, error.InvalidCreateIndexRequest, error.UnsupportedCreateTableRequest => return error.InvalidIndexRequest,
@@ -19069,6 +19092,7 @@ pub const ApiHttpServer = struct {
             error.PrivacyManagedGraph, error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => return error.Conflict,
             error.ExtensionOwnedObject => return error.MethodNotAllowed,
             error.UnsupportedOperation => return error.MethodNotAllowed,
+            error.EnrichmentInUse,
             error.PrivacyUnknownArtifactSource,
             error.InvalidEnrichmentConfig,
             error.ConflictingEnrichmentConfig,
@@ -19267,7 +19291,7 @@ pub const ApiHttpServer = struct {
         self.source.replaceTableDefinition(table_before, replacement) catch |err| switch (err) {
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
             error.TableNotFound => return error.NotFound,
-            error.IndexReferencedByAlias => return error.DependencyConflict,
+            error.EnrichmentInUse, error.IndexReferencedByAlias => return error.DependencyConflict,
             error.IndexAliasGraphConflict, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => {
                 std.log.warn("artifact enrichment metadata conflict table={s} artifact={s} err={s} request_id={s}", .{ table_name, artifact_name, @errorName(err), request.request_id });
                 return error.Conflict;
@@ -19334,7 +19358,8 @@ pub const ApiHttpServer = struct {
         self.source.deleteArtifactEnrichment(alloc, table_name, artifact_name) catch |err| switch (err) {
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
             error.TableNotFound, error.EnrichmentNotFound => return error.NotFound,
-            error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => return error.Conflict,
+            error.EnrichmentInUse, error.IndexReferencedByAlias => return error.DependencyConflict,
+            error.IndexAliasGraphConflict, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => return error.Conflict,
             error.ExtensionOwnedObject => return error.MethodNotAllowed,
             error.UnsupportedOperation => return error.MethodNotAllowed,
             error.InvalidEnrichmentConfig,
@@ -25591,7 +25616,7 @@ pub const ApiHttpServer = struct {
         if (result.status != 201) return result;
         result.deinit(self.alloc);
         const job = update.job orelse return publicOperationJsonResponse(self.alloc, 200, "{}");
-        const encoded = self.artifact_reprocess_job_store.startJob(self.alloc, table_name, artifact_name, job) catch return publicOperationTextResponse(self.alloc, 503, "model updated but reprocess job creation failed");
+        const encoded = self.artifact_reprocess_job_store.startJobForTable(self.alloc, table_name, before.table_id, artifact_name, job) catch return publicOperationTextResponse(self.alloc, 503, "model updated but reprocess job creation failed");
         defer self.alloc.free(encoded);
         return self.catalogJobResponse(artifact_reprocess_jobs.JobState, 202, encoded);
     }
@@ -25608,7 +25633,11 @@ pub const ApiHttpServer = struct {
         if (parsed.value.reasons.len != 0 and parsed.value.selection != .needs_review) return try publicOperationTextResponse(self.alloc, 400, "reasons require needs_review");
         if (parsed.value.selection == .previous_model or parsed.value.model_binding != null) return publicOperationTextResponse(self.alloc, 400, "previous_model requires a model replacement");
         if (parsed.value.selection == .preview_review) return try publicOperationTextResponse(self.alloc, 400, "use dry_run on the bounded reprocess endpoint");
-        const encoded = try self.artifact_reprocess_job_store.startJob(self.alloc, table_name, artifact_name, parsed.value);
+        const owner = self.catalogJobOwner(table_name) catch |err| switch (err) {
+            error.NotFound => return publicOperationTextResponse(self.alloc, 404, "table not found"),
+            else => return err,
+        };
+        const encoded = try self.artifact_reprocess_job_store.startJobForTable(self.alloc, table_name, owner, artifact_name, parsed.value);
         defer self.alloc.free(encoded);
         if (parsed.value.advance) {
             var parsed_state = std.json.parseFromSlice(artifact_reprocess_jobs.JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true }) catch {
@@ -25665,6 +25694,10 @@ pub const ApiHttpServer = struct {
         if (!std.mem.eql(u8, parsed.value.table_name, table_name) or !std.mem.eql(u8, parsed.value.artifact_name, artifact_name)) {
             return try publicOperationTextResponse(self.alloc, 404, "not found");
         }
+        self.requireCatalogJobOwner(table_name, parsed.value.owner_table_id) catch |err| switch (err) {
+            error.NotFound => return publicOperationTextResponse(self.alloc, 404, "not found"),
+            else => return err,
+        };
         if (artifact_reprocess_jobs.isTerminalPhase(parsed.value.phase)) {
             return try self.catalogJobResponse(artifact_reprocess_jobs.JobState, 200, encoded);
         }
@@ -25686,7 +25719,7 @@ pub const ApiHttpServer = struct {
 
         // Read the coordinator's projection once per page, before taking
         // the job lease. A transient metadata outage leaves it retryable.
-        const current = if (state.model_binding) |*binding| blk: {
+        const current = if (state.model_binding != null or state.owner_table_id != null) blk: {
             const table = (self.loadOwnedTableRecord(self.alloc, table_name) catch |err| {
                 if (!isTransientMetadataObservationError(err)) return err;
                 var response = try publicOperationTextResponse(self.alloc, 503, "artifact catalog temporarily unavailable");
@@ -25694,6 +25727,8 @@ pub const ApiHttpServer = struct {
                 return response;
             }) orelse return publicOperationTextResponse(self.alloc, 404, "table not found");
             defer metadata_table_manager.freeTable(self.alloc, table);
+            if (state.owner_table_id) |owner| if (owner != table.table_id) return publicOperationTextResponse(self.alloc, 404, "not found");
+            const binding = if (state.model_binding) |*value| value else break :blk true;
             break :blk try artifact_reprocess_jobs.ModelChange.stillInstalled(self.alloc, table.indexes_json, artifact_name, binding);
         } else true;
         const begin = try self.artifact_reprocess_job_store.beginAdvance(self.alloc, state);
@@ -25723,6 +25758,7 @@ pub const ApiHttpServer = struct {
         for (running_state.shard_cursors, shard_resumes) |cursor, *out_resume|
             out_resume.* = .fromCursor(cursor);
         const req = db_mod.types.DocumentArtifactTableReprocessRequest{
+            .owner_table_id = running_state.owner_table_id,
             .from_key = if (shard_resumes.len > 0) "" else (running_state.next_key orelse running_state.from_key),
             .to_key = running_state.to_key,
             .defer_unassigned = true,
@@ -26841,6 +26877,11 @@ pub const ApiHttpServer = struct {
         const a = arena.allocator();
         var state = try std.json.parseFromSliceLeaky(State, a, encoded, .{ .ignore_unknown_fields = true });
         if (comptime State == artifact_reprocess_jobs.JobState) {
+            self.requireCatalogJobOwner(state.table_name, state.owner_table_id) catch |err| switch (err) {
+                error.NotFound => return publicOperationTextResponse(self.alloc, 404, "not found"),
+                else => return err,
+            };
+            state.owner_table_id = null;
             state.model_binding = null;
             // This freshly parsed cursor array belongs to the response
             // arena. Keep deferred range markers in the durable job only.
@@ -28679,7 +28720,7 @@ fn validatePublicSortCursorContract(query_req: db_mod.types.SearchRequest) !void
         recordPublicSortCapabilityRejection("*", "invalid_cursor_arity", "invalid_cursor_arity");
         return error.InvalidQueryRequest;
     }
-    if (cursor.len > 0 and cursor.len != field_count) {
+    if (cursor.len > 0 and !db_mod.types.SortTuple.validCursor(&query_req, cursor, field_count)) {
         recordPublicSortCapabilityRejection("*", "invalid_cursor_arity", "invalid_cursor_arity");
         return error.InvalidQueryRequest;
     }
@@ -46904,6 +46945,52 @@ test "legacy api dispatcher no longer handles internal group lookups" {
 
     try std.testing.expectEqual(@as(u16, 404), response.status);
     try std.testing.expectEqualStrings("not found", response.body);
+}
+
+test "external lake native member cursors retain their primary selection across requests" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var directory = try TestDirectory.init("native-member-cut");
+    defer directory.cleanup();
+    const definition: system_catalog.QueryDefinition = .{ .table_id = 7, .schema_json = "{}", .read_schema_json = "", .indexes_json = "{}" };
+    var resolver: ApiHttpServer.CatalogQueryResolver = .{ .arena = a };
+    try resolver.definitions.put(a, "docs", definition);
+
+    const retained = @import("native_retained_cut.zig");
+    var store = try @import("lake_index_store.zig").Store.openNative(a, null, null, false, .standalone, directory.path());
+    defer store.deinit();
+    var artifacts = store.artifactStore();
+    const now = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
+    var request: db_mod.types.SearchRequest = .{ .hierarchy_children = .{ .parent_id = "doc", .artifact_name = "chunks" }, .return_mode = .member };
+    const selection = retained.Selection.forQuery(&request, null);
+    try std.testing.expectEqual(retained.Selection.published_members, selection);
+    try std.testing.expectEqual(retained.Selection.all, retained.Selection.forQuery(&request, "{}"));
+    const token = try retained.saveSelectedWithCover(a, &artifacts, try retained.storeIdentity(a, store.locator), std.testing.io, definition, now, 300_000, &.{.{ .group_id = 1, .namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 }, .start_key = "", .end_key = null }}, selection, .none);
+    var server = ApiHttpServer.init(alloc, .{ .deployment_mode = .standalone, .native_lake_artifact_base_dir = directory.path() }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer server.deinit();
+    request.remote_snapshot = token;
+    resolver.native_capture_token = token;
+    for ([_]bool{ true, false }) |create| {
+        request.native_query_cut = null;
+        try server.routeQueryToReadSchemaWithResolver("docs", &request, &resolver);
+        const cut = request.native_query_cut.?;
+        try std.testing.expectEqual(create, cut.create);
+        try std.testing.expect(cut.indexes != null and cut.indexes.?.len == 0);
+        resolver.native_capture_token = null;
+    }
+    request.native_query_cut = null;
+    request.filter_query_json = "{}";
+    try std.testing.expectError(error.RetainedQuerySnapshotUnavailable, server.routeQueryToReadSchemaWithResolver("docs", &request, &resolver));
+    request.filter_query_json = "";
+    request.hierarchy_children.?.literal_hint = .{ .index = "text", .field = "text", .contains = "item" };
+    try std.testing.expectEqual(retained.Selection.all, retained.Selection.forQuery(&request, null));
+    request = .{ .remote_snapshot = token };
+    try std.testing.expectError(error.RetainedQuerySnapshotUnavailable, server.routeQueryToReadSchemaWithResolver("docs", &request, &resolver));
+    request.remote_snapshot = try retained.saveWithCover(a, &artifacts, try retained.storeIdentity(a, store.locator), std.testing.io, definition, now, 300_000, &.{.{ .group_id = 1, .namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 }, .start_key = "", .end_key = null }}, .none);
+    try server.routeQueryToReadSchemaWithResolver("docs", &request, &resolver);
+    try std.testing.expect(request.native_query_cut.?.indexes == null);
 }
 
 test "api http server preserves public query availability errors across native snapshot capture and continuation" {

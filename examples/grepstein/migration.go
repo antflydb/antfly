@@ -266,6 +266,9 @@ func runMigration(args []string, output io.Writer) error {
 		return fmt.Errorf("caption pipelines cannot replace literal search")
 	}
 	available := *coverage == "available"
+	if available && p.units == correctedUnits && *expected != "" && *expected != corpusTextIndex {
+		return fmt.Errorf("available v3_preserved coverage requires --expected-index %s", corpusTextIndex)
+	}
 	if available && *action == "promote" && *expected == "" {
 		return fmt.Errorf("partial promotion requires --expected-index for rollback")
 	}

@@ -339,6 +339,66 @@ pub fn encodedComponentMatches(encoded: []const u8, raw: []const u8) bool {
     return true;
 }
 
+/// The public encoder applies the final field mask. A storage projection
+/// that selects or removes an array index compacts that array, so a second
+/// pass could silently return a different element. In that case fetch just
+/// the requested roots, preserving the explicit producer for special fields.
+pub const DeferredFields = struct {
+    fields: []const []const u8,
+    include_all: bool,
+    roots: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+    pub fn init(a: std.mem.Allocator, fields: []const []const u8, include_all: bool, deferred: bool) !@This() {
+        var selected = @This(){ .fields = fields, .include_all = include_all };
+        if (include_all or !deferred) return selected;
+        for (fields) |field| {
+            var parts = std.mem.tokenizeScalar(u8, field, '.');
+            _ = parts.next(); // the top-level document is an object
+            while (parts.next()) |part| {
+                if (std.mem.indexOfNone(u8, part, "0123456789") == null) break;
+            } else continue;
+            break;
+        } else return selected;
+
+        errdefer selected.deinit(a);
+        for (fields) |field| {
+            if (std.mem.startsWith(u8, field, "-")) {
+                if (std.mem.indexOfScalar(u8, field, '.') == null) try selected.roots.put(a, field, {});
+                continue;
+            }
+            var parts = std.mem.tokenizeScalar(u8, field, '.');
+            const first = parts.next() orelse continue;
+            if (std.mem.eql(u8, first, "_chunks") or std.mem.eql(u8, first, "_embeddings") or std.mem.eql(u8, first, "_artifacts")) _ = parts.next();
+            try selected.roots.put(a, field[0..parts.index], {});
+        }
+        selected.fields = selected.roots.keys();
+        selected.include_all = selected.fields.len == 0;
+        return selected;
+    }
+
+    pub fn deinit(self: *@This(), a: std.mem.Allocator) void {
+        self.roots.deinit(a);
+    }
+};
+
+test "deferred fields preserve array positions and keep named producers" {
+    const a = std.testing.allocator;
+    const fields = [_][]const u8{ "tags.1.name", "tags.2", "-tags.0", "title", "_chunks.parts.2.text", "_embeddings.named", "-large" };
+    var picks = try DeferredFields.init(a, &fields, false, true);
+    defer picks.deinit(a);
+    try std.testing.expect(!picks.include_all);
+    const expected = [_][]const u8{ "tags", "title", "_chunks.parts", "_embeddings.named", "-large" };
+    try std.testing.expectEqual(expected.len, picks.fields.len);
+    for (expected, picks.fields) |want, got| try std.testing.expectEqualStrings(want, got);
+
+    var full = try DeferredFields.init(a, &.{"-tags.0"}, false, true);
+    defer full.deinit(a);
+    try std.testing.expect(full.include_all and full.fields.len == 0);
+    var immediate = try DeferredFields.init(a, &fields, false, false);
+    defer immediate.deinit(a);
+    try std.testing.expect(immediate.fields.ptr == fields[0..].ptr);
+}
+
 pub fn stripUnitFingerprintAlloc(alloc: std.mem.Allocator, stored: []const u8) ![]u8 {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();

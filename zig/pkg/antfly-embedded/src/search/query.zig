@@ -157,9 +157,7 @@ pub const Filter = union(enum) {
     fn matchAll(alloc: Allocator, seg: *const index_mod.SegmentEntry) FilterError!roaring.RoaringBitmap {
         var bm = roaring.RoaringBitmap.init(alloc);
         errdefer bm.deinit();
-        for (0..seg.reader.doc_count) |i| {
-            try bm.add(@intCast(i));
-        }
+        try bm.addRange(0, seg.reader.doc_count);
         return bm;
     }
 };
@@ -2770,11 +2768,50 @@ pub const SegmentMembership = union(enum) {
     }
 };
 
+pub threadlocal var test_number_visits: ?*usize = null;
+
 /// Global numeric document filter: matches documents by snapshot-global doc ID.
 pub const DocNumFilter = struct {
     doc_nums: []const u32,
     bitmap: ?*const roaring.RoaringBitmap = null,
     producer: ?DocNumProducer = null,
+    sorted: bool = false,
+
+    /// Classify a borrowed list once during query lowering. A raw filter
+    /// literal may contain numbers in any order and keeps the scan fallback.
+    pub fn init(ids: []const u32, bitmap: ?*const roaring.RoaringBitmap, producer: ?DocNumProducer) DocNumFilter {
+        return .{ .doc_nums = ids, .bitmap = bitmap, .producer = producer, .sorted = std.sort.isSorted(u32, ids, {}, std.sort.asc(u32)) };
+    }
+
+    fn compare(a: u32, b: u32) std.math.Order {
+        return std.math.order(a, b);
+    }
+
+    fn segmentNumbers(self: DocNumFilter, lower: u32, upper: u32) []const u32 {
+        const ids = self.doc_nums;
+        if (!self.sorted or ids.len == 0) return ids;
+        if (ids[0] >= upper or ids[ids.len - 1] < lower) return &.{};
+        const begin = if (ids[0] >= lower) 0 else std.sort.lowerBound(u32, ids, lower, compare);
+        const end = if (ids[ids.len - 1] < upper) ids.len else begin + std.sort.lowerBound(u32, ids[begin..], upper, compare);
+        return ids[begin..end];
+    }
+
+    // Rebase and deduplicate before bulk insertion. Keep the previous value
+    // across tiles so duplicates on a tile boundary are also coalesced.
+    fn appendSegment(result: *roaring.RoaringBitmap, numbers: []const u32, offset: u32) !void {
+        var batch: [256]u32 = undefined;
+        var used: usize = 0;
+        for (numbers, 0..) |id, i| {
+            if (i != 0 and id == numbers[i - 1]) continue;
+            batch[used] = id - offset;
+            used += 1;
+            if (used == batch.len) {
+                try result.addSortedAscending(&batch);
+                used = 0;
+            }
+        }
+        if (used != 0) try result.addSortedAscending(batch[0..used]);
+    }
 
     pub fn executeWithOffset(self: DocNumFilter, alloc: Allocator, seg: *const index_mod.SegmentEntry, doc_offset: u32) FilterError!roaring.RoaringBitmap {
         return self.refine(alloc, seg, doc_offset, null);
@@ -2793,7 +2830,13 @@ pub const DocNumFilter = struct {
             result = roaring.RoaringBitmap.init(alloc);
             result = try bitmap.sliceRebased(alloc, doc_offset, upper);
         }
-        for (self.doc_nums) |doc_num| {
+        const numbers = self.segmentNumbers(doc_offset, upper);
+        if (@import("builtin").is_test) if (test_number_visits) |n| {
+            n.* += numbers.len;
+        };
+        if (self.sorted) {
+            try appendSegment(&result, numbers, doc_offset);
+        } else for (numbers) |doc_num| {
             if (doc_num < doc_offset or doc_num >= upper) continue;
             try result.add(doc_num - doc_offset);
         }
@@ -2845,6 +2888,25 @@ pub const BoolFieldFilter = struct {
 // Multi-segment filter execution
 // ============================================================================
 
+/// Return owned local matches. Release both the deletion lock and the
+/// segment lease before callers run predicates that can re-enter storage.
+pub fn liveSegmentMatches(
+    alloc: Allocator,
+    snap: *const index_mod.IndexSnapshot,
+    filter: Filter,
+    segment_idx: usize,
+    doc_offset: u32,
+) !roaring.RoaringBitmap {
+    var lease = try snap.leaseSegment(segment_idx);
+    defer lease.deinit();
+    const seg = lease.entry;
+    var matches = try filter.executeWithOffset(alloc, seg, doc_offset);
+    seg.shared.lockDeletionShared();
+    defer seg.shared.unlockDeletionShared();
+    if (seg.shared.deleted) |*deleted| matches.andNotWith(deleted);
+    return matches;
+}
+
 /// Execute a filter across all segments in a snapshot.
 /// Returns matching global doc IDs (with per-segment offsets applied).
 pub fn executeFilter(
@@ -2856,19 +2918,10 @@ pub fn executeFilter(
     defer all_ids.deinit(alloc);
 
     var doc_offset: u32 = 0;
-    for (snap.segments, 0..) |_, segment_idx| {
-        var segment_lease = try snap.leaseSegment(segment_idx);
-        defer segment_lease.deinit();
-        const seg = segment_lease.entry;
-        var bm = try filter.executeWithOffset(alloc, seg, doc_offset);
+    for (snap.segments, 0..) |*physical, segment_idx| {
+        const next_offset = std.math.add(u32, doc_offset, physical.reader.doc_count) catch return error.CountOverflow;
+        var bm = try liveSegmentMatches(alloc, snap, filter, segment_idx, doc_offset);
         defer bm.deinit();
-
-        // Remove deleted docs while pinning the shared bitmap containers.
-        {
-            seg.shared.lockDeletionShared();
-            defer seg.shared.unlockDeletionShared();
-            if (seg.shared.deleted) |d| bm.andNotWith(&d);
-        }
 
         try all_ids.ensureUnusedCapacity(alloc, bm.cardinality());
         var iter = bm.iterator();
@@ -2876,7 +2929,7 @@ pub fn executeFilter(
             all_ids.appendAssumeCapacity(doc_id + doc_offset);
         }
 
-        doc_offset += seg.reader.doc_count;
+        doc_offset = next_offset;
     }
 
     return try all_ids.toOwnedSlice(alloc);
@@ -2898,16 +2951,8 @@ pub fn executeFilterBitmap(
         const next_offset = std.math.add(u32, doc_offset, physical.reader.doc_count) catch return error.CountOverflow;
         defer doc_offset = next_offset;
         if (physical.liveDocCount() == 0) continue;
-        var segment_lease = try snap.leaseSegment(segment_idx);
-        defer segment_lease.deinit();
-        const seg = segment_lease.entry;
-        var local = try filter.executeWithOffset(alloc, seg, doc_offset);
+        var local = try liveSegmentMatches(alloc, snap, filter, segment_idx, doc_offset);
         defer local.deinit();
-        {
-            seg.shared.lockDeletionShared();
-            defer seg.shared.unlockDeletionShared();
-            if (seg.shared.deleted) |d| local.andNotWith(&d);
-        }
 
         var shifted = try local.addOffset(doc_offset);
         defer shifted.deinit();
