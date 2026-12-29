@@ -1696,12 +1696,16 @@ test "opaque hidden restore prepares without mutation and reopens exact canceled
     const staging = @import("antfly_local_sources").storage_db_restore_staging_contract;
     const restore = @import("../api/restore_owner_contract.zig");
     const Prepared = struct { response: restore.Response, batch_json: ?[]const u8 = null };
-    const path = "/tmp/antfly-kernel-hidden-restore";
-    cleanup(path);
-    defer cleanup(path);
-    const snapshot_path = "/tmp/antfly-kernel-hidden-restore-seed";
-    cleanup(snapshot_path);
-    defer cleanup(snapshot_path);
+    // Hidden restore checks every path component without following links.
+    // Use the physical directory even on systems where /tmp is a symlink.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "owner" });
+    defer alloc.free(path);
+    const snapshot_path = try std.fs.path.join(alloc, &.{ root, "seed" });
+    defer alloc.free(snapshot_path);
     var storage_context = client.Context{};
     try storage_context.ensure();
     defer storage_context.deinit();
@@ -1734,9 +1738,9 @@ test "opaque hidden restore prepares without mutation and reopens exact canceled
     var owner_open = true;
     defer if (owner_open) owner.deinit();
     const Control = struct {
-        fn bootstrapAt(target: ?*client.Owner, context: *client.Context, table_id: u64) !std.json.Parsed(staging.OwnerBootstrap) {
+        fn bootstrapAt(directory: []const u8, target: ?*client.Owner, context: *client.Context, table_id: u64) !std.json.Parsed(staging.OwnerBootstrap) {
             var bytes: abi.OwnedBytes = .{};
-            try @import("kernel_error_identity").statusToError(abi.antfly_storage_owner_hidden_restore_json(if (target) |value| value.handle else null, &.{ .operation = .read_bootstrap, .context = context.handle, .path = .fromSlice(path), .table_id = table_id }, &bytes));
+            try @import("kernel_error_identity").statusToError(abi.antfly_storage_owner_hidden_restore_json(if (target) |value| value.handle else null, &.{ .operation = .read_bootstrap, .context = context.handle, .path = .fromSlice(directory), .table_id = table_id }, &bytes));
             defer abi.antfly_storage_owner_buffer_destroy(&bytes);
             return std.json.parseFromSlice(staging.OwnerBootstrap, std.testing.allocator, bytes.slice(), .{ .allocate = .alloc_always });
         }
@@ -1785,19 +1789,17 @@ test "opaque hidden restore prepares without mutation and reopens exact canceled
     defer final.deinit();
     try std.testing.expectEqual(staging.Phase.canceled, final.value.response.phase);
     try std.testing.expect(final.value.batch_json == null);
-    var warm_bootstrap = try Control.bootstrapAt(&owner, &storage_context, 71);
+    var warm_bootstrap = try Control.bootstrapAt(path, &owner, &storage_context, 71);
     defer warm_bootstrap.deinit();
     try std.testing.expectEqualDeep(scope, warm_bootstrap.value.scope);
-    try std.testing.expectError(error.RestoreStagingScopeChanged, Control.bootstrapAt(&owner, &storage_context, 70));
+    try std.testing.expectError(error.RestoreStagingScopeChanged, Control.bootstrapAt(path, &owner, &storage_context, 70));
     var snapshot_output: abi.OwnedBytes = .{};
     try @import("kernel_error_identity").statusToError(abi.antfly_storage_owner_hidden_restore_json(owner.handle, &.{ .operation = .capture_snapshot, .table_name = .fromSlice("docs"), .table_id = 71, .scope = scope.digest(), .snapshot_token = .fromSlice("canceled-owner"), .destination_root = .fromSlice(snapshot_path) }, &snapshot_output));
     abi.antfly_storage_owner_buffer_destroy(&snapshot_output);
-    var snapshot_io = std.Io.Threaded.init(alloc, .{});
-    defer snapshot_io.deinit();
-    _ = try std.Io.Dir.cwd().statFile(snapshot_io.io(), snapshot_path ++ "/store.bin", .{});
+    _ = try tmp.dir.statFile(std.testing.io, "seed/store.bin", .{});
     owner.deinit();
     owner_open = false;
-    var cold_bootstrap = try Control.bootstrapAt(null, &storage_context, 71);
+    var cold_bootstrap = try Control.bootstrapAt(path, null, &storage_context, 71);
     defer cold_bootstrap.deinit();
     try std.testing.expectEqualDeep(scope, cold_bootstrap.value.scope);
     try std.testing.expectError(error.RestoreStagingCanceled, client.Owner.open(options));
