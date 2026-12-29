@@ -269,14 +269,19 @@ pub const MatrixTile = struct {
     warps: u32 = 8,
     skew: u32 = 8,
     accumulate: MatrixAccumulate = .shared,
-    /// F32 elements per global access in a `warp_rows` tile: 1, or 4 (K/V
-    /// staged as `float4`, query pairs and output pairs as `float2`). Width 4
-    /// needs F32 Q/K/V, a head width divisible by 4, 16-byte aligned buffers
-    /// and leading dimensions divisible by 4; the values are unchanged. In a
+    /// Elements per global access in a `warp_rows` tile: 1, or 4 (K/V staged
+    /// four elements at a time, query pairs and F32 output pairs two at a
+    /// time). Width 4 needs a head width divisible by 4, buffers aligned to
+    /// four elements and leading dimensions divisible by 4; the values are
+    /// unchanged. In a
     /// `simd_rows` tile width 4 stages Q, K and V as packed four-element
     /// loads of any storage element (leading dimensions and buffer offsets
     /// divisible by 4); the values are unchanged.
     vector: u32 = 1,
+    /// `warp_rows` with `vector = 4`: values staged row-major and both
+    /// products' B fragments read with `ldmatrix` (x4, transposed for the
+    /// values). The fragments hold the same values; sums are unchanged.
+    ldmatrix: bool = false,
 };
 
 /// One workgroup per `queries` query rows of one head, `queries * keys`
@@ -427,8 +432,8 @@ pub const ValidationError = error{
     /// of a row tile, a fixed head width divisible by 8, the scale on the query, no
     /// mask or bias but ragged segments, and at most 32 KiB of threadgroup memory.
     SimdRowsShape,
-    /// `MatrixTile.vector = 4` is a `warp_rows` tile over F32 Q/K/V or a
-    /// `simd_rows` tile, with a head width divisible by 4.
+    /// `MatrixTile.vector = 4` is a `warp_rows` or `simd_rows` tile with a
+    /// head width divisible by 4.
     MatrixVector,
     OptionalBias,
     FragmentsShape,
@@ -451,8 +456,8 @@ pub fn validate(att: Attention) ValidationError!void {
     if (att.key_order == .columns and att.layout != .head_major) return error.KeyColumnsLayout;
     if (att.schedule == .matrix_tile and att.schedule.matrix_tile.vector != 1) {
         const m = att.schedule.matrix_tile;
-        const f32_io = att.storage.q == .f32 and att.storage.k == .f32 and att.storage.v == .f32;
-        if (m.vector != 4 or !((m.accumulate == .warp_rows and f32_io) or m.accumulate == .simd_rows) or att.head_dim % 4 != 0) return error.MatrixVector;
+        if (m.vector != 4 or !(m.accumulate == .warp_rows or m.accumulate == .simd_rows) or att.head_dim % 4 != 0) return error.MatrixVector;
+        if (m.ldmatrix and m.accumulate != .warp_rows) return error.MatrixVector;
     }
     if (att.dot.lanes == .strided) {
         const row_warp = att.schedule == .row_block and att.schedule.row_block.dot == .warp_per_key;
@@ -607,7 +612,8 @@ pub fn matrixShared(comptime att: Attention) MatrixShared {
     if (m.accumulate == .warp_rows) {
         // Keys row-major (pitch head + skew), values transposed (pitch keys + 8).
         const v_off = align32(m.key_cols * pitch * 2);
-        const total = align32(v_off + matrixHeadDim(att) * (m.key_cols + 8) * 2);
+        const v_bytes = if (m.ldmatrix) m.key_cols * pitch * 2 else matrixHeadDim(att) * (m.key_cols + 8) * 2;
+        const total = align32(v_off + v_bytes);
         return .{ .pitch = pitch, .q = 0, .k = 0, .v = v_off, .probabilities = total, .scores = total, .output = total, .maximum = total, .denominator = total, .alpha = total, .total = total };
     }
     const prob_pitch: u32 = switch (m.accumulate) {

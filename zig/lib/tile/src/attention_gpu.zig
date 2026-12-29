@@ -954,6 +954,37 @@ fn renderMatrixFragments(comptime att: Attention, comptime d: Dialect) []const u
 
 /// CUDA flash rows (`MatrixAccumulate.warp_rows`): every warp owns 16 query
 /// rows for the whole key loop with no block-level softmax state.
+/// CUDA vector loads of 2 or 4 consecutive stored elements widened to F32
+/// (exact for every storage element).
+fn cudaLoad2(comptime e: attention.Element, comptime ptr: []const u8) []const u8 {
+    return switch (e) {
+        .f32 => "*reinterpret_cast<const float2 *>(" ++ ptr ++ ")",
+        .f16 => "__half22float2(*reinterpret_cast<const __half2 *>(" ++ ptr ++ "))",
+        .bf16 => "__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(" ++ ptr ++ "))",
+    };
+}
+fn cudaLoad4(comptime e: attention.Element, comptime ptr: []const u8) []const u8 {
+    return switch (e) {
+        .f32 => "*reinterpret_cast<const float4 *>(" ++ ptr ++ ")",
+        .f16 => "antfly_tile_half4_to_float4(*reinterpret_cast<const uint2 *>(" ++ ptr ++ "))",
+        .bf16 => "antfly_tile_bfloat4_to_float4(*reinterpret_cast<const uint2 *>(" ++ ptr ++ "))",
+    };
+}
+const cuda_vector_helpers =
+    \\#ifndef ANTFLY_TILE_VECTOR4
+    \\#define ANTFLY_TILE_VECTOR4
+    \\static __device__ __forceinline__ float4 antfly_tile_half4_to_float4(uint2 w) {
+    \\    const float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&w.x)), b = __half22float2(*reinterpret_cast<const __half2 *>(&w.y));
+    \\    return make_float4(a.x, a.y, b.x, b.y);
+    \\}
+    \\static __device__ __forceinline__ float4 antfly_tile_bfloat4_to_float4(uint2 w) {
+    \\    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.x)), b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.y));
+    \\    return make_float4(a.x, a.y, b.x, b.y);
+    \\}
+    \\#endif
+    \\
+;
+
 fn renderMatrixWarpRows(comptime att: Attention, comptime d: Dialect) []const u8 {
     if (!d.cu()) @compileError("the warp-row matrix schedule is CUDA only");
     const X = Exprs(att, d);
@@ -976,7 +1007,10 @@ fn renderMatrixWarpRows(comptime att: Attention, comptime d: Dialect) []const u8
             return Dialect.exp(.{ .lang = .cuda }, att.softmax.exp, x);
         }
     }.f;
-    var s = signature(att, d, att.name, T, .out, true, group_builtins);
+    // The widening helpers serve half and BF16 operands only.
+    const narrow_io = att.storage.q != .f32 or att.storage.k != .f32 or att.storage.v != .f32;
+    var s: []const u8 = if (m.vector == 4 and narrow_io) cuda_vector_helpers else "";
+    s = s ++ signature(att, d, att.name, T, .out, true, group_builtins);
     s = s ++ "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800\n" ++ groupIds(d);
     s = s ++ "    const unsigned int h = tg.y;\n    const unsigned int b = tg.z;\n    if (h >= p.heads || b >= p.batch) return;\n" ++ X.prologue();
     s = s ++ fmt("    const unsigned int start = tg.x * {d}u;\n    if (start >= q_len) return;\n", .{M});
@@ -1006,7 +1040,7 @@ fn renderMatrixWarpRows(comptime att: Attention, comptime d: Dialect) []const u8
                 const off: usize = if (e[1][0] == '2' or e[1][0] == '3') 8 else 0;
                 const col = fmt("({d}u + c)", .{step * 16 + off});
                 const col_ok = if (pad) " && " ++ col ++ " < " ++ X.D else "";
-                s = s ++ "        { const float2 x = " ++ e[0] ++ " < q_len" ++ col_ok ++ " ? *reinterpret_cast<const float2 *>(q + " ++ X.qIdx(e[0], col) ++ ") : make_float2(0.0f, 0.0f);\n";
+                s = s ++ "        { const float2 x = " ++ e[0] ++ " < q_len" ++ col_ok ++ " ? " ++ cudaLoad2(att.storage.q, "q + " ++ X.qIdx(e[0], col)) ++ " : make_float2(0.0f, 0.0f);\n";
                 s = s ++ fmt("          pair = __floats2half2_rn(x.x{s}, x.y{s}); qa[{d}][{s}] = *reinterpret_cast<unsigned int *>(&pair); }}\n", .{ scale_q, scale_q, step, e[1] });
             }
         }
@@ -1033,9 +1067,11 @@ fn renderMatrixWarpRows(comptime att: Attention, comptime d: Dialect) []const u8
         s = s ++ fmt("        for (unsigned int i = tid; i < {d}u; i += {d}u) {{\n            const unsigned int row = i / {d}u, col = (i % {d}u) * 4u, key = key0 + row;\n", .{ KT * DP / 4, T, DP / 4, DP / 4 });
         s = s ++ "            const bool ok = key < k_len" ++ (if (pad) " && col < " ++ X.D else "") ++ X.keyPadding(X.krow("key")) ++ ";\n";
         s = s ++ "            float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n";
-        s = s ++ "            if (ok) {\n                kv = *reinterpret_cast<const float4 *>(k + " ++ X.kIdx("key", "col") ++ ");\n                vv = *reinterpret_cast<const float4 *>(v + " ++ X.vIdx("key", "col") ++ ");\n            }\n";
+        s = s ++ "            if (ok) {\n                kv = " ++ cudaLoad4(att.storage.k, "k + " ++ X.kIdx("key", "col")) ++ ";\n                vv = " ++ cudaLoad4(att.storage.v, "v + " ++ X.vIdx("key", "col")) ++ ";\n            }\n";
         s = s ++ fmt("            *reinterpret_cast<__half2 *>(ks + row * {d}u + col) = __floats2half2_rn(kv.x, kv.y);\n            *reinterpret_cast<__half2 *>(ks + row * {d}u + col + 2u) = __floats2half2_rn(kv.z, kv.w);\n", .{ KP, KP });
-        s = s ++ fmt("            vt[(col + 0u) * {d}u + row] = __float2half_rn(vv.x);\n            vt[(col + 1u) * {d}u + row] = __float2half_rn(vv.y);\n            vt[(col + 2u) * {d}u + row] = __float2half_rn(vv.z);\n            vt[(col + 3u) * {d}u + row] = __float2half_rn(vv.w);\n        }}\n        __syncthreads();\n", .{ VP, VP, VP, VP });
+        if (m.ldmatrix) {
+            s = s ++ fmt("            *reinterpret_cast<__half2 *>(vt + row * {d}u + col) = __floats2half2_rn(vv.x, vv.y);\n            *reinterpret_cast<__half2 *>(vt + row * {d}u + col + 2u) = __floats2half2_rn(vv.z, vv.w);\n        }}\n        __syncthreads();\n", .{ KP, KP });
+        } else s = s ++ fmt("            vt[(col + 0u) * {d}u + row] = __float2half_rn(vv.x);\n            vt[(col + 1u) * {d}u + row] = __float2half_rn(vv.y);\n            vt[(col + 2u) * {d}u + row] = __float2half_rn(vv.z);\n            vt[(col + 3u) * {d}u + row] = __float2half_rn(vv.w);\n        }}\n        __syncthreads();\n", .{ VP, VP, VP, VP });
     } else {
         s = s ++ fmt("        for (unsigned int i = tid; i < {d}u; i += {d}u) {{\n            const unsigned int row = i / {d}u, col = i % {d}u, key = key0 + row;\n", .{ KT * DP, T, DP, DP });
         s = s ++ "            const bool ok = key < k_len" ++ (if (pad) " && col < " ++ X.D else "") ++ X.keyPadding(X.krow("key")) ++ ";\n";
@@ -1043,10 +1079,28 @@ fn renderMatrixWarpRows(comptime att: Attention, comptime d: Dialect) []const u8
         s = s ++ fmt("            ks[row * {d}u + col] = __float2half_rn(ok ? ", .{KP}) ++ d.load(att.storage.k, "k[k_at]") ++ " : 0.0f);\n";
         s = s ++ fmt("            vt[col * {d}u + row] = __float2half_rn(ok ? ", .{VP}) ++ d.load(att.storage.v, "v[v_at]") ++ " : 0.0f);\n        }\n        __syncthreads();\n";
     }
-    s = s ++ fmt("        float sc[{d}][4];\n        for (unsigned int n = 0u; n < {d}u; ++n) {{\n            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;\n", .{ NS, NS });
-    s = s ++ fmt("            for (unsigned int step = 0u; step < {d}u; ++step) {{\n                unsigned int frag[2];\n                const half *kp = ks + (n * 8u + lane / 4u) * {d}u + step * 16u + c;\n", .{ QS, KP });
-    s = s ++ "                frag[0] = *reinterpret_cast<const unsigned int *>(kp);\n                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);\n";
-    s = s ++ "                asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n\" : \"+f\"(sc[n][0]), \"+f\"(sc[n][1]), \"+f\"(sc[n][2]), \"+f\"(sc[n][3]) : \"r\"(qa[step][0]), \"r\"(qa[step][1]), \"r\"(qa[step][2]), \"r\"(qa[step][3]), \"r\"(frag[0]), \"r\"(frag[1]));\n            }\n        }\n";
+    if (m.ldmatrix) {
+        // ldmatrix.x4: matrices (step, k lo), (step, k hi), (step + 1, k lo),
+        // (step + 1, k hi) of key rows n * 8 .. n * 8 + 7; an odd last step takes x2.
+        s = s ++ fmt("        float sc[{d}][4];\n        for (unsigned int n = 0u; n < {d}u; ++n) {{\n            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;\n", .{ NS, NS });
+        s = s ++ fmt("            const half *kp = ks + (n * 8u + (lane & 7u)) * {d}u + (lane >> 3u) * 8u;\n", .{KP});
+        s = s ++ fmt("            for (unsigned int step = 0u; step + 1u < {d}u; step += 2u) {{\n                unsigned int b0, b1, b2, b3;\n", .{QS});
+        s = s ++ "                asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\\n\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"((unsigned int)__cvta_generic_to_shared(kp + step * 16u)));\n";
+        s = s ++ comptime sub("                asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n\" : \"+f\"(sc[n][0]), \"+f\"(sc[n][1]), \"+f\"(sc[n][2]), \"+f\"(sc[n][3]) : \"r\"(qa[STEP][0]), \"r\"(qa[STEP][1]), \"r\"(qa[STEP][2]), \"r\"(qa[STEP][3]), \"r\"(B0), \"r\"(B1));\n", .{ .{ "STEP", "step" }, .{ "B0", "b0" }, .{ "B1", "b1" } });
+        s = s ++ comptime sub("                asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n\" : \"+f\"(sc[n][0]), \"+f\"(sc[n][1]), \"+f\"(sc[n][2]), \"+f\"(sc[n][3]) : \"r\"(qa[STEP][0]), \"r\"(qa[STEP][1]), \"r\"(qa[STEP][2]), \"r\"(qa[STEP][3]), \"r\"(B0), \"r\"(B1));\n", .{ .{ "STEP", "step + 1u" }, .{ "B0", "b2" }, .{ "B1", "b3" } });
+        s = s ++ "            }\n";
+        if (QS % 2 == 1) {
+            s = s ++ fmt("            {{\n                unsigned int b0, b1;\n                asm volatile(\"ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{%0,%1}}, [%2];\\n\" : \"=r\"(b0), \"=r\"(b1) : \"r\"((unsigned int)__cvta_generic_to_shared(kp + {d}u * 16u)));\n", .{QS - 1});
+            s = s ++ comptime sub("                asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n\" : \"+f\"(sc[n][0]), \"+f\"(sc[n][1]), \"+f\"(sc[n][2]), \"+f\"(sc[n][3]) : \"r\"(qa[STEP][0]), \"r\"(qa[STEP][1]), \"r\"(qa[STEP][2]), \"r\"(qa[STEP][3]), \"r\"(B0), \"r\"(B1));\n", .{ .{ "STEP", fmt("{d}u", .{QS - 1}) }, .{ "B0", "b0" }, .{ "B1", "b1" } });
+            s = s ++ "            }\n";
+        }
+        s = s ++ "        }\n";
+    } else {
+        s = s ++ fmt("        float sc[{d}][4];\n        for (unsigned int n = 0u; n < {d}u; ++n) {{\n            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;\n", .{ NS, NS });
+        s = s ++ fmt("            for (unsigned int step = 0u; step < {d}u; ++step) {{\n                unsigned int frag[2];\n                const half *kp = ks + (n * 8u + lane / 4u) * {d}u + step * 16u + c;\n", .{ QS, KP });
+        s = s ++ "                frag[0] = *reinterpret_cast<const unsigned int *>(kp);\n                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);\n";
+        s = s ++ "                asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n\" : \"+f\"(sc[n][0]), \"+f\"(sc[n][1]), \"+f\"(sc[n][2]), \"+f\"(sc[n][3]) : \"r\"(qa[step][0]), \"r\"(qa[step][1]), \"r\"(qa[step][2]), \"r\"(qa[step][3]), \"r\"(frag[0]), \"r\"(frag[1]));\n            }\n        }\n";
+    }
     // Scale, bias and visibility per score; a valid score is kept exactly.
     s = s ++ fmt("        for (unsigned int n = 0u; n < {d}u; ++n) {{\n            const unsigned int key = key0 + n * 8u + c;\n", .{NS});
     for ([_][2][]const u8{ .{ "0", "r0" }, .{ "1", "r0" }, .{ "2", "r1" }, .{ "3", "r1" } }) |e| {
@@ -1071,9 +1125,20 @@ fn renderMatrixWarpRows(comptime att: Attention, comptime d: Dialect) []const u8
     s = s ++ "            pa[n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);\n            pa[n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);\n        }\n";
     s = s ++ "        l0 = l0 * a0 + sum0;\n        l1 = l1 * a1 + sum1;\n";
     s = s ++ fmt("        for (unsigned int i = 0u; i < {d}u; ++i) {{\n            o[i][0] *= a0; o[i][1] *= a0;\n            o[i][2] *= a1; o[i][3] *= a1;\n        }}\n", .{NO});
-    s = s ++ fmt("        for (unsigned int step = 0u; step < {d}u; ++step) {{\n            for (unsigned int n = 0u; n < {d}u; ++n) {{\n                unsigned int frag[2];\n                const half *vp = vt + (n * 8u + lane / 4u) * {d}u + step * 16u + c;\n", .{ PS, NO, VP });
-    s = s ++ "                frag[0] = *reinterpret_cast<const unsigned int *>(vp);\n                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);\n";
-    s = s ++ "                asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n\" : \"+f\"(o[n][0]), \"+f\"(o[n][1]), \"+f\"(o[n][2]), \"+f\"(o[n][3]) : \"r\"(pa[step][0]), \"r\"(pa[step][1]), \"r\"(pa[step][2]), \"r\"(pa[step][3]), \"r\"(frag[0]), \"r\"(frag[1]));\n            }\n        }\n    }\n";
+    if (m.ldmatrix) {
+        // ldmatrix.x4.trans on row-major values: keys step * 16 .. + 15 of
+        // columns n * 8 .. + 7, then of n * 8 + 8 .. + 15.
+        s = s ++ fmt("        for (unsigned int step = 0u; step < {d}u; ++step) {{\n            for (unsigned int n = 0u; n < {d}u; n += 2u) {{\n                unsigned int b0, b1, b2, b3;\n", .{ PS, NO });
+        s = s ++ fmt("                const half *vp = vt + (step * 16u + (lane & 7u) + ((lane >> 3u) & 1u) * 8u) * {d}u + n * 8u + (lane >> 4u) * 8u;\n", .{KP});
+        s = s ++ "                asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\\n\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"((unsigned int)__cvta_generic_to_shared(vp)));\n";
+        s = s ++ comptime sub("                asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n\" : \"+f\"(o[N][0]), \"+f\"(o[N][1]), \"+f\"(o[N][2]), \"+f\"(o[N][3]) : \"r\"(pa[step][0]), \"r\"(pa[step][1]), \"r\"(pa[step][2]), \"r\"(pa[step][3]), \"r\"(B0), \"r\"(B1));\n", .{ .{ "N", "n" }, .{ "B0", "b0" }, .{ "B1", "b1" } });
+        s = s ++ comptime sub("                asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n\" : \"+f\"(o[N][0]), \"+f\"(o[N][1]), \"+f\"(o[N][2]), \"+f\"(o[N][3]) : \"r\"(pa[step][0]), \"r\"(pa[step][1]), \"r\"(pa[step][2]), \"r\"(pa[step][3]), \"r\"(B0), \"r\"(B1));\n", .{ .{ "N", "n + 1u" }, .{ "B0", "b2" }, .{ "B1", "b3" } });
+        s = s ++ "            }\n        }\n    }\n";
+    } else {
+        s = s ++ fmt("        for (unsigned int step = 0u; step < {d}u; ++step) {{\n            for (unsigned int n = 0u; n < {d}u; ++n) {{\n                unsigned int frag[2];\n                const half *vp = vt + (n * 8u + lane / 4u) * {d}u + step * 16u + c;\n", .{ PS, NO, VP });
+        s = s ++ "                frag[0] = *reinterpret_cast<const unsigned int *>(vp);\n                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);\n";
+        s = s ++ "                asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n\" : \"+f\"(o[n][0]), \"+f\"(o[n][1]), \"+f\"(o[n][2]), \"+f\"(o[n][3]) : \"r\"(pa[step][0]), \"r\"(pa[step][1]), \"r\"(pa[step][2]), \"r\"(pa[step][3]), \"r\"(frag[0]), \"r\"(frag[1]));\n            }\n        }\n    }\n";
+    }
     s = s ++ "    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);\n    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);\n";
     s = s ++ "    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);\n    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);\n";
     const fin = switch (att.softmax.final) {
@@ -1097,6 +1162,11 @@ fn renderMatrixWarpRows(comptime att: Attention, comptime d: Dialect) []const u8
         // head width divisible by 4).
         s = s ++ "        if (r0 < q_len" ++ col_ok0 ++ ") *reinterpret_cast<float2 *>(out + " ++ X.oIdx("r0", "col") ++ ") = make_float2(" ++ norm("o[n][0]", "0") ++ ", " ++ norm("o[n][1]", "0") ++ ");\n";
         s = s ++ "        if (r1 < q_len" ++ col_ok0 ++ ") *reinterpret_cast<float2 *>(out + " ++ X.oIdx("r1", "col") ++ ") = make_float2(" ++ norm("o[n][2]", "1") ++ ", " ++ norm("o[n][3]", "1") ++ ");\n    }\n";
+    } else if (m.vector == 4 and att.storage.out == .bf16) {
+        // Column pairs store as one BF16 pair (each element rounds as
+        // __float2bfloat16_rn does).
+        s = s ++ "        if (r0 < q_len" ++ col_ok0 ++ ") *reinterpret_cast<__nv_bfloat162 *>(out + " ++ X.oIdx("r0", "col") ++ ") = __floats2bfloat162_rn(" ++ norm("o[n][0]", "0") ++ ", " ++ norm("o[n][1]", "0") ++ ");\n";
+        s = s ++ "        if (r1 < q_len" ++ col_ok0 ++ ") *reinterpret_cast<__nv_bfloat162 *>(out + " ++ X.oIdx("r1", "col") ++ ") = __floats2bfloat162_rn(" ++ norm("o[n][2]", "1") ++ ", " ++ norm("o[n][3]", "1") ++ ");\n    }\n";
     } else {
         s = s ++ "        if (r0 < q_len" ++ col_ok0 ++ ") out[" ++ X.oIdx("r0", "col") ++ "] = " ++ X.store(norm("o[n][0]", "0")) ++ ";\n";
         s = s ++ "        if (r0 < q_len" ++ col_ok1 ++ ") out[" ++ X.oIdx("r0", "col + 1u") ++ "] = " ++ X.store(norm("o[n][1]", "0")) ++ ";\n";
