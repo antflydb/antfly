@@ -862,6 +862,17 @@ pub fn cancelFrame(ctx: *anyopaque) anyerror!void {
 /// also agree on scratch the arena log never sees (a temporary ring, a
 /// pooled upload). Null when a node cannot be read (an older driver, a node
 /// kind frames do not make): the frame is then never relaunched.
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, why the first graphs could not
+/// be fingerprinted (their frames are never relaunched).
+var unreadable_logged: u8 = 0;
+fn unreadable(why: []const u8, kind: c_uint) ?u64 {
+    if (unreadable_logged < 8) if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS")) |value| if (std.mem.eql(u8, value, "1")) {
+        unreadable_logged += 1;
+        std.log.info("cuda plan frame: graph not fingerprinted: {s} (node kind {d})", .{ why, kind });
+    };
+    return null;
+}
+
 fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
     const fns = &self.ctx.driver.fns;
     const get_nodes = fns.cuGraphGetNodes orelse return null;
@@ -884,30 +895,51 @@ fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
         switch (kind) {
             driver_mod.CU_GRAPH_NODE_TYPE_KERNEL => {
                 var params: driver_mod.CUDA_KERNEL_NODE_PARAMS = .{};
-                if (kernel_params(node, &params) != driver_mod.CUDA_SUCCESS) return null;
-                // Packed `extra` arguments have no per-argument sizes.
-                if (params.extra != null) return null;
+                if (kernel_params(node, &params) != driver_mod.CUDA_SUCCESS) return unreadable("kernel parameters unavailable", kind);
                 hasher.update(std.mem.asBytes(&@intFromPtr(params.func)));
                 const dims = [_]c_uint{ params.gridDimX, params.gridDimY, params.gridDimZ, params.blockDimX, params.blockDimY, params.blockDimZ, params.sharedMemBytes };
                 hasher.update(std.mem.sliceAsBytes(&dims));
+                // A library launch (cuBLASLt) packs its arguments into one
+                // buffer (`CU_LAUNCH_PARAM_BUFFER_POINTER` / `_SIZE` pairs):
+                // hash that buffer.
+                if (params.extra) |extra| {
+                    var buffer: ?[*]const u8 = null;
+                    var size: ?usize = null;
+                    var at: usize = 0;
+                    while (at < 16) : (at += 2) {
+                        const tag = @intFromPtr(extra[at]);
+                        if (tag == 0) break;
+                        const value = extra[at + 1] orelse return unreadable("packed kernel argument missing", kind);
+                        switch (tag) {
+                            1 => buffer = @ptrCast(value),
+                            2 => size = @as(*const usize, @ptrCast(@alignCast(value))).*,
+                            else => return unreadable("packed kernel arguments of an unknown kind", kind),
+                        }
+                    }
+                    const bytes = buffer orelse return unreadable("packed kernel arguments without a buffer", kind);
+                    const len = size orelse return unreadable("packed kernel arguments without a size", kind);
+                    hasher.update(bytes[0..len]);
+                    hasher.update(std.mem.asBytes(&len));
+                    continue;
+                }
                 var index: usize = 0;
                 while (index < 256) : (index += 1) {
                     var offset: usize = 0;
                     var size: usize = 0;
                     // Past the last argument the driver reports an error.
                     if (param_info(params.func, index, &offset, &size) != driver_mod.CUDA_SUCCESS) break;
-                    const args = params.kernelParams orelse return null;
-                    const arg: [*]const u8 = @ptrCast(args[index] orelse return null);
+                    const args = params.kernelParams orelse return unreadable("kernel without arguments", kind);
+                    const arg: [*]const u8 = @ptrCast(args[index] orelse return unreadable("kernel argument missing", kind));
                     hasher.update(arg[0..size]);
                 }
                 hasher.update(std.mem.asBytes(&index));
             },
             driver_mod.CU_GRAPH_NODE_TYPE_MEMCPY => {
                 var params: driver_mod.CUDA_MEMCPY3D = .{};
-                if (memcpy_params(node, &params) != driver_mod.CUDA_SUCCESS) return null;
+                if (memcpy_params(node, &params) != driver_mod.CUDA_SUCCESS) return unreadable("copy parameters unavailable", kind);
                 // A copy from or to host memory reads what the caller holds
                 // at launch: not the same work twice.
-                if (params.srcHost != null or params.dstHost != null) return null;
+                if (params.srcHost != null or params.dstHost != null) return unreadable("copy from or to host memory", kind);
                 const fields = [_]u64{
                     params.srcXInBytes,   params.srcY,      params.srcZ,        params.srcMemoryType, params.srcDevice,
                     params.srcPitch,      params.srcHeight, params.dstXInBytes, params.dstY,          params.dstZ,
@@ -923,7 +955,7 @@ fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
                 hasher.update(std.mem.sliceAsBytes(&fields));
             },
             driver_mod.CU_GRAPH_NODE_TYPE_EMPTY => {},
-            else => return null,
+            else => return unreadable("node kind frames do not make", kind),
         }
     }
     return hasher.final();
