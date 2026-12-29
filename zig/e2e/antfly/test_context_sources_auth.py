@@ -184,6 +184,7 @@ class _ProjectionTable:
     def __init__(self, api, name, shards, populated):
         self.api = api
         self.name = name
+        self.shards = shards
         self.populated = populated
         definition = {"num_shards": shards}
         if isinstance(api, _QuePaxaArtifactApi):
@@ -201,20 +202,65 @@ class _ProjectionTable:
         if not self.populated:
             return
 
+        last = None
+
         def ready():
-            response = self.api.request_raw(
+            nonlocal last
+            last = self.api.request_raw(
                 "GET", f"/tables/{self.name}/indexes/{index}", timeout=10
             )
-            if response.status_code == 503:
+            if last.status_code == 503:
                 return False
-            response.raise_for_status()
-            return ready_index_status(response.json(), until="queryable") is not None
+            last.raise_for_status()
+            info = last.json()
+            if ready_index_status(info, until="queryable") is None:
+                return False
+            if payload["type"] != "embeddings":
+                return True
+            # A partial vector snapshot can serve an empty result before its
+            # producers have accounted for the title-only probe on each shard.
+            status = ready_index_status(info, until="complete")
+            return status is not None and _probe_coverage_complete(status, self.shards)
 
         # Require each projection to serve before another catalog update
         # or foreground write can wake a stalled worker.
         if not _wait_until(ready, timeout=60, interval=0.5):
-            progress = _projection_status(self.api, self.name, index)
-            pytest.fail(f"projection {index} did not become queryable: {progress}")
+            progress = _projection_status(self.api, self.name, index, response=last)
+            pytest.fail(f"projection {index} did not finish backfill: {progress}")
+
+
+def _probe_coverage_complete(status, shards):
+    # The shared status reader also accepts immutable deployments without
+    # revision receipts. These mounted projections always carry both.
+    if any(
+        type(status.get(field)) is not int
+        for field in ("published_revision", "target_revision")
+    ):
+        return False
+    if (
+        type(status.get("searchable_vectors")) is not int
+        or status["searchable_vectors"] != 0
+    ):
+        return False
+    coverage = status.get("coverage")
+    if not isinstance(coverage, dict) or coverage.get("policy") != "partial":
+        return False
+    if (
+        coverage.get("healthy") is not True
+        or coverage.get("observation_complete") is not True
+    ):
+        return False
+    expected = {
+        "source_total": shards,
+        "covered": shards,
+        "skipped": shards,
+        "produced": 0,
+        "terminal_failed": 0,
+        "pending": 0,
+    }
+    return all(
+        type(coverage.get(k)) is int and coverage[k] == v for k, v in expected.items()
+    )
 
 
 def _restart_artifact_cluster(api):
@@ -300,9 +346,12 @@ def test_public_graph_control_only_waits_for_matching_readiness(phase):
         read.assert_called_once_with()
 
 
-def _projection_status(api, table, index):
+def _projection_status(api, table, index, *, response=None):
     # Do not dump protected documents, credentials or worker logs on timeout.
-    response = api.request_raw("GET", f"/tables/{table}/indexes/{index}", timeout=10)
+    if response is None:
+        response = api.request_raw(
+            "GET", f"/tables/{table}/indexes/{index}", timeout=10
+        )
     if response.status_code != 200:
         return {"http_status": response.status_code}
     status = response.json().get("status") or {}
@@ -312,16 +361,61 @@ def _projection_status(api, table, index):
             "reported_groups",
             "expected_groups",
             "rebuilding",
-            "backfill_state",
-            "index_repair_status",
+            "published_revision",
+            "target_revision",
             "replay_applied_sequence",
             "replay_target_sequence",
             "total_indexed",
+            "searchable_vectors",
             "edge_count",
         )
+        if type(status.get(field)) in (int, bool)
     }
+    for field, allowed in (
+        ("backfill_state", ("ready", "running", "retrying", "failed", "degraded")),
+        ("index_repair_status", ("rebuilding", "waiting", "paused", "failed")),
+        ("readiness_state", ("pending", "queryable_partial", "ready", "failed")),
+    ):
+        if status.get(field) in allowed:
+            progress[field] = status[field]
+    # Only the service's milestone vocabulary may leave the protected cluster.
+    for field in ("queryable", "complete"):
+        milestone = (status.get("milestones") or {}).get(field) or {}
+        if type(milestone.get("reached")) is bool:
+            progress[field] = milestone["reached"]
+        blockers = milestone.get("blockers")
+        if isinstance(blockers, list):
+            progress[f"{field}_blockers"] = [
+                name
+                for name in (
+                    "failure",
+                    "runtime_observation",
+                    "shard_observation",
+                    "target_observation",
+                    "incarnation",
+                    "repair",
+                    "source_coverage",
+                    "replay",
+                    "publication",
+                )
+                if name in blockers
+            ]
     for section, keys in (
-        ("coverage", ("produced", "skipped", "terminal_failed", "pending")),
+        (
+            "coverage",
+            (
+                "source_total",
+                "covered",
+                "produced",
+                "skipped",
+                "terminal_failed",
+                "pending",
+                "healthy",
+                "observation_complete",
+                "config_mismatch_group_count",
+            ),
+        ),
+        ("publication", ("target_vectors", "searchable_vectors", "complete")),
         (
             "enrichment_runtime",
             (
@@ -342,6 +436,88 @@ def _projection_status(api, table, index):
             _worker_error_counts(path) for path in api._server.data_log_paths
         ]
     return progress
+
+
+@pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
+def test_populated_projection_waits_for_all_skips_before_next_index(sparse):
+    from unittest.mock import Mock, patch
+
+    api = Mock(spec=_QuePaxaArtifactApi)
+    api._server = Mock(data_log_paths=())
+    table = _ProjectionTable(api, "outputs", NUM_SHARDS, populated=True)
+    coverage = dict(
+        policy="partial",
+        healthy=True,
+        observation_complete=True,
+        source_total=3,
+        skipped=3,
+        covered=3,
+        produced=0,
+        terminal_failed=0,
+        pending=0,
+    )
+    reached = {"reached": True, "blockers": []}
+    status = dict(
+        coverage=coverage,
+        readiness_state="ready",
+        pending_reasons=[],
+        published_revision=48,
+        target_revision=48,
+        searchable_vectors=0,
+        milestones={"queryable": reached, "complete": reached},
+    )
+    pending = dict(
+        status,
+        readiness_state="queryable_partial",
+        milestones=dict(
+            status["milestones"],
+            complete={
+                "reached": False,
+                "blockers": ["replay", "publication", "private-key"],
+            },
+        ),
+        backfill_state="private-value",
+        edge_count="private-row",
+    )
+    response = api.request_raw.return_value
+    response.status_code = 200
+
+    def poll(probe, *, timeout, interval):
+        assert (timeout, interval) == (60, 0.5)
+        for observation in (
+            pending,
+            dict(status, published_revision=45),
+            dict(status, published_revision=None, target_revision=None),
+            dict(status, searchable_vectors=1),
+            dict(status, coverage=dict(coverage, skipped=2, covered=2, pending=1)),
+            dict(status, coverage=dict(coverage, source_total=2, skipped=2, covered=2)),
+            dict(status, coverage=dict(coverage, terminal_failed=1)),
+            dict(status, coverage=dict(coverage, produced=False)),
+            dict(status, coverage=dict(coverage, observation_complete=False)),
+        ):
+            response.json.return_value = {"status": observation}
+            assert not probe()
+        response.json.return_value = {"status": status}
+        return probe()
+
+    payload = {"type": "embeddings", "sparse": sparse}
+    with patch(__name__ + "._wait_until", side_effect=poll):
+        table.create_index("seed", payload)
+    api.post.assert_called_once_with(
+        "/tables/outputs/indexes/seed", dict(payload, coverage_policy="partial")
+    )
+    assert "coverage_policy" not in payload
+
+    response.json.return_value = {"status": pending}
+    api.request_raw.reset_mock()
+    with patch(__name__ + "._wait_until", side_effect=lambda probe, **_: probe()):
+        with pytest.raises(pytest.fail.Exception) as failure:
+            table.create_index("seed", payload)
+    api.request_raw.assert_called_once()
+    diagnostic = str(failure.value)
+    assert "complete_blockers" in diagnostic
+    assert "replay" in diagnostic and "publication" in diagnostic
+    assert "private-" not in diagnostic
 
 
 def _worker_error_counts(path):

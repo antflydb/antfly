@@ -359,6 +359,24 @@ independent copy invalidated both the existing observations and a new
 replay. Removing the active name still left the listed retained transfer
 dependent on its key.
 
+### Populated QuePaxa projections
+
+The [encrypted grant tests](../../zig/e2e/antfly/test_context_sources_auth.py)
+now check completion of dense and sparse backfill before adding another
+index or submitting the next write. A queryable empty index can still
+have work in flight. Each mounted index must report a current publication,
+three source rows, three skips, no searchable vectors and no failures.
+The three probe rows contain only a title. The test checks both milestones
+and keeps the original 60-second poll for each index. If a poll expires,
+the report includes only known blockers, counters and worker error categories.
+
+With stripped Debug CLI `b190432a4548` on macOS arm64, the populated
+three-shard vector and ranked graph cases passed together in 669 seconds.
+They exercised grant withdrawal for embeddings, sparse retrieval, graph
+walks and snippets across protected QuePaxa storage. This was one run of
+two cases in `encrypted-quepaxa-derived-grants`. It does not establish a
+production backfill latency bound.
+
 ### Recovery roles and predecessor retirement
 
 With macOS arm64 CLI `6d42b0160db7` and library `aec99584e2ad`,
