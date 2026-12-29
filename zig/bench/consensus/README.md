@@ -3934,23 +3934,25 @@ fixture and cannot authorize removal of any deployment key.
 
 ### Cold handoff between engines
 
-Choose the migration path **before sealing the source**. The physical
-handoff below reproduces a clear snapshot and stages a clear Raft WAL.
-It requires storage policies that permit those operations. For protected
-tables, use the [encrypted portable backup workflow](../../ENCRYPTION.md#recovering-an-encrypted-quepaxa-table-into-raft)
-with a recovery key and a fresh encrypted destination. Verify the restored
-data and indexes before routing writes. Portable restore creates new
-consensus groups and leaves historical journal retention with the source.
+Choose the migration path **before sealing the source**.
 
-To exercise production metadata cutover and the destination data processes
-from `zig/`, build the enrollment CLI and both server binaries, then run the
-process test.
+- Use [encrypted portable backup and restore](../../ENCRYPTION.md#recovering-an-encrypted-quepaxa-table-into-raft)
+  to move a table into an independent cluster with new groups.
+- Use [protected native return](../../ENCRYPTION.md#native-protected-return-to-the-approved-raft-voters)
+  for an approved, fixed roster and the same shard. The source exports
+  authenticated ciphertext. All targets need the transfer authority and
+  scope, plus local primary, apply and WAL keyrings.
+- The clear native test uses policies permitting a clear snapshot and WAL.
+
+From `zig/`, run either profile with the same packaged CLI for metadata,
+data and offline verification. The protected profile uses the locked
+Python environment in `e2e/antfly` for the inventory tools.
 
 ```sh
-zig build runtime-artifact -Druntime-artifact-role=metadata -Dstrip=true -j1
-zig build runtime-artifact -Druntime-artifact-role=data -Dstrip=true -j1
-zig build antfly -Dstrip=true -j1
-zig build quepaxa-native-return-live-test -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build quepaxa-protected-native-return-live-test \
+  -Doptimize=Debug -Dlocal-inference=false -Dstrip=true -j1
+python3 tools/run_bounded_zig_build.py -- build quepaxa-native-return-live-test \
+  -Doptimize=Debug -Dlocal-inference=false -Dstrip=true -j1
 ```
 
 The test provisions a source placement through the metadata API, exports
@@ -3960,19 +3962,38 @@ the data CLI and submits the authenticated cutover to metadata. The test
 checks the imported request receipts and commits a fresh write after cold
 restarts of the metadata and destination majorities.
 
+The protected profile brings all destinations online to admit directory
+snapshot transfer for the current leader, term and voter set. It then
+holds back one follower at a time and writes past the retained log.
+The follower has to install the encrypted image with its original sealed
+witness. Each local WAL wraps both parts with its own key. The stopped
+voters authenticate each checkpoint and compare the imported receipt
+digest with the approval. The final recovery checks the rows directly on
+every voter, including after a second cold boot. Donor keys must still
+block retirement while the original copies exist.
+
 Operators submit source commands to
 `POST /internal/v1/groups/{group_id}/tables/{table_name}/native-return-source`
 with an internal service credential and a body-bound administrative grant.
 
+- For protected sources, send `prepare_protected_compaction` with
+  `group`, `table`, `incarnation`, `epoch` and the ordered source `voters`.
+  Use the catalog incarnation and current membership. Every source voter
+  must support the protected checkpoint decoder. The command returns the
+  applied index. Retry it with the same configuration after a lost reply.
+  A missing decoder returns HTTP 426. Drafts cannot activate the decoder.
 - `draft` takes the destination identity and voter roster, an entry limit, and
   a snapshot byte limit. It returns the plan, its hex digest, original replay
   receipts, and base64 snapshot and manifest. This endpoint bounds each
   draft to 4,096 entries and 32 MiB of snapshot and manifest bytes. Save
   the draft image, manifest, and replay receipts durably before sealing.
 - `seal` takes the plan and its approved digest as 32 bytes. Submit it to the
-  image voter. The voter reproduces the approved image, durably records its
-  verification, and checks the prefix again before proposing the terminal
-  decision. A stale plan returns
+  image voter. For a protected return the producer verifies its original
+  authenticated capture pin against the stored prefix and current applied
+  state. It must use the same ciphertext across retries and restarts.
+  A clear source reproduces the approved image. The voter records its
+  verification and checks the prefix before proposing the terminal decision.
+  A stale plan returns
   a conflict and a retry of the same durable seal returns the original cut.
   The terminal entry fences the old group and its background replay preserves
   the application at the pre-seal index for reproducible attestation.
@@ -3985,8 +4006,8 @@ with an internal service credential and a body-bound administrative grant.
 From `zig/`, build and run the three-source, three-destination raw shard test with the command below. To exercise the previous Raft reader, also supply its saved `raft-bench-replica` binary.
 
 ```sh
-zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe
-zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe -- --previous-raft /path/to/raft-bench-replica
+zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe -Dstrip=true -Dlocal-inference=false -j1
+zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe -Dstrip=true -Dlocal-inference=false -j1 -- --previous-raft /path/to/raft-bench-replica
 ```
 
 The controller verifies a pre-seal abort by restarting Raft and committing another row. On the forward path it kills a source after its seal is durable and before its receipt is returned. It interrupts two destination installs, checks that each original voter refuses to restart, writes through QuePaxa, and cold-starts a majority that excludes the acknowledging writer. It compares all rows on every destination and checks retry receipts across the restart.
@@ -4012,7 +4033,15 @@ destination root without a QuePaxa enrollment for that shard. The bundle directo
 
 - `return.json` with `target_group`, `seals` and `receipts` from the sealed export.
 - `snapshot.bin` with the exported snapshot bytes.
-- `snapshot-manifest.bin` with the exported application manifest when present.
+- `snapshot-manifest.bin` with the exported application manifest. A protected
+  return requires this authenticated witness.
+
+Keep the approval file separate from the bundle. The protected drill
+verifies each source envelope, checks the local retirement block on
+retained donors and reconciles the transfer bundle against its fleet
+plan. After cutover it forces a new Raft checkpoint, checks the approved
+plan and imported receipt commitment and reopens a cold majority. These
+locally generated inventory pins have no authority in a deployment.
 
 The staging command uses the configured `antfly.quepaxa.peer_key` to check the
 source attestations. It also checks the local target voter, the approved digest
@@ -4048,7 +4077,7 @@ to the leader when inter-node service credentials are configured. The
 receiver revalidates the route and handles the request identity locally.
 The return guard rejects forwarded Raft protocol proposals and keeps the
 authorized voter set fixed. The linked-owner test
-(`zig build quepaxa-mounted-table-test`) stages three native Raft voters in
+(`zig build quepaxa-mounted-table-test -Dstrip=true -Dlocal-inference=false -j1`) stages three native Raft voters in
 separate roots. It tests a cold majority election, replay on the new leader,
 and recovery of the former leader over the peer transport. Deployment
 orchestration for staging and switching all voters remains open.
@@ -4060,8 +4089,8 @@ cold quorum recovery, and reruns offline staging after the returned shard
 has accepted writes.
 
 ```sh
-zig build runtime-artifact -Druntime-artifact-role=data
-ANTFLY_TEST_NATIVE_RETURN_DATA_BINARY="$PWD/zig-out/bin/antfly-data" zig build quepaxa-mounted-table-test
+zig build runtime-artifact -Druntime-artifact-role=data -Dstrip=true -Dlocal-inference=false -j1
+ANTFLY_TEST_NATIVE_RETURN_DATA_BINARY="$PWD/zig-out/bin/antfly-data" zig build quepaxa-mounted-table-test -Dstrip=true -Dlocal-inference=false -j1
 ```
 
 ## Public research-job lifecycle

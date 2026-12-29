@@ -478,6 +478,10 @@ jobs:
             scripts/test_collect_raft_snapshot_inventory.py \
             scripts/test_frozen_inventory.py \
             scripts/verify_retained_backup_keys.py \
+            scripts/collect_native_return_inventory.py \
+            scripts/test_native_return_inventory.py \
+            scripts/test_retained_quepaxa_return.py \
+            scripts/test_raft_return_receipt.py \
             scripts/test_verify_retained_backup_keys.py \
             scripts/test_standby_inventory.py \
             scripts/verify_key_retirement_evidence.py \
@@ -929,8 +933,11 @@ jobs:
           zig build antfly-data-storage-test "${flags[@]}" \
             -Dtest-filter='QuePaxa packages protected native snapshots' \
             -Dtest-filter='data raft apply store verifies transfer keys'
-          zig build antfly-raft-storage-test "${flags[@]}" \
-            -Dtest-filter='raft snapshot rewrap authenticates source and retry'
+          zig build antfly-raft-storage-test "${flags[@]}" -Dlocal-inference=false \
+            -Dtest-filter='raft snapshot rewrap authenticates source and retry' \
+            -Dtest-filter='native Raft snapshot retargets both managed checkpoints' \
+            -Dtest-filter='wal replica state protected native return' \
+            -Dtest-filter='managed consensus snapshot return checks the publication again'
           # Exercise real voter probes, the restore decoder floor and the
           # HTTP distinction between rejected and uncertain index changes.
           zig build quepaxa-http-test antfly-index-alias-http-test "${flags[@]}"
@@ -2544,6 +2551,9 @@ jobs:
           scripts/test_kind_recovery.py
           scripts/test_kind_receipts.py
           zig/bench/consensus/test_packaged_voter_recovery.py
+          zig/bench/consensus/test_native_raft_return_live.py
+          zig/bench/consensus/test_native_raft_return_donors.py
+          zig/bench/consensus/test_native_raft_return_fleet.py
           scripts/test_kind_volumes.py
           scripts/test_revoke_cluster_access.py
           scripts/test_raft_placement.py
@@ -2566,6 +2576,9 @@ jobs:
           scripts/test_compacted_dependencies.py
           scripts/test_collect_raft_snapshot_inventory.py
           scripts/test_frozen_inventory.py
+          scripts/test_native_return_inventory.py
+          scripts/test_retained_quepaxa_return.py
+          scripts/test_raft_return_receipt.py
           scripts/test_verify_retained_backup_keys.py
           scripts/test_standby_inventory.py
           scripts/test_verify_key_retirement_evidence.py

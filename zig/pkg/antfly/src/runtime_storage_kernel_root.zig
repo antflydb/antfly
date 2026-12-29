@@ -218,6 +218,7 @@ comptime {
     exportInternal(&storage_kernel_exports.dataApplyStoreLatest, "antfly_data_apply_store_latest");
     exportInternal(&storage_kernel_exports.dataApplyStoreLatestForTransition, "antfly_data_apply_store_latest_for_transition");
     exportInternal(&storage_kernel_exports.dataApplyStoreRaftBatchProtocolVersion, "antfly_data_apply_store_raft_batch_protocol_version");
+    exportInternal(&storage_kernel_exports.dataApplyVerifyReturnCheckpoint, "antfly_data_apply_verify_return_checkpoint");
     exportInternal(&storage_kernel_exports.dataApplyStoreProjection, "antfly_data_apply_store_projection");
     exportInternal(&storage_kernel_exports.dataApplyStoreReconcileOwner, "antfly_data_apply_store_reconcile_owner");
     exportInternal(&storage_kernel_exports.dataApplyStoreRetainGroups, "antfly_data_apply_store_retain_groups");

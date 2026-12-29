@@ -32,7 +32,7 @@ from recovery.envelope_rotation import (
 from recovery.evidence import canonical_json_sha256
 from recovery.key_dependency import transfer_descriptors
 from recovery.native import native_report
-from recovery.raft_rotation import commitment
+from recovery.raft_rotation import commitment, snapshot_receipt
 from recovery.retained_bindings import match_raft_snapshot
 from recovery.retained_inventory import directory_envelope_members
 from recovery.staging import sync_directory
@@ -201,7 +201,7 @@ def reconcile(args, root, fd):
             require(
                 commitment(receipt) == commitment(before[ref])
                 if installed
-                else receipt == before[ref],
+                else snapshot_receipt(receipt) == snapshot_receipt(before[ref]),
                 "snapshot differs from approved cut",
             )
         if not installed:

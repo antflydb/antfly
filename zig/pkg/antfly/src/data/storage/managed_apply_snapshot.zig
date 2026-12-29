@@ -385,16 +385,35 @@ pub const RetainedCheckpoint = struct {
     }
 
     pub fn verifyTransfer(self: *RetainedCheckpoint, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !void {
+        return self.verifyRetained(.inventory, group, index, term, reader, witness, max_bytes);
+    }
+
+    /// The QuePaxa image for a protected return must also be eligible for
+    /// translation into a fresh Raft origin. Generic key audits can inspect
+    /// managed checkpoints that never activated the handoff protocol.
+    pub fn verifyReturnSource(self: *RetainedCheckpoint, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !void {
+        if (self.backend != .quepaxa) return error.InvalidConfiguration;
+        return self.verifyRetained(.source, group, index, term, reader, witness, max_bytes);
+    }
+
+    fn verifyRetained(self: *RetainedCheckpoint, check: ReturnCheck, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !void {
         const transfer = self.transfer orelse return error.InvalidConfiguration;
         if (self.keys != null) return error.InvalidSnapshot;
         var ring: local.common_secret_keyring.Keyring = .{ .alloc = self.alloc, .io = self.io, .path = transfer.pin.path };
         const authority: Authority = .{ .scope = transfer.scope, .provider = ring.provider() };
-        const keys = try authority.verifyBackendTransferKeys(self.backend, self.alloc, self.io, group, index, term, reader, witness, max_bytes);
+        const keys = try authority.verifyBackendTransferKeys(self.backend, self.alloc, self.io, group, index, term, reader, witness, max_bytes, check);
         errdefer keys.deinit(self.alloc);
         if (self.backend == .quepaxa and (keys.witness == null or keys.primary == null))
             return error.InvalidApplicationSnapshot;
         try transfer.pin.check(self.io);
         self.keys = keys;
+    }
+
+    /// This receipt describes the immutable imported rows. Raft receipts
+    /// appended after the cut can differ between checkpoints of a live group.
+    pub fn nativeReturn(self: *const RetainedCheckpoint) ?NativeReturnReport {
+        const keys = self.keys orelse return null;
+        return keys.native_return;
     }
 
     /// Borrow the verified dependencies until deinit. Even a journal without
@@ -449,8 +468,36 @@ pub const TransferReport = struct {
     frozen_key_id: ?[]const u8,
 };
 
+pub const NativeReturnReport = struct {
+    plan_sha256: [64]u8,
+    cut: u64,
+    receipt_set_sha256: [64]u8,
+    receipt_count: u64,
+};
+
+/// A return translates between two exact backend-specific encodings.
+pub fn requireReturnProtocol(backend: Backend, version: u16) !void {
+    const required = switch (backend) {
+        .quepaxa => protocol.quepaxa_portable_native_snapshot_protocol_version,
+        .raft => protocol.raft_portable_native_snapshot_protocol_version,
+    };
+    if (version != required) return error.UnsupportedSnapshotFormat;
+}
+
+const ReturnCheck = union(enum) {
+    inventory,
+    source,
+    target: Authority.ReturnBinding,
+};
+
+const ReturnInspection = struct {
+    requirement: @import("raft_return_receipts.zig").NativeRequirement,
+    report: NativeReturnReport,
+};
+
 const TransferKeys = struct {
     index: u64,
+    native_return: ?NativeReturnReport = null,
     ciphers: TransferCiphers,
     materialization: [16]u8,
     payload: record.KeyDependency,
@@ -637,7 +684,7 @@ pub const Authority = struct {
         return .{ .materialization = id, .stream = try codec.Sealer.initScoped(a, io, self.provider, payloadIdentity(owner), &id, out) };
     }
 
-    pub const witness_scope = "antfly/data-raft/apply-snapshot-witness/v1";
+    pub const witness_scope = @import("../../replication/native_snapshot_delegate.zig").witness_scope;
 
     fn witnessIdentity(self: Authority, buf: []u8, group: u64, index: u64, id: [16]u8) !record.Identity {
         var short: [96]u8 = undefined;
@@ -662,9 +709,25 @@ pub const Authority = struct {
         return encoded;
     }
 
+    const ReturnBinding = struct { cut: u64, plan: [32]u8, receipts: [32]u8 };
+
+    /// A later Raft checkpoint can be much larger than the bounded handoff.
+    /// Verify the retained origin and every nested key with the same frame
+    /// reader as inventory, without loading the checkpoint into memory.
+    pub fn verifyReturnTransfer(self: Authority, a: Allocator, io: std.Io, group: u64, cut: u64, plan: [32]u8, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64, expected_receipts: [32]u8) !void {
+        if (cut < 2 or index <= cut or witness.len == 0) return error.InvalidSnapshot;
+        const keys = try self.verifyBackendTransferKeys(.raft, a, io, group, index, term, reader, witness, max_bytes, .{ .target = .{
+            .cut = cut,
+            .plan = plan,
+            .receipts = expected_receipts,
+        } });
+        defer keys.deinit(a);
+        if (keys.primary == null or keys.witness == null) return error.InvalidSnapshot;
+    }
+
     /// Native directory identities bind the consensus backend even though
     /// the payload and witness share the same framing and key provider.
-    fn verifyBackendTransferKeys(self: Authority, backend: Backend, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64) !TransferKeys {
+    fn verifyBackendTransferKeys(self: Authority, backend: Backend, a: Allocator, io: std.Io, group: u64, index: u64, term: u64, reader: *std.Io.Reader, witness: []const u8, max_bytes: u64, check: ReturnCheck) !TransferKeys {
         if (index == 0 or term == 0 or witness.len > witness_limit) return error.InvalidSnapshot;
         var name_buf: [96]u8 = undefined;
         const expected = payloadIdentity(try self.name(&name_buf, group, index));
@@ -694,7 +757,15 @@ pub const Authority = struct {
             if (witness.len != 0) return error.InvalidSnapshot;
             try input.skipEntries();
         }
-        try input.skipEntries();
+        // Discover an authenticated return even during an ordinary key
+        // inventory. No operator or filename assertion can supply this fact.
+        const inspected = if ((backend == .raft or check == .source) and version == format.native_version)
+            try input.inspectReturn(a, group, check, index)
+        else blk: {
+            if (check != .inventory) return error.UnsupportedSnapshotFormat;
+            try input.skipEntries();
+            break :blk null;
+        };
         if (version == format.native_version) {
             const size = try input.int(u64);
             const total = try std.math.add(u64, input.position, size);
@@ -708,6 +779,11 @@ pub const Authority = struct {
             try input.read(prefix[header.len..n]);
             const identity = try native_snapshot.identityPrefix(prefix[0..n], size);
             if (identity.group_id != group or identity.through_index != index or identity.native_term > term) return error.InvalidSnapshot;
+            if (inspected) |origin| {
+                if (witness.len == 0) return error.InvalidSnapshot;
+                try origin.requirement.require(identity.namespace, identity.native_index, identity.native_term);
+                keys.native_return = origin.report;
+            }
             var hash = std.crypto.hash.sha2.Sha256.init(.{});
             hash.update(prefix[0..n]);
             var scope: PortableNativeScope = undefined;
@@ -1125,6 +1201,111 @@ const FrameInput = struct {
         };
     }
 
+    // The immutable manifest commits only to the imported receipts. Raft
+    // appends a separate ordered journal whose successes advance the minimum
+    // primary index. Compare retained receipts at install time against the
+    // live projection, where both histories are available.
+    fn inspectReturn(self: *FrameInput, a: Allocator, group: u64, check: ReturnCheck, through: u64) !?ReturnInspection {
+        const receipts = @import("raft_return_receipts.zig");
+        const protocol_key = try shard_state.groupRaftBatchProtocolKeyAlloc(a, group);
+        defer a.free(protocol_key);
+        const group_separator = std.mem.lastIndexOfScalar(u8, protocol_key, ':') orelse return error.InvalidGroupStateSnapshot;
+        const protocol_prefix = protocol_key[0 .. group_separator + 1];
+        var key: [128]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key);
+        var raw: [@max(receipts.Manifest.max_encoded_len, receipts.max_record_len)]u8 = undefined;
+        defer std.crypto.secureZero(u8, &raw);
+        if (@max(protocol_key.len, receipts.manifest_key.len, @sizeOf(receipts.Key), @sizeOf(receipts.RaftKey)) > key.len)
+            return error.InvalidGroupStateSnapshot;
+        var version: ?u16 = null;
+        var origin: ?receipts.Manifest = null;
+        var imported = receipts.Stream.init();
+        var previous: ?receipts.RaftKey = null;
+        var last_success: u64 = 0;
+        while (true) {
+            switch (try self.int(u8)) {
+                0 => break,
+                1 => {},
+                else => return error.InvalidGroupStateSnapshot,
+            }
+            const len = try self.int(u32);
+            if (check == .inventory and len != protocol_key.len and len != receipts.manifest_key.len and
+                len != @sizeOf(receipts.Key) and len != @sizeOf(receipts.RaftKey))
+            {
+                if (origin != null) return error.InvalidGroupStateSnapshot;
+                _ = try self.matches(len, "");
+                try self.skipBytes();
+                continue;
+            }
+            // A projection can carry large split and merge controls. Inspect
+            // their key prefix without ever buffering an entire control.
+            const name = key[0..@min(len, key.len)];
+            try self.read(name);
+            if (len > name.len) _ = try self.matches(len - name.len, "");
+            const size = try self.int(u32);
+            const marker = std.mem.eql(u8, name, protocol_key);
+            // The handoff group has exactly one protocol marker, always first.
+            if (check != .inventory and !marker and (version == null or std.mem.startsWith(u8, name, protocol_prefix)))
+                return error.UnsupportedSnapshotFormat;
+            if (marker) {
+                if (version != null or size != 2) return error.UnsupportedSnapshotFormat;
+                version = try self.int(u16);
+            } else if (check == .source) {
+                // A source cannot wrap an older imported or local history.
+                if (std.mem.startsWith(u8, name, receipts.manifest_key) or
+                    std.mem.startsWith(u8, name, receipts.receipt_prefix) or
+                    std.mem.startsWith(u8, name, receipts.raft_receipt_prefix))
+                    return error.ConflictingHandoff;
+                _ = try self.matches(size, "");
+            } else if (std.mem.eql(u8, name, receipts.manifest_key)) {
+                try requireReturnProtocol(.raft, version orelse 0);
+                if (origin != null or size > receipts.Manifest.max_encoded_len) return error.InvalidGroupStateSnapshot;
+                try self.read(raw[0..size]);
+                const manifest = try receipts.Manifest.decode(raw[0..size]);
+                if (check == .target) {
+                    const binding = check.target;
+                    if (manifest.cut != binding.cut or !std.mem.eql(u8, &manifest.plan, &binding.plan) or
+                        !std.mem.eql(u8, &manifest.digest, &binding.receipts))
+                        return error.ConflictingHandoff;
+                }
+                if (manifest.cut < 2 or manifest.cut > through or std.mem.allEqual(u8, &manifest.plan, 0))
+                    return error.InvalidGroupStateSnapshot;
+                if (manifest.native_floor == null) return error.MissingHandoffOrigin;
+                origin = manifest;
+            } else if (std.mem.startsWith(u8, name, receipts.receipt_prefix)) {
+                if (origin == null or previous != null or size > receipts.max_record_len) return error.InvalidGroupStateSnapshot;
+                try self.read(raw[0..size]);
+                try imported.add(origin.?.cut, name, raw[0..size]);
+            } else if (std.mem.startsWith(u8, name, receipts.raft_receipt_prefix)) {
+                if (origin == null or size > receipts.max_record_len) return error.InvalidGroupStateSnapshot;
+                if (previous) |prior| if (std.mem.order(u8, &prior, name) != .lt) return error.InvalidGroupStateSnapshot;
+                try self.read(raw[0..size]);
+                const result = try receipts.decodeRaftRecord(name, raw[0..size], origin.?.cut, through);
+                const rejection = @import("../../replication/return_outcome.zig").decode(&result.outcome) catch return error.InvalidGroupStateSnapshot;
+                if (rejection == null) last_success = @max(last_success, result.index);
+                previous = name[0..@sizeOf(receipts.RaftKey)].*;
+            } else {
+                if (origin != null) return error.InvalidGroupStateSnapshot;
+                _ = try self.matches(size, "");
+            }
+        }
+        const manifest = origin orelse {
+            if (check == .target) return error.MissingHandoffOrigin;
+            if (check == .source) try requireReturnProtocol(.quepaxa, version orelse 0);
+            return null;
+        };
+        try imported.validate(manifest);
+        return .{
+            .requirement = .{ .floor = manifest.native_floor.?, .last_success_index = last_success },
+            .report = .{
+                .plan_sha256 = std.fmt.bytesToHex(manifest.plan, .lower),
+                .cut = manifest.cut,
+                .receipt_set_sha256 = std.fmt.bytesToHex(manifest.digest, .lower),
+                .receipt_count = manifest.count,
+            },
+        };
+    }
+
     /// Validate the NRSP4 controls and file digests without staging any runs.
     /// Each envelope can predate the payload and have a distinct wrapping key.
     fn checkpointDependency(self: *FrameInput, a: Allocator, overall: *std.crypto.hash.sha2.Sha256, count: u64, owner: local.storage_lsm_backend.DirectoryKey, evidence: *?CheckpointCiphers) !record.KeyDependency {
@@ -1299,6 +1480,144 @@ pub const Opened = struct {
         self.* = undefined;
     }
 };
+
+test "data raft apply store verifies transfer keys against the returned checkpoint receipt set" {
+    const t = std.testing;
+    const a = t.allocator;
+    const receipts = @import("raft_return_receipts.zig");
+    const outcome = @import("../../replication/return_outcome.zig");
+    const group = 17;
+    const through = 9;
+    const Fixture = struct {
+        fn read(authority: Authority, expected: Authority.ReturnBinding, controls: []const shard_state.AppliedDataKV) !receipts.NativeRequirement {
+            const inspected = (try inspect(authority, controls, expected)) orelse return error.MissingHandoffOrigin;
+            return inspected.requirement;
+        }
+        fn inspect(authority: Authority, controls: []const shard_state.AppliedDataKV, expected: ?Authority.ReturnBinding) !?ReturnInspection {
+            return inspectAs(authority, controls, if (expected) |value| .{ .target = value } else .inventory);
+        }
+
+        fn inspectAs(authority: Authority, controls: []const shard_state.AppliedDataKV, check: ReturnCheck) !?ReturnInspection {
+            const snapshot = try shard_state.encodeGroupStateSnapshot(a, .{ .start = "a", .end = "z" }, &.{}, controls);
+            defer a.free(snapshot);
+            const view = try shard_state.GroupStateSnapshotStream.init(snapshot);
+            var output = std.Io.Writer.Allocating.init(a);
+            defer output.deinit();
+            var sealed = try authority.start(a, t.io, group, through, &output.writer);
+            defer sealed.stream.deinit(a);
+            try sealed.stream.interface.writeAll(snapshot[view.controls_pos..]);
+            try sealed.stream.finish();
+            var reader: std.Io.Reader = .fixed(output.written());
+            var buf: [96]u8 = undefined;
+            const owner = try authority.name(&buf, group, through);
+            var frames = try codec.Opener.initScoped(a, authority.provider, &reader, payloadIdentity(owner), payload_limit);
+            defer frames.deinit(a);
+            var input: FrameInput = .{ .frames = &frames };
+            const result = try input.inspectReturn(a, group, check, through);
+            try input.finish();
+            return result;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"transfer","keys":[{"id":"transfer","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "keys.json", a);
+    defer a.free(path);
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = t.io, .path = path };
+    const authority: Authority = .{ .scope = @splat(0x41), .provider = ring.provider() };
+    const protocol_key = try shard_state.groupRaftBatchProtocolKeyAlloc(a, group);
+    defer a.free(protocol_key);
+    var version: [2]u8 = undefined;
+    std.mem.writeInt(u16, &version, protocol.raft_portable_native_snapshot_protocol_version, .little);
+    const original: receipts.Record = .{ .index = 2, .value = 3, .outcome = try outcome.encode(null), .request_digest = @splat(23) };
+    const imported_key = receipts.keyFor(42);
+    var imported_bytes: [receipts.max_record_len]u8 = undefined;
+    const imported = original.encode(&imported_bytes);
+    var stream = receipts.Stream.init();
+    try stream.add(4, &imported_key, imported);
+    const binding: Authority.ReturnBinding = .{ .cut = 4, .plan = @splat(7), .receipts = stream.finish() };
+    const floor: receipts.NativeFloor = .{ .namespace = @splat(4), .index = 2, .term = 1 };
+    const manifest: receipts.Manifest = .{
+        .cut = binding.cut,
+        .plan = binding.plan,
+        .count = stream.count,
+        .digest = binding.receipts,
+        .identified = stream.identified,
+        .native_floor = floor,
+    };
+    var manifest_bytes: [receipts.Manifest.max_encoded_len]u8 = undefined;
+    const meta: shard_state.AppliedDataKV = .{ .key = protocol_key, .value = &version };
+    const origin: shard_state.AppliedDataKV = .{ .key = receipts.manifest_key, .value = manifest.encode(&manifest_bytes) };
+    const source: shard_state.AppliedDataKV = .{ .key = &imported_key, .value = imported };
+    var local_bytes: [receipts.max_record_len]u8 = undefined;
+    var local_result = original;
+    local_result.index = 6;
+    const success_key = receipts.raftKeyFor(8);
+    const success: shard_state.AppliedDataKV = .{ .key = &success_key, .value = local_result.encode(&local_bytes) };
+    var rejected_bytes: [receipts.max_record_len]u8 = undefined;
+    local_result.index = 8;
+    local_result.outcome = try outcome.encode(error.IntentConflict);
+    const rejected_key = receipts.raftKeyFor(9);
+    const rejected: shard_state.AppliedDataKV = .{ .key = &rejected_key, .value = local_result.encode(&rejected_bytes) };
+    // A key inventory may cover an ordinary managed checkpoint with no
+    // return controls. A source bundle must prove exactly QuePaxa's marker.
+    try t.expect((try Fixture.inspect(authority, &.{}, null)) == null);
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{}, .source));
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{meta}, .source));
+    std.mem.writeInt(u16, &version, protocol.quepaxa_portable_native_snapshot_protocol_version, .little);
+    try t.expect((try Fixture.inspectAs(authority, &.{meta}, .source)) == null);
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{ meta, meta }, .source));
+    const other_key = try shard_state.groupRaftBatchProtocolKeyAlloc(a, group + 1);
+    defer a.free(other_key);
+    const other: shard_state.AppliedDataKV = .{ .key = other_key, .value = &version };
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{ meta, other }, .source));
+    for ([_]shard_state.AppliedDataKV{ origin, source, success }) |nested| {
+        try t.expectError(error.ConflictingHandoff, Fixture.inspectAs(authority, &.{ meta, nested }, .source));
+    }
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspect(authority, &.{ meta, origin, source }, null));
+    std.mem.writeInt(u16, &version, protocol.batch_protocol_version, .little);
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspectAs(authority, &.{meta}, .source));
+    std.mem.writeInt(u16, &version, protocol.maximum_decodable_batch_protocol_version + 1, .little);
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.inspect(authority, &.{ meta, origin, source }, null));
+    std.mem.writeInt(u16, &version, protocol.raft_portable_native_snapshot_protocol_version, .little);
+    try t.expectError(error.UnsupportedSnapshotFormat, Fixture.read(authority, binding, &.{ meta, other, origin, source }));
+    const requirement = try Fixture.read(authority, binding, &.{ meta, origin, source, success, rejected });
+    try t.expectEqualDeep(receipts.NativeRequirement{ .floor = floor, .last_success_index = 6 }, requirement);
+    try t.expectError(error.IncompleteHandoff, requirement.require(floor.namespace, 5, 2));
+    try requirement.require(floor.namespace, 6, 2);
+    const inventory = (try Fixture.inspect(authority, &.{ meta, origin, source, success, rejected }, null)).?;
+    try t.expectEqualDeep(requirement, inventory.requirement);
+    try t.expectEqual(std.fmt.bytesToHex(binding.plan, .lower), inventory.report.plan_sha256);
+    try t.expectEqual(binding.cut, inventory.report.cut);
+    try t.expectEqual(1, inventory.report.receipt_count);
+    try t.expectEqual(std.fmt.bytesToHex((try receipts.Manifest.decode(origin.value)).digest, .lower), inventory.report.receipt_set_sha256);
+    try t.expect((try Fixture.inspect(authority, &.{meta}, null)) == null);
+    try t.expectError(error.MissingHandoffOrigin, Fixture.read(authority, binding, &.{meta}));
+    try t.expectError(error.ConflictingHandoff, Fixture.inspect(authority, &.{ meta, origin, source }, .{ .cut = binding.cut, .plan = @splat(8), .receipts = binding.receipts }));
+    var crossed = binding;
+    crossed.receipts[0] ^= 1;
+    try t.expectError(error.ConflictingHandoff, Fixture.read(authority, crossed, &.{ meta, origin, source, success, rejected }));
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.inspect(authority, &.{ meta, origin, success }, null));
+    const rejected_only = try Fixture.read(authority, binding, &.{ meta, origin, source, rejected });
+    try t.expectEqual(0, rejected_only.last_success_index);
+    try rejected_only.require(floor.namespace, floor.index, floor.term);
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.read(authority, binding, &.{ meta, origin, success }));
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.read(authority, binding, &.{ meta, origin, source, rejected, success }));
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.read(authority, binding, &.{ meta, origin, source, success, success }));
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.read(authority, binding, &.{ meta, origin, success, source }));
+    imported_bytes[8] ^= 1;
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.read(authority, binding, &.{ meta, origin, source }));
+    imported_bytes[8] ^= 1;
+    local_result.index = through + 1;
+    _ = local_result.encode(&rejected_bytes);
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.read(authority, binding, &.{ meta, origin, source, rejected }));
+    local_result.index = 8;
+    local_result.outcome = @splat(0xff);
+    _ = local_result.encode(&rejected_bytes);
+    try t.expectError(error.InvalidGroupStateSnapshot, Fixture.read(authority, binding, &.{ meta, origin, source, rejected }));
+}
 
 test "data raft apply store verifies transfer keys only after the complete scoped payload" {
     const a = std.testing.allocator;

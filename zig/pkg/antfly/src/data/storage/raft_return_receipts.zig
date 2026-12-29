@@ -17,13 +17,14 @@
 //! Snapshot controls for the immutable receipt set of a returned Raft shard.
 const std = @import("std");
 const request_identity = @import("../../replication/request_identity.zig");
-const Sha256 = std.crypto.hash.sha2.Sha256;
+const imported = @import("../../replication/return_receipts.zig");
 
 pub const manifest_key = "\x00\x00__metadata__:raft_return_manifest_v1";
-pub const receipt_prefix = "\x00\x00__metadata__:raft_return_receipt_v1:";
-const header_len = 8 + 32;
-const outcome_end = header_len + 4;
-pub const max_record_len = outcome_end + @sizeOf(request_identity.Digest);
+pub const receipt_prefix = imported.receipt_prefix;
+pub const max_record_len = imported.max_record_len;
+pub const Key = imported.Key;
+pub const keyFor = imported.keyFor;
+pub const Stream = imported.Stream;
 
 pub const Match = @import("../../storage/data_raft_projection_wire.zig").ReturnReceiptMatch;
 
@@ -34,24 +35,11 @@ pub const Record = struct {
     request_digest: ?request_identity.Digest = null,
 
     pub fn encode(self: Record, raw: *[max_record_len]u8) []const u8 {
-        std.mem.writeInt(u64, raw[0..8], self.index, .little);
-        std.mem.writeInt(u256, raw[8..header_len], self.value, .big);
-        raw[header_len..outcome_end].* = self.outcome;
-        if (self.request_digest) |fingerprint| {
-            raw[outcome_end..].* = fingerprint;
-            return raw;
-        }
-        return raw[0..outcome_end];
+        return imported.encodeRecord(raw, self.index, self.value, self.outcome, self.request_digest);
     }
 
     pub fn decode(raw: []const u8) !Record {
-        if (raw.len != outcome_end and raw.len != max_record_len) return error.InvalidGroupStateSnapshot;
-        return .{
-            .index = std.mem.readInt(u64, raw[0..8], .little),
-            .value = std.mem.readInt(u256, raw[8..header_len], .big),
-            .outcome = raw[header_len..outcome_end].*,
-            .request_digest = if (raw.len == max_record_len) raw[outcome_end..][0..@sizeOf(request_identity.Digest)].* else null,
-        };
+        return imported.decodeRecord(Record, raw);
     }
 
     pub fn matches(self: Record, match: Match) bool {
@@ -61,14 +49,6 @@ pub const Record = struct {
         };
     }
 };
-pub const Key = [receipt_prefix.len + 16]u8;
-
-pub fn keyFor(request: u128) Key {
-    var key: Key = undefined;
-    key[0..receipt_prefix.len].* = receipt_prefix.*;
-    std.mem.writeInt(u128, key[receipt_prefix.len..], request, .big);
-    return key;
-}
 
 // Fresh Raft results extend the returned history without changing the signed
 // QuePaxa manifest or its immutable receipt digest.
@@ -166,46 +146,5 @@ pub const Manifest = struct {
                 std.mem.allEqual(u8, &value.namespace, 0)) return error.InvalidGroupStateSnapshot;
         }
         return .{ .plan = raw[0..32].*, .cut = cut, .count = count, .digest = raw[48..80].*, .identified = identified, .native_floor = floor };
-    }
-};
-
-pub const Stream = struct {
-    hash: Sha256,
-    last: ?u128 = null,
-    count: u64 = 0,
-    identified: bool = false,
-
-    pub fn init() Stream {
-        var hash = Sha256.init(.{});
-        hash.update("Antfly Raft return receipt snapshot v1");
-        return .{ .hash = hash };
-    }
-
-    pub fn add(self: *Stream, cut: u64, key: []const u8, record: []const u8) !void {
-        if (key.len != @sizeOf(Key) or !std.mem.startsWith(u8, key, receipt_prefix))
-            return error.InvalidGroupStateSnapshot;
-        const id = std.mem.readInt(u128, key[receipt_prefix.len..][0..16], .big);
-        if (self.last) |last| if (id <= last) return error.InvalidGroupStateSnapshot;
-        const decoded = try Record.decode(record);
-        if (decoded.index == 0 or decoded.index >= cut) return error.InvalidGroupStateSnapshot;
-        self.identified = self.identified or decoded.request_digest != null;
-        var length: [8]u8 = undefined;
-        std.mem.writeInt(u64, &length, @intCast(record.len), .little);
-        self.hash.update(key[receipt_prefix.len..]);
-        self.hash.update(&length);
-        self.hash.update(record);
-        self.last = id;
-        self.count += 1;
-    }
-
-    pub fn finish(self: Stream) [32]u8 {
-        var copy = self.hash;
-        return copy.finalResult();
-    }
-
-    pub fn validate(self: Stream, manifest: Manifest) !void {
-        if (self.count != manifest.count or self.identified != manifest.identified or
-            !std.mem.eql(u8, &self.finish(), &manifest.digest))
-            return error.InvalidGroupStateSnapshot;
     }
 };

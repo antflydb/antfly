@@ -185,6 +185,40 @@ The fleet check required a recovery receipt for each generation. This
 run used process restarts on the same filesystem. It covered neither a
 volume remount nor cloud recovery permissions.
 
+### Native return with protected Raft checkpoints
+
+On December 29 UTC the [live return drill](../../zig/bench/consensus/native_raft_return_live.py)
+passed on macOS arm64 with a stripped Debug CLI, SHA-256 prefix
+`416ab607adac`. The three QuePaxa sources and the three Raft targets
+used separate local keys. The source image at index 6 included six
+replay receipts. The return plan closed the source at index 7.
+The metadata quorum rejected invalid and mismatched readiness signatures
+before publishing the target roster.
+
+The first lagging voter installed the leader's checkpoint at index
+55. The second installed index 91. On each recipient all three group
+stores changed generation. The checkpoint retained the source receipt
+commitment and the application witness under the recipient's local WAL
+key. Replaying the original request and a post-return increment left
+the count unchanged. Direct local reads on all three targets after cold
+recovery returned the original row, the advanced-cut row and the final
+write made during the second absence.
+
+The [fleet check](../../zig/bench/consensus/native_raft_return_fleet.py)
+reconciled 18 live stores and 18 retained directories. All nine donor
+key references still blocked retirement. The two plaintext control
+runs used the same CLI. Their catalog observer accepted a complete
+prior view while catching up and rejected mixed or partial placement
+in the fixture tests. The final protected run gated each installation on
+the owner’s local completion counter. It needed no checkpoint write
+retries. An earlier run had failed on a write during voter churn. The
+fixture now reuses the same idempotency key when the response is lost
+or the service reports HTTP 503 or 504. All other HTTP errors fail the
+write.
+
+These runs used one host and fixed target membership. The result does
+not qualify changing the returned roster or losing a volume.
+
 ### Linux arm64 ownership and object storage
 
 The local Linux container checked the frozen package source manifest

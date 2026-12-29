@@ -166,6 +166,22 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         defer init.gpa.free(report);
         return printVerification(init.io, report);
     }
+    if (std.mem.eql(u8, kind, "verify-native-return-bundle")) {
+        const inventory = @import("../data/native_return_inventory.zig");
+        const input: inventory.Input = .{
+            .directory = iterator.next() orelse return error.InvalidArguments,
+            .keyring = iterator.next() orelse return error.InvalidArguments,
+            .group = try readPositiveId(iterator),
+            .index = try readPositiveId(iterator),
+            .source_epoch = try readPositiveId(iterator),
+            .scope = try readHexIdentity(16, iterator),
+            .image_sha256 = try readHexIdentity(32, iterator),
+        };
+        if (iterator.next() != null) return error.InvalidArguments;
+        const report = try inventory.verify(init.gpa, init.io, input);
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
     if (std.mem.eql(u8, kind, "verify-quepaxa-compaction")) {
         const path = iterator.next() orelse return error.InvalidArguments;
         const incarnation = try readHexIdentity(32, iterator);
@@ -1051,6 +1067,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage managed-checkpoint <action> [options] (see managed-checkpoint --help)\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-snapshot <snapshot> <owner> <keyring> <index> <term> [--transfer-keyring PATH --transfer-scope HEX] [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-raft-snapshot <snapshot> <owner> <current-keyring> <new-keyring> <index> <term> [--transfer-keyring PATH --transfer-scope HEX] [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-native-return-bundle <bundle-dir> <transfer-keyring> <group> <index> <source-epoch> <transfer-scope-hex> <image-sha256-hex>\n", .{});
     std.debug.print("Usage: antfly storage verify-quepaxa-compaction <voter-directory> <catalog-incarnation-hex> <application> <group> <epoch> [--max-input-bytes <bytes>]\n", .{});
     std.debug.print("Usage: antfly storage verify-quepaxa-history <archive-directory> <wal-keyring> <manifest-sha256> < ready-cut.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-selection <record> <keyring> <group> <enrollment-hex> <cohort-hex> <file-id-hex> [--max-input-bytes N]\n", .{});

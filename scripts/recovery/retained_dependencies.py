@@ -33,6 +33,7 @@ from .key_dependency import (
     BACKUP_FORMATS,
     MANAGED_PRIMARY_FORMAT,
     NATIVE_PRIMARY_AFE_FORMAT,
+    NATIVE_RETURN_BUNDLE_FORMAT,
     PARTIAL_CIPHER_FORMATS,
     PHYSICAL_FORMAT,
     RAFT_COHORT_COMPONENTS,
@@ -50,6 +51,7 @@ from .key_dependency import (
     managed_descriptors,
     managed_suites,
     native_archive_descriptors,
+    native_return_dependencies,
     physical_descriptors,
     quepaxa_transfer,
     raft_transfer_ciphers,
@@ -64,6 +66,7 @@ from .key_dependency import (
     valid_cipher_count,
 )
 from .native import check_backup_id
+from .native_return import RETURN_FIELDS, validate_members as validate_return_members
 from .retained_inventory import (
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
@@ -257,6 +260,31 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                 managed_generation=generation,
             )
         )
+
+    if fmt == NATIVE_RETURN_BUNDLE_FORMAT:
+        if copy.keys() - {
+            "format",
+            *RETURN_FIELDS,
+            "transfer",
+            "files",
+            "expected_sha256",
+            "ref",
+            "status",
+            "recovery_profile",
+            "matched_archive_ciphers",
+        }:
+            raise ValueError("unexpected native return evidence")
+        validate_return_members(copy["files"], copy["expected_sha256"])
+        descriptors, transfer_suites = native_return_dependencies(copy)
+        for name, descriptor in descriptors.items():
+            add(
+                name,
+                descriptor.key_reference,
+                copy["transfer_scope"],
+                transfer_suites[name],
+                descriptor=descriptor,
+            )
+        return RetainedDependencies(tuple(components), complete)
 
     def suite(value, allowed=ARCHIVE_CIPHERS):
         if value in allowed and value in ARCHIVE_CIPHERS:

@@ -261,10 +261,7 @@ fn writeCheckpoint(alloc: std.mem.Allocator, io: std.Io, primary: *const core.Pi
         defer file.close(io);
         const stat = try file.stat(io);
         if (stat.kind != .file or stat.size > max_file_bytes) return error.InvalidSnapshot;
-        var frame: [16]u8 = undefined;
-        std.mem.writeInt(u64, frame[0..8], entry.id, .little);
-        std.mem.writeInt(u64, frame[8..16], stat.size, .little);
-        try emit(writer, overall, &frame);
+        try emitFrame(writer, overall, entry.id, stat.size);
         if (portable) |cut| {
             var stream = std.Io.Writer.Hashed(Sha).initHasher(writer, overall.*, &.{});
             var run = std.Io.Writer.Hashed(Sha).initHasher(&stream.writer, Sha.init(.{}), &.{});
@@ -302,12 +299,16 @@ fn emit(writer: *std.Io.Writer, hash: *Sha, bytes: []const u8) !void {
     hash.update(bytes);
 }
 
-fn emitBytes(writer: *std.Io.Writer, hash: *Sha, id: u64, bytes: []const u8) !void {
-    if (bytes.len > max_file_bytes) return error.SnapshotTooLarge;
+fn emitFrame(writer: *std.Io.Writer, hash: *Sha, id: u64, size: u64) !void {
+    if (size > max_file_bytes) return error.SnapshotTooLarge;
     var frame: [16]u8 = undefined;
     std.mem.writeInt(u64, frame[0..8], id, .little);
-    std.mem.writeInt(u64, frame[8..16], bytes.len, .little);
+    std.mem.writeInt(u64, frame[8..16], size, .little);
     try emit(writer, hash, &frame);
+}
+
+fn emitBytes(writer: *std.Io.Writer, hash: *Sha, id: u64, bytes: []const u8) !void {
+    try emitFrame(writer, hash, id, bytes.len);
     try emit(writer, hash, bytes);
     var digest: [32]u8 = undefined;
     Sha.hash(bytes, &digest, .{});
@@ -429,9 +430,11 @@ pub const Extraction = union(enum) {
     }
 };
 
+const ManagedCheckpoint = struct { source: lsm.DirectoryKey, destination: lsm.DirectoryKey };
+
 const CheckpointProtection = union(enum) {
     direct,
-    managed: struct { source: lsm.DirectoryKey, destination: lsm.DirectoryKey },
+    managed: ManagedCheckpoint,
     enrollment: lsm.DirectoryKey,
 };
 
@@ -443,6 +446,21 @@ fn Cursor(comptime Input: type) type {
         remaining: u64, // excludes the final stream digest
         overall: Sha = Sha.init(.{}),
         cancellation: Cancellation,
+
+        fn init(input: Input, prefix: *[max_identity_prefix]u8, managed: bool, cancellation: Cancellation) !@This() {
+            try cancellation.check();
+            const expected = input.expected;
+            const total = input.size;
+            if (total < header_size + 32) return error.InvalidSnapshot;
+            var cursor: @This() = .{ .input = input, .remaining = total - 32, .cancellation = cancellation };
+            try cursor.read(prefix[0..header_size]);
+            const prefix_size = try identityPrefixSize(prefix[0..header_size], total);
+            try cursor.read(prefix[header_size..prefix_size]);
+            const actual = try identityPrefix(prefix[0..prefix_size], total);
+            if (!std.meta.eql(actual, expected)) return error.InvalidSnapshot;
+            if (std.mem.startsWith(u8, prefix[0..prefix_size], managed_magic) != managed) return error.UnsupportedSnapshotFormat;
+            return cursor;
+        }
 
         fn chunk(self: *@This(), buffer: []u8) ![]const u8 {
             try self.cancellation.check();
@@ -489,19 +507,10 @@ pub fn extractStream(alloc: std.mem.Allocator, io: std.Io, input: anytype, root:
         else
             managed.keys,
     };
-    try cancellation.check();
-    const total = input.size;
-    const expected = input.expected;
-    if (total < header_size + 32) return error.InvalidSnapshot;
-    var cursor: Cursor(@TypeOf(input)) = .{ .input = input, .remaining = total - 32, .cancellation = cancellation };
     var prefix: [max_identity_prefix]u8 = undefined;
     defer std.crypto.secureZero(u8, &prefix);
-    try cursor.read(prefix[0..header_size]);
-    const prefix_size = try identityPrefixSize(prefix[0..header_size], total);
-    try cursor.read(prefix[header_size..prefix_size]);
-    const actual = try identityPrefix(prefix[0..prefix_size], total);
-    if (!std.meta.eql(actual, expected)) return error.InvalidSnapshot;
-    if (std.mem.startsWith(u8, prefix[0..prefix_size], managed_magic) != (mode == .managed)) return error.UnsupportedSnapshotFormat;
+    const actual = input.expected;
+    var cursor = try Cursor(@TypeOf(input)).init(input, &prefix, mode == .managed, cancellation);
     if (keys) |provided| if ((actual.frozen_base != null) != (provided.frozen != null)) return error.InvalidSnapshot;
     if (mode == .managed and (actual.frozen_base != null) != (mode.managed.destination.frozen != null)) return error.InvalidSnapshot;
     const count = std.mem.readInt(u64, prefix[64..72], .little);
@@ -522,6 +531,171 @@ pub fn extractStream(alloc: std.mem.Allocator, io: std.Io, input: anytype, root:
 
 const StreamingEnrollment = @import("antfly_local_sources").storage_db_native_backup.StreamingEnrollment;
 const Control = StreamingEnrollment.EncryptedControl;
+
+/// Retarget an already authenticated managed transfer to the immediately
+/// following seal. Keep the native cut and frozen identity unchanged. As with
+/// capture, the caller must discard all unpublished output on any error.
+pub fn writeRetargetedManaged(alloc: std.mem.Allocator, raw: []const u8, expected: Identity, through_index: u64, source: ManagedCutKeys, destination: ManagedCutKeys, out: *std.Io.Writer) ![32]u8 {
+    var prepared = try prepareRetargetedManaged(alloc, raw, expected, through_index, source, destination);
+    defer prepared.deinit();
+    return prepared.write(out);
+}
+
+/// Prepare each recipient envelope once, before its exact size is needed
+/// by the projection header. The immutable donor slice must outlive the plan.
+pub fn prepareRetargetedManaged(alloc: std.mem.Allocator, raw: []const u8, expected: Identity, through_index: u64, source: ManagedCutKeys, destination: ManagedCutKeys) !ManagedRetarget {
+    if (through_index == 0 or through_index - 1 != expected.through_index) return error.InvalidSnapshot;
+    var input = SliceInput.init(raw, expected);
+    var prefix: [max_identity_prefix]u8 = undefined;
+    defer std.crypto.secureZero(u8, &prefix);
+    var cursor = try Cursor(*SliceInput).init(&input, &prefix, true, .none);
+    for ([_]ManagedCutKeys{ source, destination }) |keys| {
+        // Only primary and optional frozen scopes belong to a transfer.
+        if (keys.change_journal != null or keys.primary.owner.len == 0 or
+            (keys.frozen != null) != (expected.frozen_base != null)) return error.InvalidSnapshot;
+        if (keys.frozen) |history| {
+            if (history.owner.len == 0 or std.mem.eql(u8, history.owner, keys.primary.owner)) return error.InvalidSnapshot;
+        }
+    }
+    if (source.frozen) |history| {
+        if (std.mem.eql(u8, history.owner, destination.primary.owner) or
+            std.mem.eql(u8, source.primary.owner, destination.frozen.?.owner)) return error.InvalidSnapshot;
+    }
+
+    const count = std.mem.readInt(u64, prefix[64..72], .little);
+    var primary = try RetargetCheckpoint.prepare(alloc, &cursor, count, .{ .source = source.primary, .destination = destination.primary }, &prefix);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&primary));
+    errdefer primary.target.deinit();
+    var archive: ?RetargetCheckpoint = null;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&archive));
+    errdefer if (archive) |*part| part.target.deinit();
+    var size = try primary.adjustSize(raw.len);
+    if (source.frozen) |history| {
+        // The authenticated manifest fixes every physical run length.
+        // Jump directly to the second control pair without reading pages.
+        var tail = SliceInput.init(input.bytes[@intCast(primary.run_bytes)..], expected);
+        var preview: Cursor(*SliceInput) = .{ .input = &tail, .remaining = cursor.remaining - primary.run_bytes, .cancellation = .none };
+        var archive_count: [8]u8 = undefined;
+        try preview.read(&archive_count);
+        archive = try RetargetCheckpoint.prepare(alloc, &preview, std.mem.readInt(u64, &archive_count, .little), .{
+            .source = history,
+            .destination = destination.frozen.?,
+        }, &prefix);
+        if (preview.remaining != archive.?.run_bytes) return error.InvalidSnapshot;
+        size = try archive.?.adjustSize(size);
+    } else if (cursor.remaining != primary.run_bytes) return error.InvalidSnapshot;
+    return .{
+        .size = size,
+        .input = SliceInput.init(raw, expected),
+        .through_index = through_index,
+        .primary = primary,
+        .archive = archive,
+    };
+}
+
+pub const ManagedRetarget = struct {
+    size: u64,
+    input: SliceInput,
+    through_index: u64,
+    primary: ?RetargetCheckpoint,
+    archive: ?RetargetCheckpoint,
+
+    fn release(self: *ManagedRetarget) void {
+        if (self.primary) |*part| part.target.deinit();
+        if (self.archive) |*part| part.target.deinit();
+        self.primary = null;
+        self.archive = null;
+    }
+
+    pub fn deinit(self: *ManagedRetarget) void {
+        self.release();
+        self.* = undefined;
+    }
+
+    /// A plan is single-use even on failure. Only a successful return
+    /// authenticates the donor footer and completes the recipient stream.
+    pub fn write(self: *ManagedRetarget, out: *std.Io.Writer) ![32]u8 {
+        if (self.primary == null) return error.InvalidSnapshot;
+        defer self.release();
+        var prefix: [max_identity_prefix]u8 = undefined;
+        defer std.crypto.secureZero(u8, &prefix);
+        var cursor = try Cursor(*SliceInput).init(&self.input, &prefix, true, .none);
+        var overall = Sha.init(.{});
+        const count = std.mem.readInt(u64, prefix[64..72], .little);
+        std.mem.writeInt(u64, prefix[wire.through_index_offset..][0..8], self.through_index, .little);
+        try emit(out, &overall, prefix[0..@intCast(self.input.size - self.input.bytes.len)]);
+        try retargetCheckpoint(&cursor, count, &self.primary.?, out, &overall);
+        // Release the page writer and recipient controls before processing
+        // the frozen member, keeping a single reusable page buffer live.
+        self.primary.?.target.deinit();
+        self.primary = null;
+        if (self.archive) |*history| {
+            var archive_count: [8]u8 = undefined;
+            try cursor.read(&archive_count);
+            try emit(out, &overall, &archive_count);
+            try retargetCheckpoint(&cursor, std.mem.readInt(u64, &archive_count, .little), history, out, &overall);
+        }
+        _ = try cursor.finish();
+        const digest = overall.finalResult();
+        try out.writeAll(&digest);
+        return digest;
+    }
+};
+
+const RetargetCheckpoint = struct {
+    target: StreamingEnrollment,
+    source_controls: usize,
+    run_bytes: u64,
+
+    fn prepare(alloc: std.mem.Allocator, cursor: *Cursor(*SliceInput), count: u64, keys: ManagedCheckpoint, buffer: []u8) !RetargetCheckpoint {
+        try validateCheckpointCount(cursor, count, 2);
+        const before = cursor.remaining;
+        var target = try readManagedControls(alloc, cursor, count, keys, buffer);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&target));
+        errdefer target.deinit();
+        if (target.manifest.len == 0 or target.manifest.len > checkpoint_format.max_manifest_bytes or
+            target.envelope.len == 0 or target.envelope.len > checkpoint_format.max_managed_key_bytes) return error.InvalidSnapshot;
+        var run_bytes: u64 = 0;
+        for (target.runs) |run| {
+            if (run.size > max_file_bytes) return error.InvalidSnapshot;
+            run_bytes = try std.math.add(u64, run_bytes, 48 + run.size);
+        }
+        if (run_bytes > cursor.remaining) return error.InvalidSnapshot;
+        return .{ .target = target, .source_controls = @intCast(before - cursor.remaining), .run_bytes = run_bytes };
+    }
+
+    fn adjustSize(self: *const RetargetCheckpoint, size: u64) !u64 {
+        if (size < self.source_controls) return error.InvalidSnapshot;
+        return std.math.add(u64, size - self.source_controls, 2 * 48 + self.target.manifest.len + self.target.envelope.len);
+    }
+};
+
+fn retargetCheckpoint(cursor: *Cursor(*SliceInput), count: u64, prepared: *RetargetCheckpoint, out: *std.Io.Writer, overall: *Sha) !void {
+    const target = &prepared.target;
+    if (count != target.runs.len + 2 or prepared.source_controls > cursor.remaining) return error.InvalidSnapshot;
+    // The two frame digests, envelope and manifest were verified during
+    // preparation. Include their exact donor bytes in the stream digest.
+    cursor.overall.update(try cursor.input.borrow(prepared.source_controls));
+    cursor.remaining -= prepared.source_controls;
+    try emitBytes(out, overall, 0, target.manifest);
+    try emitBytes(out, overall, 0, target.envelope);
+    var previous: u64 = 0;
+    for (2..@intCast(count)) |_| {
+        const frame = try readFrame(cursor, false, previous);
+        previous = frame.id;
+        var member: Member(@TypeOf(cursor)) = .{ .cursor = cursor, .remaining = frame.size };
+        // A fresh transfer key requires fresh pages. Managed page suites
+        // have identical physical framing, so no sizing pass is needed.
+        try emitFrame(out, overall, frame.id, frame.size);
+        var stream = std.Io.Writer.Hashed(Sha).initHasher(out, overall.*, &.{});
+        var run = std.Io.Writer.Hashed(Sha).initHasher(&stream.writer, Sha.init(.{}), &.{});
+        try target.writeRun(target.alloc, frame.id, frame.size, &member, &run.writer, cursor.cancellation);
+        try member.finish();
+        overall.* = stream.hasher;
+        try emit(out, overall, &run.hasher.finalResult());
+    }
+    try target.finish();
+}
 
 /// Slices lend their controls. The streaming receiver owns its buffers
 /// until the checkpoint codec authenticates and releases them.
@@ -602,12 +776,55 @@ fn writeEnrolledControls(alloc: std.mem.Allocator, io: std.Io, root: []const u8,
     }
 }
 
+fn validateCheckpointCount(cursor: anytype, count: u64, controls: usize) !void {
+    if (count < controls or count > max_files or count > cursor.remaining / (16 + 32)) return error.InvalidSnapshot;
+}
+
+const Frame = struct { id: u64, size: u64 };
+
+fn readFrame(cursor: anytype, control: bool, previous: u64) !Frame {
+    var frame: [16]u8 = undefined;
+    try cursor.read(&frame);
+    const id = std.mem.readInt(u64, frame[0..8], .little);
+    const size = std.mem.readInt(u64, frame[8..16], .little);
+    if ((control and id != 0) or (!control and id <= previous) or
+        size > max_file_bytes or cursor.remaining < size + 32) return error.InvalidSnapshot;
+    return .{ .id = id, .size = size };
+}
+
+fn readManagedControl(alloc: std.mem.Allocator, cursor: anytype, kind: enum { manifest, envelope }, buffer: []u8) !Control {
+    const frame = try readFrame(cursor, true, 0);
+    const limit: usize = if (kind == .manifest) checkpoint_format.max_manifest_bytes else checkpoint_format.max_managed_key_bytes;
+    if (frame.size == 0 or frame.size > limit) return error.InvalidSnapshot;
+    var member: Member(@TypeOf(cursor)) = .{ .cursor = cursor, .remaining = frame.size };
+    var control = try reserveControl(alloc, cursor.input, @intCast(frame.size));
+    errdefer control.deinit(alloc);
+    var offset: usize = 0;
+    while (offset < frame.size) {
+        const length = @min(frame.size - offset, buffer.len);
+        const dest = if (control.owned) |bytes| bytes[offset..][0..length] else buffer[0..length];
+        const bytes = try member.chunk(dest);
+        if (kind == .manifest and offset == 0 and !checkpoint_format.isManagedVersion(checkpoint_format.version(bytes))) return error.InvalidSnapshot;
+        offset += bytes.len;
+    }
+    try member.finish();
+    return control;
+}
+
+/// Authenticate both controls and the run inventory before producing any
+/// recipient files or frames. Borrowed slices never copy the donor controls.
+fn readManagedControls(alloc: std.mem.Allocator, cursor: anytype, count: u64, keys: ManagedCheckpoint, buffer: []u8) !StreamingEnrollment {
+    var manifest = try readManagedControl(alloc, cursor, .manifest, buffer);
+    defer manifest.deinit(alloc);
+    var envelope = try readManagedControl(alloc, cursor, .envelope, buffer);
+    defer envelope.deinit(alloc);
+    return StreamingEnrollment.initManagedControl(alloc, keys.source, envelope.bytes, &manifest, keys.destination, count - 2);
+}
+
 fn extractCheckpoint(alloc: std.mem.Allocator, io: std.Io, cursor: anytype, count: u64, root: []const u8, protection: CheckpointProtection) !void {
     const controls: usize = if (protection == .managed) 2 else 1;
-    if (count < controls or count > max_files or count > cursor.remaining / (16 + 32)) return error.InvalidSnapshot;
+    try validateCheckpointCount(cursor, count, controls);
     var previous: u64 = 0;
-    var manifest: Control = .{};
-    defer manifest.deinit(alloc);
     var enrollment: ?StreamingEnrollment = null;
     defer if (enrollment) |*target| target.deinit();
     const runs = try std.fmt.allocPrint(alloc, "{s}/runs", .{root});
@@ -615,42 +832,17 @@ fn extractCheckpoint(alloc: std.mem.Allocator, io: std.Io, cursor: anytype, coun
     try fs.createDirPathPortable(io, runs);
     var buffer: [chunk_size]u8 = undefined;
     defer std.crypto.secureZero(u8, &buffer);
-    for (0..@intCast(count)) |index| {
-        var frame: [16]u8 = undefined;
-        try cursor.read(&frame);
-        const id = std.mem.readInt(u64, frame[0..8], .little);
-        const size = std.mem.readInt(u64, frame[8..16], .little);
-        if ((index < controls and id != 0) or (index >= controls and id <= previous) or
-            size > max_file_bytes or cursor.remaining < size + 32) return error.InvalidSnapshot;
+    if (protection == .managed) enrollment = try readManagedControls(alloc, cursor, count, protection.managed, &buffer);
+    const start: usize = if (protection == .managed) controls else 0;
+    for (start..@intCast(count)) |index| {
+        const frame = try readFrame(cursor, index < controls, previous);
+        const id = frame.id;
+        const size = frame.size;
         previous = id;
         var member: Member(@TypeOf(cursor)) = .{ .cursor = cursor, .remaining = size };
-        if (protection != .direct and index == 0 and (size == 0 or size > checkpoint_format.max_manifest_bytes)) return error.InvalidSnapshot;
         if (protection == .enrollment and index == 0) {
+            if (size == 0 or size > checkpoint_format.max_manifest_bytes) return error.InvalidSnapshot;
             enrollment = try enrollManifest(alloc, &member, protection.enrollment, count - 1);
-            continue;
-        }
-        // Keep both donor controls in memory until their authentication
-        // succeeds. Never create a recipient file from raw managed input.
-        if (protection == .managed and index < controls) {
-            if (index == 1 and (size == 0 or size > checkpoint_format.max_managed_key_bytes)) return error.InvalidSnapshot;
-            var control = try reserveControl(alloc, cursor.input, @intCast(size));
-            defer control.deinit(alloc);
-            var offset: usize = 0;
-            while (offset < size) {
-                const length = @min(size - offset, buffer.len);
-                const dest = if (control.owned) |bytes| bytes[offset..][0..length] else buffer[0..length];
-                const bytes = try member.chunk(dest);
-                if (index == 0 and offset == 0 and !checkpoint_format.isManagedVersion(checkpoint_format.version(bytes))) return error.InvalidSnapshot;
-                offset += bytes.len;
-            }
-            try member.finish();
-            if (index == 0) {
-                manifest = control;
-                control = .{};
-            } else {
-                const keys = protection.managed;
-                enrollment = try StreamingEnrollment.initManagedControl(alloc, keys.source, control.bytes, &manifest, keys.destination, count - controls);
-            }
             continue;
         }
         const path = if (index == 0)
@@ -852,11 +1044,64 @@ test "relational index system native Raft snapshot transfers authenticated manag
 
     var other = source_key;
     other.owner = "other-group";
+    // A transfer at the return seal must use the new transfer scope, keep
+    // the donor native position and discard the first transfer's receipt.
+    var transferred: std.Io.Writer.Allocating = .init(a);
+    defer transferred.deinit();
+    var seal = receipt.identity;
+    seal.through_index += 1;
+    const returned = blk: {
+        var prepared = try prepareRetargetedManaged(a, raw, receipt.identity, seal.through_index, keys, receive);
+        defer prepared.deinit();
+        try std.testing.expect(prepared.primary.?.target.envelope.len > capture.primary.lsm.directory_key_envelope.?.len);
+        // All unwrap, wrap and reopen work must finish before the size is
+        // published. Page transfer must not need a working provider.
+        ring.path = try std.fs.path.join(scratch, &.{ base, "missing-keyring" });
+        defer ring.path = key_path;
+        const footer = try prepared.write(&transferred.writer);
+        try std.testing.expectEqual(prepared.size, transferred.written().len);
+        try std.testing.expectError(error.InvalidSnapshot, prepared.write(&transferred.writer));
+        break :blk footer;
+    };
+    const sealed = transferred.written();
+    try std.testing.expectEqualDeep(seal, try identity(sealed));
+    try std.testing.expectEqualSlices(u8, &returned, sealed[sealed.len - 32 ..]);
+    try std.testing.expect(!std.mem.eql(u8, &returned, &receipt.footer_digest));
+    try std.testing.expect(std.mem.indexOf(u8, sealed, "private-active-value") == null);
+    const sealed_root = try std.fs.path.join(scratch, &.{ base, "received-after-seal" });
+    const follower = ManagedCutKeys{ .primary = other };
+    const wrong_scope = try std.fs.path.join(scratch, &.{ base, "wrong-seal-scope" });
+    try std.testing.expectError(error.CorruptInput, extractManaged(a, io, sealed, wrong_scope, seal, required, keys, follower, .none));
+    try extractManaged(a, io, sealed, sealed_root, seal, required, receive, follower, .none);
+    _ = try expectManagedSnapshotRow(try std.fs.path.join(scratch, &.{ sealed_root, core.primary_lsm_checkpoint_directory_name }), other, "active-row", "private-active-value");
+
+    var rejected = std.Io.Writer.Discarding.init(&.{});
+    var wrong_identity = receipt.identity;
+    wrong_identity.namespace[0] ^= 1;
+    try std.testing.expectError(error.InvalidSnapshot, writeRetargetedManaged(a, raw, wrong_identity, 11, keys, receive, &rejected.writer));
+    for ([_]u64{ 0, 10, 12 }) |index|
+        try std.testing.expectError(error.InvalidSnapshot, writeRetargetedManaged(a, raw, receipt.identity, index, keys, receive, &rejected.writer));
+    try std.testing.expectError(error.InvalidSnapshot, writeRetargetedManaged(a, raw, receipt.identity, 11, keys, .{ .primary = receive_key, .frozen = other }, &rejected.writer));
+    try std.testing.expectError(error.InvalidSnapshot, writeRetargetedManaged(a, raw, receipt.identity, 11, .{ .primary = source_key, .change_journal = other }, receive, &rejected.writer));
+    try std.testing.expectError(error.CorruptInput, writeRetargetedManaged(a, raw, receipt.identity, 11, follower, receive, &rejected.writer));
+    try std.testing.expectError(error.InvalidSnapshot, writeRetargetedManaged(a, raw[0 .. raw.len - 1], receipt.identity, 11, keys, receive, &rejected.writer));
+    try std.testing.expectEqual(0, rejected.fullCount());
+    {
+        var prepared = try prepareRetargetedManaged(a, raw, receipt.identity, 11, keys, receive);
+        defer prepared.deinit();
+        const short = try scratch.alloc(u8, @intCast(prepared.size - 1));
+        var writer = std.Io.Writer.fixed(short);
+        try std.testing.expectError(error.WriteFailed, prepared.write(&writer));
+        try std.testing.expectError(error.InvalidSnapshot, prepared.write(&rejected.writer));
+    }
     const wrong_owner = try std.fs.path.join(scratch, &.{ base, "wrong-owner" });
     try std.testing.expectError(error.CorruptInput, extractManaged(a, io, raw, wrong_owner, receipt.identity, required, .{ .primary = other }, receive, .none));
     // Even a writer able to recompute both public stream hashes cannot forge
     // a KMS-bound envelope. The first encrypted run has not been extracted.
     const damaged = try scratch.dupe(u8, raw);
+    @memcpy(damaged[0..8], "NRSP1\x00\x00\x00");
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, writeRetargetedManaged(a, damaged, receipt.identity, 11, keys, receive, &rejected.writer));
+    @memcpy(damaged, raw);
     const envelope_frame = header_size + 48 + capture.primary.lsm.manifest_bytes.len;
     const data = envelope_frame + 16;
     const digest = data + capture.primary.lsm.directory_key_envelope.?.len;
@@ -889,12 +1134,35 @@ test "relational index system native Raft snapshot transfers authenticated manag
     const run_header = digest + 32;
     const run_start = run_header + 16;
     const run_end = run_start + std.mem.readInt(u64, damaged[run_header + 8 ..][0..8], .little);
+    // The physical length in the borrowed frame must still agree with the
+    // authenticated manifest. Never complete a stream with a shorter run.
+    std.mem.writeInt(u64, damaged[run_header + 8 ..][0..8], run_end - run_start - 1, .little);
+    Sha.hash(damaged[0 .. damaged.len - 32], damaged[damaged.len - 32 ..][0..32], .{});
+    {
+        var partial = std.Io.Writer.Discarding.init(&.{});
+        var prepared = try prepareRetargetedManaged(a, damaged, receipt.identity, 11, keys, receive);
+        defer prepared.deinit();
+        try std.testing.expectError(error.InvalidTableFile, prepared.write(&partial.writer));
+        try std.testing.expect(partial.fullCount() < prepared.size);
+    }
+    @memcpy(damaged, raw);
     const canary = "invalid-donor-page";
     @memcpy(damaged[run_start..][0..canary.len], canary);
     Sha.hash(damaged[run_start..run_end], damaged[run_end..][0..32], .{});
     Sha.hash(damaged[0 .. damaged.len - 32], damaged[damaged.len - 32 ..][0..32], .{});
     const invalid_run = try std.fs.path.join(scratch, &.{ base, "bad-source-page" });
     try std.testing.expectError(error.AuthenticationFailed, extractManaged(a, io, damaged, invalid_run, receipt.identity, required, keys, receive, .none));
+    try std.testing.expectError(error.AuthenticationFailed, writeRetargetedManaged(a, damaged, receipt.identity, 11, keys, receive, &rejected.writer));
+    @memcpy(damaged, raw);
+    damaged[run_end] ^= 1;
+    Sha.hash(damaged[0 .. damaged.len - 32], damaged[damaged.len - 32 ..][0..32], .{});
+    try std.testing.expectError(error.InvalidSnapshot, writeRetargetedManaged(a, damaged, receipt.identity, 11, keys, receive, &rejected.writer));
+    @memcpy(damaged, raw);
+    damaged[damaged.len - 1] ^= 1;
+    try std.testing.expectError(error.InvalidSnapshot, writeRetargetedManaged(a, damaged, receipt.identity, 11, keys, receive, &rejected.writer));
+    @memcpy(damaged, raw);
+    std.mem.writeInt(u64, damaged[run_header..][0..8], 0, .little);
+    try std.testing.expectError(error.InvalidSnapshot, writeRetargetedManaged(a, damaged, receipt.identity, 11, keys, receive, &rejected.writer));
     const invalid_root = try std.fs.path.join(scratch, &.{ invalid_run, core.primary_lsm_checkpoint_directory_name });
     const empty = try std.fmt.allocPrint(scratch, "{s}/runs/{d}.tbl", .{ invalid_root, capture.primary.lsm.run_ids[0] });
     try std.testing.expectEqual(0, (try std.Io.Dir.cwd().statFile(io, empty, .{})).size);
@@ -1284,7 +1552,11 @@ test "relational index system native Raft snapshot exports managed primary and f
     try exerciseFrozenTransfer(.portable);
 }
 
-fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll, portable }) !void {
+test "relational index system native Raft snapshot retargets both managed checkpoints at the QuePaxa return seal" {
+    try exerciseFrozenTransfer(.retarget);
+}
+
+fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll, portable, retarget }) !void {
     const local = @import("antfly_local_sources");
     const DB = local.storage_db_mod.DB;
     const a = std.testing.allocator;
@@ -1317,12 +1589,15 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll, portable }) !
     var source_ring: local.common_secret_keyring.Keyring = undefined;
     var target_ring: local.common_secret_keyring.Keyring = undefined;
     var export_ring: local.common_secret_keyring.Keyring = undefined;
+    var return_ring: local.common_secret_keyring.Keyring = undefined;
     var transfer: @import("native_snapshot_receiver.zig").Managed = undefined;
+    const portable = mode == .portable or mode == .retarget;
+    const managed = mode == .managed or portable;
     if (mode != .plaintext) {
         source_ring = try fixture.keyring(temp.dir, "source-ring", 'a', scratch);
         target_ring = try fixture.keyring(temp.dir, "target-ring", 'b', scratch);
         transfer = .{
-            .source = if (mode == .managed or mode == .portable) .{ .primary = .{ .provider = source_ring.provider(), .owner = "source-current", .io = io }, .frozen = .{ .provider = source_ring.provider(), .owner = "source-frozen", .io = io } } else null,
+            .source = if (managed) .{ .primary = .{ .provider = source_ring.provider(), .owner = "source-current", .io = io }, .frozen = .{ .provider = source_ring.provider(), .owner = "source-frozen", .io = io } } else null,
             .destination = .{
                 .primary = .{ .provider = target_ring.provider(), .owner = "recipient-current", .io = io },
                 .frozen = .{ .provider = target_ring.provider(), .owner = "recipient-frozen", .io = io },
@@ -1345,10 +1620,10 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll, portable }) !
     try adapter.applyOrdered(&source, .{ .timestamp_ns = 1, .writes = &.{.{ .key = "row", .value = "{}" }} }, .{ .term = 1, .index = 1 });
     try source.core.store.put(stage.key, try live.encode(scratch));
     try source.core.store.put("snapshot-transfer-fixture", "current");
-    var capture = try adapter.captureSnapshot(&source, 22, 10);
+    var capture = try adapter.captureSnapshot(&source, 22, if (mode == .retarget) 9 else 10);
     defer capture.deinit();
     if (mode != .plaintext) capture.activated_protocol = transfer.activated_protocol;
-    if (mode == .portable) {
+    if (portable) {
         export_ring = try fixture.keyring(temp.dir, "export-ring", 'c', scratch);
         const exported: ManagedCutKeys = .{
             .primary = .{ .provider = export_ring.provider(), .owner = "export-current", .io = io },
@@ -1362,9 +1637,40 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll, portable }) !
 
     var output: std.Io.Writer.Allocating = .init(a);
     defer output.deinit();
-    const receipt = try capture.writeWithReceipt(&output.writer, .none);
+    var receipt = try capture.writeWithReceipt(&output.writer, .none);
     try std.testing.expectEqual(try capture.encodedSize(), output.written().len);
     try std.testing.expectEqualDeep(receipt.identity, try identity(output.written()));
+    if (mode == .retarget) {
+        return_ring = try fixture.keyring(temp.dir, "return-ring", 'd', scratch);
+        const returned = ManagedCutKeys{
+            .primary = .{ .provider = return_ring.provider(), .owner = "raft-return-current", .io = io },
+            .frozen = .{ .provider = return_ring.provider(), .owner = "raft-return-frozen", .io = io },
+        };
+        const donor = try output.toOwnedSlice();
+        defer a.free(donor);
+        var rejected = std.Io.Writer.Discarding.init(&.{});
+        try std.testing.expectError(error.InvalidSnapshot, writeRetargetedManaged(a, donor, receipt.identity, 10, .{ .primary = transfer.source.?.primary }, returned, &rejected.writer));
+        try std.testing.expectError(error.InvalidSnapshot, writeRetargetedManaged(a, donor, receipt.identity, 10, transfer.source.?, .{ .primary = returned.primary }, &rejected.writer));
+        var wrong = transfer.source.?;
+        wrong.frozen.?.provider = target_ring.provider();
+        try std.testing.expectError(error.CorruptInput, writeRetargetedManaged(a, donor, receipt.identity, 10, wrong, returned, &rejected.writer));
+        // No primary frames can escape before the frozen controls authenticate.
+        try std.testing.expectEqual(0, rejected.fullCount());
+        var prepared = try prepareRetargetedManaged(a, donor, receipt.identity, 10, transfer.source.?, returned);
+        defer prepared.deinit();
+        try std.testing.expect(prepared.size != donor.len);
+        const export_key_path = export_ring.path;
+        const return_key_path = return_ring.path;
+        export_ring.path = "";
+        return_ring.path = "";
+        defer export_ring.path = export_key_path;
+        defer return_ring.path = return_key_path;
+        receipt.footer_digest = try prepared.write(&output.writer);
+        try std.testing.expectEqual(prepared.size, output.written().len);
+        receipt.identity.through_index = 10;
+        try std.testing.expectEqualDeep(receipt.identity, try identity(output.written()));
+        transfer.source = returned;
+    }
     var read_opts: local.storage_db_mod.OpenOptions = .{ .open_mode = .query_readonly, .primary_only_readonly = true, .identity_namespace = ns };
     if (mode != .plaintext) {
         const receiver = @import("native_snapshot_receiver.zig");
@@ -1416,7 +1722,7 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll, portable }) !
             const path = try frozen.installedPathAlloc(scratch, rejected.path(), binding.scope);
             try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
         }
-        if (mode == .managed or mode == .portable) {
+        if (managed) {
             var rejected = try preparation.beginStaging();
             defer rejected.deinit();
             var wrong = transfer;
@@ -1433,7 +1739,7 @@ fn exerciseFrozenTransfer(mode: enum { plaintext, managed, enroll, portable }) !
         invalid = expected;
         invalid.namespace[0] ^= 1;
         try std.testing.expectError(error.InvalidSnapshot, receiver.prepare(a, io, output.written(), invalid, &preparation, &staged, transfer, .none));
-        if (mode == .managed or mode == .portable) try std.testing.expectError(error.UnsupportedSnapshotFormat, receiver.prepare(a, io, output.written(), expected, &preparation, &staged, null, .none));
+        if (managed) try std.testing.expectError(error.UnsupportedSnapshotFormat, receiver.prepare(a, io, output.written(), expected, &preparation, &staged, null, .none));
         {
             var input = TestStream.init(output.written(), receipt.identity);
             var verified = try receiver.prepareStream(a, io, &input, expected, &preparation, &staged, transfer, .none);

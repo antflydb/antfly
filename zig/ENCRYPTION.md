@@ -12129,8 +12129,9 @@ checked the remaining retirement dependencies.
 Use encrypted volumes for checkpoint and transfer staging, artifacts, and
 other local files outside the enrolled stores. Move tables between backends
 by exporting a portable backup and restoring it into fresh replica groups.
-Direct transfer of consensus history between Raft and QuePaxa still requires
-encryption qualification.
+The [native return](#native-protected-return-to-the-approved-raft-voters)
+uses a sealed checkpoint and replay receipts for the original shard.
+There is no general conversion between the two consensus journals.
 [Journal open path](pkg/antfly/src/quepaxa/replica_wal.zig) · [Metadata projection open path](pkg/antfly/src/metadata/quepaxa_replica_host.zig) · [Table owner open path](pkg/antfly/src/capi/server_owner.zig)
 
 #### Enrolling fresh Raft table directories
@@ -12153,8 +12154,9 @@ For ordinary data voters, configure the WAL keyring before creating
 replicas. Its owner includes the physical root incarnation, group ID and
 local node ID. Without this setting, ordinary consensus logs rely on
 encrypted volumes even with apply and transfer protection. Existing
-plaintext logs require offline migration or replacement. The setting
-does not cover metadata logs or support Raft return bindings.
+plaintext logs require offline migration or replacement. Metadata logs
+have separate owners. A protected native return requires all five Raft
+settings above, including the three independent local keyrings.
 
 Use the primary, data, snapshot keyring and snapshot scope settings for
 checkpoint transfer. Local wrapping keys may
@@ -13697,6 +13699,88 @@ relational index queries on every data endpoint. Both reverse cases also
 passed on encrypted APFS with the stripped CLI at SHA-256 prefix
 `5a927311c5e7`.
 [Encrypted export and restore](BACKUPS.md#encrypted-afb-exports) · [Cross-backend recovery drill](e2e/antfly/test_backup_restore.py)
+
+#### Native protected return to the approved Raft voters
+
+A native return preserves replay receipts across the cutover. Use this
+path only for a group with an approved native return plan. The catalog
+keeps the original QuePaxa lineage fenced and requires the exact Raft
+voter roster in the plan. It rejects replacement, learner changes and
+relocation of the returned group. A later local checkpoint does not
+authorize a different roster. Use the portable recovery procedure above
+to create independent groups.
+
+Before requesting a draft, activate protected checkpoints while every
+source voter is online. Send
+[`prepare_protected_compaction`](bench/consensus/README.md#cold-handoff-between-engines)
+with a separate administrative grant for the current source configuration.
+The request checks decoder support on every voter and commits a protocol
+barrier. A draft alone cannot upgrade the protocol.
+
+The QuePaxa owner captures the protected image at the index immediately
+before the seal. Its plan commits to the capture, source image, voter
+sets and replay receipts. Keep the independent approval file outside
+the bundle. Configure the source and recipient with the same transfer
+keyring and scope. Provision separate local keys for the primary, apply
+store and WAL on each voter. A target verifies the source before enrolling
+its Raft journal. It writes a new protected checkpoint at the cut under
+the Raft transfer identity. A retry verifies and reuses that checkpoint.
+The metadata service requires signed readiness from the approved targets
+before publishing the cutover. The [live return test](bench/consensus/native_raft_return_live.py)
+uses disposable local keys.
+
+The [return image limits](pkg/antfly/src/replication/return_image.zig)
+allow 32 MiB for the captured snapshot and 40 MiB for the staged
+snapshot, including the added replay records. Staging orders the
+receipts by sorting up to 4,096 row offsets. The writer streams one
+record at a time and borrows the immutable primary runs while sealing
+the destination. Protected return metadata is limited to 4 MiB. Check the limits before quiescing a shard. For a
+larger image, use a portable backup and restore to an independent group.
+Later checkpoint verification streams the payload. During staging and
+inventory the reader holds the published files open and checks their
+names again after reading. If a file changes, retry from the complete
+approved bundle.
+
+Account for three distinct sets of copies during retirement.
+
+1. Pin each retained transfer directory. It contains exactly
+   `return.json`, `snapshot-manifest.bin` and `snapshot.bin`.
+   Use the operator-approved plan digest and the original transfer scope.
+   Keep the inventory and the report outside the directory.
+
+   ```sh
+   python3 scripts/collect_native_return_inventory.py \
+     --bundle "$BUNDLE" --approvals "$APPROVALS" \
+     --approved-digest "$PLAN_SHA256" --group "$GROUP" \
+     --transfer-scope "$SCOPE" --ref "$REF" --output "$INVENTORY"
+   python3 scripts/verify_retained_backup_keys.py "$INVENTORY" \
+     --antfly "$ANTFLY" --snapshot-transfer-keyring "$TRANSFER_RING" \
+     --require-key-descriptors --retiring-key "$OLD_KEY" > "$REPORT"
+   ```
+
+   The collector records the approved plan and file digests. The verifier
+   authenticates the payload, witness, primary and any frozen history.
+   A required key produces exit status 1. This audit grants no authority
+   to activate the image. Pin both inventory and report in the fleet plan.
+2. Inventory the stopped donor volumes with
+   [the QuePaxa data collector](../scripts/collect_quepaxa_data_inventory.py).
+   Use `--retained-only`, `--approved-return FILE GROUP SHA256` per group,
+   `--retired-members`, the retained paths and an independently pinned
+   `--replica-envelopes FILE SHA256` register. Include every donor.
+   A donor-only audit with no positive dependency still exits 2 with
+   `voter_recovery_required`. It cannot clear an old key.
+3. Require audit pins and record each donor scope's approved digest list
+   in `voter_recovery.retained_quepaxa_returns`. Reconcile the original
+   catalog incarnation and all approved Raft voters. Verify the live
+   WAL, table, change journal, projections and active transfer checkpoint
+   at or beyond the cut. Require the approved cut and plan digest on
+   the active checkpoint and the same imported receipt count and digest
+   across voters. Compare each checkpoint's `receipt_set_sha256` directly
+   with the approved plan's `receipts_sha256`. The source validates the
+   original decision order and commits at most 4,096 imported receipts in
+   request ID order. New Raft writes leave this digest unchanged. A retained
+   checkpoint by itself cannot prove recovery. Include any additional
+   archived, retained or off-host copies in the independently approved inventory.
 
 #### Recovering after the loss of a data volume
 

@@ -20,6 +20,7 @@
 const std = @import("std");
 pub const snapshot_magic = "AFDS";
 pub const native_version: u8 = 4;
+pub const witness_scope = "antfly/data-raft/apply-snapshot-witness/v1";
 
 /// Routing only. The compiled installer validates the complete envelope and
 /// native proof; a version tag grants no authority by itself.
@@ -45,8 +46,27 @@ pub const Image = enum {
         return (image == .protected_native) == required;
     }
 
+    /// The same native transfer can travel in a QuePaxa checkpoint or a
+    /// return bundle. Its authenticated owner will still have to open it.
+    pub fn nativeForManifest(manifest: []const u8) Image {
+        const record = @import("antfly_local_sources").common_secret_record;
+        const view = record.decode(manifest) catch return .native;
+        return if (std.mem.eql(u8, view.identity.scope, witness_scope)) .protected_native else .native;
+    }
+
+    pub fn requireNative(protected: bool, manifest: []const u8, prefix: []const u8) !void {
+        const required: Image = if (protected) .protected_native else .native;
+        if (nativeForManifest(manifest) != required) return error.InvalidApplicationSnapshot;
+        if (@import("return_image.zig").Transfer.framed(prefix)) return error.InvalidApplicationSnapshot;
+        const actual = classify(prefix) catch return error.InvalidApplicationSnapshot;
+        if (actual != required) return error.InvalidApplicationSnapshot;
+    }
+
     pub fn classify(prefix: []const u8) !Image {
         const encrypted = @import("antfly_local_sources").storage_encrypted_backup;
+        // Even a partial transfer prefix can never enter a clear route.
+        // The WAL owner verifies the complete frame before persistence.
+        if (@import("return_image.zig").Transfer.framed(prefix)) return .protected_native;
         if (isNative(prefix)) return .native;
         if (!std.mem.startsWith(u8, prefix, encrypted.magic)) return .projection;
         _ = try encrypted.declaredCipher(prefix);

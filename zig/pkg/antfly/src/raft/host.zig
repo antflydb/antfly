@@ -245,6 +245,7 @@ pub const HostMetrics = struct {
     inbound_message_drains: usize = 0,
     quarantined_inbound_message_drops: usize = 0,
     returned_inbound_proposal_drops: usize = 0,
+    returned_inbound_membership_drops: usize = 0,
     managed_membership_drops: usize = 0,
     pending_inbound_messages: usize = 0,
     pending_inbound_snapshot_bytes: usize = 0,
@@ -1202,8 +1203,28 @@ pub const Host = struct {
         return round;
     }
 
+    /// Discard a fenced message before Raft can change term or publish a
+    /// snapshot. An invalid peer message must not abort the rest of the batch.
+    fn dropReturnedMessage(self: *Host, group_id: u64, msg: raft_engine.core.Message) bool {
+        switch (msg.msg_type) {
+            .propose, .append_entries, .snapshot => {},
+            else => return false,
+        }
+        const group = self.runtime_host.group(group_id) orelse return false;
+        const guard = returned.Guard.fromAdmission(group.cfg.raft_config.proposal_admission) orelse return false;
+        if (msg.msg_type == .propose) {
+            // Forwarded proposals have no replay identity on this wire.
+            self.metrics.returned_inbound_proposal_drops +|= 1;
+            return true;
+        }
+        if (guard.roster.admitsInbound(&group.raw_node.raft, msg)) return false;
+        self.metrics.returned_inbound_membership_drops +|= 1;
+        return true;
+    }
+
     pub fn step(self: *Host, group_id: u64, msg: raft_engine.core.Message) !void {
         if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
+        if (self.dropReturnedMessage(group_id, msg)) return;
         try self.runtime_host.step(group_id, msg);
     }
 
@@ -1288,15 +1309,7 @@ pub const Host = struct {
         var drained: usize = 0;
         for (pending.items) |item| {
             drained += 1;
-            if (item.message.msg_type == .propose) {
-                const group = self.runtime_host.group(item.group_id) orelse continue;
-                // Forwarded proposals have no replay identity on this wire.
-                // Drop them before they can interrupt progress for the batch.
-                if (returned.Guard.fromAdmission(group.cfg.raft_config.proposal_admission) != null) {
-                    self.metrics.returned_inbound_proposal_drops +|= 1;
-                    continue;
-                }
-            }
+            if (self.dropReturnedMessage(item.group_id, item.message)) continue;
             if (self.controlled_cohort) |replica| {
                 if (replica.membership_slot != null) {
                     // The log may have changed while this authenticated

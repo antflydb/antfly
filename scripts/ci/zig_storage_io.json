@@ -451,6 +451,10 @@
     ["reserveReplacement", "createFileAtomic", "writeStreamingAll"],
     ["writeImmutable", "createFileAtomic", "writeStreamingAll"]
   ],
+  "antfly/src/data/native_raft_return.zig": [
+    ["open", "openFile"],
+    ["openMembers", "openFile", "openFile"]
+  ],
   "antfly/src/data/quepaxa_history_archives.zig": [
     ["voterCount", "openFile"],
     ["verifyCompaction", "openFile", "openFile"],
@@ -665,6 +669,8 @@
     ["rewrapInspected", "writePositionalAll", "writePositionalAll"]
   ],
   "antfly/src/raft/storage/snapshot_payload_store.zig": [
+    ["verifyReturnCheckpoint", "openFile"],
+    ["readProtectedIfPresent", "openFile"],
     ["pinWithKeyring", "openFile", "openFile", "hardLink"],
     ["publishCopy", "writePositionalAll", "openFile", "snapshot_files.create"],
     ["openRetainedWithKeyring", "openFile"],

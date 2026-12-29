@@ -50,7 +50,7 @@ fn openSource(dir: Dir, io: std.Io, name: []const u8, limit: u64, original: *Fil
     return source.file;
 }
 
-fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, keys: ?apply_snapshot.TransferReport) ![]u8 {
+fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, keys: ?apply_snapshot.TransferReport, returned: ?apply_snapshot.NativeReturnReport) ![]u8 {
     if (keys) |report| {
         if (report.index != result.receipt.identity.index) return error.SnapshotPayloadIdentityMismatch;
     }
@@ -65,6 +65,7 @@ fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, 
         .ciphertext_digest = std.fmt.bytesToHex(result.ciphertext_digest, .lower),
         .cipher = result.cipher,
         .changed = result.changed,
+        .native_return = returned,
         .transfer_scope = if (keys) |ids| ids.transfer_scope else null,
         .transfer_ciphers = if (keys) |ids| ids.transfer_ciphers else null,
         .transfer_dependencies = if (keys) |ids| ids.transfer_dependencies else null,
@@ -112,7 +113,7 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
         defer file.close(io);
         const verified = try encrypted.verifyInspected(a, io, file, input.index, input.term, current, inspector);
         try requireSameFile(before, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
-        return encode(a, input, &verified, before.size, try checkpoint.report(false));
+        return encode(a, input, &verified, before.size, try checkpoint.report(false), checkpoint.nativeReturn());
     };
 
     // Catalog-managed cohort snapshots have additional pinned evidence.
@@ -183,5 +184,5 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
     if (retained) try fs.syncDirectoryHandlePortable(io, dir);
     try fs.syncDirectoryHandlePortable(io, snapshots);
     try requireSameFile(installed, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
-    return encode(a, input, &result, installed.size, try checkpoint.report(result.changed));
+    return encode(a, input, &result, installed.size, try checkpoint.report(result.changed), checkpoint.nativeReturn());
 }

@@ -71,6 +71,7 @@ pub const AddTestsOptions = struct {
     run_raft_library_tests: *std.Build.Step.Run,
 };
 pub const AddTestsResult = struct {
+    native_return_live: [2]*std.Build.Step.Run,
     linked_consumer_tests: []const *std.Build.Step.Compile,
     storage_test_step: *std.Build.Step,
     vopr_soak_test_step: *std.Build.Step,
@@ -961,6 +962,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "hosted initial FK retirement page signature",
             "retirement ACK validates exact canceled work",
             "detached proof families preserve wire domains",
+            "relational index publication native reporter registration binds identity",
             "system catalog schema validation inspects framed manifests",
             "schema validation attestation",
             "schema validation command fence",
@@ -1596,19 +1598,35 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const quepaxa_mounted_tests = @import("linked_tests.zig").add(b, .{
         .name = "quepaxa-mounted-table",
         .root_module = data_consumer_module,
-        .filters = &.{ "QuePaxa coalesces document writes with uncustomized full-text indexes", "QuePaxa backup decoder admission", "QuePaxa resumes committed restore pages", "QuePaxa coalesces passive cancellation", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa data voter resumes selected snapshot", "QuePaxa successor publishes a retained cross-shard commit after coordinator loss", "QuePaxa online merge ", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa scoped metadata voter publishes", "QuePaxa catalog sessions", "replica protection ", "QuePaxa policy installs reject ordinary ingress", "QuePaxa rechecks write coalescing after a catalog revision changes", "QuePaxa coalesces ordered counter transforms", "QuePaxa slot admission distinguishes", "QuePaxa index owner controls require current shard work", "QuePaxa automatic compaction backs off", "packed receipt snapshots reconstruct original success and rejection outcomes", "QuePaxa sparse snapshot restores expired and retained outcomes against the compacted log", "QuePaxa streams and authenticates a native package above the legacy snapshot limit", "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes", "QuePaxa learner resumes interrupted copy only for the same plan and cut", "QuePaxa rewrite donor writes require both current work assignments", "QuePaxa graph receipt decoder activation survives a linked catalog restart" },
+        .filters = &.{ "QuePaxa coalesces document writes with uncustomized full-text indexes", "QuePaxa protected native return", "QuePaxa backup decoder admission", "QuePaxa resumes committed restore pages", "QuePaxa coalesces passive cancellation", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa data voter resumes selected snapshot", "QuePaxa successor publishes a retained cross-shard commit after coordinator loss", "QuePaxa online merge ", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa scoped metadata voter publishes", "QuePaxa catalog sessions", "replica protection ", "QuePaxa policy installs reject ordinary ingress", "QuePaxa rechecks write coalescing after a catalog revision changes", "QuePaxa coalesces ordered counter transforms", "QuePaxa slot admission distinguishes", "QuePaxa index owner controls require current shard work", "QuePaxa automatic compaction backs off", "packed receipt snapshots reconstruct original success and rejection outcomes", "QuePaxa sparse snapshot restores expired and retained outcomes against the compacted log", "QuePaxa streams and authenticates a native package above the legacy snapshot limit", "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes", "QuePaxa learner resumes interrupted copy only for the same plan and cut", "QuePaxa rewrite donor writes require both current work assignments", "QuePaxa graph receipt decoder activation survives a linked catalog restart" },
         .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
     });
     const quepaxa_mounted_run = quepaxa_mounted_tests.run(b);
     quepaxa_mounted_run.addArg("--require-no-skips");
     b.step("quepaxa-mounted-table-test", "Verify routed QuePaxa rows through the compiled table owner").dependOn(&quepaxa_mounted_run.step);
-    const native_return_live = b.addSystemCommand(&.{"python3"});
-    native_return_live.addFileArg(b.path("bench/consensus/native_raft_return_live.py"));
-    native_return_live.addFileArg2(b.graph.path(.install_prefix, "bin/antfly-metadata"), .{ .make_absolute = true });
-    native_return_live.addFileArg2(b.graph.path(.install_prefix, "bin/antfly-data"), .{ .make_absolute = true });
-    native_return_live.addFileArg2(quepaxa_mounted_tests.executable.getEmittedBin(), .{ .make_absolute = true });
-    native_return_live.setEnvironmentVariable("PYTHONDONTWRITEBYTECODE", "1");
-    b.step("quepaxa-native-return-live-test", "Cut over production metadata and start staged Raft data processes").dependOn(&native_return_live.step);
+    var native_return_live: [2]*std.Build.Step.Run = undefined;
+    for ([_]bool{ false, true }, &native_return_live) |managed, *run| {
+        // The protected run replays the real retained inventory collectors,
+        // including the BLAKE3 generation checks in the locked E2E project.
+        const command: []const []const u8 = if (managed)
+            &.{ "uv", "run", "--locked", "--project", "e2e/antfly", "python", "-B" }
+        else
+            &.{ "python3", "-B" };
+        run.* = b.addSystemCommand(command);
+        run.*.addFileArg(b.path("bench/consensus/native_raft_return_live.py"));
+        // Both roles and the inventory verifier must come from one package.
+        const cli = b.graph.path(.install_prefix, "bin/antfly");
+        run.*.addFileArg2(cli, .{ .make_absolute = true });
+        run.*.addFileArg2(cli, .{ .make_absolute = true });
+        run.*.addFileArg2(quepaxa_mounted_tests.executable.getEmittedBin(), .{ .make_absolute = true });
+        if (managed) run.*.addArg("--protected");
+        run.*.setEnvironmentVariable("PYTHONDONTWRITEBYTECODE", "1");
+        const step = if (managed)
+            b.step("quepaxa-protected-native-return-live-test", "Transfer a protected QuePaxa shard to fresh Raft voters and verify cold recovery")
+        else
+            b.step("quepaxa-native-return-live-test", "Cut over production metadata and start staged Raft data processes");
+        step.dependOn(&run.*.step);
+    }
 
     const publication_dispatch_tests = b.step("antfly-publication-dispatch-test", "Run artifact publication queue, resolver replay and job lifecycle regressions");
     for ([_]*std.Build.Module{ antfly_test_mod, data_implementation_module }, [_][]const []const u8{
@@ -11549,6 +11567,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     integration_test_step.dependOn(api_tests_addTests_result.hosted_recovery_step);
 
     return .{
+        .native_return_live = native_return_live,
         .vopr_soak_test_step = vopr_soak_test_step,
         .storage_workload_soak_step = storage_workload_soak_step,
         .antfly_test_mod = antfly_test_mod,

@@ -1892,7 +1892,7 @@ pub const RaftTableApplyStateMachine = struct {
         if (store.no_sync) return error.WrongHandoffApplication;
         if (!store.native_source_delegate) return error.NativeSnapshotRequired;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-        if (store.snapshot_transfer_configured or owner.raft_directory_keys) return error.UnsupportedRaftReturnHost;
+        if (store.snapshot_transfer_configured != owner.raft_directory_keys) return error.UnsupportedRaftReturnHost;
         return store;
     }
 
@@ -1909,6 +1909,7 @@ pub const RaftTableApplyStateMachine = struct {
         seals: []const @import("../replication/handoff.zig").Receipt,
         source: @import("../replication/return_image.zig").Image,
         receipts: []const @import("../replication/handoff.zig").ReplayReceipt,
+        authenticated: ?*?@import("native_raft_return.zig").Prepared,
     ) !void {
         if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
         if (plan.source_application != try binding.applicationId()) return error.WrongHandoffApplication;
@@ -1922,11 +1923,36 @@ pub const RaftTableApplyStateMachine = struct {
         const table = @import("../metadata/domain.zig").findAdminTable(&snapshot, range.table_id) orelse return error.TableNotFound;
         if (table.table_id != binding.table_id or !std.mem.eql(u8, table.name, binding.table)) return error.WrongHandoffApplication;
         const store = try self.nativeRaftReturnProjection();
+        if (plan.protected_native != store.snapshot_transfer_configured or
+            (plan.protected_native and journal.wal.directory_keyring == null))
+            return error.UnsupportedRaftReturnHost;
         const Installer = struct {
             table: *RaftTableApplyStateMachine,
             projection: *DataRaftApplyStore,
+            prepared: ?*?@import("native_raft_return.zig").Prepared,
 
-            pub const deriveRaftReturnImage = @import("native_raft_return.zig").derive;
+            pub fn deriveRaftReturnImage(
+                installer: @This(),
+                alloc: std.mem.Allocator,
+                approved: @import("../replication/handoff.zig").ReturnPlan,
+                digest: [32]u8,
+                image: @import("../replication/return_image.zig").Image,
+                rows: []const @import("../replication/handoff.zig").ReplayReceipt,
+            ) !@import("native_raft_return.zig").Prepared {
+                if (!approved.protected_native) return @import("native_raft_return.zig").derive(alloc, approved, digest, image, rows);
+                // The offline controller authenticates before provisioning
+                // the WAL. Move its result exactly once into the installer.
+                if (installer.prepared) |owned| {
+                    const prepared = owned.* orelse return error.IncompleteHandoff;
+                    owned.* = null;
+                    return prepared;
+                }
+                return installer.projection.prepareNativeReturn(alloc, .{ .plan = approved, .approved = digest, .rows = rows }, image);
+            }
+
+            pub fn verifyStagedNativeReturn(installer: @This(), group: u64, cut: u64, term: u64, digest: [32]u8, image: @import("../replication/return_image.zig").Image, expected_receipts: [32]u8) !void {
+                try installer.projection.verifyStagedNativeReturn(group, cut, term, digest, image, expected_receipts);
+            }
 
             pub fn validateFreshRaftReturn(installer: @This(), alloc: std.mem.Allocator, group: u64) !void {
                 if (try installer.projection.latestBatch(group) != null) return error.ConflictingHandoff;
@@ -1965,7 +1991,7 @@ pub const RaftTableApplyStateMachine = struct {
             seals,
             source,
             receipts,
-            Installer{ .table = self, .projection = store },
+            Installer{ .table = self, .projection = store, .prepared = authenticated },
         );
     }
 
@@ -2926,10 +2952,18 @@ pub const RaftTableApplyStateMachine = struct {
             return .forTransfer(projection.snapshot_transfer_configured);
         }
 
+        fn nativeReturnProtected(raw: *anyopaque) bool {
+            if (comptime !linked_storage) return false;
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const projection = self.table.topology_apply_store orelse return false;
+            return projection.snapshot_transfer_configured;
+        }
+
         pub fn observer(self: *@This()) QuePaxaCheckpoint.Observer {
             return .{
                 .ptr = self,
                 .native_policy = nativePolicy(self.table),
+                .native_return_protected = nativeReturnProtected,
                 .native_first_application = if (self.native_first) |profile| profile.application else null,
                 .apply = observe,
                 .rejection = rejection,
@@ -43900,7 +43934,13 @@ pub const DataServer = struct {
         if (placement.record.bootstrap_mode != .quepaxa_genesis or placement.record.initial_fk_root_generation != 0 or
             placement.serving_state != .serving or placement.learner_node_ids.len != 0)
             return error.WrongReplicaPlacement;
-        const targets = switch (command) {
+        const targets: []const u64 = switch (command) {
+            .prepare_protected_compaction => |request| blk: {
+                if (request.group != group or !std.mem.eql(u8, request.table, table_name) or
+                    !std.mem.eql(u8, &request.incarnation, &incarnation) or
+                    !std.mem.eql(u64, request.voters, placement.peer_node_ids)) return error.WrongReplicaPlacement;
+                break :blk &.{};
+            },
             .draft => |draft| blk: {
                 if (draft.destination.group != group) return error.WrongReplicaPlacement;
                 break :blk draft.destination.voters;
@@ -43997,6 +44037,14 @@ pub const DataServer = struct {
         _ = try self.ensureKernelOwnerSource();
         const apply = self.data_raft_apply orelse return error.StorageKernelSnapshotUnavailable;
         const projection = try apply.nativeRaftReturnProjection();
+        if (projection.snapshot_transfer_configured != plan.protected_native) return error.UnsupportedRaftReturnHost;
+        // Authenticating the source and its witness must precede any journal
+        // enrollment, including an attempted retry with a different keyring.
+        var authenticated: ?@import("native_raft_return.zig").Prepared = if (plan.protected_native)
+            try projection.prepareNativeReturn(self.alloc, .{ .plan = plan, .approved = authorization.authorized, .rows = bundle.metadata.receipts }, bundle.image)
+        else
+            null;
+        defer if (authenticated) |prepared| prepared.deinit(self.alloc);
         const raft = self.data_raft orelse return error.UnsupportedRaftReturnHost;
         const provider = raft.host.owned_wal_replica_provider orelse return error.UnsupportedRaftReturnHost;
         var owner: @import("../storage/replica_protection.zig").OwnerBuffer = undefined;
@@ -44005,7 +44053,7 @@ pub const DataServer = struct {
         const application = @import("raft_return_writer.zig").nativeApplication(projection);
         var state = WAL.probeNativeReturnStaging(self.alloc, self.write_source.replica_root_dir, registration.node_id, journal, plan, authorization.authorized, application) catch |err| switch (err) {
             error.IncompleteHandoff => blk: {
-                try apply.stageNativeRaftReturn(registration.node_id, journal, binding, plan, auth, bundle.metadata.seals, bundle.image, bundle.metadata.receipts);
+                try apply.stageNativeRaftReturn(registration.node_id, journal, binding, plan, auth, bundle.metadata.seals, bundle.image, bundle.metadata.receipts, &authenticated);
                 break :blk try WAL.initReturningImage(self.alloc, self.write_source.replica_root_dir, registration.node_id, journal, plan, authorization.authorized, application);
             },
             else => return err,
@@ -49594,6 +49642,13 @@ pub const DataServer = struct {
         const settings = @import("../storage/wal_runtime.zig");
         const replica_plan = try protection_backend.live(settings.keyringPath);
         if (cfg.stage_native_raft_return) try replica_plan.requireRaftReturnStaging();
+        if (cfg.native_raft_returns.len != 0) {
+            try replica_plan.requireRaftReturnStaging();
+            for (cfg.native_raft_returns) |approved| {
+                if (approved.plan.protected_native != replica_plan.raftTransfer())
+                    return error.UnsupportedRaftReturnHost;
+            }
+        }
         if (replica_plan.primary) |keyring| {
             if (!linked_storage or !cfg.enable_data_raft or cfg.store_registration == null)
                 return error.InvalidConfiguration;
@@ -57271,7 +57326,7 @@ pub fn runFromIterator(
         }
     }
     if (cli.stage_raft_return) |directory| {
-        var bundle = try @import("native_raft_return.zig").Bundle.open(alloc, setup_io.io(), directory);
+        var bundle = try @import("native_raft_return.zig").Bundle.open(alloc, setup_io.io(), directory, return_authorizations.?.entries);
         defer bundle.deinit();
         if (try data_server.stageNativeReturnBundle(bundle, return_authorizations.?.entries, quepaxa_peer_key.?)) |ready| {
             var buffer: [1024]u8 = undefined;

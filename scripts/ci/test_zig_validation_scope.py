@@ -1090,6 +1090,12 @@ class ZigValidationScopeTests(unittest.TestCase):
                 [
                     "scripts/test_checkpoint_archive.py",
                     "scripts/test_checkpoint_journal_retention.py",
+                    "scripts/test_native_return_inventory.py",
+                    "scripts/test_retained_quepaxa_return.py",
+                    "zig/bench/consensus/test_native_raft_return_live.py",
+                    "zig/bench/consensus/test_native_raft_return_donors.py",
+                    "zig/bench/consensus/test_native_raft_return_fleet.py",
+                    "scripts/test_raft_return_receipt.py",
                     "scripts/test_verify_key_retirement_evidence.py",
                     "scripts/test_verify_aws_storage_encryption.py",
                     "scripts/test_verify_gcp_disk_retirement.py",

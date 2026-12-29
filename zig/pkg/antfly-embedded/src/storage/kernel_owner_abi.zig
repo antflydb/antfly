@@ -101,7 +101,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // recipient's choice of replicated LEANN storage.
 // Version 158 binds cold FK inspection to the terminal ticket. A provider
 // expecting just a namespace must fail before reporting an absent table.
-pub const abi_version: u32 = 158;
+// Version 159 binds protected return verification to the independently
+// approved receipt digest at staging, checkpoint recovery and live open.
+pub const abi_version: u32 = 159;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1144,10 +1146,34 @@ pub const DataApplyProjectionKind = enum(u32) {
     /// after_key=bounded return receipt lookup envelope.
     raft_return_receipt = 13,
     /// Verify the same receipt set and the published native primary.
+    /// Managed transfer hosts require after_key=plan || approved receipt digest.
     verify_native_raft_return = 14,
     /// after_sequence=cut, after_key=approved import origin.
     verify_native_raft_import = 15,
     observe_batch_admission = 16,
+    /// The two borrowed ranges carry the bounded ciphertext and its
+    /// witness. after_sequence is the cut, after_key the approval metadata.
+    prepare_native_return = 17,
+    /// Recheck a staged image against cut, term and
+    /// after_key=plan || approved receipt digest.
+    verify_staged_native_return = 18,
+};
+
+/// Borrowed synchronously while checking a returned voter's later checkpoint.
+/// The reader reports EOF with zero and failure with a count above capacity.
+pub const DataApplyReturnCheckpoint = extern struct {
+    version: u32 = abi_version,
+    reserved: u32 = 0,
+    group_id: u64,
+    cut: u64,
+    plan: [32]u8,
+    expected_receipts: [32]u8,
+    index: u64,
+    term: u64,
+    payload_len: u64,
+    manifest: BorrowedBytes,
+    context: ?*anyopaque,
+    read: ?*const fn (?*anyopaque, [*]u8, usize) callconv(.c) usize,
 };
 
 /// One bounded projection read. Fields unused by `kind` must remain zero.
@@ -3086,6 +3112,7 @@ pub extern fn antfly_data_apply_store_raft_batch_protocol_version(
     out_version: *u16,
 ) callconv(.c) Status;
 
+pub extern fn antfly_data_apply_verify_return_checkpoint(store: ?*anyopaque, request: *const DataApplyReturnCheckpoint) callconv(.c) Status;
 pub extern fn antfly_data_apply_store_projection(
     store: ?*anyopaque,
     request: *const DataApplyProjectionRequest,

@@ -1387,6 +1387,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     antfly_step.dependOn(&install_antfarm_assets.step);
     const cli_licenses = @import("lib/product_licenses/build.zig").installApache(b, b.path(".."), "antfly", "share/licenses/antfly");
     antfly_step.dependOn(cli_licenses);
+    for (owner_tests.native_return_live) |run| run.step.dependOn(antfly_step);
     b.getInstallStep().dependOn(cli_licenses);
 
     const lite_cli_smoke = b.addExecutable(.{

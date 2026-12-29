@@ -245,7 +245,8 @@ inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key
 `directory_primary_checkpoint`, `directory_wal_segment`, `directory_manifest_artifact`,
 `directory_index_artifact`, `raft_cohort_snapshot`, `raft_cohort_selection`,
 `raft_rotation_capture`, `raft_physical_generation`, `raft_ordinary_state`,
-`raft_managed_primary`, `native_primary_afe` or `native_repository`), and the lowercase
+`raft_managed_primary`, `native_return_bundle`, `native_primary_afe` or
+`native_repository`), and the lowercase
 `sha256` recorded when the copy
 entered retention. Keep the catalog
 and its digests independently of the files being checked. For a retained
@@ -549,6 +550,38 @@ Keep the raw reports and both digests with the recovery record. The verifier
 checks agreement and coverage. The collector must authenticate the hosts,
 bind the capture to the intended cluster and establish freshness. Never
 derive observations from the desired catalog placement.
+
+### Reconcile a protected return from QuePaxa to Raft
+
+Keep the offline source bundle, retained donor disks and recovered
+Raft voters in separate scopes. A successful cutover leaves the source
+copies dependent on their original keys. The [return inventory procedure](../../zig/ENCRYPTION.md#native-protected-return-to-the-approved-raft-voters)
+shows how to collect the bundle and verify its transfer keys.
+
+For a retained donor scope, record the original catalog incarnation,
+the approved source roster and the register of surviving directory
+envelopes. Supply the collector with `--retained-only`, one
+`--approved-return FILE GROUP SHA256` per group and
+`--retired-members` with the complete original voter list. Pass each
+physical donor separately with `--retained NODE DIRECTORY ROOT_ID WAL_PROFILE DATA_PROFILE PRIMARY_PROFILE`.
+Include the original shard or disk-to-shard assignments. Each donor's
+key dependency still blocks retirement. A standalone donor audit can
+also return `voter_recovery_required` even if the candidate key is absent.
+
+The fleet plan needs `require_audit_pins` and the pinned register and
+audit report for the donor scope. Map the donor scope ID to the approved
+plan digests in `voter_recovery.retained_quepaxa_returns` and list its
+directory references in `voter_recovery.retained_directories`.
+Verify the live Raft members under the original catalog incarnation.
+Use an authenticated snapshot transfer check for each active WAL.
+The `native_return` field in the snapshot report binds the cut,
+approved plan digest and the count and digest of imported Raft receipt
+records. Compare `receipt_set_sha256` with the approved source plan's
+`receipts_sha256` on every voter. The count must agree across the roster
+and cannot exceed 4,096. Later local receipts stay outside this digest.
+A copy under
+`snapshots/retained` keeps its key dependencies and supplies no evidence
+that a voter can reopen an active checkpoint.
 
 ### Verify a QuePaxa handoff
 

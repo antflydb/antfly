@@ -14,7 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Check whether a retiring wrapping key is still required by any copy in a retention inventory."""
+"""Check whether a retiring wrapping key is still required by any retained copy.
+
+Fully retired native return donors require --require-key-descriptors. An
+otherwise clear local audit emits voter_recovery_required and exits 2 until
+the fleet verifier joins it to independent live Raft recovery evidence.
+"""
 
 from __future__ import annotations
 
@@ -94,6 +99,7 @@ from recovery.key_dependency import (
     MANAGED_CIPHERS,
     MANAGED_PRIMARY_FORMAT,
     NATIVE_PRIMARY_AFE_FORMAT,
+    NATIVE_RETURN_BUNDLE_FORMAT,
     ORDINARY_STATE_FORMAT,
     ORDINARY_STATE_TREES,
     PHYSICAL_FORMAT,
@@ -122,8 +128,14 @@ from recovery.key_dependency import (
 from recovery.key_dependency import (
     RAFT_COHORT_ROLES as RAFT_COHORT_ROLES,
 )
-from recovery import managed_generations
+from recovery import managed_generations, retained_return
 from recovery.native import native_report
+from recovery.native_return import (
+    RETURN_FIELDS,
+    pin_bundle,
+    require_return_coverage,
+    validate_inventory_item as validate_return_inventory,
+)
 from recovery.quepaxa import native_ready_cut
 from recovery.quepaxa_compaction import verify_compaction
 from recovery.quepaxa_journals import (
@@ -146,6 +158,7 @@ from recovery.retained_bindings import (
     load_destruction_records,
     directory_artifact_identity,
     RAFT_ARTIFACT_FIELDS,
+    match_native_return_bundle,
     match_raft_snapshot,
     retention_conflict,
     mark_unverified,
@@ -583,6 +596,54 @@ def snapshot_transfer_keyring(args, profile):
     if profile is None:
         return args.snapshot_transfer_keyring
     return args.keyring_profiles.get(profile, {}).get("keyring")
+
+
+def verify_native_return_bundle(
+    copy, args, source, keyring, profile_generation, verified_sources
+):
+    """Authenticate a cold transfer only. This does not authorize mounting it."""
+    try:
+        deadline = time.monotonic() + args.timeout
+        validate_return_inventory(copy)
+        observed = [recovery_generation(Path(keyring))]
+        if profile_generation is not None:
+            observed.append(profile_generation)
+        files, pin = pin_bundle(source, args.max_input_bytes)
+        if files != copy["files"]:
+            return {"status": "unverified", "reason": "digest_mismatch"}
+        observed.append(pin)
+        report = native_report(
+            [
+                args.antfly,
+                "storage",
+                "verify-native-return-bundle",
+                pin[0],
+                keyring,
+                str(copy["group"]),
+                str(copy["index"]),
+                str(copy["source_epoch"]),
+                copy["transfer_scope"],
+                copy["image_sha256"],
+            ],
+            deadline - time.monotonic(),
+        )
+        if pin_bundle(source, args.max_input_bytes) != (
+            files,
+            pin,
+        ) or not current_generations(observed):
+            return {"status": "unverified", "reason": "source_changed"}
+        if not isinstance(report, dict) or set(report) != {
+            "format",
+            *RETURN_FIELDS,
+            "transfer",
+        }:
+            raise ValueError("invalid native return report")
+        evidence = {**report, "files": files, "expected_sha256": copy["sha256"]}
+        match_native_return_bundle(copy, evidence)
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = observed
+    return retirement_result(args, copy, evidence)
 
 
 def verify_raft_retention_artifact(
@@ -1065,6 +1126,8 @@ def recovery_keys(copy, args):
         keyring = args.keyring_profiles.get(profile_name, {}).get("keyring")
         if keyring is not None:
             profile_generation = args.keyring_profiles_generation
+    elif fmt == NATIVE_RETURN_BUNDLE_FORMAT:
+        keyring = snapshot_transfer_keyring(args, None)
     elif fmt == "auth_seed":
         keyring = getattr(args, "auth_seed_keyring", None)
     elif fmt == "metadata_seed" or (
@@ -1233,6 +1296,10 @@ def verify(copy, args, verified_sources, blob_reports=None):
         fmt in ("aflite", "managed_afe") and args.staging_dir is None
     ):
         return {"status": "unverified", "reason": "missing_recovery_configuration"}
+    if fmt == NATIVE_RETURN_BUNDLE_FORMAT:
+        return verify_native_return_bundle(
+            copy, args, source_path, keyring, profile_generation, verified_sources
+        )
     if fmt == LAKE_CACHE_FORMAT:
         return verify_cache_key(
             copy, args, source_path, keyring, profile_generation, verified_sources
@@ -1488,6 +1555,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
                             report.keys()
                             & {
                                 "envelope_cipher",
+                                "native_return",
                                 "transfer_ciphers",
                                 "key_dependency",
                                 "transfer_dependencies",
@@ -1799,7 +1867,10 @@ def check_quepaxa_coverage(generations, members, inventory_dir):
     """A bare WAL receipt must not hide a separately wrapped recovery base."""
     packages = set()
     selectors = set()
+    returns = set()
     for item in members:
+        if item["format"] == NATIVE_RETURN_BUNDLE_FORMAT:
+            returns.add(Path(os.path.abspath(inventory_dir / item["path"])))
         if item["format"] != "directory_key":
             continue
         wal = Path(os.path.abspath(inventory_dir / item["path"])).parent
@@ -1809,6 +1880,7 @@ def check_quepaxa_coverage(generations, members, inventory_dir):
                 selectors.add(wal.parent.parent / SELECTOR_NAME)
         elif "snapshot_index" in item.get("quepaxa_history", {}):
             packages.add(wal.parent / HISTORY_PACKAGE)
+    require_return_coverage(generations, returns)
     require_transfer_coverage(generations, packages)
     if selectors != {
         path
@@ -2108,7 +2180,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--snapshot-transfer-keyring",
-        help="authorized Raft snapshot transfer keyring",
+        help="authorized Raft snapshot and native return transfer keyring",
     )
     parser.add_argument(
         "--field-keyring", help="authorized managed Raft primary field keyring"
@@ -2188,12 +2260,14 @@ def main(argv=None):
         inventory_generation = recovery_generation(args.inventory.absolute())
         raw = inventory_generation[0].read_bytes()
         mount_pins = {}
+        retained_returns = {}
         copies = inventory(
             raw,
             key_descriptors=args.require_key_descriptors,
             mount_pins=mount_pins,
             base=args.inventory.parent,
             audit=True,
+            retained_returns=retained_returns,
         )
         require_catalog_auth(copies, args.inventory.parent, mount_pins)
         require_data_auth(copies, args.inventory.parent, mount_pins)
@@ -2307,6 +2381,8 @@ def main(argv=None):
         for c in copies
     ]
     report = {"inventory_sha256": hashlib.sha256(raw).hexdigest(), "copies": results}
+    if retained_returns:
+        report[retained_return.FIELD] = sorted(retained_returns)
 
     def reconcile_coverage():
         if args.require_complete_native_repositories:
@@ -2397,6 +2473,8 @@ def main(argv=None):
         if "unverified" in statuses
         else "retirement_dependency"
         if has_dependencies
+        else retained_return.PENDING
+        if retained_returns
         else "verified_clear"
     )
     report.update(
@@ -2406,7 +2484,11 @@ def main(argv=None):
         status=status,
     )
     print(json.dumps(report, sort_keys=True))
-    return 2 if status == "unverified" else int(has_dependencies)
+    return (
+        2
+        if status in ("unverified", retained_return.PENDING)
+        else int(has_dependencies)
+    )
 
 
 if __name__ == "__main__":

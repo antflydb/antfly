@@ -1349,6 +1349,9 @@ fn installApplyStateMachines(
         .alloc = alloc,
         .applied_sink = applied_sink,
         .snapshot_builder = data_snapshot_builder,
+        // The WAL provider resolves linked and externally supplied bindings
+        // into the one registry that owns both persistence and apply.
+        .returns = if (prepared.owned_wal_replica_provider) |provider| provider.cfg.raft_returns else &.{},
         .delegate = delegate,
     };
 

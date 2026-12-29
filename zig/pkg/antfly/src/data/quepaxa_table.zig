@@ -2407,6 +2407,33 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return self.batchRouted(a, fence, table, incoming, cancellation, null, null, false, null, null, null);
         }
 
+        /// Commit one decoder barrier while every current voter is available.
+        /// Compaction, replacement and return captures share this transition.
+        pub fn prepareProtectedCompaction(self: *Self, context: operation.RequestContext) !u64 {
+            if (comptime !linked_storage) return error.UnsupportedOperation;
+            const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            if (!projection.snapshot_transfer_configured) return error.ApplicationDecoderUnavailable;
+            try context.ensureActive();
+            try self.peer.requireDecoderVersion(protected_snapshot_decoder_version);
+            const group = self.peer.log.config.group;
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            for (0..self.max_rounds) |_| {
+                try context.ensureActive();
+                const prefix = try self.peer.readBarrier(self.sink, random, self.max_entries, self.max_rounds);
+                const active = try projection.raftBatchProtocolVersionForRequest(group);
+                if (active > protected_snapshot_decoder_version) return error.WrongHandoffApplication;
+                if (active == protected_snapshot_decoder_version) return prefix;
+                const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(self.peer.alloc, self.binding.table, protected_snapshot_decoder_version);
+                defer self.peer.alloc.free(barrier);
+                _ = self.peer.submitAfter(prefix, random.int(u128) | 1, barrier, random, self.max_rounds) catch |err| switch (err) {
+                    error.PrefixChanged => continue,
+                    else => return err,
+                };
+            }
+            return error.ProposalBudgetExhausted;
+        }
+
         pub fn controlReturnSource(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, command: return_source.Command, context: operation.RequestContext) anyerror![]u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (comptime !@hasDecl(Sink, "prepareRaftReturnSnapshot")) return error.UnsupportedOperation;
@@ -2414,7 +2441,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 return error.WrongReplicaPlacement;
             if (!self.return_source_mutex.tryLock()) return error.RaftReturnSourceBusy;
             defer self.return_source_mutex.unlock(self.peer.io);
-            return return_source.execute(a, self.peer, self.sink, command, context);
+            return return_source.execute(a, self, command, context);
         }
 
         fn identifiedFingerprint(a: std.mem.Allocator, table: []const u8, req: types.BatchRequest, id: u128) !request_identity.Digest {

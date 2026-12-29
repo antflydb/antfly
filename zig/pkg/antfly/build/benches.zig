@@ -427,6 +427,25 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .strip = options.strip,
     });
     receipt_module.addImport("replication_checkpoint", antfly_imports.replication_checkpoint);
+    // The standalone receipt tests only borrow the manifest and cipher
+    // header codecs. Importing the server's catalog would bring this same
+    // handoff module back through antfly_root. The embedded suite owns
+    // tests of the codecs themselves.
+    const receipt_codecs = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/source_catalog_control.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = options.strip,
+    });
+    const codec_selection = b.addOptions();
+    codec_selection.addOption([]const []const u8, "names", &.{});
+    receipt_codecs.addOptions("antfly_local_test_sources", codec_selection);
+    receipt_codecs.addImport("antfly_test_source_root", receipt_module);
+    receipt_codecs.addImport("antfly_source_root", receipt_codecs);
+    receipt_codecs.addImport("antfly_platform", antfly_imports.platform);
+    receipt_codecs.addImport("antfly_cancellation", antfly_imports.cancellation);
+    receipt_codecs.addImport("antfly_runtime_abi", antfly_imports.runtime_abi);
+    receipt_module.addImport("antfly_local_sources", receipt_codecs);
     receipt_module.addImport("quepaxa", quepaxa_mod);
     receipt_module.addImport("raft_engine", raft_engine_mod);
     const receipt_tests = b.addTest(.{ .root_module = receipt_module });

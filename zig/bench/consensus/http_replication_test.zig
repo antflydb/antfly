@@ -184,32 +184,44 @@ test "QuePaxa HTTP repeats a truncated capability probe within budget but never 
     const H = transport.http_common;
     const Link = struct {
         inner: H.RequestExecutor,
-        calls: usize = 0,
-        lost: usize = 1,
-        mode: enum { deliver, expire, reject } = .deliver,
-        tag: ?@import("quepaxa").wire.Tag = null,
-        first_timeout: u32 = 0,
+        key: [32]u8,
+        calls: [members.len]usize = @splat(0),
+        mode: enum { deliver, truncate_twice, expire, reject } = .deliver,
+        frames: [2][32]u8 = undefined,
+        timeouts: [2]u32 = undefined,
 
         fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: H.HttpRequest) !H.HttpResponse {
             const link: *@This() = @ptrCast(@alignCast(ptr));
-            link.calls += 1;
+            const frame = try Log.PeerProtocol.decode(&link.key, 1 << 20, req.body);
+            const voter = std.mem.indexOfScalar(u64, &members, frame.to) orelse return error.UnknownVoter;
+            // Each voter has one worker. Its retry runs inline, and all workers
+            // join before this fixture is inspected or reused.
+            const attempt = link.calls[voter];
+            link.calls[voter] += 1;
             if (link.mode == .reject) return .{ .status = 503 };
             if (link.mode == .expire) {
                 try std.testing.io.sleep(.fromMilliseconds(3), .awake);
                 return error.UpstreamResponseTruncated;
             }
-            const tag = try Log.PeerProtocol.tag(req.body);
-            if (link.calls == 1) {
-                link.tag = tag;
-                link.first_timeout = req.timeout_ms.?;
-            } else if (link.calls == 2) {
-                try std.testing.expectEqual(link.tag.?, tag);
-                try std.testing.expect(req.timeout_ms.? <= link.first_timeout);
+            if (voter != 1) return link.inner.execute(alloc, req);
+            if (attempt < link.frames.len) {
+                std.crypto.hash.sha2.Sha256.hash(req.body, &link.frames[attempt], .{});
+                link.timeouts[attempt] = req.timeout_ms.?;
             }
             var response = try link.inner.execute(alloc, req);
-            if (link.calls > link.lost) return response;
+            if (attempt != 0 and link.mode != .truncate_twice) return response;
             response.deinit(alloc);
             return error.UpstreamResponseTruncated;
+        }
+
+        fn concurrent(_: *const anyopaque) bool {
+            return true;
+        }
+
+        fn expectProbeRetry(link: *const @This()) !void {
+            try std.testing.expectEqualSlices(usize, &.{ 0, 2, 1 }, &link.calls);
+            try std.testing.expectEqualSlices(u8, &link.frames[0], &link.frames[1]);
+            try std.testing.expect(link.timeouts[1] > 0 and link.timeouts[1] <= link.timeouts[0]);
         }
     };
 
@@ -223,29 +235,33 @@ test "QuePaxa HTTP repeats a truncated capability probe within budget but never 
     }
     const peer = &cluster.peers[0];
     const upstream = peer.transport;
-    var link: Link = .{ .inner = upstream };
-    peer.transport = .{ .ptr = &link, .vtable = &.{ .execute = Link.execute } };
+    const initial: Link = .{ .inner = upstream, .key = peer.log.config.peerKey(peer.config.key) };
+    var link = initial;
+    peer.transport = .{ .ptr = &link, .vtable = &.{ .execute = Link.execute, .supports_concurrent_requests = Link.concurrent } };
     defer peer.transport = upstream;
 
     try peer.requireDecoderVersion(45);
-    try std.testing.expectEqual(3, link.calls); // Two attempts for voter 1, one for voter 2.
-    link = .{ .inner = upstream, .lost = 2 };
+    try link.expectProbeRetry();
+    link = initial;
+    link.mode = .truncate_twice;
     try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
-    try std.testing.expectEqual(2, link.calls);
-    link = .{ .inner = upstream, .mode = .reject };
+    try link.expectProbeRetry();
+    link = initial;
+    link.mode = .reject;
     try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
-    try std.testing.expectEqual(1, link.calls);
-    link = .{ .inner = upstream, .mode = .expire };
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 1 }, &link.calls);
+    link = initial;
+    link.mode = .expire;
     peer.config.request_timeout_ms = 1;
     try std.testing.expectError(error.ApplicationDecoderUnavailable, peer.requireDecoderVersion(45));
-    try std.testing.expectEqual(1, link.calls);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 1 }, &link.calls);
 
     peer.config.request_timeout_ms = 2000;
-    link = .{ .inner = upstream };
+    link = initial;
     var rng = std.Random.DefaultPrng.init(41);
     var proposal = try peer.log.proposeWithPayload(1, Log.digest(1, "value"), 1, "value");
     try std.testing.expectError(error.UpstreamResponseTruncated, peer.vote(1, try proposal.request(1, rng.random())));
-    try std.testing.expectEqual(1, link.calls);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 0 }, &link.calls);
 }
 
 test "QuePaxa HTTP context activation requires fresh capability evidence from every voter" {
@@ -1950,20 +1966,33 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, crossed_req
     try applyReturnedRaftThrough(&returned, final_write.accepted.accepted_index);
     for (&returned) |*voter| try voter.expectRow("converged");
 
-    // Simulate an older binary accepting a proposal that a subsequent
-    // leader could commit even if its own admission hook rejects new ones.
-    const durable = returned[0].durable();
-    const last_index = try durable.storage().lastIndex();
-    const learner: raft_engine.core.ConfChange = .{ .change_type = .add_learner_node, .node_id = 24 };
-    const encoded = try learner.encode(a);
-    defer a.free(encoded);
-    try durable.groupStorage().persistReady(group_id, .{ .entries = &.{.{
-        .term = try durable.storage().term(last_index),
-        .index = last_index + 1,
-        .entry_type = .conf_change,
-        .data = encoded,
-    }} });
-    returned[0].close();
+    // Take the HTTP hosts offline before inspecting the raw return WAL.
+    // Current persistence must reject the change without advancing the log.
+    for (&returned) |*voter| voter.close();
+    {
+        var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = returned[0].root.? });
+        defer store.deinit();
+        var durable = try storage.WalReplicaState.initReturning(a, returned[0].root.?, raft_voters[0], .{}, migration, authorization.plan_digest, antfly.data.raft_return_writer.application(&store));
+        defer durable.deinit();
+        const last_index = try durable.storage().lastIndex();
+        const lsn = durable.wal.lastLsn();
+        const learner: raft_engine.core.ConfChange = .{ .change_type = .add_learner_node, .node_id = 24 };
+        const encoded = try learner.encode(a);
+        defer a.free(encoded);
+        const change: raft_engine.core.Entry = .{
+            .term = try durable.storage().term(last_index),
+            .index = last_index + 1,
+            .entry_type = .conf_change,
+            .data = encoded,
+        };
+        try std.testing.expectError(error.ConflictingHandoff, durable.groupStorage().persistReady(group_id, .{ .entries = &.{change} }));
+        try std.testing.expectEqual(last_index, try durable.storage().lastIndex());
+        try std.testing.expectEqual(lsn, durable.wal.lastLsn());
+
+        // Cold admission must also reject the same uncommitted change if an
+        // older writer persisted it before this guard was introduced.
+        try storage.wal_replica_state.ReturnTestFixture.appendLegacyChange(&durable, change);
+    }
     try std.testing.expectError(error.ConflictingHandoff, returned[0].open(raft_voters[0], migration, authorization.plan_digest, false));
 }
 
@@ -2143,13 +2172,67 @@ fn expectReturnedRaftReplay(voter: *ReturnedRaftVoter, command: []const u8, cano
         .entries = &forwarded,
     };
     try std.testing.expectError(error.ReturnRequestIdentityRequired, raft_group.raw_node.step(proposal));
+    // Neither a direct message nor a queued one can change the term or
+    // roster. Even after a restart, the queue still drains the next message.
+    const roster = try voter.durable().returnRoster();
+    const engine = &raft_group.raw_node.raft;
+    const term = engine.hard_state.current_term;
+    const tail = engine.log.lastIndex();
+    var entries = [_]raft_engine.core.Entry{.{ .index = tail + 1, .term = term + 1, .entry_type = .conf_change }};
+    var append: raft_engine.core.Message = .{
+        .msg_type = .append_entries,
+        .to = proposal.to,
+        .from = proposal.from,
+        .term = term + 1,
+        .log_index = tail,
+        .log_term = engine.log.lastTerm(),
+        .entries = &entries,
+    };
+    const membership_drops = host.metrics.returned_inbound_membership_drops;
+    try host.step(group_id, append);
+    try std.testing.expectEqual(term, engine.hard_state.current_term);
+    try std.testing.expectEqual(tail, engine.log.lastIndex());
+    // Lower terms and mismatched prefix probes need a normal Raft reply.
+    append.term = term - 1;
+    try std.testing.expect(roster.admitsInbound(engine, append));
+    append.term = term + 1;
+    append.log_term += 1;
+    try std.testing.expect(roster.admitsInbound(engine, append));
+    append.log_term -= 1;
+    append.entries = &.{};
+    try std.testing.expect(roster.admitsInbound(engine, append));
+    append.entries = &entries;
+    entries[0].entry_type = .normal;
+    try std.testing.expect(roster.admitsInbound(engine, append));
+    entries[0].entry_type = .conf_change_v2;
+
+    var snapshot: raft_engine.core.Message = .{
+        .msg_type = .snapshot,
+        .to = proposal.to,
+        .from = proposal.from,
+        .term = term + 1,
+        .snapshot = .{ .metadata = .{ .index = tail + 1, .term = term + 1, .conf_state = engine.conf_state } },
+    };
+    try std.testing.expect(roster.admitsInbound(engine, snapshot));
+    var unapproved = [_]u64{24};
+    snapshot.snapshot.?.metadata.conf_state.learners = &unapproved;
+    snapshot.snapshot.?.metadata.index = engine.log.committed;
+    try std.testing.expect(roster.admitsInbound(engine, snapshot));
+    snapshot.snapshot.?.metadata.index = tail + 1;
+    snapshot.term = term - 1;
+    try std.testing.expect(roster.admitsInbound(engine, snapshot));
+    snapshot.term = term + 1;
+
     const drops = host.metrics.returned_inbound_proposal_drops;
     try host.enqueueInboundBatch(.{
         .peer_id = host.cfg.local_node_id,
-        .groups = &.{.{ .group_id = group_id, .messages = &.{proposal} }},
+        .groups = &.{.{ .group_id = group_id, .messages = &.{ append, snapshot, proposal } }},
     });
     _ = try voter.managed.?.runProgressRoundBounded(32, 32);
+    try std.testing.expectEqual(membership_drops + 3, host.metrics.returned_inbound_membership_drops);
     try std.testing.expectEqual(drops + 1, host.metrics.returned_inbound_proposal_drops);
+    try std.testing.expectEqual(term, engine.hard_state.current_term);
+    try std.testing.expectEqual(tail, engine.log.lastIndex());
     try std.testing.expectError(error.ReturnRequestAlreadyApplied, host.runtime_host.proposeIdentifiedWithReceipt(group_id, 11, command, &first));
     try std.testing.expectError(error.MembershipChangeFenced, host.proposeConfChange(group_id, .{ .change_type = .add_node, .node_id = 24 }));
     var learner = [_]raft_engine.core.types.ConfChangeSingle{.{ .change_type = .add_learner_node, .node_id = 24 }};

@@ -20,10 +20,19 @@ const export_source = @import("return_export.zig");
 const operation = @import("antfly_local_sources").api_operation;
 
 pub const max_request_bytes = 2 * 1024 * 1024;
-pub const max_snapshot_bytes = 32 * 1024 * 1024;
-const max_entries = 4096;
+pub const max_snapshot_bytes = @import("return_image.zig").max_source_snapshot_bytes;
+const max_entries = handoff.max_protected_receipts;
 
 pub const Command = union(enum) {
+    // A protocol activation changes durable state, so it needs a separate
+    // grant bound to the exact source configuration. Drafts stay read-only.
+    prepare_protected_compaction: struct {
+        group: u64,
+        table: []const u8,
+        incarnation: [32]u8,
+        epoch: u64,
+        voters: []const u64,
+    },
     draft: struct {
         destination: export_source.Destination,
         entries: u64,
@@ -57,11 +66,14 @@ pub const Result = union(enum) {
             error.ParentNotSealed,
             error.ConfigurationSealed,
             error.WrongHandoffApplication,
+            error.InvalidApplicationSnapshot,
             error.MissingImageSourceAttestation,
             error.InvalidHandoffReceipt,
             => .{ 409, @errorName(err) },
             error.HandoffEntryLimitExceeded, error.HandoffSnapshotTooLarge => .{ 413, @errorName(err) },
             error.InvalidRaftReturnControl, error.InvalidHandoffPlan => .{ 400, @errorName(err) },
+            error.ApplicationDecoderUnavailable => .{ 426, @errorName(err) },
+            error.QuorumUnavailable,
             error.TableNotMounted,
             error.MetadataSnapshotUnavailable,
             error.RaftReturnSourceBusy,
@@ -88,9 +100,21 @@ pub const Port = struct {
     execute: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, Command, operation.RequestContext) Result,
 };
 
-pub fn execute(a: std.mem.Allocator, peer: anytype, checkpoint: anytype, command: Command, context: operation.RequestContext) ![]u8 {
+pub fn execute(a: std.mem.Allocator, mount: anytype, command: Command, context: operation.RequestContext) ![]u8 {
+    const peer = mount.peer;
+    const checkpoint = mount.sink;
     try context.ensureActive();
     switch (command) {
+        .prepare_protected_compaction => |request| {
+            const cfg = &peer.log.config;
+            if (request.group != cfg.group or request.epoch != cfg.epoch or
+                !std.mem.eql(u8, request.table, mount.binding.table) or
+                !std.meta.eql(cfg.incarnation, @as(?[32]u8, request.incarnation)) or
+                !std.mem.eql(u64, request.voters, &cfg.members)) return error.WrongReplicaPlacement;
+            if (!try checkpoint.raftReturnProtected()) return error.WrongHandoffApplication;
+            const index = try mount.prepareProtectedCompaction(context);
+            return std.json.Stringify.valueAlloc(a, .{ .applied_index = index }, .{});
+        },
         .draft => |draft_request| {
             if (draft_request.entries == 0 or draft_request.entries > max_entries or
                 draft_request.snapshot_bytes == 0 or draft_request.snapshot_bytes > max_snapshot_bytes or
@@ -120,20 +144,24 @@ pub fn execute(a: std.mem.Allocator, peer: anytype, checkpoint: anytype, command
             try approval.require();
             const plan = approval.plan;
             if (!plan.identified_rows or plan.image_source != peer.log.config.node) return error.InvalidRaftReturnControl;
-            if (try peer.approvedRaftReturnCut(plan.cut, approval.approved)) |cut|
-                return std.json.Stringify.valueAlloc(a, .{ .cut = cut }, .{});
-            var draft = try peer.draftRaftReturn(checkpoint, .{
-                .migration = plan.migration,
-                .group = plan.target_group,
-                .incarnation = plan.target_incarnation,
-                .voters = plan.target_voters,
-                .image_source = plan.image_source,
-                .identified_rows = plan.identified_rows,
-            }, .{ .entries = max_entries, .snapshot_bytes = max_snapshot_bytes });
-            defer draft.deinit();
-            if (!std.mem.eql(u8, &try draft.plan.digest(), &approval.approved)) return error.ConflictingHandoff;
-            try checkpoint.recordVerifiedRaftReturnImage(approval.approved);
+            const sealed = try peer.approvedRaftReturnCut(plan.cut, approval.approved);
+            {
+                try peer.mutex.lock(peer.io);
+                defer peer.mutex.unlock(peer.io);
+                if (plan.protected_native != try checkpoint.raftReturnProtected()) return error.WrongHandoffApplication;
+                if (plan.protected_native) {
+                    const key = handoff.voterKey(peer.config.key, peer.log.config.group, peer.log.config.node);
+                    try export_source.verifyPinned(peer.alloc, peer.log, checkpoint, plan, key, max_entries);
+                }
+            }
+            if (!plan.protected_native and sealed == null) {
+                var draft = try peer.draftRaftReturn(checkpoint, .fromPlan(plan), .{ .entries = max_entries, .snapshot_bytes = max_snapshot_bytes });
+                defer draft.deinit();
+                if (!std.mem.eql(u8, &try draft.plan.digest(), &approval.approved)) return error.ConflictingHandoff;
+                try checkpoint.recordVerifiedRaftReturnImage(approval.approved);
+            }
             try context.ensureActive();
+            if (sealed) |cut| return std.json.Stringify.valueAlloc(a, .{ .cut = cut }, .{});
             const entropy: std.Random.IoSource = .{ .io = peer.io };
             const cut = try peer.sealApprovedRaftReturn(plan, approval.approved, entropy.interface(), 16);
             return std.json.Stringify.valueAlloc(a, .{ .cut = cut }, .{});

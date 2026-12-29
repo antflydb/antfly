@@ -29,6 +29,8 @@ pub const lsm_backend = @import("antfly_local_sources").storage_lsm_backend;
 
 test {
     _ = runtime;
+    _ = @import("replication/return_export.zig");
+    _ = @import("replication/handoff.zig");
     _ = @import("data/runtime_status_group_index_test.zig");
     _ = @import("quepaxa/follower.zig");
     _ = @import("quepaxa/handoff_client.zig");
@@ -2412,7 +2414,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                                     defer target_projection.snapshot_transfer_configured = false;
                                     target_bound.owner.raft_directory_keys = !transfer;
                                     defer target_bound.owner.raft_directory_keys = false;
-                                    try std.testing.expectError(error.UnsupportedRaftReturnHost, target_apply.stageNativeRaftReturn(node, journal, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts));
+                                    try std.testing.expectError(error.UnsupportedRaftReturnHost, target_apply.stageNativeRaftReturn(node, journal, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts, null));
                                 }
                                 if (phase == .reject_publication)
                                     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, layout.root_dir, .{}));
@@ -2435,7 +2437,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                             const source_catalog: *Catalog = @ptrCast(@alignCast(catalog_source.ptr));
                             source_catalog.reject_publication.store(true, .release);
                             defer source_catalog.reject_publication.store(false, .release);
-                            try std.testing.expectError(error.CatalogChanged, target_apply.stageNativeRaftReturn(node, journal, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts));
+                            try std.testing.expectError(error.CatalogChanged, target_apply.stageNativeRaftReturn(node, journal, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts, null));
                             try std.testing.expectError(error.RaftReplicaSealed, WalState.init(a, layout, journal));
                             return;
                         }
@@ -2471,10 +2473,16 @@ test "QuePaxa routed rows survive a linked owner restart" {
                             }, .{});
                             defer a.free(envelope);
                             try bundle_dir.writeFile(io, .{ .sub_path = "return.json", .data = envelope });
+                            // Reject missing or crossed approval before opening even
+                            // the first snapshot member. It does not exist yet.
+                            try std.testing.expectError(error.RaftReturnAuthorizationRequired, Bundle.open(a, io, bundle_path, &.{}));
+                            var crossed = approval.plan_digest;
+                            crossed[0] ^= 1;
+                            try std.testing.expectError(error.ConflictingHandoff, Bundle.open(a, io, bundle_path, &.{.{ .plan = signed.plan, .authorized = crossed }}));
                             try bundle_dir.writeFile(io, .{ .sub_path = "snapshot.bin", .data = signed.image().bytes });
                             if (signed.image().manifest.len != 0)
                                 try bundle_dir.writeFile(io, .{ .sub_path = "snapshot-manifest.bin", .data = signed.image().manifest });
-                            var bundle = try Bundle.open(a, io, bundle_path);
+                            var bundle = try Bundle.open(a, io, bundle_path, &.{.{ .plan = signed.plan, .authorized = approval.plan_digest }});
                             defer bundle.deinit();
                             try std.testing.expectEqual(group, bundle.metadata.target_group);
                             try signed.plan.verifyImage(approval, bundle.metadata.seals, bundle.image, bundle.metadata.receipts);
@@ -2485,7 +2493,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                         }
                         if (phase == .resume_checkpoint) {
                             if (directory.keyring != null) {
-                                try std.testing.expectError(error.LsmDirectoryKeyRequired, target_apply.stageNativeRaftReturn(node, .{}, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts));
+                                try std.testing.expectError(error.LsmDirectoryKeyRequired, target_apply.stageNativeRaftReturn(node, .{}, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts, null));
                                 try std.testing.expectError(error.UnsupportedSnapshotPayloadVersion, snapshot_store.validateWithReceipt(a, io, layout.snapshot_dir, signed.plan.cut, prepared.term));
                             }
                             try std.testing.expectError(error.RaftReplicaSealed, WalState.init(a, layout, journal));
@@ -2502,7 +2510,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                             try std.testing.expect(staged_payload.matchesImage(prepared.image.bytes, prepared.image.manifest));
                         }
 
-                        try target_apply.stageNativeRaftReturn(node, journal, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts);
+                        try target_apply.stageNativeRaftReturn(node, journal, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts, null);
                         const current = (try target_projection.latestBatch(signed.plan.target_group)) orelse return error.MissingHandoffOrigin;
                         try std.testing.expectEqual(signed.plan.cut, current.commit_index);
                         try target_projection.verifyRaftReturnReceipts(group, signed.plan.cut, approval.plan_digest, current.commit_index);
@@ -6579,7 +6587,7 @@ const QuePaxaWorkHandoff = struct {
             var projection = try ApplyStore.init(a, .{ .root_dir = self.root.?, .native_source_delegate = true, .context = self.owner.context.handle });
             defer projection.deinit();
             self.machine.topology_apply_store = &projection;
-            try self.machine.stageNativeRaftReturn(node, .{}, binding, draft.plan, auth, seals, draft.image(), draft.receipts);
+            try self.machine.stageNativeRaftReturn(node, .{}, binding, draft.plan, auth, seals, draft.image(), draft.receipts, null);
         }
 
         fn describe(ptr: *anyopaque, record: app.raft.catalog.ReplicaRecord) !raft_engine.runtime.ReplicaDescriptor {

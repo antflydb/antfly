@@ -6407,15 +6407,23 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         for path in (
             "raft/managed_host.zig",
             "data/runtime.zig",
-            "quepaxa/application_snapshot.zig",
         ):
             body = (src / path).read_text()
             self.assertIn(".Image.classify(", body, path)
-        validation = function_flow(
-            (src / "quepaxa/application_snapshot.zig").read_text(), "validateNative"
+        for path, method in (
+            ("quepaxa/application_snapshot.zig", "validateNative"),
+            ("replication/handoff.zig", "requireImageClass"),
+        ):
+            self.assertIn(
+                ".Image.requireNative(", function_flow((src / path).read_text(), method)
+            )
+        dispatch = function_flow(
+            (src / "replication/native_snapshot_delegate.zig").read_text(),
+            "requireNative",
         )
-        self.assertIn("formatForManifest(manifest)!=format", validation)
-        self.assertIn("Image.classify(prefix)", validation)
+        self.assertIn("nativeForManifest(manifest)!=required", dispatch)
+        self.assertIn("classify(prefix)", dispatch)
+        self.assertIn("actual!=required", dispatch)
 
     def test_filtered_lookup_capabilities_and_public_entry_points(self):
         # New adapters that promise owner-side filtering need integration coverage.
@@ -8807,9 +8815,38 @@ class StorageKeyPolicy(unittest.TestCase):
         self.assertNotIn("fn verifyTransferKeys(", shared)
         self.assertEqual(
             list(operations(shared, {"verifyBackendTransferKeys"})),
-            [("verifyTransfer", "verifyBackendTransferKeys")],
+            [
+                ("verifyRetained", "verifyBackendTransferKeys"),
+                ("verifyReturnTransfer", "verifyBackendTransferKeys"),
+            ],
         )
-        verify = function_flow(shared, "verifyTransfer")
+        recovery = function_flow(shared, "verifyReturnTransfer")
+        self.assertIn("self.verifyBackendTransferKeys(.raft,", recovery)
+        self.assertIn(
+            ".target=.{.cut=cut,.plan=plan,.receipts=expected_receipts,", recovery
+        )
+        self.assertIn("keys.primary==nullorkeys.witness==null", recovery)
+        self.assertNotIn("returnkeys", recovery)
+        inspect = function_flow(shared, "verifyBackendTransferKeys")
+        for gate in (
+            "input.inspectReturn(a,group,check,index)",
+            "origin.requirement.require(",
+        ):
+            self.assertLess(
+                inspect.index(gate), inspect.index("keys.native_return=origin.report;")
+            )
+        self.assertLess(
+            inspect.index("tryinput.finish();"), inspect.index("returnkeys;")
+        )
+        self.assertIn(
+            "self.verifyRetained(.inventory,", function_flow(shared, "verifyTransfer")
+        )
+        source = function_flow(shared, "verifyReturnSource")
+        self.assertLess(
+            source.index("self.backend!=.quepaxa"),
+            source.index("self.verifyRetained(.source,"),
+        )
+        verify = function_flow(shared, "verifyRetained")
         self.assertLess(
             verify.index("authority.verifyBackendTransferKeys(self.backend,"),
             verify.index("trytransfer.pin.check(self.io);self.keys=keys;"),
@@ -8820,6 +8857,9 @@ class StorageKeyPolicy(unittest.TestCase):
             report.index("self.keysorelsereturnnull;"),
         )
         self.assertIn(".transfer_dependencies=keys.descriptors()", report)
+        self.assertIn(
+            "self.keysorelsereturnnull;", function_flow(shared, "nativeReturn")
+        )
 
         raft = (root / "raft/storage/snapshot_rotation.zig").read_text()
         archive = (root / "data/quepaxa_history_archives.zig").read_text()
@@ -8945,6 +8985,271 @@ class StorageKeyPolicy(unittest.TestCase):
             stage.index("tryapplication.requireRaftReturnStaging();"),
             stage.index("openReturnStaging("),
         )
+
+    def test_protected_return_reuses_the_committed_source_and_receipts(self):
+        root = ROOT / "antfly/src"
+        mount = (root / "data/quepaxa_table.zig").read_text()
+        activation = function_flow(mount, "prepareProtectedCompaction")
+        self.assertLess(
+            activation.index("self.peer.requireDecoderVersion("),
+            activation.index("self.peer.submitAfter("),
+        )
+        self.assertIn(
+            "self.mount.prepareProtectedCompaction(",
+            function_flow(
+                (root / "data/quepaxa_replica.zig").read_text(),
+                "prepareProtectedCompaction",
+            ),
+        )
+        source = (root / "replication/return_source_control.zig").read_text()
+        control = function_flow(source, "execute")
+        for check in (
+            "request.epoch!=cfg.epoch",
+            "request.voters,&cfg.members",
+            "checkpoint.raftReturnProtected(",
+        ):
+            self.assertLess(
+                control.index(check), control.index("mount.prepareProtectedCompaction(")
+            )
+
+        wal = (root / "raft/storage/wal_replica_state.zig").read_text()
+        for method, expected in (
+            ("stageRaftReturnImage", 2),
+            ("initReturningFormat", 3),
+        ):
+            self.assertEqual(
+                expected, function_flow(wal, method).count("plan.receipts_sha256")
+            )
+        storage = root / "data/storage"
+        for filename, method, pin in (
+            ("native_return_transfer.zig", "verifyStaged", "&expected_receipts"),
+            ("managed_apply_snapshot.zig", "inspectReturn", "&binding.receipts"),
+            ("apply_store.zig", "verifyRaftReturnReceipts", "&digest"),
+        ):
+            with self.subTest(method=method):
+                verify = function_flow((storage / filename).read_text(), method)
+                self.assertIn("!std.mem.eql(u8,&manifest.digest," + pin + ")", verify)
+        handoff = (root / "replication/handoff.zig").read_text()
+        self.assertIn(
+            "if(self.protected_native)returnprotectedReceiptHash(",
+            function_flow(handoff, "receiptHash"),
+        )
+        self.assertIn(
+            "handoff.protectedReceiptHash(",
+            function_flow(
+                (root / "data/native_return_inventory.zig").read_text(), "verify"
+            ),
+        )
+
+    def test_protected_return_authenticates_each_owner_before_publication(self):
+        root = ROOT / "antfly/src"
+        runtime = (root / "data/runtime.zig").read_text()
+        stage = function_flow(runtime, "stageNativeReturnBundle")
+        source = stage.index("plan.verifyImage(")
+        prepared = stage.index("projection.prepareNativeReturn(")
+        provision = stage.index("provider.journalConfig(")
+        self.assertLess(source, prepared)
+        self.assertLess(prepared, provision)
+        self.assertLess(
+            stage.index(
+                "projection.snapshot_transfer_configured!=plan.protected_native"
+            ),
+            prepared,
+        )
+        wal = (root / "raft/storage/wal_replica_state.zig").read_text()
+        install = function_flow(wal, "stageRaftReturnImage")
+        self.assertLess(
+            install.index("plan.verifyImage("), install.index("openReturnStaging(")
+        )
+        self.assertLess(
+            install.index("cfg.wal.directory_keyring==null"),
+            install.index("openReturnStaging("),
+        )
+        # Guard-only retry authenticates the original recipient copy. On a
+        # new return the exact ciphertext must be durable before installation.
+        resume = install.index("directory.readProtectedIfPresent(")
+        initial = install.index("directory.publish(")
+        self.assertLess(resume, initial)
+        self.assertLess(
+            install.index("application.verifyStagedNativeReturn(", resume),
+            install.index("application.installRaftReturnImage(", resume),
+        )
+        self.assertLess(initial, install.rindex("application.installRaftReturnImage("))
+        recover = function_flow(wal, "initReturningFormat")
+        for check in (
+            "verifyStagedNativeReturn(",
+            "verifyReturnCheckpoint(",
+            "verifyNativeRaftReturn(",
+            "verifyRaftReturn(",
+        ):
+            self.assertLess(
+                recover.index(check),
+                recover.index("self.cleanupOrphanSnapshotPayloads("),
+            )
+        transfer = (root / "data/storage/native_return_transfer.zig").read_text()
+        derive = function_flow(transfer, "derive")
+        self.assertLess(
+            derive.index("Verified.open("),
+            derive.index("native.prepareRetargetedManaged("),
+        )
+        operations = (
+            "handoff.OrderedReceipts.forProtectedReturn(",
+            "&ordered.digest,&plan.receipts_sha256",
+            "Verified.open(",
+            "native.prepareRetargetedManaged(",
+            "trywriteProjection(",
+            "trytransfer.write(",
+            "limit.written!=transfer.size",
+            "trysealed.stream.finish()",
+            "authority.sealWitness(",
+        )
+        positions = [derive.index(step) for step in operations]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(1, derive.count("std.Io.Writer.Allocating.init("))
+        emission = function_flow(
+            (root / "data/native_raft_return.zig").read_text(), "appendReceiptControls"
+        )
+        self.assertNotIn("Allocating", emission)
+        self.assertNotIn("dupe(", emission)
+        self.assertIn("tryordered.write(writer,writeControl)", emission)
+        self.assertEqual(derive.count("authority.transferNativeKeys("), 2)
+
+    def test_native_return_reads_pin_authenticated_files_until_completion(self):
+        root = ROOT / "antfly/src"
+        inventory = function_flow(
+            (root / "data/native_return_inventory.zig").read_text(), "verify"
+        )
+        shared = (root / "data/native_raft_return.zig").read_text()
+        source, consumer = shared.split("pub const Bundle = struct", 1)
+        self.assertEqual(function_flow(source, "open").count("Published.openFile("), 1)
+        members = function_flow(source, "openMembers")
+        self.assertEqual(members.count("Published.openFile("), 2)
+        self.assertLess(
+            members.index("tryrequireMembers("), members.index("Published.openFile(")
+        )
+        final = function_flow(source, "requireCurrent")
+        for member in ("self.controls", "members.payload", "manifest"):
+            self.assertIn(f"try{member}.requireCurrent(io,current)", final)
+        stage = function_flow(consumer, "open")
+        self.assertLess(
+            stage.index("tryentry.validate()"), stage.index("source.openMembers(")
+        )
+        self.assertLess(
+            stage.rindex("BundleSource.read("), stage.index("source.requireCurrent(")
+        )
+        self.assertIn("source.openMembers(io,true)", inventory)
+        self.assertLess(
+            inventory.index("checkpoint.verifyReturnSource("),
+            inventory.index("source.requireCurrent("),
+        )
+        store = (root / "raft/storage/snapshot_payload_store.zig").read_text()
+        for name, authenticated in (
+            ("readProtectedIfPresent", "opened.body("),
+            ("verifyReturnCheckpoint", "stream.finish("),
+        ):
+            with self.subTest(reader=name):
+                flow = function_flow(store, name)
+                self.assertLess(
+                    flow.index("Published.openFile("),
+                    flow.index("protected.Open.init("),
+                )
+                self.assertLess(
+                    flow.index("protected.Open.init("), flow.index(authenticated)
+                )
+                self.assertLess(
+                    flow.index(authenticated), flow.index("published.requireCurrent(")
+                )
+
+    def test_returned_raft_snapshot_keeps_the_sealed_witness_on_followers(self):
+        root = ROOT / "antfly/src/raft"
+        wal = (root / "storage/wal_replica_state.zig").read_text()
+        source = function_flow(wal, "storageSnapshot")
+        self.assertLess(
+            source.index("tryself.publishedSnapshotReceipt("),
+            source.index("tryself.snapshotDirectory().readReturnTransfer("),
+        )
+        publication = function_flow(wal, "publishReceivedSnapshot")
+        checks = [
+            "guard.transfer",
+            "trywire.decode(snapshot.data)",
+            "tryadmission.application.verifyReturnCheckpoint(",
+            "image.manifest,&input,binding.receipts",
+            "input.bufferedLen()!=0",
+            "self.snapshotDirectory().publish(self.alloc,id,image)",
+        ]
+        offsets = [publication.index(step) for step in checks]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertIn("wire.framed(snapshot.data)", publication)
+        self.assertIn(
+            "tryself.publishReceivedSnapshot(",
+            function_flow(wal, "publishSnapshotPayload"),
+        )
+        worker = function_flow(wal.split("const AppendTask = struct", 1)[1], "persist")
+        self.assertLess(
+            worker.index("tryowner.publishReceivedSnapshot("),
+            worker.index("owner.wal.append("),
+        )
+        apply = (root / "state_machine/data.zig").read_text()
+        received = function_flow(apply, "applicationSnapshot")
+        self.assertIn("Binding.find(self.returns,group)", received)
+        self.assertLess(
+            received.index("binding.plan.protected_native"),
+            received.index("trywire.decode("),
+        )
+        self.assertIn(
+            "if(wire.framed(value.data))returnerror.UnsupportedRaftReturnHost", received
+        )
+        self.assertIn(
+            "provider.cfg.raft_returns", (root / "managed_host.zig").read_text()
+        )
+
+    def test_returned_wal_keeps_approved_membership_through_ingress_and_reopen(self):
+        root = ROOT / "antfly/src/raft"
+        host = (root / "host.zig").read_text()
+        for entry in ("step", "drainInboundMessages"):
+            with self.subTest(entry=entry):
+                flow = function_flow(host, entry)
+                self.assertLess(
+                    flow.index("self.dropReturnedMessage("),
+                    flow.index("self.runtime_host.step"),
+                )
+        self.assertIn(
+            "guard.roster.admitsInbound(", function_flow(host, "dropReturnedMessage")
+        )
+
+        wal = (root / "storage/wal_replica_state.zig").read_text()
+        for method, check, effect in (
+            ("beginReady", "guard.roster.requireReady(", "self.async_enabled=true"),
+            (
+                "persistReadyInternal",
+                "guard.roster.requireReady(",
+                "self.stats.persist_ready_calls+=",
+            ),
+            (
+                "beginCompactSnapshot",
+                "self.requireReturnSnapshot(",
+                "self.alloc.create(",
+            ),
+            (
+                "compactSnapshot",
+                "self.requireReturnSnapshot(",
+                "self.publishSnapshotPayload(",
+            ),
+            (
+                "compactSnapshotArtifact",
+                "self.requireReturnSnapshot(",
+                "self.snapshotDirectory().publish(",
+            ),
+            ("initReturningFormat", "self.pinReturn(", "self.recoverRecords("),
+        ):
+            with self.subTest(method=method):
+                flow = function_flow(wal, method)
+                self.assertLess(flow.index(check), flow.index(effect))
+        replay = function_flow(wal, "load")
+        self.assertIn("guard.roster.requireReady(", replay)
+        for field in ("conf_state", "snapshot_state", "entries_state.items"):
+            self.assertIn("self.store." + field, replay)
+        self.assertIn("guard.roster.matches(", function_flow(wal, "setConfState"))
 
     def test_handoff_and_online_voter_share_the_journal_owner(self):
         server = ROOT / "antfly/src"
@@ -9650,6 +9955,40 @@ class StorageKeyPolicy(unittest.TestCase):
             "verifyValuePagesAtCheckpoint(", function_flow(lite, "resolveMerged")
         )
 
+    def test_released_secret_reader_is_not_a_storage_envelope_codec(self):
+        common = ROOT / "antfly-embedded/src/common"
+        record = (common / "secret_record.zig").read_text()
+        encode = function_flow(record, "encode")
+        self.assertLess(
+            encode.index(
+                "if(wrapped.cipher!=.aes256_gcm)returnerror.UnsupportedVersion;"
+            ),
+            encode.index("Aes.encrypt("),
+        )
+        self.assertIn("out[4..6],aes_version,", encode)
+        self.assertIn("out[6..8],aes_algorithm,", encode)
+        self.assertNotIn("Legacy.encrypt(", encode)
+        wrap = function_flow((common / "secret_keyring.zig").read_text(), "wrap")
+        self.assertIn("Aes.encrypt(", wrap)
+        self.assertNotIn("XChaCha.encrypt(", wrap)
+        # Reject an older envelope before consulting the key provider.
+        unlock = function_flow(record, "unlock")
+        self.assertIn(
+            "constview=trydecode(encoded);"
+            "if(view.cipher!=.aes256_gcm)returnerror.UnsupportedVersion;",
+            unlock,
+        )
+        self.assertLess(unlock.index("view.cipher!="), unlock.index("authenticate("))
+        # Published AFSE v1 credentials still pass through authenticated open.
+        self.assertIn(
+            "tryauthenticate(provider,expected,record,result.bytes);",
+            function_flow(record, "open"),
+        )
+        self.assertIn(
+            ".xchacha20_poly1305=>Legacy.decrypt(",
+            function_flow(record, "authenticate"),
+        )
+
     def test_retained_scans_consume_authenticated_dependencies(self):
         storage = ROOT / "antfly/src/raft/storage"
         physical = (storage / "retained_physical_generation.zig").read_text()
@@ -9798,8 +10137,40 @@ class StorageKeyPolicy(unittest.TestCase):
         )
         self.assertIn("trytarget.writeRun(", checkpoint)
         self.assertLess(
-            checkpoint.index("enrollment=tryStreamingEnrollment.initManagedControl("),
+            checkpoint.index("enrollment=tryreadManagedControls("),
             checkpoint.index("fs.createFilePortable("),
+        )
+        managed = function_flow(wire, "readManagedControls")
+        for role in ("manifest", "envelope"):
+            self.assertLess(
+                managed.index(f"readManagedControl(alloc,cursor,.{role},"),
+                managed.index("StreamingEnrollment.initManagedControl("),
+            )
+        retarget = function_flow(wire, "retargetCheckpoint")
+        prepare = function_flow(
+            wire.split("const RetargetCheckpoint = struct", 1)[1], "prepare"
+        )
+        self.assertIn("tryreadManagedControls(", prepare)
+        self.assertEqual(
+            2,
+            function_flow(wire, "prepareRetargetedManaged").count(
+                "RetargetCheckpoint.prepare("
+            ),
+        )
+        self.assertNotIn("readManagedControls(", retarget)
+        self.assertLess(
+            retarget.index("cursor.overall.update("), retarget.index("tryemitBytes(")
+        )
+        self.assertLess(
+            retarget.index("trytarget.writeRun("), retarget.index("trytarget.finish()")
+        )
+        output = function_flow(
+            wire.split("pub const ManagedRetarget = struct", 1)[1], "write"
+        )
+        self.assertIn("deferself.release()", output)
+        self.assertEqual(2, output.count("tryretargetCheckpoint("))
+        self.assertLess(
+            output.index("trycursor.finish()"), output.index("tryout.writeAll(&digest)")
         )
         self.assertIn("if(protection!=.direct)", checkpoint)
         controls = function_flow(wire, "writeEnrolledControls")

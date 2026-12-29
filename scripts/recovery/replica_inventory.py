@@ -47,10 +47,16 @@ def collect_stopped(
     indexes=None,
     data_roots=False,
     auth_roots=(),
+    retained_returns=None,
 ):
     """Backend preparation resolves physical targets before any receipt is published."""
     register = EnvelopeRegister.load(replica_envelopes_pin)
-    roster = ReplicaRoster(members, retired_members)
+    retained_only = retained_returns is not None
+    if retained_only and (
+        backend != "QuePaxa" or not data_roots or voters or register is None
+    ):
+        raise ValueError("retained donors require registered QuePaxa data disks only")
+    roster = ReplicaRoster(members, retired_members, retained_only=retained_only)
     auth_pins = {}
     auth = catalog_auth_roots(auth_roots)
     auth_nodes = {}
@@ -146,6 +152,11 @@ def collect_stopped(
     roster.finish()
     manifest = {"version": 1, "copies": copies}
     validate_collection(manifest)
+    if retained_only:
+        from . import retained_return
+
+        retained_return.require_donors(retained_returns, copies)
+        manifest[retained_return.FIELD] = retained_returns
     if data_roots:
         require_data_auth(copies, Path(), auth_pins)
     else:

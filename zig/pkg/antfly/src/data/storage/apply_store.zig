@@ -1361,10 +1361,10 @@ pub const ApplyStore = struct {
 
     pub fn verifyRaftReturn(self: *ApplyStore, group_id: u64, cut: u64, plan: [32]u8, applied: u64) !void {
         if (self.native_source_delegate) return error.WrongHandoffApplication;
-        _ = try self.verifyRaftReturnReceipts(group_id, cut, plan, applied);
+        _ = try self.verifyRaftReturnReceipts(group_id, cut, plan, applied, null);
     }
 
-    pub fn verifyRaftReturnReceipts(self: *ApplyStore, group_id: u64, cut: u64, plan: [32]u8, applied: u64) !?return_receipts.NativeRequirement {
+    pub fn verifyRaftReturnReceipts(self: *ApplyStore, group_id: u64, cut: u64, plan: [32]u8, applied: u64, expected_receipts: ?[32]u8) !?return_receipts.NativeRequirement {
         if (self.no_sync) return error.WrongHandoffApplication;
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
@@ -1375,6 +1375,11 @@ pub const ApplyStore = struct {
         if (current.commit_index < applied or applied < cut) return error.IncompleteHandoff;
         const owner = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
         const manifest = try shard_state_store.verifyReturnedReceiptSet(&owner.store, cut, plan);
+        // Compare the approved import against this verified generation while
+        // its owner is pinned. Later Raft receipts are a separate journal.
+        if (expected_receipts) |digest| {
+            if (!std.mem.eql(u8, &manifest.digest, &digest)) return error.ConflictingHandoff;
+        }
         if (manifest.native_floor == null) {
             try shard_state_store.verifyRaftReceiptJournal(&owner.store, manifest, current.commit_index);
             return null;
@@ -5221,7 +5226,10 @@ test "data raft fresh return receipt survives reopen and cannot disappear from s
     try shard_state_store.verifyRetainedRaftReceipts(&owner.store, stream);
     try std.testing.expectError(error.ConflictingHandoff, shard_state_store.verifyRetainedRaftReceipts(&owner.store, try shard_state_store.GroupStateSnapshotStream.init(old_snapshot)));
     const manifest = try shard_state_store.verifyReturnedReceiptSet(&owner.store, 1, plan);
-    const rejected = (try store.verifyRaftReturnReceipts(group, 1, plan, entry.index)).?;
+    var wrong_receipts = manifest.digest;
+    wrong_receipts[0] ^= 1;
+    try std.testing.expectError(error.ConflictingHandoff, store.verifyRaftReturnReceipts(group, 1, plan, entry.index, wrong_receipts));
+    const rejected = (try store.verifyRaftReturnReceipts(group, 1, plan, entry.index, manifest.digest)).?;
     try std.testing.expectEqual(@as(u64, 0), rejected.last_success_index);
     try std.testing.expectError(error.InvalidGroupStateSnapshot, shard_state_store.verifyRaftReceiptJournal(&owner.store, manifest, 1));
 
@@ -5238,7 +5246,7 @@ test "data raft fresh return receipt survives reopen and cannot disappear from s
     const needed = return_receipts.NativeRequirement{ .floor = required, .last_success_index = required.index };
     success.index += 1;
     try store.completeIdentifiedRows(group, success, .success);
-    try std.testing.expectEqualDeep(needed, (try store.verifyRaftReturnReceipts(group, 1, plan, entry.index)).?);
+    try std.testing.expectEqualDeep(needed, (try store.verifyRaftReturnReceipts(group, 1, plan, entry.index, manifest.digest)).?);
     try std.testing.expectEqualDeep(needed, try store.verifiedReturnRequirement(&owner.store, group, manifest, 1, success.index));
 
     // A missing outcome for the original success must never lower the
@@ -5285,17 +5293,17 @@ test "data raft fresh return receipt survives reopen and cannot disappear from s
     var receipt_buffer: [return_receipts.max_record_len]u8 = undefined;
     try owner.store.put(&keyed, mismatched.encode(&receipt_buffer));
     try std.testing.expectError(error.ConflictingHandoff, store.verifiedReturnRequirement(&owner.store, group, manifest, 1, success.index));
-    try std.testing.expectError(error.ConflictingHandoff, store.verifyRaftReturnReceipts(group, 1, plan, success.index));
+    try std.testing.expectError(error.ConflictingHandoff, store.verifyRaftReturnReceipts(group, 1, plan, success.index, null));
     try owner.store.put(&keyed, saved);
 
     // A compacted command has no remaining per-entry term, but its success
     // must still be present in the primary. Its duplicate did not mutate it.
     try ApplyStore.pruneEntryIdentitiesThroughApplied(&owner.store, a, group, required.index);
-    const partial = (try store.verifyRaftReturnReceipts(group, 1, plan, success.index)).?;
+    const partial = (try store.verifyRaftReturnReceipts(group, 1, plan, success.index, null)).?;
     try std.testing.expectError(error.IncompleteHandoff, partial.require(required.namespace, required.index - 1, required.term));
     try partial.require(required.namespace, required.index, required.term);
     try ApplyStore.pruneEntryIdentitiesThroughApplied(&owner.store, a, group, success.index);
-    const compacted = (try store.verifyRaftReturnReceipts(group, 1, plan, success.index)).?;
+    const compacted = (try store.verifyRaftReturnReceipts(group, 1, plan, success.index, null)).?;
     try std.testing.expectEqualDeep(partial, compacted);
     try std.testing.expectError(error.ConflictingHandoff, store.verifiedReturnRequirement(&owner.store, group, manifest, 1, success.index));
 }

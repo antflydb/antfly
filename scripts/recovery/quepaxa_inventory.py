@@ -80,6 +80,7 @@ def collect_replicas(
     retired_members=(),
     replica_envelopes_pin=None,
     auth_roots=(),
+    retained_returns=None,
 ):
     """Collect the exact directory set for live and explicitly retired QuePaxa voters."""
     if not re.fullmatch(r"[0-9a-f]{32}", incarnation):
@@ -174,6 +175,7 @@ def collect_replicas(
         auth_roots=auth_roots,
         indexes=indexes,
         data_roots=validate_root is not None,
+        retained_returns=retained_returns,
     )
 
 

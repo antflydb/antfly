@@ -168,6 +168,61 @@ def test_resume_each_retained_name(stopped):
     assert sorted(writes) == sorted((root / "snapshots").rglob("*.snap"))
 
 
+@pytest.mark.parametrize("fault", [None, "drop", "reply", "retry"])
+def test_return_approval_persists_across_snapshot_rewrap(
+    stopped, tmp_path, monkeypatch, fault
+):
+    from test_verify_retained_backup_keys import history_transfer
+
+    _, args, writes = stopped
+    original = rotation.native_report
+    binding = dict(
+        cut=25, plan_sha256="ef" * 32, receipt_set_sha256="cd" * 32, receipt_count=3
+    )
+
+    def native(command, timeout):
+        row = original(command, timeout)
+        row.update(
+            history_transfer(
+                group=17,
+                backend="raft",
+                index=row["index"],
+                scope=row["transfer_scope"],
+            )
+        )
+        for role, descriptor in row["transfer_dependencies"].items():
+            row[f"{role}_key_id"] = descriptor["key_reference"] = "transfer"
+        row["native_return"] = dict(binding)
+        if fault == "reply" and row["changed"]:
+            row["native_return"]["receipt_count"] += 1
+        if writes and not row["changed"] and row["wrapping_key_id"] == "new":
+            if fault == "drop":
+                row.pop("native_return")
+            elif fault == "retry":
+                row["native_return"]["receipt_set_sha256"] = "ff" * 32
+        return row
+
+    monkeypatch.setattr(rotation, "native_report", native)
+    plan = tmp_path / "plan"
+    plan.write_text(json.dumps(rotation.run(args[: args.index("--plan")])))
+    args[-1] = hashlib.sha256(plan.read_bytes()).hexdigest()
+    if fault == "reply":
+        with pytest.raises(ValueError, match="rewrap changed snapshot identity"):
+            rotation.run([*args, "--advance"])
+    else:
+        assert len(rotation.run([*args, "--advance"])["pending"]) == 1
+        if fault:
+            with pytest.raises(ValueError, match="snapshot differs from approved cut"):
+                rotation.run([*args, "--advance"])
+        else:
+            done = rotation.run([*args, "--advance"])
+            assert not done["pending"] and rotation.run(args) == done
+            assert all(
+                row["native_return"] == binding for row in done["snapshots"].values()
+            )
+    assert len(writes) == (1 if fault else 2)
+
+
 @pytest.mark.parametrize(
     "change",
     [

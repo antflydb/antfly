@@ -44,6 +44,11 @@ including its session and change-journal envelopes.
 Version 4 also reconciles cold recovery of the planned live directory stores
 against an independently pinned operator report. List every other retained
 directory_key under voter_recovery.retained_directories by scope ID.
+For a fully retired QuePaxa donor scope, pin its approved native return
+digests under voter_recovery.retained_quepaxa_returns by scope ID. Require
+the independent replica envelope register, require_audit_pins and native key
+descriptors. The catalog keeps the source incarnation during cutover. The
+returned group must keep its exact target roster throughout a rolling run.
 Pin voter_recovery.rolling for a version 2 voter report with per-group
 quorum checks, successor-only restarts and a final cluster-wide check.
 Pin keyrings in each cluster for an exact available-key set per voter.
@@ -85,6 +90,7 @@ from recovery import (
     managed,
     object_transport,
     raft_rotation,
+    retained_return,
     s3_transport,
     tenant_backups,
     tenant_restore,
@@ -139,6 +145,7 @@ from recovery.key_dependency import (
     BACKUP_FORMATS,
     BACKUP_RECOVERY_CHECKS,
     NATIVE_PRIMARY_AFE_FORMAT,
+    NATIVE_RETURN_BUNDLE_FORMAT,
     ORDINARY_STATE_FORMAT,
     RAFT_DIRECTORY_FORMATS,
     EnvelopeDependency,
@@ -220,6 +227,7 @@ from recovery.rolling import (
     digest as checkpoint_digest,
 )
 from recovery import managed_generations
+from recovery.native_return import receipt_binding, source_binding
 from recovery.standby_seed import SEEDS
 from recovery.snapshots import (
     EBS,
@@ -280,6 +288,7 @@ from recovery.retained_bindings import (
     directory_bindings,
     history_bindings,
     local_copy_bindings,
+    match_native_return_bundle,
     match_raft_snapshot,
     reconcile_index_control_members,
 )
@@ -783,6 +792,9 @@ def read_plan(raw, base):
                 probe["report"] = str((base / probe["report"]).absolute())
         if name == "voter_recovery" and isinstance(recovery, dict):
             fields.update({"retained_directories", "rolling"} & recovery.keys())
+            if retained_return.FIELD in recovery:
+                fields.add(retained_return.FIELD)
+                retained_return.validate_pins(recovery, plan["scopes"])
             if "verify_restart_files" in recovery:
                 if (
                     recovery["verify_restart_files"] is not True
@@ -847,6 +859,7 @@ class FleetEvidence:
         self.raft_packages = RaftSnapshotIndex()
         self.directory_owners = {}
         self.retained_only_refs = set()
+        self.retained_returns = {}
         self.rotated_voters = {}
         self.snapshot_rotations = []
         self.rotation_bindings = voter_rotation.RotationBindings()
@@ -1597,6 +1610,12 @@ def match_report(entry, report, start, end, now, fleet):
             raise ValueError(
                 "secondary index coverage requires pinned inventory and audit"
             )
+        if not {"inventory", "report_sha256"} <= entry.keys() and any(
+            row.get("format") == NATIVE_RETURN_BUNDLE_FORMAT for row in report["copies"]
+        ):
+            raise ValueError(
+                "native return coverage requires pinned inventory and audit"
+            )
         if "inventory" not in entry and any(
             row.get("operator_wal_refs") or row.get("managed_generation_refs")
             for row in report.get("directory_envelope_coverage", [])
@@ -1630,6 +1649,17 @@ def match_report(entry, report, start, end, now, fleet):
             if mode != LOCAL or copy["status"] != "destruction_confirmed":
                 require_descriptors(copy)
     expected_status = "inventory_verified" if mode == GCS and not keys else status
+    if retained_return.FIELD in report:
+        if (
+            mode != LOCAL
+            or fleet is None
+            or entry.get("key_dependency_version") != 1
+            or "replica_envelopes" not in entry
+            or "inventory" not in entry
+        ):
+            raise ValueError("retained donors require a pinned fleet envelope audit")
+        if status == CLEAR:
+            expected_status = retained_return.PENDING
     if report["status"] != expected_status:
         raise ValueError("audit status differs from its evidence")
     return status
@@ -1656,6 +1686,9 @@ def match_local_artifact(item, row):
     if (field in item) != (field in row) or item.get(field) != row.get(field):
         raise ValueError("inherited journal differs from inventory")
     match_history_pin(item, row)
+    if fmt == NATIVE_RETURN_BUNDLE_FORMAT:
+        match_native_return_bundle(item, row)
+        return
     if fmt == "raft_snapshot":
         match_raft_snapshot(item, row)
         return
@@ -1821,14 +1854,32 @@ def match_local_inventory(
     raft_packages=None,
     rotation_members=None,
     retained_only_refs=None,
+    retained_returns=None,
     require_voter_controls=False,
 ):
     copies = {row["ref"]: row for row in report["copies"]}
-    expected = local_inventory(raw, key_descriptors=require_voter_controls)
+    donor_plans = {}
+    expected = local_inventory(
+        raw,
+        key_descriptors=require_voter_controls,
+        retained_returns=donor_plans,
+    )
+    if donor_plans or retained_return.FIELD in report:
+        if not donor_plans or sorted(donor_plans) != report.get(retained_return.FIELD):
+            raise ValueError("retained donor approvals differ from inventory")
+        if retained_returns is None:
+            raise ValueError("retained donors require live Raft voter recovery")
     directory_claims = set()
     if copies.keys() != {item["ref"] for item in expected}:
         raise ValueError("local retention references differ from inventory")
     bindings = []
+    for digest, plan in donor_plans.items():
+        bindings.append(source_binding(plan))
+        bindings.append(
+            receipt_binding(
+                digest, plan["target_group"], plan["cut"], plan["receipts_sha256"]
+            )
+        )
     controls, members = [], []
     for item in expected:
         row = copies[item["ref"]]
@@ -2043,6 +2094,8 @@ def match_local_inventory(
         raise ValueError("retained index control membership differs from inventory")
     if rotation_members is not None:
         rotation_members.extend(expected)
+    if donor_plans:
+        retained_returns.update(donor_plans)
     return bindings
 
 
@@ -2057,6 +2110,7 @@ def match_inventory(
     raft_packages=None,
     rotation_members=None,
     retained_only_refs=None,
+    retained_returns=None,
 ):
     """Replay each auditor's inventory parser after validating report uniqueness."""
     if hashlib.sha256(raw).hexdigest() != entry["inventory_sha256"]:
@@ -2084,6 +2138,7 @@ def match_inventory(
             raft_packages=raft_packages,
             rotation_members=rotation_members,
             retained_only_refs=retained_only_refs,
+            retained_returns=retained_returns,
             require_voter_controls=entry.get("key_dependency_version") == 1,
         )
     if mode == EBS:
@@ -2571,6 +2626,7 @@ def match_voter_recovery(
             or any(scan.receipts is not None for _, _, scan in reports.values())
         ):
             result["rolling"]["voter_key_index"] = key_index
+    retained_return.require_recovery(recovery, reports, planned, observed, owners)
     # Attach only after the complete roster and any rolling quorum checks
     # have passed. Historical directories are never live restart evidence.
     if not progress:
@@ -3626,6 +3682,8 @@ def reconcile(
                 else None
             )
             status = match_report(entry, report, start, end, verification_time(), fleet)
+            if retained_return.FIELD in report and "voter_recovery" not in recoveries:
+                raise ValueError("retained donors require live Raft voter recovery")
             if (
                 "backup_recovery" in recoveries
                 and "voter_recovery" not in recoveries
@@ -3677,6 +3735,9 @@ def reconcile(
                     else None,
                     retained_only_refs=fleet.retained_only_refs
                     if fleet is not None and entry["audit"] == LOCAL
+                    else None,
+                    retained_returns=fleet.retained_returns
+                    if "voter_recovery" in recoveries
                     else None,
                 )
                 if bindings:

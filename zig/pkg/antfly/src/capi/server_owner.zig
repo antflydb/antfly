@@ -5545,6 +5545,24 @@ pub fn dataApplyStoreProjection(
     const handle = asDataApplyStore(store_ptr) orelse return .invalid_argument;
     const alloc = handle.alloc;
     const encoded = switch (request.kind) {
+        .prepare_native_return, .verify_staged_native_return => blk: {
+            const verify = request.kind == .verify_staged_native_return;
+            if (request.group_id == 0 or request.after_sequence < 2 or (request.through_sequence != 0) != verify or
+                request.after_key.ptr == null or request.after_key.len == 0 or
+                request.after_key.len > @import("../data/native_raft_return.zig").TransferRequest.max_metadata or
+                (verify and request.after_key.len != data_raft_projection_wire.ReturnVerification.encodedLen(true)) or
+                request.range_start.ptr == null or request.range_start.len == 0 or
+                request.range_start.len > @import("../replication/return_image.zig").max_staged_snapshot_bytes or
+                request.range_end.ptr == null or request.range_end.len == 0 or
+                request.range_end.len > @import("../replication/return_image.zig").max_manifest_bytes or
+                request.max_entries != 0 or request.max_bytes != 0 or
+                !std.meta.eql(request.expected, kernel_owner_abi.DataApplyLatestResult{}) or
+                !std.mem.allEqual(u8, &request.root_incarnation_le, 0)) return .invalid_argument;
+            break :blk protectedNativeReturn(handle, request) catch |err| {
+                if (verify) return encodeRaftReturnProjectionFailure(alloc, out_result, err);
+                return storageOwnerStatusFromError(err);
+            };
+        },
         .verify_native_raft_import => blk: {
             if (request.group_id == 0 or request.after_sequence == 0 or request.after_key.ptr == null or request.after_key.len != 32 or
                 request.through_sequence != 0 or request.max_entries != 0 or request.max_bytes != 0 or
@@ -5560,7 +5578,11 @@ pub fn dataApplyStoreProjection(
             break :blk alloc.dupe(u8, &.{@backingInt(data_raft_projection_wire.ReturnStatus.ok)}) catch return .out_of_memory;
         },
         .verify_raft_return_receipts, .verify_native_raft_return, .raft_return_receipt => blk: {
-            const expected_len: usize = if (request.kind != .raft_return_receipt) 32 else data_raft_projection_wire.ReturnLookup.encoded_len;
+            const protected = request.kind == .verify_native_raft_return and handle.store.snapshot_authority != null;
+            const expected_len = if (request.kind == .raft_return_receipt)
+                data_raft_projection_wire.ReturnLookup.encoded_len
+            else
+                data_raft_projection_wire.ReturnVerification.encodedLen(protected);
             if (request.group_id == 0 or request.after_key.ptr == null or request.after_key.len != expected_len or
                 request.max_entries != 0 or request.max_bytes != 0 or
                 !std.meta.eql(request.expected, kernel_owner_abi.DataApplyLatestResult{}) or
@@ -5570,13 +5592,13 @@ pub fn dataApplyStoreProjection(
 
             if (request.kind != .raft_return_receipt) {
                 if (request.after_sequence == 0) return .invalid_argument;
-                const plan = request.after_key.slice()[0..32].*;
-                const required = handle.store.verifyRaftReturnReceipts(request.group_id, request.after_sequence, plan, request.through_sequence) catch |err|
+                const approval = data_raft_projection_wire.ReturnVerification.decode(request.after_key.slice(), protected) catch return .invalid_argument;
+                const required = handle.store.verifyRaftReturnReceipts(request.group_id, request.after_sequence, approval.plan, request.through_sequence, approval.expected_receipts) catch |err|
                     return encodeRaftReturnProjectionFailure(alloc, out_result, err);
                 if (request.kind == .verify_native_raft_return) {
                     if (!handle.store.native_source_delegate) return encodeRaftReturnProjectionFailure(alloc, out_result, error.WrongHandoffApplication);
                     const floor = required orelse return encodeRaftReturnProjectionFailure(alloc, out_result, error.MissingHandoffOrigin);
-                    verifyReturnedNativePrimary(alloc, &handle.store, request.group_id, floor) catch |err|
+                    verifyReturnedNativePrimary(alloc, handle, request.group_id, floor) catch |err|
                         return encodeRaftReturnProjectionFailure(alloc, out_result, err);
                 }
                 break :blk alloc.dupe(u8, &.{@backingInt(data_raft_projection_wire.ReturnStatus.ok)}) catch return .out_of_memory;
@@ -5778,7 +5800,80 @@ fn checkNativeImportPrimary(alloc: std.mem.Allocator, store: *data_raft_apply.Ra
     try fs_paths.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
 }
 
-fn verifyReturnedNativePrimary(alloc: std.mem.Allocator, store: *data_raft_apply.RaftApplyStore, group: u64, requirement: @import("../data/storage/raft_return_receipts.zig").NativeRequirement) !void {
+const ReturnCheckpointReader = struct {
+    request: *const kernel_owner_abi.DataApplyReturnCheckpoint,
+    remaining: u64,
+    interface: std.Io.Reader,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+        if (self.remaining == 0) return error.EndOfStream;
+        if (limit == .nothing) return 0;
+        var block: [16 * 1024]u8 = undefined;
+        const n: usize = @intCast(@min(self.remaining, limit.sliceConst(&block).len));
+        const count = self.request.read.?(self.request.context, &block, n);
+        if (count == 0 or count > n) return error.ReadFailed;
+        try w.writeAll(block[0..count]);
+        self.remaining -= count;
+        return count;
+    }
+};
+
+pub fn dataApplyVerifyReturnCheckpoint(store: ?*anyopaque, request: *const kernel_owner_abi.DataApplyReturnCheckpoint) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const handle = asDataApplyStore(store) orelse return .invalid_argument;
+    const payload = @import("../raft/storage/snapshot_payload_store.zig");
+    if (request.reserved != 0 or request.group_id == 0 or request.cut < 2 or request.index <= request.cut or request.term == 0 or
+        request.payload_len == 0 or request.payload_len > payload.max_payload_bytes or request.read == null or request.context == null or
+        request.manifest.ptr == null or request.manifest.len == 0 or request.manifest.len > payload.max_application_manifest_bytes or
+        std.mem.allEqual(u8, &request.plan, 0)) return .invalid_argument;
+    const keys = protectedReturnKeys(handle) catch |err| return storageOwnerStatusFromError(err);
+    const authority = handle.store.snapshot_authority.?;
+    var buffer: [16 * 1024]u8 = undefined;
+    var input: ReturnCheckpointReader = .{
+        .request = request,
+        .remaining = request.payload_len,
+        .interface = .{ .vtable = &.{ .stream = ReturnCheckpointReader.stream }, .buffer = &buffer, .seek = 0, .end = 0 },
+    };
+    authority.verifyReturnTransfer(handle.alloc, keys.mount.keyring.io, request.group_id, request.cut, request.plan, request.index, request.term, &input.interface, request.manifest.slice(), request.payload_len, request.expected_receipts) catch |err|
+        return storageOwnerStatusFromError(err);
+    if (input.remaining != 0 or input.interface.seek != input.interface.end) return storageOwnerStatusFromError(error.InvalidSnapshot);
+    return .ok;
+}
+
+fn protectedReturnKeys(handle: *DataApplyStoreHandle) !TableDirectoryKeys {
+    const ctx = handle.context orelse return error.UnsupportedRaftReturnHost;
+    const keys = ctx.table_directory_keys orelse return error.UnsupportedRaftReturnHost;
+    if (!handle.store.native_source_delegate or handle.store.no_sync or handle.store.managed_keys == null or
+        handle.store.snapshot_authority == null or keys.backend != .raft) return error.UnsupportedRaftReturnHost;
+    return keys;
+}
+
+fn protectedNativeReturn(handle: *DataApplyStoreHandle, request: *const kernel_owner_abi.DataApplyProjectionRequest) ![]u8 {
+    const alloc = handle.alloc;
+    const keys = try protectedReturnKeys(handle);
+    const authority = handle.store.snapshot_authority.?;
+    const image = @import("../replication/return_image.zig").Image{ .bytes = request.range_start.slice(), .manifest = request.range_end.slice() };
+    const transfer = @import("../data/storage/native_return_transfer.zig");
+    if (request.kind == .verify_staged_native_return) {
+        const approval = try data_raft_projection_wire.ReturnVerification.decode(request.after_key.slice(), true);
+        try transfer.verifyStaged(alloc, authority, request.group_id, request.after_sequence, request.through_sequence, approval.plan, image, approval.expected_receipts.?);
+        return alloc.dupe(u8, &.{@backingInt(data_raft_projection_wire.ReturnStatus.ok)});
+    }
+    if (image.bytes.len > @import("../replication/return_image.zig").max_source_snapshot_bytes)
+        return error.HandoffSnapshotTooLarge;
+    const metadata = try std.json.parseFromSlice(@import("../data/native_raft_return.zig").TransferRequest, alloc, request.after_key.slice(), .{});
+    defer metadata.deinit();
+    const proof = metadata.value;
+    if (proof.plan.target_group != request.group_id or proof.plan.cut != request.after_sequence)
+        return error.InvalidHandoffPlan;
+    const prepared = try transfer.derive(alloc, keys.mount.keyring.io, authority, proof.plan, proof.approved, image, proof.rows);
+    defer prepared.deinit(alloc);
+    return (data_raft_projection_wire.NativeReturn{ .term = prepared.term, .bytes = prepared.image.bytes, .manifest = prepared.image.manifest }).encode(alloc);
+}
+
+fn verifyReturnedNativePrimary(alloc: std.mem.Allocator, handle: *DataApplyStoreHandle, group: u64, requirement: @import("../data/storage/raft_return_receipts.zig").NativeRequirement) !void {
+    const store = &handle.store;
     const path = try backup_restore.groupDbPathFromReplicaRoot(alloc, store.root_dir, group);
     defer alloc.free(path);
     const io = if (store.backend_runtime) |runtime|
@@ -5789,14 +5884,25 @@ fn verifyReturnedNativePrimary(alloc: std.mem.Allocator, store: *data_raft_apply
         error.FileNotFound => return error.MissingHandoffOrigin,
         else => return err,
     };
-    var db = db_mod.DB.open(alloc, path, .{
+    var options = db_mod.OpenOptions{
         .backend_runtime = store.backend_runtime,
         .resource_manager = store.resource_manager,
         .open_mode = .query_readonly,
         .primary_only_readonly = true,
         .start_index_workers = false,
         .start_optional_runtimes = false,
-    }) catch |err| switch (err) {
+    };
+    // Read-only recovery must open the recipient's enrolled primary. Never
+    // create an enrollment marker, key or directory while attesting the floor.
+    var scope: TableDirectoryKeys.Scope = undefined;
+    const enrolled = try TableDirectoryKeys.enrolled(io, path);
+    const mount = if (handle.context) |ctx| ctx.table_directory_keys else null;
+    if (mount) |keys| {
+        if (keys.backend != .raft or !enrolled or store.managed_keys == null or store.snapshot_authority == null)
+            return error.UnsupportedRaftReturnHost;
+        try keys.configure(path, group, &scope, &options);
+    } else if (enrolled or store.managed_keys != null or store.snapshot_authority != null) return error.UnsupportedRaftReturnHost;
+    var db = db_mod.DB.open(alloc, path, options) catch |err| switch (err) {
         error.FileNotFound => return error.MissingHandoffOrigin,
         else => return err,
     };

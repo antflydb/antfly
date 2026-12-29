@@ -43,10 +43,16 @@ from recovery.index_controls import (
     posting_authority,
     secondary_envelopes,
 )
+from recovery.native_return import (
+    RETURN_FILES,
+    require_return_coverage,
+    validate_members as validate_return_members,
+)
 from recovery.key_dependency import (
     DIRECTORY_REPORTS,
     MANAGED_PRIMARY_FORMAT,
     NATIVE_PRIMARY_AFE_FORMAT,
+    NATIVE_RETURN_BUNDLE_FORMAT,
     ORDINARY_STATE_FORMAT,
     ORDINARY_STATE_TREES,
     RAFT_CAPTURE_FILES,
@@ -392,6 +398,30 @@ class MountedCapture:
             raise ValueError("mounted rotation capture differs from audit")
 
 
+class MountedReturnBundle:
+    """Compare every restored member with the retained return inventory."""
+
+    counter = "verified_native_return_bundles"
+
+    def __init__(self, root, item, audit):
+        self.root = root
+        self.trees = (root,)
+        self.expected = item["sha256"]
+        self.members = {}
+
+    def observe(self, path, size, digest):
+        if (
+            path.parent != self.root
+            or path.name not in RETURN_FILES
+            or path.name in self.members
+        ):
+            raise ValueError("unexpected mounted native return member")
+        self.members[path.name] = {"size_bytes": size, "sha256": digest.hex()}
+
+    def verify(self):
+        validate_return_members(self.members, self.expected)
+
+
 class MountedRaft:
     """Replay retained_physical_generation.zig's scoped, byte-sorted inventory."""
 
@@ -464,6 +494,7 @@ MOUNTED_TREES = {
     PHYSICAL_FORMAT: MountedRaft,
     ORDINARY_STATE_FORMAT: MountedRaft,
     "raft_rotation_capture": MountedCapture,
+    NATIVE_RETURN_BUNDLE_FORMAT: MountedReturnBundle,
 }
 
 
@@ -996,6 +1027,8 @@ def verify_mounted_files(
             "artifact.key.lock",
         }:
             raise ValueError("unlisted mounted artifact key")
+        if isinstance(aggregate, MountedReturnBundle) and directory:
+            raise ValueError("unexpected directory in mounted native return")
         if path in trees:
             if aggregate is not None or not directory:
                 raise ValueError("invalid mounted inventory root")
@@ -1128,6 +1161,9 @@ def verify_mounted_files(
                 checkpoints.members[path] = digest
             if aggregate is not None:
                 aggregate.observe(path, info.st_size, digest)
+    require_return_coverage(
+        observed, {a.root for a in aggregates if isinstance(a, MountedReturnBundle)}
+    )
     checkpoints.verify()
     verify_mounted_activations(inventory, observed, envelopes, historical_metadata)
     inventory.verify_generations(observed)
