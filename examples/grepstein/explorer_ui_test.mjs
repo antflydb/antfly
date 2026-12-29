@@ -231,7 +231,7 @@ test("review controls bind a decision to its source and never send a reviewer id
     }
     if (url.includes("&pipeline=v3_preserved")) return reply({version:"fixture:1", row_version:"47", text:"Footer", advisor_model:"advisor",
       differences:{v2:{changes:[{location:"Table 1 row 2 column 3",before:"<script>",after:null}],truncated:true}},
-      comparison:{v1:"Original text",v2:"Second reading"}, verification:{generation:"5",manifest_sha256:"abc",text_sha256:"xyz",reason:"footer_only",change:"secondary_literal_regression"},decision:{event:"previous"}});
+      comparison:{detection:{detector:"org/reader",width:80,height:100,above_footer:1,boxes:[[1,2,30,40]]},v1:"Original text",v2:"Second reading"}, verification:{generation:"5",manifest_sha256:"abc",text_sha256:"xyz",reason:"footer_only",change:"secondary_literal_regression"},decision:{event:"previous"}});
     if (url.includes("&pipeline=v3")) return reply({version:"fixture:1", row_version:"42", text:"Whole <script> page",
       verification:{generation:"9007199254740993",reason:"partial_review"}, decision:{event:""}});
     return reply({version:"fixture:1", row_version:"42", decision:{event:"prior", action:"publish"}});
@@ -252,6 +252,7 @@ test("review controls bind a decision to its source and never send a reviewer id
   token.value = "secret";
   await reviewButton("Review full v3_preserved transcript").onclick();
   assert.ok(reviewButton("Original text"));
+  assert.ok(reviewButton("Check box [1, 2, 30, 40]"));
   assert.ok(reviewButton("Second reading"));
   const compare = reviewButton("Compare three transcripts with advisor");
   await compare.onclick();
@@ -315,6 +316,14 @@ test("review controls bind a decision to its source and never send a reviewer id
   const retain = reviewButton("Keep visible text · obscured");
   const repair = descendants(f.viewer).find(el => el.tagName === "textarea" && el.value === "Footer");
   const priorCalls = f.calls.length;
+  f.context.confirm = message => {
+    assert.match(message, /differs from an earlier transcript/);
+    return false;
+  };
+  await reviewButton("Use full-page suggestion as draft").onclick();
+  assert.equal(repair.value, "Footer");
+  assert.equal(f.calls.length, priorCalls);
+  f.context.confirm = () => true;
   await reviewButton("Use full-page suggestion as draft").onclick();
   assert.equal(repair.value, "Recovered row\nFooter");
   assert.equal(f.calls.length, priorCalls);
@@ -412,13 +421,16 @@ test("admin loads full page transcript and uses IAP without a reviewer token", a
     if (url.startsWith("/api/search")) return reply({responses:[{
       collection:{...collections[0],reviews:"enabled"}, hits:{hits:[record]}
     }]});
-    if (url.startsWith("/api/page-regions")) return reply({text:"Full transcript"});
+    if (url.startsWith("/api/page-regions")) return reply({text:"Full transcript",
+      review_evidence:{width:20,height:30,recovery_reader:"reader",candidates:[{box:[0,0,20,30],text:"Crop"}]}});
     return reply({version:record._source.version,row_version:"10"});
   },{grepsteinAdmin:true});
   await f.submit();
   f.select();
   await flush();
   assert.ok(descendants(f.viewer).some(x => x.textContent === "Full transcript"));
+  assert.ok(named(f.viewer, "Crop [0, 0, 20, 30]"));
+  assert.equal(named(f.viewer, "Full-page transcription"), undefined);
   assert.ok(!descendants(f.viewer).some(x => x.type === "password"));
   await named(f.viewer, "Load review").onclick();
   assert.equal(f.calls.at(-1).options.headers["X-Grepstein-Action"],"review");

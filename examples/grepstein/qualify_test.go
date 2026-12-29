@@ -470,6 +470,16 @@ func TestInterruptedRecoveryRequiresConsistentEvidence(t *testing.T) {
 	}
 }
 
+func TestReviewQueueCountsPagesOncePerWindow(t *testing.T) {
+	var c reviewQueueCounts
+	c.addWindow([]literalIssue{{Page: 5, Reason: "literal_disagreement"}, {Page: 6, Reason: "literal_regression"}, {Page: 5, Reason: "failed_ocr"}, {Page: 5, Reason: "secondary_literal_regression"}, {Page: 6, Reason: "footer_only"}})
+	c.addWindow([]literalIssue{{Page: 6, Reason: "literal_disagreement"}})
+	c.addWindow([]literalIssue{{Reason: "unverified_record"}})
+	if c != (reviewQueueCounts{Pages: 3, Failed: 1, Blocked: 1}) {
+		t.Fatalf("wrong review counts %+v", c)
+	}
+}
+
 func TestLiteralReviewQueueIsPrivateAndCannotQualify(t *testing.T) {
 	t.Setenv("GREPSTEIN_COLLECTIONS", testExplorerCollections)
 	state := t.TempDir()
@@ -509,9 +519,11 @@ func TestLiteralReviewQueueIsPrivateAndCannotQualify(t *testing.T) {
 	var end struct {
 		End                 bool
 		Issues              int
+		Unverified          int `json:"unverified_records"`
+		Review              *reviewQueueCounts
 		Baseline, Candidate string
 	}
-	if !seen["left"] || !seen["right"] || json.Unmarshal([]byte(lines[2]), &end) != nil || !end.End || end.Issues != 2 || end.Baseline != corpusUnits || end.Candidate != "document_units_v3_preserved" {
+	if !seen["left"] || !seen["right"] || json.Unmarshal([]byte(lines[2]), &end) != nil || !end.End || end.Issues != 2 || end.Unverified != 2 || end.Review == nil || end.Review.Pages != 0 || end.Baseline != corpusUnits || end.Candidate != "document_units_v3_preserved" {
 		t.Fatal(lines)
 	}
 	if err := qualifyCmd(args); !os.IsExist(err) {
@@ -568,7 +580,7 @@ func TestUnsupportedComparisonStillRequiresReview(t *testing.T) {
 		{"", "A", "A", "literal_disagreement"},
 	} {
 		s := comparisonSet{primary: &literalBaseline{pages: []string{tc.left}}, secondary: &literalBaseline{pages: []string{tc.right}}}
-		got, proof, err := s.assess(1, tc.candidate)
+		got, proof, _, err := s.assess(1, tc.candidate)
 		if err != nil || got != tc.reason || !reviewDigest.MatchString(proof) {
 			t.Fatalf("comparison %+v: %q, %v", tc, got, err)
 		}
@@ -611,12 +623,12 @@ func scanPageWithReader(reader string) map[string]any {
 		"ocr_attempted": true, "ocr_used": false, "extraction_status": "completed_embedded_preferred", "ocr_output_quality": receipt, "ocr_trigger_reasons": "unverified_text_layer",
 		"ocr_rendered_width": 800, "ocr_rendered_height": 1000, "grounded_page_json": frame,
 		"tasks": map[string]any{"native_text": "completed", "ocr": "completed"}, "quality": map[string]any{"version": float64(1), "status": "accepted"},
-		"native_text_diagnostics": map[string]any{"policy": "page", "semantic_coverage": "partial", "has_nontext_visual": true, "invisible_runs": 1, "source_run_count": 2, "glyph_mappings": map[string]int{"fallback": 99}},
+		"native_text_diagnostics": map[string]any{"policy": "page", "semantic_coverage": "partial", "has_nontext_visual": true, "invisible_runs": 1, "source_run_count": 2, "extraction_complete": true, "emitted_run_count": 2, "glyph_mappings": map[string]int{"fallback": 99}},
 	}}
 }
 
 func TestScanConfirmationIsBoundToThePublishedPage(t *testing.T) {
-	for _, tc := range []string{"match", "managed", "managed alias", "managed mutable", "empty connection", "invalid route", "different connection", "hybrid", "clean OCR", "old", "stale", "other source", "other page", "mutable", "crop", "conflict", "missing", "wrong reader", "warning", "incomplete", "changed task", "no diagnostics", "altered frame", "malformed"} {
+	for _, tc := range []string{"match", "managed", "managed alias", "managed mutable", "empty connection", "invalid route", "different connection", "hybrid", "clean OCR", "old", "stale", "other source", "other page", "mutable", "crop", "conflict", "missing", "wrong reader", "warning", "incomplete", "changed task", "no diagnostics", "altered frame", "malformed", "missing runs", "missing completion", "unresolved glyphs", "unrendered annotations", "incomplete text"} {
 		t.Run(tc, func(t *testing.T) {
 			row := scanPageForTest()
 			model := "hf:org/reader:variant@" + strings.Repeat("b", 40)
@@ -669,6 +681,16 @@ func TestScanConfirmationIsBoundToThePublishedPage(t *testing.T) {
 				p["tasks"].(map[string]any)["ocr"] = "partial"
 			case "no diagnostics":
 				delete(p, "native_text_diagnostics")
+			case "missing runs":
+				object(p["native_text_diagnostics"])["emitted_run_count"] = 1
+			case "missing completion":
+				delete(object(p["native_text_diagnostics"]), "extraction_complete")
+			case "unresolved glyphs":
+				object(p["native_text_diagnostics"])["glyph_mappings"].(map[string]int)["unresolved"] = 1
+			case "unrendered annotations":
+				object(p["native_text_diagnostics"])["has_unrendered_annotations"] = true
+			case "incomplete text":
+				object(p["native_text_diagnostics"])["actual_text_incomplete"] = true
 			case "altered frame":
 				p["grounded_page_json"] = frame + " "
 			case "changed task":
@@ -814,6 +836,66 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 				if _, err := inspectRecord(t.Context(), srv.Client(), srv.URL, record, profile, correctedUnits, nil, available, corpusUnits); err == nil {
 					t.Fatalf("new failure eligible for publication, available=%t", available)
 				}
+			}
+		})
+	}
+}
+
+func TestReviewPreviewOnlyLoadsRelevantGrounding(t *testing.T) {
+	for _, tc := range []string{"footer_only", "redaction_marker", "sibling", "publication"} {
+		t.Run(tc, func(t *testing.T) {
+			const pin = "org/detector@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			const frame = `{"version":1,"width":800,"height":1000,"detector":"` + pin + `","detections":[{"text":"","confidence":0.7,"coordinate_space":"image_pixels_top_left","bbox":[1,2,30,40]}]}`
+			const text = "EFTA00000001"
+			var source string
+			hits := make([]any, 0, 2)
+			for j := 1; j <= 2; j++ {
+				p := scanPageForTest()["provenance"].(map[string]any)
+				source = p["source_url"].(string)
+				p["page_number"] = j
+				p["ocr_trigger_reasons"] = "too_short"
+				delete(p, "ocr_output_quality")
+				reason := "footer_only"
+				if tc == "redaction_marker" && j == 1 || tc == "sibling" && j == 2 {
+					reason = "redaction_marker"
+				}
+				p["quality"] = map[string]any{"status": "needs_review", "reasons": []string{reason}}
+				p["grounded_page_json"] = frame
+				hits = append(hits, map[string]any{"_id": fmt.Sprint(j), "_source": map[string]any{"text": text, "provenance": p}})
+			}
+			want := tc == "footer_only"
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				body, _ := io.ReadAll(r.Body)
+				if (want && calls == 2) != strings.Contains(string(body), "provenance.grounded_page_json") {
+					t.Error("unexpected evidence request")
+				}
+				if calls > 1 && !strings.Contains(string(body), `"remote_snapshot":"held"`) {
+					t.Error("lost retained snapshot")
+				}
+				json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "remote_snapshot": "held", "hits": map[string]any{"hits": hits}}}})
+			}))
+			defer srv.Close()
+			ref := &literalBaseline{pages: []string{text, text}}
+			refs := comparisonSet{primary: ref, secondary: ref, previewPage: 1}
+			if tc == "sibling" {
+				refs.previewPage = 2
+			}
+			if tc == "publication" {
+				refs.previewPage = 0
+			}
+			seen := 0
+			visit := func(n int, value, reason string, proof reviewProof) error {
+				seen++
+				if (proof.Detection != nil) != (want && n == 1) || proof.Detection != nil && proof.Detection.Above != 1 {
+					t.Error("wrong hint scope")
+				}
+				return nil
+			}
+			_, err := walkLiteralPages(t.Context(), srv.Client(), srv.URL, "doc", source, 2, corpusProfile{Evidence: pdfPageEvidence}, correctedUnits, nil, 2, true, nil, nil, visit, nil, refs)
+			if err != nil || seen != 2 || calls != 1 && !want || calls != 2 && want {
+				t.Fatalf("calls=%d seen=%d err=%v", calls, seen, err)
 			}
 		})
 	}

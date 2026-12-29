@@ -31,13 +31,16 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -750,16 +753,27 @@ func corpusRawRequestContext(ctx context.Context, client *http.Client, method, e
 	return corpusRequestHeaders(ctx, client, method, endpoint, body, nil, headers)
 }
 
+// CF-Ray contains an opaque trace ID and, optionally, the edge location.
+// Restrict it to a known shape before adding it to operator logs.
+var queryRayID = regexp.MustCompile(`^[0-9A-Fa-f]{16}(-[A-Z]{3})?$`)
+
 // Separate time to headers (including connection setup) from delivery of
 // the body. An upstream response may report a fast query during a long
 // transfer. Do not log URLs, terms, response content or raw network errors.
-func logQueryTransfer(logger *slog.Logger, resp *http.Response, data []byte, headers, body time.Duration, failed bool) {
+func logQueryTransfer(logger *slog.Logger, resp *http.Response, data []byte, headers, body time.Duration, failed, reused bool) {
 	if headers+body < 2*time.Second {
 		return
 	}
 	status := 0
-	requestID := ""
+	requestID, ray := "", ""
+	protocol := 0
+	decompressed := false
 	if resp != nil {
+		protocol = resp.ProtoMajor
+		decompressed = resp.Uncompressed
+		if id := resp.Header.Get("CF-Ray"); len(id) <= 20 && queryRayID.MatchString(id) {
+			ray = id
+		}
 		status = resp.StatusCode
 		id := resp.Header.Get("X-Request-ID")
 		if len(id) == 36 && id[8] == '-' && id[13] == '-' && id[18] == '-' && id[23] == '-' {
@@ -770,6 +784,7 @@ func logQueryTransfer(logger *slog.Logger, resp *http.Response, data []byte, hea
 		}
 	}
 	logger.Warn("slow Antfly query transfer", "request_id", requestID, "status", status,
+		"cf_ray", ray, "http_major", protocol, "connection_reused", reused, "decompressed", decompressed,
 		"headers_ms", headers.Milliseconds(), "body_ms", body.Milliseconds(), "bytes", len(data), "transport_error", failed)
 }
 
@@ -804,7 +819,12 @@ func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endp
 	}
 	measure := method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/query")
 	var start, headersAt time.Time
+	var reused *atomic.Bool
 	if measure {
+		// Hooks can run concurrently and retries can acquire a new connection.
+		reused = new(atomic.Bool)
+		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused.Store(info.Reused) }}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 		start = time.Now()
 	}
 	resp, err := client.Do(req)
@@ -813,7 +833,7 @@ func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endp
 	}
 	if err != nil {
 		if measure {
-			logQueryTransfer(slog.Default(), nil, nil, headersAt.Sub(start), 0, true)
+			logQueryTransfer(slog.Default(), nil, nil, headersAt.Sub(start), 0, true, reused.Load())
 		}
 		return nil, err
 	}
@@ -827,7 +847,7 @@ func corpusRequestHeaders(ctx context.Context, client *http.Client, method, endp
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if measure {
-		logQueryTransfer(slog.Default(), resp, data, headersAt.Sub(start), time.Since(headersAt), err != nil)
+		logQueryTransfer(slog.Default(), resp, data, headersAt.Sub(start), time.Since(headersAt), err != nil, reused.Load())
 	}
 	// A broken error body cannot turn a conflict or permission failure
 	// into a retryable timeout. Never interpret a partial problem detail.

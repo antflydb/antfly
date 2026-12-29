@@ -641,6 +641,16 @@ func publicationTarget(action, name, job string) (string, string, error) {
 	return suffix, corpusTextIndex, nil
 }
 
+func publicationArguments(action, suffix, expected, execution string) []string {
+	args := []string{"--action", action, "--pipeline", suffix, "--state", "/publication", "--url", os.Getenv("GREPSTEIN_DB_URL"), "--table", os.Getenv("GREPSTEIN_PDF_TABLE"), "--expected-index", expected, "--idempotency-key", execution}
+	// Only the dedicated preserved-v3 jobs compare against serving v1.
+	// Restore and legacy jobs retain their existing coverage requirement.
+	if suffix == "v3_preserved" && expected == corpusTextIndex && action != "restore" {
+		args = append(args, "--coverage", "available")
+	}
+	return args
+}
+
 func publicationJob() error {
 	action := os.Getenv("GREPSTEIN_JOB")
 	execution := os.Getenv("CLOUD_RUN_EXECUTION")
@@ -651,7 +661,7 @@ func publicationJob() error {
 	if err != nil {
 		return err
 	}
-	args := []string{"--action", action, "--pipeline", suffix, "--state", "/publication", "--url", os.Getenv("GREPSTEIN_DB_URL"), "--table", os.Getenv("GREPSTEIN_PDF_TABLE"), "--expected-index", expected, "--idempotency-key", execution}
+	args := publicationArguments(action, suffix, expected, execution)
 	if err := migratePipeline(args, os.Stdout, true); err != nil {
 		var response *corpusHTTPError
 		if errors.As(err, &response) {
@@ -798,7 +808,7 @@ func projectInventoryUnit(src map[string]any, corrected bool) error {
 		}
 		if layer.unverified() || (embedded && prov["ocr_trigger_reasons"] == "unverified_text_layer") {
 			tasks := object(prov["tasks"])
-			if embedded && layer.unverified() && prov["ocr_attempted"] == true && prov["ocr_used"] == false && tasks["ocr"] == "completed" && tasks["native_text"] == "completed" &&
+			if embedded && layer.corroboratable() && prov["ocr_attempted"] == true && prov["ocr_used"] == false && tasks["ocr"] == "completed" && tasks["native_text"] == "completed" &&
 				prov["extraction_status"] == "completed_embedded_preferred" && prov["ocr_trigger_reasons"] == "unverified_text_layer" {
 				text, _ := src["text"].(string)
 				var evidence struct {

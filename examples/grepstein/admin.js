@@ -215,6 +215,7 @@
   const jobs=group("Publication and rollback");
   const publication=globalThis.grepsteinPublication || "v2";
   node(jobs,"p","These jobs target the sealed " + publication + " publication. Restore returns the alias from " + publication + " to v1.");
+  if (publication==="v3_preserved") node(jobs,"p","Available coverage compares each page with v1. Preserved text can remain flagged. New failures, lost evidence and unresolved corrections block promotion.");
   for(const action of ["attach","validate","promote","restore"]) {
     button(jobs,action,action,true,()=>action==="restore"?{pipeline:"v1",from:publication}:{pipeline:publication});
     button(jobs,action+" history","executions",false,()=>({job:action}));

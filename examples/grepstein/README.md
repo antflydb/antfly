@@ -1638,8 +1638,8 @@ corpus qualification. Neither reference is a verified transcript.
 
 Only add `--preserve-from v1` if v1 is authorized to supply fallback
 text to the candidate. V2 can never supply fallback text. Existing
-stages keep their recipes. During qualification, additions as well as
-losses require review. Inspect both readings against the original PDF.
+stages keep their recipes. With the default `complete` policy, additions
+and losses both require review. Inspect both readings against the original PDF.
 The private preview highlights changed terms, identifiers and cells
 and flags partial comparisons. Locations are approximate when OCR
 changes tokenization. A suggestion cannot verify a page. Correct errors,
@@ -1667,7 +1667,12 @@ failures before reviewing the window. The queue still checks the other
 pages against both baselines. Inconsistent manifests, retryable failures
 or changed sources invalidate the entire window. Investigate
 `unverified_record` against the source and both manifests. Only an ending
-summary with the publication hash means traversal finished. Outstanding
+summary with the publication hash means traversal finished. The summary
+counts distinct pages per record in `review.pages`. A page with multiple
+reasons contributes once. `review.failed_ocr_pages` counts failures to repair
+first. `review.waiting_for_sibling_repair_pages` counts other flagged pages
+in those same records. `unverified_records` counts records without a reliable
+page inventory and stays separate from the page totals. Outstanding
 issues return a nonzero exit code. This mode cannot write a qualification
 receipt or promote an alias.
 
@@ -1776,12 +1781,31 @@ chunk and unit producers. The report includes `compared_pages`,
 
 Even with `--coverage available`, a new failed page, missing stamp, lost or
 reordered words, changed table cells or a moving generation blocks the
-switch. On pages with attempted OCR, the candidate must also show a
-completed OCR task, an eligible whole-page verification, or an explicitly
-retained terminal failure. A completed caption cannot resolve a partial transcript. Older
-readers may report complete OCR alongside a footer-only, garbled or
-fragmentary transcript. These warnings require verification. A
-historical baseline can still supply literal text for comparison.
+switch. Under `complete`, an attempted read needs a completed OCR task
+or an eligible whole-page verification. Footer-only, garbled or fragmentary
+transcripts can require verification even when the reader reports completion.
+A completed caption cannot resolve partial OCR.
+
+For `v3_preserved` against v1, `available` separates searchable evidence
+from machine quality. A known warning, a partial quality task, additional
+words or a difference from unqualified v2 can remain in the review queue
+when the ordered v1 text, table cells and page identifier survive.
+`advisory_literal_pages` counts these pages without granting verification.
+`verified_literal_pages` remains reserved for authenticated decisions.
+`complete` in the migration report describes extraction coverage. A warning
+alone never authorizes switching to a partially built index.
+
+The candidate and both reference generations must stay bound to the same
+source. A new OCR failure relative to v1 blocks the switch, even when the
+text is unchanged. A terminal failure inherited from v1 may retain native
+text when its full evidence checks pass. Missing or unrecognized task
+evidence, unsupported comparisons, lost text and changed review decisions
+remain blockers. Keep the existing private journal readable during
+qualification. The runner scans current fragment and whole-page decision
+keys before and after the walk and checks individual decisions against the
+published source and transcript. Run the strict review queue separately
+to see outstanding work. No review is written by a migration.
+
 The comparison treats repeated words separately and can flag valid
 corrections. Inspect the original, verified transcript and citations before
 resolving a difference. A generated description or a pending reviewer
@@ -1959,6 +1983,17 @@ A pending commit requires observation before any retry.
 
 #### Verify the complete indexed page
 
+For a footer-only candidate, the private comparison shows possible text above
+the bottom tenth of the image when the saved page includes pinned detector
+evidence. It lists up to eight locations in image pixels and counts all
+matching boxes. Inspect the entire original even when every detection falls
+in the bottom margin. Missing evidence, empty detections and malformed boxes
+provide no hint. Opening the comparison runs no inference and grants no
+verification. The reviewer decision remains bound to the published page.
+Only an attributable whole-page suggestion can fill a draft. When it differs
+from either earlier transcript, confirm before loading it. Remove generated
+commentary and check every visible word before publishing.
+
 Use **Review full v2 transcript** or **Review full v3 transcript** on a
 flagged page. Compare every line, identifier and table cell with the
 original. If the entire published transcript is accurate, choose **I
@@ -2074,7 +2109,9 @@ on admin and the dedicated `grepstein-v3-preserved-<action>` Cloud Run
 jobs. Each job needs its matching `GREPSTEIN_JOB` action, sealed state
 and a credential with read access to the private journal. Configure
 `GREPSTEIN_REVIEW_TABLE` on the job too. A mismatched job identity fails
-closed. Promotion expects the v1 index. Restore expects the preserved
+closed. The dedicated v3 jobs run attach, validate and promote with
+`--coverage available` against v1. The CLI defaults to `complete`.
+Promotion expects the v1 index. Restore expects the preserved
 index and returns to v1. Keep v1 indexes available throughout.
 
 Fragment publication uses the same revision-specific `ocr_reviews` field as the
@@ -2130,6 +2167,8 @@ migration helper above and inspect the returned counts.
 migrate_pdf v2 attach --coverage available
 # After both candidate indexes catch up
 migrate_pdf v2 validate --coverage available --expected-index document_text
+# Check the preserved candidate against serving v1 with the same private journal.
+migrate_pdf v3_preserved validate --coverage available --expected-index document_text
 ~~~
 
 Only repeat the flag on promotion after reviewing the gaps and comparing
