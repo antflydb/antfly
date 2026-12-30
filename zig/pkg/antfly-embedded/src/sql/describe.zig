@@ -138,6 +138,10 @@ pub fn scanOrder(a: std.mem.Allocator, binding: BoundStatement, statement: ast.S
                 break :blk try table.column(statement.columns[index].field);
             },
         };
+        // Only negotiate complete public orders. A hidden key, output
+        // alias or ordinal still resolves to its physical source. A private
+        // tie-breaker keeps the entire sort in the authorized SQL operator.
+        if (table.isManagedPrivateColumn(column)) return &.{};
         out.* = .{ .column = column.path, .descending = key.descending, .nulls_first = key.nulls_first orelse key.descending };
     }
     return result;

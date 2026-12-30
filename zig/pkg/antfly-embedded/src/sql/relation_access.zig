@@ -1040,20 +1040,31 @@ test "SQL relation access authorizes each alias before projecting live managed f
     methods.resolve = Fixture.resolve;
     backend.vtable = &methods;
     backend.managed_read_authorizer = .{ .ptr = &fixture, .authorize = Fixture.authorize };
-    const Case = struct { sql: []const u8, grants: []const u64, pruned: bool = false, public_star: bool = false };
+    const Case = struct {
+        sql: []const u8,
+        grants: []const u64,
+        pruned: bool = false,
+        public_star: bool = false,
+        storage_order: ?[]const []const u8 = null,
+    };
     for ([_]Case{
         .{ .sql = "SELECT * FROM reports", .grants = &.{0}, .public_star = true },
         .{ .sql = "SELECT * FROM reports WHERE octet_length(notes) > 0 ORDER BY balance", .grants = &.{3}, .public_star = true },
         .{ .sql = "COPY reports TO STDOUT", .grants = &.{0}, .public_star = true },
         .{ .sql = "COPY reports (notes) TO STDOUT", .grants = &.{1} },
-        .{ .sql = "SELECT visits AS balance FROM reports ORDER BY balance", .grants = &.{0} },
+        .{ .sql = "SELECT visits AS balance FROM reports ORDER BY balance", .grants = &.{0}, .storage_order = &.{"visits"} },
         .{ .sql = "SELECT visits FROM reports WHERE balance > 0", .grants = &.{2} },
         .{ .sql = "SELECT CASE WHEN balance > 0 THEN octet_length(notes) ELSE 0 END FROM reports", .grants = &.{3} },
-        .{ .sql = "SELECT visits FROM reports ORDER BY balance", .grants = &.{2} },
+        .{ .sql = "SELECT visits FROM reports ORDER BY balance", .grants = &.{2}, .storage_order = &.{} },
+        .{ .sql = "SELECT balance AS visits FROM reports ORDER BY visits", .grants = &.{2}, .storage_order = &.{} },
+        .{ .sql = "SELECT visits,balance FROM reports ORDER BY 1,2 LIMIT 1", .grants = &.{2}, .storage_order = &.{} },
+        .{ .sql = "SELECT visits,balance FROM reports ORDER BY 1 LIMIT 1", .grants = &.{2}, .storage_order = &.{"visits"} },
         .{ .sql = "SELECT DISTINCT ON (balance) visits FROM reports ORDER BY balance", .grants = &.{2} },
         .{ .sql = "SELECT DISTINCT * FROM reports", .grants = &.{0}, .public_star = true },
         .{ .sql = "SELECT sum(visits) FILTER (WHERE balance > 0) FROM reports", .grants = &.{2} },
         .{ .sql = "SELECT count(*) FROM reports GROUP BY balance", .grants = &.{2} },
+        .{ .sql = "SELECT q.n FROM (SELECT octet_length(notes) AS bucket,count(*) AS n FROM reports GROUP BY 1) q", .grants = &.{1} },
+        .{ .sql = "WITH q AS MATERIALIZED (SELECT balance AS bucket,count(*) AS n FROM reports GROUP BY bucket) SELECT n FROM q", .grants = &.{2} },
         .{ .sql = "SELECT row_number() OVER (ORDER BY balance) AS n FROM reports", .grants = &.{2} },
         .{ .sql = "SELECT a.visits FROM reports a JOIN reports b USING (balance)", .grants = &.{ 2, 2 } },
         .{ .sql = "SELECT count(*) FROM reports a NATURAL JOIN reports b", .grants = &.{ 3, 3 } },
@@ -1067,6 +1078,8 @@ test "SQL relation access authorizes each alias before projecting live managed f
         .{ .sql = "SELECT a.balance FROM reports a JOIN restricted_reports b ON a.visits=b.visits", .grants = &.{ 2, 0 } },
         .{ .sql = "WITH q AS MATERIALIZED (SELECT visits,notes FROM reports) SELECT a.notes,b.visits FROM q a JOIN q b ON a.visits=b.visits", .grants = &.{1} },
         .{ .sql = "SELECT q.visits FROM (SELECT visits,notes FROM reports) q", .grants = &.{1}, .pruned = true },
+        .{ .sql = "SELECT q.visits FROM (SELECT visits,notes FROM reports ORDER BY visits LIMIT 2) q", .grants = &.{1}, .pruned = true },
+        .{ .sql = "WITH q AS (SELECT visits,octet_length(notes) AS bytes FROM reports ORDER BY 1 LIMIT 2) SELECT q.visits FROM q", .grants = &.{1}, .pruned = true },
         .{ .sql = "SELECT r.visits,(SELECT max(balance) FROM reports) FROM reports r", .grants = &.{ 0, 2 } },
         .{ .sql = "SELECT EXISTS(SELECT 1 FROM reports WHERE balance>0) FROM reports r", .grants = &.{ 0, 2 } },
         // Scalar membership binds a distinct-value scan and a second
@@ -1085,6 +1098,12 @@ test "SQL relation access authorizes each alias before projecting live managed f
         const bound = try describe.bind(owned, backend, &compiled, &.{});
         try bound.requireManagedAdmission();
         try std.testing.expectEqualSlices(u64, case.grants, fixture.seen[0..fixture.calls]);
+        if (case.storage_order) |expected| {
+            try std.testing.expect(bound.relation == null and bound.order_keys.len != 0);
+            const order = try describe.scanOrder(owned, bound, compiled.statement.select);
+            try std.testing.expectEqual(expected.len, order.len);
+            for (expected, order) |name, key| try std.testing.expectEqualStrings(name, key.column);
+        }
         if (bound.relation) |relation| {
             var owners: usize = 0;
             for (relation.scans) |scan| {
@@ -1186,6 +1205,74 @@ test "SQL relation access authorizes each alias before projecting live managed f
     try std.testing.expectError(error.Forbidden, binding.bindDefinition(owned, backend, compiled.statement.select));
 }
 
+test "SQL relation access keeps only live ordered projections and every private sort input" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    const Case = struct {
+        order: []const u8,
+        fields: []const []const u8,
+        live_expression: bool = false,
+        rows: u64 = 1,
+    };
+    for ([_]Case{
+        .{ .order = "visits", .fields = &.{"visits"}, .rows = 0 },
+        .{ .order = "bytes", .fields = &.{ "visits", "notes" }, .live_expression = true },
+        .{ .order = "1,2", .fields = &.{ "visits", "notes" }, .live_expression = true },
+        .{ .order = "balance", .fields = &.{ "visits", "balance" } },
+        .{ .order = "balance+1", .fields = &.{ "visits", "balance" } },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const owned = arena.allocator();
+        const sql = try std.fmt.allocPrint(owned, "SELECT q.visits FROM (SELECT visits,octet_length(notes) AS bytes,private_tag FROM records ORDER BY {s} LIMIT 2) q", .{case.order});
+        errdefer std.debug.print("failed SQL {s}\n", .{sql});
+        var compiled = try @import("compiler.zig").compile(a, sql, .{});
+        defer compiled.deinit();
+        const bound = try @import("describe.zig").bind(owned, backend, &compiled, &.{});
+        const relation = bound.relation orelse return error.ExpectedBoundRelation;
+        try std.testing.expectEqual(1, relation.scans.len);
+        try std.testing.expectEqualDeep(case.fields, relation.scans[0].request.fields);
+        try std.testing.expectEqual(case.rows, relation.protection.rows);
+        const query = relation.root.operation.query;
+        try std.testing.expectEqualSlices(bool, &.{ true, case.live_expression, false }, query.output_needed.?);
+        const expression = query.binding.scalars.projections[1].?;
+        try std.testing.expectEqual(case.live_expression, expression.required_columns.len != 0);
+        if (!case.live_expression) {
+            try std.testing.expectEqual(1, expression.instructions.len);
+            const operation = expression.instructions[0].operation;
+            try std.testing.expect(operation == .literal and operation.literal == .null);
+        }
+        try @import("execution_prepare.zig").validate(owned, backend, bound);
+
+        // A second weighted pass can narrow a scan but cannot revive a
+        // dormant expression or a protected identity column.
+        const Weighted = @import("weighted_relation.zig").Plan;
+        const consumer: catalog.AggregateWeight = .{ .fields = &.{relation.root.columns[0].internal}, .multiplicity = .capped };
+        const weighted = (try Weighted.init(owned, relation.root, &.{consumer}, &.{})) orelse return error.ExpectedWeightedPlan;
+        try std.testing.expect(weighted.terminal == .window);
+        const physical = weighted.terminal.window.child.physical;
+        try std.testing.expectEqual(1, physical.len);
+        try std.testing.expectEqual(case.fields.len, physical[0].fields.len);
+        for (case.fields) |field| {
+            for (physical[0].fields) |seen| {
+                if (std.mem.eql(u8, field, seen)) break;
+            } else return error.ExpectedManagedField;
+        }
+        const hidden = for (query.source.columns) |column| {
+            if (std.mem.eql(u8, column.name, "private_tag")) break column.internal;
+        } else return error.ExpectedManagedField;
+        for ([_]catalog.AggregateWeight{
+            .{ .fields = &.{hidden}, .multiplicity = .capped },
+            .{ .fields = &.{}, .multiplicity = .capped, .invariants = &.{hidden} },
+            .{ .fields = &.{}, .multiplicity = .capped, .summary = hidden },
+            .{ .fields = &.{}, .multiplicity = .capped, .summaries = &.{.{ .field = hidden }} },
+        }) |request| {
+            try std.testing.expect((try Weighted.init(owned, query.source, &.{request}, &.{})) == null);
+        }
+    }
+}
+
 test "SQL relation access direct and nested plans share private value and selection contracts" {
     var fixture: u8 = 0;
     const backend = managedJoinBackend(&fixture);
@@ -1217,6 +1304,50 @@ test "SQL relation access direct and nested plans share private value and select
             try std.testing.expectEqualDeep(protection, relation.root.operation.query.binding.projectionProtection());
             try std.testing.expect(relation.root.operation.query.binding.projectsManagedPlaintext());
         }
+    }
+}
+
+test "SQL relation access resolves protected grouping keys before authorizing aggregate consumers" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    const Case = struct { sql: []const u8, outputs: []const u64, rows: u64 = 1 };
+    for ([_]Case{
+        .{
+            .sql = "SELECT CASE WHEN balance>0 THEN visits ELSE 0 END AS bucket,coalesce(count(*),0) AS n FROM records GROUP BY 1",
+            .outputs = &.{ 1, 1 },
+        },
+        .{
+            .sql = "SELECT octet_length(notes) AS bucket,count(*) AS n FROM records GROUP BY bucket",
+            .outputs = &.{ 1, 1 },
+        },
+        .{
+            // Input names take precedence over aliases for GROUP BY.
+            .sql = "SELECT max(balance) AS visits,count(*) AS n FROM records GROUP BY visits",
+            .outputs = &.{ 1, 0 },
+            .rows = 0,
+        },
+        .{
+            .sql = "SELECT q.n FROM (SELECT octet_length(notes) AS bucket,count(*) AS n FROM records GROUP BY 1) q",
+            .outputs = &.{1},
+        },
+        .{
+            // A star excludes the private key and its aggregate, even when
+            // the consumer sees only the CTE's renamed output columns.
+            .sql = "WITH q AS MATERIALIZED (SELECT visits,octet_length(notes) AS bucket,count(*) AS n FROM records GROUP BY 1,2) SELECT q.* FROM q",
+            .outputs = &.{0},
+        },
+    }) |case| {
+        errdefer std.debug.print("failed SQL {s}\n", .{case.sql});
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        const bound = try @import("describe.zig").bind(arena.allocator(), backend, &compiled, &.{});
+        const protection = bound.projectionProtection();
+        try std.testing.expectEqualSlices(u64, case.outputs, protection.outputs);
+        try std.testing.expectEqual(case.rows, protection.rows);
+        try std.testing.expectEqual(case.outputs.len, bound.columns.len);
     }
 }
 

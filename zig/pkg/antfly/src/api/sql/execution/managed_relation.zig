@@ -33,18 +33,31 @@ pub fn explainsSelect(statement: local.sql_ast.Statement) bool {
     return statement == .explain and statement.explain.statement.* == .select;
 }
 
-/// The grant collector borrows one validated SELECT. Keep the lexical
-/// source for a single aliased table as well as joins. Only actual joins
-/// require cross-owner equality and peer resolution.
+/// Resource demand accumulates during the statement's existing effect walk.
+/// Only the binder can resolve a lexical input to a physical source.
+pub const ReadWork = struct {
+    joins: bool = false,
+    buffers: bool = false,
+    retained_keys: bool = false,
+
+    fn frame(self: *ReadWork, select: *const local.sql_ast.Select) void {
+        if (select.group_by.len != 0 or select.distinct != null) self.retained_keys = true;
+        if (select.set_operation) |op| {
+            if (!op.all) self.retained_keys = true;
+        }
+        if (self.retained_keys or select.having != null or select.order_by.len != 0 or
+            select.count_all or select.set_operation != null) self.buffers = true;
+    }
+};
+
 pub const ReadRequirements = struct {
+    work: ReadWork = .{},
     bind_inputs: bool = false,
     nested: bool = false,
     source: ?*const local.sql_ast.Relation = null,
     projections: []const local.sql_ast.Projection = &.{},
     order: []const local.sql_ast.Order = &.{},
     having: ?*const local.sql_ast.Scalar = null,
-    group_keys: []const *const local.sql_ast.Scalar = &.{},
-    distinct_keys: ?[]const *const local.sql_ast.Scalar = null,
     predicate: ?*const local.sql_ast.Predicate = null,
 
     pub fn joinSource(self: *const ReadRequirements) ?*const local.sql_ast.Relation {
@@ -58,7 +71,8 @@ pub const ReadRequirements = struct {
 fn configureRead(root: *Adapter, outer: local.sql_ast.Statement) bool {
     root.managed_read = .{};
     const statement = if (explainsSelect(outer)) outer.explain.statement.* else outer;
-    if (!directRead(statement)) return false;
+    var work: ReadWork = .{};
+    if (!directRead(statement, &work)) return false;
     const select = statement.select;
     root.managed_read = .{
         .bind_inputs = true,
@@ -67,8 +81,7 @@ fn configureRead(root: *Adapter, outer: local.sql_ast.Statement) bool {
         .projections = select.columns,
         .order = select.order_by,
         .having = select.having,
-        .group_keys = select.group_by,
-        .distinct_keys = select.distinct,
+        .work = work,
         .predicate = select.predicate,
     };
     return true;
@@ -231,32 +244,34 @@ const ScalarInputs = struct {
         return row_functions.get(name);
     }
 
-    // Test instrumentation for the effect walk only. Alias resolution, access
-    // decisions and field selection always use the bound relation.
+    // Production carries only the resource accumulator. Field observation is
+    // test instrumentation for the effect walk, independent of authorization.
+    work: ?*ReadWork = null,
     qualifier: ?[]const u8 = null,
-    names: []const []const u8,
-    selected: *PrivateColumns,
+    names: []const []const u8 = &.{},
+    selected: ?*PrivateColumns = null,
 
     fn observe(self: ScalarInputs, field: []const u8) void {
+        const selected = self.selected orelse return;
         if (!@import("builtin").is_test) unreachable;
         const offset = if (std.mem.lastIndexOfScalar(u8, field, 0)) |end| blk: {
             if (self.qualifier) |q| if (!std.mem.eql(u8, q, field[0..end])) return;
             break :blk end + 1;
         } else 0;
-        if (columnOrdinal(self.names, field[offset..])) |i| self.selected.set(i);
+        if (columnOrdinal(self.names, field[offset..])) |i| selected.set(i);
     }
 
-    fn visitWindow(window: local.sql_ast.Window, depth: usize) error{Forbidden}!void {
+    fn visitWindow(inputs: ?ScalarInputs, window: local.sql_ast.Window, depth: usize) error{Forbidden}!void {
         if (depth == 0) return error.Forbidden;
-        for (window.partition) |expr| try visit(null, expr, true, depth - 1);
+        for (window.partition) |expr| try visit(inputs, expr, true, depth - 1);
         for (window.order) |order| if (order.expression) |expr|
-            try visit(null, expr, true, depth - 1);
+            try visit(inputs, expr, true, depth - 1);
     }
 
     // These syntax nodes belong to the SQL compiler. Nested frames
     // receive their own scopes in the shared binder. Restrict effects
     // independently of column resolution.
-    fn visitNested(call: @FieldType(local.sql_ast.Scalar, "call"), allow_aggregate: bool, depth: usize) error{Forbidden}!void {
+    fn visitNested(inputs: ?ScalarInputs, call: @FieldType(local.sql_ast.Scalar, "call"), allow_aggregate: bool, depth: usize) error{Forbidden}!void {
         if (depth == 0 or call.operator or call.aggregate != null or call.within_group != null)
             return error.Forbidden;
         if (call.subquery) |query| {
@@ -269,18 +284,18 @@ const ScalarInputs = struct {
                 if (call.args.len != 1 or !(std.mem.eql(u8, call.name, "$in_subquery") or
                     std.mem.startsWith(u8, call.name, "$any_") or std.mem.startsWith(u8, call.name, "$all_")))
                     return error.Forbidden;
-                try visit(null, call.args[0], allow_aggregate, depth - 1);
+                try visit(inputs, call.args[0], allow_aggregate, depth - 1);
             }
-            if (!readFrame(query, depth - 1, false)) return error.Forbidden;
+            if (!readFrame(query, depth - 1, false, inputs)) return error.Forbidden;
             return;
         }
         if (!allow_aggregate or call.distinct) return error.Forbidden;
         for ([_][]const u8{ "row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value", "count", "sum", "avg", "min", "max", "bool_and", "bool_or" }) |name| {
             if (std.mem.eql(u8, name, call.name)) break;
         } else return error.Forbidden;
-        try visitWindow(call.window orelse return error.Forbidden, depth - 1);
-        for (call.args) |arg| try visit(null, arg, true, depth - 1);
-        if (call.filter) |filter| try visit(null, filter, false, depth - 1);
+        try visitWindow(inputs, call.window orelse return error.Forbidden, depth - 1);
+        for (call.args) |arg| try visit(inputs, arg, true, depth - 1);
+        if (call.filter) |filter| try visit(inputs, filter, false, depth - 1);
     }
 
     fn visitFilter(inputs: ?ScalarInputs, predicate: *const local.sql_ast.Predicate, depth: usize) error{Forbidden}!void {
@@ -417,8 +432,11 @@ const ScalarInputs = struct {
             .call => |call| {
                 if (call.operator or call.aggregate != null) return error.Forbidden;
                 if (call.window != null or call.subquery != null) {
-                    if (inputs != null) return error.Forbidden;
-                    return visitNested(call, allow_aggregate, depth);
+                    if (inputs) |binding| {
+                        if (binding.selected != null) return error.Forbidden;
+                        if (binding.work) |work| work.buffers = true;
+                    }
+                    return visitNested(inputs, call, allow_aggregate, depth);
                 }
                 if (rowFunction(call.name)) |function| {
                     if (!scalarCall(call, function)) return error.Forbidden;
@@ -428,6 +446,10 @@ const ScalarInputs = struct {
                     return;
                 }
                 if (!allow_aggregate) return error.Forbidden;
+                if (inputs) |binding| if (binding.work) |work| {
+                    work.buffers = true;
+                    if (call.distinct or call.within_group != null) work.retained_keys = true;
+                };
                 if (call.star) {
                     if (call.distinct or call.within_group != null or call.args.len != 0 or !std.mem.eql(u8, call.name, "count")) return error.Forbidden;
                 } else if (call.within_group != null and !call.within_group.?.ordinary) {
@@ -488,9 +510,8 @@ fn hasAggregate(columns: []const local.sql_ast.Projection) bool {
 /// Direct streaming scans do not need disk. Grouping, DISTINCT, ordering and joins
 /// may spill through the runtime's authenticated managed-page path.
 pub fn requiresInMemoryRead(root: *const Adapter) bool {
-    return root.managed_read.bind_inputs and !root.managed_read.nested and root.managed_read.joinSource() == null and
-        root.managed_read.order.len == 0 and root.managed_read.distinct_keys == null and
-        root.managed_read.having == null and root.managed_read.group_keys.len == 0 and !hasAggregate(root.managed_read.projections);
+    const read = root.managed_read;
+    return read.bind_inputs and !read.nested and !read.work.joins and !read.work.buffers;
 }
 
 fn hasExpressionOrder(orders: []const local.sql_ast.Order) bool {
@@ -498,7 +519,7 @@ fn hasExpressionOrder(orders: []const local.sql_ast.Order) bool {
     return false;
 }
 
-fn directOutput(select: *const local.sql_ast.Select, column: local.sql_ast.Projection, expr: *const local.sql_ast.Scalar, aggregate: *?bool) bool {
+fn directOutput(inputs: ?ScalarInputs, select: *const local.sql_ast.Select, column: local.sql_ast.Projection, expr: *const local.sql_ast.Scalar, aggregate: *?bool) bool {
     if (ScalarInputs.outputCipher(expr) != null) {
         if (select.distinct != null or select.count_all or select.group_by.len != 0 or select.having != null) return false;
         if (aggregate.* == null) aggregate.* = hasAggregate(select.columns);
@@ -510,24 +531,27 @@ fn directOutput(select: *const local.sql_ast.Select, column: local.sql_ast.Proje
             if (order.position != null or std.mem.eql(u8, order.field, column.alias orelse expr.call.name)) return false;
         }
     }
-    ScalarInputs.visitOutput(null, expr) catch return false;
+    ScalarInputs.visitOutput(inputs, expr) catch return false;
     return true;
 }
 
-fn directJoin(source: *const local.sql_ast.Relation, depth: usize) bool {
+fn directJoin(inputs: ?ScalarInputs, source: *const local.sql_ast.Relation, depth: usize) bool {
     if (depth == 0) return false;
     switch (source.*) {
         .table => |t| return t.search == null and t.graph == null and t.graph_search == null and !t.prepared_rows and !t.mutation_target,
-        .derived => |frame| return readFrame(frame.query, depth - 1, false),
+        .derived => |frame| return readFrame(frame.query, depth - 1, false, inputs),
         .unnest => |expand| {
-            for (expand.args) |expr| ScalarInputs.visit(null, expr, false, depth - 1) catch return false;
+            for (expand.args) |expr| ScalarInputs.visit(inputs, expr, false, depth - 1) catch return false;
             return true;
         },
         .join => |join| {
-            if (!directJoin(join.left, depth - 1) or !directJoin(join.right, depth - 1)) return false;
-            if (join.demand) |guard| ScalarInputs.visit(null, guard, false, depth) catch return false;
+            if (inputs) |tracking| if (tracking.work) |work| {
+                work.joins = true;
+            };
+            if (!directJoin(inputs, join.left, depth - 1) or !directJoin(inputs, join.right, depth - 1)) return false;
+            if (join.demand) |guard| ScalarInputs.visit(inputs, guard, false, depth) catch return false;
             if (join.membership) |membership| {
-                for (membership.probes) |expr| ScalarInputs.visit(null, expr, false, depth) catch return false;
+                for (membership.probes) |expr| ScalarInputs.visit(inputs, expr, false, depth) catch return false;
                 return join.condition == null and join.kind == .left;
             }
             if (join.kind == .cross) return false;
@@ -539,7 +563,7 @@ fn directJoin(source: *const local.sql_ast.Relation, depth: usize) bool {
                     // Only the binder can tell whether both sides of the
                     // equality have distinct owners, including nested reads,
                     // search-path names, computed operands and USING keys.
-                    ScalarInputs.visit(null, condition, false, depth) catch return false;
+                    ScalarInputs.visit(inputs, condition, false, depth) catch return false;
                     return true;
                 },
             }
@@ -549,42 +573,43 @@ fn directJoin(source: *const local.sql_ast.Relation, depth: usize) bool {
 
 const PrivateColumns = std.StaticBitSet(protected.definition.max_protected_fields);
 
-fn directRead(statement: local.sql_ast.Statement) bool {
-    return statement == .select and readFrame(&statement.select, 32, true);
+fn directRead(statement: local.sql_ast.Statement, work: *ReadWork) bool {
+    return statement == .select and readFrame(&statement.select, 32, true, .{ .work = work });
 }
 
 // This walk limits replayable effects. Name resolution, alias scope,
 // permissions and projection pruning live in the shared relation binder.
 // Keep one recursion bound across SELECT, scalar and relation boundaries.
-fn readFrame(select: *const local.sql_ast.Select, depth: usize, outer: bool) bool {
+fn readFrame(select: *const local.sql_ast.Select, depth: usize, outer: bool, inputs: ?ScalarInputs) bool {
     if (depth == 0 or select.locking != null) return false;
+    if (inputs) |tracking| if (tracking.work) |work| work.frame(select);
     if (select.source) |source| {
-        if (select.table != null or !directJoin(source, depth - 1)) return false;
+        if (select.table != null or !directJoin(inputs, source, depth - 1)) return false;
     }
     for (select.ctes) |cte| {
-        if (cte.statement_cte_visibility != null or !readFrame(cte.query, depth - 1, false)) return false;
+        if (cte.statement_cte_visibility != null or !readFrame(cte.query, depth - 1, false, inputs)) return false;
     }
     if (select.set_operation) |operation| {
-        if (!readFrame(operation.left, depth - 1, false) or
-            !readFrame(operation.right, depth - 1, false)) return false;
+        if (!readFrame(operation.left, depth - 1, false, inputs) or
+            !readFrame(operation.right, depth - 1, false, inputs)) return false;
     }
-    for (select.values_arms) |arm| if (!readFrame(arm, depth - 1, false)) return false;
-    for (select.windows) |window| ScalarInputs.visitWindow(window.window, depth - 1) catch return false;
-    for (select.group_by) |key| ScalarInputs.visit(null, key, false, depth) catch return false;
-    for (select.distinct orelse &.{}) |key| ScalarInputs.visit(null, key, false, depth) catch return false;
-    if (select.having) |expr| ScalarInputs.visit(null, expr, true, depth) catch return false;
+    for (select.values_arms) |arm| if (!readFrame(arm, depth - 1, false, inputs)) return false;
+    for (select.windows) |window| ScalarInputs.visitWindow(inputs, window.window, depth - 1) catch return false;
+    for (select.group_by) |key| ScalarInputs.visit(inputs, key, false, depth) catch return false;
+    for (select.distinct orelse &.{}) |key| ScalarInputs.visit(inputs, key, false, depth) catch return false;
+    if (select.having) |expr| ScalarInputs.visit(inputs, expr, true, depth) catch return false;
     for (select.order_by) |order| if (order.expression) |expr| {
         if (order.position != null) return false;
-        ScalarInputs.visit(null, expr, true, depth) catch return false;
+        ScalarInputs.visit(inputs, expr, true, depth) catch return false;
     };
-    if (select.predicate) |predicate| ScalarInputs.visitFilter(null, predicate, depth) catch return false;
+    if (select.predicate) |predicate| ScalarInputs.visitFilter(inputs, predicate, depth) catch return false;
     var aggregate: ?bool = null;
     for (select.columns) |column| {
         if (column.wildcard) continue;
         if (column.expression) |expr| {
             if (ScalarInputs.outputCipher(expr) != null) {
-                if (!outer or !directOutput(select, column, expr, &aggregate)) return false;
-            } else ScalarInputs.visit(null, expr, true, depth) catch return false;
+                if (!outer or !directOutput(inputs, select, column, expr, &aggregate)) return false;
+            } else ScalarInputs.visit(inputs, expr, true, depth) catch return false;
         } else if (column.field.len == 0) return false;
     }
     return true;
@@ -2051,6 +2076,37 @@ fn open(root: *Adapter, a: A, logical: catalog.StatementScan) !catalog.Statement
     return .{ .ptr = point, .cursors = @as(*const [1]catalog.Cursor, &point.cursor), .close = Point.close };
 }
 
+test "managed read resource requirements follow nested producers and reset at every bind" {
+    const t = std.testing;
+    var adapter: Adapter = undefined;
+    for ([_][]const u8{
+        "WITH grouped AS MATERIALIZED (SELECT payload, count(*) AS n FROM records GROUP BY payload) SELECT n FROM grouped",
+        "SELECT count(*) FROM (SELECT DISTINCT payload FROM records) d",
+        "SELECT (SELECT count(DISTINCT tag) FROM labels) FROM records",
+        "SELECT _id FROM records WHERE _id IN (SELECT tag FROM labels GROUP BY tag)",
+        "SELECT _id FROM records UNION SELECT tag FROM labels",
+        "SELECT length(string_agg(tag, ',' ORDER BY _id)) FROM labels",
+    }) |sql| {
+        var compiled = try local.sql_compiler.compile(t.allocator, sql, .{});
+        defer compiled.deinit();
+        try t.expect(configureRead(&adapter, compiled.statement));
+        try t.expect(adapter.managed_read.work.retained_keys);
+        try t.expect(!requiresInMemoryRead(&adapter));
+        configureMaterializedRead(&adapter, compiled.statement);
+        try t.expect(adapter.managed_read.work.retained_keys);
+    }
+    var joined = try local.sql_compiler.compile(t.allocator, "WITH q AS (SELECT r._id FROM records r JOIN labels l ON r.payload = l.tag) SELECT * FROM q", .{});
+    defer joined.deinit();
+    try t.expect(configureRead(&adapter, joined.statement));
+    try t.expect(adapter.managed_read.work.joins);
+    try t.expect(!adapter.managed_read.work.retained_keys);
+    var plain = try local.sql_compiler.compile(t.allocator, "SELECT length(payload) FROM records", .{});
+    defer plain.deinit();
+    try t.expect(configureRead(&adapter, plain.statement));
+    try t.expectEqual(ReadWork{}, adapter.managed_read.work);
+    try t.expect(requiresInMemoryRead(&adapter));
+}
+
 test "managed read effects follow lexical producers and reject nested replay of encryption" {
     const t = std.testing;
     var root: Adapter = undefined;
@@ -2545,14 +2601,14 @@ test "managed pgcrypto encryption binds every operand only in final projections"
             const column: local.sql_ast.Projection = .{ .alias = "packet", .expression = &expr };
             var aggregate: ?bool = null;
             var query: local.sql_ast.Select = .{ .columns = &.{column} };
-            try std.testing.expect(directOutput(&query, column, &expr, &aggregate));
+            try std.testing.expect(directOutput(null, &query, column, &expr, &aggregate));
             query.order_by = &.{.{ .field = "packet" }};
-            try std.testing.expect(!directOutput(&query, column, &expr, &aggregate));
+            try std.testing.expect(!directOutput(null, &query, column, &expr, &aggregate));
             query.order_by = &.{.{ .position = 1 }};
-            try std.testing.expect(!directOutput(&query, column, &expr, &aggregate));
+            try std.testing.expect(!directOutput(null, &query, column, &expr, &aggregate));
             query.order_by = &.{};
             query.distinct = &.{};
-            try std.testing.expect(!directOutput(&query, column, &expr, &aggregate));
+            try std.testing.expect(!directOutput(null, &query, column, &expr, &aggregate));
         }
     }
 }
@@ -2966,7 +3022,8 @@ test "managed pgcrypto compiled recipient expressions bind only their table inpu
     }) |replayed| {
         var denied = try local.sql_compiler.compile(a, replayed, .{});
         defer denied.deinit();
-        try std.testing.expect(!directRead(denied.statement));
+        var work: ReadWork = .{};
+        try std.testing.expect(!directRead(denied.statement, &work));
     }
 }
 

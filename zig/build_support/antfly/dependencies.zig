@@ -544,6 +544,8 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     for ([_]struct { root: *std.Build.Module, filters: []const []const u8, name: []const u8 }{
         .{ .root = sql_test_mod, .name = "protected-sql-planner", .filters = &.{
             "SQL relation access",
+            "SQL derived demand",
+            "SQL weighted relational operators",
             "SQL managed hash join",
             "SQL managed residual joins",
             "SQL managed nested build",

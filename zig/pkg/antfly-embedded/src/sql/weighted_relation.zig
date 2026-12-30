@@ -248,6 +248,14 @@ pub const Plan = struct {
         while (node.operation == .query) {
             if (depth + stages.items.len >= 64) return null;
             const query = node.operation.query;
+            if (query.output_needed) |live| {
+                if (live.len != node.columns.len) return error.InvalidSqlBackendResponse;
+                // Weight negotiation can specialize an existing projection.
+                // It may never revive a slot pruned by the statement binder.
+                for (node.columns, live) |column, needed| if (!needed) {
+                    for (mapped) |request| if (contains(request.fields, column.internal)) return null;
+                };
+            }
             if (query.statement.limit != null and query.binding.aggregate == null and query.binding.window == null and
                 !query.statement.count_all and !query.statement.scalar_cardinality_limit and !query.statement.selection_prefix and query.constant_refs.len == 0 and
                 query.statement.columns.len == node.columns.len and query.binding.columns.len == node.columns.len)
@@ -259,6 +267,7 @@ pub const Plan = struct {
                 var needed: Names = .empty;
                 if (bound.predicate) |p| try programFields(a, &needed, p, bound.columns);
                 for (query.statement.columns, 0..) |column, i| {
+                    if (query.output_needed) |live| if (!live[i]) continue;
                     if (i < bound.projections.len and bound.projections[i] != null) {
                         try programFields(a, &needed, bound.projections[i].?, bound.columns);
                     } else try needed.put(a, column.field, {});
@@ -299,6 +308,7 @@ pub const Plan = struct {
                     try programFields(a, &dependencies, p, bound.columns);
                 }
                 for (node.columns, query.statement.columns, query.binding.columns, 0..) |column, projection, definition, index| {
+                    if (query.output_needed) |live| if (!live[index]) continue;
                     const program = if (index < bound.projections.len) bound.projections[index] else null;
                     const direct = if (program) |p| blk: {
                         const instruction = p.instructions[p.root];
@@ -312,8 +322,8 @@ pub const Plan = struct {
                             scalar.NumericModifier.eql(source.numeric_modifier, definition.numeric_modifier);
                     };
                     // A demanded computed output is checked by its assigned
-                    // reducer pass. Truly unused computations must still run;
-                    // keep their error dependencies in every candidate pass.
+                    // reducer pass. Other live computations must still run.
+                    // Keep their error dependencies in every candidate pass.
                     if (!direct and !covered.contains(column.internal)) try wanted.put(a, column.internal, {});
                     if (!wanted.contains(column.internal)) continue;
                     if (program) |p| {
@@ -429,22 +439,29 @@ pub const Plan = struct {
         const physical = try a.alloc(catalog.AggregateWeight, mapped.len);
         for (mapped, physical) |request, *out| {
             const fields = try a.alloc([]const u8, request.fields.len);
-            for (request.fields, fields) |field, *name| {
-                const index = columnIndex(node, field) orelse return null;
-                name.* = node.operation.scan.source_columns[index];
-            }
+            for (request.fields, fields) |field, *name| name.* = scanField(node, field) orelse return null;
             const invariants = try a.alloc([]const u8, request.invariants.len);
-            for (request.invariants, invariants) |field, *name| name.* = node.operation.scan.source_columns[columnIndex(node, field) orelse return null];
+            for (request.invariants, invariants) |field, *name| name.* = scanField(node, field) orelse return null;
             const summaries = try a.alloc(catalog.SummaryCertificate, request.summaries.len);
             for (request.summaries, summaries) |certificate, *mapped_certificate| {
                 const stable = try a.alloc([]const u8, certificate.invariants.len);
-                for (certificate.invariants, stable) |field, *name| name.* = node.operation.scan.source_columns[columnIndex(node, field) orelse return null];
-                mapped_certificate.* = .{ .field = node.operation.scan.source_columns[columnIndex(node, certificate.field) orelse return null], .invariants = stable, .joint = certificate.joint, .linear = try renameCheck(a, certificate.linear, request.fields, fields) };
+                for (certificate.invariants, stable) |field, *name| name.* = scanField(node, field) orelse return null;
+                mapped_certificate.* = .{ .field = scanField(node, certificate.field) orelse return null, .invariants = stable, .joint = certificate.joint, .linear = try renameCheck(a, certificate.linear, request.fields, fields) };
             }
             const observer = try observer_request.forward(a, request, request.fields, fields);
-            out.* = .{ .observer_window = request.observer_window, .observer_reducer_filter = observer.reducer_filter, .observer = observer.kind, .observer_field = observer.field, .observer_keys = observer.keys, .observer_filter = observer.filter, .fields = fields, .multiplicity = request.multiplicity, .summary = if (request.summary) |name| node.operation.scan.source_columns[columnIndex(node, name) orelse return null] else null, .invariants = invariants, .summaries = summaries };
+            out.* = .{ .observer_window = request.observer_window, .observer_reducer_filter = observer.reducer_filter, .observer = observer.kind, .observer_field = observer.field, .observer_keys = observer.keys, .observer_filter = observer.filter, .fields = fields, .multiplicity = request.multiplicity, .summary = if (request.summary) |name| scanField(node, name) orelse return null else null, .invariants = invariants, .summaries = summaries };
         }
         return .{ .source = node, .requests = requests, .stages = stages.items, .physical = physical, .width = width + node.columns.len };
+    }
+
+    /// Invariants and summaries are physical reads too. Decline the whole
+    /// optimization if a certificate names a field outside the pinned scan.
+    fn scanField(node: *const binding.Node, field: []const u8) ?[]const u8 {
+        const index = columnIndex(node, field) orelse return null;
+        const scan = node.operation.scan;
+        if (scan.demanded) |live| if (index >= live.len or !live[index]) return null;
+        if (index >= scan.source_columns.len) return null;
+        return scan.source_columns[index];
     }
 
     fn child(a: A, node: *const binding.Node, requests: []const catalog.AggregateWeight, cursors: []const catalog.Cursor, parameters: []const std.json.Value, depth: usize) !*Plan {

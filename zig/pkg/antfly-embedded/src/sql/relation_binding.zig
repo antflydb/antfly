@@ -1368,14 +1368,9 @@ const Builder = struct {
         for (statement.group_by, groups) |input, *out| {
             out.* = self.expression(source.columns, input, &.{}) catch |err| fallback: {
                 if (err != error.UndefinedColumn or input.* != .column) return err;
-                var found: ?*const ast.Scalar = null;
-                for (result.columns) |projection| {
-                    if (!std.mem.eql(u8, projection.alias orelse projection.field, input.column)) continue;
-                    const candidate = projection.expression orelse try self.scalarNode(.{ .column = projection.field });
-                    if (found) |prior| if (!@import("aggregate_binding.zig").same(prior, candidate)) return error.AmbiguousSqlColumn;
-                    found = candidate;
-                }
-                break :fallback found orelse return err;
+                const index = try @import("aggregate_binding.zig").groupingProjection(input, result.columns, null) orelse return err;
+                const projection = result.columns[index];
+                break :fallback projection.expression orelse try self.scalarNode(.{ .column = projection.field });
             };
         }
         result.group_by = groups;
@@ -2784,9 +2779,20 @@ const Inputs = struct {
         for (spec.order) |key| try self.order(key);
     }
 
-    fn selection(self: *Inputs, statement: ast.Select) !void {
+    fn selection(self: *Inputs, statement: ast.Select, table: ?*const catalog.Table) !void {
         if (statement.predicate) |condition| try self.predicate(condition);
-        for (statement.group_by) |group| try self.expression(group);
+        for (statement.group_by) |group| {
+            // Lowered names already identify lexical inputs. Direct SELECTs
+            // still need alias resolution, and both shapes can use positions.
+            // Pruned scan liveness consumes the typed grouping inputs instead.
+            if (self.sources != null and (table != null or group.* != .column)) {
+                if (try @import("aggregate_binding.zig").groupingProjection(group, statement.columns, table)) |index| {
+                    try self.projection(statement.columns[index]);
+                    continue;
+                }
+            }
+            try self.expression(group);
+        }
         if (statement.having) |having| try self.expression(having);
     }
 
@@ -2803,7 +2809,7 @@ fn markExpression(alloc: Allocator, needed: *std.StringHashMapUnmanaged(void), i
 fn markSelect(alloc: Allocator, needed: *std.StringHashMapUnmanaged(void), statement: ast.Select) !void {
     var inputs: Inputs = .{ .names = .{ .alloc = alloc, .needed = needed } };
     for (statement.columns) |item| try inputs.projection(item);
-    try inputs.selection(statement);
+    try inputs.selection(statement, null);
     // Lowering preserves named-window input demand even for an unused
     // definition. Its staged scalar subqueries retain cardinality errors.
     for (statement.windows) |definition| try inputs.window(definition.window);
@@ -2831,7 +2837,7 @@ pub const ProjectionProtection = struct {
     fn resolve(a: Allocator, source: *const Node, statement: ast.Select) !ProjectionProtection {
         var provenance = try privateDomain(a, source.columns);
         defer provenance.deinit(a);
-        return resolveDomain(a, &provenance, source.private_rows, statement, null);
+        return resolveDomain(a, &provenance, source.private_rows, statement, null, null);
     }
 
     /// A direct read has one physical scan. Reuse the expression walker
@@ -2853,7 +2859,7 @@ pub const ProjectionProtection = struct {
         var required: std.StringHashMapUnmanaged(void) = .empty;
         defer required.deinit(a);
         const names: ?Inputs.Names = if (table.managed_read_pending) .{ .alloc = a, .needed = &required } else null;
-        const contract = try resolveDomain(a, &provenance, 0, selection, names);
+        const contract = try resolveDomain(a, &provenance, 0, selection, names, table);
         try table.selectManagedRead(&required);
         return contract.retain(a);
     }
@@ -2865,7 +2871,7 @@ pub const ProjectionProtection = struct {
         return result;
     }
 
-    fn resolveDomain(a: Allocator, provenance: *const std.StringHashMapUnmanaged(u64), rows: u64, statement: ast.Select, names: ?Inputs.Names) !ProjectionProtection {
+    fn resolveDomain(a: Allocator, provenance: *const std.StringHashMapUnmanaged(u64), rows: u64, statement: ast.Select, names: ?Inputs.Names, table: ?*const catalog.Table) !ProjectionProtection {
         if (provenance.count() == 0 and rows == 0) return .{};
         var windows: std.StringHashMapUnmanaged(u64) = .empty;
         defer windows.deinit(a);
@@ -2877,7 +2883,7 @@ pub const ProjectionProtection = struct {
             if (named.private_sources != 0) try windows.put(a, definition.name, named.private_sources);
         }
         var selection: Inputs = .{ .names = names, .sources = provenance, .private_sources = rows, .named_windows = &windows };
-        try selection.selection(statement);
+        try selection.selection(statement, table);
 
         const outputs = try a.alloc(u64, if (statement.count_all) 1 else statement.columns.len);
         if (statement.count_all) {
@@ -3085,6 +3091,25 @@ fn attachGraphConditionsAt(alloc: Allocator, root: *const Node, node: *const Nod
         else => {},
     }
 }
+/// An ordered derived table feeds the same typed sort as a root SELECT.
+/// Preserve ordinal slots for that operator, but do not evaluate a discarded
+/// expression against inputs removed by physical projection. Identity cells
+/// already come from the demand-aware source row.
+fn projectOrderedPrograms(alloc: Allocator, source: []const ?scalar.Program, live: []const bool) ![]const ?scalar.Program {
+    if (source.len == 0) return source;
+    if (source.len != live.len) return error.InvalidSqlBackendResponse;
+    var copy: ?[]?scalar.Program = null;
+    for (source, live, 0..) |*slot, required, index| {
+        if (required) continue;
+        if (slot.*) |*program| {
+            if (copy == null) copy = try alloc.dupe(?scalar.Program, source);
+            copy.?[index] = try program.nullOutput(alloc);
+        }
+    }
+    if (copy) |projections| return projections;
+    return source;
+}
+
 fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMapUnmanaged(void)) anyerror!void {
     // Authorization consumes the complete declared view row before caller
     // projection. Cold-column pruning must not replace policy inputs by NULL.
@@ -3170,7 +3195,7 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
             var required = query.statement;
             const decisions = @import("decision_eval.zig");
             const prunable = blk: {
-                if (query.binding.aggregate != null or query.binding.window != null or query.statement.count_all or query.binding.order_keys.len != 0) break :blk false;
+                if (query.binding.aggregate != null or query.binding.window != null or query.statement.count_all) break :blk false;
                 for (query.binding.scalars.projections) |*optional| if (optional.*) |*program| if (decisions.hasExternal(program) or !Builder.repeatable(program.*)) break :blk false;
                 break :blk true;
             };
@@ -3223,10 +3248,21 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
                 required.columns = &.{};
             } else if (prunable) {
                 const outputs = try builder.alloc.alloc(bool, node.columns.len);
-                for (outputs, node.columns, query.statement.columns) |*output, column, projection| {
-                    output.* = needed.contains(column.internal);
-                    if (!output.*) continue;
+                for (outputs, node.columns) |*output, column| output.* = needed.contains(column.internal);
+                // ORDER BY can consume an output by alias or position even
+                // when no parent projects it. Hidden key expressions and
+                // input columns are handled by markSelect below.
+                for (query.binding.order_keys) |key| if (key.source == .output) {
+                    if (key.source.output >= outputs.len) return error.InvalidSqlBackendResponse;
+                    outputs[key.source.output] = true;
+                };
+                for (outputs, query.statement.columns) |live, projection| {
+                    if (!live) continue;
                     if (projection.expression) |expression| try markExpression(builder.alloc, needed, expression) else try needed.put(builder.alloc, projection.field, {});
+                }
+                if (query.binding.order_keys.len != 0) {
+                    const scalars = &@constCast(node).operation.query.binding.scalars;
+                    scalars.projections = try projectOrderedPrograms(builder.alloc, scalars.projections, outputs);
                 }
                 @constCast(node).operation.query.output_needed = outputs;
                 required.columns = &.{};

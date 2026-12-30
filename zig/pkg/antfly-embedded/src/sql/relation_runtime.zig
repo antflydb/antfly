@@ -344,6 +344,14 @@ test "SQL weighted relational operators retain bags and unwind failed negotiatio
             state.* = .{ .a = a, .cursors = cursors };
             return .{ .ptr = state, .cursors = cursors, .close = Statement.close };
         }
+        fn expectRow(sql: []const u8, expected: []const []const u8, row: []const std.json.Value) !void {
+            errdefer std.debug.print("weighted SQL {s} expected {f}, got {f}\n", .{ sql, std.json.fmt(expected, .{}), std.json.fmt(row, .{}) });
+            try std.testing.expectEqual(expected.len, row.len);
+            for (expected, row) |text, value| {
+                try std.testing.expect(value == .string);
+                try std.testing.expectEqualStrings(text, value.string);
+            }
+        }
         fn spillRun(a: Allocator, weighted: bool) !void {
             var self: @This() = .{ .dimension_count = 4096, .weighted_dimension = weighted };
             var manager: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &self, .checkpoint = checkpoint, .async_writes = false };
@@ -353,8 +361,7 @@ test "SQL weighted relational operators retain bags and unwind failed negotiatio
             defer compiled.deinit();
             var result = try @import("runtime.zig").execute(a, backend, &compiled, &.{}, .{ .retained_bytes = 2 * 1024 * 1024, .scan_rows = 5000 });
             defer result.deinit();
-            try std.testing.expectEqualStrings(if (weighted) "40960000" else "409600", result.output.rows[0][0].string);
-            try std.testing.expectEqualStrings(if (weighted) "20684800" else "206848", result.output.rows[0][1].string);
+            try expectRow("spilled full join", &.{ if (weighted) "40960000" else "409600", if (weighted) "20684800" else "206848" }, result.output.rows[0]);
             try std.testing.expect(manager.written_bytes > 0);
             try std.testing.expectEqual(@as(usize, 0), manager.files);
             try std.testing.expectEqual(self.opened, self.closed);
@@ -374,6 +381,10 @@ test "SQL weighted relational operators retain bags and unwind failed negotiatio
             .{ .sql = "SELECT sum(d.v),count(*) FROM docs d LEFT JOIN (SELECT 3 AS k) x ON d.v=x.k", .sum = "200", .count = "100" },
             .{ .sql = "SELECT sum(d.v),count(*) FROM (SELECT 3 AS k) x RIGHT JOIN docs d ON d.v=x.k", .sum = "200", .count = "100" },
             .{ .sql = "SELECT sum(d.v),count(*) FROM docs d JOIN dim x ON d.v=x.v", .sum = "200", .count = "100" },
+            // The probe's only live column is the ON key. A preflight that
+            // requests the dead output misses compression, samples x.v=2
+            // and cannot hand the advanced cursor to another iterator.
+            .{ .sql = "SELECT sum(x.v),count(*) FROM (SELECT v,1/(v-2) AS unused FROM docs ORDER BY v) d JOIN dim x ON d.v=x.v", .sum = "200", .count = "100" },
             .{ .sql = "SELECT sum(d.v),count(*) FROM dim x JOIN docs d ON d.v=x.v", .sum = "200", .count = "100" },
             .{ .sql = "SELECT sum(d.v),count(*) FROM docs d FULL JOIN dim x ON d.v=x.v", .sum = "200", .count = "102" },
             .{ .sql = "SELECT sum(d.v),count(*) FROM docs d WHERE d.v IN(SELECT v FROM dim)", .sum = "200", .count = "100" },
@@ -393,8 +404,7 @@ test "SQL weighted relational operators retain bags and unwind failed negotiatio
                 defer compiled.deinit();
                 var result = try @import("runtime.zig").execute(a, backend, &compiled, &.{}, .{ .page_rows = 1, .scan_rows = 10 });
                 defer result.deinit();
-                try std.testing.expectEqualStrings(case.sum, result.output.rows[0][0].string);
-                try std.testing.expectEqualStrings(case.count, result.output.rows[0][1].string);
+                try expectRow(case.sql, &.{ case.sum, case.count }, result.output.rows[0]);
             }
             if (only == null or only.? == cases.len) {
                 self.weighted_dimension = true;
@@ -403,17 +413,14 @@ test "SQL weighted relational operators retain bags and unwind failed negotiatio
                 defer compiled.deinit();
                 var result = try @import("runtime.zig").execute(a, backend, &compiled, &.{}, .{ .page_rows = 1, .scan_rows = 10 });
                 defer result.deinit();
-                try std.testing.expectEqualStrings("20000", result.output.rows[0][0].string);
-                try std.testing.expectEqualStrings("20300", result.output.rows[0][1].string);
-                try std.testing.expectEqualStrings("10200", result.output.rows[0][2].string);
-                try std.testing.expectEqualStrings("2", result.output.rows[0][3].string);
+                try expectRow("weighted full join with distinct", &.{ "20000", "20300", "10200", "2" }, result.output.rows[0]);
             }
             if (only == null or only.? == cases.len + 1) {
                 var compiled = try @import("compiler.zig").compile(a, "SELECT count(*) FROM (SELECT 1/(v-2) AS bad FROM docs LIMIT 1 OFFSET 100) d", .{});
                 defer compiled.deinit();
                 var result = try @import("runtime.zig").execute(a, backend, &compiled, &.{}, .{ .page_rows = 1, .scan_rows = 100 });
                 defer result.deinit();
-                try std.testing.expectEqualStrings("0", result.output.rows[0][0].string);
+                try expectRow("count after offset", &.{"0"}, result.output.rows[0]);
             }
             self.saturated = true;
             if (only == null or only.? == cases.len + 2) {
@@ -422,7 +429,7 @@ test "SQL weighted relational operators retain bags and unwind failed negotiatio
                 var result = try @import("runtime.zig").execute(a, backend, &compiled, &.{}, .{ .page_rows = 1, .scan_rows = 10 });
                 defer result.deinit();
                 try std.testing.expectEqual(@as(usize, 3), result.output.rows.len);
-                for (result.output.rows) |row| try std.testing.expectEqualStrings("2", row[0].string);
+                for (result.output.rows) |row| try expectRow("saturated cross join", &.{"2"}, row);
             }
             try std.testing.expectEqual(self.opened, self.closed);
         }
@@ -3837,6 +3844,10 @@ fn Engine(comptime Context: type) type {
                         }
                         const values = try a.alloc(Datum, query.statement.columns.len);
                         for (query.statement.columns, query.binding.columns, values, 0..) |column, definition, *value, i| {
+                            if (query.output_needed) |live| if (!live[i]) {
+                                value.* = .{};
+                                continue;
+                            };
                             const program = if (i < query.binding.scalars.projections.len) query.binding.scalars.projections[i] else null;
                             const cell = if (program) |p| try context.evaluate(a, p, cells) else try input.cell(column.field);
                             value.* = try describe.coerceDatum(a, cell, definition.type, definition.element_type);
@@ -3895,9 +3906,13 @@ fn Engine(comptime Context: type) type {
                         const rows = try a.alloc(catalog.Row, page.rows.len);
                         for (page.rows, rows) |input, *output| {
                             const values = try a.alloc(Datum, self.plan.source.columns.len);
-                            for (scan.source_columns, self.plan.source.columns, values) |name, column, *value| {
+                            for (scan.source_columns, self.plan.source.columns, values, 0..) |name, column, *value, ordinal| {
+                                if (scan.demanded) |mask| if (!mask[ordinal]) {
+                                    value.* = .{};
+                                    continue;
+                                };
                                 const cell = try @import("joined_mutation.zig").cell(a, input, name);
-                                value.* = try operators.cloneDatum(a, try describe.coerceDatum(a, cell, column.type, column.element_type));
+                                value.* = try operators.cloneDatum(a, try describe.coerceDatumTyped(a, cell, scalar.columnType(column)));
                             }
                             output.* = try row(a, self.plan.source.columns, values);
                         }
@@ -4143,10 +4158,22 @@ fn Engine(comptime Context: type) type {
                 // inspect local build/probe children only for local iterators.
                 if (self.opened or self.iterator.remote_join != null or self.iterator.apply_mode or self.iterator.recursive_id != null or outerMask(self.iterator.node) != 0) return null;
                 const plan = (try @import("join_aggregate.zig").Plan.prove(self.engine.context.arena, self.iterator.node, recipe)) orelse return null;
-                const fields = try self.engine.context.arena.alloc([]const u8, self.iterator.node.columns.len);
-                for (self.iterator.node.columns, fields) |column, *field| field.* = column.internal;
-                if (try @import("weighted_relation.zig").Plan.init(self.engine.context.arena, self.iterator.node, &.{.{ .fields = fields, .multiplicity = .exact }}, self.engine.cursors)) |weighted_plan|
-                    if (WeightedReader.hasProducer(self.engine, weighted_plan)) return null;
+                if (self.hasWeightProducer()) {
+                    // Probe with the reducer's actual demand. Requesting every
+                    // join column here includes pruned and virtual fields and
+                    // can hide a weighted producer behind an ordinary child.
+                    // The weighted planner adds ON and child dependencies.
+                    const arena = self.engine.context.arena;
+                    const fields = try arena.alloc([]const u8, recipe.keys.len + recipe.inputs.len);
+                    for (recipe.keys, 0..) |key, index| fields[index] = key.path;
+                    var used = recipe.keys.len;
+                    for (recipe.inputs) |input| if (input.column) |column| {
+                        fields[used] = column.path;
+                        used += 1;
+                    };
+                    if (try WeightedReader.Plan.initWithParameters(arena, self.iterator.node, &.{.{ .fields = fields[0..used], .multiplicity = .exact }}, self.engine.cursors, self.engine.context.parameters)) |weighted_plan|
+                        if (WeightedReader.hasProducer(self.engine, weighted_plan)) return null;
+                }
                 const build_side: u1 = if (self.iterator.flipped_join) 0 else 1;
                 if (!try self.iterator.right.?.sampleReduction(plan.keys[build_side])) return null;
                 const cursor = try @import("join_aggregate.zig").open(a, self.engine, self.iterator, plan);
@@ -4209,6 +4236,10 @@ fn Engine(comptime Context: type) type {
                 return .{ .native = .{ .values = values, .names = names }, .selection = selection, .after = if (batch.len() != 0) try std.fmt.allocPrint(a, "{d}", .{self.ordinal}) else null };
             }
             fn untouched(self: *Adapter) bool {
+                // A declined join reduction can leave a prefix on its build
+                // iterator. Only that iterator can replay it. A fresh weighted
+                // reader would resume the cursor after those sampled rows.
+                if (self.iterator.right) |build| if (build.sampled != null) return false;
                 return self.ordinal == 0 and self.pending_failure == null and self.iterator.pages == 0 and
                     !self.iterator.apply_mode and self.iterator.recursive_id == null;
             }

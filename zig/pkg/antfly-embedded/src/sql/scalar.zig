@@ -1559,6 +1559,25 @@ const ConstantPool = struct {
 };
 
 pub const Program = struct {
+    /// Keep a discarded output's type and parameter frame in an ordinal
+    /// plan without retaining its execution state or demanding input cells.
+    /// This replacement borrows the original statement's arena.
+    pub fn nullOutput(self: *const Program, alloc: Allocator) !Program {
+        const instructions = try alloc.alloc(Instruction, 1);
+        instructions[0] = .{ .type = self.output_type, .operation = .{ .literal = .null } };
+        return .{
+            .arena = self.arena,
+            .instructions = instructions,
+            .root = 0,
+            .output_type = self.output_type,
+            .parameter_types = self.parameter_types,
+            .parameter_descriptors = self.parameter_descriptors,
+            .required_columns = &.{},
+            .settings = self.settings,
+            .invocation = self.invocation,
+        };
+    }
+
     pub fn orderedEffects(self: Program) bool {
         return self.uses_sequences or self.uses_advisory or self.uses_nested_ordered_effects;
     }
