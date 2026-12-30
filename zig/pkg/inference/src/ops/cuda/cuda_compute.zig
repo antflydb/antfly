@@ -17046,6 +17046,23 @@ test "a CUDA plan frame result that views a tensor of the frame, as its last ref
     try std.testing.expectEqual(@as(?[]const u8, null), plan_frame_mod.resultDifference(&compute, tensorFromCt(tail), &.{ head, tail }));
 }
 
+test "CUDA step row words serve only a one-row step's own row, and step values name the launches that must break a step" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const ctx: *anyopaque = &compute;
+    try std.testing.expect(!plan_frame_mod.stepTakes(&compute, 9));
+    try plan_frame_mod.rehearse(ctx, .{ .position = 8, .length = 9 });
+    try std.testing.expect(plan_frame_mod.stepRowScalars(&compute, 8, 1) != null);
+    try std.testing.expect(plan_frame_mod.stepRowScalars(&compute, 8, 2) == null);
+    try std.testing.expect(plan_frame_mod.stepTakes(&compute, 9) and plan_frame_mod.stepTakes(&compute, 8));
+    try std.testing.expect(!plan_frame_mod.stepTakes(&compute, 1500));
+    try plan_frame_mod.rehearse(ctx, null);
+    // A step of three rows from position 8: the words' row is 10, not 8.
+    try plan_frame_mod.rehearse(ctx, .{ .position = 8, .length = 11 });
+    try std.testing.expect(plan_frame_mod.stepRowScalars(&compute, 8, 1) == null);
+    try plan_frame_mod.rehearse(ctx, null);
+}
+
 test "a CUDA plan frame whose capture misses a cuBLASLt plan fails, and captures once the plan is cached" {
     var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
     defer compute.deinit();
@@ -36269,6 +36286,9 @@ fn crossAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, enc_mask: ?[]co
         // every length, so its schedule cannot change with the length.
         return denseSplitCrossAttention(self, q_ct, k_ct, v_ct, enc_mask, batch, dec_seq, enc_seq, num_heads, head_dim);
     }
+    // These launches take the key count as an argument: a step's own
+    // length (a self cache's live prefix) would be baked into its frame.
+    if (plan_frame_mod.stepTakes(self, enc_seq)) plan_frame_mod.breakStepFor(self, "cross attention key count");
     const q_tensor = tensorFromCt(q_ct);
     const k_tensor = tensorFromCt(k_ct);
     const v_tensor = tensorFromCt(v_ct);

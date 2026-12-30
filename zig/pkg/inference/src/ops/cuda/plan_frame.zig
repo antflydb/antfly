@@ -497,7 +497,18 @@ pub fn stepLengthScalars(self: *CudaCompute, tokens: usize) ?buffer_mod.DeviceBu
 /// (a write elsewhere takes no step value).
 pub fn stepRowScalars(self: *CudaCompute, row: usize, rows: usize) ?buffer_mod.DeviceBuffer {
     const bank = stepBank(self) orelse return null;
-    return if (rows == 1 and row == currentStep(self).?.position) bank else null;
+    // The kernels write the row before the step's length (the words'
+    // length - 1): only a one-row step's own row is that row.
+    const step = currentStep(self).?;
+    return if (rows == 1 and row == step.position and step.length == row + 1) bank else null;
+}
+
+/// Whether `value` is one of the step's own values while a decode step's
+/// frame records or a segment rehearses one: a launch that bakes it in
+/// must break the step (`breakStepFor`).
+pub fn stepTakes(self: *const CudaCompute, value: usize) bool {
+    const step = currentStep(self) orelse return false;
+    return value == step.position or value == step.length;
 }
 
 /// A launch inside a decode step's frame took the step's own values: the
