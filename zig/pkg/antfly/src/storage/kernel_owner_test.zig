@@ -7500,6 +7500,29 @@ test "selected owner readiness compiled timeline preparation survives store repl
         const encoded = try std.json.Stringify.valueAlloc(a, intent, .{});
         errdefer a.free(encoded);
         try store.applyStandaloneCommand(group, .{ .prepare_statement_timeline = encoded });
+        const confirmation = @import("../metadata/storage/raft_apply_contract.zig").StatementPreparationCheck{
+            .table = 9,
+            .name = "rows",
+            .incarnation = incarnation,
+            .digest = digest,
+        };
+        try std.testing.expect(try store.statementPreparationMatches(group, confirmation, .{}));
+        var changed = confirmation;
+        changed.incarnation[0] ^= 1;
+        try std.testing.expect(!try store.statementPreparationMatches(group, changed, .{}));
+        changed = confirmation;
+        changed.name = "other";
+        try std.testing.expect(!try store.statementPreparationMatches(group, changed, .{}));
+        try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, store.statementPreparationMatches(group, confirmation, .{ .deadline_ns = 0 }));
+        const pages = @import("../metadata/storage/statement_evidence.zig");
+        const vector = try pages.Vector.init(.activation, group, 9, pages.per_page + 1, encoded);
+        const rows = try a.alloc(@TypeOf(observation), pages.per_page + 1);
+        defer a.free(rows);
+        @memset(rows, observation);
+        const probe = try vector.encodePage(a, 0, rows);
+        defer a.free(probe);
+        try std.testing.expect(!try store.statementPageMatches(group, probe, .{}));
+        try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, store.statementPageMatches(group, probe, .{ .deadline_ns = 0 }));
         const applied = try store.getStatementPreparationWithBudget(a, group, 9, .{}) orelse return error.MissingStatementPreparation;
         defer a.free(applied);
         try std.testing.expectEqualSlices(u8, encoded, applied);

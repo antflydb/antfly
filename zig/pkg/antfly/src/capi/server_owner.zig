@@ -3214,7 +3214,7 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.statementBase(group_id, input.incarnation, input.table, input.ids, ranges, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
-                .statement_split_basis, .statement_split_parents, .statement_split_base, .statement_fresh_page, .statement_activation_matches, .statement_signer_pin, .statement_owner_proof, .statement_split_page, .statement_split_freeze, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
+                .statement_split_basis, .statement_split_parents, .statement_split_base, .statement_fresh_page, .statement_activation_matches, .statement_page_matches, .statement_preparation_matches, .statement_signer_pin, .statement_owner_proof, .statement_split_page, .statement_split_freeze, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
                     if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
                     const budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget = .{
                         .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
@@ -3281,6 +3281,14 @@ pub fn metadataApplyStoreProjection(
                                 else => break :blk storageOwnerStatusFromError(err),
                             };
                             break :blk metadataProjectionJson(alloc, out_json, Status.verified);
+                        },
+                        .statement_preparation_matches => |check| {
+                            const matches = handle.store.statementPreparationMatches(group_id, check, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionJson(alloc, out_json, matches);
+                        },
+                        .statement_page_matches => |probe| {
+                            const matches = handle.store.statementPageMatchesProbe(group_id, probe, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionJson(alloc, out_json, matches);
                         },
                         .statement_activation_matches => |input| {
                             const matches = handle.store.statementActivationMatches(group_id, input.table, input.receipt, budget) catch |err| break :blk storageOwnerStatusFromError(err);

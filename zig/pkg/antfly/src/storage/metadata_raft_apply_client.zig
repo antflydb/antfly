@@ -579,6 +579,16 @@ pub const RaftApplyStore = struct {
         return page.table;
     }
 
+    pub fn statementPageMatches(self: *RaftApplyStore, group: u64, bytes: []const u8, budget: ProjectionBudget) !bool {
+        try budget.checkpoint();
+        const probe = try @import("../metadata/storage/statement_evidence.zig").PageProbe.init(group, bytes);
+        return self.controlledProjection(bool, self.alloc, group, .{ .statement_page_matches = probe }, budget);
+    }
+
+    pub fn statementPreparationMatches(self: *RaftApplyStore, group: u64, check: contract.StatementPreparationCheck, budget: ProjectionBudget) !bool {
+        return self.controlledProjection(bool, self.alloc, group, .{ .statement_preparation_matches = check }, budget);
+    }
+
     pub fn getStatementPreparationWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();

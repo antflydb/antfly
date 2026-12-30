@@ -49,6 +49,25 @@ pub const StatementSourceGrant = struct {
     activation: [32]u8,
 };
 
+/// A confirmation is a fresh read of the exact pending preparation. It
+/// applies only to the current authenticated request and never replaces
+/// the full plan needed for installation or replicated validation.
+pub const StatementPreparationGrant = struct {
+    metadata_group: u64,
+    incarnation: [32]u8,
+    table: u64,
+    prepared_digest: [32]u8,
+
+    pub const wire_limit = 1024;
+};
+
+pub const StatementPreparationReply = union(enum) {
+    plan: @import("storage/statement_activation.zig").Intent,
+    confirmed: StatementPreparationGrant,
+
+    pub const plan_wire_limit = 4 * 1024 * 1024;
+};
+
 pub const StatementPreparationRequest = struct {
     table: u64,
     name: []const u8,
@@ -57,8 +76,14 @@ pub const StatementPreparationRequest = struct {
     parent: ?enum { freeze, retire } = null,
     source_step: ?StatementSourceStep = null,
     barrier_round: ?[32]u8 = null,
+    confirm: ?struct { metadata_group: u64, incarnation: [32]u8 } = null,
 
     pub fn validate(self: @This()) !void {
+        if (self.confirm) |cached| {
+            if (self.split_receiver != null or self.parent != null or self.source_step != null or self.barrier_round != null or
+                cached.metadata_group == 0 or std.mem.allEqual(u8, &cached.incarnation, 0) or std.mem.allEqual(u8, &self.digest, 0))
+                return error.InvalidTableTransitionFence;
+        }
         if (self.barrier_round) |round| {
             if (self.parent != null or self.source_step != null or self.split_receiver == null or
                 std.mem.allEqual(u8, &round, 0) or std.mem.allEqual(u8, &self.digest, 0)) return error.InvalidTableTransitionFence;
@@ -140,6 +165,47 @@ pub const StatementSplitReply = struct {
         return bytes;
     }
 };
+
+test "statement recovery confirmations bind only an exact pending plan" {
+    const t = std.testing;
+    var input = StatementPreparationRequest{ .name = "docs", .table = 1, .digest = @splat(1), .confirm = .{ .metadata_group = 2, .incarnation = @splat('1') } };
+    try input.validate();
+    input.split_receiver = 7;
+    try t.expectError(error.InvalidTableTransitionFence, input.validate());
+    input.split_receiver = null;
+    input.confirm.?.metadata_group = 0;
+    try t.expectError(error.InvalidTableTransitionFence, input.validate());
+    const max = std.math.maxInt(u64);
+    const grant = StatementPreparationGrant{ .metadata_group = max, .incarnation = @splat(255), .table = max, .prepared_digest = @splat(255) };
+    try t.expect(try statementJsonBytes(grant) <= StatementPreparationGrant.wire_limit);
+
+    // Exercise the largest integer fields and the optional QuePaxa roster
+    // on every route. This is a wire-size bound, not an admissible cover.
+    const activation = @import("storage/statement_activation.zig");
+    const routes = try t.allocator.alloc(activation.Range, activation.evidence_pages.max_ranges);
+    defer t.allocator.free(routes);
+    @memset(routes, .{
+        .group = max,
+        .range = max,
+        .shard = max,
+        .bounds = @splat(255),
+        .primary_root = std.math.maxInt(u128),
+        .placement = .{ .node = max, .store = max, .replica = max, .version = max, .root = std.math.maxInt(u128) },
+        .quepaxa = .{ .epoch = max, .application = max, .roster = @splat(255) },
+    });
+    const plan = activation.Intent{
+        .metadata_group = max,
+        .incarnation = @splat(255),
+        .table = max,
+        .generation = max,
+        .definition = @splat(255),
+        .baseline = max,
+        .placement_epoch = max,
+        .previous = @splat(255),
+        .ranges = routes,
+    };
+    try t.expect(try statementJsonBytes(plan) <= StatementPreparationReply.plan_wire_limit);
+}
 
 test "statement split reply binds the receiver and distinguishes freeze from retirement" {
     const a = std.testing.allocator;

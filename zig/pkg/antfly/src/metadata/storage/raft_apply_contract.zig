@@ -542,6 +542,13 @@ pub const ProtectedCheckpointTarget = struct {
     }
 };
 
+pub const StatementPreparationCheck = struct {
+    table: u64,
+    name: []const u8,
+    incarnation: [32]u8,
+    digest: [32]u8,
+};
+
 pub const CatalogProjectionRequest = union(enum) {
     statement_protocol: void,
     // Closed extension-family projections use the existing owned JSON CABI.
@@ -819,6 +826,7 @@ pub const CatalogProjectionRequest = union(enum) {
     statement_split_matches: StatementSplitStepCheck,
     statement_split_published: struct { table: u64, decision: [32]u8 },
     statement_activation_matches: struct { table: u64, receipt: [124]u8 },
+    statement_page_matches: @import("statement_evidence.zig").PageProbe,
     statement_signer_pin: @import("statement_activation.zig").SignerClaim,
     statement_owner_proof: struct {
         table: u64,
@@ -833,6 +841,7 @@ pub const CatalogProjectionRequest = union(enum) {
         }
     },
     statement_preparation: u64,
+    statement_preparation_matches: StatementPreparationCheck,
     policy_create_has_capacity: void,
     native_restore_manifest_required: void,
     managed_raft_bootstrap_ticket: @import("../managed_table_file.zig").TicketRequest,

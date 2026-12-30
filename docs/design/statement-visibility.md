@@ -1769,6 +1769,10 @@ determines the representation. There is no classical-only command.
    64 witnesses plus a 57-byte header. Each page identifies its kind,
    group, table, count, starting ordinal and command commitment.
 2. A pending upload can resume or be replaced in the same bounded slots.
+   Before resending a page, compare the SHA-256 digest of its complete
+   encoded header and witnesses to the page in that slot. An exact match
+   saves a write. The comparison grants no authority and holds no storage
+   transaction open during consensus.
    Staging does not change the decoder floor or make a cut readable.
    Missing, mixed and stale pages leave the operation pending.
 3. At apply, reassemble the witnesses in cover order and check each
@@ -1820,6 +1824,15 @@ compare the mounted database inside ordered apply. Reissuing a receipt
 requires the same durable baseline. Validate the current enrolled key at
 apply. A retry with an obsolete owner or an incomplete set of signatures
 must leave the pending fence intact.
+
+A remote data owner may retain one immutable, validated multi-range
+preparation per metadata source. The first read has a 4 MiB response
+limit. Before using the same vector again, obtain a fresh linearizable
+confirmation of the table name and ID, metadata group and incarnation,
+and full preparation digest. Metadata checks the pending record and
+current placement in one read transaction. The confirmation fits in
+1 KiB. A failed or canceled confirmation cannot authorize an install.
+Replacing the cached vector releases it once existing readers finish.
 
 Apply the ordered baseline to every replica using the member, store
 and physical database resolved under the local apply lease. Match the

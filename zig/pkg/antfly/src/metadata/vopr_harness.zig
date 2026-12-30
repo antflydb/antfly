@@ -7240,7 +7240,7 @@ pub const MetadataAdminVoprSource = struct {
         return .{ .activated_version = owner.state.activation.version };
     }
 
-    fn statementPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, request: StatementRequest, input: StatementRoutes.StatementPreparationRequest) !StatementActivation.Intent {
+    fn statementPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, request: StatementRequest, input: StatementRoutes.StatementPreparationRequest) !StatementRoutes.StatementPreparationReply {
         var owner = try statementOwner(ptr, request);
         defer owner.close();
         try owner.ensureLinearizableReadWithContext(request);

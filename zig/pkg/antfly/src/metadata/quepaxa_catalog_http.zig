@@ -2090,7 +2090,7 @@ fn AdapterFor(comptime Group: type) type {
             return head(session.group);
         }
 
-        fn statementPreparation(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: statement_routes.StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
+        fn statementPreparation(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: statement_routes.StatementPreparationRequest) !statement_routes.StatementPreparationReply {
             const self: *Group = @ptrCast(@alignCast(raw));
             try read(self, request);
             return http.AdminSource.readStatementPreparation(self.store, self.peer.log.config.group, a, request, input);

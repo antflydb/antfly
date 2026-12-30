@@ -323,9 +323,9 @@ pub const Intent = struct {
     }
 
     pub fn digest(self: Intent, a: std.mem.Allocator) ![32]u8 {
-        _ = try self.timeline();
-        if (self.metadata_group == 0 or self.baseline == 0 or self.ranges.len == 0 or self.ranges.len > 4096)
+        if (self.metadata_group == 0 or self.baseline == 0 or self.ranges.len == 0 or self.ranges.len > evidence_pages.max_ranges)
             return error.InvalidTableTransitionFence;
+        _ = try self.timeline();
         var groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
         defer groups.deinit(a);
         var domains: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
@@ -1081,7 +1081,7 @@ pub const Split = struct {
             }
             const count = try r.takeInt(u32, .big);
             const extra = if (signed) Decision.copySize(cut.kind) else 0;
-            if (count == 0 or count > 4096 or r.bufferedLen() != @as(usize, count) * Decision.recordSize(signed, count) + extra)
+            if (count == 0 or count > evidence_pages.max_ranges or r.bufferedLen() != @as(usize, count) * Decision.recordSize(signed, count) + extra)
                 return error.InvalidTableTransitionFence;
             const ranges = try a.alloc(Range, count);
             prior.ranges = ranges;
@@ -1477,7 +1477,7 @@ pub const Split = struct {
         }
 
         fn validCount(count: usize) bool {
-            return count != 0 and count <= 4096;
+            return count != 0 and count <= evidence_pages.max_ranges;
         }
     };
 
@@ -1978,7 +1978,7 @@ pub const Split = struct {
             .split => {
                 // A new daughter shares the document namespace. Uniqueness
                 // of its group and physical domain is checked by next.digest.
-                if (old.len >= 4096 or source.shard != self.destination.shard or source.range != self.destination.range or
+                if (old.len >= evidence_pages.max_ranges or source.shard != self.destination.shard or source.range != self.destination.range or
                     !std.meta.eql(source.bounds, digest(self.start, self.end)) or
                     !std.meta.eql(self.destination.bounds, digest(self.boundary, self.end)))
                     return error.InvalidTableTransitionFence;

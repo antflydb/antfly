@@ -19823,6 +19823,15 @@ fn qualifyPagedActivation(count: usize) !void {
     const prepare = try std.json.Stringify.valueAlloc(a, intent, .{});
     defer a.free(prepare);
     try leader.applyStandaloneCommand(group, .{ .prepare_statement_timeline = prepare });
+    const confirmation = apply_contract.StatementPreparationCheck{ .name = "rows", .table = 9, .incarnation = incarnation, .digest = try intent.digest(a) };
+    try t.expect(try leader.statementPreparationMatches(group, confirmation, .{}));
+    var changed_check = confirmation;
+    changed_check.name = "other";
+    try t.expect(!try leader.statementPreparationMatches(group, changed_check, .{}));
+    changed_check = confirmation;
+    changed_check.digest[1] ^= 1;
+    try t.expect(!try leader.statementPreparationMatches(group, changed_check, .{}));
+    try t.expectError(error.CatalogRoutingSnapshotTimeout, leader.statementPreparationMatches(group, confirmation, .{ .deadline_ns = 0 }));
     var key_buf: [256]u8 = undefined;
     var signers: [issuers.len]migration.StatementSigner = undefined;
     var initialized: usize = 0;
@@ -19887,12 +19896,16 @@ fn qualifyPagedActivation(count: usize) !void {
     const activate = TransitionCommand{ .activate_statement_timeline = encoded };
     const receipt = StatementActivationReceipt.from(intent).encode();
     // Incomplete, mixed and damaged pages leave PREPARE recoverable.
+    try t.expect(try replica.statementPageMatches(group, first, .{}));
+    try t.expect(!try replica.statementPageMatches(group, last, .{}));
+    try t.expectError(error.InvalidTableTransitionFence, replica.statementPageMatches(group + 1, first, .{}));
     try replica.applyStandaloneCommand(group, activate);
     try t.expect(!try replica.statementActivationMatches(group, 9, receipt, .{}));
     const stale = try statement_evidence.Vector.init(.activation, group, 9, count, "different cut");
     const wrong = try stale.encodePage(a, tail, replies);
     defer a.free(wrong);
     try replica.applyStandaloneCommand(group, .{ .stage_statement_page = wrong });
+    try t.expect(!try replica.statementPageMatches(group, last, .{}));
     try replica.applyStandaloneCommand(group, activate);
     try t.expect(!try replica.statementActivationMatches(group, 9, receipt, .{}));
     last[last.len - 1] ^= 1;
@@ -19900,7 +19913,9 @@ fn qualifyPagedActivation(count: usize) !void {
     try replica.applyStandaloneCommand(group, activate);
     try t.expect(!try replica.statementActivationMatches(group, 9, receipt, .{}));
     last[last.len - 1] ^= 1;
+    try t.expect(!try replica.statementPageMatches(group, last, .{}));
     try replica.applyStandaloneCommand(group, .{ .stage_statement_page = last });
+    try t.expect(try replica.statementPageMatches(group, last, .{}));
     {
         var txn = try replica.store.beginReadTxn();
         defer txn.abort();
@@ -19926,6 +19941,8 @@ fn qualifyPagedActivation(count: usize) !void {
     try replica.applyStandaloneCommand(group, activate);
     try replica.applyStandaloneCommand(group, decoded);
     try t.expect(try replica.statementActivationMatches(group, 9, receipt, .{}));
+    try t.expect(!try replica.statementPageMatches(group, first, .{}));
+    try t.expect(!try replica.statementPreparationMatches(group, confirmation, .{}));
     var txn = try replica.store.beginReadTxn();
     defer txn.abort();
     var buf: [192]u8 = undefined;
@@ -48736,6 +48753,29 @@ pub const ApplyStore = struct {
         return identity;
     }
 
+    /// A local read may save a repeated consensus append, including after
+    /// a checkpoint install. Compare the complete page, since an identical
+    /// vector commitment need not imply identical detached witnesses. This
+    /// is only a hint. The consuming transaction still checks every slot
+    /// against the committed operation and its enrolled signers.
+    pub fn statementPageMatches(self: *ApplyStore, group: u64, bytes: []const u8, budget: StatementBudget) !bool {
+        try budget.checkpoint();
+        return self.statementPageMatchesProbe(group, try statement_evidence.PageProbe.init(group, bytes), budget);
+    }
+
+    pub fn statementPageMatchesProbe(self: *ApplyStore, group: u64, probe: statement_evidence.PageProbe, budget: StatementBudget) !bool {
+        try budget.checkpoint();
+        try probe.validate();
+        var buf: [192]u8 = undefined;
+        const key = try statement_evidence.key(&buf, group, probe.table, probe.kind, probe.offset);
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        const stored = try stagingGet(&txn, key);
+        const matches = if (stored) |saved| probe.matches(saved) else false;
+        try budget.checkpoint();
+        return matches;
+    }
+
     /// Pages carry no authority. Each slot is scoped to a table in a
     /// live phase. Once the decision is committed its slots are immutable
     /// until publication, even across retries and changes of leader.
@@ -49236,15 +49276,40 @@ pub const ApplyStore = struct {
         if (try StatementActivationReceipt.read(value) != null) return null;
         const bytes = try a.dupe(u8, value);
         errdefer a.free(bytes);
+        if (!try self.validateStatementPreparationTxn(&txn, group, table, bytes, null, budget)) return error.InvalidTableTransitionFence;
+        return bytes;
+    }
+
+    /// Confirmations keep the full vector inside the storage owner. Bind
+    /// the name, incarnation, digest and placement cover to one transaction
+    /// after the caller's new leadership barrier.
+    pub fn statementPreparationMatches(self: *ApplyStore, group: u64, check: apply_contract.StatementPreparationCheck, budget: StatementBudget) !bool {
+        try budget.checkpoint();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var buf: [192]u8 = undefined;
+        const value = try stagingGet(&txn, try statementActivationKey(&buf, group, check.table)) orelse return false;
+        if (try StatementActivationReceipt.read(value) != null) return false;
+        return self.validateStatementPreparationTxn(&txn, group, check.table, value, check, budget);
+    }
+
+    fn validateStatementPreparationTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, table: u64, bytes: []const u8, expected: ?apply_contract.StatementPreparationCheck, budget: StatementBudget) !bool {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const intent = try statement_activation.decode(arena.allocator(), statement_activation.Intent, bytes);
         if (intent.table != table or intent.metadata_group != group) return error.InvalidTableTransitionFence;
-        _ = try intent.digest(arena.allocator());
-        const base = try self.statementRouteAtFenceTxn(&txn, group, intent.incarnation, table, intent.ranges, &.{}, budget, true) orelse return error.InvalidTableTransitionFence;
+        const digest = try intent.digest(arena.allocator());
+        if (expected) |check| {
+            if (!std.meta.eql(check.incarnation, intent.incarnation) or !std.meta.eql(check.digest, digest)) return false;
+            var buf: [192]u8 = undefined;
+            const raw = try stagingGet(txn, try tableKeyForGroup(&buf, group, table)) orelse return false;
+            const record = try decodeTableRecord(arena.allocator(), raw);
+            if (record.table_id != table or record.statement_timeline != null or !std.mem.eql(u8, record.name, check.name)) return false;
+        }
+        const base = try self.statementRouteAtFenceTxn(txn, group, intent.incarnation, table, intent.ranges, &.{}, budget, true) orelse return error.InvalidTableTransitionFence;
         if (base.generation != intent.generation + 1 or !std.meta.eql(base.definition, intent.definition)) return error.InvalidTableTransitionFence;
         try budget.checkpoint();
-        return bytes;
+        return true;
     }
 
     pub fn getTableTransitionFence(

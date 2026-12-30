@@ -613,6 +613,21 @@ pub const MetadataHttpClient = struct {
         return checked;
     }
 
+    pub fn confirmStatementPreparation(self: *MetadataHttpClient, base_uri: []const u8, input: routes.StatementPreparationRequest, budget: RequestBudget) !void {
+        if (self.internal_service == null) return error.Unauthorized;
+        try ensureRoutingBudget(budget);
+        try input.validate();
+        const cached = input.confirm orelse return error.InvalidTableTransitionFence;
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
+        defer self.alloc.free(body);
+        var reply = try self.fetchCatalogReadAt(routes.StatementPreparationGrant, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
+        defer reply.deinit();
+        const grant = reply.value;
+        if (grant.metadata_group != cached.metadata_group or !std.meta.eql(grant.incarnation, cached.incarnation) or
+            grant.table != input.table or !std.meta.eql(grant.prepared_digest, input.digest)) return error.InvalidTableTransitionFence;
+        try ensureRoutingBudget(budget);
+    }
+
     pub fn fetchStatementPreparation(self: *MetadataHttpClient, base_uri: []const u8, table: u64, name: []const u8, digest: [32]u8, budget: RequestBudget) !std.json.Parsed(@import("storage/statement_activation.zig").Intent) {
         const Intent = @import("storage/statement_activation.zig").Intent;
         if (self.internal_service == null) return error.Unauthorized;
@@ -797,7 +812,7 @@ pub const MetadataHttpClient = struct {
             .method = method,
             .uri = uri,
             .timeout_ms = default_request_timeout_ms,
-            .max_response_bytes = if (Result == routes.StatementSplitReply or Result == routes.StatementParentReply) routes.StatementSplitReply.wire_limit else if (Result == @import("storage/statement_activation.zig").Intent) 4 * 1024 * 1024 else if (Result == metadata_api.CatalogRoutingChangeToken or Result == metadata_api.RaftSnapshotPolicy or Result == metadata_api.PrivacyPolicyBinding or Result == metadata_api.OwnerReadiness or Result == metadata_api.DecisionAdmission) 4096 else null,
+            .max_response_bytes = if (Result == routes.StatementPreparationGrant) routes.StatementPreparationGrant.wire_limit else if (Result == routes.StatementSplitReply or Result == routes.StatementParentReply) routes.StatementSplitReply.wire_limit else if (Result == @import("storage/statement_activation.zig").Intent) routes.StatementPreparationReply.plan_wire_limit else if (Result == metadata_api.CatalogRoutingChangeToken or Result == metadata_api.RaftSnapshotPolicy or Result == metadata_api.PrivacyPolicyBinding or Result == metadata_api.OwnerReadiness or Result == metadata_api.DecisionAdmission) 4096 else null,
         };
         if (method == .POST) {
             request.body = body orelse "{}";
@@ -818,7 +833,14 @@ pub const MetadataHttpClient = struct {
             std.mem.eql(u8, resp.body, @errorName(error.TransitionOperationBusy)))
             return error.TransitionOperationBusy;
         try requireCatalogReadStatus(resp);
-        var parsed = try parseJson(Result, self.alloc, resp.body);
+        // Custom executors may ignore the requested transport cap. Require a
+        // strict compact response and never fall back to an unbounded plan.
+        if ((Result == routes.StatementPreparationGrant or Result == @import("storage/statement_activation.zig").Intent) and
+            resp.body.len > request.max_response_bytes.?) return error.InvalidTableTransitionFence;
+        var parsed = if (Result == routes.StatementPreparationGrant)
+            try std.json.parseFromSlice(Result, self.alloc, resp.body, .{ .allocate = .alloc_always })
+        else
+            try parseJson(Result, self.alloc, resp.body);
         errdefer parsed.deinit();
         try ensureRoutingBudget(budget);
         return parsed;

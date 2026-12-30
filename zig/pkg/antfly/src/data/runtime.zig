@@ -27569,6 +27569,19 @@ pub const DataServer = struct {
         name: []const u8,
         digest: [32]u8,
 
+        fn read(self: *const @This(), client: *antfly.metadata_http_client.MetadataHttpClient, uri: []const u8, table: u64, cached: ?*RemoteMetadataSource.StatementPlan, budget: antfly.metadata_http_client.RequestBudget) !?std.json.Parsed(ActivationControl.Intent) {
+            if (cached) |plan| {
+                try client.confirmStatementPreparation(uri, .{
+                    .table = table,
+                    .name = self.name,
+                    .digest = self.digest,
+                    .confirm = .{ .metadata_group = plan.intent.metadata_group, .incarnation = plan.intent.incarnation },
+                }, budget);
+                return null;
+            }
+            return try client.fetchStatementPreparation(uri, table, self.name, self.digest, budget);
+        }
+
         fn load(ptr: *anyopaque, alloc: std.mem.Allocator, table_id: u64, caller: StatementBudget) anyerror!ActivationControl.Intent {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const request = statementInstallRequest(caller);
@@ -27576,27 +27589,34 @@ pub const DataServer = struct {
             const local_deadline = try RemoteMetadataSource.requestDeadlineOnClock(request, remote.awakeNs(), remote_metadata_linearizable_snapshot_timeout_ns);
             const cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(caller.cancellation);
             const budget = antfly.metadata_http_client.RequestBudget{ .deadline_ns = local_deadline, .io = remote.io, .cancellation = &cancellation };
+            const cached = try remote.retainStatementPlan(table_id, self.digest, budget);
+            defer if (cached) |plan| plan.release();
             var last_error: anyerror = error.MissingMetadataApi;
             const endpoints = remote.metadataAuthorityOrder();
             for (0..endpoints.count) |attempt| {
                 try request.ensureActive();
                 const index = endpoints.index(attempt);
                 var client = remote.metadataClient(alloc);
-                var response = client.fetchStatementPreparation(remote.base_uris[index], table_id, self.name, self.digest, budget) catch |err| switch (err) {
+                var response = self.read(&client, remote.base_uris[index], table_id, cached, budget) catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence => return err,
                     else => {
                         last_error = err;
                         continue;
                     },
                 };
-                defer response.deinit();
-                // fetchStatementPreparation matched the table and full digest.
-                const intent = response.value;
+                defer if (response) |*full| full.deinit();
+                // A compact response is useful only after a successful
+                // confirmation of this exact immutable vector. A rejection
+                // or timeout must never admit an installation from cache.
+                const intent = if (response) |full| full.value else cached.?.intent;
                 try remote.acceptMetadataIdentityWithBudget(intent.metadata_group, intent.incarnation, budget);
                 try request.ensureActive();
                 remote.noteMetadataAuthoritySuccess(index);
+                if (cached == null) remote.rememberStatementPlan(self.digest, intent);
                 var owned = intent;
                 owned.ranges = try alloc.dupe(ActivationControl.Range, intent.ranges);
+                errdefer alloc.free(owned.ranges);
+                try request.ensureActive();
                 return owned;
             }
             return last_error;
@@ -57891,6 +57911,51 @@ const RemoteMetadataSource = struct {
     // its indexes or copying out a wire snapshot outside the refresh lock.
     const RoutingGeneration = antfly.public_api.table_catalog.RoutingGeneration;
 
+    // Keep one validated vector per remote source, independent of the
+    // table count. The cache holds immutable data only. Every reader still
+    // needs its own linearizable confirmation from the metadata leader.
+    const StatementPlan = struct {
+        alloc: std.mem.Allocator,
+        digest: [32]u8,
+        intent: DataServer.ActivationControl.Intent,
+        references: std.atomic.Value(usize) = .init(1),
+
+        fn release(self: *@This()) void {
+            if (self.references.fetchSub(1, .acq_rel) != 1) return;
+            self.alloc.free(self.intent.ranges);
+            self.alloc.destroy(self);
+        }
+    };
+
+    fn retainStatementPlan(self: *RemoteMetadataSource, table: u64, digest: [32]u8, budget: antfly.metadata_http_client.RequestBudget) !?*StatementPlan {
+        try self.lockWithBudget(&self.cache_mutex, budget);
+        defer self.cache_mutex.unlock();
+        const pending = self.statement_plan orelse return null;
+        if (pending.intent.table != table or !std.meta.eql(pending.digest, digest)) return null;
+        if (self.metadata_group_id != pending.intent.metadata_group or
+            !std.meta.eql(self.metadata_incarnation orelse return error.MetadataIncarnationUnavailable, pending.intent.incarnation))
+            return error.InvalidTableTransitionFence;
+        _ = pending.references.fetchAdd(1, .monotonic);
+        return pending;
+    }
+
+    fn rememberStatementPlan(self: *RemoteMetadataSource, digest: [32]u8, intent: DataServer.ActivationControl.Intent) void {
+        // Single-range installations do not share the vector across groups.
+        if (intent.ranges.len < 2 or intent.ranges.len > DataServer.ActivationControl.evidence_pages.max_ranges) return;
+        const fresh = self.alloc.create(StatementPlan) catch return;
+        fresh.* = .{ .alloc = self.alloc, .digest = digest, .intent = intent };
+        fresh.intent.ranges = self.alloc.dupe(DataServer.ActivationControl.Range, intent.ranges) catch {
+            self.alloc.destroy(fresh);
+            return;
+        };
+        // Neither allocation nor release can block another catalog user.
+        if (!self.cache_mutex.tryLock()) return fresh.release();
+        const retired = self.statement_plan;
+        self.statement_plan = fresh;
+        self.cache_mutex.unlock();
+        if (retired) |old| old.release();
+    }
+
     const ControlSnapshotOwner = struct {
         alloc: std.mem.Allocator,
         snapshot: antfly.metadata_api.AdminSnapshot,
@@ -57940,6 +58005,7 @@ const RemoteMetadataSource = struct {
     // Endpoint order is a hint. It carries no authority and must not wait
     // for catalog publication. Validate each response under its own budget.
     preferred_read_uri_index: std.atomic.Value(usize) = .init(0),
+    statement_plan: ?*StatementPlan = null,
     // Bounded, table-keyed immutable wire projections. Stripe admission
     // coalesces same-table misses without serializing unrelated tables.
     validation_slots: [128]ValidationSlot = @splat(.{}),
@@ -58139,6 +58205,7 @@ const RemoteMetadataSource = struct {
     }
 
     pub fn deinit(self: *RemoteMetadataSource) void {
+        if (self.statement_plan) |plan| plan.release();
         for (&self.validation_slots) |*slot| slot.clear(self.alloc);
         for (&self.table_routing_slots) |*slot| {
             if (slot.entry) |*entry| entry.deinit(self.alloc);
@@ -88478,6 +88545,93 @@ fn consumerTests() type {
             clock.monotonic_ns += 200 * std.time.ns_per_ms;
             try std.testing.expectError(error.DeadlineExceeded, port.authority(a, request));
             try std.testing.expectEqual(@as(usize, 3), probe.reads);
+        }
+
+        test "remote metadata source statement preparation downloads one full plan and rechecks every read" {
+            const t = std.testing;
+            const a = t.allocator;
+            const Plan = DataServer.ActivationControl;
+            const Grant = antfly.metadata_http_routes.StatementPreparationGrant;
+            const Failure = enum { none, changed, group, incarnation, table, digest, oversized };
+            const Stub = struct {
+                source: *RemoteMetadataSource = undefined,
+                plan: Plan.Intent,
+                full: usize = 0,
+                checks: usize = 0,
+                failure: Failure = .none,
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try t.expect(self.source.cache_mutex.tryLock());
+                    self.source.cache_mutex.unlock();
+                    try t.expectEqual(.POST, req.method);
+                    try t.expect(std.mem.endsWith(u8, req.uri, antfly.metadata_http_routes.Routes.internal_statement_preparation));
+                    var parsed = try std.json.parseFromSlice(antfly.metadata_http_routes.StatementPreparationRequest, alloc, req.body, .{});
+                    defer parsed.deinit();
+                    const input = parsed.value;
+                    try input.validate();
+                    try t.expectEqualStrings("docs", input.name);
+                    if (input.confirm == null) {
+                        self.full += 1;
+                        try t.expectEqual(@as(?usize, 4 * 1024 * 1024), req.max_response_bytes);
+                        const bytes = try std.json.Stringify.valueAlloc(alloc, self.plan, .{});
+                        errdefer alloc.free(bytes);
+                        try t.expect(bytes.len > Grant.wire_limit and bytes.len <= req.max_response_bytes.?);
+                        return .{ .status = 200, .body = bytes };
+                    }
+                    self.checks += 1;
+                    try t.expectEqual(@as(?usize, Grant.wire_limit), req.max_response_bytes);
+                    try t.expectEqual(self.plan.metadata_group, input.confirm.?.metadata_group);
+                    try t.expectEqual(self.plan.incarnation, input.confirm.?.incarnation);
+                    var grant = Grant{ .metadata_group = self.plan.metadata_group, .incarnation = self.plan.incarnation, .table = self.plan.table, .prepared_digest = input.digest };
+                    switch (self.failure) {
+                        .none => {},
+                        .changed => return .{ .status = 409, .body = try alloc.dupe(u8, "statement preparation changed") },
+                        .group => grant.metadata_group += 1,
+                        .incarnation => grant.incarnation = @splat('2'),
+                        .table => grant.table += 1,
+                        .digest => grant.prepared_digest[0] ^= 1,
+                        .oversized => return .{ .status = 200, .body = try alloc.dupe(u8, &@as([Grant.wire_limit + 1]u8, @splat(' '))) },
+                    }
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, grant, .{}) };
+                }
+            };
+            const ranges = try a.alloc(Plan.Range, 4096);
+            defer a.free(ranges);
+            for (ranges, 1..) |*range, i| {
+                const n: u64 = @intCast(i);
+                range.* = .{ .group = n, .shard = n, .range = n, .primary_root = n, .bounds = @splat(1), .placement = .{ .node = 2, .store = 3, .replica = n, .version = 1, .root = 4 } };
+            }
+            var stub: Stub = .{ .plan = .{ .metadata_group = 17, .incarnation = @splat('1'), .table = 7, .generation = 1, .definition = @splat(2), .baseline = 1, .ranges = ranges } };
+            var clock = try @import("vopr").vopr_io.VoprIo.init(.{});
+            defer clock.deinit();
+            var source = try RemoteMetadataSource.initWithRequestExecutors(a, &.{"http://metadata.invalid"}, &.{.{ .ptr = &stub, .vtable = &.{ .execute = Stub.execute } }}, clock.io());
+            defer source.deinit();
+            stub.source = &source;
+            _ = source.withInternalServiceAuth("test-secret", "test-issuer");
+            var reader = DataServer.RemoteInstallation{ .source = &source, .name = "docs", .digest = try stub.plan.digest(a) };
+            const load = DataServer.RemoteInstallation.load;
+            const budget = StatementBudget.initIo(std.time.ns_per_s, clock.io());
+            for (0..3) |i| {
+                const plan = try load(&reader, a, 7, budget);
+                defer a.free(plan.ranges);
+                try t.expectEqual(4096, plan.ranges.len);
+                try t.expectEqualDeep(ranges[4095], plan.ranges[4095]);
+                try t.expectEqual(1, stub.full);
+                try t.expectEqual(i, stub.checks);
+            }
+            for ([_]Failure{ .changed, .group, .incarnation, .table, .digest, .oversized }) |failure| {
+                stub.failure = failure;
+                try t.expectError(error.InvalidTableTransitionFence, load(&reader, a, 7, budget));
+            }
+            var stopped: std.atomic.Value(bool) = .init(true);
+            var canceled = budget;
+            canceled.cancellation = .fromAtomic(&stopped);
+            try t.expectError(error.Canceled, load(&reader, a, 7, canceled));
+            clock.monotonic_ns += std.time.ns_per_s;
+            try t.expectError(error.DeadlineExceeded, load(&reader, a, 7, budget));
+            try t.expectEqual(1, stub.full);
+            try t.expectEqual(8, stub.checks);
         }
 
         test "remote metadata source pins one cluster incarnation across cache invalidation" {

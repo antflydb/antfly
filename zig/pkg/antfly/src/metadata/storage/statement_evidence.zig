@@ -175,6 +175,38 @@ pub const Vector = struct {
     }
 };
 
+/// A retry only needs to send the slot and the digest of its complete
+/// contents to the kernel. The vector digest alone would miss a changed
+/// witness. The hint never authorizes a decision.
+pub const PageProbe = struct {
+    table: u64,
+    kind: Kind,
+    offset: u16,
+    digest: [32]u8,
+
+    pub fn init(group: u64, bytes: []const u8) !PageProbe {
+        const page = try Page.read(bytes);
+        if (page.vector.group != group) return error.InvalidTableTransitionFence;
+        return .{ .table = page.vector.table, .kind = page.vector.kind, .offset = page.offset, .digest = hashPage(bytes) };
+    }
+
+    pub fn validate(self: PageProbe) !void {
+        if (self.table == 0 or self.offset >= max_ranges or self.offset % per_page != 0)
+            return error.InvalidTableTransitionFence;
+    }
+
+    pub fn matches(self: PageProbe, bytes: []const u8) bool {
+        return bytes.len <= max_page_len and std.meta.eql(self.digest, hashPage(bytes));
+    }
+
+    fn hashPage(bytes: []const u8) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/statement/staged-page/v1");
+        hash.update(bytes);
+        return hash.finalResult();
+    }
+};
+
 pub const Page = struct {
     vector: Vector,
     offset: u16,
@@ -287,6 +319,21 @@ test "metadata raft apply store statement frontier verifies canonical evidence p
     const last = try vector.encodePage(a, per_page, rows);
     defer a.free(last);
     try t.expectEqual(max_page_len, first.len);
+    const probe = try PageProbe.init(7, first);
+    try probe.validate();
+    try t.expect(probe.matches(first));
+    try t.expect(!probe.matches(last));
+    first[first.len - 1] ^= 1;
+    try t.expect(!probe.matches(first));
+    first[first.len - 1] ^= 1;
+    var misplaced = probe;
+    misplaced.offset = 1;
+    try t.expectError(error.InvalidTableTransitionFence, misplaced.validate());
+    misplaced.offset = max_ranges;
+    try t.expectError(error.InvalidTableTransitionFence, misplaced.validate());
+    const packet = try std.json.Stringify.valueAlloc(a, probe, .{});
+    defer a.free(packet);
+    try t.expect(packet.len < 256);
     try t.expectEqual(header_len + @sizeOf(Witness), last.len);
     try t.expectError(error.InvalidTableTransitionFence, vector.encodePage(a, 1, rows));
     try t.expectError(error.InvalidTableTransitionFence, Page.read(first[0 .. first.len - 1]));

@@ -1361,7 +1361,7 @@ pub fn bindSplitParents(service: anytype, arena: std.mem.Allocator, command: met
     const budget = MetadataHttpService.statementBudget(request);
     const view = try store.captureCatalogTablePoint(a, service.metadata_group_id, contract.table_name, budget, false);
     if (view.tables.len != 1 or view.tables[0].table_id != contract.table_id or
-        view.ranges.len == 0 or view.ranges.len >= 4096) return error.InvalidTableTransitionFence;
+        view.ranges.len == 0 or view.ranges.len >= statement_pages.max_ranges) return error.InvalidTableTransitionFence;
     const ids = try orderedStatementGroups(a, a, view.ranges);
     const step = command.advance_statement_split;
     var bound = command;
@@ -12555,7 +12555,7 @@ pub const MetadataHttpService = struct {
         const bytes = try store.getStatementPreparationWithBudget(a, self.metadata_group_id, table, budget) orelse
             return initializeStatementTimeline(self, table, installer, request);
         const plan = try TimelineActivation.decode(a, TimelineActivation.Intent, bytes);
-        if (plan.ranges.len == 0 or plan.ranges.len > 4096) return error.InvalidTableTransitionFence;
+        if (plan.ranges.len == 0 or plan.ranges.len > statement_pages.max_ranges) return error.InvalidTableTransitionFence;
         const allowance = @as(u64, @intCast(plan.ranges.len)) * 2 * std.time.ns_per_s;
         var attempt = request;
         attempt.deadline_ns = request.deadline_ns.? +| allowance;
@@ -12572,7 +12572,7 @@ pub const MetadataHttpService = struct {
         const binding = try store.getTable(scratch.allocator(), group, table) orelse return false;
         if (binding.table_id != table or !canInitializeStatement(binding)) return false;
         const view = try store.captureCatalogTablePoint(scratch.allocator(), group, binding.name, budget, true);
-        if (view.tables.len != 1 or view.ranges.len == 0 or view.ranges.len > 4096) return false;
+        if (view.tables.len != 1 or view.ranges.len == 0 or view.ranges.len > statement_pages.max_ranges) return false;
         const record = view.tables[0];
         if (record.table_id != table or !std.mem.eql(u8, record.name, binding.name) or !canInitializeStatement(record)) return false;
         // A restore can still be pending at the range level. The durable
@@ -12626,6 +12626,11 @@ pub const MetadataHttpService = struct {
             if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
             const page = try vector.encodePage(self.alloc, offset, rows);
             defer self.alloc.free(page);
+            // On recovery only resubmit absent or different pages. Do not
+            // retain the local read transaction across a consensus operation.
+            const store = self.projectedStore() orelse return error.MissingMetadataStore;
+            if (try store.statementPageMatches(self.metadata_group_id, page, statementBudget(request))) continue;
+            try request.ensureActive();
             const command = metadata_storage.TransitionCommand{ .stage_statement_page = page };
             if (kind == .decision) {
                 try submitSuccessorProof(self, term, command, incarnation orelse return error.InvalidTableTransitionFence, request);
@@ -12869,7 +12874,7 @@ pub const MetadataHttpService = struct {
                 // can reuse a name, never the old identity or activation plan.
                 const view = try store.captureCatalogTablePoint(a, group, name, budget, false);
                 if (view.tables.len != 1 or view.tables[0].table_id != table_id or
-                    view.ranges.len == 0 or view.ranges.len > 4096) return error.InvalidTableTransitionFence;
+                    view.ranges.len == 0 or view.ranges.len > statement_pages.max_ranges) return error.InvalidTableTransitionFence;
                 try self.checkpoint();
                 const ids = try orderedStatementGroups(a, a, view.ranges);
                 const routes = try a.alloc(TimelineActivation.Base.Range, ids.len);
@@ -24346,7 +24351,17 @@ test "statement recovery fences every staged hybrid page on term, request and de
         lose_after: ?usize = null,
         submissions: usize = 0,
         admissions: usize = 0,
+        retained: usize = 0,
 
+        fn projectedStore(self: *@This()) ?*@This() {
+            return self;
+        }
+        fn statementPageMatches(self: *const @This(), group: u64, bytes: []const u8, budget: MetadataHttpService.StatementBudget) !bool {
+            try budget.checkpoint();
+            try t.expectEqual(self.metadata_group_id, group);
+            const page = try statement_pages.Page.read(bytes);
+            return page.offset < self.retained * statement_pages.per_page;
+        }
         fn statementLeaderTerm(self: *const @This(), ctx: Context) !u64 {
             try ctx.ensureActive();
             return if (self.lose_after == self.submissions) 4 else 3;
@@ -24363,7 +24378,7 @@ test "statement recovery fences every staged hybrid page on term, request and de
             const bytes = command.stage_statement_page;
             const page = try statement_pages.Page.read(bytes);
             try t.expectEqualDeep(try statement_pages.Vector.init(self.kind, self.metadata_group_id, 7, count, "compact"), page.vector);
-            try t.expectEqual(self.submissions * statement_pages.per_page, page.offset);
+            try t.expectEqual((self.retained + self.submissions) * statement_pages.per_page, page.offset);
             const decoder = try DecoderProbe.inspect(self.alloc, &.{command});
             try t.expectEqual(switch (self.kind) {
                 .activation, .decision => DecoderProbe.statement,
@@ -24410,6 +24425,19 @@ test "statement recovery fences every staged hybrid page on term, request and de
         try stage(&host, 3, kind, 7, incarnation, "compact", rows, request);
         try t.expectEqual(2, host.submissions);
         try t.expectEqual(if (kind == .decision) @as(usize, 2) else 0, host.admissions);
+        // One interrupted page and a fully staged retry both retain the
+        // final leadership check, including when no command is submitted.
+        for (1..3) |retained| {
+            host.retained = retained;
+            host.submissions = 0;
+            host.admissions = 0;
+            try stage(&host, 3, kind, 7, incarnation, "compact", rows, request);
+            try t.expectEqual(2 - retained, host.submissions);
+            try t.expectEqual(if (kind == .decision) 2 - retained else 0, host.admissions);
+            host.lose_after = host.submissions;
+            try t.expectError(error.NotLeader, stage(&host, 3, kind, 7, incarnation, "compact", rows, request));
+            host.lose_after = null;
+        }
     }
 }
 

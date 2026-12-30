@@ -187,6 +187,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime background maintenance is due for dense posting cadence without lsm debt",
         "data runtime lsm maintenance scheduler defers under resource pressure",
         "data runtime lsm maintenance shutdown",
+        "remote metadata source statement preparation",
         "remote metadata source pins one cluster incarnation across cache invalidation",
         "remote metadata source provisioning pairs ignore unrelated shared cache heads and unbound public snapshots",
         "provisioned root re-pairs a changed metadata head without publishing mixed snapshots",
