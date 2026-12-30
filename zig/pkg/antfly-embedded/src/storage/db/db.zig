@@ -221494,14 +221494,26 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
         defer read.abort();
         try std.testing.expect(try inventory.awaitingDagProjection(&read));
     }
+    var promoted_progress: ?apply_state.ProgressRecord = null;
     if (promote) {
+        // The same physical graph now enforces an additional constraint.
+        // Keep the exact replay prefix, including any outstanding work.
+        var progress = (try apply_state.loadProgress(alloc, db.core.store, cfg.name)).?;
+        try std.testing.expectEqual(types.indexConfigHash(db.core.index_manager.get(cfg.name).?.*), progress.config_hash);
+        try std.testing.expect(progress.config_hash != types.indexConfigHash(cfg));
+        progress.config_hash = types.indexConfigHash(cfg);
+        progress.published_count = null;
         try std.testing.expect((try db.admitManagedIndex(cfg)) == null);
+        try std.testing.expectEqualDeep(progress, (try apply_state.loadProgress(alloc, db.core.store, cfg.name)).?);
+        promoted_progress = progress;
     } else try db.addIndex(cfg);
     db.close();
     db = try DB.open(alloc, source_path, options);
     {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
+        if (promoted_progress) |expected|
+            try std.testing.expectEqualDeep(expected, (try apply_state.loadProgressTxn(&read, cfg.name)).?);
         const resolver = @import("catalog/resolver_catalog.zig");
         try std.testing.expectError(error.UnsupportedDatabaseReaderVersion, resolver.readMinimumReaderVersion(&read, resolver.dag_constraint_reader_version - 1));
         try std.testing.expectError(error.CoordinatedConstraintRestoreRequired, DB.requireDagRestoreCut(a, &read, .historical_table));
