@@ -458,7 +458,11 @@ pub fn parseSpeculationCalibration(raw: []const u8) ?SpeculationCalibration {
 }
 
 pub const token_logprobs = @import("token_logprobs.zig");
+const grounding_limit = @import("../readers/grounding_limit.zig");
+
 pub const GenerationConfig = struct {
+    /// Internal reader policy. No effect on chat or unconstrained generation.
+    grounded_read: bool = false,
     token_observer: ?token_logprobs.Observer = null,
     max_tokens: i32 = 256,
     temperature: f32 = 0,
@@ -5321,6 +5325,7 @@ pub const NativeGenerationPipeline = struct {
         }
 
         while (tokens_generated < max_tokens) {
+            if (config.grounded_read and grounding_limit.exhausted(self.tokenizer, token_ids[0..seq_len.*], tokens_generated, 1)) break;
             if (self.failure_trace) |trace| trace.decoded_tokens = tokens_generated;
             // One direct-step sample includes a declined device fast path and
             // its fallback, excluding scheduler waits and scheduled dispatch.
@@ -5755,6 +5760,7 @@ pub const NativeGenerationPipeline = struct {
         );
 
         while (tokens_generated < max_tokens) {
+            if (config.grounded_read and grounding_limit.exhausted(self.tokenizer, token_ids[0..seq_len.*], tokens_generated, 1)) break;
             if (self.execution_control) |control| try control.update(.executing, @intCast(tokens_generated), @intCast(max_tokens));
             if (candidate_token.tensor == null) {
                 if (tokens_generated == 0) {
@@ -7630,6 +7636,7 @@ pub const NativeGenerationPipeline = struct {
         control: InferenceExecutionControl,
         model_config: gpt_mod.Config,
         ignore_eos: bool,
+        grounding_tokenizer: ?tokenizer_mod.Tokenizer = null,
         trace_pipeline: usize = 0,
         trace_enabled: bool = false,
         token_ids: []i64,
@@ -7681,6 +7688,14 @@ pub const NativeGenerationPipeline = struct {
                 self.scheduler.noteDecodeProgress(self.lease, self.generated);
                 if (self.generated >= self.max_tokens) {
                     try accepted.discardUnpublished();
+                    self.work.ready.store(true, .release);
+                    return;
+                }
+            }
+            // Check after committing a whole burst. No unpublished KV
+            // reservations remain, and no subsequent work has been enqueued.
+            if (self.grounding_tokenizer) |tokenizer| {
+                if (grounding_limit.exhausted(tokenizer, self.token_ids[0..self.seq_len.*], self.generated, tokens.len)) {
                     self.work.ready.store(true, .release);
                     return;
                 }
@@ -7739,6 +7754,7 @@ pub const NativeGenerationPipeline = struct {
             .control = self.executor_sequence_control.?,
             .model_config = self.gpt_config,
             .ignore_eos = config.ignore_eos,
+            .grounding_tokenizer = if (config.grounded_read) self.tokenizer else null,
             .trace_pipeline = @intFromPtr(self),
             .trace_enabled = work_trace,
             .token_ids = token_ids,

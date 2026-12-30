@@ -42,13 +42,41 @@ import (
 // A converged predecessor remains readable while a refresh is pending.
 // A publication receipt proves the refresh ran. Its coverage is checked separately.
 type extractionRefresh struct {
+	Accepted  uint64 `json:"accepted_sequence"`
+	Code      string `json:"error_code"`
 	Status    string `json:"status"`
 	Requested uint64 `json:"requested_generation"`
+}
+
+func (r *extractionRefresh) sameAttempt(other *extractionRefresh) bool {
+	if r == nil || other == nil {
+		return r == other
+	}
+	return *r == *other
+}
+
+func (r *extractionRefresh) rejected(generation uint64) bool {
+	return r != nil && r.Status == "failed" && r.Accepted != 0 && generation != 0 &&
+		r.Requested > generation && r.Requested-generation == 1 && terminalCode.MatchString(r.Code)
+}
+
+// Only diagnostics and guarded repair may examine a rejected predecessor.
+// Keep the original refresh identity for the second read.
+func retainedEnvelope(raw []byte) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	delete(fields, "reprocess")
+	return json.Marshal(fields)
 }
 
 func (r *extractionRefresh) check(id string, generation uint64) error {
 	if r == nil {
 		return nil
+	}
+	if r.rejected(generation) {
+		return fmt.Errorf("%s: extraction request %d failed (%s) before publishing generation %d. Inspect generation %d before retry or correction", id, r.Accepted, r.Code, r.Requested, generation)
 	}
 	if r.Status == "unverified" {
 		return fmt.Errorf("%s: cannot verify extraction refresh (status=%q, requested generation=%d, current generation=%d). Save the raw baseline and verify a fresh publication before cutover", id, r.Status, r.Requested, generation)
@@ -67,7 +95,7 @@ type ocrFailure struct {
 
 // Older manifests only recorded the warning. Match the exact code and never
 // copy arbitrary provider text into diagnostics.
-func (f ocrFailure) guidance() string {
+func (f ocrFailure) code() string {
 	code := f.Code
 	if code == "" {
 		for _, prefix := range []string{"ocr_text failed: ", "pdf_ocr failed: "} {
@@ -77,6 +105,11 @@ func (f ocrFailure) guidance() string {
 			}
 		}
 	}
+	return code
+}
+
+func (f ocrFailure) guidance() string {
+	code := f.code()
 	var advice string
 	// Decode only known outcomes. Provider messages can contain private data.
 	_, suffix, _ := strings.Cut(f.Message, "; region_recovery=")
@@ -92,8 +125,12 @@ func (f ocrFailure) guidance() string {
 		advice = "Check reader execution time and page size before retrying"
 	case "OcrEvidenceRegression":
 		advice = "The previous publication was retained. Compare an isolated producer against the original before switching"
+	case "InvalidReadExecutionReport":
+		advice = "Check reader token usage and execution counts before retrying the affected page"
 	case "InvalidReadResultCount":
 		advice = "Invalid reader envelope. Verify one correctly identified result per image and retry the affected record"
+	case "InvalidVisualDescription":
+		advice = "Inspect the original and the alternate reading before replacing rejected visual output"
 	case "DocumentUnresolved":
 		advice = "Inspect the source page and reader result before retrying. A larger token budget alone may leave this page unresolved"
 	case "ReadOutputTruncated":
@@ -160,6 +197,11 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 
 // A private work list is advisory. It is never a qualification receipt.
 type literalIssue struct {
+	Check            string `json:"check,omitempty"`
+	V1Text           string `json:"v1_text_change,omitempty"`
+	Recovery         string `json:"recovery_result,omitempty"`
+	Accepted         uint64 `json:"accepted_sequence,omitempty"`
+	ErrorCode        string `json:"error_code,omitempty"`
 	VerificationOnly bool   `json:"verification_only,omitempty"`
 	V1Issue          string `json:"v1_issue,omitempty"`
 	SolidPanel       bool   `json:"solid_panel,omitempty"`
@@ -170,6 +212,33 @@ type literalIssue struct {
 	Page             int    `json:"original_page,omitempty"`
 	Generation       uint64 `json:"generation,omitempty"`
 	Reason           string `json:"reason"`
+}
+
+// Admin verifies the entire window before offering a decision. A page with
+// invalid structural evidence prevents that walk even for a valid sibling.
+// Keep all findings, but don't offer unusable review links for this window.
+func needsRegeneration(issues []literalIssue) bool {
+	for _, i := range issues {
+		switch i.Reason {
+		case "invalid_literal_evidence", "invalid_photo_stamp", "invalid_literal_quality":
+			return true
+		}
+	}
+	return false
+}
+
+// A fragment keeps the locator out of initial HTTP requests and server
+// logs. It selects a page for inspection, never an operation or decision.
+// Leave generations as decimal strings, including values above 2^53.
+func (issue literalIssue) reviewPath(units string, record corpusRecord) string {
+	pipeline, ok := strings.CutPrefix(units, "document_units_")
+	version, _ := record.Document["version"].(string)
+	if !ok || !reviewPipeline(pipeline) || !reviewVersion.MatchString(version) || len(version) > 85 ||
+		issue.Page < 1 || issue.Generation == 0 || issue.ID != record.ID || strings.TrimSpace(issue.ID) == "" || len(issue.ID) > 1024 ||
+		issue.ID == "." || issue.ID == ".." || strings.ContainsAny(issue.ID, "/\\") || strings.IndexFunc(issue.ID, func(r rune) bool { return r < 32 }) >= 0 || strings.ContainsRune(issue.ID, '\uFFFD') {
+		return ""
+	}
+	return "/#review?" + url.Values{"pipeline": {pipeline}, "id": {issue.ID}, "page": {fmt.Sprint(issue.Page)}, "version": {version}, "generation": {fmt.Sprint(issue.Generation)}}.Encode()
 }
 
 // Count original pages within a sealed source window, never reason
@@ -281,6 +350,7 @@ func qualifyCmd(args []string) error {
 	table := f.String("table", "", "Required with --pipeline. Corpus table")
 	suffix := f.String("pipeline", "", "Candidate suffix, e.g. v2 (empty selects the original pipeline)")
 	compare := f.String("compare-to", "", "Compare candidate PDF text and cells against a frozen pipeline suffix, e.g. v1")
+	coverage := f.String("coverage", "complete", "Review queue policy (complete or available). Available checks v3_preserved against serving v1")
 	queue := f.String("review-queue", "", "Write private diagnostic JSONL and continue over blocked pages. Requires --compare-to")
 	output := f.String("output", "", "Save the extraction qualification receipt, including failures")
 	concurrency := f.Int("concurrency", 4, "Maximum concurrent document verification requests (1-32)")
@@ -308,6 +378,10 @@ func qualifyCmd(args []string) error {
 			return fmt.Errorf("--compare-to requires two distinct literal PDF pipelines")
 		}
 	}
+	available := *coverage == "available"
+	if *coverage != "complete" && (!available || *queue == "" || pipeline.units != correctedUnits || baseline.units != corpusUnits) {
+		return fmt.Errorf("available requires --review-queue with --pipeline v3_preserved --compare-to v1")
+	}
 	var issues *json.Encoder
 	var queueFile *os.File
 	if *queue != "" {
@@ -321,10 +395,10 @@ func qualifyCmd(args []string) error {
 		queueFile = file
 		issues = json.NewEncoder(file)
 	}
-	q, err := scanPublication(ctx, &http.Client{Timeout: time.Minute}, strings.TrimRight(*endpoint, "/")+"/tables/"+url.PathEscape(*table), *state, *concurrency, pipeline, issues == nil, false, false, baseline.units, issues)
+	q, err := scanPublication(ctx, &http.Client{Timeout: time.Minute}, strings.TrimRight(*endpoint, "/")+"/tables/"+url.PathEscape(*table), *state, *concurrency, pipeline, issues == nil, false, available, baseline.units, issues)
 	if issues != nil {
 		if err == nil {
-			end := map[string]any{"end": true, "publication_sha256": q.PublicationSHA256, "issues": q.ReviewIssues, "candidate": pipeline.units, "baseline": q.Baseline, "review": q.queueCounts, "unverified_records": q.Unverified}
+			end := map[string]any{"end": true, "coverage": *coverage, "advisory_pages": q.AdvisoryPages, "publication_sha256": q.PublicationSHA256, "issues": q.ReviewIssues, "candidate": pipeline.units, "baseline": q.Baseline, "review": q.queueCounts, "unverified_records": q.Unverified}
 			if pipeline.units == correctedUnits {
 				end["secondary_baseline"] = secondaryUnits
 			}
@@ -432,7 +506,7 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 		}
 	}
 	var heads *reviewHeads
-	if available && pipeline.units == correctedUnits {
+	if pipeline.units == correctedUnits {
 		var err error
 		heads, err = scanReviewHeads(ctx, client, tableURL, true)
 		if err != nil {
@@ -445,12 +519,15 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 	}
 	defer file.Close()
 	// Bound both retained document metadata and in-flight HTTP work. The
-	// sealed manifest is streamed; a failure cancels sibling requests.
+	// seal is streamed. Collect independent v3 blockers across the entire
+	// corpus. Cancellation or loss of the source inventory invalidates the scan.
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	group, workerCtx := errgroup.WithContext(workCtx)
 	group.SetLimit(concurrency)
 	var counts sync.Mutex
+	collect := pipeline.units == correctedUnits && !audit
+	var firstBlocked error
 	var scanErr error
 	seal := sha256.New()
 	reader := bufio.NewReader(io.TeeReader(file, seal))
@@ -471,13 +548,20 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 			}
 			var window []literalIssue
 			var issues *[]literalIssue
-			if queue != nil {
+			if queue != nil || collect {
 				issues = &window
 			}
 			result, err := scanRecordWithHeads(workerCtx, client, tableURL, record, profile, pipeline.units, nil, available, baseline, issues, heads)
 			counts.Lock()
-			if queue != nil {
+			if queue != nil || collect {
 				if err != nil {
+					if workerCtx.Err() != nil {
+						counts.Unlock()
+						return workerCtx.Err()
+					}
+					if firstBlocked == nil {
+						firstBlocked = err
+					}
 					// A changed window invalidates every observation made in it.
 					// Never include provider errors or unbound transcript text.
 					window = []literalIssue{{ID: record.ID, Reason: "unverified_record"}}
@@ -486,10 +570,26 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 					err = nil
 				}
 				q.queueCounts.addWindow(window)
+				canOpen := queue != nil && !needsRegeneration(window)
 				for _, issue := range window {
-					if e := queue.Encode(issue); e != nil {
-						counts.Unlock()
-						return e
+					if queue != nil {
+						entry := struct {
+							literalIssue
+							Path string `json:"review_path,omitempty"`
+						}{literalIssue: issue}
+						if canOpen {
+							entry.Path = issue.reviewPath(pipeline.units, record)
+						}
+						if e := queue.Encode(entry); e != nil {
+							counts.Unlock()
+							return e
+						}
+					} else if firstBlocked == nil {
+						if issue.Page == 0 {
+							firstBlocked = fmt.Errorf("%s: %s (%s)", issue.ID, issue.Reason, issue.ErrorCode)
+						} else {
+							firstBlocked = fmt.Errorf("%s: page %d (%s)", issue.ID, issue.Page, issue.Reason)
+						}
 					}
 					q.ReviewIssues++
 				}
@@ -557,6 +657,13 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 	if err := heads.recheck(ctx, client, tableURL); err != nil {
 		return q, err
 	}
+	if queue == nil && firstBlocked != nil {
+		coverage := "complete"
+		if available {
+			coverage = "available"
+		}
+		return q, fmt.Errorf("%d unresolved issues across %d pages and %d unverified records. Run qualify --coverage %s --pipeline v3_preserved --compare-to v1 --review-queue <new-file> for details. First blocker: %w", q.ReviewIssues, q.queueCounts.Pages, q.Unverified, coverage, firstBlocked)
+	}
 	q.Complete = queue == nil && q.Unverified == 0 && q.IncompleteUnits == 0
 	return q, nil
 }
@@ -609,7 +716,8 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 		export.first = int(first)
 		sourceURL += ",metadata.page_start,metadata.page_end"
 	}
-	availableV1 := available && unitsArtifact == correctedUnits && (baseline == "" || baseline == corpusUnits) && issues == nil
+	checkDecisions := unitsArtifact == correctedUnits
+	availableV1 := available && checkDecisions && (baseline == "" || baseline == corpusUnits)
 	validWindow := func(doc map[string]any) bool {
 		if unitsArtifact != correctedUnits && (!visual || export == nil) {
 			return true
@@ -617,7 +725,7 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 		m := object(doc["metadata"])
 		a, _ := corpusMetadataNumber(m["page_start"])
 		b, _ := corpusMetadataNumber(m["page_end"])
-		if availableV1 {
+		if checkDecisions {
 			// The sparse journal path can skip the point read that checks
 			// reviewSource.window. Keep the same source guards on both reads.
 			total, ok := corpusMetadataNumber(m["original_pages"])
@@ -631,14 +739,11 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 		return a == first && b == last
 	}
 	checkReviews := export != nil && profile.Evidence == pdfPageEvidence && !visual
-	if checkReviews {
+	if checkReviews || checkDecisions {
 		sourceURL += ",metadata.page_start,metadata.page_end,ocr_reviews.v" + reviewHash([]byte(version))
 	}
-	if unitsArtifact == correctedUnits && !checkReviews {
-		sourceURL += ",metadata.page_start,metadata.page_end"
-	}
-	if availableV1 {
-		sourceURL += ",mime_type,metadata.original_pages,ocr_reviews.v" + reviewHash([]byte(version))
+	if checkDecisions {
+		sourceURL += ",mime_type,metadata.original_pages"
 	}
 	current, err := qualificationGet(ctx, client, sourceURL)
 	if err != nil {
@@ -681,7 +786,14 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 	if artifact.Refresh != nil && artifact.Refresh.Status == "pending" {
 		q.PendingRecords = 1
 	}
-	if err := artifact.Refresh.check(record.ID, artifact.Generation); err != nil {
+	rejected := issues != nil && unitsArtifact == correctedUnits && artifact.Refresh.rejected(artifact.Generation)
+	if rejected {
+		raw, err = retainedEnvelope(raw)
+		if err != nil {
+			return q, err
+		}
+		*issues = append(*issues, literalIssue{ID: record.ID, Generation: artifact.Generation, Reason: "refresh_failed", ErrorCode: artifact.Refresh.Code, Accepted: artifact.Refresh.Accepted})
+	} else if err := artifact.Refresh.check(record.ID, artifact.Generation); err != nil {
 		return q, err
 	}
 	if artifact.Merge == "failed" {
@@ -779,17 +891,19 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 	if baseline != "" || unitsArtifact == correctedUnits {
 		var report *failureReport
 		if diagnostic {
-			report = &failureReport{pages: failedPages, add: func(n int, reason string, solidPanel bool, primaryIssue string) {
-				if solidPanel {
+			report = &failureReport{pages: failedPages, add: func(n int, issue literalIssue) {
+				if issue.SolidPanel {
 					panelFailures++
 				}
-				*issues = append(*issues, literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason, SolidPanel: solidPanel, V1Issue: primaryIssue})
+				issue.ID, issue.Page, issue.Generation = record.ID, int(first)+n-1, artifact.Generation
+				*issues = append(*issues, issue)
 			}}
 		}
 		comparisons, err = loadComparisons(ctx, ctx, client, tableURL, record, profile, baseline, raw, report, availableV1)
 		if err != nil {
 			return q, err
 		}
+		comparisons.checkDecisions = checkDecisions
 		reference := comparisons.primary
 		if comparisons.secondary == nil {
 			visit = func(n int, text string, _ literalOrigin) error { return reference.compare(n, text) }
@@ -805,8 +919,8 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 		q.BaselineFailures = reference.failures
 		q.RetainedFailures = len(failedPages)
 	}
-	receipts := verificationChecks{heads: heads, availableV1: availableV1}
-	if availableV1 {
+	receipts := verificationChecks{heads: heads, checkDecisions: checkDecisions, export: export}
+	if checkDecisions {
 		receipts.fragments, err = reviewProjections(doc, version, int(first), int(last))
 		if err != nil {
 			return q, err
@@ -823,9 +937,13 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 		review = func(n int, text, reason string, proof reviewProof) error {
 			if check == nil || check(n, text, reason, proof) != nil {
 				pendingVerification++
+				if reason == "" {
+					reason = "review_state"
+				}
 				issue := literalIssue{ID: record.ID, Page: int(first) + n - 1, Generation: artifact.Generation, Reason: reason}
 				if proof.Change != "" {
 					issue.V1Issue = proof.primaryIssue
+					issue.Check = proofHint(comparisons.primary.pages[n-1], text, "")
 					issue.V1Labels = comparisons.primary.contactHint(n, text)
 					issue.V2Labels = comparisons.secondary.contactHint(n, text)
 					if reason != proof.Change {
@@ -849,7 +967,7 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 			return q, err
 		}
 		// Mark only after every failed page and both references were checked.
-		if diagnostic && comparisons.report.canVerifySibling {
+		if diagnostic && !rejected && comparisons.report.canVerifySibling && !needsRegeneration((*issues)[firstIssue:]) {
 			for i := firstIssue; i < len(*issues); i++ {
 				issue := &(*issues)[i]
 				issue.VerificationOnly = !comparisons.report.includes(issue.Page - int(first) + 1)
@@ -878,7 +996,10 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 	if err := json.Unmarshal(latest, &after); err != nil {
 		return q, err
 	}
-	if err := after.Refresh.check(record.ID, after.Generation); err != nil {
+	if !artifact.Refresh.sameAttempt(after.Refresh) {
+		return q, fmt.Errorf("%s: refresh changed during qualification", record.ID)
+	}
+	if err := after.Refresh.check(record.ID, after.Generation); !rejected && err != nil {
 		return q, err
 	}
 	if after.Units == nil || *after.Units != *artifact.Units || after.Manifest != artifact.Manifest || after.Generation != artifact.Generation || after.Source != source || after.Merge != "converged" || after.LastError != "" {
@@ -898,7 +1019,7 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 	if !validWindow(finalDoc) || finalDoc["url"] != source || finalDoc["version"] != version {
 		return q, fmt.Errorf("%s: source changed during native unit qualification", record.ID)
 	}
-	if availableV1 {
+	if checkDecisions {
 		final, err := reviewProjections(finalDoc, version, int(first), int(last))
 		if err != nil || !reflect.DeepEqual(receipts.fragments, final) {
 			return q, fmt.Errorf("%s: published review changed during qualification", record.ID)

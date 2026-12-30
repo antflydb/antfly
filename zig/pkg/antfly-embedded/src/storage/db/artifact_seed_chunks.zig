@@ -652,6 +652,10 @@ pub fn checkPublicationSlot(a: Allocator, read: anytype, key: []const u8, name: 
     const receipt = raw orelse return error.VersionConflict;
     const sequence = intents.receiptSequence(receipt, current) orelse return error.VersionConflict;
     if (review_execution) |policy| {
+        // A terminal rejection did not claim the generation. A guarded
+        // correction replaces its receipt, fencing every old attempt.
+        if (intents.terminalError(receipt) != null or
+            try intents.legacyRejection(a, read, key, name, receipt, sequence)) return;
         // A superseded model job cannot publish. Do not let its abandoned
         // generation block the next correction. Missing evidence fails shut.
         if (!try intents.sourceSuperseded(a, read, key, receipt, sequence) and
@@ -691,6 +695,17 @@ test "content aware OCR model rotation releases only superseded slots to transcr
     std.mem.writeInt(u64, &read.revision, 5, .little);
     defer a.free(read.id);
     try std.testing.expectError(error.VersionConflict, checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, active, 0));
+    var buffer: intents.RetryBuffer = undefined;
+    const failed = intents.failedInto(&buffer, &receipt, 5, "OcrEvidenceRegression").?;
+    read.receipt = failed;
+    try std.testing.expectEqualStrings("OcrEvidenceRegression", intents.terminalError(failed).?.slice());
+    try std.testing.expect(intents.observeRetry(failed) == null);
+    try std.testing.expect(intents.modelSelection(failed) != null);
+    try std.testing.expectError(error.EnrichmentSourceChanged, intents.requireSequence(&read, "receipt", 5));
+    var late: intents.RetryBuffer = undefined;
+    try std.testing.expect(intents.retryInto(&late, failed, 5, .{ .reason = .transient, .retry_at_ms = 42 }) == null);
+    try checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, active, 0);
+    read.receipt = &receipt;
     try checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, other, 0);
     std.mem.writeInt(u64, &read.revision, 6, .little);
     try checkPublicationSlot(a, &read, "doc", "pdf", "recipe", 3, active, 0);

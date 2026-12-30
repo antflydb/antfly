@@ -543,6 +543,15 @@ Updating the execution setting preserves completed artifacts. Use a targeted
 reprocess to try it on previously failed work. Qualification on individual
 pages does not establish the recovery rate for the corpus.
 
+On a truncated sparse page, an explicitly configured higher-resolution
+recovery render can supply two overlapping observations. If one contains
+useful text and the other returns nothing or just the footer, a third slot
+can isolate a single printed label. This costs at most one additional read
+within the existing call and time limits. These observations stay separate
+and never complete a page automatically. A grounded reader can stop before
+the token limit if a caption or redaction enters a sustained loop. Such
+a response still counts as truncated.
+
 The LightOnOCR models return
 Markdown, including table structure, through the same native reader API.
 `ocr.render.sampling` defaults to `auto`: smooth continuous-tone PDF images
@@ -1651,17 +1660,45 @@ within 2,880 pixels and six megapixels. Both share the existing per-page
 call budget. A crop, barcode or generated description is only evidence
 for review.
 
-To find migration blockers before building the candidate indexes, run
+To include quality warnings in the review queue before building the candidate indexes, run
 
 ```sh
 grepstein qualify --url "$ANTFLY_URL" --table "$TABLE" --state "$STATE" \
   --pipeline v3_preserved --compare-to v1 --review-queue ./v3-review.jsonl
 ```
 
+For page-level findings, open the queue's `review_path` on the private
+Admin origin. It identifies the PDF window, original page, source version
+and candidate generation. The dashboard checks the source before showing
+the page and checks the generation when you load the full transcript.
+Regenerate the queue if either has changed. The link grants no access and
+carries no review decision. Keep the file and review links private.
+A window with invalid literal evidence, an invalid photo stamp or invalid
+quality metadata keeps its findings but has no review links. Repair its
+structural evidence first. Admin checks the entire window on every review.
+
+Both coverage policies check every independent v3 record before refusing
+a migration. Invalid source or page bindings invalidate that record.
+A changed publication seal or review journal invalidates the entire scan.
+Repairs and promotion still require their own checks.
+
+Add `--coverage available` for a private list of v3 blockers against
+serving v1. This checks both frozen readings and the review journal. It
+counts advisory pages separately and uses the same page policy as
+`migrate validate --coverage available`. The diagnostic skips index
+readiness and never authorizes a promotion. A rejected refresh adds a
+`refresh_failed` entry with the accepted sequence and terminal error.
+The last published generation remains available for inspection. Only a
+failed page can receive a correction while the refresh is unresolved.
+Other pages open read-only, even if v1 already had the same failures.
+Repair or retry the affected record, then regenerate the queue before
+verifying a sibling. A refresh that changes during review invalidates
+the preview.
+
 Use the exact candidate suffix. The queue file must be new and private.
 Each line identifies a record and, when bound, the original PDF page and
 candidate generation. One page can have multiple reasons. A preserved v3
-window with a complete list of terminal OCR failures reports `failed_ocr`
+window under complete coverage with a full inventory of terminal OCR failures reports `failed_ocr`
 on each affected page alongside any literal differences. Repair those
 failures before reviewing the window. The queue still checks the other
 pages against both baselines. Inconsistent manifests, retryable failures
@@ -1682,14 +1719,77 @@ Qualification retries an interrupted manifest or unit read at most twice
 with the same cursor and snapshot. It stops on a changed generation or a
 conflict. It never replays an export, review or write.
 
+A failed page can include `error_code`, `recovery_result` and
+`v1_text_change`. The last field compares fallback bytes to the frozen
+literal baseline. Values are `unchanged`, `shorter`, `longer` and `changed`
+for different text of equal size. A length change tells you where to
+investigate. It provides no evidence of correctness. An unchanged
+transcript with a new failure still blocks publication.
+
 On older contact sheets, `v1_contact_labels` and `v2_contact_labels`
 can help explain a discrepancy. With `repeated_layer_labels`, numbered
 filenames match the OCR grid in order and recur in the appended text
 layer. Check the other text, cell positions and original page too.
 `check_grid_labels` flags a difference from the grid. With
 `check_layer_labels` the extra layer has different filenames or counts.
+`check_grid_positions` means the printed names match a simple grid
+in order. Check the layout and any surrounding text against the PDF.
 These are hints for reviewers. The complete readings still determine
 the comparison and its fingerprint.
+
+For `available` against serving v1, a machine-generated attachment grid
+can become one positioned line per photo. Require sequential placeholders,
+matching row widths, every printed label in order (including duplicates,
+ratings and captions), the heading, any credit and the footer. Each line
+needs a distinct PDF span in the correct row and column on an unrotated
+page. An appended PDF layer must account for exactly the same lines,
+including repeats. A changed mark or an extra line keeps the page open.
+
+For a four-column numeric ledger, the old export can put its first data
+row in the header and number the remaining rows from zero. Compare that
+layout to an empty header followed by all the data rows only when both
+machine readings retain the same PDF rows. Check every digit against both
+tables, including leading zeroes, and require the exact footer. Never
+project these comparison rules into a transcript or a human decision.
+
+Private review distinguishes exact readings, matching grids and grids
+with different headings. Inspect each suggestion against the original.
+Only a whole-page reading with the expected identifier can supply a draft.
+For a matching grid, the alternate must include all sequential image
+placeholders or leave those exact cells empty. A mixture, a missing cell
+or a changed mark invalidates the match. The heading and page identifier
+must agree for a draft. Each appended PDF line must already occur in the
+grid, including repeats. Otherwise the reading stays available for comparison
+only. Crops remain separate observations even when their labels
+agree. If a detected region times out, the private preview can still show
+bound observations from earlier slots. It marks the interruption. The
+failed retry cursor stays intact and no crop can supply a page draft.
+The original suggestion stays visible. These checks preserve review
+fingerprints, warnings, corrections and the `complete` policy.
+
+To replay a private, independently checked snapshot without serving data,
+run this from `examples/grepstein` on each target branch.
+
+```sh
+GOWORK=off GOEXPERIMENT=simd GREPSTEIN_FROZEN_PDF=/private/path/windows.ndjson \
+  go test -run '^TestFrozenPDFQualification$' -count=1 -timeout 20m -v .
+```
+
+Start the newline-delimited file with `{"records":1,"pages":2}` using
+the totals for the capture. Supply one line per record with `id`, `doc`
+(the frozen document), `pages`, `previous` and `candidate` (relative
+directories), `expected` (sorted distinct blocked original page numbers,
+including `[]` for clear records), and `rejected` (whether a refresh was
+rejected). Keep all files private. Use `v1` and `v2` in the previous
+directory and `v3_preserved` in the candidate directory. Each stem needs
+a `.json` page array in source order and a `-receipt.json` raw artifact
+response. Compare changes against the prior capture before updating the
+expected pages. The test opens each distinct reviewable hold against the
+same snapshot and checks the generation and review binding or read-only
+preview. It skips invalid evidence that requires regeneration. It supplies
+empty journal heads, runs entirely in process and has no promotion or
+inference path. Run live qualification
+separately to check current generations, reviews and indexed search.
 
 A quality issue can also carry a `recovery_interruption` code, even when
 the manifest reports zero failed OCR pages. Check reader readiness and
@@ -1807,7 +1907,7 @@ text is unchanged. A terminal failure inherited from v1 may retain native
 text when its full evidence checks pass. Missing or unrecognized task
 evidence, unsupported comparisons, lost text and changed review decisions
 remain blockers. Keep the existing private journal readable during
-qualification. The runner scans current fragment and whole-page decision
+qualification. Both coverage policies scan current fragment and whole-page decision
 keys before and after the walk and checks individual decisions against the
 published source and transcript. Run the strict review queue separately
 to see outstanding work. No review is written by a migration.
@@ -1997,11 +2097,12 @@ in the bottom margin. Missing evidence, empty detections and malformed boxes
 provide no hint. Opening the comparison runs no inference and grants no
 verification. The reviewer decision remains bound to the published page.
 For a failed page or a completed page flagged for review, **Use full-page
-suggestion as draft** loads an attributable whole-page alternative into
-the editor. It never submits the draft. Crops, figure markup and readings
-missing the required page stamp remain evidence for comparison only. When a
-suggestion differs from either earlier transcript, confirm before loading it.
-Remove generated commentary and check every visible word before publishing.
+suggestion as draft** requires an exact v1 match and a valid page stamp.
+A contact sheet can also supply a draft when its cells, heading and stamp
+match the original grid. The editor leaves synthetic image cells empty.
+Check every visible word, mark and any extra PDF text against the original.
+Crops and other readings remain visible for comparison only. Loading a draft
+never publishes or verifies the page.
 
 Use **Review full v2 transcript** or **Review full v3 transcript** on a
 flagged page. Compare every line, identifier and table cell with the
@@ -2026,7 +2127,10 @@ runner. Its existing CLI credential needs read access to that table. Freeze
 review edits and reprocessing during final validation and alias promotion.
 `verified_literal_pages` counts explicit decisions applied to quality flags
 or partial OCR. Machine quality counts remain visible. A missing journal,
-stale or revoked decision cannot clear a flag. The decision never waives
+stale or revoked decision cannot clear a flag. When a refreshed transcript
+no longer has a machine warning, Admin can reopen the page for a fresh
+decision if an earlier verification or published fragment exists. A
+`review_state` entry requires checking the current generation. The decision never waives
 failed extraction, a broken source binding or invalid structural evidence.
 
 To open a private qualification queue entry, select its generation

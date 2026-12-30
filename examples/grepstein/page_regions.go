@@ -98,12 +98,15 @@ type reviewCandidate struct {
 	Text   string        `json:"text"`
 }
 type reviewCandidates struct {
-	Draftable bool              `json:"draftable,omitempty"`
-	WholePage bool              `json:"whole_page,omitempty"`
-	Width     int               `json:"width"`
-	Height    int               `json:"height"`
-	Reader    string            `json:"recovery_reader"`
-	Items     []reviewCandidate `json:"candidates"`
+	Incomplete bool              `json:"incomplete,omitempty"`
+	Match      string            `json:"v1_match,omitempty"`
+	Draft      string            `json:"draft,omitempty"`
+	Draftable  bool              `json:"draftable,omitempty"`
+	WholePage  bool              `json:"whole_page,omitempty"`
+	Width      int               `json:"width"`
+	Height     int               `json:"height"`
+	Reader     string            `json:"recovery_reader"`
+	Items      []reviewCandidate `json:"candidates"`
 }
 
 // Match ocr_region_recovery.containsCode. A partial serial number
@@ -130,28 +133,120 @@ func containsBarcode(text, code string) bool {
 	return false
 }
 
-// Only the authenticated page comparison knows the original page identity.
-// Keep crops, generated descriptions and unbound alternatives visible for
-// inspection, but do not offer them as literal transcript drafts.
-func (g alternateEvidence) reviewSuggestions(id string, page int) *reviewCandidates {
-	suggestions := g.reviewCandidates()
-	if suggestions != nil && suggestions.WholePage {
-		suggestions.Draftable = candidateEvidence(id, page, suggestions.Items[0].Text) == nil
+// Do not let an embedded model assertion authorize a draft. The normal
+// document check intentionally allows references to other pages in prose.
+// A one-click draft has a stricter identity and markup requirement.
+func draftEvidence(id string, page int, text string) bool {
+	if !stampedWindow.MatchString(id) || !editableLiteral(text) || candidateEvidence(id, page, text) != nil {
+		return false
 	}
-	return suggestions
+	stamps := pageStamp.FindAllString(text, -1)
+	for _, stamp := range stamps {
+		if stamp != stamps[0] {
+			return false
+		}
+	}
+	return len(stamps) > 0 && !syntheticName.MatchString(text)
+}
+
+// Only the private comparison has the original grid. Detail reads may
+// match its cells but can never supply a complete transcript draft.
+func (c *reviewCandidates) compareOriginal(id string, page int, ref *literalBaseline, current string) {
+	if c == nil {
+		return
+	}
+	// Draft eligibility belongs to this comparison. A correct stamp alone
+	// does not corroborate a number or exclude generated commentary.
+	c.Match, c.Draft, c.Draftable = "", "", false
+	if ref == nil || page < 1 || page > len(ref.pages) || len(c.Items) != 1 {
+		return
+	}
+	text := c.Items[0].Text
+	old := ref.pages[page-1]
+	if c.WholePage && text == old && draftEvidence(id, page, text) {
+		c.Match, c.Draftable = "exact", preservesRepairStamp(current, text)
+		return
+	}
+	if !ref.sheets[page] || len(old) > maxSheetBytes {
+		return
+	}
+	prior, extra, layer := strings.Cut(old, embeddedRows)
+	if layer != ref.hybrids[page] {
+		return
+	}
+	body, tail, ok := strings.Cut(prior, "<table>")
+	grid, footer, end := strings.Cut(tail, "</table>")
+	heading, rest, found := strings.Cut(text, "<table>")
+	cells, stamp, closed := strings.Cut(rest, "</table>")
+	if !ok || !end || !found || !closed || !literalStamp.MatchString(strings.TrimSpace(footer)) || strings.TrimSpace(footer) != strings.TrimSpace(stamp) {
+		return
+	}
+	// The whole-page reader may already have left the synthetic image
+	// slots empty. Derive that exact representation from the frozen grid
+	// alone. Never strip arbitrary links or mixed placeholders from the
+	// proposed text. Every other byte, including rating marks, must match.
+	ix := 0
+	projected := attachmentCell.ReplaceAllStringFunc(grid, func(token string) string {
+		ix++
+		if token != "<td>![image](image_"+strconv.Itoa(ix)+".png)</td>" {
+			return token
+		}
+		return "<td></td>"
+	})
+	if ix < 4 || (cells != grid && cells != projected) || strings.Contains(projected, "![") || len(numberedPhoto.FindAllStringIndex(projected, ix+1)) != ix {
+		return
+	}
+	value := heading + "<table>" + projected + "</table>" + stamp
+	if !draftEvidence(id, page, value) {
+		return
+	}
+	c.Match = "grid_only"
+	if body != heading {
+		return
+	}
+	c.Match = "grid_and_heading"
+	if c.WholePage && preservesRepairStamp(current, value) && (!layer || sheetLayerCovered(grid, extra, false)) {
+		c.Draftable = true
+		c.Draft = value
+	}
+}
+
+// The lightweight traversal must request the same completed slots that
+// the private preview accepts, including a partially completed retry.
+func (g alternateEvidence) observedCrops() int {
+	if g.Recovery.Outcome == "review" {
+		return g.Recovery.Calls
+	}
+	if g.Recovery.Route != "detected" {
+		return 0
+	}
+	_, completed := recoveryProgress(g.Warning, g.Recovery)
+	return completed
 }
 
 func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 	receipt := g.Recovery
 	plain := receipt.Route == "quality_retry" && receipt.Calls <= 2
-	if (!plain && receipt.Route != "detected") || receipt.Outcome != "review" || receipt.Calls < 1 || receipt.Calls > 8 || len(g.Grounding) == 0 || len(g.Grounding) > 2<<20 {
+	// The first band can be the only admitted read if preparation of
+	// the second band failed. Require a bound detail and a review receipt
+	// even in that case. Never turn a band into a full-page suggestion.
+	bands := receipt.Route == "regions" && receipt.Calls <= 3
+	if (!plain && receipt.Route != "detected" && !bands) || receipt.Calls < 1 || receipt.Calls > 8 || len(g.Grounding) == 0 || len(g.Grounding) > 2<<20 {
 		return nil
 	}
+	// Detected crops can resume at the interrupted slot. The failed
+	// receipt belongs to the retry cursor. Preserve it, and expose only
+	// observations from earlier completed slots to the private preview.
+	observed := g.observedCrops()
+	if observed == 0 {
+		return nil
+	}
+	incomplete := receipt.Outcome != "review"
 	var page struct {
 		Version int `json:"version"`
 		reviewCandidates
 	}
-	if json.Unmarshal([]byte(g.Grounding), &page) != nil || page.Version != 1 || page.Width <= 0 || page.Height <= 0 || page.Width != g.Width || page.Height != g.Height || len(page.Items) == 0 || len(page.Items) > receipt.Calls || len(page.Reader) == 0 || len(page.Reader) > 1024 {
+	if json.Unmarshal([]byte(g.Grounding), &page) != nil || page.Version != 1 || page.Width <= 0 || page.Height <= 0 || page.Width != g.Width || page.Height != g.Height || len(page.Items) == 0 || len(page.Items) > observed || len(page.Reader) == 0 || len(page.Reader) > 1024 {
 		return nil
 	}
 	if fmt.Sprintf("%x", sha256.Sum256([]byte(page.Reader))) != receipt.ModelHash {
@@ -167,6 +262,9 @@ func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 		if len(item.Text) > 8192 || strings.TrimSpace(item.Text) == "" {
 			return nil
 		}
+		if bands && item.Detail == nil {
+			return nil
+		}
 		if d := item.Detail; d != nil && (d.Width <= 0 || d.Height <= 0 || d.Width > 8192 || d.Height > 8192 || d.DPI <= 0 || d.DPI > 600 || d.Rotation < 0 || d.Rotation > 270 || d.Rotation%90 != 0 || len(d.Code) > 96 || d.Corroborated && !containsBarcode(item.Text, d.Code)) {
 			return nil
 		}
@@ -179,9 +277,11 @@ func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 	}
 	// A detector crop can span the raster. Derive this from the validated
 	// receipt and geometry, never a flag embedded in the reader output.
+	page.Incomplete = incomplete
 	page.WholePage = plain && page.Items[0].Detail == nil
 	// The embedded frame is model output. It cannot authorize a draft.
 	page.Draftable = false
+	page.Match, page.Draft = "", ""
 	return &page.reviewCandidates
 }
 
