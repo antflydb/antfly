@@ -3070,6 +3070,16 @@ test "the live executor leaves Gemma 4 E4B text to the pipeline's planned route 
     try std.testing.expect(servesConfig(config));
     config.family = .qwen3;
     try std.testing.expect(!servesConfig(config));
+    // Gemma 4 26B-A4B's qualified decoder takes the pipeline's planned route.
+    try std.testing.expect(!servesConfig(.{
+        .family = .gemma,
+        .hidden_size = 2816,
+        .num_hidden_layers = 30,
+        .num_local_experts = 128,
+        .num_experts_per_tok = 8,
+        .num_shared_experts = 1,
+        .expert_intermediate_size = 704,
+    }));
 }
 
 test "metal executor preserves mixed Gemma global KV history" {
