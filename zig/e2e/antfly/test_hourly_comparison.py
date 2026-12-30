@@ -3685,6 +3685,13 @@ PAIRED_ADMISSION_PHASES = (
     "visibility",
     "retry_sleep",
     "alignment_backoff",
+    # The offered duration is not a measured share of admission.
+    # Watch stages, pacing and positive overruns are nested diagnostics.
+    "alignment_overrun",
+    "alignment_paced",
+    "alignment_register",
+    "alignment_park",
+    "alignment_release",
     "capture_backoff",
     *(kind + "_backoff" for kind in CAPTURE_WAITS),
     "unattributed_backoff",
@@ -3930,6 +3937,12 @@ class NativePhases:
             "admission_replay_ns",
             "admission_retry_sleep_ns",
             "admission_alignment_backoff_ns",
+            "admission_alignment_requested_ns",
+            "admission_alignment_overrun_ns",
+            "admission_alignment_paced_ns",
+            "admission_alignment_register_ns",
+            "admission_alignment_park_ns",
+            "admission_alignment_release_ns",
             "admission_slowest_wave_queue_ns",
             "admission_slowest_wave_cpu_ns",
             "admission_slowest_wave_lock_ns",
@@ -4513,6 +4526,31 @@ def test_capture_wait_partition_excludes_parallel_work_and_legacy_gaps():
     assert clocks["admission_primary_backoff"]["samples"] == 1
     assert clocks["admission_unattributed_backoff"]["p99_ms"] == 1
     assert report["slow_admission"]["registry_backoff_at_least_half"] == 1
+
+
+def test_progress_wait_clocks_are_nested_and_optional():
+    phases = NativePhases()
+    admission = dict(elapsed_ns=30_000_000, alignment_backoff_ns=25_000_000)
+    stats = dict(shards=2, worker_calls=2, execution_ns=1, admission=admission)
+    result = {"profile": {"execution_stats": stats}}
+    assert phases.observe(result, 31_000_000, 2) == 30_000_000
+    admission.update(
+        alignment_requested_ns=32_000_000,
+        alignment_overrun_ns=2_000_000,
+        alignment_register_ns=0,
+        alignment_park_ns=16_000_000,
+        alignment_release_ns=1_000_000,
+        alignment_paced_ns=8_000_000,
+    )
+    assert phases.observe(result, 31_000_000, 2) == 30_000_000
+    report = phases.report()
+    clocks = report["milliseconds"]
+    assert clocks["admission_alignment_backoff"]["samples"] == 2
+    for phase in ("requested", "overrun", "register", "park", "release", "paced"):
+        assert clocks[f"admission_alignment_{phase}"]["samples"] == 1
+    assert clocks["admission_alignment_requested"]["p99_ms"] == 32
+    assert report["slow_admission"]["alignment_park_at_least_half"] == 1
+    assert "alignment_requested_at_least_half" not in report["slow_admission"]
 
 
 def test_descriptor_policy_is_nested_in_each_admission_even_on_reuse():

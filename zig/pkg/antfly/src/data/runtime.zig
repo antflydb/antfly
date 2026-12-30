@@ -29000,15 +29000,27 @@ pub const DataServer = struct {
         if (accepted_index.* != proof.applied_index + 1) return error.InvalidTimelinePosition;
     }
 
-    fn waitPublishedPrefixProgress(ptr: *anyopaque, group: u64, position: u64, duration: u64) !?antfly.raft.ReadSafetyBarrier.ProgressWake {
+    fn waitPublishedPrefixProgress(ptr: *anyopaque, group: u64, position: u64, duration: u64, timing: ?*antfly.raft.ReadSafetyBarrier.ProgressTiming) !?antfly.raft.ReadSafetyBarrier.ProgressWake {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const apply = self.data_raft_apply orelse return null;
         const Watch = RaftTableApplyStateMachine.ProgressWatch;
-        const end = Watch.now(apply.apply_outcome_io) +| duration;
-        const watch = Watch.arm(&apply.read_barriers, apply.apply_outcome_io, group, position) orelse return null;
-        errdefer watch.deinit();
-        _ = try watch.wait(end);
-        return watch.release();
+        const io = apply.apply_outcome_io;
+        const start = Watch.now(io);
+        const registration = Watch.arm(&apply.read_barriers, io, group, position);
+        const armed = if (timing != null) Watch.now(io) else 0;
+        if (timing) |t| t.register_ns +|= armed -| start;
+        const watch = registration orelse return null;
+        // Also record teardown on cancellation. Unregistering may wait
+        // for a mount change even after a successful early notification.
+        const result = watch.wait(start +| duration);
+        const finished = if (timing != null) Watch.now(io) else 0;
+        const wake = watch.release();
+        if (timing) |t| {
+            t.wait_ns +|= finished -| armed;
+            t.release_ns +|= Watch.now(io) -| finished;
+        }
+        _ = try result;
+        return wake;
     }
 
     fn publishedReadPrefix(ptr: *anyopaque, group: u64, expected: ?antfly.raft.ReadSafetyBarrier.FrozenProof) !antfly.raft.ReadSafetyBarrier.FrozenProof {
@@ -72516,7 +72528,9 @@ fn consumerTests() type {
             // A timeout releases the registration but never fabricates a read.
             var server: DataServer = undefined;
             server.data_raft_apply = &sm;
-            try std.testing.expect((try DataServer.waitPublishedPrefixProgress(&server, 7, 6, 1)).? == .unchanged);
+            var measured: antfly.raft.ReadSafetyBarrier.ProgressTiming = .{};
+            try std.testing.expect((try DataServer.waitPublishedPrefixProgress(&server, 7, 6, 1, &measured)).? == .unchanged);
+            try std.testing.expect((try DataServer.waitPublishedPrefixProgress(&server, 7, 5, 1, null)) == null);
             try std.testing.expectEqual(0, sm.completion_groups.count());
             try std.testing.expectEqual(0, sm.read_barriers.progress_waiters);
         }

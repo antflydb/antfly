@@ -216,6 +216,15 @@ pub const Admission = struct {
     replay_backoff_ns: u64 = 0,
     pin_backoff_ns: u64 = 0,
     alignment_backoff_ns: u64 = 0,
+    // Requested is the offered delay, overrun sums positive overruns per
+    // attempt. Paced and watch timings are subsets of backoff, not extra
+    // phases to add to admission. A fallback may sleep without a watch.
+    alignment_requested_ns: u64 = 0,
+    alignment_overrun_ns: u64 = 0,
+    alignment_paced_ns: u64 = 0,
+    alignment_register_ns: u64 = 0,
+    alignment_park_ns: u64 = 0,
+    alignment_release_ns: u64 = 0,
     alignment_repins: usize = 0,
     alignment_rounds: usize = 0,
     alignment_unchanged: usize = 0,

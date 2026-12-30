@@ -25,6 +25,7 @@ const max_statement_lag = @import("antfly_local_sources").storage_statement_read
 
 pub const Placement = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.Placement;
 pub const ProgressWake = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.ProgressWake;
+pub const ProgressTiming = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.ProgressTiming;
 const RoutingBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
 
 /// Stable across coordinator replacement. Do not use a process publication
@@ -209,6 +210,10 @@ pub const CaptureQueue = struct {
         // A newer hot reader moves the target on every full attempt.
         alignment_grace_ns: u64 = AlignmentPace.initial_grace,
         alignment_wait_ns: u64 = 0,
+        alignment_requested_ns: u64 = 0,
+        alignment_overrun_ns: u64 = 0,
+        alignment_paced_ns: u64 = 0,
+        alignment_watch: ProgressTiming = .{},
 
         // A new visit starts with no running phase. Select the owner
         // before arming its clock so setup never spills into the prior visit.
@@ -869,15 +874,15 @@ pub const Options = struct {
     deadline_ns: ?u64 = null,
     cancellation: ?CancellationToken = null,
 
-    const WaitKind = enum { capture, alignment };
+    const WaitKind = enum { capture, alignment, paced };
 
-    fn pause(self: Options, budget: RoutingBudget, duration: u64, comptime kind: WaitKind, progress: ?ProgressWait) !bool {
+    fn pause(self: Options, budget: RoutingBudget, duration: u64, comptime kind: WaitKind, progress: ?ProgressWait, timing: ?*ProgressTiming) !bool {
         const hint = progress orelse {
             try budget.sleepNs(duration);
             return false;
         };
         const start = budget.nowNs();
-        if (try hint.wait(hint.ctx, hint.position, duration)) |wake| {
+        if (try hint.wait(hint.ctx, hint.position, duration, timing)) |wake| {
             // Consume the cursor recorded under the original mount lock.
             // Recapture still verifies the full reader. A non-row apply
             // may wake us without advancing that reader's interval and
@@ -921,17 +926,24 @@ pub const Options = struct {
     }
 
     fn sleep(self: Options, budget: RoutingBudget, duration: u64, comptime kind: WaitKind, progress: ?ProgressWait) !bool {
-        const turn = self.capture_turn orelse return self.pause(budget, duration, kind, progress);
-        if (turn.phase_start == null) return self.pause(budget, duration, kind, progress);
+        const turn = self.capture_turn orelse return self.pause(budget, duration, kind, progress, null);
+        if (turn.phase_start == null) return self.pause(budget, duration, kind, progress, null);
         turn.stopPhase();
         const start = time.monotonicNs();
         defer {
             const end = time.monotonicNs();
-            const counter = if (kind == .capture) &turn.capture_wait_ns else &turn.alignment_wait_ns;
-            counter.* +|= end -| start;
+            const elapsed = end -| start;
+            if (kind == .capture) {
+                turn.capture_wait_ns +|= elapsed;
+            } else {
+                turn.alignment_wait_ns +|= elapsed;
+                turn.alignment_requested_ns +|= duration;
+                turn.alignment_overrun_ns +|= elapsed -| duration;
+                if (kind == .paced) turn.alignment_paced_ns +|= elapsed;
+            }
             turn.phase_start = end;
         }
-        return self.pause(budget, duration, kind, progress);
+        return self.pause(budget, duration, kind, progress, if (kind == .alignment) &turn.alignment_watch else null);
     }
 
     fn checkDomain(self: Options) !void {
@@ -1071,7 +1083,7 @@ const ProgressWait = struct {
     ctx: *anyopaque,
     position_hint: ?*PositionHint,
     position: u64,
-    wait: *const fn (*anyopaque, u64, u64) anyerror!?ProgressWake,
+    wait: *const fn (*anyopaque, u64, u64, ?*ProgressTiming) anyerror!?ProgressWake,
 };
 
 pub fn Participant(comptime Pin: type) type {
@@ -1090,7 +1102,7 @@ pub fn Participant(comptime Pin: type) type {
         // Optional local scheduling hint. Can only defer a redundant
         // capture, never move the interval or attest to a reader.
         position_hint: ?*PositionHint = null,
-        wait_position: ?*const fn (*anyopaque, u64, u64) anyerror!?ProgressWake = null,
+        wait_position: ?*const fn (*anyopaque, u64, u64, ?*ProgressTiming) anyerror!?ProgressWake = null,
         // Independent remote publications must pin on the owner. Once
         // selected, this path cannot downgrade to an exported fence.
         pin_published: ?*const fn (*anyopaque) anyerror!Reader(Pin) = null,
@@ -2157,7 +2169,10 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         var wait = retryRemaining(pace.next(round), previous_start, now);
         if (budget.deadline_ns) |end| wait = @min(wait, end -| now);
         if (opts.deadline_ns) |end| wait = @min(wait, end -| time.monotonicNs());
-        const woke = wait != 0 and try opts.sleep(budget, wait, .alignment, progress);
+        const woke = wait != 0 and if (paced)
+            try opts.sleep(budget, wait, .paced, null)
+        else
+            try opts.sleep(budget, wait, .alignment, progress);
         try opts.check();
         previous_start = budget.nowNs();
         // next() accounts for the planned cadence. Early notifications
@@ -2854,7 +2869,8 @@ test "retained read client search cohort preserves hot ranges across slower idle
 test "retained read client search cohort treats a limiting applied wake as a hint only" {
     const T = visibility_clock.Time;
     const Probe = struct {
-        fn park(raw: *anyopaque, position: u64, duration: u64) !?ProgressWake {
+        fn park(raw: *anyopaque, position: u64, duration: u64, timing: ?*ProgressTiming) !?ProgressWake {
+            if (timing) |t| t.register_ns +|= 1;
             const owner = Fixture.Owner.get(raw);
             try std.testing.expectEqual(4, owner.id);
             try std.testing.expectEqual(41, position);
@@ -2871,7 +2887,7 @@ test "retained read client search cohort treats a limiting applied wake as a hin
             return Fixture.Owner.get(raw).initial;
         }
 
-        fn watchAfterNonRow(raw: *anyopaque, cursor: u64, _: u64) !?ProgressWake {
+        fn watchAfterNonRow(raw: *anyopaque, cursor: u64, _: u64, _: ?*ProgressTiming) !?ProgressWake {
             const owner = Fixture.Owner.get(raw);
             try std.testing.expectEqual(@as(?u64, 42), owner.initial);
             try std.testing.expectEqual(42, cursor);
@@ -2907,9 +2923,13 @@ test "retained read client search cohort treats a limiting applied wake as a hin
     opts.capture_turn = &turn;
     var round = Alignment.inspect(&readers, 0);
     const hint = round.progressWait(&parts, &readers, opts).?;
+    turn.phase_start = time.monotonicNs();
     for ([_]bool{ false, true, false }) |expected| {
         try std.testing.expectEqual(expected, try opts.sleep(.init(null), 1, .alignment, hint));
     }
+    try std.testing.expectEqual(3, turn.alignment_requested_ns);
+    try std.testing.expectEqual(3, turn.alignment_watch.register_ns);
+    try std.testing.expect(turn.alignment_overrun_ns <= turn.alignment_wait_ns);
     try std.testing.expectEqual(2, turn.alignment_parks);
     try std.testing.expectEqual(1, turn.alignment_wakes);
     try std.testing.expectEqualDeep(round, Alignment.inspect(&readers, 0));
@@ -3272,7 +3292,7 @@ test "retained read client search cohort wakes a watchable owner tied with a rem
         fn noSleep(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
             return error.Canceled;
         }
-        fn wait(raw: *anyopaque, cursor: u64, _: u64) !?ProgressWake {
+        fn wait(raw: *anyopaque, cursor: u64, _: u64, _: ?*ProgressTiming) !?ProgressWake {
             const state = Fixture.Owner.get(raw).state;
             try std.testing.expectEqual(0, state.held);
             try std.testing.expectEqual(1, state.total_pins);
@@ -4450,7 +4470,7 @@ test "retained read client search cohort interrupts only failed published pin co
             if (self.scenario == .no_position or self.owner.state.held != 0) return null;
             return self.position;
         }
-        fn park(raw: *anyopaque, position: u64, duration: u64) !?ProgressWake {
+        fn park(raw: *anyopaque, position: u64, duration: u64, _: ?*ProgressTiming) !?ProgressWake {
             const self = get(raw);
             try std.testing.expectEqual(0, self.owner.state.held + self.owner.state.pinned);
             if (self.scenario == .released) {

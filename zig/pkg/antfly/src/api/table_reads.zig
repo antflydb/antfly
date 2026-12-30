@@ -3753,11 +3753,11 @@ pub const ProvisionedTableReadSource = struct {
                 self.source.read_safety_barrier.vtable.published_prefix != null;
         }
 
-        fn waitPosition(raw: *anyopaque, applied: u64, duration: u64) !?sc.ProgressWake {
+        fn waitPosition(raw: *anyopaque, applied: u64, duration: u64, timing: ?*sc.ProgressTiming) !?sc.ProgressWake {
             const self = get(raw);
             const barrier = self.source.read_safety_barrier;
             const park = barrier.vtable.wait_published_progress orelse return null;
-            return park(barrier.ptr, self.catalog_fence.route.group_id, applied, duration);
+            return park(barrier.ptr, self.catalog_fence.route.group_id, applied, duration, timing);
         }
 
         fn currentPosition(raw: *anyopaque) ?u64 {
@@ -4050,6 +4050,12 @@ pub const ProvisionedTableReadSource = struct {
                 .replay_backoff_ns = turn.capture_backoff.replay,
                 .pin_backoff_ns = turn.capture_backoff.pin,
                 .alignment_backoff_ns = turn.alignment_wait_ns,
+                .alignment_requested_ns = turn.alignment_requested_ns,
+                .alignment_overrun_ns = turn.alignment_overrun_ns,
+                .alignment_paced_ns = turn.alignment_paced_ns,
+                .alignment_register_ns = turn.alignment_watch.register_ns,
+                .alignment_park_ns = turn.alignment_watch.wait_ns,
+                .alignment_release_ns = turn.alignment_watch.release_ns,
                 .alignment_repins = turn.alignment_repins,
                 .alignment_rounds = turn.alignment_rounds,
                 .alignment_unchanged = turn.alignment_unchanged,
