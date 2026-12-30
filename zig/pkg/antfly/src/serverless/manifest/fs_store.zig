@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const FixtureDirectory = @import("../fixture_directory.zig");
 const platform_sync = @import("antfly_platform").sync;
 const Allocator = std.mem.Allocator;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
@@ -24,23 +25,17 @@ const CancellationToken = @import("antfly_cancellation").CancellationToken;
 
 pub const FsStore = struct {
     alloc: Allocator,
-    root_dir: []u8,
+    directory: FixtureDirectory,
     durable_dirs: @import("objectstore").durable_directory.Cache = .{},
     mutex: std.atomic.Mutex = .unlocked,
 
     pub fn init(alloc: Allocator, root_dir: []const u8) !FsStore {
-        var io_impl = threadedIo();
-        defer io_impl.deinit();
-        try fs_paths.createDirPathPortable(io_impl.io(), root_dir);
-        return .{
-            .alloc = alloc,
-            .root_dir = try alloc.dupe(u8, root_dir),
-        };
+        return .{ .alloc = alloc, .directory = try FixtureDirectory.forTest(alloc, root_dir) };
     }
 
     pub fn deinit(self: *FsStore) void {
         self.durable_dirs.deinit(self.alloc);
-        self.alloc.free(self.root_dir);
+        self.directory.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -58,7 +53,7 @@ pub const FsStore = struct {
         var mutation_lock = try self.lockManifestMutations(lock_io.io(), manifest.namespace);
         defer mutation_lock.close(lock_io.io());
         defer mutation_lock.unlock(lock_io.io());
-        const path = try manifestPathAlloc(self.alloc, self.root_dir, manifest.namespace, manifest.version);
+        const path = try manifestPathAlloc(self.alloc, self.directory.path, manifest.namespace, manifest.version);
         defer self.alloc.free(path);
 
         const encoded = try manifest_codec.encodeAlloc(self.alloc, manifest);
@@ -90,7 +85,7 @@ pub const FsStore = struct {
     }
 
     pub fn getAlloc(self: *FsStore, alloc: Allocator, namespace: []const u8, version: u64) !manifest_types.Manifest {
-        const path = try manifestPathAlloc(alloc, self.root_dir, namespace, version);
+        const path = try manifestPathAlloc(alloc, self.directory.path, namespace, version);
         defer alloc.free(path);
         const raw = try readFileAlloc(alloc, path);
         defer alloc.free(raw);
@@ -104,7 +99,7 @@ pub const FsStore = struct {
     }
 
     fn setHeadUnlocked(self: *FsStore, namespace: []const u8, version: u64) !void {
-        var progress = try @import("../catalog/fs_progress_store.zig").FsProgressStore.init(self.alloc, self.root_dir);
+        var progress = @import("../catalog/fs_progress_store.zig").FsProgressStore{ .alloc = self.alloc, .directory = try self.directory.clone(self.alloc) };
         defer progress.deinit();
         const current = progress.getHead(namespace) catch |err| switch (err) {
             error.FileNotFound => null,
@@ -120,7 +115,7 @@ pub const FsStore = struct {
     }
 
     fn getHeadUnlocked(self: *FsStore, namespace: []const u8) !u64 {
-        var progress = try @import("../catalog/fs_progress_store.zig").FsProgressStore.init(self.alloc, self.root_dir);
+        var progress = @import("../catalog/fs_progress_store.zig").FsProgressStore{ .alloc = self.alloc, .directory = try self.directory.clone(self.alloc) };
         defer progress.deinit();
         return progress.getHead(namespace);
     }
@@ -129,17 +124,17 @@ pub const FsStore = struct {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
 
-        const manifest_path = try manifestPathAlloc(self.alloc, self.root_dir, namespace, version);
+        const manifest_path = try manifestPathAlloc(self.alloc, self.directory.path, namespace, version);
         defer self.alloc.free(manifest_path);
         if (!fileExists(manifest_path)) return error.ManifestVersionNotFound;
 
-        var progress = try @import("../catalog/fs_progress_store.zig").FsProgressStore.init(self.alloc, self.root_dir);
+        var progress = @import("../catalog/fs_progress_store.zig").FsProgressStore{ .alloc = self.alloc, .directory = try self.directory.clone(self.alloc) };
         defer progress.deinit();
         return progress.compareAndSwapHead(namespace, expected, version);
     }
 
     pub fn listVersionsAlloc(self: *FsStore, alloc: Allocator, namespace: []const u8) ![]u64 {
-        const path = try std.fs.path.join(alloc, &.{ self.root_dir, namespace, "manifests" });
+        const path = try std.fs.path.join(alloc, &.{ self.directory.path, namespace, "manifests" });
         defer alloc.free(path);
         var io_impl = threadedIo();
         defer io_impl.deinit();
@@ -171,13 +166,13 @@ pub const FsStore = struct {
         };
         if (current_head != null and current_head.? == version) return error.CannotDeleteHead;
 
-        const path = try manifestPathAlloc(self.alloc, self.root_dir, namespace, version);
+        const path = try manifestPathAlloc(self.alloc, self.directory.path, namespace, version);
         defer self.alloc.free(path);
         try deleteFile(path);
     }
 
     fn lockManifestMutations(self: *FsStore, io: std.Io, namespace: []const u8) !std.Io.File {
-        const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, namespace, "MANIFEST_MUTATIONS.lock" });
+        const path = try std.fs.path.join(self.alloc, &.{ self.directory.path, namespace, "MANIFEST_MUTATIONS.lock" });
         defer self.alloc.free(path);
         try self.durable_dirs.ensure(self.alloc, io, std.fs.path.dirname(path).?);
         var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .read = true });
@@ -205,7 +200,7 @@ pub const FsStore = struct {
     }
 
     fn cleanupRetiredTemporaries(self: *FsStore, namespace: []const u8, cutoff: u64, cancellation: CancellationToken) !void {
-        const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, namespace, "manifests" });
+        const path = try std.fs.path.join(self.alloc, &.{ self.directory.path, namespace, "manifests" });
         defer self.alloc.free(path);
         var io_impl = threadedIo();
         defer io_impl.deinit();

@@ -67,7 +67,7 @@ fn readJson(comptime T: type, alloc: Allocator, io: std.Io, path: []const u8) !s
 fn save(alloc: Allocator, io: std.Io, path: []const u8, value: anytype) !void {
     const encoded = try std.json.Stringify.valueAlloc(alloc, value, .{});
     defer alloc.free(encoded);
-    try files.writeAtomic(alloc, io, path, encoded);
+    try files.writeAtomic(io, path, .{ .vector_maintenance = encoded });
 }
 fn exists(io: std.Io, path: []const u8) !bool {
     std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {

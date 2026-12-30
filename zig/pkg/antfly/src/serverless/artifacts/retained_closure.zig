@@ -31,6 +31,95 @@ pending: std.ArrayList(Pending) = .empty,
 mutex: std.Io.Mutex = .init,
 const Self = @This();
 
+/// Names in this inventory are independent of the mount point. Use the
+/// same identity for page protection, root copies and recovery verification.
+/// Object IDs always start with "sha256:" so they cannot name these records.
+pub const Record = union(enum) {
+    epoch: api.UploadScope,
+    closure: [32]u8,
+
+    const epochs = ".retention-epochs-v1/";
+    const closures = ".retained-closures-v1/";
+    pub const Name = [128]u8;
+
+    fn certificate(id: []const u8) !Record {
+        _ = try api.sha256ChecksumFromArtifactId(id);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(id, &digest, .{});
+        return .{ .closure = digest };
+    }
+
+    pub fn name(self: Record, buf: *Name) ![]const u8 {
+        switch (self) {
+            .epoch => |scope| {
+                try scope.validate();
+                return std.fmt.bufPrint(buf, epochs ++ "{s}/{s}", .{ std.fmt.bytesToHex(scope.domain, .lower), std.fmt.bytesToHex(scope.attempt, .lower) });
+            },
+            .closure => |digest| return std.fmt.bufPrint(buf, closures ++ "{s}", .{std.fmt.bytesToHex(digest, .lower)}),
+        }
+    }
+
+    /// Control files outside these directories retain their own formats.
+    /// Reject unfinished publication names and noncanonical spellings.
+    pub fn fromInventory(relative: []const u8) !?Record {
+        const record: Record = if (std.mem.startsWith(u8, relative, epochs)) epoch: {
+            const rest = relative[epochs.len..];
+            if (rest.len != 97 or rest[64] != '/') return error.InvalidArtifactInventory;
+            var scope: api.UploadScope = undefined;
+            _ = std.fmt.hexToBytes(&scope.domain, rest[0..64]) catch return error.InvalidArtifactInventory;
+            _ = std.fmt.hexToBytes(&scope.attempt, rest[65..]) catch return error.InvalidArtifactInventory;
+            break :epoch .{ .epoch = scope };
+        } else if (std.mem.startsWith(u8, relative, closures)) closure: {
+            const rest = relative[closures.len..];
+            if (rest.len != 64) return error.InvalidArtifactInventory;
+            var digest: [32]u8 = undefined;
+            _ = std.fmt.hexToBytes(&digest, rest) catch return error.InvalidArtifactInventory;
+            break :closure .{ .closure = digest };
+        } else return null;
+        var buf: Name = undefined;
+        if (!std.mem.eql(u8, relative, try record.name(&buf))) return error.InvalidArtifactInventory;
+        return record;
+    }
+
+    fn limit(self: Record) usize {
+        return switch (self) {
+            .epoch => 16,
+            .closure => 1024 * 1024,
+        };
+    }
+
+    pub fn checkSize(self: Record, length: u64) !void {
+        const minimum: u64 = switch (self) {
+            .epoch => 16,
+            .closure => 41,
+        };
+        if (length < minimum or length > self.limit()) return error.InvalidRetentionCertificate;
+    }
+
+    fn path(self: Record, fs: *Fs, a: A) ![]u8 {
+        var buf: Name = undefined;
+        return std.fs.path.join(a, &.{ fs.inventory_root, try self.name(&buf) });
+    }
+
+    fn read(self: Record, fs: *Fs, a: A, io: std.Io, token: Token) ![]u8 {
+        try token.check();
+        const owned = try self.path(fs, fs.alloc);
+        defer fs.alloc.free(owned);
+        const target = try fs.liveMember(io, owned);
+        var buf: Name = undefined;
+        // Bound allocation even if a file advertises an oversized body.
+        const maximum = self.limit() + 1;
+        const bytes = if (fs.mount) |mount|
+            try mount.readAt(a, io, target.dir, target.path, try self.name(&buf), 0, maximum, null, null, token)
+        else
+            try target.dir.readFileAlloc(io, target.path, a, .limited(maximum));
+        errdefer a.free(bytes);
+        try self.checkSize(bytes.len);
+        try token.check();
+        return bytes;
+    }
+};
+
 pub fn deinit(self: *Self, a: A) void {
     for (self.pending.items) |*pending| pending.arena.deinit();
     self.pending.deinit(a);
@@ -59,40 +148,26 @@ pub fn witness(fs: *Fs, scope: api.UploadScope, token: Token) !?api.RetentionWit
     hash.update(std.mem.asBytes(&times));
     // Managed destructive operations advance a random durable epoch before
     // mutation, independent of filesystem timestamp granularity.
-    const epoch_path = try epochPath(fs, fs.alloc, scope);
-    defer fs.alloc.free(epoch_path);
-    const target = try fs.liveMember(io, epoch_path);
-    const epoch: ?[]u8 = target.dir.readFileAlloc(io, target.path, fs.alloc, .limited(17)) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    if (epoch) |bytes| {
-        defer fs.alloc.free(bytes);
-        if (bytes.len != 16) return error.InvalidRetentionCertificate;
-        hash.update(bytes);
-    }
-
+    if (try readEpochWithIo(fs, io, scope, token)) |epoch| hash.update(&epoch);
     var stamp: [32]u8 = undefined;
     hash.final(&stamp);
     try token.check();
     return .{ .scope = scope, .stamp = stamp };
 }
 fn epochPath(fs: *Fs, a: A, scope: api.UploadScope) ![]u8 {
-    return std.fs.path.join(a, &.{ fs.inventory_root, ".retention-epochs-v1", &std.fmt.bytesToHex(&scope.domain, .lower), &std.fmt.bytesToHex(&scope.attempt, .lower) });
+    return (Record{ .epoch = scope }).path(fs, a);
 }
 fn readEpoch(fs: *Fs, scope: api.UploadScope, token: Token) !?[16]u8 {
-    try token.check();
-    const path = try epochPath(fs, fs.alloc, scope);
-    defer fs.alloc.free(path);
     var threaded = std.Io.Threaded.init(fs.alloc, .{});
     defer threaded.deinit();
-    const target = try fs.liveMember(threaded.io(), path);
-    const bytes = target.dir.readFileAlloc(threaded.io(), target.path, fs.alloc, .limited(17)) catch |err| switch (err) {
+    return readEpochWithIo(fs, threaded.io(), scope, token);
+}
+fn readEpochWithIo(fs: *Fs, io: std.Io, scope: api.UploadScope, token: Token) !?[16]u8 {
+    const bytes = (Record{ .epoch = scope }).read(fs, fs.alloc, io, token) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
     defer fs.alloc.free(bytes);
-    if (bytes.len != 16) return error.InvalidRetentionCertificate;
     return bytes[0..16].*;
 }
 /// Restoration tooling must call this before changing immutable payloads in
@@ -101,30 +176,22 @@ fn readEpoch(fs: *Fs, scope: api.UploadScope, token: Token) !?[16]u8 {
 pub fn invalidate(fs: *Fs, scope: api.UploadScope, token: Token) !void {
     try scope.validate();
     try token.check();
-    const path = try epochPath(fs, fs.alloc, scope);
-    defer fs.alloc.free(path);
     var threaded = std.Io.Threaded.init(fs.alloc, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    try fs.ensurePath(io, std.fs.path.dirname(path).?);
     var epoch: [16]u8 = undefined;
     io.random(&epoch);
-    try fs.writeMember(path, &epoch, token);
+    try fs.writeRetention(io, .{ .epoch = scope }, &epoch, token);
 }
 
 fn pathAlloc(fs: *Fs, a: A, id: []const u8) ![]u8 {
-    _ = try api.sha256ChecksumFromArtifactId(id);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(id, &digest, .{});
-    return std.fs.path.join(a, &.{ fs.inventory_root, ".retained-closures-v1", &std.fmt.bytesToHex(&digest, .lower) });
+    return (try Record.certificate(id)).path(fs, a);
 }
 fn load(fs: *Fs, a: A, id: []const u8, token: Token) !Certificate {
     try token.check();
-    const path = try pathAlloc(fs, a, id);
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
-    const target = try fs.liveMember(threaded.io(), path);
-    const bytes = try target.dir.readFileAlloc(threaded.io(), target.path, a, .limited(1024 * 1024));
+    const bytes = try (try Record.certificate(id)).read(fs, a, threaded.io(), token);
     if (bytes.len < 41 or !std.mem.eql(u8, bytes[0..9], "AFRETAIN1")) return error.InvalidRetentionCertificate;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes[41..], &digest, .{});
@@ -183,13 +250,11 @@ pub fn retained(fs: *Fs, id: []const u8, token: Token) !bool {
 }
 pub fn remember(fs: *Fs, id: []const u8, witnesses: []const api.RetentionWitness, token: Token) !void {
     if (witnesses.len == 0 or witnesses.len > 4096 or !try valid(fs, witnesses, token)) return;
-    const path = try pathAlloc(fs, fs.alloc, id);
-    defer fs.alloc.free(path);
+    const record = try Record.certificate(id);
     var threaded = std.Io.Threaded.init(fs.alloc, .{});
     defer threaded.deinit();
     var scope_fence = if (try api.uploadScopeFromArtifactId(id)) |scope| try fs.scopeWriteGuard(threaded.io(), scope, token) else null;
     defer if (scope_fence) |*guard| guard.deinit();
-    try fs.ensurePath(threaded.io(), std.fs.path.dirname(path).?);
     const bytes = try std.json.Stringify.valueAlloc(fs.alloc, Certificate{ .root = id, .witnesses = witnesses }, .{});
     defer fs.alloc.free(bytes);
     if (bytes.len > 1024 * 1024 - 41) return;
@@ -198,7 +263,7 @@ pub fn remember(fs: *Fs, id: []const u8, witnesses: []const api.RetentionWitness
     @memcpy(framed[0..9], "AFRETAIN1");
     std.crypto.hash.sha2.Sha256.hash(bytes, framed[9..41], .{});
     @memcpy(framed[41..], bytes);
-    try fs.writeMember(path, framed, token);
+    try fs.writeRetention(threaded.io(), record, framed, token);
 }
 pub fn inherit(self: *Self, fs: *Fs, id: []const u8, previous: ?[]const u8, fresh: api.UploadScope, token: Token) !void {
     try token.check();
@@ -267,6 +332,100 @@ pub fn seal(self: *Self, fs: *Fs, token: Token) !void {
         witnesses[pending.witnesses.len] = fresh;
         try remember(fs, pending.root, witnesses, token);
     }
+}
+
+test "managed runtime retention records follow the mounted key across enrollment rewrap and cold copy" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", temp);
+    const source = try std.fs.path.join(temp, &.{ parent, "source" });
+    const managed = try std.fs.path.join(temp, &.{ parent, "managed" });
+    const copied = try std.fs.path.join(temp, &.{ parent, "copied" });
+    const first = try std.fs.path.join(temp, &.{ parent, "first" });
+    const second = try std.fs.path.join(temp, &.{ parent, "second" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "first", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "second", .data =
+        \\{"active":"b","keys":[{"id":"b","key":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}]}
+    });
+    const owner: [64]u8 = @splat('a');
+    const audit = @import("root_audit.zig");
+    const copy = @import("root_copy.zig");
+    const layout = audit.Layout{ .documents = owner };
+    const scope: api.UploadScope = .{ .domain = @splat(7), .attempt = @splat(3) };
+    const max_bytes = 16 * 1024 * 1024;
+    var epoch: [16]u8 = undefined;
+    const id = source_id: {
+        var plain = try Fs.init(a, source);
+        defer plain.deinit();
+        var unsealed = plain.artifactStore();
+        var root = try unsealed.putScoped(scope, "source", .none);
+        defer root.deinit(a);
+        try invalidate(&plain, scope, .none);
+        epoch = (try readEpoch(&plain, scope, .none)).?;
+        const evidence = (try unsealed.retentionWitness(scope, .none)).?;
+        try unsealed.rememberClosure(root.artifact_id, &.{evidence}, .none);
+        try t.expect(try unsealed.retainedClosure(root.artifact_id, .none));
+        break :source_id try temp.dupe(u8, root.artifact_id);
+    };
+    const enrollment = try copy.run(a, io, source, .plaintext, .{ .documents = owner }, managed, first, max_bytes);
+    defer a.free(enrollment);
+    const Report = struct { verified_object_count: u64, data_key_id: []const u8 };
+    const before = try std.json.parseFromSliceLeaky(Report, temp, enrollment, .{ .ignore_unknown_fields = true });
+    try t.expectEqual(3, before.verified_object_count);
+
+    var held = try layout.open(a, io, managed, first, null);
+    defer held.deinit();
+    var mounted = held.artifactStore();
+    const namespace = held.objectNamespace();
+    try t.expectEqualDeep(epoch, (try readEpoch(&held, scope, .none)).?);
+    // The copied root must earn new witnesses for its own filesystem generation.
+    try t.expect(!try mounted.retainedClosure(id, .none));
+    const witness_now = (try mounted.retentionWitness(scope, .none)).?;
+    try mounted.rememberClosure(id, &.{witness_now}, .none);
+    try t.expect(try mounted.retainedClosure(id, .none));
+    const certificate_path = try pathAlloc(&held, temp, id);
+    const original = try std.Io.Dir.cwd().readFileAlloc(io, certificate_path, temp, .limited(max_bytes));
+    try t.expect(std.mem.indexOf(u8, original, "AFRETAIN1") == null);
+    try t.expect(std.mem.indexOf(u8, original, id) == null);
+    const epoch_path = try epochPath(&held, temp, scope);
+    const sealed_epoch = try std.Io.Dir.cwd().readFileAlloc(io, epoch_path, temp, .limited(max_bytes));
+    try t.expect(sealed_epoch.len > epoch.len);
+    try t.expect(std.mem.indexOf(u8, sealed_epoch, &epoch) == null);
+    try audit.rewrapDocuments(a, io, managed, owner, namespace, first, second);
+    var next = try layout.open(a, io, managed, second, namespace);
+    defer next.deinit();
+    try t.expectEqualStrings("a", held.keyDependency().?.key_id);
+    try t.expectEqualStrings("b", next.keyDependency().?.key_id);
+    try t.expect(try mounted.retainedClosure(id, .none));
+    try t.expect(try retained(&next, id, .none));
+
+    const report = try copy.run(a, io, managed, .{ .protected = .{ .namespace = namespace, .keyring = second } }, .{ .documents = owner }, copied, second, max_bytes);
+    defer a.free(report);
+    const after = try std.json.parseFromSliceLeaky(Report, temp, report, .{ .ignore_unknown_fields = true });
+    try t.expectEqual(before.verified_object_count, after.verified_object_count);
+    try t.expect(!std.mem.eql(u8, before.data_key_id, after.data_key_id));
+    var rebuilt = try layout.open(a, io, copied, second, null);
+    defer rebuilt.deinit();
+    try t.expectEqualDeep(epoch, (try readEpoch(&rebuilt, scope, .none)).?);
+    try t.expectEqualStrings(id, (try load(&rebuilt, temp, id, .none)).root);
+    try t.expect(!try retained(&rebuilt, id, .none));
+    const new_path = try pathAlloc(&rebuilt, temp, id);
+    const resealed = try std.Io.Dir.cwd().readFileAlloc(io, new_path, temp, .limited(max_bytes));
+    try t.expect(!std.mem.eql(u8, original, resealed));
+    // A complete file from another root must not count as recovered data.
+    try @import("fs_store.zig").writeFileAtomicallyWithCancellation(new_path, original, .none);
+    if (audit.run(a, io, copied, null, second, layout, max_bytes)) |unexpected| {
+        a.free(unexpected);
+        return error.TestExpectedError;
+    } else |err| try t.expectEqual(error.ArtifactIntegrityMismatch, err);
 }
 
 test "external lake retained closure certificates survive reopen inherit deltas and invalidate lost artifacts" {

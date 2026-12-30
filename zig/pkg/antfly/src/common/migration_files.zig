@@ -16,15 +16,22 @@
 const std = @import("std");
 const fs = @import("antfly_runtime_fs").fs_paths;
 
-pub fn writeAtomic(alloc: std.mem.Allocator, io: std.Io, path: []const u8, bytes: []const u8) !void {
-    const temp = try std.fmt.allocPrint(alloc, "{s}.migration-tmp", .{path});
-    defer alloc.free(temp);
-    var file = try fs.createFilePortable(io, temp, .{ .truncate = true });
-    defer file.close(io);
-    try file.writePositionalAll(io, bytes, 0);
-    try file.sync(io);
-    try std.Io.Dir.rename(std.Io.Dir.cwd(), temp, std.Io.Dir.cwd(), path, io);
-    try fs.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
+const snapshot_files = @import("../storage/snapshot_files.zig");
+
+/// These are stopped-server control records. Protected catalog mutations
+/// belong to the mounted native store and never use the JSON fallback.
+pub const Control = union(enum) {
+    released_catalog: []const u8,
+    vector_maintenance: []const u8,
+};
+
+pub fn writeAtomic(io: std.Io, path: []const u8, control: Control) !void {
+    const bytes = switch (control) {
+        .released_catalog, .vector_maintenance => |encoded| encoded,
+    };
+    var parent = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
+    defer parent.close(io);
+    try snapshot_files.replaceControl(io, parent, std.fs.path.basename(path), bytes, null);
 }
 
 /// Shared by standalone metadata and stopped-server tooling. Lock a stable
@@ -36,6 +43,7 @@ pub fn lockCatalog(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !std.
     return std.Io.Dir.cwd().createFile(io, lock_path, .{
         .read = true,
         .truncate = false,
+        .permissions = snapshot_files.permissions,
         .lock = .exclusive,
         .lock_nonblocking = true,
     }) catch |err| switch (err) {
@@ -56,6 +64,32 @@ pub fn requireJsonCatalogAuthority(alloc: std.mem.Allocator, io: std.Io, catalog
         else => return err,
     };
     return error.VectorMigrationAuthoritativeCatalogUnsupported;
+}
+
+test "source vector migration publishes private control records without reusing a stale stage" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const name = "catalog.json";
+    const target = try std.fs.path.join(a, &.{ path, name });
+    defer a.free(target);
+    try tmp.dir.writeFile(io, .{ .sub_path = name ++ ".migration-tmp", .data = "unrelated" });
+    try writeAtomic(io, target, .{ .released_catalog = "{\"epoch\":1}" });
+    const held = try tmp.dir.openFile(io, name, .{});
+    defer held.close(io);
+    try writeAtomic(io, target, .{ .released_catalog = "{\"epoch\":2}" });
+    var bytes: [64]u8 = undefined;
+    const first = try held.readPositionalAll(io, &bytes, 0);
+    try std.testing.expectEqualStrings("{\"epoch\":1}", bytes[0..first]);
+    try std.testing.expectEqualStrings("{\"epoch\":2}", try tmp.dir.readFile(io, name, &bytes));
+    try std.testing.expectEqualStrings("unrelated", try tmp.dir.readFile(io, name ++ ".migration-tmp", &bytes));
+    if (@import("builtin").os.tag != .windows) {
+        const stat = try tmp.dir.statFile(io, name, .{});
+        try std.testing.expect(stat.permissions.toMode() & 0o077 == 0);
+    }
 }
 
 test "offline migration rejects authoritative metadata before changing legacy catalog" {

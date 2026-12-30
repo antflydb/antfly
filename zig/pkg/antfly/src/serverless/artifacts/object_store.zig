@@ -241,7 +241,7 @@ pub const ObjectStore = struct {
             defer alloc.free(local_root);
             const inventory_root = try std.fs.path.join(alloc, &.{ directories.inventory, prefix });
             defer alloc.free(inventory_root);
-            break :value try @import("fs_store.zig").FsStore.initExistingWithInventory(alloc, local_root, inventory_root);
+            break :value try @import("fs_store.zig").FsStore.openDirectory(alloc, local_root, .{ .provider_inventory = inventory_root }, .existing);
         } else null;
         return .{
             .alloc = alloc,

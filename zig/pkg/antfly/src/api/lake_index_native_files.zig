@@ -1828,6 +1828,15 @@ test "external lake protected filesystem artifacts seal staged uploads and authe
     });
     var ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = key };
     const config = Fs.Protection{ .provider = ring.provider(), .owner = "tenant/42/lake" };
+    const policy: Fs.DirectoryPolicy = .{ .managed = .{ .io = io, .config = config } };
+    try std.testing.expectError(error.FileNotFound, Fs.openDirectory(a, root, policy, .existing));
+    // Interrupted and plaintext roots must use an explicit migration. Opening
+    // the store must never install an envelope over existing bytes.
+    try dir.dir.createDir(io, "empty", .default_dir);
+    const empty = try std.fs.path.join(a, &.{ parent, "empty" });
+    defer a.free(empty);
+    try std.testing.expectError(error.FileNotFound, Fs.openDirectory(a, empty, policy, .open_or_create));
+    try std.testing.expectError(error.InvalidArtifactStoreOptions, Fs.openDirectory(a, root, .{ .provider_inventory = empty }, .open_or_create));
     const payload = try a.alloc(u8, 300001);
     defer a.free(payload);
     @memset(payload, 57);
@@ -1835,7 +1844,7 @@ test "external lake protected filesystem artifacts seal staged uploads and authe
     @memcpy(payload[4098..][0..marker.len], marker);
     const scope = stores.UploadScope{ .domain = @splat(3), .attempt = @splat(4) };
     var meta = blk: {
-        var fs = try Fs.createProtected(a, root, config);
+        var fs = try Fs.openDirectory(a, root, policy, .open_or_create);
         defer fs.deinit();
         var store = fs.artifactStore();
         for ([_][]const u8{ "", "small", payload }) |bytes| {
@@ -1849,9 +1858,11 @@ test "external lake protected filesystem artifacts seal staged uploads and authe
     };
     defer meta.deinit(a);
     try std.testing.expectError(error.PathAlreadyExists, Fs.createProtected(a, root, config));
-    try std.testing.expectError(error.ArtifactKeyRequired, Fs.initExisting(a, root));
+    try std.testing.expectError(error.ArtifactKeyRequired, Fs.openDirectory(a, root, .plaintext, .existing));
+    try std.testing.expectError(error.ArtifactKeyRequired, Fs.openDirectory(a, root, .plaintext, .open_or_create));
+    try std.testing.expectError(error.ArtifactKeyRequired, Fs.openDirectory(a, root, .{ .provider_inventory = empty }, .existing));
     try std.testing.expectError(error.CorruptInput, Fs.openProtected(a, root, .{ .provider = ring.provider(), .owner = "tenant/43/lake" }));
-    var fs = try Fs.openProtected(a, root, config);
+    var fs = try Fs.openDirectory(a, root, policy, .existing);
     defer fs.deinit();
     try std.testing.expectEqualStrings("a", fs.keyDependency().?.key_id);
     var store = fs.artifactStore();
