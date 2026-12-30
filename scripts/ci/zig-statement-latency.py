@@ -324,6 +324,12 @@ def diagnose(data, width=200):
                 coverage=data.get("comparison_coverage", {}).get(result["arm"]),
             )
         if report:
+            # Keep the original runner verdict intact. A saved series may
+            # have lost evidence since it was measured.
+            mismatches = []
+            if data.get("release_series") and run.get("exit_code") == 0:
+                mismatches = runner["workload_mismatches"](data, run["arm"], report)
+                result["runner"]["replayed_workload_mismatches"] = mismatches
             result.update(
                 workload_verified=report.get("workload_verified"),
                 host_exclusions=report.get("host_exclusions"),
@@ -333,6 +339,7 @@ def diagnose(data, width=200):
                 release=assessment(report)
                 if report.get("size") == "release"
                 and report.get("workload_verified") is True
+                and not mismatches
                 else None,
                 writes=list(write_windows(report, width)),
                 read_windows=read_windows(report, width),
@@ -373,7 +380,10 @@ def trial(manifest, run, width):
         issues.append("failed_or_missing_run")
         return result
     try:
-        issues.extend(runner["workload_mismatches"](manifest, arm, metrics))
+        mismatches = runner["workload_mismatches"](manifest, arm, metrics)
+        issues.extend(mismatches)
+        if manifest.get("release_series") and mismatches:
+            return result
         if runner["offered_p99_observable"](metrics) is False:
             issues.append("missing_offered_rank")
         if paired_reads(metrics)["fixed_3_to_1_p99"] is None:
@@ -412,19 +422,23 @@ def trial(manifest, run, width):
         if any(tails[key]["n"] < 100 for key in expected):
             issues.append("insufficient_p99_samples")
 
-        # Compare reads completed during the same writer interval as the
-        # commits. Startup and drain replies still count toward latency.
+        # The series verifier already replayed each reader, writer interval
+        # and proof of advancement. Older diagnostics only report duration.
         writer, seconds = metrics["writer_window"], metrics["writer_seconds"]
-        receipts = metrics["receipts"]
-        end = receipts[-1]["start_ns"] + receipts[-1]["confirmed_ns"]
-        start = end - round(seconds * 1e9)
-        replies = sum(
-            start <= t + elapsed < end
-            for samples in metrics["read_samples_ns"].values()
-            for t, elapsed in zip(samples["start"], samples["client"], strict=True)
-        )
-        if not 0 <= start <= receipts[0]["start_ns"] or replies != writer["correct"]:
-            issues.append("writer_window")
+        if not manifest.get("release_series"):
+            receipts = metrics["receipts"]
+            end = receipts[-1]["start_ns"] + receipts[-1]["confirmed_ns"]
+            start = end - round(seconds * 1e9)
+            replies = sum(
+                start <= t + elapsed < end
+                for samples in metrics["read_samples_ns"].values()
+                for t, elapsed in zip(samples["start"], samples["client"], strict=True)
+            )
+            if (
+                not 0 <= start <= receipts[0]["start_ns"]
+                or replies != writer["correct"]
+            ):
+                issues.append("writer_window")
         rates = result["throughput"] = {}
         for key, count, rate in (
             ("confirmed_batches_s", metrics["batches"], metrics["confirmed_batches_s"]),

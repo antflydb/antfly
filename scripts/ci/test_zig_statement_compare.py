@@ -34,13 +34,17 @@ spec.loader.exec_module(compare)
 
 
 def release_report(arm, rounds=100, *, paced=False, read_clocks=False):
-    def samples(n):
+    def samples(route, n):
         clocks = dict(client=[20] * n, admission=[10] * n)
         if paced:
             clocks["dispatch_delay"] = [0] * n
         if read_clocks:
             clocks["start"] = [i % 100 * 100_000_000 for i in range(n)]
             clocks["delivery"] = list(clocks["client"])
+            clocks["reader"] = [
+                3 if route == "forced/scan" else i // 100 for i in range(n)
+            ]
+            clocks["advanced"] = [i % 100 != 0 for i in range(n)]
         return clocks
 
     counts = {"normal/materialized_temporal": 300, "forced/scan": 100}
@@ -92,7 +96,7 @@ def release_report(arm, rounds=100, *, paced=False, read_clocks=False):
         },
         writer_window=dict(materialized=300),
         replacement_overlap=dict(advanced=counts, delivered=counts),
-        read_samples_ns={key: samples(n) for key, n in counts.items()},
+        read_samples_ns={key: samples(key, n) for key, n in counts.items()},
         latency_by_route={key: dict(count=n) for key, n in counts.items()},
         native_phases=dict(complete=400, samples=400, milliseconds=clocks),
         admission=dict(counts={}),
@@ -105,6 +109,28 @@ def release_report(arm, rounds=100, *, paced=False, read_clocks=False):
         competing_zig_by_batch={},
         competing_antfly_by_batch={},
     )
+    if read_clocks:
+        # All clients finish inside the writer window. Each reader's first
+        # reply arrives before the first confirmation, even at 1,200 rounds.
+        overlap = {"normal/materialized_temporal": 297, "forced/scan": 99}
+        metrics.update(
+            writer_start_ns=0,
+            writer_seconds=10.0,
+            confirmed_batches_s=rounds / 10,
+            replacement_overlap=dict(delivered=overlap, advanced=overlap.copy()),
+        )
+        metrics["writer_window"].update(
+            before=0, completed=400, correct=400, drained=0, correct_reads_s=40.0
+        )
+        for stream in metrics["reader_streams"]:
+            stream.update(
+                completed=100,
+                correct=100,
+                drained=0,
+                started_after_window=0,
+                overruns=0,
+                slot_overruns=0,
+            )
     if paced:
         metrics["pacing_by_intent"] = {
             kind: dict(
@@ -411,6 +437,13 @@ class ComparisonTests(unittest.TestCase):
         )
 
     def test_release_series_never_pools_repeats_or_skips_a_contaminated_candidate(self):
+        missing = dict(
+            client="release_window",
+            admission="release_window",
+            reader="release_window",
+            advanced="replacement_overlap",
+        )
+
         def report(profile):
             result = release_report(profile, paced=True, read_clocks=True)
             normal = result["read_samples_ns"]["normal/materialized_temporal"]
@@ -438,7 +471,7 @@ class ComparisonTests(unittest.TestCase):
                 for route in result["read_samples_ns"].values():
                     del route["delivery"]
             result["p99_observations"] = compare.p99_observations(result)
-            if len(self.launches) == 3 and failure in ("client", "admission"):
+            if len(self.launches) == 3 and failure in missing:
                 del normal[failure]
             return result
 
@@ -451,8 +484,7 @@ class ComparisonTests(unittest.TestCase):
                 "timeout",
                 "start",
                 "delivery",
-                "client",
-                "admission",
+                *missing,
             ):
                 self.launches.clear()
                 result = self.invoke(
@@ -472,9 +504,10 @@ class ComparisonTests(unittest.TestCase):
                 self.assertEqual(result["three_clean_candidates"], failure == "clean")
                 self.assertEqual(len(result["runs"]), 6)
                 rejected = result["runs"][2]
-                if failure in ("client", "admission"):
+                if failure in missing:
                     self.assertEqual(
-                        rejected["workload_mismatches"], ["release_window"]
+                        rejected["workload_mismatches"],
+                        [missing[failure]],
                     )
                     self.assertFalse(rejected["issued_p99"])
                     self.assertNotIn("release", rejected)
@@ -543,6 +576,7 @@ class ComparisonTests(unittest.TestCase):
         # validating when the next slot starts. The 200 ms target still holds.
         forced = raw["forced/scan"]
         forced["client"][0] = 150_000_000
+        report["reader_streams"][3].update(overruns=1, slot_overruns=1)
         self.assertFalse(valid())
         forced["start"][1] += 50_000_000
         forced["dispatch_delay"][1] = 50_000_000
@@ -555,11 +589,128 @@ class ComparisonTests(unittest.TestCase):
             key: [values.pop(0)] for key, values in normal.items()
         }
         fallback["client"][0] = period + 100
+        report["reader_streams"][0].update(overruns=1, slot_overruns=1)
         report["pacing_by_intent"]["normal"]["on_time"] -= 1
         for delay, expected in ((0, False), (99, False), (100, True)):
             normal["start"][0] = period + delay
             normal["dispatch_delay"][0] = delay
             self.assertEqual(valid(), expected)
+
+    def test_release_cannot_redistribute_missed_slots_between_normal_readers(self):
+        report = release_report("fresh", paced=True, read_clocks=True)
+        normal = report["read_samples_ns"]["normal/materialized_temporal"]
+        streams = report["reader_streams"]
+
+        def valid():
+            return compare.release_window_ok(
+                report, report["reader_period_ns"], require_read_clocks=True
+            )
+
+        # Swapping two dispatches keeps every reader's total but assigns
+        # duplicate slots to two readers. Aggregate concurrency is unchanged.
+        normal["reader"][0], normal["reader"][101] = 1, 0
+        self.assertFalse(valid())
+        normal["reader"][0], normal["reader"][101] = 0, 1
+        self.assertTrue(valid())
+
+        # Only reader zero was validating at both the 100 and 200 ms ticks.
+        # It cannot furnish rank 99, even though the normal population can.
+        normal["client"][0] = 250_000_000
+        for values in normal.values():
+            del values[1:3]
+        report["pacing_by_intent"]["normal"].update(issued=298, on_time=297)
+        streams[0].update(
+            issued=98, missed=2, completed=98, correct=98, overruns=1, slot_overruns=1
+        )
+        self.assertTrue(valid())
+        self.assertFalse(compare.offered_p99_observable(report))
+        for stream in streams[:2]:
+            stream.update(issued=99, missed=1, completed=99, correct=99)
+        self.assertTrue(compare.offered_p99_observable(report))
+        self.assertFalse(valid())
+
+    def test_release_series_replays_writer_counts_and_each_route_overlap(self):
+        report = release_report("fresh", rounds=1200, paced=True, read_clocks=True)
+        manifest = dict(report, reader_period_ms=100, release_series=True)
+
+        def issues():
+            return compare.workload_mismatches(manifest, "main", report)
+
+        self.assertEqual(issues(), [])
+        window = report["writer_window"]
+        for field in window:
+            with (
+                self.subTest(field=field),
+                patch.dict(window, {field: window[field] + 1}),
+            ):
+                self.assertEqual(issues(), ["writer_window"])
+        for field in ("writer_start_ns", "writer_seconds", "confirmed_batches_s"):
+            with (
+                self.subTest(field=field),
+                patch.dict(report, {field: report[field] + 1}),
+            ):
+                self.assertEqual(issues(), ["writer_window"])
+        for route, samples in report["read_samples_ns"].items():
+            for counts in report["replacement_overlap"].values():
+                with self.subTest(route=route), patch.dict(counts):
+                    del counts[route]
+                    self.assertEqual(issues(), ["replacement_overlap"])
+            # Valid clock pairs alone do not prove advancement on either
+            # required route. Even a matching zero count cannot qualify it.
+            advanced = report["replacement_overlap"]["advanced"]
+            with (
+                patch.dict(advanced),
+                patch.dict(samples, advanced=[False] * len(samples["start"])),
+            ):
+                del advanced[route]
+                self.assertEqual(issues(), ["replacement_overlap"])
+            for bad in (
+                [],
+                None,
+                [1] * len(samples["start"]),
+                [True] + samples["advanced"][:-1],
+            ):
+                with patch.dict(samples, advanced=bad):
+                    self.assertEqual(issues(), ["replacement_overlap"])
+
+    def test_release_writer_and_delivery_use_their_own_boundaries(self):
+        report = release_report("fresh", rounds=1200, paced=True, read_clocks=True)
+        manifest = dict(report, reader_period_ms=100, release_series=True)
+        raw = report["read_samples_ns"]
+        normal = raw["normal/materialized_temporal"]
+        forced = raw["forced/scan"]
+        # Validation exactly at writer start counts. Delivery exactly at
+        # the first confirmation does not prove concurrent replacements.
+        report["receipts"][0]["start_ns"] = 20
+        forced["delivery"][0] = forced["client"][0] = 22
+        normal["delivery"][0] = normal["client"][0] = 19
+        # The last normal response and validation touch the final receipt.
+        # It drains without extending the clock or contributing overlap.
+        normal["delivery"][-1] = normal["client"][-1] = 100_000_000
+        report["reader_streams"][2].update(completed=99, correct=99, drained=1)
+        report["pacing_by_intent"]["normal"]["on_time"] -= 1
+        elapsed = 10_000_000_000 - 20
+        report.update(
+            writer_start_ns=20,
+            writer_seconds=elapsed / 1e9,
+            confirmed_batches_s=1200 * 1e9 / elapsed,
+        )
+        report["writer_window"].update(
+            before=1,
+            completed=398,
+            correct=398,
+            materialized=298,
+            drained=1,
+            correct_reads_s=398 * 1e9 / elapsed,
+        )
+        for counts in report["replacement_overlap"].values():
+            counts["normal/materialized_temporal"] -= 1
+        self.assertEqual(compare.workload_mismatches(manifest, "fresh", report), [])
+        normal["delivery"][-1] -= 1
+        self.assertEqual(
+            compare.workload_mismatches(manifest, "fresh", report),
+            ["replacement_overlap"],
+        )
 
     def test_release_read_clocks_preserve_dispatch_and_drain_boundaries(self):
         report = release_report("fresh", paced=True, read_clocks=True)
@@ -571,6 +722,7 @@ class ComparisonTests(unittest.TestCase):
 
         self.assertTrue(valid())
         for field, bad in (
+            ("reader", (-1, True, 0, 2, 4, 3.0)),
             ("start", (-1, True, 0, 99 * period + 1)),
             ("admission", (True, 0, 21)),
             ("delivery", (None, 9, 21)),
@@ -588,8 +740,11 @@ class ComparisonTests(unittest.TestCase):
 
         # Finishing exactly on the boundary needs no extra drain time.
         forced["client"][-1] = period
+        stream = report["reader_streams"][3]
+        stream.update(completed=99, correct=99, drained=1)
         self.assertTrue(valid())
         forced["client"][-1] += 1
+        stream.update(overruns=1, slot_overruns=1)
         self.assertFalse(valid())
         report.update(host_samples=12, seconds=10.000000001, reader_drain_seconds=1e-9)
         self.assertTrue(valid())
@@ -602,6 +757,7 @@ class ComparisonTests(unittest.TestCase):
         forced["start"][-1] = 100 * period - 1
         forced["dispatch_delay"][-1] = period - 1
         forced["client"][-1] = 21
+        stream.update(overruns=0)
         self.assertTrue(valid())
         forced["start"][-1] = 100 * period
         forced["dispatch_delay"][-1] = 0

@@ -81,12 +81,19 @@ def native_manifest(series=False):
         runs=[],
     )
     for i, arm in enumerate(order):
-        report = fixture("fresh", rounds=1200, paced=True)
+        report = fixture("fresh", rounds=1200, paced=True, read_clocks=series)
         elapsed = 10_000_000_000 - i * 1_000_000
         for samples in report["read_samples_ns"].values():
             n = len(samples["client"])
             samples["start"] = [j % 100 * 100_000_000 for j in range(n)]
             samples["delivery"] = list(samples["client"])
+            if series:
+                samples["advanced"] = [t >= 10**9 for t in samples["start"]]
+        if series:
+            overlap = {"normal/materialized_temporal": 270, "forced/scan": 90}
+            report["replacement_overlap"] = dict(
+                delivered=overlap, advanced=overlap.copy()
+            )
         # A one-second outlier falls above the whole-run p99. Add drift
         # only to 24-row writes and vary the main baseline on each repeat.
         for receipt in report["receipts"]:
@@ -176,7 +183,12 @@ class LatencyTests(unittest.TestCase):
         metrics["read_samples_ns"]["forced/scan"]["client"][-1] = 10**9
         metrics["pacing_by_intent"]["forced"]["on_time"] = 99
         metrics.update(host_samples=12, seconds=10.9, reader_drain_seconds=0.9)
-        metrics["writer_window"].update(correct=399, correct_reads_s=39.9)
+        metrics["writer_window"].update(
+            completed=399, correct=399, drained=1, correct_reads_s=39.9
+        )
+        metrics["reader_streams"][3].update(
+            completed=99, correct=99, drained=1, overruns=1, slot_overruns=1
+        )
         result = script["compare"](report)
         run = result["runs"][0]
         self.assertEqual(run["issues"], [])
@@ -188,6 +200,35 @@ class LatencyTests(unittest.TestCase):
         result = script["compare"](report)
         self.assertIn("writer_window", result["runs"][0]["issues"])
         self.assertIsNone(result["pairs"][0]["candidate_minus_main"])
+
+    def test_series_requires_reader_and_overlap_evidence_on_both_arms(self):
+        report = native_manifest(series=True)
+        for index, key, expected in (
+            (0, "reader", "release_window"),
+            (1, "advanced", "replacement_overlap"),
+        ):
+            raw = report["runs"][index]["metrics"]["read_samples_ns"]["forced/scan"]
+            with patch.dict(raw):
+                del raw[key]
+                result = script["compare"](report)
+                self.assertIn(expected, result["runs"][index]["issues"])
+                self.assertIsNone(result["pairs"][0]["candidate_minus_main"])
+                self.assertIsNotNone(result["pairs"][1]["candidate_minus_main"])
+                diagnostic = list(diagnose(report))[index]
+                self.assertTrue(diagnostic["runner"]["complete"])
+                self.assertIn(
+                    expected, diagnostic["runner"]["replayed_workload_mismatches"]
+                )
+                self.assertIsNone(diagnostic["release"])
+
+        # Older four-trial diagnostics retain their original clocks. They
+        # can still show paired deltas without inventing per-reader evidence.
+        legacy = native_manifest()
+        before = json.dumps(legacy)
+        result = script["compare"](legacy)
+        self.assertTrue(result["diagnostic_only"])
+        self.assertTrue(all(pair["candidate_minus_main"] for pair in result["pairs"]))
+        self.assertEqual(before, json.dumps(legacy))
 
     def test_comparisons_never_repair_failed_or_missing_repeats(self):
         report = native_manifest()

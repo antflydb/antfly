@@ -6904,7 +6904,9 @@ def test_hourly_comparison(stateful_api):
     # Preserve anonymous raw clocks after the timed work. A failed POST and
     # a missing server profile retain their positions beside client latency.
     read_samples_ns = defaultdict(
-        lambda: dict(start=[], client=[], admission=[], delivery=[])
+        lambda: dict(
+            reader=[], start=[], client=[], admission=[], delivery=[], advanced=[]
+        )
     )
     logged_queries = LoggedQueries()
     for i, future in enumerate(futures):
@@ -6936,13 +6938,21 @@ def test_hourly_comparison(stateful_api):
         for key, measurements in phases.items():
             by_route[kind + "/" + key].merge(measurements)
             native.merge(measurements)
-        for (started, finished, slot, key), observed, delivered, statement in zip(
-            completions, admissions, deliveries[i], statement_ids[i], strict=True
+        for event, observed, delivered, statement, changed in zip(
+            completions,
+            admissions,
+            deliveries[i],
+            statement_ids[i],
+            advanced_rows[i],
+            strict=True,
         ):
+            started, finished, slot, key = event
             bucket = kind + "/" + (key or "failed")
             samples = read_samples_ns[bucket]
-            # Retain dispatch chronology after timing ends. Grouping by route
-            # alone loses the position of a slow read within sustained writes.
+            # A normal reader may switch routes between slots. Preserve its
+            # fixture index and the result of checking every populated shard.
+            samples["reader"].append(i)
+            samples["advanced"].append(bool(changed) if active and key else None)
             samples["start"].append(started - clock[0])
             samples["client"].append(finished - started)
             if period:
@@ -7057,6 +7067,7 @@ def test_hourly_comparison(stateful_api):
         workload=workload,
         size=os.environ["ANTFLY_COMPARISON_SIZE"],
         confirmed_batches_s=batches.total() * 1e9 / max(1, clock[1] - writer_start),
+        writer_start_ns=writer_start - clock[0],
         writer_seconds=(clock[1] - writer_start) / 1e9,
         reader_drain_seconds=None if isolated else (end - clock[1]) / 1e9,
         writer_window=(

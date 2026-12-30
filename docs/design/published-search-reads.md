@@ -297,15 +297,21 @@ The manifest preserves the engineering observations in `metrics`.
 Each trial's `release` replays the same raw request clocks at the release
 limits. Require the 100 ms limit for the normal stream including fallback,
 200 ms for forced scans and 75 ms for fixed 3:1 admission. Check both issued
-requests and scheduled deadlines, including dispatch delay. The
+requests and scheduled deadlines, including dispatch delay. Replay each
+reader's own slots across all routes. A different idle reader cannot cover
+a missed slot. Use client validation completion for throughput and HTTP
+delivery for the overlap with confirmed writes. Require both materialized
+and exact reads to observe advancing data during that overlap. The
 `three_clean_candidates` result covers timing and workload validity.
 `performance_review` stays pending for the comparison against main,
 within-run drift and independent resource checks.
 
 ```sh
-python3 scripts/ci/zig-statement-latency.py \
+uv run --frozen --project zig/e2e/antfly python \
+  scripts/ci/zig-statement-latency.py \
   zig/.zig-cache/statement-paced/manifest.json --window 200
-python3 scripts/ci/zig-statement-latency.py --compare \
+uv run --frozen --project zig/e2e/antfly python \
+  scripts/ci/zig-statement-latency.py --compare \
   zig/.zig-cache/statement-paced/manifest.json --window 200
 ```
 

@@ -29,7 +29,6 @@ import tempfile
 import time
 from bisect import bisect_right
 from collections import Counter
-from heapq import heapreplace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -503,9 +502,14 @@ def offered_p99_observable(metrics):
     """
     if not metrics.get("reader_period_ns"):
         return None
-    streams = metrics.get("reader_streams", ())
-    return bool(streams) and all(
-        bool(s.get("scheduled"))
+    streams = metrics.get("reader_streams")
+    if not isinstance(streams, list) or not streams:
+        return False
+    return all(
+        isinstance(s, dict)
+        and type(s.get("scheduled")) is int
+        and s["scheduled"] > 0
+        and type(s.get("issued")) is int
         and (99 * s["scheduled"] + 99) // 100 <= s["issued"] <= s["scheduled"]
         for s in streams
     )
@@ -614,49 +618,142 @@ def release_progress_ok(report, shards, rounds, *, replay_dispatch=False):
     return completed == report.get("completed")
 
 
+def matches_fields(recorded, expected):
+    # JSON booleans must never stand in for counts or integer clock values.
+    return isinstance(recorded, dict) and all(
+        type(recorded.get(key)) is type(value) and recorded[key] == value
+        for key, value in expected.items()
+    )
+
+
 def release_read_clocks_ok(report, period, end):
     """Replay the native fixture's dispatch slots and final response clock."""
-    readers = Counter(stream["kind"] for stream in report["reader_streams"])
-    intervals = {kind: [] for kind in readers}
+    streams = report["reader_streams"]
+    intervals = [[] for _ in streams]
     last = end
     raw = report.get("read_samples_ns")
     if not period or not isinstance(raw, dict) or not raw:
         return False
     for route, samples in raw.items():
         kind, _, path = route.partition("/")
-        if kind not in readers or not path or not isinstance(samples, dict):
+        if not path or path == "failed" or not isinstance(samples, dict):
             return False
-        keys = ("start", "dispatch_delay", "admission", "delivery", "client")
+        keys = ("reader", "start", "dispatch_delay", "admission", "delivery", "client")
         clocks = [samples.get(key) for key in keys]
-        if any(not isinstance(t, list) or len(t) != len(clocks[0]) for t in clocks):
+        if not clocks[0] or any(
+            not isinstance(t, list) or len(t) != len(clocks[0]) for t in clocks
+        ):
             return False
         # Routes combine multiple readers. Their starts need not be ordered.
         for row in zip(*clocks, strict=True):
             if not all(type(t) is int for t in row):
                 return False
-            start, delay, admission, delivery, client = row
+            reader, start, delay, admission, delivery, client = row
+            if not 0 <= reader < len(streams) or streams[reader]["kind"] != kind:
+                return False
             if not 0 <= start < end or not 0 < admission <= delivery <= client:
                 return False
-            slot, offset = divmod(start, period)
-            if delay != offset:
+            if delay != start % period:
                 return False
-            # The reader must finish validation and wait for the next slot.
-            # Only the client finish, not the next slot, counts toward drain.
-            intervals[kind].append((start, max(start + client, (slot + 1) * period)))
+            intervals[reader].append((start, start + client))
             last = max(last, start + client)
-    # Route buckets have no reader IDs. Replay all routes for each intent
-    # together, assigning each dispatch to the earliest available reader.
-    for kind, spans in intervals.items():
-        available = [0] * readers[kind]
-        for start, ready in sorted(spans):
-            if start < available[0]:
+    # Merge each reader's routes. A slow validation or missed slot belongs
+    # to that reader even when another normal reader is already available.
+    for stream, spans in zip(streams, intervals, strict=True):
+        ready = completed = overruns = late_slots = 0
+        for start, finish in sorted(spans):
+            if start < ready:
                 return False
-            heapreplace(available, ready)
+            next_slot = (start // period + 1) * period
+            ready = max(finish, next_slot)
+            completed += finish < end
+            overruns += finish - start > period
+            late_slots += finish > next_slot
+        expected = dict(
+            issued=len(spans),
+            completed=completed,
+            correct=completed,
+            drained=len(spans) - completed,
+            started_after_window=0,
+            overruns=overruns,
+            slot_overruns=late_slots,
+        )
+        if not matches_fields(stream, expected):
+            return False
     # The final receipt closes dispatch. In-flight clients can still finish
     # at or after that instant and the last reply determines the drain.
     return last == round(report["seconds"] * 1e9) and last - end == round(
         report["reader_drain_seconds"] * 1e9
     )
+
+
+def release_writer_mismatches(report):
+    """Replay validated client completions and the separate HTTP delivery interval."""
+    receipts = report["receipts"]
+    first = receipts[0]["start_ns"] + receipts[0]["confirmed_ns"]
+    end = receipts[-1]["start_ns"] + receipts[-1]["confirmed_ns"]
+    start = report.get("writer_start_ns")
+    if type(start) is not int or not 0 <= start <= receipts[0]["start_ns"]:
+        return ["writer_window"]
+    elapsed = end - start
+    before = completed = materialized = drained = 0
+    delivered, advanced = Counter(), Counter()
+    for route, samples in report["read_samples_ns"].items():
+        changed = samples.get("advanced")
+        if not isinstance(changed, list) or len(changed) != len(samples["start"]):
+            return ["replacement_overlap"]
+        for t, client, delivery, moved in zip(
+            samples["start"],
+            samples["client"],
+            samples["delivery"],
+            changed,
+            strict=True,
+        ):
+            if type(moved) is not bool:
+                return ["replacement_overlap"]
+            if t + client < start:
+                before += 1
+            elif t + client >= end:
+                drained += 1
+            else:
+                completed += 1
+                materialized += route == "normal/materialized_temporal"
+            # A response can arrive during replacements and finish validation
+            # after the writer stops. Only delivery proves replacement overlap.
+            if first < t + delivery < end:
+                delivered[route] += 1
+                if moved:
+                    advanced[route] += 1
+
+    issues = []
+    expected = dict(
+        before=before,
+        completed=completed,
+        correct=completed,
+        materialized=materialized,
+        drained=drained,
+        correct_reads_s=completed * 1e9 / elapsed,
+    )
+    if not matches_fields(report.get("writer_window"), expected) or not matches_fields(
+        report,
+        dict(
+            writer_seconds=elapsed / 1e9,
+            confirmed_batches_s=len(receipts) * 1e9 / elapsed,
+        ),
+    ):
+        issues.append("writer_window")
+    overlap = report.get("replacement_overlap")
+    if (
+        not isinstance(overlap, dict)
+        or not {"normal/materialized_temporal", "forced/scan"} <= advanced.keys()
+        or any(
+            not matches_fields(overlap.get(key), counts)
+            or overlap[key].keys() != counts.keys()
+            for key, counts in (("delivered", delivered), ("advanced", advanced))
+        )
+    ):
+        issues.append("replacement_overlap")
+    return issues
 
 
 def release_window_ok(report, period, *, require_read_clocks=False):
@@ -694,10 +791,12 @@ def release_window_ok(report, period, *, require_read_clocks=False):
     slots = (end + period - 1) // period
     streams = report["reader_streams"]
     if any(
-        stream.get("scheduled") != slots
+        type(stream.get("scheduled")) is not int
+        or stream["scheduled"] != slots
         or type(stream.get("issued")) is not int
         or not 0 <= stream["issued"] <= slots
-        or stream.get("missed") != slots - stream["issued"]
+        or type(stream.get("missed")) is not int
+        or stream["missed"] != slots - stream["issued"]
         for stream in streams
     ):
         return False
@@ -706,10 +805,7 @@ def release_window_ok(report, period, *, require_read_clocks=False):
         return False
     for kind, values in expected.items():
         pace = report.get("pacing_by_intent", {}).get(kind, {})
-        if any(
-            type(pace.get(key)) is not type(value) or pace.get(key) != value
-            for key, value in values.items()
-        ):
+        if not matches_fields(pace, values):
             return False
     return report.get("admission_by_intent", {}).get(
         "fixed_3_to_1_p99_ms"
@@ -825,12 +921,18 @@ def workload_mismatches(manifest, arm, metrics):
         for key, value in expected.items()
         if type(metrics.get(key)) is not type(value) or metrics[key] != value
     ]
-    streams = metrics.get("reader_streams", ())
-    if len(streams) != 4 or any(
-        stream.get("reader") != i
-        or stream.get("kind") != ("forced" if i == 3 else "normal")
-        or (stream.get("scheduled") is not None) != bool(period)
-        for i, stream in enumerate(streams)
+    streams = metrics.get("reader_streams")
+    if (
+        not isinstance(streams, list)
+        or len(streams) != 4
+        or any(
+            not isinstance(stream, dict)
+            or type(stream.get("reader")) is not int
+            or stream["reader"] != i
+            or stream.get("kind") != ("forced" if i == 3 else "normal")
+            or (stream.get("scheduled") is not None) != bool(period)
+            for i, stream in enumerate(streams)
+        )
     ):
         mismatches.append("reader_streams")
     receipts = metrics.get("receipts", ())
@@ -853,6 +955,8 @@ def workload_mismatches(manifest, arm, metrics):
             metrics, period, require_read_clocks=require_read_clocks
         ):
             mismatches.append("release_window")
+        elif require_read_clocks:
+            mismatches.extend(release_writer_mismatches(metrics))
     if (
         profile == "fresh"
         and manifest["size"] == "release"
