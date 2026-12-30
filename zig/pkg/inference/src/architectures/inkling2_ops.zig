@@ -477,7 +477,7 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
     layer.format = switch (gate_up.format) {
         .nvfp4 => .nvfp4,
         .mxfp8 => .mxfp8,
-        else => return error.UnsupportedInkling2Checkpoint,
+        .q8_0 => .q8_0,
     };
     layer.gate_up = try Experts.load(cb, allocator, gate_up, text.n_routed_experts);
     errdefer layer.gate_up.deinit(cb);
