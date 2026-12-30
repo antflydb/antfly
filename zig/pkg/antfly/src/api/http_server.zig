@@ -29836,8 +29836,11 @@ pub const ApiHttpServer = struct {
         if (missing.items.len > 0) {
             // Only the root HTTP binding owns this interval. Later graph
             // lookups and multi-query siblings may share the resolver.
-            const started = if (resolver.query_started_ns != null and resolver.public_preparation.public_binding_ns == null) platform_time.monotonicNs() else null;
+            // Buffered leaves borrow an enclosing binding. Their individual
+            // start times never own the shared dispatch clock.
+            const started = if (resolver.buffered_reads == null and resolver.query_started_ns != null and resolver.public_preparation.public_binding_ns == null) platform_time.monotonicNs() else null;
             var observed = context;
+            observed.catalog_timing = null;
             if (started != null and query_contract.operation_trace.measureCatalogReads()) {
                 if (resolver.public_preparation.catalog == null) resolver.public_preparation.catalog = .{};
                 observed.catalog_timing = &resolver.public_preparation.catalog.?;
@@ -73719,9 +73722,10 @@ test "system catalog NDJSON reuses one query definition without administrative s
         fn snapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
             return error.UnexpectedAdministrativeSnapshot;
         }
-        fn catalog(ptr: *anyopaque, a: std.mem.Allocator, _: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+        fn catalog(ptr: *anyopaque, a: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.bindings += 1;
+            if (self.bindings <= 2) try std.testing.expectEqual(self.bindings == 2, context.catalog_timing != null);
             try std.testing.expect(input == .resolve_many);
             try std.testing.expect(input.resolve_many.include_query_definitions);
             const tables = [_]?system_catalog.ResolvedTable{.{ .table_id = 7, .name = "table:docs", .query_definition = .{ .schema_json = "{}", .read_schema_json = "", .indexes_json = "{}" } }};

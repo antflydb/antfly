@@ -2629,7 +2629,12 @@ def catalog_timings(preparation, resolve):
     clocks = preparation.get("catalog") if isinstance(preparation, dict) else None
     if resolve is None or not isinstance(clocks, dict):
         return {}
-    client = ("attempts", "observed", *(k + "_ns" for k in CATALOG_CLIENT_CLOCKS))
+    client = (
+        "attempts",
+        "observed",
+        "wait_samples",
+        *(k + "_ns" for k in CATALOG_CLIENT_CLOCKS),
+    )
     server = tuple(k + "_ns" for k in CATALOG_OWNER_CLOCKS)
     if any(
         type(clocks.get(k)) is not int or not 0 <= clocks[k] < 2**64
@@ -2657,10 +2662,20 @@ def catalog_timings(preparation, resolve):
     phases = (
         clocks["identity_ns"] + clocks["barrier_ns"] + projection + clocks["encode_ns"]
     )
-    if phases > owner or owner > rpc or wait > projection:
+    waits = clocks["wait_samples"]
+    if (
+        phases > owner
+        or owner > rpc
+        or wait > projection
+        or waits > observed
+        or (not waits and wait)
+    ):
         return {}
     row.update({"catalog_" + k: clocks[k] for k in server})
-    row["catalog_projection_outside_wait_ns"] = projection - wait
+    if waits == observed:
+        row["catalog_projection_outside_wait_ns"] = projection - wait
+    else:
+        del row["catalog_apply_wait_ns"]
     row["catalog_owner_other_ns"] = owner - phases
     if observed == attempts:
         row["catalog_rpc_outside_owner_ns"] = rpc - owner

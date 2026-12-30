@@ -266,15 +266,15 @@ pub const TemporalCoverage = struct {
     pending_cells: u64 = 0,
 };
 
-/// Coordinator-local durations before statement acquisition. The sums
-/// describe the selected routing attempt, including policy at ingress.
-/// A missing stage was not measured. No absolute clocks cross an RPC.
 /// Detailed RPC attribution is opt-in with full slow-operation recording.
 /// Ordinary bindings still report their aggregate catalog duration.
 pub fn measureCatalogReads() bool {
     return @import("builtin").is_test or threshold() == 0;
 }
 
+/// Coordinator-local durations before statement acquisition. The sums
+/// describe the selected routing attempt, including policy at ingress.
+/// A missing stage was not measured. No absolute clocks cross an RPC.
 pub const Preparation = struct {
     // One HTTP table request, frozen before native dispatch and its retry
     // loop. Catalog resolution is nested inside public binding. The physical

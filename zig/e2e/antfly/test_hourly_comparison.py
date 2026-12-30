@@ -3621,6 +3621,7 @@ class NativePhases:
         self.samples = 0
         self.complete = 0
         self.admission_counts = Counter()
+        self.catalog_counts = Counter()
         self.coverage = Counter()
         self.slowest_admission = None
         self.admission_paths = defaultdict(Counter)
@@ -3751,6 +3752,10 @@ class NativePhases:
                 self.admission_counts[field] += value
         if row.get("admission_alignment_repins"):
             self.admission_counts["reads_with_alignment"] += 1
+        if "catalog_attempts" in row:
+            self.catalog_counts["bindings"] += 1
+            for key in ("attempts", "observed", "wait_samples"):
+                self.catalog_counts[key] += row["catalog_" + key]
         # A partial CPU sum has no comparable denominator. Inline is a
         # subset of total and a worker can execute on the caller thread.
         if row.get("measured_calls") != row["worker_calls"]:
@@ -3872,6 +3877,7 @@ class NativePhases:
     def merge(self, other):
         self.keep_admission(other.slowest_admission)
         self.admission_counts.update(other.admission_counts)
+        self.catalog_counts.update(other.catalog_counts)
         self.coverage.update(other.coverage)
         self.slow_admission.update(other.slow_admission)
         for client, counts in other.client_misses.items():
@@ -3906,6 +3912,7 @@ class NativePhases:
             "slowest": self.slowest,
             "slowest_admission": self.slowest_admission,
             "admission_counts": dict(self.admission_counts),
+            "catalog_counts": dict(self.catalog_counts),
             "temporal_coverage": dict(self.coverage),
             "temporal_profiles": {
                 "samples": self.coverage["responses"],
@@ -3953,6 +3960,7 @@ def test_resolver_costs_are_nested_in_one_authenticated_lookup():
     clocks = dict(
         attempts=1,
         observed=1,
+        wait_samples=1,
         rpc_ns=90 * ms,
         access_ns=2 * ms,
         decode_ns=ms,
@@ -3985,6 +3993,9 @@ def test_resolver_costs_are_nested_in_one_authenticated_lookup():
     assert times["catalog_owner_other"]["p99_ms"] == 3
     assert times["catalog_projection_outside_wait"]["p99_ms"] == 1
     assert times["catalog_rpc_outside_owner"]["p99_ms"] == 5
+    assert report["catalog_counts"] == dict(
+        bindings=1, attempts=1, observed=1, wait_samples=1
+    )
     assert (
         report["client_misses"]["normal"]["catalog_barrier_at_least_half_client"] == 1
     )
@@ -3994,6 +4005,8 @@ def test_resolver_costs_are_nested_in_one_authenticated_lookup():
     for bad in (
         dict(owner_ns=91 * ms),
         dict(observed=3),
+        dict(wait_samples=2),
+        dict(wait_samples=0),
         dict(attempts=2**32),
         dict(attempts=0, observed=0),
         dict(encode_ns=True),
@@ -4003,6 +4016,12 @@ def test_resolver_costs_are_nested_in_one_authenticated_lookup():
     ):
         stats["preparation"]["catalog"] = dict(clocks, **bad)
         assert not any(k.startswith("catalog_") for k in execution_timings(result))
+    stats["preparation"]["catalog"] = dict(clocks, wait_samples=0, apply_wait_ns=0)
+    row = execution_timings(result)
+    assert row["catalog_projection_ns"] == 10 * ms
+    assert "catalog_apply_wait_ns" not in row
+    assert "catalog_projection_outside_wait_ns" not in row
+    clocks.update(wait_samples=0, apply_wait_ns=0)
     stats["preparation"]["catalog"] = dict(clocks, observed=0)
     row = execution_timings(result)
     assert row["catalog_rpc_ns"] == 90 * ms and "catalog_owner_ns" not in row

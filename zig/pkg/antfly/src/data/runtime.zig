@@ -69021,9 +69021,12 @@ fn consumerTests() type {
                     if (self.calls <= self.saturated) return error.ConcurrencyUnavailable;
                     if (self.calls <= self.unavailable) return .{ .status = 503 };
                     if (self.status != 200) return .{ .status = self.status };
-                    const headers = try a.alloc(Http.Header, 2);
+                    const timer = antfly.public_api.operation.CatalogTiming;
+                    const collect = request.header(timer.header) != null;
+                    const headers = try a.alloc(Http.Header, if (collect) 3 else 2);
+                    if (collect) headers[2] = .{ .name = try a.dupe(u8, timer.header), .value = try a.dupe(u8, if (self.calls == 1) "900,50,700,80,50,20,1" else "100,5,70,8,0,2,0") };
                     headers[0] = .{ .name = try a.dupe(u8, "x-antfly-catalog-metadata-group"), .value = try a.dupe(u8, "9") };
-                    headers[1] = .{ .name = try a.dupe(u8, "x-antfly-catalog-metadata-incarnation"), .value = try a.dupe(u8, "11111111111111111111111111111111") };
+                    headers[1] = .{ .name = try a.dupe(u8, "x-antfly-catalog-metadata-incarnation"), .value = try a.dupe(u8, if (collect and self.calls == 1) "22222222222222222222222222222222" else "11111111111111111111111111111111") };
                     return .{ .status = 200, .headers = headers, .body = try a.dupe(u8, "null") };
                 }
             };
@@ -69035,6 +69038,19 @@ fn consumerTests() type {
             defer alloc.free(body);
             try std.testing.expectEqualStrings("null", body);
             try std.testing.expectEqual(@as(usize, 4), fake.calls);
+
+            // A rejected owner contributes transport time, but no catalog
+            // projection. The accepted peer has no internal wait clock.
+            fake = .{ .unavailable = 0, .saturated = 0 };
+            var profile: antfly.public_api.operation.CatalogTiming = .{};
+            const resolved = try source.readSystemCatalog(alloc, .{ .catalog_timing = &profile }, .{ .resolve_many = .{ .targets = &.{.{ .table = "docs" }} } });
+            defer alloc.free(resolved);
+            try std.testing.expectEqual(2, fake.calls);
+            try std.testing.expectEqual(2, profile.attempts);
+            try std.testing.expectEqual(1, profile.observed);
+            try std.testing.expectEqual(0, profile.wait_samples);
+            try std.testing.expectEqual(100, profile.owner_ns);
+            try std.testing.expectEqual(70, profile.barrier_ns);
 
             // A generation conflict cannot restart binding against a new revision.
             fake = .{ .unavailable = 0, .saturated = 0, .status = 409 };

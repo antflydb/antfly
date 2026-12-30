@@ -6233,7 +6233,7 @@ test "system catalog direct read carries identity and deadline without a discove
     executor = .{ .observed = true };
     var profile: MetadataHttpClient.CatalogTiming = .{};
     const lookup = @import("../system_catalog/server_call.zig").Call{ .resolve_many = .{ .targets = &.{.{ .table = "docs" }} } };
-    for ([_]?[]const u8{ null, "bad", "10,1,2,4,3,1" }) |reply| {
+    for ([_]?[]const u8{ null, "bad", "10,1,2,4,3,1,1" }) |reply| {
         executor.timing_reply = reply;
         const observed = try client.readSystemCatalogObserved("http://metadata.invalid", lookup, 25, null, &profile);
         defer observed.deinit(alloc);
@@ -6245,6 +6245,7 @@ test "system catalog direct read carries identity and deadline without a discove
     try std.testing.expectEqual(4, profile.attempts);
     try std.testing.expectEqual(1, profile.observed);
     try std.testing.expectEqual(3, profile.apply_wait_ns);
+    try std.testing.expectEqual(1, profile.wait_samples);
 }
 
 test "store-root enrollment status is a body-bound admin read and preserves pending and conflicting identities" {

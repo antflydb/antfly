@@ -49785,6 +49785,7 @@ pub const ApplyStore = struct {
         const waiting = @import("antfly_local_sources").api_operation.CatalogTiming.begin(timing, "apply_wait_ns");
         self.apply_mutex.lockUncancelable(io);
         waiting.stop();
+        if (timing) |profile| profile.wait_samples = 1;
         defer self.apply_mutex.unlock(io);
         try self.ensureQueryCatalogIndexesLocked(group_id);
         // Capture the read snapshot before allowing snapshot install to
