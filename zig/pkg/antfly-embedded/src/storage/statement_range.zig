@@ -352,9 +352,11 @@ pub const PreparedVoteV1 = struct {
         if (vote.guarded) |guarded| {
             const rows = writes != 0 or deletes != 0 or vote.transforms.len != 0;
             const edges = guarded.graph_writes.len != 0 or guarded.graph_deletes.len != 0;
-            if (!edges and guarded.range_guards.len == 0 and !(rows and
-                (guarded.normalized_graph_rows or guarded.trigger_receipts.len != 0 or guarded.row_policy_principal_proof.len != 0)))
-                return false;
+            // A reindex guards the source rows and writes only the postings
+            // participant. Keep the authenticated source predicates in the vote.
+            const policy = guarded.row_policy_principal_proof.len != 0 and (rows or vote.predicates.len != 0);
+            if (!edges and guarded.range_guards.len == 0 and !policy and
+                !(rows and (guarded.normalized_graph_rows or guarded.trigger_receipts.len != 0))) return false;
             if (vote.document_version_scheme != .revision_v1 and (rows or vote.document_version_scheme != .legacy)) return false;
             if (vote.prepared_enrichments_json) |packet| return packet.len != 0 and rows;
             return vote.transforms.len == 0 and vote.commit_requires != .direct_enrichments;

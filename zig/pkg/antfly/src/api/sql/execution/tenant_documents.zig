@@ -527,7 +527,7 @@ pub const Control = struct {
     fn compareAndCommit(self: Control, a: A, server: *Server, context: Context, name: S) !bool {
         try context.ensureActive();
         const writer = server.table_writes orelse return error.ReadUnavailable;
-        const result = try writer.commitTransactionWithCancellation(a, &.{.{ .table_name = name, .writes = self.writes.items, .deletes = self.deletes, .predicates = self.guards.items }}, .write, context.cancellation) orelse return error.ReadUnavailable;
+        const result = try writer.commitTransactionWithCancellation(a, &.{.{ .source_producer = .ordinary, .table_name = name, .writes = self.writes.items, .deletes = self.deletes, .predicates = self.guards.items }}, .write, context.cancellation) orelse return error.ReadUnavailable;
         return switch (result) {
             .conflict => false,
             .committed => |c| if (c.propagation_pending or c.visibility_pending or c.visibility_repair_required) error.ReadUnavailable else true,
@@ -664,6 +664,7 @@ fn checkpoint(x: Access, stream: Stream, poll: Poll, stamp: *?S) !u64 {
     const writer = x.server.table_writes orelse return error.ReadUnavailable;
     try x.grant.recheck(try grants.capture(x.a, x.server, x.caller.*, x.context));
     const result = try writer.commitTransactionWithCancellation(x.a, &.{.{
+        .source_producer = .ordinary,
         .table_name = stream.name,
         .writes = &.{.{ .key = key, .value = try std.json.Stringify.valueAlloc(x.a, .{ .cursor = ack.through }, .{}) }},
         .predicates = &.{

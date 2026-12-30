@@ -544,6 +544,7 @@ const Work = struct {
                 record.status = .failed;
                 const writer = server.table_writes orelse return error.ReadUnavailable;
                 _ = try writer.commitTransactionWithCancellation(a, &.{.{
+                    .source_producer = .ordinary,
                     .table_name = name,
                     .deletes = if (record.queued) try clearMarker(a, self.id) else &.{},
                     .writes = &.{.{ .key = self.id, .value = try std.json.Stringify.valueAlloc(a, record, .{}) }},

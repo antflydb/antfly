@@ -231,9 +231,10 @@ pub const State = struct {
         try x.grant.recheck(try grants.capture(a, x.server, x.caller.*, x.context));
         try x.context.ensureActive();
         const writer = x.server.table_writes orelse return error.ReadUnavailable;
+        if (table.storage_mode == .document) target.source_producer = .ordinary;
         const receipt = try writer.commitTransactionWithCancellation(a, &.{
             target,
-            .{ .table_name = control, .predicates = tx.guards.items, .writes = tx.writes.items, .deletes = tx.deletes },
+            .{ .source_producer = target.source_producer, .table_name = control, .predicates = tx.guards.items, .writes = tx.writes.items, .deletes = tx.deletes },
         }, .write, x.context.cancellation) orelse return error.SqlMutationOutcomeUnknown;
         const commit = switch (receipt) {
             .conflict => return error.VersionConflict,
