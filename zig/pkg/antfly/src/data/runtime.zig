@@ -2098,6 +2098,7 @@ pub const RaftTableApplyStateMachine = struct {
     storage_closing: bool = false,
     statement_server: ?*DataServer = null,
     // Borrowed only for one synchronous leader append under data_raft_mutex.
+    statement_additions: []const DataServer.StatementAddition = &.{},
     statement_permit: ?struct { group: u64, completed: u64, bytes: []const u8, target: ?[32]u8 = null, successor: ?@import("merge_membership_admission.zig").Successor = null } = null,
 
     applied_mutex: std.atomic.Mutex = .unlocked,
@@ -2162,7 +2163,13 @@ pub const RaftTableApplyStateMachine = struct {
             break :blk p.bytes;
         } else null;
         phase = .authorize;
-        try admission.checkAuthorized(self.alloc, observation, context, permit, if (self.statement_permit) |p| p.successor else null);
+        const addition: ?*const admission.Addition = for (self.statement_additions) |*item| {
+            if (item.permit.group != context.group_id) continue;
+            const server = self.statement_server orelse break null;
+            if (!item.current(server)) break null;
+            break &item.permit;
+        } else null;
+        try admission.checkWithAddition(self.alloc, observation, context, permit, if (self.statement_permit) |p| p.successor else null, addition);
     }
 
     pub fn init(
@@ -27097,7 +27104,11 @@ pub const DataServer = struct {
     // A drain publishes its reallocation barrier before the learner can
     // catch up. Bind the exact active barrier on both sides of the grant.
     fn directoryTransition(catalog: anytype, group: u64, incarnation: [32]u8) !?ManagedPeer.Replacement {
-        var transition = try ManagedPeer.directoryReplacement(catalog.placement_intents, group);
+        return directoryTransitionAt(catalog, group, incarnation, .replay);
+    }
+
+    fn directoryTransitionAt(catalog: anytype, group: u64, incarnation: [32]u8, stage: ManagedPeer.ReplacementStage) !?ManagedPeer.Replacement {
+        var transition = try ManagedPeer.directoryReplacementAt(catalog.placement_intents, group, stage);
         if (catalog.reallocation_request) |request| {
             const change = if (transition) |*value| value else return error.InvalidPrimaryKeyPolicyBinding;
             const scope = request.metadata_incarnation orelse return error.InvalidPrimaryKeyPolicyBinding;
@@ -37734,7 +37745,115 @@ pub const DataServer = struct {
     /// can authenticate a snapshot. Check each donor/recipient pair using the
     /// same pinned catalog read as delivery. Actual transfers recheck the pins.
     fn requireDirectorySnapshotPins(self: *DataServer, a: std.mem.Allocator, node: u64, group: u64, conf: raft_engine.core.ConfState, plan: DataRaftProtocolProbePlan, deadline: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation) !void {
-        if (plan.peers.len == 0 and conf.learners.len == 0) return;
+        _ = try self.directorySnapshotPins(a, node, group, conf, plan, deadline, cancellation, null);
+    }
+
+    /// These identities come from a fresh, quorum-fenced placement and
+    /// authenticated directory credentials. Preserve the exact verifier IDs
+    /// and the live process behind the incoming route across decoder probes.
+    const DirectoryHandoff = struct {
+        change: ManagedPeer.Replacement,
+        donor: Retention.Enrollment,
+        recipient: Retention.Enrollment,
+        reporter: u64,
+
+        fn current(self: *const DirectoryHandoff, other: *const DirectoryHandoff) bool {
+            return self.reporter != 0 and self.change.generation != 0 and self.donor.pq_key_id != null and self.recipient.pq_key_id != null and
+                self.change.incoming == self.recipient.node_id and self.change.incoming_store == self.recipient.store_id and
+                std.meta.eql(self.*, other.*);
+        }
+    };
+
+    const StatementAddition = struct {
+        permit: @import("merge_membership_admission.zig").Addition,
+        handoff: DirectoryHandoff,
+        deadline: u64,
+
+        // Called synchronously from the local leader append, under the Raft
+        // owner lock. The remote checks are complete and no result is cached.
+        fn current(self: *const StatementAddition, server: *DataServer) bool {
+            if (self.handoff.recipient.node_id != self.permit.incoming or self.handoff.donor.node_id != self.permit.leader or
+                server.background_jobs_shutdown.load(.acquire) or server.dataRaftMonotonicNs() >= self.deadline) return false;
+            const raft = server.data_raft orelse return false;
+            const host = raft.host.http_host.host;
+            const status = host.raftStatus(self.permit.group) orelse return false;
+            const incarnation = host.runtime_host.group_incarnations.get(self.permit.group) orelse return false;
+            return self.permit.current(status, incarnation);
+        }
+    };
+
+    fn prepareStatementAddition(
+        self: *DataServer,
+        raft: *antfly.raft.ManagedHttpHostService,
+        intent: antfly.raft.PlacementIntent,
+        deadline: u64,
+    ) !StatementAddition {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        const group = intent.record.group_id;
+        const promotion = intent.serving_state == .cutover_ready;
+        const incoming = intent.record.local_node_id;
+        const stage: ManagedPeer.ReplacementStage = if (promotion) .promotion else .replay;
+        const host = raft.host.http_host.host;
+        const server = raft.host.http_host.server;
+        const local = host.cfg.local_node_id;
+        const snapshots = server.snapshot_store orelse return error.SnapshotTransferProtocolUpgradeRequired;
+        if (!server.cfg.raft_directory_transfer or !snapshots.supportsChunkedTransfer() or snapshots.maxChunkBytes(server.cfg.max_request_bytes) == 0)
+            return error.SnapshotTransferProtocolUpgradeRequired;
+        const machine = self.data_raft_apply orelse return error.ReadUnavailable;
+        const projection = machine.topology_apply_store orelse return error.ReadUnavailable;
+        const observed = try projection.observeMergeMembership(self.alloc, group);
+        if (!observed.installed() or observed.isSealed() or observed.statement_drain != null or
+            observed.source_scope != null or observed.receiver != null or
+            !protocol.isMountedStatementFloor(try projection.raftBatchProtocolVersionForRequest(group))) return error.MembershipChangeFenced;
+
+        // Installing the learner and subsequently promoting it both require
+        // the full, live incumbent + learner decoder set. Never substitute
+        // this prospective roster for the actual Raft configuration at append.
+        var learner = [_]u64{incoming};
+        var permit: @import("merge_membership_admission.zig").Addition = undefined;
+        var plan = capture: {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            const status = host.raftStatus(group) orelse return error.NotLeader;
+            if (status.soft.role != .leader or status.soft.leader_id != local or status.id != local) return error.NotLeader;
+            const conf = status.conf_state;
+            if (status.applied_index != observed.applied_index or conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners_next.len != 0 or
+                std.mem.indexOfScalar(u64, conf.voters, incoming) != null or
+                (if (promotion) !std.mem.eql(u64, conf.learners, &learner) else conf.learners.len != 0)) return error.MembershipChangeFenced;
+            permit = .{
+                .group = group,
+                .leader = local,
+                .incarnation = host.runtime_host.group_incarnations.get(group) orelse return error.UnknownGroup,
+                .term = status.hard.current_term,
+                .applied = observed.applied_index,
+                .target = observed.statement_target orelse return error.InvalidTimelineOwner,
+                .incoming = incoming,
+                .promotion = promotion,
+                .conf = try conf.clone(self.alloc),
+            };
+            errdefer permit.conf.deinit(self.alloc);
+            const expanded = raft_engine.core.ConfState{ .voters = conf.voters, .learners = &learner };
+            break :capture try self.dataRaftProtocolProbePlanLocked(self.alloc, raft, group, expanded, local);
+        };
+        defer plan.deinit(self.alloc);
+        errdefer permit.conf.deinit(self.alloc);
+        if (!plan.routes_complete or !protocol.supportsRaftPortableSnapshotFloor(plan.statement_carrier))
+            return error.SnapshotTransferProtocolUpgradeRequired;
+        const expanded = raft_engine.core.ConfState{ .voters = permit.conf.voters, .learners = &learner };
+        const before = (try self.directorySnapshotPins(self.alloc, local, group, expanded, plan, deadline, null, stage)) orelse return error.StoreRootEnrollmentChanged;
+        if (before.change.incoming_store != intent.store_id or before.change.generation != intent.relocation_generation or
+            before.change.outgoing != intent.relocation_source_node_id or before.change.outgoing_store != intent.relocation_source_store_id)
+            return error.TopologyChanged;
+        const checked = self.dataRaftBatchProtocolPreflight(self.alloc, plan, protocol.statement_version, deadline, null);
+        if (!checked.admitsStatementInstall(dataRaftConfStateFingerprint(expanded))) return error.UnsupportedRaftBatchProtocolVersion;
+        const after = (try self.directorySnapshotPins(self.alloc, local, group, expanded, plan, deadline, null, stage)) orelse return error.StoreRootEnrollmentChanged;
+        if (!before.current(&after)) return error.StoreRootEnrollmentChanged;
+        return .{ .permit = permit, .handoff = after, .deadline = deadline };
+    }
+
+    fn directorySnapshotPins(self: *DataServer, a: std.mem.Allocator, node: u64, group: u64, conf: raft_engine.core.ConfState, plan: DataRaftProtocolProbePlan, deadline: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation, stage: ?ManagedPeer.ReplacementStage) !?DirectoryHandoff {
+        if (plan.peers.len == 0 and conf.learners.len == 0) return null;
+        var handoff: ?DirectoryHandoff = null;
         const registration = self.store_registration orelse return error.StoreRegistrationRequired;
         const context: antfly.public_api.operation.RequestContext = .{
             .setting_admin = true,
@@ -37748,7 +37867,7 @@ pub const DataServer = struct {
         if (catalog.peer_view or catalog.planning_view or catalog.status.metadata_epoch == 0) return error.InvalidPrimaryKeyPolicyBinding;
         const donor = try snapshotVoterIdentity(catalog.stores, incarnation, node);
         if (registration.node_id != node or registration.store_id != donor.store_id) return error.StoreRootEnrollmentChanged;
-        const transition = try directoryTransition(&catalog, group, incarnation);
+        const transition = try directoryTransitionAt(&catalog, group, incarnation, stage orelse .replay);
         if (transition) |change| {
             if (!change.matches(conf.voters, conf.learners) or node == change.outgoing or node == change.incoming)
                 return error.InvalidPrimaryKeyPolicyBinding;
@@ -37791,8 +37910,25 @@ pub const DataServer = struct {
             try ManagedPeer.CheckpointCredentials.requireDistinctSigners(.{ donor, recipient }, &pins);
             if (donor_key) |key| if (!std.mem.eql(u8, &key, &pins[0].key_id)) return error.StoreRootEnrollmentChanged;
             donor_key = pins[0].key_id;
+            if (stage != null) {
+                const change = transition orelse return error.InvalidPrimaryKeyPolicyBinding;
+                if (peer != change.incoming) continue;
+                const address = for (plan.peers) |route| {
+                    if (route.node_id == peer) break route.raft_url;
+                } else return error.StoreRootEnrollmentChanged;
+                const reporter = for (catalog.stores) |store| {
+                    if (store.node_id != peer) continue;
+                    if (address.len == 0 or !std.mem.eql(u8, address, store.raft_url) or store.reporter_incarnation == 0)
+                        return error.StoreRootEnrollmentChanged;
+                    break store.reporter_incarnation;
+                } else return error.StoreRootEnrollmentChanged;
+                handoff = .{ .change = change, .donor = donor, .recipient = recipient, .reporter = reporter };
+                handoff.?.donor.pq_key_id = pins[0].key_id;
+                handoff.?.recipient.pq_key_id = pins[1].key_id;
+            }
         }
         if (!donor_pinned or (transition != null and !incoming_pinned)) return error.InvalidPrimaryKeyPolicyBinding;
+        return handoff;
     }
 
     /// Probe outside the Raft lock. The usual decoder barrier survives a
@@ -50762,11 +50898,43 @@ pub const DataServer = struct {
             // owner lock. The immutable plan is published below only after
             // re-entering the serialized runtime phase.
             try live.prepare();
+            // Only a stable plan may lend a single-use membership permit.
+            // Probe outside data_raft_mutex and lend it solely for the
+            // synchronous reconciliation call below. Failed probes keep the
+            // original fence while unrelated groups continue to converge.
+            var additions: std.ArrayListUnmanaged(StatementAddition) = .empty;
+            defer {
+                for (additions.items) |*item| item.permit.conf.deinit(self.alloc);
+                additions.deinit(self.alloc);
+            }
+            if (linked_storage and self.raft_directory_transfer != null and self.data_raft_apply != null) {
+                const deadline = self.dataRaftMonotonicNs() +| 2 * std.time.ns_per_s;
+                for (snapshot.placement_intents) |intent| {
+                    if ((intent.serving_state != .replaying and intent.serving_state != .cutover_ready) or
+                        intent.relocation_generation == 0 or intent.relocation_source_node_id == 0 or
+                        intent.record.local_node_id == registration.node_id or intent.relocation_source_node_id == registration.node_id) continue;
+                    if (self.background_jobs_shutdown.load(.acquire) or self.dataRaftMonotonicNs() >= deadline) break;
+                    var item = self.prepareStatementAddition(raft, intent, deadline) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        error.NotLeader, error.MembershipChangeFenced => continue,
+                        else => {
+                            std.log.debug("statement membership deferred group={} err={s}", .{ intent.record.group_id, @errorName(err) });
+                            continue;
+                        },
+                    };
+                    errdefer item.permit.conf.deinit(self.alloc);
+                    try additions.append(self.alloc, item);
+                }
+            }
             var result: antfly.raft.ReconcileResult = .{};
             {
                 lockAtomic(&self.data_raft_mutex);
                 defer self.data_raft_mutex.unlock();
                 try live.commit(&result);
+                if (self.data_raft_apply) |machine| machine.statement_additions = additions.items;
+                defer if (self.data_raft_apply) |machine| {
+                    machine.statement_additions = &.{};
+                };
                 try raft.host.reconcileMembershipInto(local_intents, &result);
                 if (result.membership_waiting_for_replica == 0)
                     raft.host.finishLiveConvergence(result);
@@ -83627,6 +83795,37 @@ fn consumerTests() type {
             try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null));
             fake.unavailable_status = true;
             try std.testing.expectError(error.LeaderUnavailable, server.probeArtifactReaders(a, plan, requirements.version, floor, deadline, null));
+        }
+
+        test "statement handoff requires the same approved physical root and PQ authority across decoder probes" {
+            const before: DataServer.DirectoryHandoff = .{
+                .change = .{ .incoming = 7, .incoming_store = 17, .outgoing = 6, .outgoing_store = 16, .generation = 4, .voters_digest = @splat(1), .barrier = @splat(9) },
+                .donor = .{ .metadata_incarnation = @splat(1), .node_id = 4, .store_id = 14, .root_incarnation = 10, .public_key = @splat(2), .pq_key_id = @as([32]u8, @splat(3)) },
+                .recipient = .{ .metadata_incarnation = @splat(1), .node_id = 7, .store_id = 17, .root_incarnation = 11, .public_key = @splat(5), .pq_key_id = @as([32]u8, @splat(6)) },
+                .reporter = 42,
+            };
+            try std.testing.expect(before.current(&before));
+            var after = before;
+            after.recipient.root_incarnation += 1;
+            try std.testing.expect(!before.current(&after));
+            after = before;
+            after.donor.pq_key_id = null;
+            try std.testing.expect(!before.current(&after));
+            after = before;
+            after.recipient.pq_key_id = @as([32]u8, @splat(8));
+            try std.testing.expect(!before.current(&after));
+            after = before;
+            after.reporter += 1;
+            try std.testing.expect(!before.current(&after));
+            after = before;
+            after.change.barrier[0] ^= 1;
+            try std.testing.expect(!before.current(&after));
+            after = before;
+            after.change.generation += 1;
+            try std.testing.expect(!before.current(&after));
+            after = before;
+            after.recipient.pq_key_id = null;
+            try std.testing.expect(!after.current(&after));
         }
 
         test "raft cleanup protocol preflight rejects mixed decoders and rechecks upgraded peers" {

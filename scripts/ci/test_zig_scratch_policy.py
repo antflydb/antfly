@@ -4757,7 +4757,11 @@ class HybridProofPolicy(unittest.TestCase):
 
     def test_directory_compaction_checks_enrolled_peers_before_granting_transfer(self):
         runtime = (ROOT / "antfly/src/data/runtime.zig").read_text()
-        readiness = function_flow(runtime, "requireDirectorySnapshotPins")
+        guard = function_flow(runtime, "requireDirectorySnapshotPins")
+        self.assertIn("tryself.directorySnapshotPins(", guard)
+        self.assertIn("deadline,cancellation,null)", guard)
+        readiness = function_flow(runtime, "directorySnapshotPins")
+        self.assertIn("stageorelse.replay", readiness)
         self.assertIn("ManagedPeer.directoryRoster(", readiness)
         peer = (
             ROOT / "antfly/src/raft/transport/managed_snapshot_peer.zig"
@@ -4786,6 +4790,40 @@ class HybridProofPolicy(unittest.TestCase):
         # after the read and retain the exact term and voter configuration.
         self.assertIn("group_incarnations.get(group_id)", admission[check:grant])
         self.assertIn("group.admitSnapshotTransfer(term,conf)", admission)
+
+    def test_statement_replacement_rechecks_directory_authority_around_decoders(self):
+        root = ROOT / "antfly/src"
+        runtime = (root / "data/runtime.zig").read_text()
+        check = function_flow(runtime, "prepareStatementAddition")
+        probe = check.index("self.dataRaftBatchProtocolPreflight(")
+        first = check.index("self.directorySnapshotPins(")
+        last = check.rindex("self.directorySnapshotPins(")
+        self.assertLess(
+            check.index("!protocol.supportsRaftPortableSnapshotFloor("), first
+        )
+        self.assertLess(first, probe)
+        self.assertLess(probe, last)
+        self.assertIn("protocol.statement_version", check[probe:last])
+        self.assertIn("!checked.admitsStatementInstall(", check[probe:last])
+        self.assertIn("!before.current(&after)", check[last:])
+        membership = function_flow(runtime, "admitMembership")
+        self.assertLess(
+            membership.index("!item.current(server)"),
+            membership.index("admission.checkWithAddition("),
+        )
+        policy = (root / "data/merge_membership_admission.zig").read_text()
+        self.assertIn("!allowed.admits(", function_flow(policy, "checkWithAddition"))
+        exact = function_flow(policy, "admits")
+        self.assertIn("context.origin!=.local", exact)
+        self.assertIn("!self.conf.eql(conf)", exact)
+        self.assertIn(
+            "std.mem.eql(u8,expected,context.proposed_entries[0].data)", exact
+        )
+        peer = (root / "raft/transport/managed_snapshot_peer.zig").read_text()
+        self.assertIn(
+            "directoryReplacementAt(intents,group,.replay)",
+            function_flow(peer, "directoryReplacement"),
+        )
 
     def test_selinux_approval_families_share_mandatory_ml_dsa(self):
         domain = ROOT / "antfly-embedded/src/system_catalog"

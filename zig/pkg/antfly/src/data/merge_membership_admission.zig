@@ -94,7 +94,58 @@ pub fn checkWithInstall(alloc: std.mem.Allocator, observed: Observation, context
 /// decision and validating the mounted parent or completed bootstrap.
 pub const Successor = enum { retained, destination };
 
+/// Only the local reconciliation turn owns this proof. The install itself
+/// covers the original roster and never admits a new decoder by implication.
+/// The two handoff stages are separate decisions over separate ConfStates.
+pub const Addition = struct {
+    group: u64,
+    leader: u64,
+    incarnation: u64,
+    term: u64,
+    applied: u64,
+    target: [32]u8,
+    conf: raft.ConfState,
+    incoming: u64,
+    promotion: bool,
+
+    pub fn current(self: *const Addition, status: raft.Status, incarnation: u64) bool {
+        return self.group != 0 and self.group == status.group_id and self.incarnation != 0 and self.incarnation == incarnation and
+            self.leader != 0 and self.leader == status.id and self.leader == status.soft.leader_id and status.soft.role == .leader and
+            self.term != 0 and self.term == status.hard.current_term and self.applied != 0 and self.applied == status.applied_index and
+            self.conf.eql(status.conf_state);
+    }
+
+    fn admits(self: *const Addition, observed: Observation, context: raft.ProposalAdmission.Context) bool {
+        const conf = context.conf_state;
+        if (self.group != context.group_id or context.origin != .local or context.request_id != null or
+            self.applied != context.applied_index or self.applied != observed.applied_index or
+            !std.meta.eql(observed.statement_target orelse return false, self.target) or
+            !self.conf.eql(conf) or conf.voters_outgoing.len != 0 or conf.learners_next.len != 0 or conf.auto_leave or
+            std.mem.indexOfScalar(u64, conf.voters, self.leader) == null or self.incoming == 0 or
+            std.mem.indexOfScalar(u64, conf.voters, self.incoming) != null or
+            context.proposed_entries.len != 1 or context.proposed_entries[0].entry_type != .conf_change_v2) return false;
+        if (self.promotion) {
+            if (conf.learners.len != 1 or conf.learners[0] != self.incoming) return false;
+        } else if (conf.learners.len != 0) return false;
+
+        // Match the reconciler's one canonical entry, including the transition
+        // mode and empty context. No forwarded, batched or combined addition.
+        var changes = [_]raft.ConfChangeSingle{.{
+            .node_id = self.incoming,
+            .change_type = if (self.promotion) .add_node else .add_learner_node,
+        }};
+        var storage: [64]u8 = undefined;
+        var temp = std.heap.FixedBufferAllocator.init(&storage);
+        const expected = (raft.ConfChangeV2{ .changes = &changes }).encode(temp.allocator()) catch return false;
+        return std.mem.eql(u8, expected, context.proposed_entries[0].data);
+    }
+};
+
 pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context: raft.ProposalAdmission.Context, permit: ?[]const u8, successor: ?Successor) !void {
+    try checkWithAddition(alloc, observed, context, permit, successor, null);
+}
+
+pub fn checkWithAddition(alloc: std.mem.Allocator, observed: Observation, context: raft.ProposalAdmission.Context, permit: ?[]const u8, successor: ?Successor, addition: ?*const Addition) !void {
     if (successor != null and (context.proposed_entries.len != 1 or
         !@import("statement_route.zig").changesRoute(context.proposed_entries[0].data) or
         installs(context.proposed_entries[0].data))) return error.MembershipChangeFenced;
@@ -136,16 +187,19 @@ pub fn checkAuthorized(alloc: std.mem.Allocator, observed: Observation, context:
     for (context.proposed_entries) |entry| {
         if (entry.entry_type != .normal) {
             if (fenced or installing or draining or uncertain or changing_seal or observed.isSealed()) return error.MembershipChangeFenced;
-            // The installation established decoder capability only for
-            // the original members. Preserve removal and leaving joint
-            // consensus, but never infer capability for an incoming node.
+            // Removal and leaving joint consensus do not introduce a reader.
+            // Addition requires fresh, exact authorization for the new owner.
             if (observed.installed()) switch (entry.entry_type) {
                 .normal => unreachable,
                 .conf_change => {
                     const change = raft.ConfChange.decode(entry.data) catch return error.MembershipChangeFenced;
                     if (change.change_type != .remove_node) return error.MembershipChangeFenced;
                 },
-                .conf_change_v2 => if (!raft.ConfChangeV2.removalsOnly(entry.data)) return error.MembershipChangeFenced,
+                .conf_change_v2 => if (!raft.ConfChangeV2.removalsOnly(entry.data)) {
+                    const allowed = addition orelse return error.MembershipChangeFenced;
+                    if (permit != null or successor != null or pending_configuration or lower != context.retained_entries.len or
+                        !allowed.admits(observed, context)) return error.MembershipChangeFenced;
+                },
             };
             pending_configuration = true;
         } else if (entry.data.len != 0 and changing_seal) {
@@ -274,6 +328,9 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
     test "statement successor protocol preflight requires a dedicated local permit and clean applied prefix" {
         try checkSuccessorPreflight();
     }
+    test "statement handoff binds learner and promotion to the exact local applied roster" {
+        try checkStatementHandoff();
+    }
     test "membership reducer rejects acquire plus configuration in either batch order" {
         try checkConfigurationOrder();
     }
@@ -343,6 +400,90 @@ fn checkSuccessorPreflight() !void {
         pending = context;
         pending.proposed_entries = &.{ entry, entry };
         try std.testing.expectError(error.MembershipChangeFenced, checkAuthorized(a, obs, pending, bytes, kind));
+    }
+}
+
+fn checkStatementHandoff() !void {
+    const a = std.testing.allocator;
+    var voters = [_]u64{ 1, 2, 3 };
+    var learner = [_]u64{4};
+    const route: [32]u8 = @splat(7);
+    const installed = Observation{
+        .applied_index = 9,
+        .statement_target = route,
+        .statement_head = .{ .position = .{ .index = 8, .term = 2 }, .seal = null },
+    };
+    const expect = std.testing.expect;
+    const deny = error.MembershipChangeFenced;
+    for ([_]bool{ false, true }) |promotion| {
+        const conf = raft.ConfState{ .voters = &voters, .learners = if (promotion) &learner else &.{} };
+        const permit = Addition{ .group = 12, .leader = 1, .term = 3, .incarnation = 6, .applied = 9, .target = route, .conf = conf, .incoming = 4, .promotion = promotion };
+        var status = raft.Status{
+            .id = 1,
+            .group_id = 12,
+            .soft = .{ .leader_id = 1, .role = .leader },
+            .hard = .{ .current_term = 3, .commit_index = 9 },
+            .applied_index = 9,
+            .conf_state = conf,
+        };
+        try expect(permit.current(status, 6));
+        try expect(!permit.current(status, 7));
+        status.hard.current_term += 1;
+        try expect(!permit.current(status, 6));
+        status.hard.current_term -= 1;
+        status.conf_state.voters = voters[0..2];
+        try expect(!permit.current(status, 6));
+
+        var changes = [_]raft.ConfChangeSingle{.{
+            .node_id = 4,
+            .change_type = if (promotion) .add_node else .add_learner_node,
+        }};
+        const data = try (raft.ConfChangeV2{ .changes = &changes }).encode(a);
+        defer a.free(data);
+        const proposed = raft.Entry{ .entry_type = .conf_change_v2, .data = data };
+        const context = raft.ProposalAdmission.Context{
+            .group_id = 12,
+            .origin = .local,
+            .conf_state = conf,
+            .applied_index = 9,
+            .pending_conf_index = 3,
+            .first_index = 10,
+            .retained_entries = &.{},
+            .proposed_entries = &.{proposed},
+        };
+        try std.testing.expectError(deny, check(a, installed, context));
+        try checkWithAddition(a, installed, context, null, null, &permit);
+        var bad = context;
+        bad.origin = .forwarded;
+        try std.testing.expectError(deny, checkWithAddition(a, installed, bad, null, null, &permit));
+        bad = context;
+        bad.conf_state.voters_outgoing = &voters;
+        try std.testing.expectError(deny, checkWithAddition(a, installed, bad, null, null, &permit));
+        bad = context;
+        bad.conf_state.learners = if (promotion) &.{} else &learner;
+        try std.testing.expectError(deny, checkWithAddition(a, installed, bad, null, null, &permit));
+        bad = context;
+        bad.pending_conf_index = 10;
+        try std.testing.expectError(deny, checkWithAddition(a, installed, bad, null, null, &permit));
+        bad = context;
+        bad.proposed_entries = &.{ proposed, proposed };
+        try std.testing.expectError(deny, checkWithAddition(a, installed, bad, null, null, &permit));
+        var stale = installed;
+        stale.statement_target = null;
+        try std.testing.expectError(deny, checkWithAddition(a, stale, context, null, null, &permit));
+        stale.statement_target = @as([32]u8, @splat(9));
+        try std.testing.expectError(deny, checkWithAddition(a, stale, context, null, null, &permit));
+        var wrong = permit;
+        wrong.incoming = 5;
+        try std.testing.expectError(deny, checkWithAddition(a, installed, context, null, null, &wrong));
+        wrong = permit;
+        wrong.promotion = !promotion;
+        try std.testing.expectError(deny, checkWithAddition(a, installed, context, null, null, &wrong));
+        const joint = try (raft.ConfChangeV2{ .changes = &changes, .transition = .joint_explicit }).encode(a);
+        defer a.free(joint);
+        bad = context;
+        bad.proposed_entries = &.{.{ .entry_type = .conf_change_v2, .data = joint }};
+        try std.testing.expectError(deny, checkWithAddition(a, installed, bad, null, null, &permit));
     }
 }
 
