@@ -567,126 +567,6 @@ pub const TextModel = struct {
         return roundBf16(cb, product);
     }
 
-    /// Convert the BF16 processed logits from the preceding refinement into
-    /// an expected embedding using the tied vocabulary table.
-    pub fn projectSignal(self: TextModel, cb: *const ops.ComputeBackend, processed: []const u16) !CT {
-        return self.projectSignalWithControl(cb, processed, null);
-    }
-
-    pub fn projectSignalWithControl(self: TextModel, cb: *const ops.ComputeBackend, processed: []const u16, control: ?*const Control) !CT {
-        if (control) |c| try c.check();
-        const vocab = self.cfg.vocab_size;
-        if (processed.len == 0 or processed.len % vocab != 0) return error.InvalidShape;
-        const rows = processed.len / vocab;
-        if (@import("build_options").enable_cuda and cb.kind() == .cuda and cudaFullConditioning()) {
-            // The host sampler already owns contiguous BF16 words. Upload them
-            // once and widen on the device before the full-canvas softmax.
-            const shape = [2]i64{ @intCast(rows), @intCast(vocab) };
-            const tensor = @import("../backends/tensor.zig").Tensor{
-                .data = @constCast(std.mem.sliceAsBytes(processed)),
-                .shape = &shape,
-                .dtype = .bf16,
-                .name = "conditioning",
-                .allocator = self.allocator,
-                .owns_data = false,
-                .owns_shape = false,
-            };
-            const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-            const scores = try compute.upload16BitAsF32(&tensor);
-            defer cb.free(scores);
-            if (control) |c| try c.check();
-            return self.projectSignalScores(cb, scores, rows);
-        }
-        // Each position has an independent softmax across the full vocabulary.
-        // Sixteen positions bound the dense host staging buffer to 16 MiB at 262144 tokens.
-        const tile_rows = 16;
-        var done: usize = @min(rows, tile_rows);
-        var result = try self.projectSignalRows(cb, processed[0 .. done * vocab]);
-        errdefer cb.free(result);
-        while (done < rows) {
-            if (control) |c| try c.check();
-            const count = @min(rows - done, tile_rows);
-            const part = try self.projectSignalRows(cb, processed[done * vocab ..][0 .. count * vocab]);
-            defer cb.free(part);
-            const joined = try cb.primConcatPrim(result, part, 0, &.{ @intCast(done), self.cfg.hidden_size }, &.{ @intCast(count), self.cfg.hidden_size });
-            cb.free(result);
-            result = joined;
-            done += count;
-        }
-        return result;
-    }
-
-    fn uploadSignalRows(self: TextModel, cb: *const ops.ComputeBackend, processed: []const u16) !CT {
-        const vocab = self.cfg.vocab_size;
-        const dense = try self.allocator.alloc(f32, processed.len);
-        defer self.allocator.free(dense);
-        for (processed, dense) |bits, *v| v.* = @bitCast(@as(u32, bits) << 16);
-        return cb.fromFloat32Shape(dense, &.{ @intCast(processed.len / vocab), @intCast(vocab) });
-    }
-
-    fn projectSignalRows(self: TextModel, cb: *const ops.ComputeBackend, processed: []const u16) !CT {
-        const scores = try self.uploadSignalRows(cb, processed);
-        defer cb.free(scores);
-        return self.projectSignalScores(cb, scores, processed.len / self.cfg.vocab_size);
-    }
-
-    pub fn projectDeviceSignal(self: TextModel, cb: *const ops.ComputeBackend, signal: CT, rows: usize, control: ?*const Control) !CT {
-        if (rows == 0 or cb.vtable.sliceRows2D == null or cb.vtable.copyRows2D == null) return error.UnsupportedBackendOp;
-        if (cb.kind() == .cuda and cudaFullConditioning()) {
-            if (control) |c| try c.check();
-            return self.projectSignalScores(cb, signal, rows);
-        }
-        const width = self.cfg.hidden_size;
-        const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(width) })) orelse return error.UnsupportedBackendOp;
-        errdefer cb.free(output);
-        var start: usize = 0;
-        while (start < rows) : (start += 16) {
-            if (control) |c| try c.check();
-            const n = @min(16, rows - start);
-            const scores = try cb.sliceRows2D(self.allocator, signal, start, n, self.cfg.vocab_size);
-            defer cb.free(scores);
-            const part = try self.projectSignalScores(cb, scores, n);
-            defer cb.free(part);
-            if (!try cb.copyRows2D(self.allocator, output, start, part, 0, n, width)) return error.UnsupportedBackendOp;
-        }
-        return output;
-    }
-
-    fn projectSignalScores(self: TextModel, cb: *const ops.ComputeBackend, scores: CT, rows: usize) !CT {
-        const width = self.cfg.hidden_size;
-        const vocab = self.cfg.vocab_size;
-        const probs = if (@import("build_options").enable_cuda and cb.kind() == .cuda and cudaFullConditioning() and vocab % 4096 == 0)
-            try @import("../ops/cuda/cuda_compute.zig").wideRowSoftmaxF32(cb, scores, vocab)
-        else
-            try cb.primSoftmax(scores, vocab);
-        defer cb.free(probs);
-        const product = product: {
-            // Transformers multiplies the complete BF16 canvas by the tied
-            // [vocabulary, hidden] table in its original physical layout.
-            if (cb.kind() == .cuda and cudaFullConditioning()) {
-                break :product (try cb.tryBf16SourceOperation(&.{ .linear = .{
-                    .input = probs,
-                    .weight = self.embedding,
-                    .rows = rows,
-                    .width = vocab,
-                    .columns = width,
-                    .reference_weight_layout = .column_major,
-                    .cache_workspace = arithmetic.cacheCudaLinearWorkspace(),
-                } })) orelse return error.SourceArithmeticUnavailable;
-            }
-            const rounded = try roundBf16(cb, probs);
-            defer cb.free(rounded);
-            const value = try cb.primDotGeneral(rounded, self.embedding, &.{ @intCast(rows), vocab }, &.{ vocab, width }, &.{1}, &.{0}, &.{}, &.{});
-            defer cb.free(value);
-            break :product try roundBf16(cb, value);
-        };
-        defer cb.free(product);
-        const factor = @import("antfly_tile").fexpr.roundBf16Value(@sqrt(@as(f32, @floatFromInt(width))));
-        const weighted = try scaled(cb, product, factor);
-        defer cb.free(weighted);
-        return roundBf16(cb, weighted);
-    }
-
     /// A text prompt longer than this runs through the layers in chunks of
     /// this many rows, each extending the encoder cache, so the routed
     /// experts' activations stay bounded while each chunk still amortizes
@@ -709,44 +589,20 @@ fn compareSoftInput(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
     var first = try reader.readTensor("first_logits");
     defer first.deinit();
     const vocab = model.cfg.vocab_size;
-    const signal = try allocator.alloc(u16, 4 * vocab);
+    const signal = try allocator.alloc(f32, 4 * vocab);
     defer allocator.free(signal);
     for ([_]usize{ 0, 1, 127, 255 }, 0..) |position, row| {
-        for (first.asFloat32()[position * vocab ..][0..vocab], signal[row * vocab ..][0..vocab]) |v, *bits| {
-            const rounded = @import("antfly_tile").fexpr.roundBf16Value(v / 0.8);
-            bits.* = @truncate(@as(u32, @bitCast(rounded)) >> 16);
+        for (first.asFloat32()[position * vocab ..][0..vocab], signal[row * vocab ..][0..vocab]) |v, *widened| {
+            widened.* = @import("antfly_tile").fexpr.roundBf16Value(v / 0.8);
         }
     }
-    const value = try model.projectSignal(cb, signal);
+    const scores = try cb.fromFloat32Shape(signal, &.{ 4, @intCast(vocab) });
+    defer cb.free(scores);
+    const value = try @import("diffusion_gemma_ops.zig").projectSoftSignal(cb, &model, scores, 4);
     defer cb.free(value);
     var expected = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, target);
     defer expected.deinit();
     try compareAttentionOutput(cb, value, &expected, "signal", 0.02);
-
-    // Cross a tile boundary with a short final tile and compare every value to
-    // one untiled contraction, including positions on either side of the join.
-    const tiled_input = try allocator.alloc(u16, 19 * vocab);
-    defer allocator.free(tiled_input);
-    for (0..19) |i| @memcpy(tiled_input[i * vocab ..][0..vocab], signal[(i % 4) * vocab ..][0..vocab]);
-    const direct = try model.projectSignalRows(cb, tiled_input);
-    defer cb.free(direct);
-    const direct_values = try cb.toFloat32(direct, allocator);
-    defer allocator.free(direct_values);
-    const CancelAfterTile = struct {
-        checks: usize = 0,
-        fn cancelled(ptr: ?*anyopaque) bool {
-            const self: *@This() = @ptrCast(@alignCast(ptr.?));
-            self.checks += 1;
-            return self.checks == 2;
-        }
-    };
-    var probe = CancelAfterTile{};
-    const control = Control{ .cancellation = .{ .ptr = &probe, .is_cancelled_fn = CancelAfterTile.cancelled } };
-    try std.testing.expectError(error.Cancelled, model.projectSignalWithControl(cb, tiled_input, &control));
-    try std.testing.expectEqual(@as(usize, 2), probe.checks);
-    const tiled = try model.projectSignal(cb, tiled_input);
-    defer cb.free(tiled);
-    try compareAttentionValues(cb, tiled, direct_values, "tiled_soft_embeddings", 0.001);
 }
 
 test "DiffusionGemma projects previous processed logits into next canvas soft embeddings" {

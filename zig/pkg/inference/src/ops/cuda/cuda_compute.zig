@@ -22904,7 +22904,7 @@ pub fn sourceLinearSharedInput(
     return results;
 }
 
-fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation, "linear")) !CT {
+fn sourceLinear(self: *CudaCompute, request: ops.Bf16SourceLinear) !CT {
     const geometry = try SourceLinearGeometry.resolve(request.rows, request.source_rows, request.width, request.columns);
     const rows = geometry.rows;
     const whole = [_]usize{rows.physical};
@@ -23213,6 +23213,15 @@ fn sourceBatchedMatmul(self: *CudaCompute, lhs_ct: CT, rhs_ct: CT, transpose_rhs
         try module.launchBf16ToF32(&self.ctx, output_buffer, y, @intCast(count));
     }
     return output;
+}
+
+/// `ComputeBackend.tryBf16SourceLinear`: `Bf16SourceOperation.linear` as a
+/// plan-recordable entry. It always allocates its result.
+fn bf16SourceLinearOp(ctx: *anyopaque, request: *const ops.Bf16SourceLinear) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.output != null) return error.InvalidAssignedOutputAuthority;
+    if (sourceScalarStorageOp(ctx, .linear) != .bf16) return null;
+    return try sourceLinear(self, request.*);
 }
 
 fn bf16SourceOperationOp(ctx: *anyopaque, request: *const ops.Bf16SourceOperation) anyerror!?CT {
@@ -24275,13 +24284,15 @@ pub fn prepareBf16SourceOperations(cb: *const ops.ComputeBackend) !void {
     if (sourceScalarStorageOp(cb.ptr, .linear) != .bf16) return error.SourceArithmeticUnavailable;
 }
 
-/// Four adjacent vocabulary elements per lane in a 1024-thread row reduction.
-pub fn wideRowSoftmaxF32(cb: *const ops.ComputeBackend, scores: CT, width: usize) !CT {
-    if (!owns(cb) or width == 0) return error.UnsupportedShape;
-    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    const tensor = tensorFromCt(scores);
+/// `ComputeBackend.wideRowSoftmax`: four adjacent elements per lane in a
+/// 1024-thread row reduction, for rows a multiple of 4,096 wide.
+fn wideRowSoftmaxOp(ctx: *anyopaque, request: *const ops.WideRowSoftmaxRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const width = request.width;
+    if (width % 4096 != 0 or self.kernels.row_softmax_f32_vec4_block1024 == null) return null;
+    const tensor = tensorFromCt(request.input);
     try ensureF32(tensor);
-    if (tensor.elem_count % width != 0) return error.InvalidShape;
+    if (tensor.elem_count == 0 or tensor.elem_count % width != 0) return error.InvalidShape;
     var output = try OwnedF32Output.alloc(self, tensor.shape, tensor.elem_count);
     defer output.deinit();
     try self.kernels.launchWideRowSoftmaxF32(&self.ctx, output.buffer, tensor.buffer, tensor.elem_count / width, width);
@@ -40127,6 +40138,8 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .roundOwnedBf16F32 = &roundOwnedBf16F32Op,
     .sourceScalarStorage = &sourceScalarStorageOp,
     .bf16SourceOperation = &bf16SourceOperationOp,
+    .bf16SourceLinear = &bf16SourceLinearOp,
+    .wideRowSoftmax = &wideRowSoftmaxOp,
     .provisionKvDeviceWriteHook = &provisionKvDeviceWriteHook,
     .getWeight = &getWeight,
     .acquireWeight = &acquireWeight,
