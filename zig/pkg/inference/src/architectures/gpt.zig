@@ -725,6 +725,9 @@ pub fn plainKvServes(config: *const Config) bool {
         return false;
     return switch (config.family) {
         .llama, .mistral, .phi, .qwen2, .qwen3 => config.sliding_window == 0,
+        // Qwen3-VL's text decoder is Qwen3's: its M-RoPE rotates a step's
+        // rows before they reach the plain cache (`plainKvAttend`).
+        .qwen3_vl => config.sliding_window == 0 and config.hasQwen3VlArchitectureContract(),
         // Sliding layers pass their window to the cache ops; layers that
         // share another layer's KV read its view.
         .gemma => config.usesGemma4Channels(),
@@ -12676,12 +12679,16 @@ fn applyAttentionWithSinkWithCleanup(
             const token_count = std.math.mul(usize, batch, attention.query_sequence_len) catch
                 return error.InvalidQwen3VlMropeShape;
             if (dc.mrope_positions == null) {
-                if (!dc.qwen3vl_text_only) return error.Qwen3VlMropePositionsRequired;
+                // A planned step's rows (`plain_kv`) are text: their three
+                // position axes agree, which is ordinary RoPE at the shifted
+                // position (`position_delta`).
+                if (!dc.qwen3vl_text_only and dc.plain_kv == null) return error.Qwen3VlMropePositionsRequired;
                 const offset = positionOffset(seq_len, attention.query_sequence_len, decode_context);
                 const Q_rope = if (rotatesHeadPrefix(config, head_dim, rope_dim)) try applyUniformBatchRopeForLayer(cb, config, Q, batch, attention.query_sequence_len, num_heads, head_dim, rope_dim, rope_theta, config.rope_freq_scale, offset, false) else try cb.rope(Q, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, offset, false);
                 defer freeTensorWithCleanup(cb, Q_rope, cleanup);
                 const K_rope = if (rotatesHeadPrefix(config, head_dim, rope_dim)) try applyUniformBatchRopeForLayer(cb, config, K, batch, attention.query_sequence_len, num_kv_heads, head_dim, rope_dim, rope_theta, config.rope_freq_scale, offset, false) else try cb.rope(K, attention.query_sequence_len, head_dim, rope_dim, rope_theta, config.rope_freq_scale, offset, false);
                 defer freeTensorWithCleanup(cb, K_rope, cleanup);
+                if (dc.plain_kv) |plain| return plainKvAttend(plain, cb, config, dc, attention, sink_metadata, Q_rope, K_rope, V, batch, num_heads, num_kv_heads, head_dim, kv_layer_index, skip_kv_write);
                 return runPreparedAttentionWithSinkMetadata(
                     cb,
                     Q_rope,
@@ -12727,6 +12734,7 @@ fn applyAttentionWithSinkWithCleanup(
             debug_timing_stats.attention_rope_nanos += @intCast(monotonicNowNs() - rope_started_at);
             try maybeDebugLayerTensorLastRow(cb, std.heap.page_allocator, layer, "q_mrope", Q_rope, num_heads * head_dim);
             try maybeDebugLayerTensorLastRow(cb, std.heap.page_allocator, layer, "k_mrope", K_rope, num_kv_heads * head_dim);
+            if (dc.plain_kv) |plain| return plainKvAttend(plain, cb, config, dc, attention, sink_metadata, Q_rope, K_rope, V, batch, num_heads, num_kv_heads, head_dim, kv_layer_index, skip_kv_write);
             if (dc.packed_query_lengths) |lengths| {
                 if (batch != 1 or try packedQueryRowCount(lengths) != token_count) return error.InvalidPackedQueryShape;
                 return runPackedQwenAttention(cb, Q_rope, K_rope, V, attention, sink_metadata, lengths, num_heads, num_kv_heads, head_dim, dc, if (layer + 1 == config.num_hidden_layers) dc.packed_terminal_rows else null);
@@ -12803,11 +12811,7 @@ fn applyAttentionWithSinkWithCleanup(
         try maybeDebugLayerTensor(cb, std.heap.page_allocator, layer, "k_rope", K_rope);
         if (!config.layerUsesSlidingAttention(layer))
             try captureSelectionQueries(cb, decode_context, Q_rope, kv_layer_index, layer, num_heads, head_dim);
-        if (decode_context) |dc| if (dc.plain_kv) |plain| {
-            if (batch == 1 and !sink_metadata.hasMetadata() and attention.attn_or_mask == null)
-                return plain.attend(cb, kv_layer_index, Q_rope, K_rope, V, attention.query_sequence_len, attention.total_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write, attention.sliding_window, dc.plain_kv_output_rows, attention.visible_spans);
-            return error.UnsupportedPlainKvAttention;
-        };
+        if (decode_context) |dc| if (dc.plain_kv) |plain| return plainKvAttend(plain, cb, config, dc, attention, sink_metadata, Q_rope, K_rope, V, batch, num_heads, num_kv_heads, head_dim, kv_layer_index, skip_kv_write);
         if (attention.forward_kv_reuse == null and !sink_metadata.hasMetadata() and attention.mode == .dense_causal and attention.sliding_window == 0 and attention.attn_or_mask == null) {
             const gqa_started_at = monotonicNowNs();
             const result = try cb.gqaCausalAttention(Q_rope, K_rope, V, null, batch, attention.query_sequence_len, num_heads, num_kv_heads, head_dim);
@@ -13317,6 +13321,15 @@ test "shared KV placeholder rows preserve BF16 rotary capture geometry" {
 /// interpreter's ExecuteOptions.
 pub fn attentionContextFromDecode(dc: *const DecodeContext) ops.AttentionContext {
     return attentionContext(dc.total_sequence_len, dc);
+}
+
+/// Rotated rows of a step over a plain cache (`DecodeContext.plain_kv`):
+/// written at the cache's position and attended there, batch 1, no sinks or
+/// masks.
+fn plainKvAttend(plain: *const PlainKvCache, cb: *const ComputeBackend, config: Config, dc: *const DecodeContext, attention: ops.AttentionContext, sink_metadata: anytype, Q_rope: CT, K_rope: CT, V: CT, batch: usize, num_heads: u32, num_kv_heads: u32, head_dim: u32, kv_layer_index: usize, skip_kv_write: bool) !CT {
+    _ = config;
+    if (batch != 1 or sink_metadata.hasMetadata() or attention.attn_or_mask != null) return error.UnsupportedPlainKvAttention;
+    return plain.attend(cb, kv_layer_index, Q_rope, K_rope, V, attention.query_sequence_len, attention.total_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write, attention.sliding_window, dc.plain_kv_output_rows, attention.visible_spans);
 }
 
 fn setLayerAttentionWindow(attention: *ops.AttentionContext, config: Config, layer: usize, decode_context: ?*const DecodeContext) void {

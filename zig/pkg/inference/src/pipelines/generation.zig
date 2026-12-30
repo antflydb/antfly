@@ -7141,7 +7141,7 @@ pub const NativeGenerationPipeline = struct {
             break :made made;
         };
         plain.position_delta = decode_state.qwen3vl_mrope_position_delta orelse 0;
-        if (plain.position_delta != 0 and self.gpt_config.family != .qwen3_5) return error.UnsupportedOperation;
+        if (plain.position_delta != 0 and self.gpt_config.family != .qwen3_5 and self.gpt_config.family != .qwen3_vl) return error.UnsupportedOperation;
         if (self.gpt_config.family == .qwen3_5) {
             const cache = if (decode_state.recurrent_state_cache) |*value| value else return error.UnsupportedOperation;
             if (plain.recurrent == null) plain.recurrent = (try gpt_arch.PlainRecurrentState.borrow(&self.cb, self.allocator, &self.gpt_config, cache, length - 1)) orelse return error.UnsupportedOperation;
@@ -9165,6 +9165,8 @@ pub const NativeGenerationPipeline = struct {
         // decodes 155 tok/s against the eager decode's 144 with the same
         // tokens (M4 Max, 0.8B, text and image prompts). Elsewhere it is
         // opt-in until measured. ANTFLY_GPT_PLAIN_KV_QWEN35=0/1 overrides.
+        // Qwen3-VL's planned steps are qualified on Metal only.
+        if (self.gpt_config.family == .qwen3_vl and self.cb.kind() != .metal) return false;
         if (gpt_arch.qwen35PlainStepServes(&self.gpt_config)) {
             const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV_QWEN35") orelse
                 return self.cb.kind() == .metal;
@@ -9178,8 +9180,9 @@ pub const NativeGenerationPipeline = struct {
     /// attention.
     fn plainKvStepServes(decode_state: *const NativeDecodeState, seq_len: usize) bool {
         const view = decode_state.kvView() orelse return false;
+        // An M-RoPE text position after an image runs ahead of its row by
+        // the sequence's delta, which the planned step takes as its shift.
         return view.position_offset == 0 and !decode_state.selection_capture_enabled and
-            ((decode_state.qwen3vl_mrope_position_delta orelse 0) == 0 or decode_state.recurrent_state_cache != null) and
             view.token_count <= seq_len and view.token_count + 1 >= seq_len;
     }
 
