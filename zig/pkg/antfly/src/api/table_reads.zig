@@ -15641,19 +15641,15 @@ fn requiresAuthoritativeRoutingSession(req: db_mod.types.SearchRequest) bool {
 }
 
 pub const graphHydrateSearchRequest = local_query_contract.graphHydrateSearchRequest;
+pub const graphRequestBudgeted = local_query_contract.graphRequestBudgeted;
+pub const graphExpandAdmission = local_query_contract.graphExpandAdmission;
+pub const graphLookupOptions = local_query_contract.graphLookupOptions;
 
 pub const executeStorageKernelGraphExpand = physical_local_query.executeStorageKernelGraphExpand;
 
 pub const executeStorageKernelGraphHydrate = physical_local_query.executeStorageKernelGraphHydrate;
 
 pub const executeStorageKernelGraphEdges = physical_local_query.executeStorageKernelGraphEdges;
-
-/// The frontier changes start keys, not the indexes required by this group.
-/// An empty traversal still enters the same visibility and cancellation gate.
-pub fn graphExpandAdmission(alloc: std.mem.Allocator, req: distributed_graph.GraphExpandRequest) !db_mod.types.SearchRequest {
-    if (req.frontier.len == 0) return .{ .execution_deadline_ns = req.execution_deadline_ns, .cancellation = req.cancellation };
-    return distributed_graph.frontierItemToSearchRequest(alloc, req, req.frontier[0]);
-}
 
 fn graphExpandOnOpenDb(
     alloc: std.mem.Allocator,
@@ -15679,10 +15675,6 @@ fn graphExpandOnPreparedDb(
     var local = req;
     local.topology_epoch = 0;
     return executeStorageKernelGraphExpand(alloc, db, table_name, local);
-}
-
-pub fn graphLookupOptions(req: distributed_graph.GraphEdgesRequest) db_mod.types.LookupOptions {
-    return .{ .execution_deadline_ns = req.execution_deadline_ns, .cancellation = req.cancellation };
 }
 
 fn graphHydrateOnOpenDb(
@@ -17281,13 +17273,6 @@ fn graphResponseType(comptime Request: type) type {
         distributed_graph.GraphEdgesRequest => distributed_graph.GraphEdgesResponse,
         else => @compileError("unsupported graph request"),
     };
-}
-
-pub fn graphRequestBudgeted(input: anytype) !@TypeOf(input) {
-    var req = input;
-    req.execution_deadline_ns = earliestDeadline(input.execution_deadline_ns, distributed_graph.executionDeadlineFromTimeoutMs(input.timeout_ms));
-    try table_router.RouteBudget.fromRequest(req).checkpoint();
-    return req;
 }
 
 // All graph operators cross the same route and derived visibility barrier

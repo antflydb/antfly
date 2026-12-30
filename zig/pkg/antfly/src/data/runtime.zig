@@ -29005,14 +29005,14 @@ pub const DataServer = struct {
         const apply = self.data_raft_apply orelse return null;
         const Watch = RaftTableApplyStateMachine.ProgressWatch;
         const io = apply.apply_outcome_io;
-        const start = Watch.now(io);
+        const registration_start = Watch.now(io);
         const registration = Watch.arm(&apply.read_barriers, io, group, position);
         const armed = if (timing != null) Watch.now(io) else 0;
-        if (timing) |t| t.register_ns +|= armed -| start;
+        if (timing) |t| t.register_ns +|= armed -| registration_start;
         const watch = registration orelse return null;
         // Also record teardown on cancellation. Unregistering may wait
         // for a mount change even after a successful early notification.
-        const result = watch.wait(start +| duration);
+        const result = watch.wait(registration_start +| duration);
         const finished = if (timing != null) Watch.now(io) else 0;
         const wake = watch.release();
         if (timing) |t| {
