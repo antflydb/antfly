@@ -5591,7 +5591,32 @@ def test_encryption_release_requires_executed_readers_and_scale():
     from recovery import encryption_release as gate
 
     checks = _engine_results()
-    assert gate.engine_checks("".join(checks.values()).splitlines()) == sorted(checks)
+    clean = "Build Summary: 367/367 steps succeeded\n"
+    tests = "".join(checks.values())
+    assert gate.engine_checks((tests + clean).splitlines()) == sorted(checks)
+    assert gate.engine_checks(
+        (
+            tests
+            + "failed command: ./test --suite-filter warnings\n"
+            + clean
+            + tests
+            + clean
+        ).splitlines()
+    ) == sorted(checks)
+    for bad in (
+        "",
+        "Build Summary: 359/367 steps succeeded (1 failed)\n",
+        "Build Summary: 359/367 steps succeeded\n",
+        "Build Summary: 0/0 steps succeeded\n",
+        "error: 1 compilation errors\n" + clean,
+        "1 passed; 0 skipped; 1 failed; 0 leaked.\n" + clean,
+        "1 passed; 0 skipped; 0 failed; 1 leaked.\n" + clean,
+        clean + "Build Summary: 2/3 steps succeeded (1 failed)\n",
+        clean + tests,
+        clean + next(iter(checks.values())).split("OK")[0] + clean,
+    ):
+        with pytest.raises(ValueError):
+            gate.engine_checks((tests + bad).splitlines())
     for required in checks:
         other = "".join(row for name, row in checks.items() if name != required)
         for bad in (
@@ -5604,7 +5629,7 @@ def test_encryption_release_requires_executed_readers_and_scale():
             f"1/1 fixture.test.{required}...\nFAIL\nOK\n",
         ):
             with pytest.raises(ValueError):
-                gate.engine_checks((other + bad).splitlines())
+                gate.engine_checks((other + bad + clean).splitlines())
 
 
 @pytest.mark.parametrize(
@@ -5661,7 +5686,10 @@ def test_encryption_release_requires_complete_matrices(tmp_path, monkeypatch, fa
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     log = tmp_path / "components.log"
     checks = list(_engine_results().values())
-    log.write_text("".join(checks[1:] if fault == "absent-reader" else checks))
+    log.write_text(
+        "".join(checks[1:] if fault == "absent-reader" else checks)
+        + "Build Summary: 15/15 steps succeeded\n"
+    )
     cases = list(local.migration.NODES)
     auxiliary = list(gate.rolling.CASES)
     migration = dict(

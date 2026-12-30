@@ -441,6 +441,7 @@ jobs:
             scripts/test_retained_voter_rotation.py \
             scripts/test_local_transport.py \
             scripts/test_native_primary.py \
+            scripts/test_native_report.py \
             scripts/test_sdk_packages.py \
             scripts/test_transport.py \
             scripts/verify_artifact_recovery.py \
@@ -894,11 +895,12 @@ jobs:
         if: needs.changes.outputs.zig_tests == 'true'
         working-directory: zig
         run: >-
-          zig build antfly-sql-managed-relation-test sql-protected-plan-test
+          zig build antfly-sql-managed-relation-test sql-protected-plan-test lite-protected-rows-test
+          antfly-native-ranked-hydration-test opaque-read-session-abi-integration-test
           antfly-storage-protection-test antfly-metadata-proof-policy-test
           antfly-index-proof-recovery-test antfly-cohort-recovery-test
           antfly-api-artifact-http-test antfly-resolver-adjudication-api-test
-          antfly-storage-contract-bin leann-storage-bench -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
+          antfly-storage-contract-bin leann-storage-bench -Dlocal-inference=false -Doptimize=Debug -Dcpu=baseline -Dstrip=true -j1 --summary all
 
       - name: Check encrypted LEANN benchmark enrollment and cold rankings
         if: needs.changes.outputs.zig_tests == 'true'
@@ -2657,6 +2659,7 @@ jobs:
           scripts/test_retained_voter_rotation.py
           scripts/test_local_transport.py
           scripts/test_native_primary.py
+          scripts/test_native_report.py
           scripts/test_sdk_packages.py
           scripts/test_transport.py
           scripts/test_verify_artifact_recovery.py

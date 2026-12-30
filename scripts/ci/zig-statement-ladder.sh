@@ -394,7 +394,7 @@ prefix="$reports/install"
 # Each runtime audits its requested filters against its own linked binaries.
 # Keep the curated component inventories independent of both selections.
 flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
-    -Dstatement-test-faults="$test_faults" -Dstrip=true -j1)
+    -Dstatement-test-faults="$test_faults" -Dstrip=true -j1 --summary all)
 "${build[@]}" antfly-raft-runtime-test "${flags[@]}" \
     -Dtest-filter="returned statements require a local matching identity" \
     -Dtest-filter="managed raft progress driver publishes source failure" \

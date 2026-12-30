@@ -1100,6 +1100,7 @@ class ZigValidationScopeTests(unittest.TestCase):
                     "scripts/test_checkpoint_archive.py",
                     "scripts/test_checkpoint_journal_retention.py",
                     "scripts/test_native_return_inventory.py",
+                    "scripts/test_native_report.py",
                     "scripts/test_retained_quepaxa_return.py",
                     "scripts/test_retained_return_predecessors.py",
                     "scripts/test_retained_return_lineage.py",
