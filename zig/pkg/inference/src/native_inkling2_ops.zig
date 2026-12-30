@@ -143,6 +143,12 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             i += 1;
             continue;
         }
+        if (std.mem.eql(u8, args[i], "--attention-format")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            attention_format = std.meta.stringToEnum(ops.DenseWeightFormat, args[i + 1]) orelse return error.InvalidArguments;
+            i += 2;
+            continue;
+        }
         if (std.mem.eql(u8, args[i], "--adaptive")) {
             adaptive = true;
             i += 1;
@@ -240,7 +246,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer opened.close(allocator);
     const backend_opened = load_clock();
     const cb = &opened.cb;
-    var model = inkling2.Model.load(cb, allocator, &source) catch |err| {
+    var model = inkling2.Model.loadWith(cb, allocator, &source, .{ .attention_format = attention_format }) catch |err| {
         std.log.err("inkling2 ops: loading weights failed: {s}", .{@errorName(err)});
         return err;
     };
@@ -527,6 +533,10 @@ const Generated = struct {
 /// `--logits-head`: greedy decode steps write the vocabulary's logits and
 /// choose from them even where the backend has a greedy head (the off arm).
 var logits_head = false;
+
+/// `--attention-format <bf16|q8_0>`: how the attention projections are
+/// stored (`inkling2.Model.LoadOptions.attention_format`).
+var attention_format: ops.DenseWeightFormat = .bf16;
 
 /// The greedy tokens of a decode step's rows, from its hidden rows on the
 /// backend's greedy head or from its logits.

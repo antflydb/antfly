@@ -194,6 +194,9 @@ pub const Model = struct {
     /// stop at the normalized rows (`Head.hidden`) and choose without
     /// writing the vocabulary's logits.
     greedy_head: bool = false,
+    /// How the attention projections (`Layer.projections` and `Layer.out`)
+    /// are stored on the device (`LoadOptions.attention_format`).
+    attention_format: ops.DenseWeightFormat = .bf16,
     final_norm: CT,
     output_query: CT,
     /// `[2 * core layers, hidden]` F32 controller queries: attention and
@@ -204,12 +207,26 @@ pub const Model = struct {
     loaded: usize = 0,
 
     pub fn load(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint) !Model {
-        return loadWithAdapter(cb, allocator, source, null);
+        return loadWith(cb, allocator, source, .{});
     }
 
     /// `load` with a LoRA adapter merged into the attention projections and
     /// the vocabulary head it targets (`inkling2_lora_merge.zig`).
     pub fn loadWithAdapter(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, adapter: ?*lora.Adapter) !Model {
+        return loadWith(cb, allocator, source, .{ .adapter = adapter });
+    }
+
+    pub const LoadOptions = struct {
+        adapter: ?*lora.Adapter = null,
+        /// `.q8_0` quantizes the attention projections (after any adapter
+        /// merge) to GGUF Q8_0 blocks (`weights.quantizeQ8Blocks`), the
+        /// arithmetic llama.cpp and the resident decoders use for them, at
+        /// about half the bytes a step reads.
+        attention_format: ops.DenseWeightFormat = .bf16,
+    };
+
+    pub fn loadWith(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, options: LoadOptions) !Model {
+        const adapter = options.adapter;
         const text = source.config.value.text_config;
         const hidden: usize = text.hidden_size;
         const reader = &source.reader;
@@ -228,6 +245,7 @@ pub const Model = struct {
         self.text = text;
         self.schedule = source.schedule;
         self.loaded = 0;
+        self.attention_format = options.attention_format;
         const embed_bytes = try reader.rawTensorBytes("model.llm.embed.weight");
         if (embed_bytes.len != @as(usize, text.vocab_size) * hidden * 2) return error.InvalidInkling2Weight;
         self.embed_host = try allocator.alignedAlloc(u8, .@"16", embed_bytes.len);
@@ -258,7 +276,7 @@ pub const Model = struct {
         errdefer cb.free(self.cross_kv_queries);
         errdefer for (self.layers[0..self.loaded]) |*layer| layer.deinit(cb, allocator);
         while (self.loaded < layer_count) : (self.loaded += 1)
-            self.layers[self.loaded] = try loadLayer(cb, allocator, source, self.loaded, &merged);
+            self.layers[self.loaded] = try loadLayer(cb, allocator, source, self.loaded, &merged, options.attention_format);
         if (adapter) |a| if (merged.count != a.targetCount()) return error.InvalidAdapterConfig;
         return self;
     }
@@ -304,7 +322,49 @@ const adapter_merge = struct {
     }
 };
 
-fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, index: usize, merged: *adapter_merge) !Layer {
+/// Elements of one weight row of `in_width` inputs in `format`'s tensor
+/// (BF16 values, or Q8_0 rows bytes).
+fn denseRowElements(format: ops.DenseWeightFormat, in_width: usize) usize {
+    return switch (format) {
+        .bf16 => in_width,
+        .q8_0 => @import("antfly_tile").bf16_rows_projection.q8RowBytes(in_width),
+    };
+}
+
+/// Row-major BF16 `[rows, cols]` as a device tensor in `format`.
+fn uploadDense(cb: *const ComputeBackend, allocator: std.mem.Allocator, bytes: []const u8, rows: usize, cols: usize, format: ops.DenseWeightFormat) !CT {
+    switch (format) {
+        .bf16 => return uploadBf16(cb, bytes, rows, cols),
+        .q8_0 => {
+            if (bytes.len != rows * cols * 2) return error.InvalidInkling2Weight;
+            const blocks = try allocator.alloc(u8, rows * cols / weights.q8_block_values * weights.q8_block_bytes);
+            defer allocator.free(blocks);
+            try weights.quantizeQ8Blocks(bytes, blocks);
+            const packed_rows = try allocator.alloc(u8, rows * denseRowElements(.q8_0, cols));
+            defer allocator.free(packed_rows);
+            try q8RowsFromBlocks(blocks, packed_rows, rows, cols);
+            return uploadBytes(cb, packed_rows);
+        },
+    }
+}
+
+/// GGUF Q8_0 blocks of `rows` rows of `cols` values as Q8_0 rows
+/// (`ops.DenseWeightFormat.q8_0`): each row's codes, then its scales.
+pub fn q8RowsFromBlocks(blocks: []const u8, out: []u8, rows: usize, cols: usize) !void {
+    const block_bytes = weights.q8_block_bytes;
+    const per_row = cols / weights.q8_block_values;
+    if (cols % 128 != 0 or blocks.len != rows * per_row * block_bytes or out.len != rows * denseRowElements(.q8_0, cols)) return error.InvalidShape;
+    for (0..rows) |r| {
+        const dst = out[r * denseRowElements(.q8_0, cols) ..][0..denseRowElements(.q8_0, cols)];
+        for (0..per_row) |b| {
+            const src = blocks[(r * per_row + b) * block_bytes ..][0..block_bytes];
+            @memcpy(dst[cols + 2 * b ..][0..2], src[0..2]);
+            @memcpy(dst[b * 32 ..][0..32], src[2..]);
+        }
+    }
+}
+
+fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, index: usize, merged: *adapter_merge, format: ops.DenseWeightFormat) !Layer {
     const text = source.config.value.text_config;
     const hidden: usize = text.hidden_size;
     const local = try weights.isLocal(text, index);
@@ -349,13 +409,14 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
             };
             offset += bytes.len;
         }
-        layer.projections = try S.keep(&owned, allocator, try uploadBf16(cb, stacked, rows, hidden));
+        layer.projections = try S.keep(&owned, allocator, try uploadDense(cb, allocator, stacked, rows, hidden, format));
         var query_rows: usize = 0;
         for (weights.query_weights) |key| query_rows += width(text, key);
         const group_rows = (rows - query_rows) / 2;
         var first: usize = 0;
         inline for (.{ "query", "key", "value" }, .{ query_rows, group_rows, group_rows }) |name, count| {
-            @field(layer, name) = try S.keep(&owned, allocator, (try cb.elementView(&.{ .tensor = layer.projections, .first = first * hidden, .rows = @intCast(count), .cols = @intCast(hidden) })) orelse return error.UnsupportedOperation);
+            const row_elements = denseRowElements(format, hidden);
+            @field(layer, name) = try S.keep(&owned, allocator, (try cb.elementView(&.{ .tensor = layer.projections, .first = first * row_elements, .rows = @intCast(count), .cols = @intCast(row_elements) })) orelse return error.UnsupportedOperation);
             first += count;
         }
     }
@@ -368,7 +429,7 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
         if (out_copy) |bytes| {
             if (try merged.adapter.?.mergeLayer(text, index, .out, bytes)) merged.count += 1;
         }
-        layer.out = try S.keep(&owned, allocator, try uploadBf16(cb, out_copy orelse out_bytes, hidden, q_width));
+        layer.out = try S.keep(&owned, allocator, try uploadDense(cb, allocator, out_copy orelse out_bytes, hidden, q_width, format));
     }
     layer.q_scale = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .q_scale, local), 1, q_width));
     layer.r_scale = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .r_scale, local), 1, width(text, .r)));
@@ -995,6 +1056,7 @@ const Step = struct {
     /// One projection of `input` by a stack of matrices; `parts[i]` views
     /// the `widths[i]` outputs of the i-th, or stays null at width zero.
     fn project(self: *Step, input: CT, weight: CT, in_width: u32, widths: []const u32, parts: []?CT) !void {
+        const format = self.model.attention_format;
         if (self.rows > 1) {
             // Output columns of a stacked projection are not contiguous
             // across rows: one projection stores each part as its own
@@ -1009,7 +1071,7 @@ const Step = struct {
                 ends[plane_count] = total_cols;
                 plane_count += 1;
             };
-            if (try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = total_cols, .plane_ends = ends[0..plane_count] })) |planar| {
+            if (try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = total_cols, .plane_ends = ends[0..plane_count], .weight_format = format })) |planar| {
                 const stored = try self.keep(planar);
                 var begin: usize = 0;
                 for (parts, widths) |*part, cols| {
@@ -1022,15 +1084,16 @@ const Step = struct {
             var first_row: usize = 0;
             for (parts, widths) |*part, cols| {
                 if (cols == 0) continue;
-                const rows_of = try self.rowsView(weight, first_row, cols, in_width);
-                part.* = try self.linear(input, rows_of, in_width, cols, false);
+                const row_cols: u32 = @intCast(denseRowElements(format, in_width));
+                const rows_of = try self.rowsView(weight, first_row, cols, row_cols);
+                part.* = try self.linearAs(input, rows_of, in_width, cols, false, format);
                 first_row += cols;
             }
             return;
         }
         var total: u32 = 0;
         for (widths) |cols| total += cols;
-        const projected = try self.linear(input, weight, in_width, total, false);
+        const projected = try self.linearAs(input, weight, in_width, total, false, format);
         var first: usize = 0;
         for (parts, widths) |*part, cols| {
             if (cols == 0) continue;
@@ -1040,7 +1103,11 @@ const Step = struct {
     }
 
     fn linear(self: *Step, input: CT, weight: CT, in_width: u32, out_width: u32, f32_output: bool) !CT {
-        return self.needAt(@src(), try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_output }));
+        return self.linearAs(input, weight, in_width, out_width, f32_output, .bf16);
+    }
+
+    fn linearAs(self: *Step, input: CT, weight: CT, in_width: u32, out_width: u32, f32_output: bool, format: ops.DenseWeightFormat) !CT {
+        return self.needAt(@src(), try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = self.rows, .in_width = in_width, .out_width = out_width, .f32_output = f32_output, .weight_format = format }));
     }
 
     /// `seq.histories[ordinal][kind]`'s plan identity: a fresh tensor every
@@ -1356,7 +1423,7 @@ const Step = struct {
             self.adopt(ordinal, 1, result.next_value_history);
             Profile.mark(self.cb, .attention);
             _ = memory_site.enterSite(.projections);
-            const out = try self.linear(heads_out, layer.out, q_width, hidden_width, false);
+            const out = try self.linearAs(heads_out, layer.out, q_width, hidden_width, false, self.model.attention_format);
             Profile.mark(self.cb, .output);
             return out;
         }
@@ -1393,7 +1460,7 @@ const Step = struct {
             self.adopt(ordinal, 1, result.next_value_history);
             try self.copyRowsOf(heads_out, row_index, result.output, 0, 1, q_width);
         }
-        return self.linear(heads_out, layer.out, q_width, hidden_width, false);
+        return self.linearAs(heads_out, layer.out, q_width, hidden_width, false, self.model.attention_format);
     }
 
     /// Attention of a batched step: each lane's row with its own position,
@@ -1459,7 +1526,7 @@ const Step = struct {
         }
         Profile.mark(self.cb, .attention);
         _ = memory_site.enterSite(.projections);
-        const out = try self.linear(heads_out, layer.out, q_width, self.hidden(), false);
+        const out = try self.linearAs(heads_out, layer.out, q_width, self.hidden(), false, self.model.attention_format);
         Profile.mark(self.cb, .output);
         return out;
     }
