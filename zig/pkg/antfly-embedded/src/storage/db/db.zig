@@ -221494,7 +221494,7 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
         defer read.abort();
         try std.testing.expect(try inventory.awaitingDagProjection(&read));
     }
-    var promoted_progress: ?apply_state.ProgressRecord = null;
+    const replay_tip = db.core.store.lastReplaySequence(0);
     if (promote) {
         // The same physical graph now enforces an additional constraint.
         // Keep the exact replay prefix, including any outstanding work.
@@ -221521,15 +221521,21 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
         progress.published_count = null;
         try std.testing.expect((try db.admitManagedIndex(cfg)) == null);
         try std.testing.expectEqualDeep(progress, (try apply_state.loadProgress(alloc, db.core.store, cfg.name)).?);
-        promoted_progress = progress;
+        try std.testing.expect(progress.applied_sequence < replay_tip);
     } else try db.addIndex(cfg);
     db.close();
     db = try DB.open(alloc, source_path, options);
     {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
-        if (promoted_progress) |expected|
-            try std.testing.expectEqualDeep(expected, (try apply_state.loadProgressTxn(&read, cfg.name)).?);
+        if (promote) {
+            // Workerless open drains the real backlog. Binding the new hash
+            // must neither skip replay nor force an artifact repair.
+            const replayed = (try apply_state.loadProgressTxn(&read, cfg.name)).?;
+            try std.testing.expectEqual(types.indexConfigHash(cfg), replayed.config_hash);
+            try std.testing.expectEqual(replay_tip, replayed.applied_sequence);
+            try std.testing.expectEqual(.clean, replayed.status);
+        }
         const resolver = @import("catalog/resolver_catalog.zig");
         try std.testing.expectError(error.UnsupportedDatabaseReaderVersion, resolver.readMinimumReaderVersion(&read, resolver.dag_constraint_reader_version - 1));
         try std.testing.expectError(error.CoordinatedConstraintRestoreRequired, DB.requireDagRestoreCut(a, &read, .historical_table));
