@@ -3188,9 +3188,13 @@ catalog. The receiver certifies the final page when its witness set is empty
 or it has durable coverage for every witness. Native apply verifies that
 proof before publishing the completed page. Unsupported evidence keeps
 the receiver in the final tail until it can account for that evidence.
-The graph-index retirement regression verifies that the donor's public and
-retained admissions are gone after a cold restart of both quorums. A retry
-returns the original DAG mutation receipt and rejects a changed payload.
+The lost-reply test increments a counter before merging its shard. One
+variant retires the DAG index first. The other moves the active ledger.
+After both quorums restart, every surviving gateway must return the
+original receipt on retry, reject a changed payload and leave the counter
+at one. Both variants passed on both engines in the December 30 stripped
+Debug run. The QuePaxa cases also verify that public and retained admissions
+can no longer reopen the donor.
 [Graph merge recovery test](../../e2e/antfly/test_graph.py)
 
 A pinned graph export checks each in-range artifact against the ordered
@@ -3199,30 +3203,38 @@ issuing its certificate. The receiver rebinds artifacts from a certified
 transfer to its own graph generation and checks the postimage against the
 donor proof before adopting it. The ordered apply test covers
 a changed postimage, the receiver revision, a cold reopen, and completion
-using the adopted proof. The shared Raft and QuePaxa merge test moves an
-active graph index and verifies a graph write made while snapshot transfer
-is paused, then checks another write after cutover. Active DAG indexes can
-keep cycle authority on the receiver or on a third shard in the same table.
-The donor and receiver derive matching enrollment digests from their ordered
-catalogs, active domain generations, and the surviving authority namespace.
-For third-shard authority, the metadata reducer checks that the exact range
-incarnation remains live at admission and cutover, and admission requires the
-new decoder on the participating voters. The donor persists the proof with
-its exact source pin and rechecks it at snapshot export and the final source
-fence. The receiver rechecks the enrollment before accepting the copy,
-adopting graph producer proofs, or recording cutover. For third-shard
-authority, each physical page commit verifies the receiver's ordered
-enrollment and leaves cycle state on its existing owner. During snapshot and
-tail transfer, graph transactions can pin the existing routes until native
-handoff completes.
-The test verifies retention of a graph write during the paused snapshot and
-traversal of the replayed edge after cutover. The QuePaxa donor-owned case also
-moves cycle authority into the receiver. The DAG cases stop all data voters
-and reopen an exact majority on their original disks. They leave the last
-reported Raft leader or the identified QuePaxa work owner of the surviving
-authority group offline. The recovered quorum serves the replayed edge and
-rejects a new cycle. The five-voter QuePaxa fixture exercises initial cycle
-authority on the donor, the receiver and a third shard.
+using the adopted proof.
+
+For a statement merge, the donor and receiver bind the same ordered DAG
+catalog, domain generations and current authority to the document copy.
+Authority can stay on the receiver or on a third shard. If the donor owns
+cycle detection, its reversible range seal freezes the ledger. The
+[receiver](../../pkg/antfly-embedded/src/storage/db/timeline_dag_handoff.zig)
+imports the manifest, adjacency, membership, contributions, archived votes
+and terminal outcomes in bounded pages. Before proposal, the receiver
+stages each page against its current cursor in a transaction that it
+aborts. It checks the catalog incarnation and matches the manifest and
+copied rows to the signed donor seal before ordering the first page.
+The ordered entry installs the page and advances the durable cursor in
+one transaction. The receiver verifies the completed ledger against
+the donor's signed copy before sealing. Cancellation
+discards the private import. Installing the successor publishes the new
+owner and its range together. Other shards switch their graph producers
+when they install their own successor.
+
+The shared test changes an edge before the seal and interrupts the copy.
+When the donor owns the ledger, the test blocks the first remote ledger
+row request or drops a colocated receiver's seal reply. It kills every
+data process, reopens the original files and requires another request
+for the same transition digest before healing the link. After cutover,
+reverse edges must fail in both DAGs before another write could rebuild
+either ledger. A new link from the unmerged range must succeed despite
+an opposite prerequisite in the other DAG. That link must then participate
+in cycle detection. The test stops all data voters again and reopens an exact
+majority without the surviving group's previous Raft leader or QuePaxa
+work owner. That majority must serve the edge and reject cycles within
+and across ranges. Both restarts passed with three voters on each engine
+and with five voters on QuePaxa in the December 30 stripped Debug run.
 [Active graph merge test](../../e2e/antfly/test_online_merge_recovery.py)
 
 Stripped ReleaseFast data and metadata servers from `e038941a8e` passed
@@ -3233,7 +3245,7 @@ the active DAG snapshot recovery case on both backends. With stripped
 ReleaseFast servers from `f22a34c6e4`, the shared active graph matrix passed
 all four QuePaxa cases and both Raft DAG cases. The Raft graph-only case returned
 HTTP 500 on a post-cutover traversal during the matrix and passed three isolated
-reruns. The fixture skips the Raft donor-owned case.
+reruns. That revision skipped the Raft donor-owned case.
 [Distributed merge scenarios](../../e2e/antfly/test_online_merge_recovery.py)
 
 The [foreign-key relocation scenario](../../e2e/antfly/test_relational_integrity_recovery.py)
@@ -3247,7 +3259,8 @@ bootstrap runs first. If deletes reduce the document count below the
 relocation watermark, a healthy existing voter must confirm the same count
 at the same applied index and voter configuration before cutover.
 
-The DAG authority handoff storage protocol seals a quiescent donor domain
+For merges outside the statement timeline, the online handoff protocol
+seals a quiescent donor domain
 against its catalog incarnation, transition, owner epoch, and accepted
 revision. The ordered donor command requires a published snapshot, an
 acknowledged final merge cut, and the exact domain roster from the donor's
@@ -3280,8 +3293,9 @@ activation. It reads the surviving ranges from an authoritative catalog cut
 and persists a digest of their confirmed publication receipts. A restarted
 coordinator rechecks that prefix against the current roster and resumes at
 the first unconfirmed range. The catalog verifies the full receipt set when
-it publishes the range change. Donor-owned admission requires the QuePaxa
-work assignment and matching enrollment from both owners. The receiver
+it publishes the range change. In this protocol, moving a donor-owned
+ledger requires the QuePaxa work assignment and matching enrollment
+from both owners. The receiver
 qualifies cutover against its durable activation receipt after
 rebinding the graph writers to the new owner.
 

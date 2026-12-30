@@ -2435,24 +2435,38 @@ class StatementMergeFault(OwnerLinkFault):
         self.group = None
         self.cuts = set()
         self.copy_receiver = None
+        self.after_dag_manifest = False
 
     def arm(self, table_id, group=None, copy_receiver=None):
         with self.lock:
             assert self.table_id is None
             self.table_id = table_id
             self.group = group
-        self.copy_receiver = copy_receiver
+            self.copy_receiver = copy_receiver
 
     def matches(self, body):
         action = body.get("action")
-        return (
+        if not (
             body.get("_fault_path", "").endswith("/statement-install")
             and isinstance(action, dict)
             and set(action) == {self.window}
             and self.table_id is not None
             and body.get("table_id") == self.table_id
             and (self.group is None or self.group == body.get("group"))
-        )
+        ):
+            return False
+        if self.after_dag_manifest:
+            page = action.get("merge_page")
+            if not isinstance(page, dict) or not page.get("ledger_request"):
+                return False
+            # Interrupt the first row pull after the manifest has been
+            # applied. A colocated owner still loses its sealed reply below.
+            pull = page["ledger_request"]
+            if isinstance(pull, list):
+                pull = bytes(pull)
+            request = json.loads(pull)
+            return isinstance(request, dict) and set(request) == {"rows"}
+        return True
 
     def observe_response(self, index, body, response):
         super().observe_response(index, body, response)
@@ -2526,6 +2540,19 @@ def test_statement_merge_interruption_tracks_remote_pages_or_colocated_receiver_
     assert not drop(control(42, "freeze"), "advanced")
     assert not fault.observed()
     assert fault.block(0, control(41, "merge_page"))
+    assert fault.cut(41) == {bytes(digest)}
+    fault.clear_observed()
+    fault.after_dag_manifest = True
+    request = control(41, "merge_page")
+    assert not fault.block(0, request)
+    page = request["action"]["merge_page"]
+    page["ledger_request"] = json.dumps("manifest")
+    assert not fault.block(0, request)
+    page["ledger_request"] = json.dumps({"rows": {"ordinal": 0}})
+    assert fault.block(0, request)
+    fault.clear_observed()
+    page["ledger_request"] = list(page["ledger_request"].encode())
+    assert fault.block(1, request)
     assert fault.cut(41) == {bytes(digest)}
     fault.clear_observed()
     assert drop(control(42, "freeze"), "frozen")
@@ -4635,8 +4662,6 @@ def test_five_voter_merge_recovers_active_dag(
 def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, authority):
     dag = authority is not None
     cluster = faulted_merge_cluster
-    if authority == "donor" and cluster.backend != "quepaxa":
-        pytest.skip("donor-owned DAG merge requires QuePaxa shard work")
     # Activation selects the leftmost shard. Exercise the three placements
     # of that authority relative to the merging pair.
     source, target, replacement = {
@@ -4655,6 +4680,15 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
         replacement: {"label": "receiver target"},
         "z:untouched": {"label": "unrelated range"},
     }
+    if authority == "donor":
+        # The two DAG domains must stay independent. The prerequisite
+        # points opposite the valid links edge installed after cutover.
+        index["edge_types"].append(
+            {"name": "requires", "field": "prerequisites", "topology": "dag"}
+        )
+        documents[target]["prerequisites"] = ["z:untouched"]
+        documents["z:untouched"]["neighbors"] = [source]
+        owner_link_fault.after_dag_manifest = True
     query = {
         "graph_queries": {
             "neighbors": {
@@ -4772,6 +4806,18 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
                 assert first not in (donor, receiver)
             elif authority == "donor":
                 assert first == donor
+                # Reopen every data root while the ledger is still private.
+                # A new receiver owner may be local to the donor. Either
+                # transport must resume the same frozen table transition.
+                cluster.restart_cold_majority(
+                    metadata=False,
+                    voters=tuple(range(len(cluster.data_node_ids))),
+                    inspect_stopped=owner_link_fault.clear_observed,
+                )
+                assert wait_until(interrupted_cut, timeout_s=90) == {digest}, (
+                    owner_link_fault.failed_responses(),
+                    cluster.debug_logs(),
+                )
             elif authority == "receiver":
                 assert first == receiver
             surviving_group = first if authority == "third-shard" else receiver
@@ -4789,6 +4835,22 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
         after_accept=interrupt_copy,
         expect_statement=True,
     )
+
+    def require_cycle(session, voter, key, field, neighbor):
+        response = session.post(
+            f"{cluster.data_api_urls[voter]}/tables/{table}/batch",
+            json={"inserts": {key: {field: [neighbor]}}},
+            timeout=30,
+        )
+        assert response.status_code == 409, (
+            key,
+            field,
+            neighbor,
+            response.text,
+            cluster.debug_logs(),
+        )
+        assert response.json()["code"] == "graph_cycle", response.text
+
     with requests.Session() as session:
         assert wait_until(
             lambda: has_edge(cluster, session, table, replacement), timeout_s=45
@@ -4796,13 +4858,17 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
         if dag:
             # Prove the pre-cut ledger is enforcing cycles before a new
             # mutation could rebuild or replace its state.
-            cycle = session.post(
-                f"{cluster.data_api_urls[0]}/tables/{table}/batch",
-                json={"inserts": {replacement: {"neighbors": [source]}}},
-                timeout=30,
+            require_cycle(session, 0, replacement, "neighbors", source)
+        if authority == "donor":
+            # Verify the original contribution of the unchanged third range
+            # and the independent domain before any producer can write.
+            require_cycle(session, 1, source, "neighbors", "z:untouched")
+            require_cycle(session, 1, "z:untouched", "prerequisites", target)
+            # A valid replacement from that unchanged range must reach the
+            # receiver's ledger after the old owner has left the cover.
+            backups._seed_cluster_docs_when_writable(
+                cluster, session, table, {"z:untouched": {"neighbors": [target]}}
             )
-            assert cycle.status_code == 409, (cycle.text, cluster.debug_logs())
-            assert cycle.json()["code"] == "graph_cycle", cycle.text
         backups._seed_cluster_docs_when_writable(
             cluster, session, table, {source: {"neighbors": [target]}}
         )
@@ -4828,13 +4894,12 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
             timeout_s=60,
         ), cluster.debug_logs()
         if dag:
-            response = session.post(
-                f"{cluster.data_api_urls[voters[0]]}/tables/{table}/batch",
-                json={"inserts": {target: {"neighbors": [source]}}},
-                timeout=30,
-            )
-            assert response.status_code == 409, (response.text, cluster.debug_logs())
-            assert response.json()["code"] == "graph_cycle", response.text
+            require_cycle(session, voters[0], target, "neighbors", source)
+            if authority == "donor":
+                require_cycle(session, voters[0], target, "neighbors", "z:untouched")
+                require_cycle(
+                    session, voters[-1], "z:untouched", "prerequisites", target
+                )
             assert has_edge(cluster, session, table, target, voters=voters), (
                 cluster.debug_logs()
             )

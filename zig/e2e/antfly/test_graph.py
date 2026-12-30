@@ -1950,8 +1950,9 @@ def test_identified_dag_receipt_survives_source_shard_split(
 
 
 @both_replication_backends
+@pytest.mark.parametrize("index_at_merge", ["retired", "active"])
 def test_identified_dag_receipt_survives_online_merge(
-    three_by_three_backup_cluster,
+    three_by_three_backup_cluster, index_at_merge
 ):
     cluster = three_by_three_backup_cluster
     key = "0:small"
@@ -2040,7 +2041,8 @@ def test_identified_dag_receipt_survives_online_merge(
         receipt = response.json()
         assert receipt["status"] == "committed", receipt
         rows[key]["counter"] = 1
-        _remove_hosted_taxonomy(cluster, session, base, table)
+        if index_at_merge == "retired":
+            _remove_hosted_taxonomy(cluster, session, base, table)
 
     def observe_admitted_merge(
         cluster, _table_id, actual_donor, receiver, _table, _rows
