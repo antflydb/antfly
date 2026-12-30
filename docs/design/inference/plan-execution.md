@@ -19149,3 +19149,85 @@ tests, GPT plain KV steps through a plan, and the plan rewrite tests.
   fused attention-output and FFN entries eager BERT calls. The stateful
   regions (`decoder` runtime, `replay`, `speculative`, `audio_execution`,
   `relative_boundary`) stay fallbacks.
+
+## Parakeet dictionary biasing on the planned TDT decoder: design, 2026-12-30
+
+`architectures/parakeet.zig:tdtGreedy` is the last non-plan Parakeet
+decode. It serves three cases: requests with dictionary biasing
+(`TranscribeOptions.dictionary_sequences`), `ANTFLY_PARAKEET_TDT_PLAN=0`,
+and backends without the transducer programs (the browser's
+`WasmCompute`). The goal is to delete it, so every case has to run on
+`DeviceDecoder`.
+
+**What biasing does today.** Each step, the host reads one joint row
+(`vocab + durations` logits). It takes the plain argmax and, through
+`parakeet_dictionary.State.choose`, lets an active phrase prefix win when
+the phrase's remaining budget covers the logit shortfall. A changed token
+is tentative: `DictionarySearch.begin` saves the prediction network
+(hidden, cell, output) and the match set. The phrase then has to complete
+within 18 frames and 32 tokens. If it doesn't, `rollback` restores the
+saved state and re-takes the plain token. All of this is bounded:
+- one checkpoint;
+- at most 1,024 phrases of at most 32 tokens;
+- at most 12 rejected decoder steps per window.
+
+### Options
+
+1. **Host token overrides.** `DeviceDecoder` runs one iteration per planned
+   forward and reads the joint row back. The host runs `choose` and
+   `advance`. A new `override` operand on `transducerGreedyAdvance` takes
+   the host's `[batch]` token and duration. Rollback copies the live
+   hidden and cell rows to checkpoint tensors (`cacheWrite`, which every
+   backend already has) and restores them, along with the state row and
+   the label count.
+   - Kernel change: only the override operand.
+   - Cost: one device-to-host sync per step, as `tdtGreedy` has today. It
+     can't be slower than the current biased path, but a biased batch
+     can't run ahead of the host.
+2. **Biasing as a planned program step (preferred).** The dictionary state
+   machine runs on the device, so the host makes no decision per token.
+   - Operands:
+     - the compiled phrase table (`Dictionary.sequences`, constant per
+       request);
+     - a per-window match set, the bounded `State.matches`;
+     - a checkpoint block: saved match set, frame, symbols, label count,
+       plain token, duration, step;
+     - a per-window rewind flag.
+   - Two `lib/tile` `transducer_step` entries, with a Zig reference plus
+     Metal and CUDA lowerings, like `greedyAdvance`:
+     - `biasedAdvance`: `choose`, `advance`, the begin and complete rules,
+       the span, token and rejected-step limits, and the rewind decision,
+       rule for rule with `tdtGreedy`.
+     - `checkpointRows`: a masked copy of the LSTM hidden and cell rows
+       and the label input into checkpoint tensors, or back on rewind.
+       It is gated by the state row, as `lstmStepMasked` is.
+   - Rollback is then in-device: a rewind iteration restores the rows and
+     re-takes the logged plain token. The host reads the decode state once
+     per forward, as for unbiased windows. Biased and unbiased windows
+     share one batch, since an empty phrase table is a no-op.
+   - Cost: new kernel text on CUDA (a source commit for the image owner)
+     and Metal (shader regen). Native and Wasm run the Zig reference.
+
+**WebGPU (`WasmCompute`).** The transducer entries are plain Zig in
+`lib/tile` (`transducer_step`). Native runs them on the CPU, and Wasm can
+call the same functions. So `WasmCompute` gets `lstmStepMasked`,
+`transducerJointInput`, `transducerGreedyAdvance` and the two new entries
+as CPU Wasm SIMD ops, rather than Parakeet being dropped there. The
+browser's host decoder (`web/parakeet_api.zig`, a `NativeCompute`)
+already has the first three.
+
+**`ANTFLY_PARAKEET_TDT_PLAN=0`.** This becomes `DeviceDecoder` with no
+plan (its eager `run` branch). The switch goes, and a dev CLI flag keeps
+the eager arm.
+
+**Validation.**
+- Transcripts identical with and without biasing on the existing Parakeet
+  tests and fixtures, on CUDA, Metal and Native. That covers the
+  dictionary tests in `parakeet_dictionary.zig` and the biased transcript
+  fixtures.
+- A new several-row check: one biased window inside a batch of unbiased
+  ones gives the same tokens as decoding it alone.
+- Timing: biased requests at least as fast as `tdtGreedy` today, and
+  unbiased requests unchanged against the current planned decode.
+
+**Not done.** Everything above is design; nothing is implemented yet.
