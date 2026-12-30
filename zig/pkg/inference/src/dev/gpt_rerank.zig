@@ -14,17 +14,20 @@
 // limitations under the License.
 
 //! `gpt rerank --model <dir> --input <file.json> [--batch B] [--repeat N]
-//! [--backend native|metal|cuda]`: one query against N documents through the
+//! [--vary] [--eager] [--backend native|metal|cuda]`: one query against N documents through the
 //! reranking pipeline a served Qwen3 generative reranker uses (pointwise
 //! yes/no scoring, `--batch` pairs per forward, 8 like the server).
 //!
 //! The input file is `{"query": "...", "documents": ["...", ...]}`. Prints
 //! each pass's wall time, the median and minimum, the longest prompt in
 //! tokens and the first pass's raw scores, so another runtime's scores for
-//! the same pairs can be compared by order and difference.
+//! the same pairs can be compared by order and difference. `--vary` gives
+//! every pass new padded widths, as a stream of distinct requests has.
+//! The forward runs through the model's plans, or eagerly with `--eager`.
 
 const std = @import("std");
 const direct = @import("direct.zig");
+const session_factory = @import("../architectures/session_factory.zig");
 const reranking = @import("../pipelines/reranking.zig");
 const qwen3vl_reranker = @import("../architectures/qwen3vl_reranker.zig");
 
@@ -36,12 +39,18 @@ const Input = struct {
 pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
     var input_path: ?[]const u8 = null;
     var batch: usize = 8;
+    var vary = false;
+    var eager = false;
     var rest: std.ArrayListUnmanaged([]const u8) = .empty;
     defer rest.deinit(allocator);
     var i: usize = 0;
     while (i < args.rest.len) : (i += 1) {
         const arg = args.rest[i];
-        if (std.mem.eql(u8, arg, "--input") or std.mem.eql(u8, arg, "--batch")) {
+        if (std.mem.eql(u8, arg, "--vary")) {
+            vary = true;
+        } else if (std.mem.eql(u8, arg, "--eager")) {
+            eager = true;
+        } else if (std.mem.eql(u8, arg, "--input") or std.mem.eql(u8, arg, "--batch")) {
             i += 1;
             if (i >= args.rest.len) return error.MissingArgument;
             if (std.mem.eql(u8, arg, "--input")) {
@@ -70,6 +79,7 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
         std.debug.print("gpt rerank needs a Qwen3 generative reranker\n", .{});
         return error.InvalidArguments;
     }
+    if (eager) session_factory.disableSessionPlans(model.session);
     std.debug.print("load_ms={d:.1}\n", .{@as(f64, @floatFromInt(model.load_ns)) / std.time.ns_per_ms});
 
     var pipeline = reranking.RerankingPipeline.init(allocator, model.session, model.tokenizer(), .{
@@ -85,13 +95,22 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     defer times.deinit(allocator);
     var first: ?[]f32 = null;
     defer if (first) |scores| allocator.free(scores);
+    // `--vary`: pass p drops its last 3p characters from every document, so
+    // each pass brings new padded widths as distinct requests do; scores are
+    // then compared only between arms, not between passes.
+    const varied = try allocator.alloc([]const u8, input.documents.len);
+    defer allocator.free(varied);
     for (0..common.repeat) |pass| {
+        for (input.documents, varied) |document, *out| {
+            const cut = if (vary) @min(document.len -| 1, pass * 3) else 0;
+            out.* = document[0 .. document.len - cut];
+        }
         const started = std.Io.Clock.awake.now(io);
-        const scores = try pipeline.rerank(input.query, input.documents);
+        const scores = try pipeline.rerank(input.query, varied);
         const ms = direct.elapsedMs(io, started);
         try times.append(allocator, ms);
         std.debug.print("pass {d}: {d:.2} ms\n", .{ pass, ms });
-        if (first == null) first = scores else {
+        if (first == null) first = scores else if (vary) allocator.free(scores) else {
             for (first.?, scores) |a, b| if (a != b) {
                 std.debug.print("pass {d}: scores differ from pass 0\n", .{pass});
                 break;

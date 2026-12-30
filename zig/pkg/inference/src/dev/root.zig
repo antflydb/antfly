@@ -78,7 +78,7 @@ fn subcommands(comptime family: Family) []const Subcommand {
         },
         .gpt => &.{
             .{ .name = "generate", .summary = "<prompt> | --prompt-file PATH [--image|--audio|--video PATH]... [--backend native|metal|cuda] [--max-tokens N] [--raw] [--repeat N] [--ignore-eos] [--print-token-ids] [--draft-model DIR [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-plain-first] [--speculation-unpipelined]]: decode through antfly inference generate in this process", .run = @import("gpt.zig").generate },
-            .{ .name = "rerank", .summary = "--input <file.json> [--batch B] [--repeat N] [--backend native|metal|cuda]: one query against N documents through a Qwen3 generative reranker", .run = @import("gpt_rerank.zig").rerank },
+            .{ .name = "rerank", .summary = "--input <file.json> [--batch B] [--repeat N] [--vary] [--eager] [--backend native|metal|cuda]: one query against N documents through a Qwen3 generative reranker", .run = @import("gpt_rerank.zig").rerank },
             .{ .name = "pack", .summary = "[--output DIR] [--shards 1..8] [--verify]: create or verify a pre-sharded Gemma 4 A4B CUDA expert pack", .run = forward(@import("../native_a4b_pack.zig"), &.{}) },
             .{ .name = "mtp-pair", .summary = "<draft-model-dir>: GGUF coverage of both models and the Gemma 4 MTP target/assistant compatibility verdict", .run = mtpPair },
             .{ .name = "vision", .summary = "--image PATH [--mmproj PATH] [--max-tokens N] [--evidence] [--repeat N] [--backend native|metal|cuda]: the Qwen3-VL vision tower on one image, timed, with row hashes", .run = @import("gpt_vision.zig").vision },

@@ -7293,6 +7293,14 @@ pub fn getEmbeddingGemma2PlanCache(session: Session) !?*plan_mod.Cache {
     return try planCache(self);
 }
 
+/// Development off arm (`gpt rerank --eager`): later forwards of this
+/// session run eagerly instead of through plans. Not reachable from serving.
+pub fn disableSessionPlans(session: Session) void {
+    if (session.vtable != &arch_vtable) return;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    self.plans_unsupported.store(true, .monotonic);
+}
+
 pub fn getGlinerBoundaryIdentity(session: Session) !boundary_bundle.Identity {
     if (session.vtable != &arch_vtable) return error.NotArchSession;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
