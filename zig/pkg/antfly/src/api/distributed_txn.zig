@@ -4205,8 +4205,11 @@ fn releaseExternalHistory(a: std.mem.Allocator, authority: ExternalAuthority, re
     return authority.advance(authority.ptr, a, record, .{ .history_released = released });
 }
 
-fn uncertainParticipantReply(err: anyerror) bool {
-    return err == error.RaftBatchWriteOutcomeUnknown or
+// A temporary delivery failure and a lost reply both allow observing an
+// existing proof. Only the former can authorize resubmission.
+fn mayObserveParticipantReply(err: anyerror) bool {
+    return retryStatementDelivery(err) or
+        err == error.RaftBatchWriteOutcomeUnknown or
         err == error.RaftBatchWriteTransportOutcomeUnknown or
         isTransportUnavailable(err);
 }
@@ -4291,9 +4294,7 @@ fn deliverExternalPhase(
         } else if (slot.err) |err| {
             // These errors permit observing an existing ACK, never blind
             // resubmission of an ambiguous command.
-            if (uncertainParticipantReply(err) or retryStatementDelivery(err) or
-                (operation == .visibility and err == error.EnrichmentWaitTimeout))
-            {
+            if (mayObserveParticipantReply(err) or (operation == .visibility and err == error.EnrichmentWaitTimeout)) {
                 lost |= bit;
             } else if (definite == null) definite = err;
         }
@@ -4353,6 +4354,7 @@ fn handoffResolvedTransaction(
     record: ExternalRecord,
     options: ExecuteOptions,
 ) !ExternalRecord {
+    if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
     // A durable capture terminal proves this peer retained its local ACK,
     // including an aborted capture whose original vote reply was lost.
     // Capacity and an abort-absence fence alone create no such debt.
@@ -4448,17 +4450,20 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     record = try deliverExternalPhase(a, worker, authority, owner, record, .visibility, &slots, options);
                     continue;
                 }
-                if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
+                // Each publication step checks its own deadline. Once those
+                // proofs are complete, expiry concerns only receipt cleanup.
                 record = try collectPublicationTerminals(a, authority, record, options.external_deadline_ns);
                 if (record.publication_capacities.len != record.publication_terminals.len + record.publication_abort_fences.len)
                     return error.CatalogPublicationProofPending;
                 if (record.identity.history_completion != null and record.decision.?.status == .committed and record.history_certificate == null) {
+                    if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
                     const publish = authority.publish_history orelse return error.UnsupportedOperation;
                     const digest = (try publish(authority.ptr, a, record)) orelse return error.CatalogPublicationProofPending;
                     record = try authority.advance(authority.ptr, a, record, .{ .history_published = digest });
                     continue;
                 }
                 if (record.history_certificate != null and record.history_released != record.mask()) {
+                    if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
                     record = try releaseExternalHistory(a, authority, record, owner, options.external_deadline_ns);
                     continue;
                 }
@@ -4468,7 +4473,7 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                 return handoffResolvedTransaction(a, worker, authority, owner, record, options) catch |err| {
                     const ambiguous = err == error.SqlPreparedTransactionNotFound or
                         err == error.MetadataMutationOutcomeUnknown or err == error.CommitDecisionUnknown or
-                        uncertainParticipantReply(err);
+                        mayObserveParticipantReply(err);
                     if (ambiguous and statelessCommitOutcome(record) != null) return record;
                     return err;
                 };
