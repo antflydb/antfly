@@ -5323,23 +5323,6 @@ pub const KernelModule = struct {
         return self.launchQuantArgmax(.{ .kernel = "linear_q4_0_argmax_rows_stage1_tile4", .values_per_block = q4_0_values_per_block, .block_bytes = q4_0_block_bytes, .columns = q4_0_col_tile, .threads = q8_0_tiled_threads }, true, ctx, dst, partial_values, partial_indices, input, weight_raw, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
     }
 
-    pub fn launchLinearQ4_0ArgmaxRowsTile16F32(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst: buffer_mod.DeviceBuffer,
-        partial_values: buffer_mod.DeviceBuffer,
-        partial_indices: buffer_mod.DeviceBuffer,
-        input: buffer_mod.DeviceBuffer,
-        weight_raw: buffer_mod.DeviceBuffer,
-        suppress_token_ids: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-        suppress_count: usize,
-    ) driver_mod.Error!void {
-        return self.launchQuantArgmax(.{ .kernel = "linear_q4_0_argmax_rows_stage1_tile16", .values_per_block = q4_0_values_per_block, .block_bytes = q4_0_block_bytes, .columns = q4_0_col_tile16, .threads = q8_0_tiled_threads }, true, ctx, dst, partial_values, partial_indices, input, weight_raw, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
-    }
-
     pub fn hasLinearQ4_0Q8_1ArgmaxE2BPrimitives(self: *const KernelModule) bool {
         return self.quantize_f32_q8_1_rows != null and
             self.linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b != null and
@@ -13049,25 +13032,6 @@ pub const KernelModule = struct {
         try launch2d(function, ctx, (out_dim + q4_0_col_tile - 1) / q4_0_col_tile, rows, q4_0_tiled_threads, &params);
     }
 
-    pub fn launchLinearQ4_0Tile4W4F32(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst: buffer_mod.DeviceBuffer,
-        input: buffer_mod.DeviceBuffer,
-        weight_raw: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-    ) driver_mod.Error!void {
-        const function = self.linear_q4_0_f32_tile4_w4 orelse return error.CudaKernelUnavailable;
-        const out_count = try checkedQuantLinearOutput(q4_0_values_per_block, q4_0_block_bytes, dst, input, weight_raw, rows, in_dim, out_dim);
-        if (out_count == 0) return;
-
-        var arguments = try quantLinearArguments(dst, input, weight_raw, rows, in_dim, out_dim);
-        var params = launch_abi.fieldsFor("QUANT_LINEAR", &arguments);
-        try launch2d(function, ctx, (out_dim + q4_0_col_tile - 1) / q4_0_col_tile, rows, q4_0_tiled_threads_w4, &params);
-    }
-
     pub fn launchQuantizeF32Q8_1Rows(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -14671,24 +14635,6 @@ pub const KernelModule = struct {
         return self.launchQuantQkv(.{ .kernel = "linear_q4_0_qkv_nobias_f32_tile4", .values_per_block = q4_0_values_per_block, .block_bytes = q4_0_block_bytes, .columns = q4_0_col_tile, .threads = q4_0_tiled_threads }, ctx, dst_q, dst_k, dst_v, input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
     }
 
-    pub fn launchLinearQ4_0QkvNoBiasTile4W4F32(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst_q: buffer_mod.DeviceBuffer,
-        dst_k: buffer_mod.DeviceBuffer,
-        dst_v: buffer_mod.DeviceBuffer,
-        input: buffer_mod.DeviceBuffer,
-        weight_q: buffer_mod.DeviceBuffer,
-        weight_k: buffer_mod.DeviceBuffer,
-        weight_v: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        q_out_dim: usize,
-        kv_out_dim: usize,
-    ) driver_mod.Error!void {
-        return self.launchQuantQkv(.{ .kernel = "linear_q4_0_qkv_nobias_f32_tile4_w4", .values_per_block = q4_0_values_per_block, .block_bytes = q4_0_block_bytes, .columns = q4_0_col_tile, .threads = q4_0_tiled_threads_w4 }, ctx, dst_q, dst_k, dst_v, input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
-    }
-
     pub fn launchLinearQ4_0QkvNoBiasQ8_1Tile4F32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -14730,24 +14676,6 @@ pub const KernelModule = struct {
             return self.launchQuantQkv(.{ .kernel = "linear_q4_0_qkv_nobias_q8_1_f32_row_w4", .values_per_block = q4_0_values_per_block, .block_bytes = q4_0_block_bytes, .columns = 1, .threads = 128, .packed_input = true }, ctx, dst_q, dst_k, dst_v, input_q8_1, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
         }
         return self.launchQuantQkv(.{ .kernel = "linear_q4_0_qkv_nobias_q8_1_f32_tile8", .values_per_block = q4_0_values_per_block, .block_bytes = q4_0_block_bytes, .columns = row_schedules.qkv4.columns, .threads = row_schedules.qkv4.threads(), .packed_input = true, .rows4_schedule = row_schedules.qkv4 }, ctx, dst_q, dst_k, dst_v, input_q8_1, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
-    }
-
-    pub fn launchLinearQ4_0QkvNoBiasQ8_1Tile8W8F32(
-        self: *KernelModule,
-        ctx: *context_mod.CudaContext,
-        dst_q: buffer_mod.DeviceBuffer,
-        dst_k: buffer_mod.DeviceBuffer,
-        dst_v: buffer_mod.DeviceBuffer,
-        input_q8_1: buffer_mod.DeviceBuffer,
-        weight_q: buffer_mod.DeviceBuffer,
-        weight_k: buffer_mod.DeviceBuffer,
-        weight_v: buffer_mod.DeviceBuffer,
-        rows: usize,
-        in_dim: usize,
-        q_out_dim: usize,
-        kv_out_dim: usize,
-    ) driver_mod.Error!void {
-        return self.launchQuantQkv(.{ .kernel = "linear_q4_0_qkv_nobias_q8_1_f32_tile8_w8", .values_per_block = q4_0_values_per_block, .block_bytes = q4_0_block_bytes, .columns = q4_0_col_tile8, .threads = q4_0_tiled_threads, .packed_input = true }, ctx, dst_q, dst_k, dst_v, input_q8_1, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
     }
 
     pub fn launchLinearQ4_0QkvNoBiasTile8F32(
