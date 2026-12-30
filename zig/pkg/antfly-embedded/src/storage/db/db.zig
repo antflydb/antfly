@@ -221501,6 +221501,22 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
         var progress = (try apply_state.loadProgress(alloc, db.core.store, cfg.name)).?;
         try std.testing.expectEqual(types.indexConfigHash(db.core.index_manager.get(cfg.name).?.*), progress.config_hash);
         try std.testing.expect(progress.config_hash != types.indexConfigHash(cfg));
+
+        // An unrelated checkpoint must roll back both the in-memory change
+        // and the catalog write. A failed attempt cannot consume the fence.
+        const original = try apply_state.loadProjectionCheckpoint(alloc, db.core.store, cfg.name);
+        var unrelated = original;
+        unrelated.config_hash = 123;
+        try apply_state.saveProjectionCheckpoint(db.core.store, cfg.name, unrelated);
+        try std.testing.expectError(error.ArtifactRepairRequired, db.admitManagedIndex(cfg));
+        try std.testing.expectEqual(progress.config_hash, types.indexConfigHash(db.core.index_manager.get(cfg.name).?.*));
+        try std.testing.expectEqualDeep(unrelated, try apply_state.loadProjectionCheckpoint(alloc, db.core.store, cfg.name));
+        {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expect(try inventory.awaitingDagProjection(&read));
+        }
+        try apply_state.saveProjectionCheckpoint(db.core.store, cfg.name, original);
         progress.config_hash = types.indexConfigHash(cfg);
         progress.published_count = null;
         try std.testing.expect((try db.admitManagedIndex(cfg)) == null);

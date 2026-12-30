@@ -15169,15 +15169,6 @@ pub const IndexManager = struct {
         const entry = self.graphIndex(cfg.name) orelse return false;
         if (coverageGenerationForConfig(entry.config) != coverageGenerationForConfig(cfg) or
             !try @import("../../../api/index_metadata.zig").isDagPromotion(self.alloc, entry.config.config_json, cfg.config_json)) return false;
-        var runtime_store = try initRuntimeStore(self.alloc, store);
-        defer runtime_store.deinit();
-        {
-            var read = try runtime_store.store.beginRead();
-            defer read.abort();
-            try @import("../../../graph/dag_authority.zig").SourceFence.requireWritable(&read);
-            const namespace = (try @import("../doc_identity.zig").loadNamespaceTxn(&read)) orelse return error.GraphConstraintNotReady;
-            try @import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &read, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
-        }
         const old = entry.config;
         const json = try self.alloc.dupe(u8, cfg.config_json);
         errdefer self.alloc.free(json);
@@ -15185,7 +15176,10 @@ pub const IndexManager = struct {
         entry.config.coverage_config_fingerprint = null;
         errdefer entry.config = old;
         try populateCoverageConfigFingerprint(self.alloc, &entry.config);
-        try self.persistCatalog(store);
+        try self.persistCatalogWithAtomicMutation(store, null, .{ .dag_promotion = .{
+            .prior_hash = types.indexConfigHash(old),
+            .config = &entry.config,
+        } });
         self.alloc.free(old.config_json);
         return true;
     }
@@ -15767,7 +15761,7 @@ pub const IndexManager = struct {
             if (status) |removal| removal.commit(self);
         } else {
             const scanned = if (backfill == .retained_external) backfill.retained_external.count else null;
-            try self.persistCatalogWithAtomicMutation(store, admission, if (scanned) |value| .{ .name = stored_cfg.name, .value = value } else null);
+            try self.persistCatalogWithAtomicMutation(store, admission, if (scanned) |value| .{ .dense_target = .{ .name = stored_cfg.name, .value = value } } else null);
         }
         admission_committed = true;
         if (replaces == null) self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
@@ -29182,11 +29176,16 @@ pub const IndexManager = struct {
         try self.persistCatalogWithAtomicMutation(store, null, null);
     }
 
+    const CatalogProjection = union(enum) {
+        dense_target: struct { name: []const u8, value: u64 },
+        dag_promotion: struct { prior_hash: u64, config: *const types.IndexConfig },
+    };
+
     fn persistCatalogWithAtomicMutation(
         self: *IndexManager,
         store: anytype,
         atomic_mutation: ?AtomicCatalogMutation,
-        dense_target: ?struct { name: []const u8, value: u64 },
+        projection: ?CatalogProjection,
     ) !void {
         const data = try serializeCatalog(self.alloc, self);
         defer self.alloc.free(data);
@@ -29196,7 +29195,16 @@ pub const IndexManager = struct {
         errdefer txn.abort();
         try @import("../relational/integrity/topology.zig").requireUnfencedOrUnchanged(&txn, index_catalog_key, data);
         try txn.put(index_catalog_key, data);
-        if (dense_target) |target| try @import("../dense_artifact_counters.zig").stageScannedTarget(self.alloc, &txn, target.name, target.value);
+        if (projection) |effect| switch (effect) {
+            .dense_target => |target| try @import("../dense_artifact_counters.zig").stageScannedTarget(self.alloc, &txn, target.name, target.value),
+            .dag_promotion => |promotion| {
+                const cfg = promotion.config.*;
+                try @import("../../../graph/dag_authority.zig").SourceFence.requireWritable(&txn);
+                const namespace = (try @import("../doc_identity.zig").loadNamespaceTxn(&txn)) orelse return error.GraphConstraintNotReady;
+                try @import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &txn, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
+                try apply_state.rebindProjectionConfigTxn(&txn, cfg.name, promotion.prior_hash, types.indexConfigHash(cfg));
+            },
+        };
         if (atomic_mutation) |mutation| switch (mutation) {
             .batch => |batch| {
                 for (batch.puts) |write| try txn.put(write.key, write.value);

@@ -610,6 +610,24 @@ pub fn saveProjectionCheckpoint(store: anytype, index_name: []const u8, checkpoi
     }}, .replace);
 }
 
+/// The caller verified a policy-only change to the same physical projection.
+/// Never certify an unbound cursor or repair a mismatched configuration here.
+pub fn rebindProjectionConfigTxn(txn: anytype, name: []const u8, prior: u64, next: u64) !void {
+    const progress = (loadProgressTxn(txn, name) catch |err| switch (err) {
+        error.InvalidDerivedApplyState => return error.ArtifactRepairRequired,
+        else => return err,
+    }) orelse return;
+    if (progress.config_hash == 0) return;
+    if (progress.config_hash != prior) return error.ArtifactRepairRequired;
+    // Preserve the applied sequence, lifecycle and WAL boundary while
+    // revoking the old identity's count and completion certificate.
+    try applyProgressUpdateTxn(txn, .{
+        .index_name = name,
+        .sequence = progress.applied_sequence,
+        .config_hash = next,
+    }, .advance);
+}
+
 pub fn clearAppliedSequence(store: anytype, index_name: []const u8) !void {
     var runtime = try initRuntimeStore(std.heap.page_allocator, store);
     defer runtime.deinit();
