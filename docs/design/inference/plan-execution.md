@@ -18953,9 +18953,10 @@ CUDA keeps its verify path.
   decoder runtime's shared-KV prefill. All three stay for E2B/E4B media
   (on the prepared runtime until the vision towers move), A4B, Qwen3-VL
   and DeepSeek V4.
-- Qwen3-VL generation was not measured: neither Metal host has a Qwen3-VL
-  generation checkpoint, and the reranker GGUF does not load as a
-  generator (`InvalidGgufProjector`).
+- Qwen3-VL generation was not measured. Qwen/Qwen3-VL-2B-Instruct-GGUF
+  (`q4-k-m-bundle-v1`, pulled to stinkbug) fails at prefill on both routes
+  with `InvalidQwen3VlArchitectureContract`: the live executor and
+  `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=0`, both on text prompts.
 - A planned prefill's last chunk (a new row count) still compiles its
   schedules again. With shared guides and row-banded outcomes, its
   optional entries are deferred on the first chunk's record. Not yet
