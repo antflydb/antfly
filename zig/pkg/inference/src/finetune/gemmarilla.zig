@@ -141,18 +141,24 @@ pub fn updateParams(cb: *const CB, params: []const Param, gradients: []const CT,
 
 pub const Gradient = struct { loss: f32, dy: CT, scale: f32 };
 
-/// Regress onto the same frozen reader's memory for just the labeled passages.
-pub fn distill(a: A, cb: *const CB, variant: Reader, rows: []const f32, gold: []const usize, prediction: CT) !Gradient {
+pub fn evidenceRows(a: A, rows: []const f32, gold: []const usize) ![]f32 {
     if (rows.len < p.input * 2 or rows.len > p.input * 4097 or rows.len % p.input != 0) return error.InvalidTrainingVectors;
     if (gold.len == 0 or gold.len >= rows.len / p.input - 1) return error.InvalidEvidence;
     const docs = try a.alloc(f32, gold.len * p.input);
-    defer a.free(docs);
+    errdefer a.free(docs);
     var seen: std.StaticBitSet(4096) = .empty;
     for (gold, 0..) |index, i| {
         if (index >= rows.len / p.input - 1 or seen.isSet(index)) return error.InvalidEvidence;
         seen.set(index);
         @memcpy(docs[i * p.input ..][0..p.input], rows[(index + 1) * p.input ..][0..p.input]);
     }
+    return docs;
+}
+
+/// Regress onto the same frozen reader's memory for just the labeled passages.
+pub fn distill(a: A, cb: *const CB, variant: Reader, rows: []const f32, gold: []const usize, prediction: CT) !Gradient {
+    const docs = try evidenceRows(a, rows, gold);
+    defer a.free(docs);
     const tensor = try variant.readTensor(cb, a, docs, rows[0..p.input]);
     defer cb.free(tensor);
     const dy = try cb.primSubtract(prediction, tensor);

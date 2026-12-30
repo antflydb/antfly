@@ -22,11 +22,18 @@ const A = std.mem.Allocator;
 const checkpoint = @import("../models/gemmarilla_checkpoint.zig");
 const projection = @import("../models/gemmarilla_projection.zig");
 
-const Example = struct {
+pub const Example = struct {
     vectors: []const u8,
     evidence: []const usize = &.{},
     prompt_ids: []const i64 = &.{},
     answer_ids: []const i64 = &.{},
+
+    pub fn readVectors(item: Example, temp: A) ![]const f32 {
+        if (std.mem.indexOfScalar(u8, item.vectors, 0) != null) return error.InvalidVectorPath;
+        const bytes = try file.readFileMax(temp, item.vectors, 4097 * projection.input * 4);
+        if (bytes.len % (projection.input * 4) != 0) return error.InvalidTrainingVectors;
+        return std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(bytes)));
+    }
 };
 
 pub fn train(a: A, io: std.Io, args: direct.Args) !void {
@@ -89,10 +96,7 @@ pub fn train(a: A, io: std.Io, args: direct.Args) !void {
             defer arena.deinit();
             const temp = arena.allocator();
             const item = try std.json.parseFromSliceLeaky(Example, temp, line, .{});
-            if (std.mem.indexOfScalar(u8, item.vectors, 0) != null) return error.InvalidVectorPath;
-            const bytes = try file.readFileMax(temp, item.vectors, 4097 * projection.input * 4);
-            if (bytes.len % (projection.input * 4) != 0) return error.InvalidTrainingVectors;
-            const rows = std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(bytes)));
+            const rows = try item.readVectors(temp);
             var tape = if (full) |*m| try m.forward(rows) else null;
             defer if (tape) |*t| t.deinit();
             const x = if (head != null) try trainer.features(temp, cb, base.reader, rows) else null;

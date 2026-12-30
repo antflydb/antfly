@@ -97,6 +97,45 @@ pub const Weights = struct {
     }
 };
 
+/// Keep the same decoder and tokenizer across evaluation examples. Each
+/// call uses the serving decoder with a new KV pool and no reference tokens.
+pub const PooledDecoder = struct {
+    backend: Backend,
+    tok: tokenizer.Tokenizer,
+
+    pub fn init(path: []const u8, cuda: bool) !PooledDecoder {
+        const hf = try @import("../models/tokenizer_loader.zig").loadHuggingFaceTokenizerFromDir(a, path);
+        const tok = hf.tokenizer();
+        errdefer tok.deinitTokenizer();
+        return .{ .tok = tok, .backend = try Backend.init(path, cuda) };
+    }
+
+    pub fn deinit(self: *PooledDecoder) void {
+        self.backend.deinit();
+        self.tok.deinitTokenizer();
+    }
+
+    pub fn generate(self: *PooledDecoder, tmp: std.mem.Allocator, ids: []const i64, memory: []const f32, limit: usize) ![]const u8 {
+        if (limit == 0 or limit > 512) return error.InvalidMaxTokens;
+        const generated = try decode(&self.backend, ids, memory, limit, .{ .native_call_policy = .in_process });
+        defer a.free(generated);
+        return decodeAnswer(tmp, self.tok, generated);
+    }
+};
+
+pub fn decodeAnswer(tmp: std.mem.Allocator, tok: tokenizer.Tokenizer, generated: []const i64) ![]const u8 {
+    var answer_ids: [512]i32 = undefined;
+    var n: usize = 0;
+    for (generated) |id| {
+        if (id == 1 or id == 50 or id == 106) break;
+        if (n == answer_ids.len or id < 0 or id >= 262144) return error.InvalidAnswerToken;
+        answer_ids[n] = @intCast(id);
+        n += 1;
+    }
+    const result = try tok.decodeText(tmp, answer_ids[0..n]);
+    return std.mem.trim(u8, result, " \t\r\n");
+}
+
 const factory = @import("../architectures/session_factory.zig");
 const Backend = struct {
     session: @import("../backends/backends.zig").Session,
@@ -423,15 +462,7 @@ pub const Service = struct {
         defer if (lease) |*held| held.release();
         const generated = try decode(&qa.dec, ids, memory, limit, control);
         defer a.free(generated);
-        var answer_ids: [512]i32 = undefined;
-        var n: usize = 0;
-        for (generated) |id| {
-            if (id == 1 or id == 50 or id == 106) break;
-            answer_ids[n] = @intCast(id);
-            n += 1;
-        }
-        const result = try tok.decodeText(tmp, answer_ids[0..n]);
-        const trimmed = std.mem.trim(u8, result, " \t\r\n");
+        const trimmed = try decodeAnswer(tmp, tok, generated);
         const reject = policy == .required and !copy.supported(evidence.?.window_text, trimmed);
         return .{ .reader = reader, .prompt_ids = ids, .generated_ids = try tmp.dupe(i64, generated), .answer = if (reject) "UNKNOWN" else trimmed, .evidence = evidence };
     }

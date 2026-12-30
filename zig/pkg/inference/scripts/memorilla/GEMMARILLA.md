@@ -173,6 +173,60 @@ To include the CUDA training and serving round trip in the focused tests,
 set `ANTFLY_TEST_GEMMARILLA_READER` to the released file before running
 `test-inference` with `-Dtest-architectures=gpt -Dcuda=true -Dtest-filter=Gemmarilla`.
 
+## Evaluate held-out examples
+
+Reserve questions before fitting. Use a development split to choose the
+learning rate and epoch count. Save the final held-out split for a single
+comparison after those decisions. Keep alternate prompts, paraphrases and
+counterfactuals from the same question family on one side of the split.
+
+Run the same precomputed inputs through the release and either or both
+trained readers. The first JSONL file is the training manifest used to
+check overlap. Concatenate the training manifests if a checkpoint was
+warm-started or the readers saw different training examples.
+
+```sh
+"$DEV" gpt eval-gemmarilla --model "$GEMMARILLA/model.safetensors" \
+  train.jsonl heldout.jsonl --projection support.projection \
+  --full-reader support.safetensors --decoder "$DECODER" --max-tokens 32 \
+  > comparison.jsonl
+```
+
+Both checkpoint flags are optional. Use the released file that matches
+the checkpoints. Supply one or both types of label on each held-out line.
+
+- `vectors` and `evidence` measure memory MSE against the **released**
+  reader given only the supporting passages. Lower is better. Omit
+  `--decoder` when evaluating evidence alone.
+- `vectors`, `prompt_ids` and `answer_ids` measure generated answer quality.
+  Use the same format as answer supervision. Generation is greedy, with
+  fresh KV state and a fixed cap of 64 tokens by default. Reference IDs
+  never enter the decoder. The scorer strips terminal stop IDs, folds
+  ASCII case, removes ASCII punctuation and English articles, and
+  collapses whitespace. It preserves article-only labels such as "A".
+  Exact match compares normalized strings. F1 counts overlapping words,
+  including repeats up to their frequency in the reference. One reference
+  is supported per question.
+- For both metrics on the same example, include all four fields. Only
+  evaluation accepts both label types together.
+
+The command rejects exact training question vectors or matching nonempty
+prompt ID sequences in the held-out file, and duplicate full vector inputs
+within it. It counts rows sharing at least one exact training passage in
+`shared_passage_examples`. Shared documents are allowed because multiple
+questions may use one corpus. Checks depend on the supplied training
+manifest and byte-identical inputs. Check source IDs and near duplicates
+separately, especially after changing tokenizers or encoders.
+
+Standard output contains one JSON record per example and model, followed
+by one summary per model on success. Discard partial output on failure.
+Indices start at one. No raw prompts, answers or vectors are logged.
+The summaries average over labeled examples separately for each metric.
+Missing means are null. `fixed` and `regressed` count exact-match gains
+and losses relative to the release. `lower_mse` and `higher_mse` count
+memory improvements and regressions. Inspect both directions before
+promoting a checkpoint.
+
 ### Initial GB10 checks
 
 A Debug CUDA smoke run used the general reader, one fixed example per
@@ -204,3 +258,44 @@ On the one-document answer fixture, the native full-reader run started at
 for the reader forward pass, so their initial answer losses can differ.
 These figures describe individual training examples. Use a separate test
 set for model selection.
+
+### Held-out pilot on GB10
+
+Starting from the general release, train one projection and one full
+reader for a single pass over the same 32 SQuAD v2 training questions
+with evidence distillation and the default Adam settings. The evaluation
+uses 48 other questions from the validation split and 12 synthetic pairs.
+In each pair the ordered passages stay fixed while the question switches
+which entity to answer about.
+
+The source was a local cache from the Gemmarilla semantic evidence study.
+Take original examples in cache order with two to eight passages and a
+reference of at most six words. Require the answer as a case-insensitive
+substring of exactly one passage and use that passage as a proxy label.
+Skip repeated questions and reused SQuAD passages. The synthetic pairs
+are the first 12 entity/swap pairs from seed 9417, with passage order
+aligned. There was no exact vector overlap with training for either
+questions or passages. The earlier study used different passage selection
+for training and validation. This subset is deliberately small and
+answerable, so the numbers cannot be compared to official SQuAD scores.
+
+Use the released EmbeddingGemma 2 preprocessing with FP16-rounded
+vectors, the release's TriviaQA prompt for short answers, Gemma 4 E4B IT
+and a 32-token cap. Training and evaluation ran in native Zig/CUDA.
+The offline input preparation used the local PyTorch encoder. An
+independent PyTorch run checked each reader's memory MSE.
+
+| Reader | SQuAD MSE ↓ | SQuAD exact | SQuAD F1 ↑ | Paired MSE ↓ | Paired exact | Both answers correct |
+|---|---:|---:|---:|---:|---:|---:|
+| Released | 0.42035 | 7/48 | 0.3344 | 0.22875 | 2/24 | 0/12 |
+| Projection | 0.41660 | 7/48 | 0.3094 | 0.22829 | 2/24 | 0/12 |
+| Full reader | 0.38410 | 8/48 | 0.3469 | 0.23230 | 2/24 | 0/12 |
+
+Across all 216 outputs, native and PyTorch memory MSE differed by less
+than 2.7e-7 per example. The full reader corrected one SQuAD miss and
+lost no exact matches. Its mean F1 change was +0.0125, with a 95% paired
+bootstrap interval of −0.025 to +0.0625 (10,000 resamples, seed 126).
+The projection improved MSE on all 48 questions while mean F1 fell.
+The paired test gives no evidence that either checkpoint improves
+selection between competing facts. Keep the released reader as the
+default until a larger independent answer evaluation supports a change.
