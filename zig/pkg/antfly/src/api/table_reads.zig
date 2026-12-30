@@ -115,7 +115,9 @@ fn catalogRouteFenceForGroup(
         if (cancellation) |token| fence.admission_cancellation = token;
         return fence;
     }
-    const snapshot = try table_catalog.routedGroupIdSnapshotUntil(alloc, catalog, table_name, group_id, catalog.deadlineFrom(budget));
+    var route_budget = budget;
+    if (cancellation) |token| route_budget.cancellation = token;
+    const snapshot = try table_catalog.routedGroupIdSnapshotWithBudget(alloc, catalog, table_name, group_id, route_budget);
     const route = snapshot.route orelse return error.CatalogRouteFenceRequired;
     return .{
         .metadata_group_id = snapshot.metadata_group_id,
@@ -1818,19 +1820,19 @@ const RoutePinnedCatalog = struct {
     // a bulk projection here loses sources that deliberately expose only the
     // exact table route. Related-table reads resolve their own namespace here.
     // Fence validation still requires this request's pinned table.
-    fn resolveRoute(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: table_catalog.RouteQuery, deadline_ns: ?u64) !table_catalog.RouteResult {
+    fn resolveRoute(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: table_catalog.RouteQuery, budget: table_catalog.RoutingBudget) !table_catalog.RouteResult {
         const self = cast(ptr);
         if (self.base.vtable.resolve_route) |resolve|
-            return try resolve(self.base.ptr, alloc, table_name, query, deadline_ns);
-        return try table_catalog.resolveRoute(alloc, try self.base.routingSource(), table_name, query, deadline_ns);
+            return try resolve(self.base.ptr, alloc, table_name, query, budget);
+        return try table_catalog.resolveRouteWithBudget(alloc, try self.base.routingSource(), table_name, query, budget);
     }
 
-    fn validateRoute(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: table_catalog.RouteQuery, deadline_ns: ?u64) !table_catalog.RouteResult {
+    fn validateRoute(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: table_catalog.RouteQuery, budget: table_catalog.RoutingBudget) !table_catalog.RouteResult {
         const self = cast(ptr);
         if (!std.mem.eql(u8, self.table_name, table_name)) return error.RouteIdentityNotPinned;
         if (self.base.vtable.validate_route) |validate|
-            return try validate(self.base.ptr, alloc, table_name, query, deadline_ns);
-        return try resolveRoute(ptr, alloc, table_name, query, deadline_ns);
+            return try validate(self.base.ptr, alloc, table_name, query, budget);
+        return try resolveRoute(ptr, alloc, table_name, query, budget);
     }
 
     fn routeIdentity(ptr: *anyopaque, table_name: []const u8, group_id: u64) !?metadata_api.CatalogIdentityNamespace {
@@ -6516,13 +6518,15 @@ pub const ProvisionedTableReadSource = struct {
             try fence.admission_cancellation.check();
             return activity;
         }
+        var route_budget = self.catalog.budget(deadline_ns);
+        route_budget.cancellation = cancellation;
         if (consistency == .stale) {
             var activity = self.beginPreparedRead(table_name, kind);
             errdefer if (activity) |*held| held.deinit();
             if (expected_epoch != 0) {
-                try table_catalog.validatePinnedGroupTopologyUntil(alloc, self.catalog, table_name, group_id, expected_epoch, deadline_ns);
+                try table_catalog.validatePinnedGroupTopologyWithBudget(alloc, self.catalog, table_name, group_id, expected_epoch, route_budget);
             } else {
-                _ = try table_catalog.groupTopologyEpochUntil(alloc, self.catalog, table_name, group_id, deadline_ns);
+                _ = try table_catalog.groupTopologyEpochWithBudget(alloc, self.catalog, table_name, group_id, route_budget);
             }
             return activity;
         }
@@ -6530,14 +6534,14 @@ pub const ProvisionedTableReadSource = struct {
         const epoch = if (expected_epoch != 0)
             expected_epoch
         else
-            try table_catalog.groupTopologyEpochUntil(alloc, self.catalog, table_name, group_id, deadline_ns);
-        if (expected_epoch != 0) try table_catalog.validatePinnedGroupTopologyUntil(alloc, self.catalog, table_name, group_id, epoch, deadline_ns);
+            try table_catalog.groupTopologyEpochWithBudget(alloc, self.catalog, table_name, group_id, route_budget);
+        if (expected_epoch != 0) try table_catalog.validatePinnedGroupTopologyWithBudget(alloc, self.catalog, table_name, group_id, epoch, route_budget);
         if (request) |gate_request| {
             try self.prepareReplicatedGroupRead(alloc, group_id, table_name, gate_request, consistency, fallback_to_stale_on_not_leader, timeout_ms, cancellation);
         }
         var activity = self.beginPreparedRead(table_name, kind);
         errdefer if (activity) |*held| held.deinit();
-        try table_catalog.validatePinnedGroupTopologyUntil(alloc, self.catalog, table_name, group_id, epoch, deadline_ns);
+        try table_catalog.validatePinnedGroupTopologyWithBudget(alloc, self.catalog, table_name, group_id, epoch, route_budget);
         return activity;
     }
 
@@ -17306,7 +17310,7 @@ fn executeProvisionedGraphLocal(
     } else if (req.topology_epoch == 0) {
         // Resident reopens must validate the original cut even when the
         // upstream coordinator did not supply an epoch.
-        req.topology_epoch = try table_catalog.groupTopologyEpochUntil(alloc, self.catalog, table_name, group_id, table_router.catalogBudget(self.catalog, budget).deadline_ns);
+        req.topology_epoch = try table_catalog.groupTopologyEpochWithBudget(alloc, self.catalog, table_name, group_id, table_router.catalogBudget(self.catalog, budget));
     }
 
     const gate: ProvisionedConsistencyRequest = switch (@TypeOf(req)) {
@@ -24084,7 +24088,7 @@ fn consumerTests() type {
                     return error.UnexpectedAdminRead;
                 }
                 fn freeAdmin(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
-                fn resolve(raw: *anyopaque, allocator: std.mem.Allocator, _: []const u8, query: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
+                fn resolve(raw: *anyopaque, allocator: std.mem.Allocator, _: []const u8, query: table_catalog.RouteQuery, _: table_catalog.RoutingBudget) !table_catalog.RouteResult {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     // The pinned session selects keys. Only live topology validation
                     // and the explicit compatibility path use this resolver.
@@ -24663,6 +24667,35 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 2), route.remote.node_id);
         }
 
+        test "provisioned routed searches propagate cancellation into native catalog acquisition" {
+            const Probe = struct {
+                stopped: std.atomic.Value(bool) = .init(false),
+                calls: u32 = 0,
+
+                fn acquire(raw: *anyopaque, budget: table_catalog.RoutingBudget, _: bool) !*table_catalog.RoutingGeneration {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.calls += 1;
+                    self.stopped.store(true, .release);
+                    try budget.checkpoint();
+                    return error.MissingRequestCancellation;
+                }
+            };
+            var probe = Probe{};
+            var catalog = SingleGroupReadTestCatalog.iface();
+            var callbacks = catalog.vtable.*;
+            callbacks.acquire_routing_generation = Probe.acquire;
+            catalog.ptr = &probe;
+            catalog.vtable = &callbacks;
+            var source = ProvisionedTableReadSource.init("must-not-open", catalog, raft_mod.read_gate.alreadyReadSafeBarrier());
+            _ = source.withLocalReadSource(.{ .ptr = &probe, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined } });
+            const reads = source.source();
+            try std.testing.expectError(error.Canceled, reads.graphHydrateGroupLocal(std.testing.allocator, 7001, "docs", .{
+                .keys = &.{},
+                .cancellation = db_mod.types.CancellationToken.fromAtomic(&probe.stopped),
+            }, .read_index));
+            try std.testing.expectEqual(@as(u32, 1), probe.calls);
+        }
+
         test "provisioned routed searches require derived visibility before admission" {
             const Barrier = struct {
                 waits: usize = 0,
@@ -24830,7 +24863,7 @@ fn consumerTests() type {
                 reads: usize = 0,
                 extra_byte: bool = false,
 
-                fn resolve(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
+                fn resolve(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: table_catalog.RoutingBudget) !table_catalog.RouteResult {
                     const groups = try alloc.alloc(table_catalog.CatalogGroupRoute, 2);
                     for (groups, 0..) |*group, i| {
                         const id: u64 = 7001 + @as(u64, @intCast(i));
@@ -25011,7 +25044,7 @@ fn consumerTests() type {
                     headers[1] = .{ .name = try alloc.dupe(u8, metadata_api.read_index_absence_header), .value = try alloc.dupe(u8, self.absence) };
                     return .{ .status = self.status, .headers = headers, .body = try alloc.dupe(u8, if (self.captured_only) "[]" else "not found") };
                 }
-                fn resolve(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, query: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
+                fn resolve(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, query: table_catalog.RouteQuery, _: table_catalog.RoutingBudget) !table_catalog.RouteResult {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.captured_only and (query != .group or query.group != 7)) return error.UnexpectedKeyRouting;
                     if (self.catalog_route_missing) return .not_found;
@@ -35265,7 +35298,7 @@ fn consumerTests() type {
                     };
                 }
 
-                fn resolveRoute(_: *anyopaque, allocator: std.mem.Allocator, name: []const u8, query: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
+                fn resolveRoute(_: *anyopaque, allocator: std.mem.Allocator, name: []const u8, query: table_catalog.RouteQuery, _: table_catalog.RoutingBudget) !table_catalog.RouteResult {
                     try std.testing.expectEqualStrings("docs", name);
                     const fence = (try routeFence(undefined, query.group)).?;
                     return .{ .found = .{
@@ -46042,16 +46075,16 @@ test "SQL relation lifetime snapshot cohorts retain native routes Boot authority
             };
         }
         fn freeAdmin(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
-        fn route(raw: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: ?u64) anyerror!table_catalog.RouteResult {
+        fn route(raw: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: table_catalog.RoutingBudget) anyerror!table_catalog.RouteResult {
             const fixture: *@This() = @ptrCast(@alignCast(raw));
             var selected = fixture.fence.route;
             if (fixture.wrong_descriptor) selected.execution.native_local.data_generation += 1;
             return .{ .found = .{ .metadata_group_id = fixture.fence.metadata_group_id, .metadata_incarnation = fixture.fence.metadata_incarnation, .catalog_revision = fixture.fence.catalog_revision, .table_id = fixture.fence.table_id, .topology_epoch = fixture.fence.topology_epoch, .groups = try alloc.dupe(table_catalog.CatalogGroupRoute, &.{selected}) } };
         }
-        fn validateRoute(raw: *anyopaque, alloc: std.mem.Allocator, table: []const u8, query: table_catalog.RouteQuery, deadline: ?u64) anyerror!table_catalog.RouteResult {
+        fn validateRoute(raw: *anyopaque, alloc: std.mem.Allocator, table: []const u8, query: table_catalog.RouteQuery, budget: table_catalog.RoutingBudget) anyerror!table_catalog.RouteResult {
             const fixture: *@This() = @ptrCast(@alignCast(raw));
             fixture.validations += 1;
-            return route(raw, alloc, table, query, deadline);
+            return route(raw, alloc, table, query, budget);
         }
         fn epoch(raw: *anyopaque, _: []const u8) anyerror!u64 {
             return @as(*@This(), @ptrCast(@alignCast(raw))).fence.topology_epoch;

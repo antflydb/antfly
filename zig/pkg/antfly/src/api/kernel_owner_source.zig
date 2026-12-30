@@ -187,7 +187,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
         fn get(raw: *anyopaque) *@This() {
             return @ptrCast(@alignCast(raw));
         }
-        fn resolve(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, _: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
+        fn resolve(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, _: table_catalog.RouteQuery, _: table_catalog.RoutingBudget) !table_catalog.RouteResult {
             const self = get(raw);
             // A routing lookup can wait for metadata. Even a displaced
             // owner must drop both mutation gates before consulting it.
@@ -453,7 +453,7 @@ test "retained read client search cohort drains a statement owner after the last
         fn get(raw: *anyopaque) *@This() {
             return @ptrCast(@alignCast(raw));
         }
-        fn resolve(raw: *anyopaque, a: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
+        fn resolve(raw: *anyopaque, a: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: table_catalog.RoutingBudget) !table_catalog.RouteResult {
             const f = get(raw).route;
             const groups = try a.alloc(table_catalog.CatalogGroupRoute, 1);
             groups[0] = f.route;
@@ -2274,10 +2274,10 @@ test "source owner routed admission preserves the fence clock" {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             return .{ .nanoseconds = self.now };
         }
-        fn resolve(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, deadline: ?u64) !table_catalog.RouteResult {
+        fn resolve(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, route_budget: table_catalog.RoutingBudget) !table_catalog.RouteResult {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            try table_catalog.RoutingBudget.initIo(deadline, self.io).checkpoint();
-            try std.testing.expectEqual(self.now + std.time.ns_per_s, deadline.?);
+            try route_budget.checkpoint();
+            try std.testing.expectEqual(self.now + std.time.ns_per_s, route_budget.deadline_ns.?);
             self.calls += 1;
             return .not_found;
         }
@@ -2375,7 +2375,7 @@ test "source owner lookup and descriptor admission preserve one cancellable cata
 
 test "source owner fenced descriptor disappearance is availability not absence" {
     const Fixture = struct {
-        fn resolve(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
+        fn resolve(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: table_catalog.RoutingBudget) !table_catalog.RouteResult {
             const groups = try alloc.alloc(table_catalog.CatalogGroupRoute, 1);
             groups[0] = .{ .group_id = 7, .range_id = 7, .identity_namespace = .{ .table_id = 1, .shard_id = 7, .range_id = 7 } };
             return .{ .found = .{ .metadata_group_id = 1, .metadata_incarnation = null, .catalog_revision = 1, .table_id = 1, .topology_epoch = 1, .groups = groups } };
@@ -2445,7 +2445,7 @@ test "ordered history routed read rejects unsupported barriers and leader loss b
         captures: usize = 0,
         validations: usize = 0,
         frozen: ?read_gate.ReadSafetyBarrier.FrozenProof = null,
-        fn resolve(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
+        fn resolve(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: table_catalog.RouteQuery, _: table_catalog.RoutingBudget) !table_catalog.RouteResult {
             const groups = try alloc.alloc(table_catalog.CatalogGroupRoute, 1);
             groups[0] = .{ .group_id = 7, .range_id = 7, .identity_namespace = .{ .table_id = 1, .shard_id = 7, .range_id = 7 } };
             return .{ .found = .{ .metadata_group_id = 1, .metadata_incarnation = null, .catalog_revision = 1, .table_id = 1, .topology_epoch = 1, .groups = groups } };

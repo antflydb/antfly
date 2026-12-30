@@ -13996,13 +13996,10 @@ pub const ApiHttpServer = struct {
         routing.projection.free_snapshot(routing.projection.ptr, snapshot);
     }
 
-    fn apiHttpServerCatalogResolveRoute(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: table_catalog.RouteQuery, deadline_ns: ?u64) !table_catalog.RouteResult {
+    fn apiHttpServerCatalogResolveRoute(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: table_catalog.RouteQuery, budget: table_catalog.RoutingBudget) !table_catalog.RouteResult {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         const routing = self.source.routingSource() orelse return error.CatalogRoutingUnavailable;
-        // Keep the provider's compact generation lookup and translate the
-        // adapter's native monotonic deadline into the provider's clock.
-        const budget: table_catalog.RoutingBudget = .{ .io = routing.io };
-        return table_catalog.resolveRoute(alloc, routing, table_name, query, budget.deadlineFrom(.init(deadline_ns)));
+        return table_catalog.resolveRouteWithBudget(alloc, routing, table_name, query, budget);
     }
 
     fn apiHttpServerCatalogWaitForRoutingChange(ptr: *anyopaque, observed_token: metadata_api.CatalogRoutingChangeToken, deadline_ns: u64, probe_interval_ns: u64) !table_catalog.CatalogChangeWaitResult {
