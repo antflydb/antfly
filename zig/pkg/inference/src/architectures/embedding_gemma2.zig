@@ -951,10 +951,10 @@ pub fn forwardCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: C
 
 const Tap = struct { layer: usize, rows: []f32 };
 
-/// Native span readers use the pre-projection, final-normalized states and
+/// Span readers use the pre-projection, final-normalized states and
 /// one intermediate residual stream (one-based layer number).
 pub fn tokenStatesCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, layer: usize, intermediate: []f32) !CT {
-    if (cb.kind() != .native or layer == 0 or layer > cfg.num_hidden_layers or
+    if ((cb.kind() != .native and cb.kind() != .cuda) or layer == 0 or layer > cfg.num_hidden_layers or
         intermediate.len != try std.math.mul(usize, ids.len, cfg.hidden_size)) return error.InvalidInputShape;
     return forwardText(cb, allocator, cfg, ids, mask, 1, ids.len, .{ .layer = layer, .rows = intermediate });
 }

@@ -276,6 +276,119 @@ const ProjectJob = struct {
     }
 };
 
+const plans = @import("../plan/root.zig");
+const ops = @import("../ops/ops.zig");
+const CT = ops.CT;
+const CB = ops.ComputeBackend;
+
+fn unitRows(a: A, cb: *const CB, input: CT, rows: usize, width: usize) !CT {
+    const shape = [_]i64{ @intCast(rows), @intCast(width) };
+    const vector = shape[0..1];
+    const squared = try cb.multiply(input, input);
+    defer cb.free(squared);
+    const sums = try cb.primReduceSum(squared, &.{1}, &shape);
+    defer cb.free(sums);
+    const flat = try cb.primReshape(sums, vector);
+    defer cb.free(flat);
+    const norms = try cb.primSqrt(flat);
+    defer cb.free(norms);
+    const floor = try a.alloc(f32, rows);
+    defer a.free(floor);
+    @memset(floor, normalize_eps);
+    const eps = try cb.fromFloat32(floor);
+    defer cb.free(eps);
+    const small = try cb.primLessThan(norms, eps);
+    defer cb.free(small);
+    const clamped = try cb.primWhereSelect(small, eps, norms);
+    defer cb.free(clamped);
+    const divisor = try cb.primBroadcastInDim(clamped, &shape, &.{0}, vector);
+    defer cb.free(divisor);
+    return cb.primDivide(input, divisor);
+}
+
+const CopyPlan = struct {
+    a: A,
+    head: *const CopyHead,
+    weight: CT,
+    memories: []const f32,
+    slots: usize,
+    sources: []const f32,
+    count: usize,
+
+    pub fn discard(_: CopyPlan, result: Forward) void {
+        var out = result;
+        out.deinit();
+    }
+
+    pub fn run(self: CopyPlan, cb: *const CB) !Forward {
+        const a = self.a;
+        const d = self.head.width;
+        const shape = [_]i64{ @intCast(self.slots), @intCast(d) };
+        const m = try cb.fromFloat32Shape(self.memories, &.{ @intCast(self.slots), @intCast(d) });
+        defer cb.free(m);
+        const tokens = try cb.fromFloat32Shape(self.sources, &.{ @intCast(self.count), @intCast(d) });
+        defer cb.free(tokens);
+        const weight = try plans.PlanCompute.fromBackend(cb).?.adoptAs(self.weight, 0);
+        defer cb.free(weight);
+        const projected = try cb.linearNoBias(m, weight, self.slots, d, d);
+        defer cb.free(projected);
+        const q = try unitRows(a, cb, projected, self.slots, d);
+        defer cb.free(q);
+        const k = try unitRows(a, cb, tokens, self.count, d);
+        defer cb.free(k);
+        const scores = try cb.linearNoBias(q, k, self.slots, d, self.count);
+        defer cb.free(scores);
+        const logits = (try cb.multiplyScalar(scores, 1 / self.head.temperature)) orelse return error.PlanUnsupportedOp;
+        defer cb.free(logits);
+        const probs = try cb.primSoftmax(logits, @intCast(self.count));
+        defer cb.free(probs);
+        // Contract over source tokens directly. A transpose can be a
+        // strided view while linear weights are packed row-major.
+        const copied = try cb.primDotGeneral(probs, tokens, &.{ @intCast(self.slots), @intCast(self.count) }, &.{ @intCast(self.count), @intCast(d) }, &.{1}, &.{0}, &.{}, &.{});
+        defer cb.free(copied);
+        const gate_w = try cb.fromFloat32Shape(self.head.gate_weight, &.{ 1, @intCast(d) });
+        defer cb.free(gate_w);
+        const bias = try cb.fromFloat32(&.{self.head.gate_bias});
+        defer cb.free(bias);
+        const raw = try cb.linear(m, gate_w, bias, self.slots, d, 1);
+        defer cb.free(raw);
+        const gate = try cb.sigmoid(raw);
+        defer cb.free(gate);
+        const mix = try cb.primBroadcastInDim(gate, &shape, &.{0}, shape[0..1]);
+        defer cb.free(mix);
+        const delta = try cb.primSubtract(copied, m);
+        defer cb.free(delta);
+        const weighted = try cb.multiply(delta, mix);
+        defer cb.free(weighted);
+        const soft = try cb.add(m, weighted);
+        defer cb.free(soft);
+
+        const host_logits = try cb.toFloat32(logits, a);
+        errdefer a.free(host_logits);
+        const host_gate = try cb.toFloat32(gate, a);
+        errdefer a.free(host_gate);
+        return .{ .allocator = a, .slots = self.slots, .sources = self.count, .width = d, .logits = host_logits, .gate = host_gate, .soft_output = try cb.toFloat32(soft, a) };
+    }
+};
+
+/// The research head is host-resident. Borrow its 64 MiB query matrix
+/// for this plan only, without creating another resident weight copy.
+pub fn forwardPlanned(a: A, cache: *plans.Cache, head: *const CopyHead, memories: []const f32, slots: usize, sources: []const f32, source_count: usize) !Forward {
+    const native = @import("../ops/native_compute.zig");
+    if (slots == 0 or source_count == 0 or memories.len != slots * head.width or sources.len != source_count * head.width) return error.InvalidCopyGeometry;
+    var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+    defer store.deinitOwned();
+    var compute = native.NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const weight = try compute.makeBuf(head.query_weight, false);
+    defer cb.free(weight);
+    _ = try compute.withLogicalShape(weight, &.{ @intCast(head.width), @intCast(head.width) });
+    const key = plans.key("memory-copy", &.{ slots, source_count, head.width });
+    const context = CopyPlan{ .a = a, .head = head, .weight = weight, .memories = memories, .slots = slots, .sources = sources, .count = source_count };
+    return try plans.runOnce(a, cb, cache, key, .hidden, CopyPlan, context) orelse error.PlanUnsupportedOp;
+}
+
 /// Section 1.5: `uq = normalize(m @ Wq^T)`, `ut = normalize(E)`,
 /// `logits = uq @ ut^T / tau`, `probs = softmax(logits)`, `copied = probs @ E`,
 /// `g = sigmoid(m . w + b)`, `soft = g * copied + (1 - g) * m`.
@@ -1125,6 +1238,19 @@ test "memorilla copy head forward matches the torch reference" {
     try testing.expectApproxEqAbs(@as(f32, 0.70056719), fwd.gate[1], 1e-6);
     const expected_soft = [_]f32{ 0.99825019, 0.98254329, 0.03250165, -0.44426903, 0.47126177, 0.99999869, 0.99999869, 0.62097681 };
     for (fwd.soft_output, expected_soft) |o, e| try testing.expectApproxEqAbs(e, o, 1e-5);
+
+    var cache = plans.Cache.init(a, .{});
+    defer cache.deinit();
+    for ([_][]const f32{ &sources, &(@as([12]f32, @splat(0))) }) |tokens| {
+        var reference = try forward(a, &head, &memories, 2, tokens, 3);
+        defer reference.deinit();
+        var planned = try forwardPlanned(a, &cache, &head, &memories, 2, tokens, 3);
+        defer planned.deinit();
+        for (reference.logits, planned.logits) |want, got| try testing.expectApproxEqAbs(want, got, 1e-4);
+        for (reference.gate, planned.gate) |want, got| try testing.expectApproxEqAbs(want, got, 1e-6);
+        for (reference.soft_output, planned.soft_output) |want, got| try testing.expectApproxEqAbs(want, got, 1e-5);
+    }
+    try testing.expectEqual(1, cache.stats.hits);
 
     // The pre-projected entry point gives the same result.
     var again = try forwardProjected(a, &head, projected, &memories, 2, &sources, 3);

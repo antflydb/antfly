@@ -173,6 +173,8 @@ pub fn acquireResidentModel(manager: *manager_mod.ModelManager, directory: []con
 }
 
 pub const Options = struct {
+    /// Local runner only. Ordinary generation leaves this null.
+    trace: ?*@import("memorilla_hybrid_service.zig").Trace = null,
     request_limits: platform.resource_policy.InferenceRequestLimits = .{},
     /// Hybrid span-window bundles only: overrides the bundle protocol's gate
     /// policy (`always` keeps the evidence window in every prompt, `learned`
@@ -419,7 +421,7 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
         try encoder_model.verifyMemorillaIdentityWithControl(encoder_control);
         try decoder_model.verifyMemorillaIdentityWithControl(decoder_control);
         try factory.requireMemorillaCudaExecution(&reader_backend);
-        const memories = try memory_pipeline.forward(&reader_backend, backing, reader.bundle.config, .{ .documents = docs, .question = query, .padding_mask = mask, .batch = 1, .num_documents = documents.len, .max_document_rows = profile.max_documents }, null);
+        const memories = try memory_pipeline.read(&reader.plan_cache, &reader_backend, backing, reader.bundle.config, .{ .documents = docs, .question = query, .padding_mask = mask, .batch = 1, .num_documents = documents.len, .max_document_rows = profile.max_documents });
         defer reader_backend.free(memories);
         try factory.requireMemorillaCudaExecution(&reader_backend);
         try control.check();

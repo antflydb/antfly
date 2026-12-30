@@ -1261,6 +1261,30 @@ test "Memorilla span head forward matches the PyTorch reference on a tiny head" 
     for (logits.end, want_end) |got, want| try std.testing.expectApproxEqAbs(want, got, 2e-4);
 }
 
+test "Gemmarilla planned span head matches the host oracle with fresh features and document boundaries" {
+    const plans = @import("../plan/root.zig");
+    const a = std.testing.allocator;
+    var cpu = try plans.TestBackend.init(a);
+    defer cpu.deinit(a);
+    var cache = plans.Cache.init(a, .{});
+    defer cache.deinit();
+    var head = try tinyHead(a, 4, 2);
+    defer head.deinit();
+    var device = try @import("gemmarilla_span_device.zig").DeviceHead.init(a, &cpu.cb, &head);
+    defer device.deinit();
+    var features: [4 * 6]f32 = undefined;
+    for ([_][2]usize{ .{ 2, 2 }, .{ 1, 3 } }) |counts| {
+        for (&features, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7 + counts[0])) / 7 - 0.4;
+        var expected = try forward(a, null, &head, &features, &counts);
+        defer expected.deinit();
+        var actual = try device.forward(&cache, a, &head, &features, &counts);
+        defer actual.deinit();
+        for (expected.start, actual.start) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-4);
+        for (expected.end, actual.end) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-4);
+    }
+    try std.testing.expectEqual(1, cache.stats.hits);
+}
+
 test "Memorilla Metal span head matches the host oracle" {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;

@@ -22,14 +22,25 @@ const CB = ops.ComputeBackend;
 const CT = ops.CT;
 const A = std.mem.Allocator;
 
+const plans = @import("../plan/root.zig");
 const Pair = struct {
     weight: CT,
     bias: CT,
     fn linear(self: Pair, cb: *const CB, x: CT, rows: usize, width: usize, out: usize) !CT {
-        return cb.linear(x, self.weight, self.bias, rows, width, out);
+        const plan = plans.PlanCompute.fromBackend(cb).?;
+        const w = try plan.adopt(self.weight);
+        defer cb.free(w);
+        const b = try plan.adopt(self.bias);
+        defer cb.free(b);
+        return cb.linear(x, w, b, rows, width, out);
     }
     fn norm(self: Pair, cb: *const CB, x: CT, width: usize) !CT {
-        return cb.layerNorm(x, self.weight, self.bias, width, 1e-5);
+        const plan = plans.PlanCompute.fromBackend(cb).?;
+        const w = try plan.adopt(self.weight);
+        defer cb.free(w);
+        const b = try plan.adopt(self.bias);
+        defer cb.free(b);
+        return cb.layerNorm(x, w, b, width, 1e-5);
     }
 };
 
@@ -93,8 +104,27 @@ pub const DeviceHead = struct {
         self.* = undefined;
     }
 
-    pub fn forward(self: *const DeviceHead, a: A, head: *const span.Head, features: []const f32, counts: []const usize) !span.Logits {
-        const cb = self.cb;
+    pub fn forward(self: *const DeviceHead, cache: *plans.Cache, a: A, head: *const span.Head, features: []const f32, counts: []const usize) !span.Logits {
+        const Forward = struct {
+            device: *const DeviceHead,
+            allocator: A,
+            head: *const span.Head,
+            features: []const f32,
+            counts: []const usize,
+            pub fn run(f: @This(), backend: *const CB) !span.Logits {
+                return f.device.forwardOps(backend, f.allocator, f.head, f.features, f.counts);
+            }
+            pub fn discard(_: @This(), result: span.Logits) void {
+                var logits = result;
+                logits.deinit();
+            }
+        };
+        const f = Forward{ .device = self, .allocator = a, .head = head, .features = features, .counts = counts };
+        const key = plans.key("gemma-span", &.{ features.len, counts.len, head.width, head.hidden, head.heads, self.layers.len });
+        return try plans.runOnce(a, self.cb.*, cache, key, .hidden, Forward, f) orelse error.PlanUnsupportedOp;
+    }
+
+    fn forwardOps(self: *const DeviceHead, cb: *const CB, a: A, head: *const span.Head, features: []const f32, counts: []const usize) !span.Logits {
         var rows: usize = 0;
         for (counts) |n| rows = try std.math.add(usize, rows, n);
         if (rows == 0 or rows > 1024 or features.len != rows * head.width or counts.len > head.max_documents) return error.InvalidMemorillaStates;
@@ -118,7 +148,9 @@ pub const DeviceHead = struct {
         defer cb.free(projection);
         const normalized = try self.projected_norm.norm(cb, projection, h);
         defer cb.free(normalized);
-        const concat = try cb.concatRows2D(a, self.null_row, normalized, 1, rows, h);
+        const null_row = try plans.PlanCompute.fromBackend(cb).?.adopt(self.null_row);
+        defer cb.free(null_row);
+        const concat = try cb.concatRows2D(a, null_row, normalized, 1, rows, h);
         defer cb.free(concat);
         const offsets = try cb.fromFloat32Shape(positions, &.{ @intCast(n), @intCast(h) });
         defer cb.free(offsets);

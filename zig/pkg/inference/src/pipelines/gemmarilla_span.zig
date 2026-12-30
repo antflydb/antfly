@@ -16,6 +16,8 @@
 //! Optional Gemmarilla evidence selector. Only the bidirectional head and
 //! span search are shared with Qwen. The encoder, ID space and profile differ.
 const std = @import("std");
+const plans = @import("../plan/root.zig");
+
 const span = @import("memorilla_span.zig");
 const encoder = @import("../architectures/embedding_gemma2.zig");
 const model = @import("../models/memorilla.zig");
@@ -120,7 +122,7 @@ fn normalizeRows(dest: []f32, values: []const f32, offset: usize, width: usize, 
     }
 }
 
-fn tokenFeatures(a: A, cb: *const CB, cfg: encoder.Config, ids: []const i64, offset: usize, dest: []f32, width: usize) !void {
+fn tokenFeatures(a: A, cache: *plans.Cache, cb: *const CB, cfg: encoder.Config, ids: []const i64, offset: usize, dest: []f32, width: usize) !void {
     const mask = try a.alloc(i64, ids.len);
     defer a.free(mask);
     @memset(mask, 1);
@@ -128,19 +130,26 @@ fn tokenFeatures(a: A, cb: *const CB, cfg: encoder.Config, ids: []const i64, off
     const tap = try a.alloc(f32, if (dual) ids.len * 512 else 0);
     defer a.free(tap);
     const channels: usize = if (dual) 512 else 768;
-    const values = if (cb.kind() == .cuda) blk: {
-        if (comptime !@import("build_options").enable_cuda) return error.CudaNotEnabled;
-        const gpu: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        const output = try a.alloc(f32, ids.len * channels);
-        errdefer a.free(output);
-        const pooled = try gpu.runEmbeddingGemma2WithStates(a, cfg.resident orelse return error.UnsupportedEmbeddingGemma2Backend, .{ .token_ids = ids }, mask, 1, ids.len, 768, cb.execution_control, if (dual) .{ .dual = .{ .layer = 16, .intermediate = tap, .final = output } } else .{ .projected = output });
-        a.free(pooled);
-        break :blk output;
-    } else blk: {
-        const states = if (dual) try encoder.tokenStatesCT(cb, a, cfg, ids, mask, 16, tap) else try encoder.forwardCT(cb, a, cfg, ids, mask, 1, ids.len);
-        defer cb.free(states);
-        break :blk try cb.toFloat32(states, a);
+    const States = struct {
+        allocator: A,
+        config: encoder.Config,
+        ids: []const i64,
+        mask: []const i64,
+        tap: []f32,
+        pub fn run(f: @This(), backend: *const CB) !@import("../ops/ops.zig").CT {
+            if (f.tap.len != 0) return encoder.tokenStatesCT(backend, f.allocator, f.config, f.ids, f.mask, 16, f.tap);
+            return encoder.forwardCT(backend, f.allocator, f.config, f.ids, f.mask, 1, f.ids.len);
+        }
     };
+    var scalars: [encoder.Config.max_layers]f32 = undefined;
+    try encoder.prepareBackend(cb, cfg, ids.len, &scalars);
+    var config = cfg;
+    config.layer_scalars = &scalars;
+    const f = States{ .allocator = a, .config = config, .ids = ids, .mask = mask, .tap = tap };
+    const key = plans.key("embedding_gemma2:span", &.{ ids.len, width });
+    const states = try plans.runDetached(a, cb.*, cache, key, .hidden, States, f) orelse return error.PlanUnsupportedOp;
+    defer cb.free(states);
+    const values = try cb.toFloat32(states, a);
     defer a.free(values);
     if (values.len != ids.len * channels) return error.InvalidMemorillaStates;
     try normalizeRows(dest, values, offset, channels, width, 0);
@@ -297,7 +306,7 @@ pub const Loaded = struct {
     device: ?@import("gemmarilla_span_device.zig").DeviceHead = null,
 
     pub fn prepare(self: *Loaded, a: A, cb: *const CB) !void {
-        if (cb.kind() == .cuda) self.device = try @import("gemmarilla_span_device.zig").DeviceHead.init(a, cb, &self.head);
+        self.device = try @import("gemmarilla_span_device.zig").DeviceHead.init(a, cb, &self.head);
     }
 
     pub fn deinit(self: *Loaded) void {
@@ -316,7 +325,7 @@ pub const Loaded = struct {
     }
 };
 
-pub fn select(a: A, io: std.Io, loaded: *const Loaded, sp: *Processor, cb: *const CB, cfg: encoder.Config, texts: []const []const u8, vectors: []const f32) !Evidence {
+pub fn select(a: A, cache: *plans.Cache, loaded: *const Loaded, sp: *Processor, cb: *const CB, cfg: encoder.Config, texts: []const []const u8, vectors: []const f32) !Evidence {
     if (texts.len < 2 or vectors.len != texts.len * 768) return error.InvalidMemorillaInput;
     const policy = loaded.policy;
     const spec = loaded.spec;
@@ -345,10 +354,11 @@ pub fn select(a: A, io: std.Io, loaded: *const Loaded, sp: *Processor, cb: *cons
             continues[total + i] = i > 0 and piece.len != 0 and !std.ascii.isWhitespace(piece[0]);
         }
         ids[ids.len - 1] = 1;
-        try tokenFeatures(a, cb, cfg, ids, prefix.len + 1, features[total * spec.width ..][0 .. doc.len * spec.width], spec.width);
+        try tokenFeatures(a, cache, cb, cfg, ids, prefix.len + 1, features[total * spec.width ..][0 .. doc.len * spec.width], spec.width);
         total += doc.len;
     }
-    var logits = if (loaded.device) |*dev| try dev.forward(a, &loaded.head, features[0 .. total * spec.width], counts) else try span.forward(a, io, &loaded.head, features[0 .. total * spec.width], counts);
+    const head = if (loaded.device) |*dev| dev else return error.MissingSpanHead;
+    var logits = try head.forward(cache, a, &loaded.head, features[0 .. total * spec.width], counts);
     defer logits.deinit();
     for (logits.start, logits.end) |s, e| if (!std.math.isFinite(s) or !std.math.isFinite(e)) return error.InvalidMemorillaStates;
     const bounds = try span.docBounds(a, counts);

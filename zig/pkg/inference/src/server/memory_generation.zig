@@ -202,14 +202,8 @@ pub const Entry = struct {
             const last = if (ids.len > 0) ids[ids.len - 1] else 0;
             return .{ .text = result.answer, .prompt_tokens = result.prompt_ids.?.len, .tokens_used = ids.len, .finish_reason = if (last == 1 or last == 50 or last == 106) "stop" else "length" };
         }
-        if (req.document_embeddings != null and req.encoder_execution_identity == null) return error.MissingEncoderIdentity;
-        if (profile.kind == .memorilla and req.document_embeddings == null) return error.MissingDocumentEmbeddings;
-        if (profile.kind == .memorilla_copy and req.document_embeddings != null) return error.UnexpectedMemorillaEmbeddings;
-        if (profile.kind != .memorilla_hybrid and req.read_mode != null) return error.UnsupportedMemorillaReadMode;
-        if (profile.kind == .memorilla and req.documents.len != 0) return error.UnexpectedDocumentText;
-        if (req.document_embeddings) |rows| try common.validateStoredRows(rows, profile.qwen().max_documents);
+        try req.validateRows(profile.qwen(), request_limits);
         if (req.documents.len != 0 or req.document_embeddings == null) try common.validateSources(req.documents);
-        try common.validateRequestLimits(request_limits, if (req.document_embeddings) |rows| rows.len else req.documents.len, req.max_new_tokens);
         try manager.ensureResourceOwnerReady();
         if (try manager_mod.memorillaServingBackend(manager, control) != backend) return error.UnsupportedMemorillaBackend;
         const reader = try memorilla.Reader.open(std.heap.smp_allocator, io, profile.qwen(), backend);

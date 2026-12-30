@@ -1183,6 +1183,27 @@ func TestInferenceRequests_PreserveDeveloperInstructions(t *testing.T) {
 	}
 }
 
+func TestMemorillaHybridRequestOmitsEmbeddings(t *testing.T) {
+	parts := make([]oapi.ContentPart, 2)
+	for i, text := range []string{"Who holds the key?", "The key holder is Jo."} {
+		require.NoError(t, parts[i].FromTextContentPart(oapi.TextContentPart{Type: oapi.TextContentPartTypeText, Text: text}))
+	}
+	content, err := json.Marshal(parts)
+	require.NoError(t, err)
+	encoded, err := json.Marshal(oapi.InferenceGenerateRequest{
+		Model:    "memory:notes",
+		Messages: []oapi.InferenceChatMessage{{Role: oapi.InferenceRoleUser, Content: oapi.ChatMessageContent(content)}},
+	})
+	require.NoError(t, err)
+	var wire map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &wire))
+	assert.NotContains(t, wire, "document_embeddings")
+	assert.Equal(t, []any{map[string]any{"role": "user", "content": []any{
+		map[string]any{"type": "text", "text": "Who holds the key?"},
+		map[string]any{"type": "text", "text": "The key holder is Jo."},
+	}}}, wire["messages"])
+}
+
 func TestInferenceGenerateRequest_OmitsSamplingAndSpeculationDefaults(t *testing.T) {
 	encoded, err := json.Marshal(oapi.InferenceGenerateRequest{
 		Model:    "target",
