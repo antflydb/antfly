@@ -374,7 +374,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 const policy = session.run_admission orelse return;
                 const model = session.model_lifetime orelse return;
                 if (self.control.native_call_policy == .require_supervision and model.close_protection == null) return;
-                const config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(if (session.backend() == .cuda) .cuda else .metal, dtype, &self.cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() }));
+                const config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(if (session.backend() == .cuda) .cuda else .metal, dtype, &self.cfg, .{ .force_sliding_trim = false }));
                 // Cyclic/selected stores require separate proven owners. This
                 // path describes only full-history ordinary request storage.
                 if (config.sliding_window_size != null) return;
@@ -1958,7 +1958,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             }
             // The device hook owns CUDA KV bytes. Both epoch pools retain
             // logical pages without allocating a second pair of host mirrors.
-            var config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(if (ctx.model.session.backend() == .cuda) .cuda else .metal, kv_dtype, &ctx.cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() }));
+            var config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(if (ctx.model.session.backend() == .cuda) .cuda else .metal, kv_dtype, &ctx.cfg, .{ .force_sliding_trim = false }));
             // The device owns a Metal page's KV. Its host mirrors are read
             // only by fallbacks, so they are mapped and left untouched rather
             // than allocated and cleared for every page of every request.

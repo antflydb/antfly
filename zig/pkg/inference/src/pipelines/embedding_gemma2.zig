@@ -1709,7 +1709,6 @@ const CohortReady = struct {
             entered = true;
         };
         for (ready[0..ready_count]) |index| self.done[index] = true;
-        if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_GROUP_BROKER_TRACE")) std.debug.print("gemma4-group-ready items={d} indexes={any}\n", .{ ready_count, ready[0..ready_count] });
         var rows: [4]PreparedGroup = undefined;
         var owners: [4]usize = undefined;
         var prepared: usize = 0;
@@ -2058,11 +2057,10 @@ fn projectCohortParts(a: std.mem.Allocator, session: Session, cb: *const Compute
         if (end < count) {
             waves[next] = .{ .session = session, .groups = groups, .refs = refs[end..mixedWaveEnd(refs[0..count], end)], .control = control, .image = refs[end].image, .max_audio_decode_working_bytes = options.max_audio_decode_working_bytes };
             live[next] = true;
-            const spawned = if (options.prepare_ahead) waves[next].start() else blk: {
+            _ = if (options.prepare_ahead) waves[next].start() else blk: {
                 waves[next].run();
                 break :blk false;
             };
-            if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_GROUP_BROKER_TRACE")) std.debug.print("gemma4-group-prepare overlap={}\n", .{spawned});
         }
         if (wave.count != 0) {
             if (cb.embedding_stage) |stage| try stage.acquire();
@@ -2087,7 +2085,6 @@ fn projectCohortParts(a: std.mem.Allocator, session: Session, cb: *const Compute
             var projected = if (image) try projectPreparedImages(true, cb, a, wave.images[0..wave.count], scratch, base, control, options.timings, null, scheduler.retained, scheduler.lane.credit(), scheduler.lane) else try projector.encodePreparedEmbeddingGemma2AudioBatchResident(cb, a, audio[0..wave.count]);
             var projection_owned = true;
             defer if (projection_owned) projected.deinit() else projected.allocator.free(projected.tokens_per_image);
-            if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_GROUP_BROKER_TRACE")) std.debug.print("gemma4-group-tower kind={s} items={d}\n", .{ if (image) "image" else "audio", projected.max_batch_executed });
             var first: usize = 0;
             for (projected.tokens_per_image, wave.indexes[0..wave.count]) |tokens, slot| {
                 const ref = wave.refs[slot];
@@ -2328,13 +2325,6 @@ fn embedVideo(a: std.mem.Allocator, session: Session, tokenizer: Tokenizer, byte
     };
     try stage.enterInitial(a, control);
     const cb = stage.backend();
-    const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    defer if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_STATS", false)) {
-        const physical = compute.ctx.device_allocations.snapshot();
-        std.log.info("embeddinggemma2 CUDA video memory frames={d} sequence={d} workspace_bytes={d} device_live_bytes={d} device_peak_bytes={d} device_limit_bytes={d} decoder_cache_bytes={d}", .{
-            inspected.frames, request.sequence, request.workspace_bytes, physical.live, physical.peak, physical.limit, compute.ctx.video_cache_budget.bytes,
-        });
-    };
     const scope = @import("antfly_image").work_control.Scope.enter(effective.imageWorkControl());
     defer scope.deinit();
     const before = MediaTransferSnapshot.init(cb);
@@ -7006,7 +6996,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
     var audio_observation = @import("../execution/runtime_observation.zig").Scope.init();
     defer audio_observation.deinit();
     const audio_before = try AudioWitness.read(session, control);
-    const qualify_source_grouped = width > 1 and audio_before.source_bf16 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_GROUPED_GEMM");
+    const qualify_source_grouped = width > 1 and audio_before.source_bf16 and false;
     stage = "prepare first audio cohort";
     const first_audio = try embedAudios(a, session, hf.tokenizer(), clips, options, session.execution_gate, control, null);
     defer {

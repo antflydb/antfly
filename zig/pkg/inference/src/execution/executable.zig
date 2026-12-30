@@ -1578,7 +1578,6 @@ test "prepared CUDA gather uses assigned control scratch and validates current e
 
 fn qualifyCudaVendorReplay(with_bias: bool, evict_before_capture: bool) !void {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    if (!@import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CUBLASLT", true)) return error.SkipZigTest;
     const a = std.testing.allocator;
     const ml = @import("ml");
     var context = @import("../backends/compute_context.zig").BackendContext.init(a, .cuda, null) catch |err| switch (err) {

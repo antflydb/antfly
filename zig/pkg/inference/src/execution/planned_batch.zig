@@ -76,10 +76,8 @@ pub const PlannedBatch = struct {
         /// text it produces alone.
         each,
 
-        /// ANTFLY_INFERENCE_PLANNED_BATCH_CUDA_WIDE=1 takes wide rows on
-        /// CUDA for measurement; its tokens are not the single-row ones.
         fn of(cb: *const ComputeBackend) Rows {
-            if (cb.kind() != .cuda or platform.env.getenvBool("ANTFLY_INFERENCE_PLANNED_BATCH_CUDA_WIDE")) return .wide;
+            if (cb.kind() != .cuda) return .wide;
             return .each;
         }
     };

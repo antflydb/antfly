@@ -49,7 +49,7 @@ fn ptr(buffer: Buffer) *anyopaque {
 }
 
 pub fn run(ctx: *Context, blas: *Blas, kernels: *Kernels, workspace: Buffer, output: Buffer, inputs: [7]Buffer, batch: usize, sequence: usize, heads: usize, relative: usize) !bool {
-    return runMode(ctx, blas, kernels, workspace, output, inputs, batch, sequence, heads, relative, !@import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_GLINER_POINTER_BATCHES"));
+    return runMode(ctx, blas, kernels, workspace, output, inputs, batch, sequence, heads, relative, true);
 }
 
 /// inputs: q, k, v, q_r, k_r, optional compact relative bucket IDs (i32,

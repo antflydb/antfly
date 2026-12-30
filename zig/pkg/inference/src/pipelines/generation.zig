@@ -1594,15 +1594,6 @@ const metalFinalHiddenFrameOwnsResidentPrefix = decoder_forward.metalFinalHidden
 
 const cudaReplayLastLogitsEnabled = decoder_forward.cudaReplayLastLogitsEnabled;
 
-// Promoted default: pending-token readback retains resident token handoff.
-// Resolve EOS before the next submission, then overlap publication with GPU
-// work for a continuing sequence. Exact-output; still guarded by
-// shouldUseCudaPendingTokenReadback (CUDA, pure-greedy, no grammar/speculation
-// /graph runtime). Explicit env values override both ways.
-fn enableCudaGreedyPendingTokenReadback() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GREEDY_PENDING_TOKEN_READBACK", true);
-}
-
 const shouldUseCudaPendingTokenReadback = decoder_routes.shouldUseCudaPendingTokenReadback;
 
 fn pendingTokenReadbackStreamingArgsValid(
@@ -1620,12 +1611,8 @@ fn pendingTokenReadbackStreamingArgsValid(
 // Explicit env values override both ways; 0 disables coalescing.
 const cudaPrefillFirstTokenCoalesceTokenLimit = decoder_prefill.firstTokenCoalesceLimit;
 
-fn enableFirstTokenTrace() bool {
-    return getenvBool("ANTFLY_INFERENCE_GENERATE_FIRST_TOKEN_TRACE");
-}
-
 fn firstTokenTopKTraceCount() usize {
-    return platform.env.getenvUsize("ANTFLY_INFERENCE_GENERATE_FIRST_TOKEN_TOP_K") orelse 0;
+    return 0;
 }
 
 fn enableGemma4MtpDebug() bool {
@@ -1757,11 +1744,6 @@ fn debugNativeWorkIds(pipeline: usize, comptime kind: []const u8, tokens: []cons
 fn debugNativeWorkSelected(enabled: bool, pipeline: usize, token: usize, stop: bool) void {
     if (!enabled) return;
     std.debug.print("native_work_selected: pipeline={d} token={d} eos_stop={}\n", .{ pipeline, token, stop });
-}
-
-fn debugFirstToken(comptime fmt: []const u8, args: anytype) void {
-    if (!enableFirstTokenTrace()) return;
-    std.debug.print("first_token_debug: " ++ fmt ++ "\n", args);
 }
 
 fn debugGemma4Mtp(comptime fmt: []const u8, args: anytype) void {
@@ -3804,7 +3786,7 @@ pub const NativeGenerationPipeline = struct {
         // too, so scheduled requests reserve ahead like a lone planned step.
         const scheduled_step = self.plannedStepServes() and self.execution_lock != null and self.scheduler_lease != null;
         decode_state.kv_reserve_ahead_tokens = if (!use_lookup and (self.plainKvEnabled() or scheduled_step))
-            platform.env.getenvUsize("ANTFLY_INFERENCE_PLANNED_STEP_RESERVE_TOKENS") orelse self.cb.traits().planned_step_reserve_tokens
+            self.cb.traits().planned_step_reserve_tokens
         else
             0;
         try decoder_storage.validateSelectedTokenBudget(config.kv_cache_mode == .select_v1, max_seq, config.kv_protected_spans);
@@ -4262,7 +4244,7 @@ pub const NativeGenerationPipeline = struct {
         // path for the rest of the request.
         const use_cuda_pending_token_readback = shouldUseCudaPendingTokenReadback(
             self.cb.kind(),
-            enableCudaGreedyPendingTokenReadback(),
+            true,
             isPureGreedyConfig(config),
             use_speculative or use_lookup,
             has_any_grammar,
@@ -5264,10 +5246,6 @@ pub const NativeGenerationPipeline = struct {
                     );
                 },
             }
-            if (cursor.options.first_token_coalesced) debugFirstToken(
-                "prefill_first_token legacy_coalesced_prefill_chunk_size from={d} to={d} seq_len={d}",
-                .{ cursor.uncoalesced_chunk_size, cursor.current_chunk_size, query_len },
-            );
             prompt_runtime.prepareChunkWindow(request, cursor.current_chunk_size);
             while (try cursor.next(nextChunkRows(&cursor, prepared, prefilled_tokens + cursor.processed, if (self.scheduler_lease) |lease| lease.prefill_chunk_size else cursor.current_chunk_size))) |attempt| {
                 defer cursor.cancel(attempt) catch {};
@@ -5690,16 +5668,13 @@ pub const NativeGenerationPipeline = struct {
         emitted_text: ?*StreamingTextState,
         work_trace: bool,
     ) !?DecodeResult {
+        _ = max_tokens;
         if (!shouldUsePrefillFirstTokenPath(
             self.cb.kind(),
             isPureGreedyConfig(config) and config.grammar == null,
             false,
             enableCudaPrefillFirstToken(),
         )) {
-            debugFirstToken(
-                "prefill_first_token disabled backend={s} max_tokens={d} pure_greedy={} enabled={}",
-                .{ @tagName(self.cb.kind()), max_tokens, isPureGreedyConfig(config), enableCudaPrefillFirstToken() },
-            );
             return null;
         }
 
@@ -5708,15 +5683,10 @@ pub const NativeGenerationPipeline = struct {
             if (!has_grammar) {
                 if (prefill_greedy_token.*) |token| {
                     prefill_greedy_token.* = null;
-                    debugFirstToken("prefill_first_token source=greedy token={d}", .{token});
                     break :blk .{ .token = token, .grammar_complete = false };
                 }
             }
             if (prefill_last_logits.*) |cached_logits| {
-                debugFirstToken(
-                    "prefill_first_token source=logits len={d} grammar={}",
-                    .{ cached_logits.len, has_grammar },
-                );
                 try self.debugFirstTokenTopLogits("first_token_top_logits_raw", cached_logits);
                 const suppress_token_ids = self.gpt_config.suppressTokenIds();
                 if (suppress_token_ids.len > 0 and firstTokenTopKTraceCount() > 0) {
@@ -5734,17 +5704,12 @@ pub const NativeGenerationPipeline = struct {
                     gbnf_grammar,
                 );
             }
-            debugFirstToken(
-                "prefill_first_token unavailable greedy={} logits={} grammar={}",
-                .{ prefill_greedy_token.* != null, prefill_last_logits.* != null, has_grammar },
-            );
             return null;
         };
 
         const next_token = outcome.token;
         if (self.shouldStopOnEos(config, next_token, work_trace)) {
             self.finishPrefillFirstTokenSchedulerTurn(0);
-            debugFirstToken("prefill_first_token eos token={d}", .{next_token});
             return .{ .tokens_generated = 0, .finish_reason = "stop" };
         }
 
@@ -5765,10 +5730,6 @@ pub const NativeGenerationPipeline = struct {
         if (outcome.grammar_complete) finish_reason = "stop";
 
         self.finishPrefillFirstTokenSchedulerTurn(1);
-        debugFirstToken(
-            "prefill_first_token returned token={d} seq_len={d} finish_reason={s}",
-            .{ next_token, seq_len.*, finish_reason },
-        );
         return .{ .tokens_generated = 1, .finish_reason = finish_reason };
     }
 
@@ -5820,8 +5781,7 @@ pub const NativeGenerationPipeline = struct {
         if (promptLookupConfigFallback(self.cb.kind(), self.gpt_config, config, media)) |reason| return reason;
         if (decoder_routes.promptLookupVerification(self.cb.kind(), self.gpt_config) == .decode_rows) {
             if (self.kv_dtype != .f16) return "unsupported_cache";
-            if (self.cb.kind() == .cuda and (self.cb.vtable.readTokenIds == null or
-                !decoder_forward.deviceTokenHandoffEnabled() or decoder_forward.gatedTokenTensorEnabled()))
+            if (self.cb.kind() == .cuda and (self.cb.vtable.readTokenIds == null))
                 return "target_verification_unavailable";
         }
         // Preserve the ordinary request's numerical route even on a miss.
@@ -6472,7 +6432,6 @@ pub const NativeGenerationPipeline = struct {
         emitted_text: ?*StreamingTextState,
         work_trace: bool,
     ) !?DecodeResult {
-        if (!enableCudaGreedyPendingTokenReadback()) return null;
         if (self.cb.kind() != .cuda) return null;
         if (self.graph_cache != null or self.compiled_partition_backend != null) return null;
         if (!pendingTokenReadbackStreamingArgsValid(on_token_fn, on_token_ctx, emitted_text)) return null;
@@ -9756,8 +9715,7 @@ pub const NativeGenerationPipeline = struct {
         // in their prefill attention; other backends keep the causal mask
         // until they are qualified with it.
         if (image_rows != null and prepared.attn_or_mask == null and (self.cb.kind() == .metal or self.cb.kind() == .cuda) and
-            gemma4_mm.imageVisibilityOnSlidingLayers(self.gpt_config) and
-            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_GEMMA4_IMAGE_VISIBILITY", true))
+            gemma4_mm.imageVisibilityOnSlidingLayers(self.gpt_config))
         {
             const image_id = try gemma4_mm.singleTokenId(allocator, self.tokenizer, "<|image|>");
             const spans = try gemma4_mm.frameVisibleSpans(allocator, expanded_encoded.ids[0..expanded_prompt_tokens], image_id);
@@ -12680,43 +12638,6 @@ const PromotedEnvGuard = struct {
     }
 };
 
-test "cuda prefill scheduling knobs promote tuned defaults with bidirectional env overrides" {
-    const allocator = std.testing.allocator;
-    const names = [_][:0]const u8{
-        "ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN",
-        "ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN_COALESCE_TOKENS",
-        "ANTFLY_INFERENCE_CUDA_GREEDY_PENDING_TOKEN_READBACK",
-    };
-    var guards: [names.len]PromotedEnvGuard = undefined;
-    var guarded: usize = 0;
-    defer for (guards[0..guarded]) |*guard| guard.restore(allocator);
-    for (names) |name| {
-        guards[guarded] = try PromotedEnvGuard.captureAndClear(allocator, name);
-        guarded += 1;
-    }
-
-    // Unset: promoted defaults.
-    try std.testing.expect(enableCudaPrefillFirstToken());
-    try std.testing.expectEqual(@as(usize, 2048), cudaPrefillFirstTokenCoalesceTokenLimit());
-    try std.testing.expect(enableCudaGreedyPendingTokenReadback());
-
-    // Explicit 0 disables.
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN", "0", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN_COALESCE_TOKENS", "0", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GREEDY_PENDING_TOKEN_READBACK", "0", 1));
-    try std.testing.expect(!enableCudaPrefillFirstToken());
-    try std.testing.expectEqual(@as(usize, 0), cudaPrefillFirstTokenCoalesceTokenLimit());
-    try std.testing.expect(!enableCudaGreedyPendingTokenReadback());
-
-    // Explicit values enable/override.
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN", "1", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN_COALESCE_TOKENS", "8", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GREEDY_PENDING_TOKEN_READBACK", "1", 1));
-    try std.testing.expect(enableCudaPrefillFirstToken());
-    try std.testing.expectEqual(@as(usize, 8), cudaPrefillFirstTokenCoalesceTokenLimit());
-    try std.testing.expect(enableCudaGreedyPendingTokenReadback());
-}
-
 test "cuda prefill first token path supports multi-token pure greedy generation" {
     try std.testing.expect(shouldUsePrefillFirstTokenPath(.cuda, true, false, true));
     try std.testing.expect(!shouldUsePrefillFirstTokenPath(.cuda, false, false, true));
@@ -13004,15 +12925,14 @@ test "execution scope KV metadata requires an attached cache and drain capabilit
         var scope = try pipeline.lockKvMetadata(&mutex);
         defer scope.deinit();
     }
-    const enabled = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_KV_METADATA_SCOPE", true);
-    try std.testing.expectEqual(@as(usize, if (enabled) 1 else 2), probe.entries);
-    try std.testing.expectEqual(@as(usize, if (enabled) 1 else 0), probe.drains);
+    try std.testing.expectEqual(@as(usize, 1), probe.entries);
+    try std.testing.expectEqual(@as(usize, 1), probe.drains);
     pipeline.cb.execution_batch_drain = null;
     {
         var scope = try pipeline.lockKvMetadata(&mutex);
         defer scope.deinit();
     }
-    try std.testing.expectEqual(@as(usize, if (enabled) 2 else 3), probe.entries);
+    try std.testing.expectEqual(@as(usize, 2), probe.entries);
     try std.testing.expect(mutex.tryLock());
     mutex.unlock();
 }
@@ -13149,7 +13069,7 @@ test "Metal ring admission excludes decode paths that require materialized KV" {
 
 test "a Metal request off the whole-model route budgets the split window ring its paged storage keeps" {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
-    if (!@import("../backends/metal_kv_storage.zig").MetalKvStorage.splitSwaKvRingEnabled() or decoder_storage.slidingTrimForced())
+    if (!@import("../backends/metal_kv_storage.zig").MetalKvStorage.splitSwaKvRingEnabled())
         return error.SkipZigTest;
     const model_config = gpt_mod.Config{ .family = .gemma, .num_hidden_layers = 6, .position_encoding = .rope, .sliding_window = 512, .sliding_window_pattern = 6, .ple_hidden_size = 256 };
     const greedy = GenerationConfig{ .temperature = 0 };

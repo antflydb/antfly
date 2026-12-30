@@ -177,12 +177,6 @@ pub const DeviceStepRequest = struct {
 };
 pub const DeviceStepResult = union(enum) { token: DeviceTokenOutcome, logits: []f32, declined };
 
-pub fn deviceTokenHandoffEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GREEDY_DEVICE_TOKEN_HANDOFF", true);
-}
-pub fn gatedTokenTensorEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GATED_TOKEN_TENSOR_DECODE", false);
-}
 pub fn metalDirectTailDefault() bool {
     return true;
 }
@@ -430,7 +424,6 @@ pub const Runtime = struct {
     pub fn deviceRoute(self: *const Runtime, state: *NativeDecodeState, request: DeviceRouteRequest) DeviceRoute {
         const kind = self.context.cb.kind();
         // Preserve the seed route's existing opt-out-before-probe behavior.
-        if (request.mode == .seed and !deviceTokenHandoffEnabled()) return .handoff_disabled;
         if (if (request.mode == .scalar) kind != .cuda and kind != .metal else kind != .cuda) return .backend_not_device;
         if (self.graph_cache != null or self.context.compiled_partition_backend != null) return .graph_blocked;
         var decode = BorrowedDecodeStateRuntime.init(state);
@@ -438,7 +431,6 @@ pub const Runtime = struct {
         if (decode.kvView() == null) return .kv_missing;
         if (request.mode != .scalar and !request.pure_greedy) return .non_greedy;
         if (request.grammar_active) return .grammar_blocked;
-        if (request.mode == .tensor and !deviceTokenHandoffEnabled()) return .handoff_disabled;
         return .eligible;
     }
 
@@ -507,14 +499,8 @@ pub const Runtime = struct {
             }
         }
         if (request.input_token_tensor) |tensor| {
-            if (deviceTokenHandoffEnabled()) {
+            {
                 events.handoff_attempts += 1;
-                if (gatedTokenTensorEnabled() and (kind != .cuda or !gpt_arch.cudaDecodeGraphReplayPrefersGraph(self.context.cb))) {
-                    if (try decoder_gated_runtime.forwardGreedyTokenFromTokenTensor(cb, allocator, model, model.num_hidden_layers, request.token_ids[request.sequence_length - 1], tensor, request.sequence_length, &decode)) |result| {
-                        events.handoff_hits += 1;
-                        return .{ .token = .{ .token = result.token_id, .token_tensor = result.token_tensor } };
-                    }
-                }
                 if (try gpt_arch.forwardGreedyLastTokenFromTokenTensor(cb, allocator, model, tensor, 1, request.sequence_length, &decode)) |result| {
                     events.handoff_hits += 1;
                     return .{ .token = .{ .token = result.token_id, .token_tensor = result.token_tensor } };
@@ -539,12 +525,6 @@ pub const Runtime = struct {
         try self.context.bindDecoderCleanup(&decode);
         events.handoff_attempts += 1;
         const prefer_graph = gpt_arch.cudaDecodeGraphReplayPrefersGraph(cb);
-        if (gatedTokenTensorEnabled() and !prefer_graph) {
-            if (try decoder_gated_runtime.forwardGreedyTokenTensorOnlyFromTokenTensor(cb, self.context.allocator, model, model.num_hidden_layers, 0, input, sequence_length, &decode)) |token| {
-                events.handoff_hits += 1;
-                return token;
-            }
-        }
         if (try gpt_arch.forwardGreedyLastTokenTensorOnlyFromTokenTensor(cb, self.context.allocator, model, input, 1, sequence_length, &decode, if (prefer_graph) resolved_input_owner else null)) |token| {
             events.handoff_hits += 1;
             return token;
@@ -1165,7 +1145,7 @@ pub const Runtime = struct {
         if (cb.kind() == .cuda) {
             var results: [9]ops.CT = undefined;
             if (input.len > results.len) return error.InvalidSpeculativeState;
-            if (!gatedTokenTensorEnabled() and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY", true)) {
+            if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_BATCHED_VERIFY", true)) {
                 if (try self.verifyCausalBatch(input, state)) |result| return result;
             }
             var submitted: usize = 0;
@@ -2052,7 +2032,7 @@ pub const Runtime = struct {
 };
 
 pub fn cudaReplayLastLogitsEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_REPLAY_LAST_LOGITS", true);
+    return true;
 }
 
 pub fn metalFinalHiddenFrameOwnsResidentPrefix(retained_prefix_tokens: usize) bool {

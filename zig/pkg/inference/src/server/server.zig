@@ -1705,8 +1705,6 @@ pub const CooperativeExecutionConfig = struct {
     pub fn enabledForRequest(self: @This(), capabilities: @import("../backends/session.zig").ExecutionCapabilities, graph: bool, draft: bool, cache: bool, media: bool) bool {
         return self.mode == .on and capabilities.cooperative_steps and capabilities.max_active_requests >= self.max_active_requests and
             !graph and !draft and (!cache or capabilities.cooperative_prompt_cache) and !media and
-            !platform.env.getenvBool("ANTFLY_INFERENCE_DISABLE_CONTINUOUS_BATCHING") and
-            !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_SERVER_REQUEST_GRAPH_RESET") and
             !cudaDecodeGraphReplayRequested(platform.env.getenv("ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY"));
     }
 };
@@ -1733,11 +1731,9 @@ pub const GenerationBatchingConfig = struct {
 
     pub fn enabledForBackend(self: @This(), backend: backends_mod.BackendType) bool {
         if (backend != .cuda) return false;
-        if (platform.env.getenvBool("ANTFLY_INFERENCE_DISABLE_CONTINUOUS_BATCHING")) return false;
         // Request-scoped CUDA graph state is shared by the model backend. If a
         // deployment enables graph reset manually, preserve the model-wide
         // lock even when the server config requests batching.
-        if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_SERVER_REQUEST_GRAPH_RESET")) return false;
         if (cudaDecodeGraphReplayRequested(platform.env.getenv("ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY"))) return false;
         return self.mode == .on;
     }
@@ -5769,7 +5765,7 @@ pub const Node = struct {
 
     /// Bisecting switch: read listing metadata from the directory every time.
     fn listingManifestCacheDisabled() bool {
-        return platform.env.getenvBool("ANTFLY_INFERENCE_DISABLE_LISTING_MANIFEST_CACHE");
+        return false;
     }
 
     /// `manifest_mod.loadListingFromDir` for a request path that has only the
@@ -11597,7 +11593,7 @@ pub const Node = struct {
             std.debug.print("LIGHTONOCR3 sealed_cohort_pages={d} vision_publication_funded_pages={d}\n", .{ tasks.len, funded_pages });
         var manager = runtime.kv.manager.KvManager.init(allocator);
         defer manager.deinit();
-        const pool_config = decoder_storage.poolPlan(backend, kv_dtype, &cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() });
+        const pool_config = decoder_storage.poolPlan(backend, kv_dtype, &cfg, .{ .force_sliding_trim = false });
         const pool = try manager.addPool(pool_config);
         var storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, pool_config);
         defer if (cleanup) |owner| storage.deinitWithBoundary(owner.epoch()) else storage.deinit();
@@ -11685,8 +11681,7 @@ pub const Node = struct {
             if (backend != .cuda and (dtype != .f16 or backend != .metal)) return error.UnsupportedReadCacheDType;
             if (dtype != .f16) {
                 const cfg = session_factory.getGptConfig(model.session) orelse return error.UnsupportedReadCacheDType;
-                if (platform.env.getenvBool("ANTFLY_CUDA_DISABLE_TURBOQUANT_KV") or
-                    !runtime.kv.turboquant.isSupportedHeadDim(cfg.maxHeadDim())) return error.UnsupportedReadCacheDType;
+                if (!runtime.kv.turboquant.isSupportedHeadDim(cfg.maxHeadDim())) return error.UnsupportedReadCacheDType;
             }
         }
     }
@@ -19729,8 +19724,7 @@ pub const Node = struct {
             effective_compiled_partition_backend == null and !backend_selection.graph_mode_requested and !graphModeEnabled() and
             effective_draft_model_name == null and auto_draft_sibling == null and !config.speculation_requested and
             !config.prompt_cache_enabled and !generateMessagesHaveMedia(effective_messages) and
-            @import("../architectures/gpt.zig").plainKvServes(&gpt_config) and
-            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_BATCH", true);
+            @import("../architectures/gpt.zig").plainKvServes(&gpt_config);
         const cooperative = cooperative_cuda or planned_cooperative;
         if (cooperative_cuda and self.config.generation_batching.mode == .on and self.config.generation_batching.max_step_items > model.session.executionCapabilities().max_batch_rows)
             return ctx.status(400).json(.{ .@"error" = "UNQUALIFIED_COOPERATIVE_BATCH", .message = "Requested row count exceeds the backend cooperative decode-batching capability" });
@@ -20612,7 +20606,7 @@ pub const Node = struct {
                     draft_backend_kind.?,
                     draft_kv_dtype.?,
                     &draft_cfg,
-                    .{ .force_sliding_trim = decoder_storage.slidingTrimForced() },
+                    .{ .force_sliding_trim = false },
                 );
                 const draft_pool_id = draft_kv_manager.?.addPool(draft_pool_config) catch |err|
                     return ctx.status(500).json(.{ .@"error" = "BACKEND_ERROR", .message = @errorName(err) });
@@ -30542,8 +30536,6 @@ pub const Node = struct {
     }
 
     fn tryEmbedGemma4MediaGroups(self: *Node, out: std.mem.Allocator, model: *model_manager_mod.LoadedModel, groups: []const @import("../pipelines/embedding_gemma2.zig").Group, options: @import("../pipelines/embedding_gemma2.zig").Options, control: InferenceExecutionControl, contract: ResolvedInferenceExecutorContract) !?@import("../pipelines/gemma4_image_broker.zig").Result {
-        const audio_only = groups.len > 0 and groups[0].content.len == 1 and groups[0].content[0] == .audio;
-        if (platform.env.getenvBool(if (audio_only) "ANTFLY_GEMMA4_DISABLE_AUDIO_BROKER" else "ANTFLY_GEMMA4_DISABLE_IMAGE_BROKER")) return null;
         var owned_io: ?std.Io.Threaded = null;
         defer if (owned_io) |*value| value.deinit();
         const io = self.inferenceIo(out, control.io, &owned_io);
@@ -31170,7 +31162,7 @@ pub const Node = struct {
         try control.check();
         const dtype = if (body.cache_dtype) |name| runtime.kv.pool.parseKvDType(name) orelse return ctx.status(422).json(.{ .@"error" = "PLACEMENT_UNAVAILABLE" }) else session_factory.recommendedKvDTypeForSession(model.session, .cuda);
         const cached = if (self.config.prompt_cache.enabled and (body.prompt_cache orelse true) and body.prompt_cache_key != null and body.prompt_cache_key.?.len > 0)
-            model.prompt_prefix_cache.peekLongestPrefixForPool(body.prompt_cache_key.?, estimate.encoded.ids[0..tokens], tokens -| 16, decoder_storage.poolPlan(.cuda, dtype, &cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() }))
+            model.prompt_prefix_cache.peekLongestPrefixForPool(body.prompt_cache_key.?, estimate.encoded.ids[0..tokens], tokens -| 16, decoder_storage.poolPlan(.cuda, dtype, &cfg, .{ .force_sliding_trim = false }))
         else
             0;
         const admission = model.generation_admission.snapshot();

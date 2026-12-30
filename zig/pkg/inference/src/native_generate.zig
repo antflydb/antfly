@@ -629,10 +629,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             const host = @import("builtin").target;
             const overlap_default = host.os.tag == .linux and host.cpu.arch == .aarch64 and
                 opts.raw_prompt and std.mem.endsWith(u8, opts.model_dir, ".gguf");
-            if (opts.backend == .cuda and platform.env.getenvBoolDefault(
-                "ANTFLY_INFERENCE_CUDA_OVERLAP_CONTEXT_INIT",
-                overlap_default,
-            )) {
+            if (opts.backend == .cuda and overlap_default) {
                 pending_context = io.concurrent(warmInitCudaBeforeLargeModelScan, .{opts.backend}) catch null;
             }
         }
@@ -1150,7 +1147,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     }
 
     var cuda_gemma_prefill_prewarm_ms: u64 = 0;
-    if (cudaGemmaPrefillPrewarmEnabled()) {
+    {
         const prewarm_started_at = std.Io.Timestamp.now(io, .awake);
         // Prewarm is a pure residency optimization; a failure must not
         // abort the generation the real prefill could still serve.
@@ -1185,7 +1182,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (draft_model != null) {
         if (draft_gpt_config) |draft_cfg| {
             draft_kv_manager = runtime.kv.manager.KvManager.init(allocator);
-            const draft_pool_config = decoder_storage.poolPlan(draft_backend_kind.?, draft_kv_dtype.?, &draft_cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() });
+            const draft_pool_config = decoder_storage.poolPlan(draft_backend_kind.?, draft_kv_dtype.?, &draft_cfg, .{ .force_sliding_trim = false });
             const draft_pool_id = try draft_kv_manager.?.addPool(draft_pool_config);
             draft_decode_state = generation.NativeDecodeState.initPaged(allocator, &draft_kv_manager.?, draft_pool_id, null);
         }
@@ -2683,11 +2680,7 @@ fn runRawDecodeBench(
     defer if (last_hidden) |hidden| cb.free(hidden);
     var last_token_tensor: ?ops.CT = null;
     defer if (last_token_tensor) |token| cb.free(token);
-    const include_greedy_token = rawDecodeBenchGreedyTokenTensorEnabled();
-    const scope = if (include_greedy_token)
-        "greedy_token_tensor_no_host_resolution"
-    else
-        "hidden_decode_no_lm_head_sampler";
+    const scope = "hidden_decode_no_lm_head_sampler";
 
     const prefill_started_at = std.Io.Timestamp.now(io, .awake);
     var offset: usize = 0;
@@ -2726,20 +2719,6 @@ fn runRawDecodeBench(
         for (resident_token_tensors.items) |token_tensor| cb.free(token_tensor);
         resident_token_tensors.deinit(allocator);
     }
-    if (rawDecodeBenchResidentTokenInputsEnabled()) {
-        var idx: usize = 0;
-        while (idx < total_decode_steps) : (idx += 1) {
-            const token_id = rawDecodeBenchToken(idx, gpt_config.vocab_size);
-            const token_id_i32 = std.math.cast(i32, token_id) orelse return error.InvalidTokenId;
-            token_buf_i32[0] = token_id_i32;
-            const token_tensor = (try cb.fromInt32Shape(token_buf_i32[0..], &token_shape)) orelse break;
-            try resident_token_tensors.append(allocator, token_tensor);
-        }
-        if (resident_token_tensors.items.len != total_decode_steps) {
-            for (resident_token_tensors.items) |token_tensor| cb.free(token_tensor);
-            resident_token_tensors.clearRetainingCapacity();
-        }
-    }
     const use_resident_token_tensors = resident_token_tensors.items.len == total_decode_steps;
     const device_warmup_ms = try runRawDecodeDeviceWarmup(allocator, io, cb);
 
@@ -2765,19 +2744,6 @@ fn runRawDecodeBench(
             try cb.fromInt32Shape(token_buf_i32[0..], &token_shape);
         if (token_tensor_opt) |token_tensor| {
             defer if (!use_resident_token_tensors) cb.free(token_tensor);
-            if (include_greedy_token) {
-                last_token_tensor = (try gpt_arch.forwardGreedyLastTokenTensorOnlyFromTokenTensor(
-                    cb,
-                    allocator,
-                    gpt_config,
-                    token_tensor,
-                    1,
-                    seq_len,
-                    &decode_context,
-                    null,
-                )) orelse return error.RawDecodeGreedyTokenTensorUnavailable;
-                continue;
-            }
             if (!need_hidden and try gpt_arch.forwardHiddenOnlyFromTokenTensorWithCudaReplayDiscard(
                 cb,
                 allocator,
@@ -2833,19 +2799,6 @@ fn runRawDecodeBench(
             try cb.fromInt32Shape(token_buf_i32[0..], &token_shape);
         if (token_tensor_opt) |token_tensor| {
             defer if (!use_resident_token_tensors) cb.free(token_tensor);
-            if (include_greedy_token) {
-                last_token_tensor = (try gpt_arch.forwardGreedyLastTokenTensorOnlyFromTokenTensor(
-                    cb,
-                    allocator,
-                    gpt_config,
-                    token_tensor,
-                    1,
-                    seq_len,
-                    &decode_context,
-                    null,
-                )) orelse return error.RawDecodeGreedyTokenTensorUnavailable;
-                continue;
-            }
             if (!need_hidden and try gpt_arch.forwardHiddenOnlyFromTokenTensorWithCudaReplayDiscard(
                 cb,
                 allocator,
@@ -2896,11 +2849,11 @@ fn runRawDecodeDeviceWarmup(
     cb: *const ops.ComputeBackend,
 ) !u64 {
     _ = allocator;
-    const target_ms = platform.env.getenvUsize("ANTFLY_INFERENCE_RAW_DECODE_DEVICE_WARMUP_MS") orelse 0;
-    const fixed_iters = platform.env.getenvUsize("ANTFLY_INFERENCE_RAW_DECODE_DEVICE_WARMUP_ITERS") orelse 0;
+    const target_ms = 0;
+    const fixed_iters = 0;
     if (target_ms == 0 and fixed_iters == 0) return 0;
 
-    const warmup_mb = platform.env.getenvUsize("ANTFLY_INFERENCE_RAW_DECODE_DEVICE_WARMUP_MB") orelse 256;
+    const warmup_mb = 256;
     const warmup_bytes = try std.math.mul(usize, warmup_mb, 1024 * 1024);
     const iterations = if (fixed_iters != 0) fixed_iters else @max(target_ms, 1);
     const started_at = std.Io.Timestamp.now(io, .awake);
@@ -2909,15 +2862,7 @@ fn runRawDecodeDeviceWarmup(
 }
 
 fn rawDecodeBenchWarmupTokens() usize {
-    return platform.env.getenvUsize("ANTFLY_INFERENCE_RAW_DECODE_WARMUP_TOKENS") orelse 0;
-}
-
-fn rawDecodeBenchResidentTokenInputsEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_RAW_DECODE_RESIDENT_TOKEN_INPUTS", false);
-}
-
-fn rawDecodeBenchGreedyTokenTensorEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_RAW_DECODE_GREEDY_TOKEN_TENSOR", false);
+    return 0;
 }
 
 fn rawDecodeBenchToken(index: usize, vocab_size: u32) i64 {
@@ -6349,26 +6294,6 @@ fn generationKvBackendKind(backend: backends.BackendType) ?runtime.kv.pool.Backe
     };
 }
 
-// Promoted default: prefill residency prewarm is default-on. It is a pure
-// residency optimization guarded downstream to the CUDA backend and Gemma
-// non-MoE configs, and a failure never aborts generation. Explicit env values
-// keep overriding in both directions (the DISABLE variables and an explicit
-// `0` on either enable variable turn it off).
-fn cudaGemmaPrefillPrewarmEnabled() bool {
-    if (envFlagEnabled("ANTFLY_INFERENCE_DISABLE_GEMMA_PREFILL_PREWARM")) return false;
-    if (envFlagEnabled("ANTFLY_INFERENCE_CUDA_DISABLE_GEMMA_PREFILL_PREWARM")) return false;
-    if (platform.env.getenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM")) |_| {
-        if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM", true)) return false;
-    }
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM")) |_| {
-        if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", true)) return false;
-    }
-    return platform.env.getenvBoolDefault(
-        "ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM",
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", true),
-    );
-}
-
 fn prewarmCudaGemmaPrefillResidency(
     allocator: std.mem.Allocator,
     cb: *const ops.ComputeBackend,
@@ -9046,11 +8971,11 @@ pub fn effectiveGenerationKvDType(
         .polar4, .turbo3 => {},
         else => return requested,
     }
-    const min_tokens = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_TURBOQUANT_MIN_TOKENS") orelse 256;
+    const min_tokens = 256;
     if (min_tokens == 0) return requested;
     const total_tokens = prompt_tokens + max_tokens;
     if (total_tokens < min_tokens) return .f32;
-    if (requested == .turbo3 and !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_ENABLE_TURBO3_KV")) {
+    if (requested == .turbo3) {
         return .polar4;
     }
     return requested;
@@ -10104,60 +10029,6 @@ test "teacher forcing requires a dump path and never truncates its token contrac
         @as(usize, ids.len),
         try diagnosticGenerateTokenLimit(8, &ids, "/tmp/logits"),
     );
-}
-
-extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern fn unsetenv(name: [*:0]const u8) c_int;
-
-test "cuda gemma prefill prewarm defaults on with bidirectional env overrides" {
-    const allocator = std.testing.allocator;
-    const names = [_][:0]const u8{
-        "ANTFLY_INFERENCE_DISABLE_GEMMA_PREFILL_PREWARM",
-        "ANTFLY_INFERENCE_CUDA_DISABLE_GEMMA_PREFILL_PREWARM",
-        "ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM",
-        "ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM",
-    };
-    var saved: [names.len]?[:0]u8 = @splat(null);
-    defer for (names, saved) |name, value| {
-        if (value) |owned| {
-            _ = setenv(name.ptr, owned.ptr, 1);
-            allocator.free(owned);
-        } else {
-            _ = unsetenv(name.ptr);
-        }
-    };
-    for (names, &saved) |name, *slot| {
-        if (platform.env.getenv(name.ptr)) |value| slot.* = try allocator.dupeSentinel(u8, value, 0);
-        _ = unsetenv(name.ptr);
-    }
-
-    // Unset: promoted default-on.
-    try std.testing.expect(cudaGemmaPrefillPrewarmEnabled());
-
-    // Explicit 0 on either enable variable disables.
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", "0", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expect(cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM", "0", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM"));
-
-    // Either explicit false wins when both enable variables are configured.
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", "0", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM", "0", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM"));
-
-    // The DISABLE variables always win.
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_DISABLE_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv("ANTFLY_INFERENCE_CUDA_DISABLE_GEMMA_PREFILL_PREWARM"));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_DISABLE_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
 }
 
 test "native generation raw budget overrides preserve omitted composite and scratch provenance" {

@@ -56,17 +56,8 @@ pub const Cache = struct {
         /// `compute.Options.segment_nodes` for the cache's plans.
         segment_nodes: usize = 0,
 
-        /// `ANTFLY_INFERENCE_PLAN_CACHE_ENTRIES` and
-        /// `ANTFLY_INFERENCE_PLAN_CACHE_MB` override the defaults.
         pub fn fromEnv() Limits {
-            var limits: Limits = .{};
-            if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_CACHE_ENTRIES")) |value| {
-                limits.max_idle = std.fmt.parseInt(usize, value, 10) catch limits.max_idle;
-            }
-            if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_CACHE_MB")) |value| {
-                if (std.fmt.parseInt(usize, value, 10)) |mb| limits.max_bytes = mb << 20 else |_| {}
-            }
-            return limits;
+            return .{};
         }
     };
 

@@ -45,29 +45,17 @@ pub const Stats = compute.Stats;
 pub var test_override: ?bool = null;
 
 /// Set by hosts without an environment (the browser build's
-/// `inference_set_plans`); takes precedence over ANTFLY_INFERENCE_PLAN.
+/// `inference_set_plans`).
 pub var host_override: ?bool = null;
 
-/// Whether models that support plan execution use it. On by default;
-/// `ANTFLY_INFERENCE_PLAN=0` runs their forwards eagerly.
+/// Whether models that support plan execution use it. On unless a test or a
+/// host turns it off.
 pub fn requested() bool {
     if (@import("builtin").is_test) {
         if (test_override) |value| return value;
     }
     if (host_override) |value| return value;
-    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN") orelse return true;
-    return !std.mem.eql(u8, value, "0");
-}
-
-/// Frames on a backend whose frames hold buffers until submission (Metal).
-/// A segment then is one command buffer, as a Metal encoder frame is; an
-/// entry the frame refuses fails the segment, which reruns unframed. On by
-/// default; `ANTFLY_INFERENCE_PLAN_METAL_FRAMES=0` runs segments unframed.
-/// `ANTFLY_INFERENCE_PLAN_CARRY_FRAMES=0` ends a command frame at every
-/// borrowed attention call again.
-fn carryFramesDisabled() bool {
-    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_CARRY_FRAMES") orelse return false;
-    return std.mem.eql(u8, value, "0");
+    return true;
 }
 
 fn holdingFrames() bool {
@@ -318,7 +306,7 @@ fn runCachedFramed(allocator: std.mem.Allocator, backend: ops.ComputeBackend, ca
     // Without recorded segment frames, command frames carry across borrowed
     // attention (Metal): one frame streams the forward instead of one each
     // way around every attention layer.
-    if (!frames and options.frames and backend.vtable.regions.plan_segment.begin == null) options.carry_frames = !carryFramesDisabled();
+    if (!frames and options.frames and backend.vtable.regions.plan_segment.begin == null) options.carry_frames = true;
     options.regions = regions;
     options.absorb_eval_tensor = streamed;
     // The resident encoders run here, and their eager forwards take no

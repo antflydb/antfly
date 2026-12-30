@@ -311,8 +311,7 @@ pub const entries = [_]compiler.CatalogEntry{
 
     // Promoted single-launch Flash-prefill topology for the qualified SM89
     // Gemma 4 F16 geometry. The production runtime attempts it automatically
-    // whenever the full eligibility contract holds (rollback:
-    // ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE=off). Runtime constraints
+    // whenever the full eligibility contract holds. Runtime constraints
     // express query length and total-length/prefix buckets; the exact page-16,
     // sliding/global policy, format tags, and SM89 contract remain owned by the
     // typed renderer plan and the fail-closed runtime selector.

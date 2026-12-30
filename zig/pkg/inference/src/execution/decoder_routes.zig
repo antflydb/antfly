@@ -472,10 +472,6 @@ pub fn positionedPrefillHostScratchCapacity(items: usize, seq: usize, vocab: usi
     return std.math.add(usize, arrays, 32 * 1024) catch error.ResourceLimitExceeded;
 }
 
-pub fn cudaCapturedPrefillGreedyEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PREFILL_PREPARED_TAIL_GREEDY", true);
-}
-
 pub fn metalPreparedPrefillHiddenCaptureEnabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_GEMMA4_MTP_ENABLE_METAL_PREFILL_HIDDEN_CAPTURE", false) and
         !platform.env.getenvBool("ANTFLY_GEMMA4_MTP_DISABLE_METAL_PREFILL_HIDDEN_CAPTURE");

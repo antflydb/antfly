@@ -276,9 +276,6 @@ fn embedSingleton(a: std.mem.Allocator, items: *const [1]micro.ExecuteItem, grou
 fn executeChecked(items: []const micro.ExecuteItem) !void {
     if (items.len == 0 or items.len > 4) return error.InvalidImageBatch;
     const first = items[0].payloadAs(Ticket);
-    if (first.group == null and first.part != .audio and @import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_IMAGE_BROKER_TRACE")) {
-        std.debug.print("gemma4-image-cohort items={d} geometry={d}\n", .{ items.len, first.geometry_key });
-    }
     var cohort = micro.ExecutionControl{ .items = items };
     var control = first.control;
     // Keep the Node's hard-interruption boundary, but use the cohort's live
@@ -334,7 +331,6 @@ fn executeChecked(items: []const micro.ExecuteItem) !void {
             errors[index] = null;
             execution = .fallback;
         }
-        if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_GROUP_BROKER_TRACE")) std.debug.print("gemma4-group-cohort items={d} execution={s}\n", .{ items.len, @tagName(execution) });
         @memcpy(counts[0..items.len], result.input_tokens);
         break :blk .{ .vectors = result.vectors, .execution = execution };
     } else if (first.part == .audio) blk: {

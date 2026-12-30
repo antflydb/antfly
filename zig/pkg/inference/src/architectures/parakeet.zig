@@ -1495,13 +1495,11 @@ fn argmax(values: []const f32) usize {
 
 /// Frames whose joint network one `DeviceDecoder` iteration evaluates. A
 /// blank leaves the prediction network unchanged, so every frame a run of
-/// blanks can reach shares its output. `ANTFLY_PARAKEET_TDT_WINDOW` sets it
-/// (default 1: in speech nearly every step emits a label, and an iteration
+/// blanks can reach shares its output. It is 1: in speech nearly every step emits a label, and an iteration
 /// without one skips the LSTM layers; a batch of eight windows' 180 s took
-/// 55 ms at 1 against 63 at 2).
+/// 55 ms at 1 against 63 at 2.
 fn tdtWindow() usize {
-    const value = @import("antfly_platform").env.getenv("ANTFLY_PARAKEET_TDT_WINDOW") orelse return 1;
-    return std.fmt.parseInt(usize, value, 10) catch 1;
+    return 1;
 }
 
 const transducer_step = @import("antfly_tile").transducer_step;
@@ -1662,10 +1660,9 @@ pub const DeviceDecoder = struct {
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, options: Options) !DeviceDecoder {
         if (!supported(cb)) return error.UnsupportedOperation;
         if (config.duration_count > transducer_step.max_durations) return error.InvalidWeightShape;
-        const env = @import("antfly_platform").env;
         const h: usize = config.decoder_hidden_size;
         const layers: usize = config.num_decoder_layers;
-        const capacity = std.math.clamp(env.getenvUsize("ANTFLY_PARAKEET_TDT_BATCH") orelse transducer_step.max_batch, 1, transducer_step.max_batch);
+        const capacity = std.math.clamp(transducer_step.max_batch, 1, transducer_step.max_batch);
         var w = Weights{ .cb = cb };
         // Load-time temporaries (the label table on the host, F32 and F16
         // copies of each weight) come from pages returned at once: from the
@@ -1676,9 +1673,9 @@ pub const DeviceDecoder = struct {
         defer scratch.free(table_host);
         if (table_host.len < (@as(usize, config.blank_token_id) + 1) * h) return error.InvalidWeightShape;
         const labels = table_host.len / h;
-        const input_table = layers != 0 and (options.input_table orelse env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_INPUT_TABLE", true));
+        const input_table = layers != 0 and (options.input_table orelse true);
         const window = @max(tdtWindow(), 1);
-        const half = env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_F16", false) and cb.vtable.transducerJointHead != null and
+        const half = false and cb.vtable.transducerJointHead != null and
             transducer_step.halfShapes(h, h, capacity * window);
         if (input_table) {
             // Each label's first-layer input products, `[labels, 4h]`, a
@@ -1756,7 +1753,7 @@ pub const DeviceDecoder = struct {
         // tokens are checked against the step loop's (`native_parakeet`
         // tests). `ANTFLY_PARAKEET_TDT_PARALLEL_ROWS=0` keeps the ordered
         // kernels.
-        if (env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_PARALLEL_ROWS", true)) cb.decoderRuntimeSetParallelRowKernels(true);
+        cb.decoderRuntimeSetParallelRowKernels(true);
         try self.ensurePlan();
         return self;
     }

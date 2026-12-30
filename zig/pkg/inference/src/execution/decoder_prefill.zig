@@ -1056,13 +1056,13 @@ pub const EmbeddingPromptPlan = struct {
 const compiled_embedding_chunk_limit = 512;
 
 pub fn firstTokenEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN", true);
+    return true;
 }
 pub fn greedyTokenEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PREFILL_GREEDY_TOKEN", true);
+    return true;
 }
 pub fn firstTokenCoalesceLimit() usize {
-    return platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN_COALESCE_TOKENS") orelse 2048;
+    return 2048;
 }
 
 const PreparedEmbeddingOutput = decoder_routes.PrefillOutputIntent;
@@ -1514,8 +1514,7 @@ pub const Runtime = struct {
             !request.has_prompt_cache and !request.prompt_cache_enabled and !request.has_draft and
             !request.speculation_requested and request.prefilled_tokens == 0 and self.state.total_tokens == 0 and
             self.state.sequence_id == null and self.state.isPaged() and self.state.kvSlidingWindowTokens() == null and
-            self.state.cudaPagedKvReplayCapacityTokens() == null and
-            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_RESERVE_PREFILL_KV", true))
+            self.state.cudaPagedKvReplayCapacityTokens() == null)
         {
             if (if (request.fresh_cuda_capacity) decoder_routes.cudaE4bPrefillKvCapacity(config, request.prompt_tokens, request.generated_tokens, if (comptime build_options.enable_cuda) cuda_compute.CudaCompute.nativePrefillContextTokens(cb) orelse 32768 else 32768) else null) |capacity| {
                 var execution_scope = try self.setup_execution.acquireScope();
@@ -1524,7 +1523,7 @@ pub const Runtime = struct {
                 try self.state.reserveFreshCudaKvCapacity(capacity, limit);
                 std.log.info("cuda_prefill_kv_reservation prompt_tokens={d} capacity_tokens={d}", .{ request.prompt_tokens, capacity });
             } else if (request.generated_tokens > 0 and decoder_storage.cudaWindowConfig(config) and
-                decoder_storage.cudaWindowEnabled() and !decoder_storage.slidingTrimForced())
+                true)
             {
                 // Admission budgets a global layer once at the request's
                 // length; growing it by doubling keeps every retired plane
@@ -1670,10 +1669,10 @@ pub const Runtime = struct {
             } else if (self.usesCompiledEmbeddings(request.route)) {
                 // The whole-model runtime takes the spans with each chunk.
                 debugGenerationStage("prefill visible spans on the compiled runtime count={d}", .{spans.len});
-            } else if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PREFILL_VISIBLE_SPANS", true) and cb.traits().attention_visible_spans) {
+            } else if (cb.traits().attention_visible_spans) {
                 // Each chunk's attention calls carry them (`DecodeContext.visible_spans`).
                 debugGenerationStage("prefill visible spans with each attention call count={d}", .{spans.len});
-            } else if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PREFILL_VISIBLE_SPANS", true) and cb.decoderRuntimeSetPrefillVisibleSpans(spans)) {
+            } else if (cb.decoderRuntimeSetPrefillVisibleSpans(spans)) {
                 spans_on_backend = true;
                 debugGenerationStage("prefill visible spans on backend count={d}", .{spans.len});
             } else {
@@ -2232,7 +2231,7 @@ pub const Forward = struct {
         // This tail is qualified with the owned native prefix program. The
         // legacy eager prepared decoder is not reset-stable for this route;
         // decline before embedding/PLE/KV work even when its flag is forced.
-        if (!capture_requested or !decoder_routes.cudaCapturedPrefillGreedyEnabled()) return null;
+        if (!capture_requested) return null;
         if (self.forward.context.cb.kind() != .cuda) return null;
         if (decode_context.attention_mode != .paged_prefill or decode_context.query_sequence_len != input_ids.len) return null;
 

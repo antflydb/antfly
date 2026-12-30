@@ -89,16 +89,16 @@ pub const State = struct {
     /// Routes chosen from the environment when the backend starts.
     pub fn configured() State {
         return .{
-            .fused_attention_inputs_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_ATTENTION_INPUTS"),
-            .grouped_channel_tc_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_GROUPED_CHANNEL_TC"),
-            .f16_weights_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_F16_WEIGHTS"),
-            .channel_tc_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_CHANNEL_TC"),
-            .fused_bias_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_BIAS"),
-            .fused_depthwise_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_DEPTHWISE"),
-            .bart_ffn_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_BART_FFN"),
-            .fused_append_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_KV_APPEND"),
-            .fused_cross_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_CROSS_ATTENTION"),
-            .fused_mlp_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_MLP"),
+            .fused_attention_inputs_enabled = false,
+            .grouped_channel_tc_enabled = false,
+            .f16_weights_enabled = false,
+            .channel_tc_enabled = false,
+            .fused_bias_enabled = false,
+            .fused_depthwise_enabled = false,
+            .bart_ffn_enabled = false,
+            .fused_append_enabled = false,
+            .fused_cross_enabled = false,
+            .fused_mlp_enabled = false,
         };
     }
 };
