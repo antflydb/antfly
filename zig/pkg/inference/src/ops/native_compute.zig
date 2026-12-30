@@ -8167,6 +8167,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .modelScalarBounds = &modelScalarBoundsOp,
     .clampSilu = &clampSiluOp,
     .multiplyScalar = &multiplyScalarOp,
+    .clampScalar = &clampScalarOp,
     .reshape2d = &reshape2dOp,
     .rmsNormConsumeInput = &rmsNormConsumeInputOp,
     .gelu = &geluOp,
@@ -35265,6 +35266,22 @@ fn multiplyScalarOp(ctx: *anyopaque, input: CT, scale: f32) anyerror!?CT {
     var owned_output = try OwnedDenseOutput.alloc(self, data.len);
     defer owned_output.deinit();
     try (ElementwiseChunks{ .input = data, .output = owned_output.storage.?, .kind = .scale, .factor = scale }).dispatch(self.io);
+    return owned_output.intoLike(input);
+}
+
+/// `min(max(x, min_value), max_value)` per element, each bound optional.
+fn clampScalarOp(ctx: *anyopaque, input: CT, min_value: ?f32, max_value: ?f32) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const data = getData(input);
+    var owned_output = try OwnedDenseOutput.alloc(self, data.len);
+    defer owned_output.deinit();
+    const out = owned_output.storage.?;
+    for (data, out) |value, *slot| {
+        var clamped = value;
+        if (min_value) |low| clamped = @max(clamped, low);
+        if (max_value) |high| clamped = @min(clamped, high);
+        slot.* = clamped;
+    }
     return owned_output.intoLike(input);
 }
 
