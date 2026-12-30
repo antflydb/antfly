@@ -22680,8 +22680,14 @@ pub const SourceLinearTemporary = struct {
         self.noteDeviceBytes(bytes);
         return bank;
     }
+    /// A planned forward with no execution scope places its temporaries in
+    /// the plan arena (`allocOperationScratch`), which its frame captures.
+    fn planArenaOwns(self: *const CudaCompute) bool {
+        return self.execution_scope == null and !self.source_linear_scratch.active and plan_arena.active(self);
+    }
     fn validateCaptureStorage(self: *CudaCompute, actual_capture: bool) !void {
         if (actual_capture or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) {
+            if (planArenaOwns(self)) return;
             const scope = self.execution_scope orelse return error.CudaGraphCaptureUnsafeTempAlloc;
             try validateArenaCapture(self, scope);
         }
@@ -22715,6 +22721,7 @@ pub const SourceLinearTemporary = struct {
             scope.recordScratchAllocation(bytes, storage.bank.ptr);
             return storage;
         }
+        if (planArenaOwns(self)) return .{ .bank = try allocOperationScratch(self, bytes), .kind = .cached };
         return acquireEager(self, bytes, steady_bytes);
     }
 
