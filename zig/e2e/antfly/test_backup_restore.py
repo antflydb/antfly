@@ -24706,6 +24706,54 @@ def test_released_plaintext_raft_verifier_upgrade(
             old = original["identity"]
             assert _check_response(status(url, old)) == old
 
+    upgraded = {}
+
+    def after_cold_roll(cluster):
+        assert set(prior) == set(cluster.data_node_ids)
+        url = cluster.metadata_leader_public_url(timeout_s=30)
+        assert bool(refused) == (order == "data-first")
+        for node, original in prior.items():
+            old = original["identity"]
+            assert _check_response(status(url, old)) == old
+            # Retry the exact refused proof only after an explicit decoder
+            # rejection, a full voter roll and a cold catalog restart.
+            proof = refused.get(node) or _store_root_proof(
+                current,
+                cluster._data_volume(node),
+                node,
+                old["metadata_incarnation"],
+            )
+            identity = proof["identity"]
+            assert identity["pq_key_id"]
+            assert {k: v for k, v in identity.items() if k != "pq_key_id"} == old
+            check_unconfirmed(url, identity)
+            if len(upgraded) + 1 == len(prior):
+                # All decoders are current and a quorum already has PQ pins.
+                # Neither lets a fresh publication use the remaining
+                # classical-only owner, even though its old status is valid.
+                leader = check_activation(cluster, set(range(3)), enrolled=True)
+                claim = {
+                    **old,
+                    "public_key": list(bytes.fromhex(old["public_key"])),
+                    "root_incarnation": int(old["root_incarnation"]),
+                }
+                denied = cluster._admin_catalog(
+                    cluster.metadata_admin_urls[leader],
+                    {"sql_publication_capture_work": {"signing": claim}},
+                )
+                assert denied.status_code == 409, denied.status_code
+                assert denied.text.strip() == "StoreRootEnrollmentChanged"
+            _enroll_store_root_once(requests, url, proof)
+            upgraded[node] = identity
+        assert len({row["pq_key_id"] for row in upgraded.values()}) == len(prior)
+
+        leader = check_activation(cluster, set(range(3)), enrolled=True)
+        verify_publication_gate(
+            cluster.metadata_admin_urls[leader],
+            upgraded[cluster.data_node_ids[0]],
+            activated=True,
+        )
+
     with encrypted_image("raft-verifier-upgrade") as work:
         monkeypatch.setenv("TMPDIR", str(work))
         with _rolled_plaintext_raft(
@@ -24719,38 +24767,9 @@ def test_released_plaintext_raft_verifier_upgrade(
             through_restarted_voter=True,
             observe_release=observe_release,
             observe_step=observe_step,
+            after_cold_roll=after_cold_roll,
         ) as (cluster, retained, rejected):
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
-            assert set(prior) == set(cluster.data_node_ids)
-            url = cluster.metadata_leader_public_url(timeout_s=30)
-            assert bool(refused) == (order == "data-first")
-            upgraded = {}
-            for node, original in prior.items():
-                old = original["identity"]
-                assert _check_response(status(url, old)) == old
-                # Retry the exact refused proof only after an explicit decoder
-                # rejection, a full voter roll and a cold catalog restart.
-                proof = refused.get(node) or _store_root_proof(
-                    current,
-                    cluster._data_volume(node),
-                    node,
-                    old["metadata_incarnation"],
-                )
-                identity = proof["identity"]
-                assert identity["pq_key_id"]
-                assert {k: v for k, v in identity.items() if k != "pq_key_id"} == old
-                check_unconfirmed(url, identity)
-                _enroll_store_root_once(requests, url, proof)
-                upgraded[node] = identity
-            assert len({row["pq_key_id"] for row in upgraded.values()}) == len(prior)
-
-            leader = check_activation(cluster, set(range(3)), enrolled=True)
-            verify_publication_gate(
-                cluster.metadata_admin_urls[leader],
-                upgraded[cluster.data_node_ids[0]],
-                activated=True,
-            )
-
             # Lose every in-memory pin. The released proof cannot be
             # resubmitted as a new enrollment after the upgrade.
             topology = cluster.fully_replicated_topology("root_upgrade", shard_count=1)
@@ -24830,6 +24849,63 @@ def _released_document_archive(work, released, session, table, shard_count):
     return repository, rows
 
 
+def _rolled_document_topology(cluster, session, table, expected, shards):
+    # Restore completion commits a fresh table. Placement alone does not
+    # establish the signed timeline required even by group-local stale reads.
+    try:
+        response = session.get(
+            f"{cluster.data_api_urls[0]}/tables/{table}", timeout=(1, 5)
+        )
+    except requests.exceptions.SSLError:
+        raise
+    except (requests.ConnectionError, requests.Timeout):
+        return None
+    if response.status_code in (404, 503, 504):
+        return None
+    current = _check_response(response)
+    assert int(current["table_id"]) == expected, "restored table identity changed"
+    assert isinstance(current.get("statement_ready"), bool), (
+        "missing statement readiness"
+    )
+    if not current["statement_ready"]:
+        return None
+    return cluster.fully_replicated_topology(table, shard_count=shards)
+
+
+def test_rolled_document_topology_fences_pending_or_replaced_statement():
+    from types import SimpleNamespace
+
+    calls = []
+    table = {"table_id": "12", "statement_ready": False}
+
+    def topology(name, *, shard_count):
+        calls.append((name, shard_count))
+        return 12, {4, 5, 6}
+
+    cluster = SimpleNamespace(
+        data_api_urls=["http://gateway"], fully_replicated_topology=topology
+    )
+    response = SimpleNamespace(
+        status_code=200, raise_for_status=lambda: None, json=lambda: table
+    )
+    session = SimpleNamespace(get=lambda *_args, **_kwargs: response)
+
+    def observe():
+        return _rolled_document_topology(cluster, session, "docs", 12, 3)
+
+    assert observe() is None
+    del table["statement_ready"]
+    with pytest.raises(AssertionError, match="missing statement readiness"):
+        observe()
+    table.update(table_id="13", statement_ready=True)
+    with pytest.raises(AssertionError, match="restored table identity changed"):
+        observe()
+    assert not calls
+    table["table_id"] = "12"
+    assert observe() == (12, {4, 5, 6})
+    assert calls == [("docs", 3)]
+
+
 def _restore_documents_after_roll(
     cluster, session, table, control, archive, changes, rejected
 ):
@@ -24839,9 +24915,12 @@ def _restore_documents_after_roll(
     )
     assert completed["result"]["committed_table_count"] == 1, completed
     assert wait_until(lambda: cluster.refresh_table_identity(table), timeout_s=30)
+    expected = cluster.table_ids[table]
 
     def restored():
-        return cluster.fully_replicated_topology(table, shard_count=len(control[1]))
+        return _rolled_document_topology(
+            cluster, session, table, expected, len(control[1])
+        )
 
     topology = wait_until(restored, timeout_s=90)
     assert topology, cluster.debug_logs()
@@ -24882,6 +24961,7 @@ def _rolled_plaintext_raft(
     through_restarted_voter,
     observe_release=None,
     observe_step=None,
+    after_cold_roll=None,
     roll_evidence=None,
 ):
     """Keep the verified plaintext source alive for an optional encrypted transfer."""
@@ -25158,6 +25238,17 @@ def _rolled_plaintext_raft(
                     incumbents=incumbents,
                     steps=steps,
                 )
+            # The release enrolled classical roots. Fresh statement timelines
+            # require the current proof for every serving owner. Do this only
+            # after the entire roster has rolled and recovered from disk.
+            if archive is not None or after_cold_roll is not None:
+                cluster.cli_binary = current
+                if after_cold_roll is None:
+                    cluster._enroll_store_roots()
+                else:
+                    # The verifier drill owns enrollment so it can retry the
+                    # exact proof explicitly refused during the mixed roll.
+                    after_cold_roll(cluster)
             if archive is not None:
                 retained = _restore_documents_after_roll(
                     cluster,
