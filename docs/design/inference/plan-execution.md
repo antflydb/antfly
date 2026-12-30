@@ -3172,6 +3172,20 @@ this session):
 | 2048×1536 (2,061) | **1,060** | 1,104 | 21,218 |
 | 4096×4096 (10,642) | 10,060 | 6,617 | 23,142 |
 
+Training (user decision, 2026-12-30): training moves to the ops path as
+well; the resident Inkling 2 decoders are not kept for it. Nothing new is
+built on them. The entry points still on the resident decoders (read in
+code): `inkling2-train-cuda` (`src/inkling2_train.zig`, attention and
+vocabulary LoRA through `finetune/inkling2_lora_cuda.zig`, with
+`finetune/inkling2_training_state.zig`, `finetune/cuda_lora_checkpoint.zig`
+and `finetune/lora_merge.zig`), the Metal trainer
+(`src/inkling2_train_metal.zig`, `finetune/inkling2_lora_metal.zig`,
+`architectures/inkling2_training_metal.zig`), the teacher-forced logits dump
+(`inkling2-logits`, `src/inkling2_logits.zig`), the resident CUDA generator
+(`inkling2-cuda`, `src/inkling2_generate.zig`), and the decoder tests
+(`test_cuda_inkling2_decoder.zig`, `test_cuda_inkling2_backward_readout.zig`,
+`finetune/qat_cuda_test.zig`).
+
 RESULTS-PENDING
 
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
