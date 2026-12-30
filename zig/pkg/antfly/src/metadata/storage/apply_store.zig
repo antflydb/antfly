@@ -361,10 +361,9 @@ test "system catalog relation namespace transaction occupancy follows native wri
         var store = try ApplyStore.init(a, .{ .root_dir = path });
         defer store.deinit();
         try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = "01010101010101010101010101010101".* });
-        const schema =
-            \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}},
-            \\"checks":[{"name":"shared","column":"id","op":"gte","value":0}]}
-        ;
+        const schema = catalogRowSchemaForTest(1,
+            \\"checks":[{"name":"shared","column":"id","op":"gte","value":0}]
+        );
         try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "items", .schema_json = schema } });
         try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 8, .name = "other", .schema_json = schema } });
         try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 9, .name = "shared", .schema_json = "{\"version\":1}" } });
@@ -373,10 +372,9 @@ test "system catalog relation namespace transaction occupancy follows native wri
         try adoptRelationWriterForTest(&store, a, group);
         _ = try publishLiveRelationRootWithCoverageForTest(&store, a, group, .constraint_names);
         try verifyRelationRecoveryForTest(&store, a, group);
-        const updated =
-            \\{"version":2,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}},
-            \\"checks":[{"name":"new_check","column":"id","op":"gte","value":0}]}
-        ;
+        const updated = catalogRowSchemaForTest(2,
+            \\"checks":[{"name":"new_check","column":"id","op":"gte","value":0}]
+        );
         try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "items", .schema_json = updated } });
         try T.verify(&store);
     }
@@ -706,10 +704,9 @@ test "system catalog relation namespace transaction bulk resolution requires a l
     defer store.deinit();
 
     const description: [256 * 1024]u8 = @splat('x');
-    const schema =
-        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}},
-        \\"checks":[{"name":"new_idx","column":"id","op":"gte","value":0}],"relational_indexes":[{"name":"old_idx","keys":[{"column":"id"}]}]}
-    ;
+    const schema = catalogRowSchemaForTest(1,
+        \\"checks":[{"name":"new_idx","column":"id","op":"gte","value":0}],"relational_indexes":[{"name":"old_idx","keys":[{"column":"id"}]}]
+    );
     var table: metadata.TableRecord = .{ .table_id = 7, .name = "items", .description = &description, .schema_json = schema };
     try std.testing.expectEqual(table.requires_statement_timeline, try metadata_table_manager.freshDocumentTimeline(a, table));
     // Hosted name allocation requires a durable Raft cursor for its source
@@ -832,10 +829,9 @@ test "system catalog relation namespace transaction bulk resolution requires a l
     var foreign_epoch = epoch;
     foreign_epoch.incarnation[0] ^= 1;
     try std.testing.expectError(error.CatalogGenerationChanged, store.resolveSystemCatalogIdentities(a, group, .{ .relations = &targets, .expected_relation_epoch = foreign_epoch }));
-    table.schema_json =
-        \\{"version":2,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}},
-        \\"relational_indexes":[{"name":"new_idx","keys":[{"column":"id"}]}]}
-    ;
+    table.schema_json = catalogRowSchemaForTest(2,
+        \\"relational_indexes":[{"name":"new_idx","keys":[{"column":"id"}]}]
+    );
     try store.applyStandaloneCommand(group, .{ .upsert_table = table });
     {
         const resolved = try store.resolveSystemCatalogIdentities(a, group, .{ .relations = &targets });
@@ -1002,6 +998,18 @@ test "system catalog relation namespace transaction guarded codec rejects trunca
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
+// Namespace-only fixtures that install a Raft image into a fresh receiver
+// must contain portable tables. Reuse a valid SQL layout so checks and
+// index claims are validated during snapshot installation as in production.
+fn catalogRowSchemaForTest(comptime version: u32, comptime declarations: []const u8) []const u8 {
+    const columns =
+        \\"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}
+    ;
+    return "{\"version\":" ++ std.fmt.comptimePrint("{d}", .{version}) ++ "," ++ columns ++ (if (declarations.len == 0) "" else "," ++ declarations) ++ "}";
+}
+
+const catalog_snapshot_row_schema = catalogRowSchemaForTest(1, "");
+
 test "system catalog relation namespace transaction live writers pin roots recover and ignore obsolete registry bytes" {
     const a = std.testing.allocator;
     const group: u64 = 41;
@@ -1013,7 +1021,16 @@ test "system catalog relation namespace transaction live writers pin roots recov
     defer a.free(restored_root);
     const checkpoint_path = try std.fmt.allocPrint(a, "{s}.checkpoint", .{root});
     defer a.free(checkpoint_path);
-    const table: metadata.TableRecord = .{ .table_id = 7, .name = "before", .schema_json = "{\"version\":1,\"relational_indexes\":[{\"name\":\"old_idx\"}]}" };
+    const old_index = catalogRowSchemaForTest(1,
+        \\"relational_indexes":[{"name":"old_idx","keys":[{"column":"id"}]}]
+    );
+    const new_index = catalogRowSchemaForTest(2,
+        \\"relational_indexes":[{"name":"new_idx","keys":[{"column":"id"}]}]
+    );
+    const conflict = catalogRowSchemaForTest(1,
+        \\"relational_indexes":[{"name":"new_idx","keys":[{"column":"id"}]}]
+    );
+    const table: metadata.TableRecord = .{ .table_id = 7, .name = "before", .schema_json = old_index };
     var artifact: ApplyStore.metadata_hot_standby.CheckpointArtifact = undefined;
     {
         var store = try ApplyStore.init(a, .{ .root_dir = root });
@@ -1028,7 +1045,7 @@ test "system catalog relation namespace transaction live writers pin roots recov
         const initial = before.live.?.root;
         var changed = table;
         changed.name = "after";
-        changed.schema_json = "{\"version\":2,\"relational_indexes\":[{\"name\":\"new_idx\"}]}";
+        changed.schema_json = new_index;
         try store.applyStandaloneCommand(group, .{ .upsert_table = changed });
         try std.testing.expect((try before.getClaim(.{ .namespace_id = system_catalog.default_namespace_id, .name = table.name })) != null);
         try std.testing.expect((try before.getClaim(.{ .namespace_id = system_catalog.default_namespace_id, .name = changed.name })) == null);
@@ -1048,7 +1065,7 @@ test "system catalog relation namespace transaction live writers pin roots recov
         }
         try verifyRelationRecoveryForTest(&store, a, group);
         const revision = try store.standaloneRevision();
-        try std.testing.expectError(error.CatalogAlreadyExists, store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 8, .name = "other", .schema_json = "{\"version\":1,\"relational_indexes\":[{\"name\":\"new_idx\"}]}" } }));
+        try std.testing.expectError(error.CatalogAlreadyExists, store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 8, .name = "other", .schema_json = conflict } }));
         try std.testing.expectEqual(revision, try store.standaloneRevision());
         try verifyRelationRecoveryForTest(&store, a, group);
         {
@@ -1177,6 +1194,8 @@ test "system catalog relation namespace transaction live replay authenticates pr
         {
             var receiver = try ApplyStore.init(a, .{ .root_dir = target_root });
             defer receiver.deinit();
+            // The receiver owns its Lite catalog before it accepts a standalone image.
+            try receiver.replaceStandaloneCatalog(group, 0, &.{}, &.{}, "{}");
             try ApplyStore.installSnapshotFromRaft(&receiver, a, group, 10, snapshot);
             var signals: MetadataReplayTest.Capture = .{};
             try signals.register(&receiver);
@@ -3722,7 +3741,7 @@ test "system catalog relation namespace transaction source epoch fences schema c
             try r.advanceSource(&txn, group);
             try txn.commit();
         }
-        const table: metadata.TableRecord = .{ .table_id = 7, .name = "items", .schema_json = "{}" };
+        const table: metadata.TableRecord = .{ .table_id = 7, .name = "items", .schema_json = catalog_snapshot_row_schema };
         try store.applyStandaloneCommand(group, .{ .upsert_table = table });
         var pinned = try store.store.beginReadTxn();
         defer pinned.abort();
@@ -3951,7 +3970,7 @@ test "system catalog relation namespace transaction standby independently adopts
                     try txn.put(try ApplyStore.topologyActivationKeyForGroup(&buf, group), raw);
                 },
                 .source => {
-                    const raw = try encodeTableRecord(a, .{ .table_id = 1, .name = "injected", .schema_json = "{}" });
+                    const raw = try encodeTableRecord(a, .{ .table_id = 1, .name = "injected", .schema_json = catalog_snapshot_row_schema });
                     defer a.free(raw);
                     try txn.put(try tableKeyForGroup(&buf, group, 1), raw);
                     try r.advanceSource(&txn, group);
@@ -3982,7 +4001,7 @@ test "system catalog relation namespace transaction standby independently adopts
     try source.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = identity });
     for (1..71) |id| {
         var name: [32]u8 = undefined;
-        try source.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = id, .name = try std.fmt.bufPrint(&name, "t{d:0>4}", .{id}), .schema_json = "{}" } });
+        try source.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = id, .name = try std.fmt.bufPrint(&name, "t{d:0>4}", .{id}), .schema_json = catalog_snapshot_row_schema } });
     }
     const raw_activation = try std.json.Stringify.valueAlloc(scratch, activation, .{});
     try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = raw_activation });
@@ -4057,7 +4076,7 @@ test "system catalog relation namespace transaction standby independently adopts
         try std.testing.expect(deferred >= 2);
         try std.testing.expectEqual(@as(u64, 1), standby.currentProgress().safe_read_lsn);
         try std.testing.expect((try T.live(&target)).generation.eql(r.Generation.of(&ready)));
-        try source.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 1, .name = "after", .schema_json = "{}" } });
+        try source.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 1, .name = "after", .schema_json = catalog_snapshot_row_schema } });
         var second = (try primary.log.entryAt(a, 2)).?;
         defer second.deinit(a);
         _ = try standby.receive(second.record);
@@ -4581,7 +4600,7 @@ test "system catalog relation namespace transaction page intents preserve replic
 test "system catalog relation namespace transaction permanent source conflicts converge and survive recovery" {
     const a = std.testing.allocator;
     const r = relation_reconciliation;
-    const group: u64 = 41;
+    const group = group_ids.main_metadata_group_id;
     const T = struct {
         fn control(store: *ApplyStore, command: relation_control.Command) !void {
             const bytes = try command.encodeAlloc(a);
@@ -4722,7 +4741,7 @@ test "system catalog relation namespace transaction replay verification skips un
 
 test "system catalog relation namespace transaction snapshots verify ownership before atomic replacement" {
     const a = std.testing.allocator;
-    const group: u64 = 41;
+    const group = group_ids.main_metadata_group_id;
     const T = struct {
         fn seed(store: *ApplyStore, table: metadata.TableRecord) !void {
             var txn = try store.store.beginWriteTxn();
@@ -5327,13 +5346,13 @@ test "system catalog relation namespace transaction snapshots and checkpoints re
     var writer_key_buf: [160]u8 = undefined;
     const writer_key = try ApplyStore.relationWriterKeyForGroup(&writer_key_buf, group);
     const claim_key: relation_names.Key = .{ .namespace_id = system_catalog.default_namespace_id, .name = "items" };
-    var cut = try relation_names.TableCut.init(a, .{ .namespace_id = system_catalog.default_namespace_id, .table_id = 7, .name = "items", .schema_json = "{}" });
+    var cut = try relation_names.TableCut.init(a, .{ .namespace_id = system_catalog.default_namespace_id, .table_id = 7, .name = "items", .schema_json = catalog_snapshot_row_schema });
     defer cut.deinit();
     const initial, const snapshot = blk: {
         var source = try ApplyStore.init(a, .{ .root_dir = source_root });
         defer source.deinit();
         try source.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = "01010101010101010101010101010101".* });
-        try source.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "items", .schema_json = "{}" } });
+        try source.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "items", .schema_json = catalog_snapshot_row_schema } });
         // Publish the verified generation together with its live manifest
         // and writer. A bare generation cannot authorize name lookups.
         const ready = try adoptLiveRelationWriterForTest(&source, a, group);
@@ -97985,6 +98004,16 @@ test "system catalog publishes names and table topology atomically and fences st
     var store = try ApplyStore.init(alloc, .{ .root_dir = root });
     defer store.deinit();
     try applySystemCatalogTestCommand(&store, 1, .{ .expected_revision = 0, .mutation = .{ .action = .create, .kind = .database, .name = "analytics" } });
+    // A document CREATE reserves the decoder floor against the existing
+    // incarnation. Probe the missing authority before publishing that table.
+    try std.testing.expectError(error.MetadataIncarnationUnavailable, store.resolveSystemCatalogIdentities(alloc, 21, .{
+        .targets = &.{.{ .database = "analytics", .table = "events" }},
+        .publication_database = "analytics",
+        .include_query_definitions = true,
+        .expected_revision = 1,
+    }));
+    const incarnation = "01010101010101010101010101010101".*;
+    try store.applyStandaloneCommand(21, .{ .initialize_metadata_incarnation = incarnation });
     const large_description = @as([(256 * 1024)]u8, @splat('x'));
     const table: metadata.TableRecord = .{ .table_id = 42, .name = "table:42", .description = &large_description, .min_ranges = 1, .requires_statement_timeline = true };
     const ranges = [_]metadata.RangeRecord{.{ .table_id = 42, .group_id = 301, .range_id = 301, .start_key = "" }};
@@ -98005,11 +98034,8 @@ test "system catalog publishes names and table topology atomically and fences st
         try std.testing.expectError(error.CatalogGenerationChanged, store.resolveSystemCatalogIdentities(alloc, 21, .{ .targets = &targets, .expected_revision = 1 }));
     }
     {
-        const incarnation = "01010101010101010101010101010101".*;
         const targets = [_]system_catalog.Target{ .{ .database = "analytics", .table = "events" }, .{ .database = "analytics", .table = "missing" } };
         const request: system_catalog.ResolveMany = .{ .targets = &targets, .publication_database = "analytics", .include_query_definitions = true, .expected_revision = 2 };
-        try std.testing.expectError(error.MetadataIncarnationUnavailable, store.resolveSystemCatalogIdentities(alloc, 21, request));
-        try store.applyStandaloneCommand(21, .{ .initialize_metadata_incarnation = incarnation });
         const resolved = try store.resolveSystemCatalogIdentities(alloc, 21, request);
         defer resolved.deinit(alloc);
         const cut = try resolved.requirePublicationCut(request);
@@ -106073,7 +106099,18 @@ test "system catalog SQL object annotations fence recreation abort every note wr
     const group: u64 = 41;
     const identity = "01010101010101010101010101010101".*;
     const T = struct {
-        const schema = "{\"version\":1,\"checks\":[{\"name\":\"status_check\"}],\"relational_indexes\":[{\"name\":\"status_idx\",\"keys\":[{\"column\":\"status\"}]}]}";
+        const schema =
+            \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"status":{"type":"keyword"}},"additionalProperties":false}}},
+            \\"checks":[{"name":"status_check","column":"status","op":"is_not_null"}],"relational_indexes":[{"name":"status_idx","keys":[{"column":"status"}]}]}
+        ;
+        const without_index =
+            \\{"version":2,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"status":{"type":"keyword"}},"additionalProperties":false}}},
+            \\"checks":[{"name":"status_check","column":"status","op":"is_not_null"}]}
+        ;
+        const recreated_index =
+            \\{"version":3,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"status":{"type":"keyword"}},"additionalProperties":false}}},
+            \\"checks":[{"name":"status_check","column":"status","op":"is_not_null"}],"relational_indexes":[{"name":"status_idx","keys":[{"column":"status"}]}]}
+        ;
         fn activation(store: *ApplyStore, version: u16) !void {
             const bytes = try std.json.Stringify.valueAlloc(store.alloc, topology_protocol.Activation{ .version = version, .incarnation = identity, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
             defer store.alloc.free(bytes);
@@ -106191,8 +106228,8 @@ test "system catalog SQL object annotations fence recreation abort every note wr
         // Run the real common table writer through a missing-name interval.
         // Even a structurally identical recreation gets a fresh object ID.
         for ([_][]const u8{
-            "{\"version\":2,\"checks\":[{\"name\":\"status_check\"}]}",
-            "{\"version\":3,\"checks\":[{\"name\":\"status_check\"}],\"relational_indexes\":[{\"name\":\"status_idx\",\"keys\":[{\"column\":\"status\"}]}]}",
+            T.without_index,
+            T.recreated_index,
         }) |schema| {
             try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "rows", .schema_json = schema } });
             const actual = (try store.getTable(a, group, 7)) orelse return error.TestMissingObjectTable;
@@ -108484,6 +108521,7 @@ test "system catalog relation namespace transaction SQL completion references su
     defer a.free(follower_root);
     var follower = try ApplyStore.init(a, .{ .root_dir = follower_root });
     defer follower.deinit();
+    try follower.replaceStandaloneCatalog(group, 0, &.{}, &.{}, "{}");
     try std.testing.expect(try follower.snapshotBuilder().installSnapshot(a, group, 100, snapshot));
     const restored = try follower.sqlCompletionReferenceJson(a, group, ids[0]);
     defer a.free(restored);
