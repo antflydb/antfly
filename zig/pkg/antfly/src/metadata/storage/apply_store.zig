@@ -39724,11 +39724,7 @@ pub const ApplyStore = struct {
                 return left.table < right.table;
             }
         }.less);
-        std.mem.sort(manifests.Backing, parents.items, {}, struct {
-            fn less(_: void, left: manifests.Backing, right: manifests.Backing) bool {
-                return left.table.table_id < right.table.table_id;
-            }
-        }.less);
+        std.mem.sort(manifests.Backing, parents.items, {}, manifests.backingLess);
         const database = (try system_catalog_storage.getById(a, txn, child.lookup.group, .database, parent.lookup.reference.database)) orelse return error.InvalidScopeRetirement;
         const logical = if (binding) |value| value.value.name else root.name;
         var schema_digest: [32]u8 = undefined;
@@ -40000,11 +39996,7 @@ pub const ApplyStore = struct {
             try ids.append(a, table.table_id);
         }
         std.mem.sort(u64, ids.items, {}, std.sort.asc(u64));
-        std.mem.sort(manifest.Backing, external.items, {}, struct {
-            fn less(_: void, left: manifest.Backing, right: manifest.Backing) bool {
-                return left.table.table_id < right.table.table_id;
-            }
-        }.less);
+        std.mem.sort(manifest.Backing, external.items, {}, manifest.backingLess);
         return .{ .ids = ids.items, .external = external.items };
     }
     const RetirementViews = struct { views: []system_catalog.Resource, backings: []@import("../retirement/table/manifest.zig").Backing, edges: []@import("../retirement/table/manifest.zig").ViewEdge };
@@ -40123,11 +40115,7 @@ pub const ApplyStore = struct {
                 return left.id < right.id;
             }
         }.less);
-        std.mem.sort(manifest.Backing, backings.items, {}, struct {
-            fn less(_: void, left: manifest.Backing, right: manifest.Backing) bool {
-                return left.table.table_id < right.table.table_id;
-            }
-        }.less);
+        std.mem.sort(manifest.Backing, backings.items, {}, manifest.backingLess);
         std.mem.sort(manifest.ViewEdge, edges.items, {}, manifest.edgeLess);
         return .{ .views = resources.items, .backings = backings.items, .edges = edges.items };
     }

@@ -132,7 +132,45 @@ fn measureKeys(comptime name: []const u8, raw: []const u8) !void {
     std.debug.print("keys-{s} {d} {d}\n", .{ name, (nowNs() - start) / count, checksum });
 }
 
+fn measureCollection(comptime T: type, comptime existing: bool, name: []const u8, raw: []const u8) !void {
+    const read = if (baseline and !existing) std.json.parseFromSlice else @import("json").openApi.parseFromSlice;
+    var buf: [65536]u8 = undefined;
+    var pool = std.heap.FixedBufferAllocator.init(&buf);
+    const a = pool.allocator();
+    const count = if (builtin.mode == .debug) 1500 else 12000;
+    const start = nowNs();
+    for (0..count) |_| {
+        pool.reset();
+        const decoded = try read(T, a, raw, .{ .allocate = .alloc_always });
+        defer decoded.deinit();
+        std.mem.doNotOptimizeAway(&decoded);
+    }
+    const elapsed = nowNs() - start;
+    pool.reset();
+    const decoded = try read(T, a, raw, .{ .allocate = .alloc_always });
+    defer decoded.deinit();
+    const bytes = try std.json.Stringify.valueAlloc(a, decoded.value, .{});
+    defer a.free(bytes);
+    std.debug.print("{s} {d} {d}\n", .{ name, elapsed / count, std.hash.Wyhash.hash(0, bytes) });
+}
+
 pub fn main() !void {
+    if (@import("options").collections) {
+        const Item = struct {
+            key: []const u8,
+            id: u64,
+            pub const openApiFieldMetadata = .{ .{ "key", "key", false }, .{ "id", "id", false } };
+        };
+        const payload =
+            \\[[{"key":"one","id":1},null],[{"key":"two","id":2},{"key":"three","id":3}]]
+        ;
+        // Both builds already use the generated reader for direct record slices.
+        // Measure the incremental cost of admitting nested collections.
+        try measureCollection([]const Item, true, "direct", "[{\"key\":\"one\",\"id\":1}]");
+        try measureCollection(?[]const [2]?Item, false, "nullable", payload);
+        try measureCollection([]const []const ?Item, false, "nested", payload);
+        return;
+    }
     if (@import("options").structures) return @import("structures.zig").run(nowNs);
     try measureKeys("plain",
         \\{"table_id":true,"revision":true,"field":true,"enabled":true}
@@ -143,6 +181,8 @@ pub fn main() !void {
     const row =
         \\{"name":"table","id":42,"revision":12,"field":"title","child":{"key":"item","id":19},"enabled":true}
     ;
+    const Sync = struct { upserts: []const Row = &.{}, removals: []const Child = &.{} };
+    try measureOwned(Sync, "sync", "{\"upserts\":[" ++ row ++ "," ++ row ++ "],\"removals\":[{\"key\":\"test\",\"id\":22}]}");
     try measure(Child, "small",
         \\{"key":"sample","id":111,"active":true}
     );

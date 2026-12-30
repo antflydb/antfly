@@ -164,7 +164,8 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
         f"-Doptimize={mode}",
         f"-Dwrite={str(op == 'write').lower()}",
         f"-Dexisting={str(op == 'existing').lower()}",
-        f"-Dinternal={str(op in ('internal', 'structures')).lower()}",
+        f"-Dinternal={str(op in ('internal', 'collections', 'structures')).lower()}",
+        f"-Dcollections={str(op == 'collections').lower()}",
         f"-Dstructures={str(op == 'structures').lower()}",
         f"-Dcomponents={str(op == 'components').lower()}",
         f"-Dcorpus={str(op == 'corpus').lower()}",
@@ -218,7 +219,8 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
             "write": 4,
             "read": 6,
             "existing": 6,
-            "internal": 26,
+            "internal": 28,
+            "collections": 3,
             "structures": 4,
             "corpus": 1,
             "components": 7,
@@ -425,6 +427,7 @@ def main():
             "read",
             "existing",
             "internal",
+            "collections",
             "structures",
             "write",
             "corpus",
@@ -476,7 +479,7 @@ def main():
             args.previous + "^{commit}",
         ).strip()
     cache = ROOT / ".zig-cache"
-    if args.operation in ("internal", "structures"):
+    if args.operation in ("internal", "collections", "structures"):
         cache.mkdir(exist_ok=True)
         for mode in [args.mode] if args.mode else ["debug", "fast"]:
             before, after = measure_variants(
@@ -491,7 +494,7 @@ def main():
                         "zig": run("zig", "version").strip(),
                         "mode": mode,
                         "operation": args.operation,
-                        "base": "std.json" if args.operation == "internal" else "separate",
+                        "base": "separate" if args.operation == "structures" else "std.json",
                         "before": before,
                         "after": after,
                     }

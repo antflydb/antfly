@@ -353,6 +353,10 @@ pub const Owned = struct {
     }
 };
 
+pub fn backingLess(_: void, left: Backing, right: Backing) bool {
+    return left.table.table_id < right.table.table_id;
+}
+
 pub fn edgeLess(_: void, left: ViewEdge, right: ViewEdge) bool {
     if (left.dependency.kind != right.dependency.kind) return @backingInt(left.dependency.kind) < @backingInt(right.dependency.kind);
     if (left.dependency.id != right.dependency.id) return left.dependency.id < right.dependency.id;

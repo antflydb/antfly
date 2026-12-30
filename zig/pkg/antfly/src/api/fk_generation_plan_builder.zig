@@ -467,11 +467,7 @@ fn buildFromCut(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocator, con
             .transitions = try ParentGroups.transitions(alloc, group),
         });
     }
-    std.mem.sort(publication.Parent, parents.items, {}, struct {
-        fn less(_: void, lhs: publication.Parent, rhs: publication.Parent) bool {
-            return lhs.table.table_id < rhs.table.table_id;
-        }
-    }.less);
+    std.mem.sort(publication.Parent, parents.items, {}, publication.Parent.lessByTableId);
     const result: publication.Plan = .{
         .historical_reference_coverage = true,
         .table_retirement = if (root) |accepted| accepted.effects else null,

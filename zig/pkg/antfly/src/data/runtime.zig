@@ -61076,7 +61076,7 @@ const RemoteMetadataSource = struct {
         try antfly.metadata.table_manager.validateSchemaProgressBatch(records);
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        const body = try stringifyJsonAlloc(arena.allocator(), records);
+        const body = try ant_json.internal.valueAlloc(arena.allocator(), records, .{});
         const Request = struct { body: []const u8 };
         try self.withMetadataApiClientBudget(void, struct {
             fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, request: Request, attempt_budget: ?antfly.metadata_http_client.RequestBudget) !void {
@@ -61093,7 +61093,7 @@ const RemoteMetadataSource = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
-        const body = try stringifyJsonAlloc(scratch, record);
+        const body = try ant_json.internal.valueAlloc(scratch, record, .{});
         const Request = struct { body: []const u8 };
         try self.withMetadataApiClientBudget(void, struct {
             fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: Request, attempt_budget: ?antfly.metadata_http_client.RequestBudget) !void {
@@ -61105,7 +61105,7 @@ const RemoteMetadataSource = struct {
     fn upsertRestoreProgress(self: *RemoteMetadataSource, record: antfly.metadata.table_manager.RestoreProgressRecord) !void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        const body = try stringifyJsonAlloc(arena.allocator(), record);
+        const body = try ant_json.internal.valueAlloc(arena.allocator(), record, .{});
         try self.withMetadataApiClient(void, struct {
             fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: []const u8) !void {
                 try client.upsertRestoreProgress(base_uri, ctx);
@@ -61116,7 +61116,7 @@ const RemoteMetadataSource = struct {
     fn removeRestoreProgress(self: *RemoteMetadataSource, identity: antfly.metadata.table_manager.RestoreProgressIdentity) !void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        const body = try stringifyJsonAlloc(arena.allocator(), identity);
+        const body = try ant_json.internal.valueAlloc(arena.allocator(), identity, .{});
         try self.withMetadataApiClient(void, struct {
             fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: []const u8) !void {
                 try client.removeRestoreProgress(base_uri, ctx);
@@ -61148,10 +61148,10 @@ const RemoteMetadataSource = struct {
 
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        const body = try stringifyJsonAlloc(arena.allocator(), antfly.metadata.table_manager.RestoreProgressSync{
+        const body = try ant_json.internal.valueAlloc(arena.allocator(), antfly.metadata.table_manager.RestoreProgressSync{
             .upserts = upserts,
             .removals = removals,
-        });
+        }, .{});
         if (body.len > antfly.metadata.table_manager.max_restore_progress_sync_body_bytes) {
             if (total == 1) return error.RestoreProgressSyncRequestTooLarge;
             const first_count = total / 2;
@@ -71510,6 +71510,26 @@ fn consumerTests() type {
                 try Fixture.expectPending(&server, false);
                 try t.expectEqual(before + 1, host.raftStatus(601).?.last_index);
             }
+        }
+
+        test "restore progress synchronization preserves JSON bytes and defaults" {
+            const a = std.testing.allocator;
+            const Sync = antfly.metadata.table_manager.RestoreProgressSync;
+            const sync = Sync{
+                .upserts = &.{.{ .table_id = 1, .node_id = 9, .group_id = 7001, .backup_id = "b\n1" }},
+                .removals = &.{.{ .table_id = 1, .node_id = 9, .group_id = 7002 }},
+            };
+            const expected = try stringifyJsonAlloc(a, sync);
+            defer a.free(expected);
+            const actual = try ant_json.internal.valueAlloc(a, sync, .{});
+            defer a.free(actual);
+            try std.testing.expectEqualStrings(expected, actual);
+            const decoded = try ant_json.internal.parseFromSlice(Sync, a, actual, .{});
+            defer decoded.deinit();
+            try std.testing.expectEqualDeep(sync, decoded.value);
+            const empty = try ant_json.internal.parseFromSlice(Sync, a, "{}", .{});
+            defer empty.deinit();
+            try std.testing.expectEqualDeep(Sync{}, empty.value);
         }
 
         test "restore progress synchronization derives linear-time exact delta" {

@@ -1922,6 +1922,7 @@ fn effectivePlacementIntent(
 }
 
 const RelocationWatermark = struct {
+    has_base_status: bool = false,
     doc_count: u64 = 0,
     disk_bytes: u64 = 0,
     raft_target_index: u64 = 0,
@@ -2354,15 +2355,10 @@ pub const StoreEvidenceIndex = struct {
     }
 
     fn buildRelocationWatermarks(self: *StoreEvidenceIndex, current: CurrentMetadataState) !void {
-        var base_groups = std.AutoHashMapUnmanaged(u64, void).empty;
-        defer base_groups.deinit(self.alloc);
-        var healthy_runtime = std.AutoHashMapUnmanaged(u64, RelocationWatermark).empty;
-        defer healthy_runtime.deinit(self.alloc);
-
         if (current.merged_group_statuses.len > 0) {
             for (current.merged_group_statuses) |status| {
-                try base_groups.put(self.alloc, status.group_id, {});
                 const watermark = try self.watermarkPtr(status.group_id);
+                watermark.has_base_status = true;
                 mergeObservedWatermark(watermark, status.doc_count, status.disk_bytes, status.updated_at_millis, true);
             }
         } else {
@@ -2380,8 +2376,8 @@ pub const StoreEvidenceIndex = struct {
             var latest_it = latest_by_group.iterator();
             while (latest_it.next()) |entry| {
                 const status = entry.value_ptr.*;
-                try base_groups.put(self.alloc, status.group_id, {});
                 const watermark = try self.watermarkPtr(status.group_id);
+                watermark.has_base_status = true;
                 mergeObservedWatermark(watermark, status.doc_count, status.disk_bytes, status.updated_at_millis, true);
             }
         }
@@ -2389,22 +2385,18 @@ pub const StoreEvidenceIndex = struct {
         for (current.stores) |*store| {
             if (!healthyStore(store.*)) continue;
             for (store.runtime_statuses) |status| {
-                const entry = try healthy_runtime.getOrPut(self.alloc, status.group_id);
-                if (!entry.found_existing) entry.value_ptr.* = .{};
+                // Only a merged or latest group status admits runtime evidence.
+                // The maxima commute, so fold directly into that group's entry.
+                const watermark = self.relocation_watermark_by_group.getPtr(status.group_id) orelse continue;
+                if (!watermark.has_base_status) continue;
                 mergeObservedWatermark(
-                    entry.value_ptr,
+                    watermark,
                     status.doc_count,
                     status.disk_bytes,
                     @divTrunc(status.updated_at_ns, std.time.ns_per_ms),
                     true,
                 );
             }
-        }
-        var base_it = base_groups.iterator();
-        while (base_it.next()) |entry| {
-            const runtime = healthy_runtime.get(entry.key_ptr.*) orelse continue;
-            const watermark = try self.watermarkPtr(entry.key_ptr.*);
-            mergeRelocationWatermark(watermark, runtime);
         }
 
         // Exact placement-owned reports can advance relocation. Reports from a
@@ -2474,14 +2466,6 @@ fn mergeObservedWatermark(
     if (doc_count > watermark.doc_count) watermark.doc_count = doc_count;
     if (relocationStatusHasVisibleDocuments(doc_count) and disk_bytes > watermark.disk_bytes) watermark.disk_bytes = disk_bytes;
     if (include_generation_hint and updated_at_millis >= watermark.generation_hint) watermark.generation_hint = updated_at_millis +| 1;
-}
-
-fn mergeRelocationWatermark(target: *RelocationWatermark, source: RelocationWatermark) void {
-    target.has_visible_data = target.has_visible_data or source.has_visible_data;
-    if (source.doc_count > target.doc_count) target.doc_count = source.doc_count;
-    if (source.disk_bytes > target.disk_bytes) target.disk_bytes = source.disk_bytes;
-    if (source.raft_target_index > target.raft_target_index) target.raft_target_index = source.raft_target_index;
-    if (source.generation_hint > target.generation_hint) target.generation_hint = source.generation_hint;
 }
 
 const MembershipTransitionIndex = struct {
@@ -3288,6 +3272,32 @@ fn mergedGroupStatus(current: CurrentMetadataState, group_id: u64) ?MergedGroupS
         group_id,
     ) orelse return null;
     return mergeRuntimeGroupFacts(fallback, current.stores, current.placement_intents, current.ranges, group_id);
+}
+
+test "metadata reconciler admits runtime maxima only for groups with base status" {
+    var reports = [_]table_manager.RuntimeGroupStatusReport{
+        .{ .group_id = 7, .doc_count = 9, .disk_bytes = 20, .updated_at_ns = 100 * std.time.ns_per_ms },
+        .{ .group_id = 7, .doc_count = 4, .disk_bytes = 80, .updated_at_ns = 50 * std.time.ns_per_ms },
+        .{ .group_id = 8, .doc_count = 99, .disk_bytes = 100, .updated_at_ns = 500 * std.time.ns_per_ms },
+    };
+    const stores = [_]table_manager.StoreRecord{.{
+        .store_id = 1,
+        .node_id = 1,
+        .live = true,
+        .health_class = "healthy",
+        .runtime_statuses = &reports,
+    }};
+    var evidence = try StoreEvidenceIndex.init(std.testing.allocator, .{
+        .stores = &stores,
+        .merged_group_statuses = &.{.{ .group_id = 7, .doc_count = 1 }},
+        .placement_intents = &.{.{ .record = .{ .group_id = 8, .replica_id = 1, .local_node_id = 2 }, .store_id = 2, .peer_node_ids = &.{2} }},
+    });
+    defer evidence.deinit();
+    const observed = evidence.relocationWatermark(7);
+    try std.testing.expectEqual(9, observed.doc_count);
+    try std.testing.expectEqual(80, observed.disk_bytes);
+    try std.testing.expectEqual(101, observed.generation_hint);
+    try std.testing.expectEqual(0, evidence.relocationWatermark(8).doc_count);
 }
 
 test "metadata reconciler trusts captured merged group status" {

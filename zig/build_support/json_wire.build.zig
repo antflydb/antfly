@@ -50,6 +50,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "write", write);
     opts.addOption(bool, "corpus", corpus);
     opts.addOption(bool, "components", components);
+    opts.addOption(bool, "collections", b.option(bool, "collections", "Compare generated collection readers") orelse false);
     opts.addOption(bool, "structures", b.option(bool, "structures", "Measure metadata maps and stable sorts") orelse false);
     root.addOptions("options", opts);
     if (internal) {

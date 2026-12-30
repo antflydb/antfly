@@ -237,11 +237,17 @@ pub const Parser = struct {
     }
 
     inline fn key(self: *Parser, limit: usize) json.ParseError(json.Scanner)!ParsedString {
+        // Keep one copy of the vector scan in Debug, inline on hot release paths.
+        if (builtin.mode == .debug) return self.scanKey(limit);
+        return @call(.always_inline, scanKey, .{ self, limit });
+    }
+
+    fn scanKey(self: *Parser, limit: usize) json.ParseError(json.Scanner)!ParsedString {
         if (self.atEnd()) return error.UnexpectedEndOfInput;
         if (self.input[self.pos] != '"') return error.UnexpectedToken;
         // Short unescaped keys, including dynamic map keys, can consume the
         // colon in the same pass. Indexed readers must advance quote_cursor.
-        if (builtin.mode == .fast and builtin.target.cpu.arch.endian() == .little and
+        if ((builtin.mode == .fast or builtin.mode == .debug) and builtin.target.cpu.arch.endian() == .little and
             self.quote_offsets.len == 0 and self.input.len - self.pos >= 18)
         {
             const start = self.pos + 1;

@@ -360,11 +360,7 @@ pub fn buildWithPartitionAndScratch(
             .support_after = support_after,
         });
     }
-    std.mem.sort(publication.Parent, parents.items, {}, struct {
-        fn less(_: void, lhs: publication.Parent, rhs: publication.Parent) bool {
-            return lhs.table.table_id < rhs.table.table_id;
-        }
-    }.less);
+    std.mem.sort(publication.Parent, parents.items, {}, publication.Parent.lessByTableId);
     const plan: publication.InitialCreatePlan = .{
         .command_fence = if (context.sql_command_fence) |fence| fence.* else null,
         .partition_parent = partition_by != null,

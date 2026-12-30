@@ -292,6 +292,10 @@ fn initialTransitionsEqual(left: Transition, right: Transition) bool {
 }
 
 pub const Parent = struct {
+    pub fn lessByTableId(_: void, lhs: Parent, rhs: Parent) bool {
+        return lhs.table.table_id < rhs.table.table_id;
+    }
+
     /// No parent generation is published into a namespace that the same
     /// ancestor is deleting. Its own registered source fence is mandatory at
     /// the root publication boundary instead; ordinary plans cannot use this.

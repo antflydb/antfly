@@ -2855,7 +2855,7 @@ pub const MetadataHttpServer = struct {
 
     fn metadataCatalogPublicationCheck(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const body = (try ctx.body()) orelse "";
-        var parsed = std.json.parseFromSlice(metadata_api.CatalogPublicationContract, ctx.allocator, body, .{
+        var parsed = ant_json.internal.parseFromSlice(metadata_api.CatalogPublicationContract, ctx.allocator, body, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         }) catch return ctx.status(400).text("invalid catalog publication contract");
@@ -2867,7 +2867,7 @@ pub const MetadataHttpServer = struct {
 
     fn metadataCatalogTablePublicationCheck(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const body = (try ctx.body()) orelse "";
-        var parsed = std.json.parseFromSlice(metadata_api.CatalogTablePublicationContract, ctx.allocator, body, .{
+        var parsed = ant_json.internal.parseFromSlice(metadata_api.CatalogTablePublicationContract, ctx.allocator, body, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         }) catch return ctx.status(400).text("invalid catalog table publication contract");
@@ -2879,7 +2879,7 @@ pub const MetadataHttpServer = struct {
 
     fn metadataCatalogGroupRetirementCheck(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const body = (try ctx.body()) orelse "";
-        var parsed = std.json.parseFromSlice(metadata_api.CatalogGroupRetirementContract, ctx.allocator, body, .{
+        var parsed = ant_json.internal.parseFromSlice(metadata_api.CatalogGroupRetirementContract, ctx.allocator, body, .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         }) catch return ctx.status(400).text("invalid catalog group-retirement contract");
@@ -2900,7 +2900,7 @@ pub const MetadataHttpServer = struct {
     fn metadataUpsertSchemaProgressBatch(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const body = (try ctx.body()) orelse "";
         if (body.len > 16384) return ctx.status(413).text("schema progress batch too large");
-        var parsed = std.json.parseFromSlice([]const metadata_table_manager.SchemaProgressRecord, ctx.allocator, body, .{}) catch
+        var parsed = ant_json.internal.parseFromSlice([]const metadata_table_manager.SchemaProgressRecord, ctx.allocator, body, .{}) catch
             return ctx.status(400).text("invalid schema progress batch");
         defer parsed.deinit();
         metadata_table_manager.validateSchemaProgressBatch(parsed.value) catch return ctx.status(400).text("invalid schema progress batch");
@@ -2911,7 +2911,7 @@ pub const MetadataHttpServer = struct {
 
     fn metadataUpsertSchemaProgress(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const body = (try ctx.body()) orelse "";
-        var parsed = std.json.parseFromSlice(metadata_table_manager.SchemaProgressRecord, ctx.allocator, body, .{}) catch
+        var parsed = ant_json.internal.parseFromSlice(metadata_table_manager.SchemaProgressRecord, ctx.allocator, body, .{}) catch
             return ctx.status(400).text("invalid schema progress request");
         defer parsed.deinit();
         self.mutationOperations().upsertSchemaProgress(ctx.allocator, requestContext(ctx), parsed.value) catch |err|
@@ -2921,7 +2921,7 @@ pub const MetadataHttpServer = struct {
 
     fn metadataUpsertRestoreProgress(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const body = (try ctx.body()) orelse "";
-        var parsed = std.json.parseFromSlice(metadata_table_manager.RestoreProgressRecord, ctx.allocator, body, .{}) catch
+        var parsed = ant_json.internal.parseFromSlice(metadata_table_manager.RestoreProgressRecord, ctx.allocator, body, .{}) catch
             return ctx.status(400).text("invalid restore progress request");
         defer parsed.deinit();
         self.mutationOperations().upsertRestoreProgress(ctx.allocator, requestContext(ctx), parsed.value) catch |err|
@@ -2931,7 +2931,7 @@ pub const MetadataHttpServer = struct {
 
     fn metadataRemoveRestoreProgress(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const body = (try ctx.body()) orelse "";
-        var parsed = std.json.parseFromSlice(metadata_table_manager.RestoreProgressIdentity, ctx.allocator, body, .{}) catch
+        var parsed = ant_json.internal.parseFromSlice(metadata_table_manager.RestoreProgressIdentity, ctx.allocator, body, .{}) catch
             return ctx.status(400).text("invalid restore progress removal request");
         defer parsed.deinit();
         self.mutationOperations().removeRestoreProgress(ctx.allocator, requestContext(ctx), parsed.value) catch |err|
@@ -2941,7 +2941,7 @@ pub const MetadataHttpServer = struct {
 
     fn metadataSyncRestoreProgress(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const body = (try ctx.body()) orelse "";
-        var parsed = std.json.parseFromSlice(metadata_table_manager.RestoreProgressSync, ctx.allocator, body, .{}) catch
+        var parsed = ant_json.internal.parseFromSlice(metadata_table_manager.RestoreProgressSync, ctx.allocator, body, .{}) catch
             return ctx.status(400).text("invalid restore progress sync request");
         defer parsed.deinit();
         self.mutationOperations().syncRestoreProgress(ctx.allocator, requestContext(ctx), parsed.value) catch |err|

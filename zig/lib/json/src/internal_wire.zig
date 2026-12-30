@@ -24,7 +24,14 @@ const Writer = json.Stringify;
 fn plain(comptime T: type) bool {
     if (@typeInfo(T) != .@"struct") return false;
     const info = @typeInfo(T).@"struct";
-    if (info.layout != .auto or info.is_tuple or info.field_names.len < 3 or info.field_names.len > 64) return false;
+    if (info.layout != .auto or info.is_tuple or info.field_names.len < 2 or info.field_names.len > 64) return false;
+    // Small sync envelopes still benefit when both fields are batches.
+    if (info.field_names.len == 2) {
+        for (info.field_types) |F| {
+            if (@typeInfo(F) != .pointer or @typeInfo(F).pointer.size != .slice or
+                @typeInfo(@typeInfo(F).pointer.child) != .@"struct") return false;
+        }
+    }
     for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
         if (attrs.@"comptime" or @sizeOf(F) == 0 or @alignOf(T) < @alignOf(F) or @offsetOf(T, name) % @alignOf(F) != 0) return false;
     }

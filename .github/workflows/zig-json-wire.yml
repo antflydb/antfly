@@ -103,6 +103,9 @@ jobs:
       - name: Compare internal request codecs
         if: ${{ !cancelled() }}
         run: python3 zig/tools/measure_json_wire.py HEAD --operation internal --rounds 31 --summary "$GITHUB_STEP_SUMMARY"
+      - name: Compare nested collection readers
+        if: ${{ !cancelled() }}
+        run: python3 zig/tools/measure_json_wire.py HEAD --operation collections --rounds 31 --summary "$GITHUB_STEP_SUMMARY"
       - name: Compare placement maps and stable sort specializations
         if: ${{ !cancelled() }}
         run: python3 zig/tools/measure_json_wire.py HEAD --operation structures --rounds 31 --summary "$GITHUB_STEP_SUMMARY"

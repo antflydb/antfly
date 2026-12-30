@@ -22,7 +22,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from attribute_json_wire import attribute, rank_units
+from attribute_json_wire import attribute, map_sizes, rank_units
 from measure_json_wire import (
     ROOT,
     build_command,
@@ -179,6 +179,21 @@ class MeasurementTests(unittest.TestCase):
                 )
                 self.assertEqual(bool(failures), expected)
                 self.assertEqual(after["samples_ns"]["Query"], new)
+
+    def test_map_signatures_include_nested_arguments_and_stop_at_member_boundaries(self):
+        name = "hash_map.Custom(u64,Entry(u8),AutoContext(u64),80)"
+        result = map_sizes([
+            f"0100 t l_{name}.get",
+            f"0120 t {name}.put",
+            f"0130 t caller({name})",
+            "0140 t _array_hash_map.Custom(a,b).get",
+            "lib.a(member.o):",
+            "0190 t _array_hash_map.Custom(a,b).get",
+            "0198 t end",
+        ], 1)
+        self.assertEqual(56, result["estimated_bytes"])
+        self.assertEqual(2, result["distinct_signatures"])
+        self.assertEqual({name: {"methods": 2, "estimated_bytes": 48}}, result["largest"])
 
     def test_rank_units_separates_compiler_costs_from_symbol_sizes(self):
         def fake_run(*cmd):
