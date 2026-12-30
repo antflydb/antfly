@@ -27886,7 +27886,7 @@ pub const IndexManager = struct {
             try self.keepRepairShadowRoot(&published, pointer.relative[0..separator]);
         }
 
-        var count: usize = 0;
+        var kept_orphans: usize = 0;
         next: for (candidates) |root| {
             if (published.contains(root)) continue;
             if (malformed.count() != 0 or self.primary_store != null) {
@@ -27907,10 +27907,10 @@ pub const IndexManager = struct {
                     }
                 }
             }
-            candidates[count] = root;
-            count += 1;
+            candidates[kept_orphans] = root;
+            kept_orphans += 1;
         }
-        return count;
+        return kept_orphans;
     }
 
     fn publishedRepairShadowRootSelected(self: *IndexManager, io: std.Io, candidate_root: []const u8) !bool {
