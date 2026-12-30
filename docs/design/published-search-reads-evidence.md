@@ -255,6 +255,34 @@ cancellation and reader checks. The catalog pagination test skipped
 without `GREPAF_TEST_BINARY`. All of these checks use synthetic data.
 Live provider consent and search remain separate deployment checks.
 
+### Reader dispatch controls
+
+On c05aa09e80, a stripped Fast server with local inference disabled
+completed 4,527 materialized reads, 1,476 forced scans and 1,200
+`full_index` replacements on the skewed #2164 fixture. All 6,003 reads
+matched their expected totals, hourly bins and version checks. The run
+missed 1,117 of 7,120 scheduled slots. A concurrent Zig compiler also
+disqualified the timing run. Do not use it as a latency baseline.
+
+Only 31 issued reads took over 100 ms. Client dispatch delay on the
+ordinary path reached 95.64 ms at p99. To isolate client timing, run
+two threads per wait primitive against the same 100 ms monotonic
+schedule on the benchmark host. Issue no database calls. Record slots
+at actual wake, including the same directory stat as the reader, and
+do not catch up after a late wake.
+
+| Timer-only trial on Apple Silicon | Scheduled per primitive | Event misses | Other misses |
+| --- | ---: | ---: | --- |
+| First | 400 | 92 | 93 with sleep, 91 with select, 0 with kqueue |
+| Repeated with a socket registered | 560 | 103 | 0 with DefaultSelector, 0 with kqueue |
+
+In the second trial, p99 wake delay was 145.8 ms for `Event.wait`
+and 2.182 ms for `DefaultSelector`. On a second Mac with Python 3.13,
+both methods reached all 1,200 slots in a four-thread timer-only
+control. This establishes a source of missed dispatches on the benchmark
+host. It does not attribute server wait time to the timer. Retain the
+client clocks, late dispatches and compiler exclusions in the verdict.
+
 ## Earlier public recovery and placement checks
 
 The public suite passed the common receipt cases, the four schema cases

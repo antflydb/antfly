@@ -282,6 +282,14 @@ coverage, revision progress, correct buckets and complete admission
 clocks. A control above a latency target still measures the baseline.
 The engineering targets apply to the candidate. Never pool the repeats.
 
+For paced trials both arms use the same client and monotonic origin.
+Each reader waits on its own selector. The final write closes a shared
+socket to wake all four readers. Assign each request to its actual start
+slot. Never issue a burst to fill missed slots. Unpaced trials open no
+timer sockets. Record `reader_timer` alongside the Python version.
+See the [timer controls](published-search-reads-evidence.md#reader-dispatch-controls)
+before comparing with older trials.
+
 For paced traffic, record the scheduled, issued and missed requests
 per stream. If a stream issued too few requests to observe its offered
 p99, the report preserves verified service timings in `issued_p99` and
