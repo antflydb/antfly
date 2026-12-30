@@ -264,7 +264,8 @@ __device__ __forceinline__ void top1_partial(const Input *x, const unsigned shor
     best_i[j] = 0xffffffffu;
   }
   // Only the warps owning a suppressed row test the set (a warp-uniform
-  // branch): the rest admit without it.
+  // branch): the rest, and every launch without suppressed ids, admit
+  // without it.
   const auto admit = [&](auto checked) {
 #pragma unroll
     for (unsigned i = 0; i < Head::frag_m; ++i)
@@ -283,7 +284,9 @@ __device__ __forceinline__ void top1_partial(const Input *x, const unsigned shor
           }
         }
   };
-  if (__any_sync(0xffffffffu, suppressed != 0)) admit(Checked<true>{});
+  // suppress_count is a launch argument: launches without suppressed ids
+  // skip the warp vote and admit unchecked.
+  if (suppress_count != 0 && __any_sync(0xffffffffu, suppressed != 0)) admit(Checked<true>{});
   else admit(Checked<false>{});
   // Lanes sharing an input column differ in their upper three lane bits.
 #pragma unroll
