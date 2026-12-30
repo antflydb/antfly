@@ -817,6 +817,10 @@ pub const PlainKvCache = struct {
     kv_width: usize,
     /// Rows written so far; the driver advances it after each forward.
     positions: usize = 0,
+    /// At most this many rows for a layer that reads another's
+    /// (`skip_write`): a speculative draft queries the newest token's
+    /// position over the rows before it, which the verify writes next.
+    read_rows: ?usize = null,
 
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, layers: usize, capacity: usize, kv_width: usize) !PlainKvCache {
         const zeros = try allocator.alloc(f32, capacity * kv_width);
@@ -932,7 +936,8 @@ pub const PlainKvCache = struct {
             };
             return cb.cacheAppendAttention(self.allocator, q, k, v, self.k[layer], self.v[layer], self.positions, q_rows, heads, kv_heads, head_dim, window);
         }
-        return cb.cacheAttention(self.allocator, q, self.k[layer], self.v[layer], length, q_rows, heads, kv_heads, head_dim, true, window);
+        const read = if (self.read_rows) |rows| @max(@min(length, rows), q_rows) else length;
+        return cb.cacheAttention(self.allocator, q, self.k[layer], self.v[layer], read, q_rows, heads, kv_heads, head_dim, true, window);
     }
 
     /// Write this forward's `rows` key and value rows of `layer` at

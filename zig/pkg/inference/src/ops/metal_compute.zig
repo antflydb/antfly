@@ -42007,24 +42007,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return choices;
     }
 
-    fn gemma4MtpVerifyCommitOp(ctx: *anyopaque, request: *const ops.Gemma4MtpVerifyCommitRequest) anyerror!?ops.Gemma4MtpVerifyCommitResult {
-        const verify_len = (try request.verifyLength()) orelse return null;
-        const target_choices = (try linearNoBiasArgmaxRowsSuppressOp(
-            ctx,
-            request.input,
-            request.weight,
-            verify_len,
-            request.in_dim,
-            request.out_dim,
-            request.suppress_token_ids,
-            request.allocator,
-        )) orelse return null;
-        errdefer request.allocator.free(target_choices);
-        var result = try request.classifyTargetChoices(target_choices);
-        result.target_choices_owned = true;
-        return result;
-    }
-
     fn argmaxRowsSuppressOp(
         ctx: *anyopaque,
         tensor: CT,
@@ -43994,7 +43976,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.linearNoBiasGrouped = linearNoBiasGroupedOp;
         vt.linearNoBiasArgmaxRowsSuppress = linearNoBiasArgmaxRowsSuppressOp;
         vt.regions.decoder.argmaxRowsSuppress = decoderRuntimeArgmaxRowsSuppressOp;
-        vt.regions.speculative.verifyCommit = gemma4MtpVerifyCommitOp;
         vt.linearNoBiasPair = linearNoBiasPairOp;
         vt.linearNoBiasQkv = linearNoBiasQkvOp;
         vt.mulMatId = mulMatIdOp;

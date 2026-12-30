@@ -86,23 +86,35 @@ fn shouldSkipAutoMtpDraftLoad(opts: Options, draft_cfg: gpt_mod.Config) bool {
     return requested_max_tokens < generation.gemma4MtpAutoMinGenerationTokens();
 }
 
-/// Opted-in planned rounds of a Gemma 4 assistant take auto speculation on
-/// their own (an adaptive draft length, down to plain planned greedy steps):
-/// the unplanned rounds' auto gates do not skip loading the assistant.
-fn adaptivePlannedRounds(draft_cfg: gpt_mod.Config) bool {
-    return draft_cfg.gemma4_mtp_assistant and generation.plannedSpeculationOptIn() and
-        std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
-}
-
 /// A Gemma 4 assistant on the planned route (`generation.plannedSpeculationRequested`)
-/// drafts only as opted-in planned rounds; otherwise the request decodes as planned
-/// greedy steps and the assistant is not loaded at all.
-fn shouldSkipPlannedRouteDraftLoad(opts: Options, draft_cfg: gpt_mod.Config) bool {
-    if (!draft_cfg.gemma4_mtp_assistant or generation.plannedSpeculationOptIn()) return false;
+/// drafts only as planned rounds a measurement asks for (`--planned-rounds`,
+/// `generation.plannedRoundsRequested`); otherwise the request decodes as
+/// planned greedy steps, with the same tokens, and the assistant is not
+/// loaded at all. `target_planned`: the target takes planned steps
+/// (`generation.plannedStepsRequested`).
+/// On Metal the assistant is never loaded otherwise: its non-plan verify
+/// route is gone.
+fn shouldSkipPlannedRouteDraftLoad(opts: Options, draft_cfg: gpt_mod.Config, target_planned: bool) bool {
+    if (!draft_cfg.gemma4_mtp_assistant) return false;
+    if (opts.backend == .metal) return !(opts.planned_rounds and opts.speculation_policy == .force and target_planned);
+    if ((opts.planned_rounds and opts.speculation_policy == .force) or !target_planned) return false;
     if (opts.backend != .metal and opts.backend != .cuda) return false;
-    if (!std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1")) return false;
     if (opts.temperature > 0 or opts.repetition_penalty != 1.0) return false;
     return opts.image_count == 0 and opts.audio_count == 0 and opts.video_path == null;
+}
+
+/// Whether the target in `model_dir` takes planned steps on `backend`
+/// (`generation.plannedStepsRequested`); false when its config cannot be read.
+fn targetTakesPlannedSteps(allocator: std.mem.Allocator, model_dir: []const u8, backend: BackendChoice) bool {
+    const kind: ops.BackendKind = switch (backend) {
+        .metal => .metal,
+        .cuda => .cuda,
+        else => return false,
+    };
+    var manifest = manifest_mod.loadFromDir(allocator, model_dir) catch return false;
+    defer manifest.deinit();
+    const target_cfg = session_factory.loadGptConfigFromModelDir(allocator, model_dir, manifest) catch return false;
+    return gpt_arch.plainKvServes(&target_cfg) and generation.plannedStepsRequested(kind, &target_cfg);
 }
 
 const Options = struct {
@@ -130,6 +142,9 @@ const Options = struct {
     speculation_plain_first: bool = false,
     /// Measurement: planned rounds one at a time (no pipelined next round).
     speculation_unpipelined: bool = false,
+    /// Measurement: a forced assistant draft on the planned route runs
+    /// planned rounds instead of planned greedy decode.
+    planned_rounds: bool = false,
     speculation_calibration: generation.SpeculationCalibration = .none,
     no_chat_template: bool = false,
     enable_thinking: ?bool = null,
@@ -303,14 +318,12 @@ fn writeKernelJitWorkloadProfile(
     kernel_jit_profile_output.logWriteSummary(path, report);
 }
 
-fn shouldSkipMetalAutoDraftLoadWithGate(opts: Options, draft_is_gemma4_mtp: bool, metal_auto_enabled: bool) bool {
-    return opts.backend == .metal and
-        opts.speculation_policy == .auto and
-        (!draft_is_gemma4_mtp or !metal_auto_enabled);
-}
-
+/// Metal auto speculation loads no draft: a Gemma 4 assistant drafts on
+/// Metal only as planned rounds a measurement asks for
+/// (`shouldSkipPlannedRouteDraftLoad`), and other drafts were never qualified.
 fn shouldSkipMetalAutoDraftLoad(opts: Options, draft_is_gemma4_mtp: bool) bool {
-    return shouldSkipMetalAutoDraftLoadWithGate(opts, draft_is_gemma4_mtp, generation.gemma4MtpMetalAutoEnabled());
+    _ = draft_is_gemma4_mtp;
+    return opts.backend == .metal and opts.speculation_policy == .auto;
 }
 
 fn validateCacheCompactionOption(ratio: ?f32) !void {
@@ -464,8 +477,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         var draft_manifest = manifest_mod.loadFromDir(allocator, draft_model_dir) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
         defer draft_manifest.deinit();
         const draft_cfg = session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
-        if ((metal_auto and !adaptivePlannedRounds(draft_cfg) and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) or
-            shouldSkipPlannedRouteDraftLoad(opts, draft_cfg))
+        if ((metal_auto and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) or
+            (draft_cfg.gemma4_mtp_assistant and shouldSkipPlannedRouteDraftLoad(opts, draft_cfg, targetTakesPlannedSteps(allocator, opts.model_dir, opts.backend))))
         {
             preflight_draft_gpt_config = draft_cfg;
             break :blk null;
@@ -552,6 +565,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .speculation_policy = opts.speculation_policy,
         .speculation_plain_first = opts.speculation_plain_first,
         .speculation_unpipelined = opts.speculation_unpipelined,
+        .planned_rounds = opts.planned_rounds,
         .speculation_calibration = opts.speculation_calibration,
         .cache_compaction_ratio = opts.cache_compaction_ratio,
         .ignore_eos = opts.ignore_eos,
@@ -670,7 +684,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             var draft_manifest = try manifest_mod.loadFromDir(allocator, draft_model_dir);
             defer draft_manifest.deinit();
             const draft_cfg = try session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest);
-            if (!adaptivePlannedRounds(draft_cfg) and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) {
+            if (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant)) {
                 draft_gpt_config = draft_cfg;
                 break :blk null;
             }
@@ -930,11 +944,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .metal => .metal,
         .native => .native,
     }, gpt_config, draft_gpt_config, config);
-    // Opted-in planned rounds read only rows inside the window, so their
+    // Planned rounds read only rows inside the window, so their
     // storage is the whole-model route's (its window ring): a full history
     // made an assistant's 18,291-token prefill 3.3 times the GPU time of the
     // same prompt without one.
-    const planned_rounds_ring = backend_kind == .metal and config.planned_speculation and generation.plannedSpeculationOptIn();
+    const planned_rounds_ring = backend_kind == .metal and generation.plannedRoundsRequested(config);
     const kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
         if (compiled_whole_model_route or live_whole_model_route or planned_rounds_ring)
             .metal_whole_model
@@ -7729,6 +7743,8 @@ fn parseArgs(args: []const []const u8) !Options {
             opts.speculation_plain_first = true;
         } else if (std.mem.eql(u8, arg, "--speculation-unpipelined")) {
             opts.speculation_unpipelined = true;
+        } else if (std.mem.eql(u8, arg, "--planned-rounds")) {
+            opts.planned_rounds = true;
         } else if (std.mem.eql(u8, arg, "--speculation-policy")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -9091,7 +9107,7 @@ test "video CLI accepts one clip and rejects conflicting inputs" {
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path | --prompt-lookup] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--speculation-plain-first] [--speculation-unpipelined] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
+        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path | --prompt-lookup] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--speculation-plain-first] [--speculation-unpipelined] [--planned-rounds] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
         \\  Loads a native GGUF/SafeTensors model and prints generated text to stdout.
         \\  --a4b-worker HOST BIN GGUF END_LAYER repeats contiguous Gemma 4 A4B Metal stages over SSH. Use - for the positional GGUF and local for a local worker.
         \\  --a4b-timeout-seconds SECONDS sets an optional deadline for the whole distributed request.
@@ -9507,17 +9523,25 @@ test "raw decode bench json includes metal compact stats" {
     try std.testing.expectEqual(@as(i64, 2), metal.get("quant_kernel_plan").?.object.get("top_fallback_count").?.integer);
 }
 
-test "Metal auto draft admission defaults off and stays Gemma4 MTP-only" {
+test "Metal loads a Gemma 4 assistant draft only for planned-round measurements" {
     const opts = Options{
         .model_dir = "model",
         .prompt = "prompt",
         .backend = .metal,
         .speculation_policy = .auto,
     };
-    try std.testing.expect(shouldSkipMetalAutoDraftLoadWithGate(opts, false, false));
-    try std.testing.expect(shouldSkipMetalAutoDraftLoadWithGate(opts, true, false));
-    try std.testing.expect(shouldSkipMetalAutoDraftLoadWithGate(opts, false, true));
-    try std.testing.expect(!shouldSkipMetalAutoDraftLoadWithGate(opts, true, true));
+    try std.testing.expect(shouldSkipMetalAutoDraftLoad(opts, false));
+    try std.testing.expect(shouldSkipMetalAutoDraftLoad(opts, true));
+    var forced = opts;
+    forced.speculation_policy = .force;
+    try std.testing.expect(!shouldSkipMetalAutoDraftLoad(forced, true));
+    // A forced assistant draft on Metal decodes as planned greedy steps
+    // unless a measurement asks for planned rounds of a planned target.
+    const assistant = gpt_mod.Config{ .gemma4_mtp_assistant = true };
+    try std.testing.expect(shouldSkipPlannedRouteDraftLoad(forced, assistant, true));
+    try std.testing.expect(shouldSkipPlannedRouteDraftLoad(forced, assistant, false));
+    forced.planned_rounds = true;
+    try std.testing.expect(!shouldSkipPlannedRouteDraftLoad(forced, assistant, true));
 }
 
 test "draft KV backend follows the loaded draft session" {

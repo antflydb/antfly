@@ -18849,23 +18849,120 @@ Tests (Debug, wolfspider, f63d234791, `-Dtest-architectures=gpt`, filters
 `shared-kv`, `paged KV view`): 24 selected, 19 passed, 5 skipped (CUDA and
 native-skip cases). The other sub-binaries exit 1 because no test matched.
 
+### Forced drafts on the planned route
+
+A forced Gemma 4 assistant draft (`--speculation-policy force`) on E2B or
+E4B on Metal used to take the dedicated non-plan verify route: the decoder
+runtime's verify-rows forward with the eager shared-KV prefill. Opted-in
+planned rounds (`ANTFLY_GPT_PLAIN_KV=1 ANTFLY_INFERENCE_PLANNED_SPECULATION=1`)
+failed in decode.
+
+**What failed.**
+- The verify route was not lossless. At 4k its token ids left greedy's on
+  both models (E2B c69d514c against 8eb885c1, E4B 6ebeb877 against
+  38d4855c). Short prompts matched.
+- The verify route was also 2–5 times slower than greedy (pf-bin9,
+  wolfspider): E2B 70 / 37 / 25 tok/s against 155 / 136 (short, 4k k=2,
+  4k k=3), E4B 53 / 32 / 22 against 85 / 82.
+- Planned rounds failed with `RingKvRequiresPagedAttention` at the first
+  round on the window ring.
+
+**Verified causes.**
+1. A folded round's drafts query the newest token's position over the
+   rows before it, but read `start + 1` rows. That included the newest
+   token's own row, which the verify writes after the drafts.
+   - On the window ring the read declined to a host gather that rings
+     cannot serve.
+   - On full history the gather read whatever row `start` held (a
+     rejected draft's). Output stayed exact, since the verify decides, but
+     the drafts and the round were degraded.
+2. Moving the drafts' query to `start - 1` (the first try at 1) put a
+   plain rotary position in every round's signature. Each round then
+   diverged from its record and ran unguided: 143 of 153 forwards,
+   20 tok/s.
+
+**Fix (751d3f6ac9).** The drafts keep the newest token's position and read
+only the written rows (`PlainKvCache.read_rows`). Rounds now replay
+guided: 147 of 156 forwards, none diverged. Planned prefill also serves a
+request whose rounds are planned.
+
+**Planned rounds against planned greedy** (stinkbug M4 Max, ReleaseFast
+dev-cli at the e175bddc42 tree, 256 tokens, `--ignore-eos`, two
+interleaved rounds; decode tok/s; every row is plan; acceptance is
+matched / drafted):
+
+| Model, prompt | Planned greedy | Rounds k=2 | Rounds k=3 | Acceptance k=2 / 3 | Peak MiB greedy / k=2 |
+|---|---|---|---|---|---|
+| E2B, 31 | 157.7, 155.1 | 103.5, 107.5 | 92.5, 90.2 | 0.36 / 0.27 | 857 / 968 |
+| E2B, 4k | 139.3, 136.4 | 107.5, 104.9 | 88.0, 86.2 | 0.42 / 0.30 | 826 / 1075 |
+| E2B, 18k | 130.7, 128.0 | 87.5, 87.5 | 75.3, 75.3 | 0.36 / 0.28 | 919 / 1189 |
+| E4B, 31 | 87.0, 89.3 | 67.3, 70.1 | 57.7, 58.9 | 0.33 / 0.26 | 1085 / 1053 |
+| E4B, 4k | 82.1, 82.7 | 74.8, 75.8 | 63.9, 64.7 | 0.46 / 0.37 | 1167 / 1357 |
+| E4B, 18k | 77.2, 78.1 | 68.5, 68.9 | 56.5, 56.2 | 0.49 / 0.35 | 1430 / 1689 |
+
+Every rounds row gives greedy's token ids: E2B 5aa9f64b / 8eb885c1 /
+26ba155c, E4B 98eb6ced / 38d4855c / 6f2bb6ec.
+
+**Decision.** Rounds trail planned greedy at every depth on both models,
+by 8–34% at k = 2. So a forced assistant draft on Metal now decodes as
+planned greedy steps, with the same tokens, and the assistant is not
+loaded (c25ae79431 on the CLI and the server; A4B follows the same rule).
+The round stays for a better drafter behind the measurement flag
+`--planned-rounds`, with its row-invariance and exactness tests.
+
+Break-even for whoever improves the drafter: a k = 2 round costs about
+2.5 greedy steps on E2B at 31 tokens and about 2.2 on E4B at 18k, and it
+yields 1 + 2a tokens. It pays above an acceptance of about 0.75 (E2B) or
+0.6 (E4B). The Gemma 4 assistants reach 0.33–0.49.
+
+**The Metal verify route is deleted** (7f66c183d1). A Gemma 4 assistant
+drafts on Metal only as planned rounds. Removed:
+- the decoder runtime's verify-rows forward on Metal, with its tail and
+  input frames;
+- the prepared-head argmax rows;
+- the Metal verify-commit region;
+- `ANTFLY_GEMMA4_MTP_ENABLE_METAL_AUTO` and `ANTFLY_GEMMA4_MTP_MULTIMODAL`.
+
+CUDA keeps its verify path.
+
+**Server routes** (stinkbug, the same binary against pf-bin9, ANTFLY_GEN_STAGE_DEBUG):
+- E2B and E4B plain, streamed, prompt-cache-keyed and four concurrent
+  requests all take planned prefill on both binaries. None reaches the
+  shared-KV prefill. The texts match across binaries.
+- Prompt-cache hits never attach on either binary (cached prefix 0, cache
+  enabled and keyed). So the planned prefill of a hit's suffix
+  (8455c4edf6) is reached by no request yet. This is a pre-existing
+  storage bug, not yet traced.
+
+**Shared guides and row bands.**
+- Planned-step sequences share one process-wide guide set per model
+  (698f21803d), using agent a29a898dec5f61c05's shared entry outcomes
+  (969888f847).
+- Optional-entry outcomes are kept per row band (e175bddc42): one row,
+  2–32 rows, more. Before this, a prompt chunk's declined fused norm kept
+  the same plan's decode steps off it, as agent aacfe1cd82b125181 found
+  on A4B.
+
 ### Not done
 
 - Decode: E2B planned decode matches or beats the whole-model route at
   4k, 18k and 124k. E4B is within 0–2%, and the gap is first-step warm-up
   (58–66 ms against 19 ms at 18k). In steady state the plan is ahead.
-- Deletion: E2B and E4B text no longer take the whole-model route, the live
-  executor or the decoder runtime's shared-KV prefill by default. All three
-  stay: the prepared runtime serves E2B/E4B media, A4B, Qwen3-VL and
-  DeepSeek V4, and the E2B shared-KV prefill serves eager requests that
-  are not planned (prompt cache, drafts, shared server requests without
-  turn-taking). Removing them needs planned media prefill and those
-  requests on plans.
-- A planned prefill's last chunk (a new row count) records again, and its
-  first chunk's optional entries are asked eagerly (above).
-- The first planned step still costs 25–58 ms more than the whole-model
-  route's (recording and slot preparation). A server pays it on every
-  request, because a sequence's plan has no shared guides.
+- Deletion: E2B and E4B text requests, forced drafts and server requests
+  no longer reach the whole-model route, the live executor or the
+  decoder runtime's shared-KV prefill. All three stay for E2B/E4B media
+  (on the prepared runtime until the vision towers move), A4B, Qwen3-VL
+  and DeepSeek V4.
+- Qwen3-VL generation was not measured. Qwen/Qwen3-VL-2B-Instruct-GGUF
+  (`q4-k-m-bundle-v1`, pulled to stinkbug) fails at prefill on both routes
+  with `InvalidQwen3VlArchitectureContract`: the live executor and
+  `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=0`, both on text prompts.
+- A planned prefill's last chunk (a new row count) still compiles its
+  schedules again. With shared guides and row-banded outcomes, its
+  optional entries are deferred on the first chunk's record. Not yet
+  re-measured.
+- The first planned step of a server request can now be guided from
+  another sequence's record (shared guides). Not yet measured.
 - The greedy head's Q4_0 proxy of the Q6_K vocabulary (226 MB) is a second
   weight copy on both routes. llama.cpp keeps none. Once parity is reached,
   measure whether screening still pays against that memory.
