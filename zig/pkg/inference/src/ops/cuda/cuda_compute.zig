@@ -32149,7 +32149,10 @@ fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAt
     const page_ids = tensorFromCt(request.page_ids).buffer;
     const planes: hybrid.Planes = .{ .key = staged[0].buffer, .value = staged[1].buffer };
     if (replay) |r| {
-        try self.relative_attention.appendReplay(&self.ctx, view, r.bank, page_ids, planes, q.kv_heads, q.window);
+        // Planned from the page table, as the attention is: the step's
+        // own page count would be baked in, and a step on a page the
+        // recording did not have would append nothing.
+        try self.relative_attention.appendReplay(&self.ctx, .{ .planes = view.planes, .range = r.plan.range }, r.bank, page_ids, planes, q.kv_heads, q.window);
     } else try self.relative_attention.appendStaged(&self.ctx, view, page_ids, planes, q.start, channels * 2);
     const geometry = if (replay) |r| r.plan.query else q;
     const run_view: hybrid.StagedView = if (replay) |r| .{ .planes = view.planes, .range = r.plan.range } else view;
