@@ -6861,7 +6861,9 @@ pub const NativeGenerationPipeline = struct {
             if (view.position_offset != 0) return false;
         } else if (decode_state.total_tokens != 0) return false;
         if (decode_state.selection_capture_enabled or (decode_state.qwen3vl_mrope_position_delta orelse 0) != 0) return false;
-        if (request.capture_hidden or request.compact_selected or request.exact_repeat_probe or request.already_prefilled != 0) return false;
+        // A prompt-cache hit's attached prefix is the sequence's first rows,
+        // which the views read as any earlier chunk's.
+        if (request.capture_hidden or request.compact_selected or request.exact_repeat_probe) return false;
         return switch (request.output_intent) {
             .kv_only, .last_logits, .greedy_token => true,
             else => false,
