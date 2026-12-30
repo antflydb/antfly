@@ -380,6 +380,11 @@ pub fn beginFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentF
         // Unframed, the segment does these writes itself.
         settled = settleStep(self, frame, current) catch return false;
         uploadStep(self, current) catch return false;
+    } else if (frame.step) |current| {
+        // A step frame that will not relaunch (a prompt chunk's) still grows
+        // its KV layers here: a layer's growth allocates, which a capture
+        // refuses.
+        _ = settleStep(self, frame, current) catch return false;
     }
     try graph_mod.beginCapture(&self.ctx);
     self.plan_frame.library_misses_at_begin = libraryPlanMisses(self);
