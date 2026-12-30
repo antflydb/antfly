@@ -9946,7 +9946,6 @@ pub const CudaCompute = struct {
     pub const validateEmbeddingGemma2Weights = embedding_gemma2_family.validateEmbeddingGemma2Weights;
     pub const evictEmbeddingGemma2Caches = embedding_gemma2_family.evictEmbeddingGemma2Caches;
     pub const runEmbeddingGemma2 = embedding_gemma2_family.runEmbeddingGemma2;
-    pub const runEmbeddingGemma2WithStates = embedding_gemma2_family.runEmbeddingGemma2WithStates;
     pub const florenceBartFfn = florence_family.florenceBartFfn;
     pub const florenceMlp = florence_family.florenceMlp;
     pub const florenceAppendSelfCachePair = florence_family.florenceAppendSelfCachePair;
@@ -15047,7 +15046,6 @@ test "bounded CUDA vendor workspace consumes only the admitted session span" {
 }
 
 pub const EncoderOperations = struct {
-    pub const readTokenRows = embedding_gemma2_family.readTokenRows;
     pub const matmul = embeddingGemma2Matmul;
     pub const projection = embeddingGemma2Projection;
     pub const attention = embeddingGemma2Attention;

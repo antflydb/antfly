@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! Resident F32 span transformer. Document offsets and segment positions
-//! follow memorilla_span.forward. Attention includes the learned null row.
+//! follow the PyTorch SpanHead layout. Attention includes the learned null row.
 const std = @import("std");
 const span = @import("memorilla_span.zig");
 const ops = @import("../ops/ops.zig");

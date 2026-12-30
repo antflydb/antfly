@@ -147,30 +147,6 @@ pub fn norm(x: []const f32) f32 {
     return @sqrt(dot(x, x));
 }
 
-/// `torch.nn.functional.normalize(x, dim=-1)`: `x / max(|x|, 1e-12)` per row.
-pub fn normalizeRows(data: []f32, rows: usize, width: usize) void {
-    std.debug.assert(data.len == rows * width);
-    var r: usize = 0;
-    while (r < rows) : (r += 1) {
-        const row = data[r * width ..][0..width];
-        const scale = 1.0 / @max(norm(row), normalize_eps);
-        for (row) |*v| v.* *= scale;
-    }
-}
-
-/// In-place softmax of one row (max-subtracted).
-pub fn softmaxRow(row: []f32) void {
-    if (row.len == 0) return;
-    var m = row[0];
-    for (row[1..]) |v| m = @max(m, v);
-    var sum: f32 = 0;
-    for (row) |*v| {
-        v.* = @exp(v.* - m);
-        sum += v.*;
-    }
-    for (row) |*v| v.* /= sum;
-}
-
 /// In-place log-softmax of one row: `x - max - log(sum(exp(x - max)))`.
 pub fn logSoftmaxRow(row: []f32) void {
     if (row.len == 0) return;
@@ -180,10 +156,6 @@ pub fn logSoftmaxRow(row: []f32) void {
     for (row) |v| sum += @exp(v - m);
     const shift = m + @log(sum);
     for (row) |*v| v.* -= shift;
-}
-
-pub fn sigmoid(x: f32) f32 {
-    return 1.0 / (1.0 + @exp(-x));
 }
 
 /// First index of the maximum (torch.argmax tie rule on contiguous rows).
@@ -214,65 +186,6 @@ pub const Forward = struct {
         self.allocator.free(self.gate);
         self.allocator.free(self.soft_output);
         self.* = undefined;
-    }
-};
-
-/// `memories @ query.weight^T` as `[slots, width]`, not normalized. This is
-/// the one large matmul of the head (16 x 4096 x 4096); it runs over a few
-/// threads when the machine has them and falls back to the calling thread.
-pub fn projectQuery(a: A, head: *const CopyHead, memories: []const f32, slots: usize) ![]f32 {
-    const width = head.width;
-    if (slots == 0 or memories.len != slots * width) return error.InvalidCopyGeometry;
-    const out = try a.alloc(f32, slots * width);
-    errdefer a.free(out);
-    const job = ProjectJob{ .head = head, .memories = memories, .slots = slots, .out = out };
-    const work = slots * width * width;
-    var threads: usize = 1;
-    if (work >= (1 << 22)) {
-        threads = @min(std.Thread.getCpuCount() catch 1, @as(usize, 8));
-        threads = @min(threads, width);
-    }
-    if (threads <= 1) {
-        job.run(0, width);
-        return out;
-    }
-    var handles: [8]?std.Thread = @splat(null);
-    const chunk = (width + threads - 1) / threads;
-    var begin: usize = 0;
-    var index: usize = 0;
-    while (begin < width) : (index += 1) {
-        const end = @min(width, begin + chunk);
-        if (index + 1 < threads and end < width) {
-            handles[index] = std.Thread.spawn(.{}, ProjectJob.run, .{ job, begin, end }) catch null;
-            if (handles[index] == null) job.run(begin, end);
-        } else {
-            job.run(begin, end);
-        }
-        begin = end;
-    }
-    for (handles) |handle| {
-        if (handle) |h| h.join();
-    }
-    return out;
-}
-
-const ProjectJob = struct {
-    head: *const CopyHead,
-    memories: []const f32,
-    slots: usize,
-    out: []f32,
-
-    /// Fills output dimensions `row_begin..row_end` of every slot.
-    fn run(self: ProjectJob, row_begin: usize, row_end: usize) void {
-        const width = self.head.width;
-        var row = row_begin;
-        while (row < row_end) : (row += 1) {
-            const weights = self.head.query_weight[row * width ..][0..width];
-            var s: usize = 0;
-            while (s < self.slots) : (s += 1) {
-                self.out[s * width + row] = dot(weights, self.memories[s * width ..][0..width]);
-            }
-        }
     }
 };
 
@@ -373,7 +286,7 @@ const CopyPlan = struct {
 
 /// The research head is host-resident. Borrow its 64 MiB query matrix
 /// for this plan only, without creating another resident weight copy.
-pub fn forwardPlanned(a: A, cache: *plans.Cache, head: *const CopyHead, memories: []const f32, slots: usize, sources: []const f32, source_count: usize) !Forward {
+pub fn forward(a: A, cache: *plans.Cache, head: *const CopyHead, memories: []const f32, slots: usize, sources: []const f32, source_count: usize) !Forward {
     const native = @import("../ops/native_compute.zig");
     if (slots == 0 or source_count == 0 or memories.len != slots * head.width or sources.len != source_count * head.width) return error.InvalidCopyGeometry;
     var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -387,61 +300,6 @@ pub fn forwardPlanned(a: A, cache: *plans.Cache, head: *const CopyHead, memories
     const key = plans.key("memory-copy", &.{ slots, source_count, head.width });
     const context = CopyPlan{ .a = a, .head = head, .weight = weight, .memories = memories, .slots = slots, .sources = sources, .count = source_count };
     return try plans.runOnce(a, cb, cache, key, .hidden, CopyPlan, context) orelse error.PlanUnsupportedOp;
-}
-
-/// Section 1.5: `uq = normalize(m @ Wq^T)`, `ut = normalize(E)`,
-/// `logits = uq @ ut^T / tau`, `probs = softmax(logits)`, `copied = probs @ E`,
-/// `g = sigmoid(m . w + b)`, `soft = g * copied + (1 - g) * m`.
-pub fn forward(a: A, head: *const CopyHead, memories: []const f32, slots: usize, sources: []const f32, source_count: usize) !Forward {
-    const projected = try projectQuery(a, head, memories, slots);
-    defer a.free(projected);
-    return forwardProjected(a, head, projected, memories, slots, sources, source_count);
-}
-
-/// Same as `forward` for a caller that already computed `memories @ Wq^T`
-/// (for example on the device). `projected_query` is `[slots, width]` and
-/// may be unnormalized; normalization happens here.
-pub fn forwardProjected(a: A, head: *const CopyHead, projected_query: []const f32, memories: []const f32, slots: usize, sources: []const f32, source_count: usize) !Forward {
-    const width = head.width;
-    if (slots == 0 or source_count == 0) return error.InvalidCopyGeometry;
-    if (memories.len != slots * width or projected_query.len != slots * width or sources.len != source_count * width) return error.InvalidCopyGeometry;
-
-    const unit_query = try a.dupe(f32, projected_query);
-    defer a.free(unit_query);
-    normalizeRows(unit_query, slots, width);
-    const unit_tokens = try a.dupe(f32, sources);
-    defer a.free(unit_tokens);
-    normalizeRows(unit_tokens, source_count, width);
-
-    const logits = try a.alloc(f32, slots * source_count);
-    errdefer a.free(logits);
-    const gate = try a.alloc(f32, slots);
-    errdefer a.free(gate);
-    const soft = try a.alloc(f32, slots * width);
-    errdefer a.free(soft);
-    const probs = try a.alloc(f32, source_count);
-    defer a.free(probs);
-
-    const inv_tau = 1.0 / head.temperature;
-    var s: usize = 0;
-    while (s < slots) : (s += 1) {
-        const q = unit_query[s * width ..][0..width];
-        const m = memories[s * width ..][0..width];
-        const row = logits[s * source_count ..][0..source_count];
-        for (row, 0..) |*l, t| l.* = dot(q, unit_tokens[t * width ..][0..width]) * inv_tau;
-        @memcpy(probs, row);
-        softmaxRow(probs);
-        const g = sigmoid(dot(m, head.gate_weight) + head.gate_bias);
-        gate[s] = g;
-        const out = soft[s * width ..][0..width];
-        @memset(out, 0);
-        for (probs, 0..) |p, t| {
-            const e = sources[t * width ..][0..width];
-            for (out, e) |*o, v| o.* += p * v;
-        }
-        for (out, m) |*o, v| o.* = g * o.* + (1 - g) * v;
-    }
-    return .{ .allocator = a, .slots = slots, .sources = source_count, .width = width, .logits = logits, .gate = gate, .soft_output = soft };
 }
 
 // --- Contiguous runs (section 1.6 a) -----------------------------------------
@@ -707,43 +565,20 @@ pub fn snapIdsWithCosines(a: A, scores: []const f32, table_norms: []const f32, o
     return ids;
 }
 
-/// Host reference: nearest table row by cosine for every output row.
-pub fn cosineArgmax(a: A, output: []const f32, table: []const f32, slots: usize, vocab: usize, width: usize) ![]i32 {
-    if (output.len != slots * width or table.len != vocab * width) return error.InvalidCopyGeometry;
-    const table_norms = try rowNorms(a, table, vocab, width);
-    defer a.free(table_norms);
-    const output_norms = try rowNorms(a, output, slots, width);
-    defer a.free(output_norms);
-    const scores = try a.alloc(f32, slots * vocab);
+/// Project through the decoder's resident embedding table within its plan.
+/// The host selects the winning token and retains its cosine for the gate.
+pub fn snapRows(a: A, cb: *const CB, weight: CT, table_norms: []const f32, output: []const f32, slots: usize, width: usize, cosines: ?[]f32) ![]i32 {
+    if (output.len != slots * width or table_norms.len == 0) return error.InvalidCopyGeometry;
+    const values = try cb.fromFloat32Shape(output, &.{ @intCast(slots), @intCast(width) });
+    defer cb.free(values);
+    const logits = try cb.linearNoBias(values, weight, slots, width, table_norms.len);
+    defer cb.free(logits);
+    const scores = try cb.toFloat32(logits, a);
     defer a.free(scores);
-    for (0..slots) |s| {
-        for (0..vocab) |v| scores[s * vocab + v] = dot(output[s * width ..][0..width], table[v * width ..][0..width]);
-    }
-    return snapIds(a, scores, table_norms, output_norms, slots, vocab);
+    const norms = try rowNorms(a, output, slots, width);
+    defer a.free(norms);
+    return snapIdsWithCosines(a, scores, table_norms, norms, slots, table_norms.len, cosines);
 }
-
-/// Callback that maps `[slots, width]` output rows to token ids, so the
-/// embedding-table matmul can live on a device.
-pub const Snapper = struct {
-    ptr: *anyopaque,
-    snap: *const fn (ptr: *anyopaque, a: A, output: []const f32, slots: usize, width: usize) anyerror![]i32,
-};
-
-/// Host snapper over an in-memory `[vocab, width]` table (tests and small
-/// tools).
-pub const TableSnapper = struct {
-    table: []const f32,
-    vocab: usize,
-
-    pub fn snapper(self: *TableSnapper) Snapper {
-        return .{ .ptr = self, .snap = snap };
-    }
-
-    fn snap(ptr: *anyopaque, a: A, output: []const f32, slots: usize, width: usize) anyerror![]i32 {
-        const self: *TableSnapper = @ptrCast(@alignCast(ptr));
-        return cosineArgmax(a, output, self.table, slots, self.vocab, width);
-    }
-};
 
 // --- Word boundaries (section 1.6 c) -----------------------------------------
 
@@ -1056,55 +891,6 @@ pub fn buildCitations(a: A, spans: []const CompletedSpan, ranges: ?[]const Sourc
     return .{ .allocator = a, .items = try out.toOwnedSlice(a), .unavailable = false };
 }
 
-// --- Decode ------------------------------------------------------------------
-
-pub const Decoded = struct {
-    allocator: A,
-    runs: Runs,
-    /// `[slots]` nearest-token ids of `runs.output`.
-    snapped_ids: []i32,
-    /// `[slots]` ids after word completion (equal to `snapped_ids` without spans).
-    completed_ids: []i32,
-    inserted: usize,
-    /// Per-span emitted source ranges (empty without spans).
-    completed_spans: []CompletedSpan,
-
-    pub fn deinit(self: *Decoded) void {
-        self.runs.deinit();
-        self.allocator.free(self.snapped_ids);
-        self.allocator.free(self.completed_ids);
-        self.allocator.free(self.completed_spans);
-        self.* = undefined;
-    }
-};
-
-/// Section 1.6 end to end: contiguous runs -> snap every slot -> complete
-/// copied words (only when spans exist). `source_ids` are the encoder ids of
-/// the source rows, in the order of `sources`.
-pub fn decode(a: A, tokenizer: tok.Tokenizer, fwd: *const Forward, memories: []const f32, sources: []const f32, source_ids: []const i32, snapper: Snapper, min_gate: f32, pad_id: i32) !Decoded {
-    if (source_ids.len != fwd.sources) return error.InvalidCopyGeometry;
-    var runs = try contiguousRunsForward(a, fwd, memories, sources, min_gate);
-    errdefer runs.deinit();
-    const snapped = try snapper.snap(snapper.ptr, a, runs.output, fwd.slots, fwd.width);
-    errdefer a.free(snapped);
-    if (snapped.len != fwd.slots) return error.InvalidCopyGeometry;
-    return decodeWithIds(a, tokenizer, runs, snapped, source_ids, pad_id);
-}
-
-/// Second half of `decode` for a caller that snapped `runs.output` itself.
-/// Takes ownership of `runs` and `snapped_ids`, also on error.
-pub fn decodeWithIds(a: A, tokenizer: tok.Tokenizer, runs: Runs, snapped_ids: []i32, source_ids: []const i32, pad_id: i32) !Decoded {
-    var owned_runs = runs;
-    errdefer owned_runs.deinit();
-    errdefer a.free(snapped_ids);
-    if (owned_runs.spans.len == 0) {
-        const copy = try a.dupe(i32, snapped_ids);
-        return .{ .allocator = a, .runs = owned_runs, .snapped_ids = snapped_ids, .completed_ids = copy, .inserted = 0, .completed_spans = &.{} };
-    }
-    const completed = try completeCopiedWords(a, tokenizer, snapped_ids, owned_runs.spans, source_ids, pad_id);
-    return .{ .allocator = a, .runs = owned_runs, .snapped_ids = snapped_ids, .completed_ids = completed.ids, .inserted = completed.inserted, .completed_spans = completed.spans };
-}
-
 // --- Tests -------------------------------------------------------------------
 
 const testing = std.testing;
@@ -1189,24 +975,11 @@ fn basisRows(a: A, width: usize, rows: []const ?usize) ![]f32 {
     return out;
 }
 
-test "memorilla copy normalize softmax and log-softmax match hand-computed values" {
-    var rows = [_]f32{ 3, 4, 0, 0, 0, 0 };
-    normalizeRows(&rows, 2, 3);
-    try testing.expectApproxEqAbs(@as(f32, 0.6), rows[0], 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, 0.8), rows[1], 1e-6);
-    try testing.expectEqual(@as(f32, 0), rows[3]);
-
-    var soft = [_]f32{ 1, 2, 3 };
-    softmaxRow(&soft);
-    try testing.expectApproxEqAbs(@as(f32, 0.09003057), soft[0], 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, 0.24472847), soft[1], 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, 0.66524096), soft[2], 1e-6);
-
+test "memorilla copy log-softmax and row norms match hand-computed values" {
     var logs = [_]f32{ 1, 2, 3 };
     logSoftmaxRow(&logs);
     try testing.expectApproxEqAbs(@as(f32, -2.40760596), logs[0], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, -0.40760596), logs[2], 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, 0.5), sigmoid(0), 1e-7);
     try testing.expectEqual(@as(usize, 1), argmaxFirst(&.{ 0, 2, 2, 1 }));
     try testing.expectApproxEqAbs(@as(f32, 5), norm(&.{ 3, 4 }), 1e-6);
     var long: [37]f32 = undefined;
@@ -1225,12 +998,9 @@ test "memorilla copy head forward matches the torch reference" {
     const memories = [_]f32{ 1, 2, 0, -1, 0, 1, 1, 0.5 };
     const sources = [_]f32{ 1, 0, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1 };
 
-    const projected = try projectQuery(a, &head, &memories, 2);
-    defer a.free(projected);
-    const expected_projected = [_]f32{ 2, 1.75, 0, -0.5, 0.5, 1.125, 1, 0.5 };
-    for (projected, expected_projected) |p, e| try testing.expectApproxEqAbs(e, p, 1e-6);
-
-    var fwd = try forward(a, &head, &memories, 2, &sources, 3);
+    var cache = plans.Cache.init(a, .{});
+    defer cache.deinit();
+    var fwd = try forward(a, &cache, &head, &memories, 2, &sources, 3);
     defer fwd.deinit();
     const expected_logits = [_]f32{ 14.79200459, 9.15208530, 12.01850414, 6.01316786, 18.07079506, 18.79115105 };
     for (fwd.logits, expected_logits) |l, e| try testing.expectApproxEqAbs(e, l, 1e-4);
@@ -1239,24 +1009,15 @@ test "memorilla copy head forward matches the torch reference" {
     const expected_soft = [_]f32{ 0.99825019, 0.98254329, 0.03250165, -0.44426903, 0.47126177, 0.99999869, 0.99999869, 0.62097681 };
     for (fwd.soft_output, expected_soft) |o, e| try testing.expectApproxEqAbs(e, o, 1e-5);
 
-    var cache = plans.Cache.init(a, .{});
-    defer cache.deinit();
-    for ([_][]const f32{ &sources, &(@as([12]f32, @splat(0))) }) |tokens| {
-        var reference = try forward(a, &head, &memories, 2, tokens, 3);
-        defer reference.deinit();
-        var planned = try forwardPlanned(a, &cache, &head, &memories, 2, tokens, 3);
-        defer planned.deinit();
-        for (reference.logits, planned.logits) |want, got| try testing.expectApproxEqAbs(want, got, 1e-4);
-        for (reference.gate, planned.gate) |want, got| try testing.expectApproxEqAbs(want, got, 1e-6);
-        for (reference.soft_output, planned.soft_output) |want, got| try testing.expectApproxEqAbs(want, got, 1e-5);
-    }
-    try testing.expectEqual(1, cache.stats.hits);
-
-    // The pre-projected entry point gives the same result.
-    var again = try forwardProjected(a, &head, projected, &memories, 2, &sources, 3);
+    // A second pass with zero source rows reuses the plan and clamps
+    // each norm. Only the unselected fraction of each memory survives.
+    const zeros: [12]f32 = @splat(0);
+    var again = try forward(a, &cache, &head, &memories, 2, &zeros, 3);
     defer again.deinit();
-    try testing.expectEqualSlices(f32, fwd.logits, again.logits);
-    try testing.expectEqualSlices(f32, fwd.soft_output, again.soft_output);
+    try testing.expectEqual(1, cache.stats.hits);
+    try testing.expect(std.mem.allEqual(f32, again.logits, 0));
+    for (again.soft_output, &memories, 0..) |got, m, i|
+        try testing.expectApproxEqAbs(m * (1 - fwd.gate[i / 4]), got, 1e-6);
 
     // log_softmax of the first row, as the run scorer computes it.
     var row = [_]f32{ fwd.logits[0], fwd.logits[1], fwd.logits[2] };
@@ -1265,36 +1026,30 @@ test "memorilla copy head forward matches the torch reference" {
     try testing.expectApproxEqAbs(@as(f32, -5.70382881), row[1], 1e-4);
     try testing.expectApproxEqAbs(@as(f32, -2.83741021), row[2], 1e-4);
 
-    try testing.expectError(error.InvalidCopyGeometry, forward(a, &head, &memories, 2, &sources, 2));
-    try testing.expectError(error.InvalidCopyGeometry, forward(a, &head, memories[0..4], 2, &sources, 3));
+    try testing.expectError(error.InvalidCopyGeometry, forward(a, &cache, &head, &memories, 2, &sources, 2));
+    try testing.expectError(error.InvalidCopyGeometry, forward(a, &cache, &head, memories[0..4], 2, &sources, 3));
     try testing.expectError(error.InvalidCopyHeadShape, CopyHead.init(a, 4, &query, gate_w[0..3], 0.1, 0.05));
     try testing.expectError(error.InvalidCopyHeadTemperature, CopyHead.init(a, 4, &query, &gate_w, 0.1, 0));
 }
 
-test "memorilla copy head query projection agrees across thread counts" {
+test "memorilla copy plan preserves one-hot query and source alignment across all slots" {
     const a = testing.allocator;
-    // Large enough to take the threaded path (slots*width*width >= 2^22).
-    const width: usize = 512;
-    const slots: usize = 16;
+    var cache = plans.Cache.init(a, .{});
+    defer cache.deinit();
+    const width = 512;
+    const slots = 16;
     const query = try a.alloc(f32, width * width);
     defer a.free(query);
-    var prng = std.Random.DefaultPrng.init(17);
-    const random = prng.random();
-    for (query) |*v| v.* = random.float(f32) - 0.5;
-    const gate = try a.alloc(f32, width);
-    defer a.free(gate);
-    @memset(gate, 0);
-    var head = try CopyHead.init(a, width, query, gate, 0, default_temperature);
+    @memset(query, 0);
+    for (0..width) |i| query[i * width + i] = 1;
+    const gate: [width]f32 = @splat(0);
+    var head = try CopyHead.init(a, width, query, &gate, 0, default_temperature);
     defer head.deinit();
-    const memories = try a.alloc(f32, slots * width);
-    defer a.free(memories);
-    for (memories) |*v| v.* = random.float(f32) - 0.5;
-    const projected = try projectQuery(a, &head, memories, slots);
-    defer a.free(projected);
-    const serial = try a.alloc(f32, slots * width);
-    defer a.free(serial);
-    (ProjectJob{ .head = &head, .memories = memories, .slots = slots, .out = serial }).run(0, width);
-    try testing.expectEqualSlices(f32, serial, projected);
+    const rows = query[0 .. slots * width];
+    var result = try forward(a, &cache, &head, rows, slots, rows, slots);
+    defer result.deinit();
+    for (result.logits, 0..) |score, i| try testing.expectApproxEqAbs(@as(f32, if (i / slots == i % slots) 1 / default_temperature else 0), score, 1e-5);
+    for (result.gate) |gate_value| try testing.expectEqual(@as(f32, 0.5), gate_value);
 }
 
 fn safetensorsBytes(a: A, header: []const u8, payload: []const f32) ![]u8 {
@@ -1381,6 +1136,8 @@ test "memorilla copy contiguous runs read one source span per copying run" {
     // slot 1 points at position 6; slot 3 generates; run B = slots 4..5
     // reads positions 0,1.
     const a = testing.allocator;
+    var cache = plans.Cache.init(a, .{});
+    defer cache.deinit();
     const width: usize = 8;
     var head = try basisHead(a, width);
     defer head.deinit();
@@ -1388,7 +1145,7 @@ test "memorilla copy contiguous runs read one source span per copying run" {
     defer a.free(sources);
     const memories = try basisRows(a, width, &.{ 2, 6, 4, null, 0, 1 });
     defer a.free(memories);
-    var fwd = try forward(a, &head, memories, 6, sources, 8);
+    var fwd = try forward(a, &cache, &head, memories, 6, sources, 8);
     defer fwd.deinit();
     try testing.expect(fwd.gate[0] > 0.99 and fwd.gate[3] < 0.01);
 
@@ -1422,6 +1179,8 @@ test "memorilla copy contiguous runs read one source span per copying run" {
 
 test "memorilla copy contiguous runs fall back to overlapping starts and skip runs longer than the source" {
     const a = testing.allocator;
+    var cache = plans.Cache.init(a, .{});
+    defer cache.deinit();
     const width: usize = 4;
     var head = try basisHead(a, width);
     defer head.deinit();
@@ -1439,7 +1198,7 @@ test "memorilla copy contiguous runs fall back to overlapping starts and skip ru
     memories[1 * width + 1] = 1;
     memories[3 * width + 1] = 1;
     memories[3 * width + 0] = 0.5;
-    var fwd = try forward(a, &head, memories, 4, sources, 2);
+    var fwd = try forward(a, &cache, &head, memories, 4, sources, 2);
     defer fwd.deinit();
     try testing.expect(fwd.gate[2] < 0.5 and fwd.gate[3] > 0.5);
     var runs = try contiguousRunsForward(a, &fwd, memories, sources, default_min_gate);
@@ -1452,7 +1211,7 @@ test "memorilla copy contiguous runs fall back to overlapping starts and skip ru
     // first run (stable order) claims it and the second moves to the other.
     const twins = try basisRows(a, width, &.{ 1, 1 });
     defer a.free(twins);
-    var twin_fwd = try forward(a, &head, twins, 2, sources, 2);
+    var twin_fwd = try forward(a, &cache, &head, twins, 2, sources, 2);
     defer twin_fwd.deinit();
     var twin_runs = try contiguousRunsForward(a, &twin_fwd, twins, sources, default_min_gate);
     defer twin_runs.deinit();
@@ -1464,7 +1223,7 @@ test "memorilla copy contiguous runs fall back to overlapping starts and skip ru
     // A run longer than the source keeps the soft output and yields no span.
     const long = try basisRows(a, width, &.{ 0, 1, 0 });
     defer a.free(long);
-    var long_fwd = try forward(a, &head, long, 3, sources, 2);
+    var long_fwd = try forward(a, &cache, &head, long, 3, sources, 2);
     defer long_fwd.deinit();
     var long_runs = try contiguousRunsForward(a, &long_fwd, long, sources, default_min_gate);
     defer long_runs.deinit();
@@ -1475,6 +1234,8 @@ test "memorilla copy contiguous runs fall back to overlapping starts and skip ru
 
 test "memorilla copy contiguous runs process runs by descending best score" {
     const a = testing.allocator;
+    var cache = plans.Cache.init(a, .{});
+    defer cache.deinit();
     const width: usize = 4;
     var head = try basisHead(a, width);
     defer head.deinit();
@@ -1489,7 +1250,7 @@ test "memorilla copy contiguous runs process runs by descending best score" {
     memories[0 * width + 1] = 1;
     memories[0 * width + 0] = 0.9;
     memories[2 * width + 1] = 1;
-    var fwd = try forward(a, &head, memories, 3, sources, 3);
+    var fwd = try forward(a, &cache, &head, memories, 3, sources, 3);
     defer fwd.deinit();
     var runs = try contiguousRunsForward(a, &fwd, memories, sources, default_min_gate);
     defer runs.deinit();
@@ -1631,12 +1392,8 @@ test "memorilla copy snapping chooses the nearest table row by cosine" {
     const width: usize = 3;
     const table = [_]f32{ 1, 0, 0, 0, 2, 0, 1, 1, 0, 0, 0, 0 };
     const output = [_]f32{ 0.1, 5, 0, 3, 3, 0.1, 0, 0, 0 };
-    const ids = try cosineArgmax(a, &output, &table, 3, 4, width);
-    defer a.free(ids);
-    // Row 0: nearest is the scaled e1 row (1); row 1: the diagonal row (2);
-    // row 2: a zero output row ties at cosine 0 everywhere, first wins.
-    try testing.expectEqualSlices(i32, &.{ 1, 2, 0 }, ids);
-
+    // A scaled axis, a diagonal, and a zero row (first wins the tie).
+    const ids = &[_]i32{ 1, 2, 0 };
     const norms = try rowNorms(a, &table, 4, width);
     defer a.free(norms);
     try testing.expectApproxEqAbs(@as(f32, 2), norms[1], 1e-6);
@@ -1757,6 +1514,8 @@ test "memorilla copy completed words extend copied spans to word boundaries" {
 
 test "memorilla copy decode chains runs snapping and word completion" {
     const a = testing.allocator;
+    var cache = plans.Cache.init(a, .{});
+    defer cache.deinit();
     const width: usize = 4;
     // Table rows double as token ids: 0 " Kit", 1 "ima", 2 " Dab", 3 " at",
     // 4 " " (the pad).
@@ -1773,31 +1532,46 @@ test "memorilla copy decode chains runs snapping and word completion" {
     defer head.deinit();
     // Slot 0 copies " Kit"; slots 1 and 2 are pads.
     const memories = [_]f32{ 1, 0, 0, 0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5 };
-    var fwd = try forward(a, &head, &memories, 3, sources, 4);
+    var fwd = try forward(a, &cache, &head, &memories, 3, sources, 4);
     defer fwd.deinit();
     try testing.expect(fwd.gate[0] > 0.99 and fwd.gate[1] < 0.1);
 
-    var table_snapper = TableSnapper{ .table = &table, .vocab = 5 };
-    var decoded = try decode(a, tokenizer, &fwd, &memories, sources, &source_ids, table_snapper.snapper(), default_min_gate, 4);
-    defer decoded.deinit();
-    try expectSpans(&.{.{ .begin = 0, .end = 1, .start = 0 }}, decoded.runs.spans);
-    try testing.expectEqualSlices(i32, &.{ 0, 4, 4 }, decoded.snapped_ids);
-    // Word completion pulls in "ima" and the overflow drops a trailing pad.
-    try testing.expectEqualSlices(i32, &.{ 0, 1, 4 }, decoded.completed_ids);
-    try testing.expectEqual(@as(usize, 1), decoded.inserted);
-
-    // Without any copying slot the snapped ids pass through unchanged.
-    var head_closed = try CopyHead.init(a, width, &query, &.{ 0, 0, 0, 0 }, -6, default_temperature);
-    defer head_closed.deinit();
-    var closed = try forward(a, &head_closed, &memories, 3, sources, 4);
+    var closed_head = try CopyHead.init(a, width, &query, &.{ 0, 0, 0, 0 }, -6, default_temperature);
+    defer closed_head.deinit();
+    var closed = try forward(a, &cache, &closed_head, &memories, 3, sources, 4);
     defer closed.deinit();
-    var passthrough = try decode(a, tokenizer, &closed, &memories, sources, &source_ids, table_snapper.snapper(), default_min_gate, 4);
-    defer passthrough.deinit();
-    try testing.expectEqual(@as(usize, 0), passthrough.runs.spans.len);
-    try testing.expectEqualSlices(i32, passthrough.snapped_ids, passthrough.completed_ids);
-    try testing.expectEqual(@as(usize, 0), passthrough.inserted);
 
-    try testing.expectError(error.InvalidCopyGeometry, decode(a, tokenizer, &fwd, &memories, sources, source_ids[0..3], table_snapper.snapper(), default_min_gate, 4));
+    var cpu = try plans.TestBackend.init(a);
+    defer cpu.deinit(a);
+    const plan = try plans.PlanCompute.create(a, cpu.cb, .{ .regions = .hidden });
+    defer plan.destroy();
+    const cb = plan.backend();
+    const norms = try rowNorms(a, &table, 5, width);
+    defer a.free(norms);
+    for ([_]*const Forward{ &fwd, &closed }) |result| {
+        var runs = try contiguousRunsForward(a, result, &memories, sources, default_min_gate);
+        defer runs.deinit();
+        plan.begin(plans.key("test-snap", &.{ 3, width }));
+        const snapped = blk: {
+            const weight = try cb.fromFloat32Shape(&table, &.{ 5, width });
+            defer cb.free(weight);
+            break :blk try snapRows(a, &cb, weight, norms, runs.output, 3, width, null);
+        };
+        defer a.free(snapped);
+        try plan.end();
+        var completed = try completeCopiedWords(a, tokenizer, snapped, runs.spans, &source_ids, 4);
+        defer completed.deinit();
+        if (result == &fwd) {
+            try expectSpans(&.{.{ .begin = 0, .end = 1, .start = 0 }}, runs.spans);
+            try testing.expectEqualSlices(i32, &.{ 0, 4, 4 }, snapped);
+            try testing.expectEqualSlices(i32, &.{ 0, 1, 4 }, completed.ids);
+            try testing.expectEqual(@as(usize, 1), completed.inserted);
+        } else {
+            try testing.expectEqual(@as(usize, 0), runs.spans.len);
+            try testing.expectEqualSlices(i32, snapped, completed.ids);
+            try testing.expectEqual(@as(usize, 0), completed.inserted);
+        }
+    }
 }
 
 fn expectCompleted(expected: []const [4]usize, actual: []const CompletedSpan) !void {

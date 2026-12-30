@@ -336,23 +336,13 @@ fn copyAndSnapOps(a: A, owner: *research.Owner, decoder_cb: *const ops.ComputeBa
     };
     defer a.free(sources);
     try control.check();
-    var fwd = try copy.forwardPlanned(a, &owner.plan_cache, &owner.copy_head, memories, slots, sources, copy_ids.len);
+    var fwd = try copy.forward(a, &owner.plan_cache, &owner.copy_head, memories, slots, sources, copy_ids.len);
     defer fwd.deinit();
     var runs = try copy.contiguousRunsForward(a, &fwd, memories, sources, copy.default_min_gate);
     defer runs.deinit();
-    const scores = blk: {
-        const output_ct = try decoder_cb.fromFloat32Shape(runs.output, &.{ @intCast(slots), @intCast(hidden) });
-        defer decoder_cb.free(output_ct);
-        const scores_ct = try decoder_cb.linearNoBias(output_ct, weight, slots, hidden, config.vocab_size);
-        defer decoder_cb.free(scores_ct);
-        break :blk try decoder_cb.toFloat32(scores_ct, a);
-    };
-    defer a.free(scores);
-    const output_norms = try copy.rowNorms(a, runs.output, slots, hidden);
-    defer a.free(output_norms);
     const cosines = try a.alloc(f32, slots);
     errdefer a.free(cosines);
-    const snapped = try copy.snapIdsWithCosines(a, scores, norms, output_norms, slots, config.vocab_size, cosines);
+    const snapped = try copy.snapRows(a, decoder_cb, weight, norms, runs.output, slots, hidden, cosines);
     defer a.free(snapped);
     const copy_spans = try a.dupe(copy.Span, runs.spans);
     errdefer a.free(copy_spans);

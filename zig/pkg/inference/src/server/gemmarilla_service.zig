@@ -186,9 +186,7 @@ fn encode(sp: *Processor, enc: *Backend, texts: []const []const u8, limits: Limi
         const mask = try a.alloc(i64, n);
         defer a.free(mask);
         @memset(mask, 1);
-        const vectors = try @import("../pipelines/embedding_gemma2.zig").preparedTextsPlanned(&cb, a, cfg, ids, mask, 1, ids.len, 768, &enc.plan_cache);
-        defer a.free(vectors);
-        const vector = vectors[0];
+        const vector = try @import("../pipelines/embedding_gemma2.zig").preparedTextOnPlan(&cb, a, cfg, ids, mask, 768, &enc.plan_cache);
         defer a.free(vector);
         for (rows[index * 768 ..][0..768], vector) |*dst, v| dst.* = @floatCast(@as(f16, @floatCast(v)));
     }
