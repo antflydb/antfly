@@ -77,16 +77,17 @@ fn subcommands(comptime family: Family) []const Subcommand {
             .{ .name = "generate", .summary = "<prompt | @file> [--backend cuda] [--seed N] [--repeat N] [--full-generate] [--max-tokens N]: planned prefill and refinement timing, or the full block loop", .run = forward(@import("../native_diffusiongemma_ops.zig"), &.{}) },
         },
         .gpt => &.{
-            .{ .name = "generate", .summary = "<prompt> | --prompt-file PATH [--backend native|metal|cuda] [--max-tokens N] [--raw] [--repeat N] [--ignore-eos] [--print-token-ids] [--draft-model DIR [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-plain-first] [--speculation-unpipelined]]: decode through antfly inference generate in this process", .run = @import("gpt.zig").generate },
+            .{ .name = "generate", .summary = "<prompt> | --prompt-file PATH [--image|--audio|--video PATH]... [--backend native|metal|cuda] [--max-tokens N] [--raw] [--repeat N] [--ignore-eos] [--print-token-ids] [--draft-model DIR [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-plain-first] [--speculation-unpipelined]]: decode through antfly inference generate in this process", .run = @import("gpt.zig").generate },
             .{ .name = "pack", .summary = "[--output DIR] [--shards 1..8] [--verify]: create or verify a pre-sharded Gemma 4 A4B CUDA expert pack", .run = forward(@import("../native_a4b_pack.zig"), &.{}) },
             .{ .name = "mtp-pair", .summary = "<draft-model-dir>: GGUF coverage of both models and the Gemma 4 MTP target/assistant compatibility verdict", .run = mtpPair },
             .{ .name = "vision", .summary = "--image PATH [--mmproj PATH] [--max-tokens N] [--evidence] [--repeat N] [--backend native|metal|cuda]: the Qwen3-VL vision tower on one image, timed, with row hashes", .run = @import("gpt_vision.zig").vision },
+            .{ .name = "gemma4-vision", .summary = "--mmproj PATH --image PATH [--batch N] [--max-tokens N] [--tower source|sandwich] [--repeat N] [--backend native|metal|cuda]: the Gemma 4 vision tower on N copies of one image, timed, with row hashes", .run = @import("gemma4_vision.zig").vision },
         },
         .gliner => &.{
             .{ .name = "extract", .summary = "<text> <label>... | --request <file.json> [--unqualified] [--backend native|metal|cuda] [--repeat N]: span extraction, or one extraction v2 request on a GLiNER2.5 boundary model", .run = @import("gliner.zig").extract },
         },
         .embedding_gemma2 => &.{
-            .{ .name = "embed", .summary = "[<text>] [--tokens N] [--batch B] [--uniform] [--dimensions D] [--eager] [--compare] [--repeat N] [--backend native|metal|cuda]: pooled text embeddings, planned or eager (CUDA: resident)", .run = @import("embedding_gemma2.zig").embed },
+            .{ .name = "embed", .summary = "[<text>] [--tokens N] [--batch B] [--uniform] [--dimensions D] [--eager] [--compare] [--image PATH] [--repeat N] [--backend native|metal|cuda]: pooled text embeddings, planned or eager (CUDA: resident), or one image's", .run = @import("embedding_gemma2.zig").embed },
         },
         .whisper => &.{
             .{ .name = "transcribe", .summary = "<audio> [--backend native|metal|cuda] [--language CODE] [--repeat N]: transcription through the architecture session", .run = @import("whisper.zig").transcribe },

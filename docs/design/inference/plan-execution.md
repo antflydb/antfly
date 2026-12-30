@@ -20220,3 +20220,249 @@ Not done:
 - Metal declines both new entries and runs the generic ops. No Metal-specific kernel was added, because nothing measured needs one. Metal per-pass timing was not taken: wolfspider streams the 50 GB checkpoint from a USB drive.
 - The one-off `CudaGraphCaptureUnsafeTempAlloc at logitSoftcap` per process is untouched. The plan-memory owner attributes it to a module loaded lazily inside the first capture.
 - The served A/B and the vLLM text comparison were not run for this change.
+
+## Gemma 4 vision tower and audio layers on plans, 2026-12-30
+
+Branch `plan-2106-gemma4-vision`. The Gemma 4 GGUF vision tower (E2B, E4B,
+A4B images and video frames) runs on the shared vision encoder block's RMS
+sandwich layers (`vision_encoder_ops.zig`: clipped projections, per-head RMS
+norm with two-axis rotary positions, unmasked attention with an F32,
+reduced-storage or video-batch schedule, gated MLP) through a plan on Metal
+and CUDA and eagerly on native, one layer's converted weights at a time. It
+is the default. The source tower survives only as `antfly-inference-dev gpt
+gemma4-vision --tower source` until it is deleted. The audio conformer's
+layers (`runAudioLayers`, already an ops forward) can run as one planned
+forward (`--tower planned`), but that stays off by default until it
+qualifies (below).
+
+**Identity.** Projected rows were compared by SHA-256 against the source tower
+in the same process:
+- Native E2B: identical.
+- CUDA (GB10): identical for E2B at 70, 280 and 1120 tokens and a batch of
+  three, E4B at 280, A4B at 280 and two images at 1120, and video (NVDEC
+  `fragmented.mp4`, `video-audio.mp4`) on E2B and A4B.
+- Metal: identical once the source path's two runtime policies were applied
+  and the plan ran without backend rewrites.
+- Native audio: identical.
+
+**What failed first.**
+- On Metal the planned rows differed between passes. The source path's
+  tower lead frame stayed open under the planned tower and was cancelled
+  afterwards, so the rows came from a cancelled frame. The planned tower now
+  takes no lead frame.
+- Planned Metal audio crashed at the end of a request (a freed "PLANHDLE").
+  Projector weight caches built derived weights on the forward's backend, so
+  a plan tensor stayed in the store. Every cached weight now loads on the
+  store's backend.
+
+**The Metal policies** (stinkbug, M4 Max, ReleaseFast, invoice.png, medians,
+n=20):
+
+| Case | source | sandwich, both policies, no rewrites | MPP only | row norm only | neither | both + rewrites |
+|---|---|---|---|---|---|---|
+| E2B 280 | 152.9 ms | 153.4 (identical) | 153.4 | 182.2 | 182.1 | 153.4 |
+| E2B 1120 | 1269.3 | 1210.2 (identical) | 1211.5 | 1397.1 | 1396.8 | 1209.3 |
+| E4B 280 | 153.0 | 153.4 (identical) | 153.6 | 182.2 | 182.4 | 153.7 |
+| E4B 1120 | 1271.0 | 1213.4 (identical) | 1212.5 | 1397.2 | 1397.5 | 1212.7 |
+
+What the table shows:
+- The MPP tensor-op tiles pay 13–16%. They are now a general rule of the
+  dense BF16 dispatcher, not a scope a caller sets: a BF16 slot,
+  32 <= rows <= 16384, and in/out widths that are multiples of 16.
+- The SIMD-group row-norm policy buys nothing. It is deleted
+  (`setVisionRowNorm`, `vision_row_norm_model_enabled`).
+- Backend rewrites (Metal's norm and residual fusions) buy nothing and
+  change the bits, so both plans run without them.
+
+Deleted switches: `ANTFLY_METAL_GEMMA4_VISION_MPP`,
+`ANTFLY_METAL_GEMMA4_AUDIO_MPP`, `ANTFLY_METAL_DISABLE_MPP_H1152_VISION_SHAPES`.
+
+**After the vision flip** (same host, base = source tower with both policies
+at 1ec2471530, new = fe3c9adbbe):
+
+| Case | base source | new planned |
+|---|---|---|
+| E2B 280 | 152.6 ms | 153.0 |
+| E2B 1120 | 1268.4 | 1209.9 |
+| E2B 4 x 280 | 608.9 | 606.4 |
+| E4B 280 | 152.6 | 153.2 |
+| E4B 1120 | 1272.3 | 1210.9 |
+| E4B 4 x 280 | 607.7 | 607.4 |
+
+Peak RSS is within 10 MiB. Greedy `gpt generate` text for E2B and E4B
+image and audio prompts (96 tokens) is identical between base and new.
+Without the row-norm policy, small-image embedding bits moved but no tokens
+did.
+
+**Audio is not flipped.** For E2B, 63 tokens: planned 17.05 ms against
+15.55 ms for the source route's retained Metal schedules, and the bits
+differed while the audio plan still ran Metal's rewrites.
+
+**CUDA re-keying.** The A4B-derived choices keyed on a loaded resident A4B
+runtime, and SM12.1 stood in for where they were tuned. They now key on
+shape alone:
+- single-image hd72 vendor-GEMM attention
+- exact video tiles
+- spatial RMS rope hd72
+- compact BF16 projector weights
+- the 24-frame video batch
+
+The temporary-cache slack comes from the Gemma 4 profile. Deleted:
+`ANTFLY_INFERENCE_CUDA_HD72_GEMM_ATTENTION`, `_HD72_EXACT_VIDEO_TILES`,
+`_SPATIAL_RMS_ROPE_HD72`.
+
+**The MPP rule on other models** (stinkbug, ReleaseFast; base = b5f5b253d1,
+new = 27c11dc2c9). The dense-linear trace (`ANTFLY_METAL_TRACE_DENSE_LINEAR_SHAPES`)
+shows the same variant at every shape in both builds for the models below.
+EmbeddingGemma 2 takes its own `f32_encoder_mpp` and MPS routes, and
+LightOnOCR-3 already took the tiles through its fast-projection flag.
+
+| Case | base | new |
+|---|---|---|
+| EmbeddingGemma 2 text, 4 x 512 tokens | 80.6 ms | 80.6, identical |
+| EmbeddingGemma 2 text, short | 6.45 | 6.39, identical |
+| EmbeddingGemma 2 image | 169.8 | 169.5, identical |
+| LightOnOCR-3 tower, 418 tokens | 52.6 | 52.6, identical |
+
+The LightOnOCR-3 decoder and GLiNER2.5 issue no dense-linear dispatches in
+either build. Their end-to-end output comparison was queued.
+
+**Planned audio, rewrites off.** Still different bits from the source route
+(E2B 1438cc3a against bc0c9732) and slower: 17.0 against 15.1 ms at 63
+tokens, 22.0 against 19.9 ms at 100 tokens. The greedy transcripts were
+identical. The suspect is the source route's retained schedules, which run
+inside the audio reuse scope where Metal's clippedLinear tunes to its fused
+kernel. The plan never enters that scope.
+
+**The MPP rule, end to end** (stinkbug, base b5f5b253d1 against new
+a4ef27ceac):
+- GLiNER2.5: the extraction v2 response (`gliner extract --request`: four
+  entity labels and a classification over two inputs, three passes) is
+  byte-identical.
+- LightOnOCR-3: the reader route (`Node.readEncodedImagesReportedDirect`,
+  the "LightOnOCR3 real checkpoint" test with
+  `ANTFLY_TEST_LIGHTONOCR3_IMAGE_PATH`, 8,192 tokens, Debug binaries) gives
+  byte-identical text:
+
+| Page | 0.8B | 4B |
+|---|---|---|
+| synthetic dense page (`dense4096_0.png`, 2048x2048) | 29,510 bytes, identical | 29,506 bytes, identical |
+| call-detail table (`dense-page.png`, 1051x1400) | empty in both (`DocumentUnresolved`) | 13,167 bytes, identical |
+| receipt (`receipt1440.png`) | 49 bytes, identical | 49 bytes, identical |
+
+`gpt generate` can't run LightOnOCR-3 (`ProcessIsolationRequired`), so the
+reader route is the end-to-end check.
+
+**Planned audio at parity.** The cause of the gap, from Metal's command
+buffer trace and the encoder timing:
+- The plan's layers took about 10 ms of GPU time against 12 ms for the
+  source route's retained schedule (E2B, 63 tokens).
+- The planned route opened no encoder frame, so the subsampler (conv2d,
+  channel norms, flatten, input projection) and the output projection
+  (linear, RMS norm, projection) committed and waited one command buffer
+  per op, about 14 of them a request.
+- Retained schedules and clippedLinear tuning were not the cause. Both
+  routes dispatch the same kernels except the RMS norm.
+
+The fix (035b08aa1d):
+- The planned forward takes the output projection too
+  (`plannedAudioEncoder`: layers, then `audioOutputProjection`).
+- The subsampler's ops share the encoder frame. It completes, one wait,
+  before the plan reads their rows.
+
+The RMS norm is the one kernel difference. The source schedule takes the
+ordered scalar-sum rows kernel, and the plan takes Metal's SIMD4 norm
+(`rmsNormClamped`). A dispatch-repeat probe
+(`ANTFLY_METAL_TRACE_DISPATCH_REPEAT=rms_norm_rows=11`) puts the norms at
+1.03 ms a request for the source and 0.44 ms for the plan. The sums round
+differently, so the bits differ. Against native F32 (`--backend native`,
+`gemma4-vision --dump`), both routes are equally close:
+
+| Clip | source vs native, rel L2 / max abs | planned vs native |
+|---|---|---|
+| E2B, 63 tokens | 4.34e-6 / 1.9e-4 | 4.23e-6 / 1.9e-4 |
+| E2B, 100 tokens | 4.65e-6 / 4.1e-4 | 4.63e-6 / 5.1e-4 |
+| E4B, 100 tokens | 4.81e-6 / 4.7e-4 | 4.88e-6 / 5.7e-4 |
+
+Greedy `gpt generate` token ids (128 tokens, both clips, E2B and E4B) are
+identical between the source default and the flipped default.
+
+Timing, stinkbug, ReleaseFast 13077bc7d7, `gemma4-vision --audio`,
+interleaved, two rounds, medians of passes 3 to 14. Both rows are this
+build: source = the retained-schedule route, planned = the plan.
+
+| Case | source, ms | planned, ms |
+|---|---|---|
+| E2B, 63 tokens | 15.60 / 15.51 | 15.37 / 15.40 |
+| E2B, 100 tokens | 20.20 / 20.32 | 20.07 / 20.09 |
+| E4B, 63 tokens | 15.53 / 15.52 | 15.46 / 15.43 |
+| E4B, 100 tokens | 20.16 / 20.27 | 20.14 / 20.21 |
+
+Peak RSS is 340 MiB planned against 325 MiB (+15 MiB, the plan's arena).
+Audio now defaults to the planned forward (b5d16127f0).
+
+**CUDA audio identity** (GB10, ReleaseFast 13077bc7d7, the shared lane):
+projected rows are identical between source and planned for E2B and E4B
+on both clips (63 and 100 tokens). E2B 63 tokens: 3da8a2a6. E4B 63:
+0c0baa51. E2B 100: 6d099187. E4B 100: 3a59d5ad.
+
+CUDA timing for the flip is not measured yet. One exclusive-lane run
+(priority, quiet GPU only at its start) was noise: the same arm ranged
+28 to 50 ms within a run while 15 ms passes appear in the shared lane. A
+rerun that waits for a quiet GPU before each arm is queued
+(`~/g4v/atime2.sh` on glowworm). If planned is slower on CUDA, the default
+flip (b5d16127f0) waits for it.
+
+**Against llama.cpp's mmproj** (wolfspider, M4 Max, ReleaseFast
+cf34a45682; llama-server 1.2.0 7b923e6 with `--mmproj`, warm; `invoice1440.png`,
+270 image tokens in both; ours medians of passes 2 to 9). llama.cpp's
+encode is the image request's prompt_ms minus an equal-length (292-token)
+text request's, both in the same server:
+
+| Model | llama.cpp encode, ms | ours planned (default) | ours source tower |
+|---|---|---|---|
+| E2B | 152 (206 - 54) | 155.0 | 163.7 |
+| E4B | 157 (323 - 166) | 155.2 | 162.1 |
+| A4B | 511 (777 - 264) | 545.5 / 543.9 | 521.5 / 521.1 |
+| A4B, 1,098 tokens | | 4,165 / 4,139 | 4,349 / 4,337 |
+
+Peak RSS: E2B/E4B 356 MiB planned against 346 MiB source. A4B: 2,448 MiB
+against 2,428 MiB.
+
+The source arm no longer matches the planned bits (E2B 1e1e19fa against
+48744a26). It lost the row-norm policy in 833b68591b, while the plan
+reduces norms in SIMD4. Its qualification identity is the base build's
+(the identity section above).
+
+**A4B on Metal is 4.5% slower at 270 tokens than the source tower and 6.7%
+slower than llama.cpp.** Metal's command-buffer trace (one pass, both
+arms):
+- GPU busy time is about the same, 394 ms for planned and 401 ms for
+  source.
+- Both arms copy every tower projection weight from the GGUF mapping into
+  a private buffer on every request: 191
+  `make_private_buffer_from_staging` command buffers, each committed and
+  waited for (`projectorLinearWeightCt` -> `copyBf16Matrix`). The
+  request-scoped `ProjectorWeights` holds them.
+- The plan loads all of them before its first frame, so its first frame
+  commits 55 ms after the request's first command buffer. The source tower
+  loads layer by layer while earlier layers run (5.6 ms).
+
+Loading layer by layer under the plan
+(`SandwichTowerWeights.load(..., false)` on Metal) was tried on the laptop
+and gave nothing measurable in that noise. It is reverted. The fix to make
+next is a model-lifetime device copy of the tower's weights:
+- llama.cpp keeps its mmproj resident (1,139 MiB estimated for A4B).
+- CUDA already has one (`cudaCachedWeight`).
+- Metal's `modelConstant` takes only EmbeddingGemma 2's
+  `audio_tower.prepared.` keys.
+
+**Not done yet:**
+- Deleting the source tower and the source audio routes. The source
+  vision loop (`encodePositionedBatchResidentLed`) is shared with
+  EmbeddingGemma 2 and DiffusionGemma, so only its GGUF branches go until
+  those towers move. The same goes for the Metal retained audio schedules,
+  which serve EmbeddingGemma 2 audio. Then the CUDA video envs and
+  `ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_COMPACT_WEIGHTS` fold to their
+  defaults, and the GB10-only keys move to shape keys.
+- DiffusionGemma (D1/D2/D3) and EmbeddingGemma 2 (E1/E2).

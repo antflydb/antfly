@@ -1658,11 +1658,6 @@ pub fn loadA4bResidentFromHostStore(
     // 5.1 against 2.9 s; a 291-token image prompt: 393 against 187 ms).
     if (residentA4bHd72VisionDefaults(self) and platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL") == null)
         self.tuned_route_gates.q4_0_cublas_prefill = true;
-    // The vision tower's 42 MiB activations miss the temporary cache when a
-    // small request has taken their buffer, and a fresh allocation that size
-    // takes about 1.6 ms. Bounding the waste keeps them cached.
-    if (residentA4bHd72VisionDefaults(self) and platform.env.getenv("ANTFLY_INFERENCE_CUDA_TEMP_FIT_SLACK_KB") == null)
-        self.runtime_policy.temp_fit_slack_bytes = 1024 * 1024;
 }
 
 fn cudaMtpVerifyDeviceResultEnabled() bool {
@@ -1876,11 +1871,7 @@ pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.
     if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_NORM_ROPE", true)) return null;
     const supported = switch (params.head_dim) {
         64 => params.hidden == 768 and (self.gemma4.e4b_sm89_qualified or planned) and self.kernels.head_rms_rope_two_axis_d64_f32 != null,
-        72 => params.hidden == 1152 and sm121 and self.kernels.spatial_rms_rope_f32_hd72 != null and
-            platform.env.getenvBoolDefault(
-                "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72",
-                residentA4bHd72VisionDefaults(self),
-            ),
+        72 => params.hidden == 1152 and self.kernels.spatial_rms_rope_f32_hd72 != null,
         else => false,
     };
     if (!supported or params.rows == 0 or params.rows > 4 * 3136 or

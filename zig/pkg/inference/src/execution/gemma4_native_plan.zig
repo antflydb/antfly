@@ -34,10 +34,10 @@ pub fn metalResidentProjectorEnabled(config: ?Config) bool {
     return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_RESIDENT_PROJECTOR", qualified);
 }
 
-/// A decoder that keeps every routed expert resident has the envelope to keep
-/// its projector's prepared linear slots too: the tower's matrices are bound
-/// in place from the model-owned projector mapping and prepared once, instead
-/// of being copied and prepared again for each media request.
+/// A Gemma 4 model keeps its projector's prepared linear slots: the tower's
+/// matrices are bound in place from the model-owned projector mapping and
+/// prepared once, instead of being copied and prepared again for each media
+/// request (A4B: 191 copies and 1.2 GB of host heap a request).
 ///
 /// The slots live on the model's provider, which is destroyed with the
 /// model's weight store, and are charged to the model's load lease
@@ -46,7 +46,7 @@ pub fn metalResidentProjectorEnabled(config: ?Config) bool {
 /// model whose load plan did not.
 pub fn metalProjectorProviderSlots(config: ?Config) bool {
     const model = config orelse return false;
-    return model.resident_experts and @import("../architectures/gemma4_runtime.zig").hasQualifiedA4bDecoder(model) and metalProjectorProviderSlotsAllowed();
+    return model.usesGemma4Channels() and metalProjectorProviderSlotsAllowed();
 }
 
 pub fn metalProjectorProviderSlotsAllowed() bool {

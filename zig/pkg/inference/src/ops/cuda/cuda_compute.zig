@@ -7047,7 +7047,7 @@ pub const CudaCompute = struct {
             .row_selection_stats_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ROW_SELECTION_STATS", true),
             .capture_gates = capture_gates,
             .temp_slot_config = CudaTempSlotConfig.resolve(capture_gates),
-            .runtime_policy = @import("runtime_policy.zig").Policy.resolve(),
+            .runtime_policy = profileRuntimePolicy(profile),
             .dispatch_stats = .{ .enabled = cudaDispatchStatsEnabled() },
         };
         if (profile == .embedding_gemma2 or self.lighton.norm_weight_cache_enabled)
@@ -33471,13 +33471,10 @@ pub fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct
     // The scalar token-major schedule used above 512 keys accumulates its
     // denominator and value products in increasing key order. Preserve that
     // association for 72-wide heads, including the final division.
-    // One still image on the resident A4B tower takes the vendor GEMM: the
+    // One still image on a 72-wide-head tower takes the vendor GEMM: the
     // ordered kernel is 270 launches for 2,430 patches (GB10: 406 against
     // 314 ms over 27 layers). Video keeps its qualified ordered tiles.
-    const ordered_hd72 = dim == 72 and !platform.env.getenvBoolDefault(
-        "ANTFLY_INFERENCE_CUDA_HD72_GEMM_ATTENTION",
-        batch == 1 and !video_batch_after_first and gemma4_family.residentA4bHd72VisionDefaults(self),
-    );
+    const ordered_hd72 = dim == 72 and !(batch == 1 and !video_batch_after_first);
     if (ordered_hd72 and ((!single_image_hd72 and sequence <= 512) or sequence > 4096 or self.kernels.sdpa_f32_hd72_scores_q8k32 == null or self.kernels.sdpa_f32_hd72_values_ordered == null)) return null;
     const plan = kernel_geometry.UnmaskedAttentionTile.cudaF32(batch, sequence, heads, dim) catch return null;
     if (sequence >= 512 and plan.tile_rows < 32) return null;
@@ -33496,11 +33493,7 @@ pub fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct
     defer output.deinit();
     const workspace = cublasLtWorkspace(self);
     const blas = &self.cublaslt.?;
-    const exact_video_tiles = dim == 72 and batch == 4 and
-        platform.env.getenvBoolDefault(
-            "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES",
-            sequence == 567 and heads == 16 and gemma4_family.residentA4bHd72VisionDefaults(self),
-        );
+    const exact_video_tiles = dim == 72 and batch == 4 and sequence == 567 and heads == 16;
     // Any SDK failure after commitment propagates; the nullable refusal above
     // never permits replaying this partially submitted phase through fallback.
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
@@ -33535,6 +33528,17 @@ pub fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct
     }
     self.stats.f32_tiled_attention_calls += 1;
     return output.intoTensor();
+}
+
+/// The temporary-cache policy of a model profile. A Gemma 4 model bounds a
+/// cached buffer's waste at 1 MiB: its vision towers' activations (42 MiB a
+/// layer for the 1152-wide tower) otherwise miss the cache when a small
+/// request has taken their buffer, and a fresh allocation that size takes
+/// about 1.6 ms on the GB10.
+fn profileRuntimePolicy(profile: anytype) @import("runtime_policy.zig").Policy {
+    var policy = @import("runtime_policy.zig").Policy.resolve();
+    if (profile == .gemma4 and policy.temp_fit_slack_bytes == null) policy.temp_fit_slack_bytes = 1024 * 1024;
+    return policy;
 }
 
 fn sdpaUnmaskedReduced(ctx: *anyopaque, q: CT, k: CT, v: CT, batch: usize, seq: usize, heads: usize, dim: usize) anyerror!CT {
