@@ -375,6 +375,25 @@ It accepted all 11 required cases from the second build above and rejected
 a log containing 504 passing tests and one failed build step. Do not
 combine partial logs from failed builds to qualify an executable.
 
+#### Hot standby retirement evidence
+
+The [hot standby adapter](../../zig/e2e/antfly/standby_qualification.py)
+ran the document and relational cases on encrypted APFS in 128.96 seconds
+using the stripped Debug executable
+`3aef7249a2c0928e16745f9708594df432f7a1984407e65e79d39ae3b73cb1c5`.
+Before rewrap, the independent register and authenticated inventory both
+identified the primary key needed for replay. The controller confirmed
+the dependency. It then rewrapped the same store, verified the successor
+and checked that the previous key alone could no longer open it.
+
+After promotion and cold recovery, both fixtures reported
+`live_key_status=verified_clear` for `metadata-primary-live`. The seed key
+remained blocked by two distinct immutable copies. Deliberately omitting
+either copy or both invalidated the audit. The collector declares the
+capture and activation roots separately from the copies. The verifier
+compares roles and counts even when no copy of a root remains in the
+list. These are scoped retirement preflights. No key was removed.
+
 #### Local ReleaseFast restore
 
 The [archive benchmark](../../scripts/bench/embedded_archive_restore.py)

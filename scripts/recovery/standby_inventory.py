@@ -377,7 +377,11 @@ def verify_mounted_activations(inventory, observed, envelopes, historical):
     verify_historical_metadata(remaining, observed)
 
 
-def validate_captures(copies, pins):
+def _root_scope(activation, seeds):
+    return {"kind": "activation" if activation else "capture", "seed_count": len(seeds)}
+
+
+def validate_captures(copies, pins, standby_roots):
     """Replay path bindings offline and rediscover sibling copies on the collector."""
     groups = {}
     topologies = {}
@@ -444,6 +448,22 @@ def validate_captures(copies, pins):
         if path in group:
             raise ValueError("duplicate standby capture generation")
         group[path] = item
+    # A walk driven only by the remaining rows cannot rediscover a capture
+    # after its last row is lost. Compare with the collector's root roster
+    # before any physical reads, including during offline fleet reconciliation.
+    if (
+        not isinstance(standby_roots, dict)
+        or len(standby_roots) != len(groups)
+        or any(
+            not isinstance(item, dict) or type(item.get("seed_count")) is not int
+            for item in standby_roots.values()
+        )
+        or any(
+            standby_roots.get(str(root)) != _root_scope(activation, expected)
+            for (root, activation), expected in groups.items()
+        )
+    ):
+        raise ValueError("incomplete or changed standby capture inventory")
     if pins is not None:
         for (root, activation), expected in groups.items():
             installed = set()
@@ -532,6 +552,7 @@ def main(argv=None):
     pins = {}
     try:
         copies = []
+        roster = {}
         roots = set()
         installed = set()
         # An operator may already have listed a physical installed store. Its
@@ -548,7 +569,10 @@ def main(argv=None):
             if root in roots:
                 raise ValueError("duplicate standby root")
             roots.add(root)
+            installed_before = len(installed)
             rows = discover(root, pins, activation=index > 0, stores=installed)
+            if rows or len(installed) > installed_before:
+                roster[str(root)] = _root_scope(index > 0, rows)
             prefix = f"standby-activation/{index}" if index else "standby"
             for row in rows:
                 row["ref"] = prefix + "/" + row["generation"]
@@ -578,7 +602,10 @@ def main(argv=None):
             raise ValueError("standby capture changed during inventory")
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))
-    print(json.dumps({"version": 1, "copies": copies}, sort_keys=True))
+    inventory = {"version": 1, "copies": copies}
+    if roster:
+        inventory["standby_roots"] = roster
+    print(json.dumps(inventory, sort_keys=True))
 
 
 if __name__ == "__main__":

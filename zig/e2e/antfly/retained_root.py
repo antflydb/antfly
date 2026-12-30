@@ -379,8 +379,27 @@ def check_standby_metadata_retirement(binary, base, retained, stores, ring, succ
     )
 
 
+def standby_metadata_register(base, roots):
+    """Pin each stopped metadata envelope independently of the audit."""
+    from recovery_files import file_sha256
+
+    envelopes = {
+        str(key): dict(
+            owner="antfly/standalone/metadata/v1",
+            sha256=file_sha256(key).hex(),
+            use="retained",
+        )
+        for key in (root / "directory.key" for root in roots)
+    }
+    assert roots and len(envelopes) == len(roots)
+    register = base / ("standby-register-" + secrets.token_hex(16) + ".json")
+    with register.open("x") as stream:
+        json.dump(dict(version=1, envelopes=envelopes), stream)
+    return register, file_sha256(register).hex()
+
+
 def audit_standby_metadata_retirement(
-    binary, base, retained, stores, ring, successors, *, rotated=None
+    binary, base, retained, stores, ring, successors, *, rotated=None, envelope_pin=None
 ):
     """Reconcile immutable captures with every installed and rewrapped directory."""
     from recovery_files import file_sha256
@@ -397,13 +416,11 @@ def audit_standby_metadata_retirement(
         assert set(successors) == {rotated}
     else:
         assert set(successors) == set(roots)
-    envelopes = {
-        str(key): dict(owner=owner, sha256=file_sha256(key).hex(), use="retained")
-        for key in (root / "directory.key" for root in roots)
-    }
-    register = base / "standby-register.json"
-    register.write_text(json.dumps(dict(version=1, envelopes=envelopes)))
-    register_digest = file_sha256(register).hex()
+
+    register, register_digest = envelope_pin or standby_metadata_register(base, roots)
+    approved = register.read_bytes()
+    assert hashlib.sha256(approved).hexdigest() == register_digest
+    envelopes = json.loads(approved)["envelopes"]
     inventory = json.loads(
         subprocess.check_output(
             [
@@ -497,24 +514,29 @@ def audit_standby_metadata_retirement(
         )
 
     if rotated is None:
-        # Both live directories have successor keys. Dropping the only
-        # predecessor references must fail inventory reconciliation.
+        # After both live directories rotate, either seed still needs the
+        # predecessor. The retained and installed copies are separate duties.
+        retained_ref, active_ref = copies[seed]["ref"], copies[activated]["ref"]
         omitted = base / "standby-missing-seeds.json"
-        omitted.write_text(
-            json.dumps(
-                {
-                    **inventory,
-                    "copies": [
-                        row
-                        for row in inventory["copies"]
-                        if row["format"] != "metadata_seed"
-                    ],
-                }
+        for missing in ({retained_ref}, {active_ref}, {retained_ref, active_ref}):
+            omitted.write_text(
+                json.dumps(
+                    {
+                        **inventory,
+                        "copies": [
+                            row
+                            for row in inventory["copies"]
+                            if row["ref"] not in missing
+                        ],
+                    }
+                )
             )
-        )
-        refused = audit_inventory(omitted)
-        assert refused.returncode == 2 and not refused.stdout
-        assert b"incomplete or changed standby capture inventory" in refused.stderr
+            refused = audit_inventory(omitted)
+            assert refused.returncode == 2 and not refused.stdout, (
+                missing,
+                refused.stderr,
+            )
+            assert b"incomplete or changed standby capture inventory" in refused.stderr
     audit = audit_inventory(manifest)
     assert audit.returncode == 1, (audit.stdout, audit.stderr)
     result = json.loads(audit.stdout)
@@ -659,7 +681,9 @@ def qualify_inventory_operation(scripts, path, result):
     return manifest
 
 
-def qualify_directory_inventory(scripts, inventory, roots, report, target, *, blocked):
+def qualify_directory_inventory(
+    scripts, inventory, roots, report, target, *, blocked, envelope_pin=None
+):
     # Keep an independent copy. The stopped-voter verifier reuses its
     # output path on the next generation, even after a lost receipt.
     base = inventory.parent / ("inventory-observation-" + secrets.token_hex(16))
@@ -680,7 +704,17 @@ def qualify_directory_inventory(scripts, inventory, roots, report, target, *, bl
         retiring_keys=[target],
         retiring_archive_ciphers=[],
     )
-    return _replay_inventory_plan(scripts, base, scope, report, blocked=blocked)
+    if envelope_pin:
+        source, pin = envelope_pin
+        captured = base / "replica-envelopes.json"
+        captured.write_bytes(source.read_bytes())
+        assert hashlib.sha256(captured.read_bytes()).hexdigest() == pin
+        scope.update(replica_envelopes=captured.name, replica_envelopes_sha256=pin)
+    proof = _replay_inventory_plan(scripts, base, scope, report, blocked=blocked)
+    if envelope_pin:
+        (directory,) = proof["scopes"]
+        assert directory["replica_envelopes_sha256"] == pin
+    return proof
 
 
 def _replay_inventory_plan(scripts, base, scope, report, *, blocked):

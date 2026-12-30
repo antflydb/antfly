@@ -930,7 +930,7 @@ def inventory(
         raise ValueError(
             "standalone workflow audit requires key descriptors and WAL coverage"
         )
-    validate_captures(copies, mount_pins)
+    validate_captures(copies, mount_pins, manifest.get("standby_roots", {}))
     validate_standalone_mounts(copies, key_descriptors, mount_pins, audit=audit)
     rosters = manifest.get("standalone_workflows", [])
     validate_workflow_inventory(rosters, copies)

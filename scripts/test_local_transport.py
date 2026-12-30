@@ -424,6 +424,8 @@ def migration_evidence(name):
             archives=dict(generation=generation, sha256="a" * 64, copies=2),
             retirement=dict(
                 status="retirement_dependency",
+                live_key_reference="metadata-primary-live",
+                live_key_status="verified_clear",
                 live_stores_rewrapped=2,
                 retained_seeds=2,
                 omitted_seeds_rejected=True,
@@ -4633,6 +4635,8 @@ def test_encryption_contract_requires_every_matching_capability(node, tmp_path):
         ("promotion", "epoch", 2),
         ("archives", "sha256", "e" * 64),
         ("retirement", "omitted_seeds_rejected", False),
+        ("retirement", "live_key_reference", "metadata"),
+        ("retirement", "live_key_status", "retirement_dependency"),
         ("restart", "durable_lsn", 5),
     ],
 )

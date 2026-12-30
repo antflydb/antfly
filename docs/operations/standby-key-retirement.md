@@ -77,6 +77,16 @@ there are no credential seeds. Use `--keyring-profiles` and a named
 `recovery_profile` to select different rings for different copies.
 Assign the same profile to a directory and its WAL controls.
 
+Keep the collector's `standby_roots` map alongside `copies` when combining
+inventories. Each absolute root records its role (`capture` or `activation`)
+and encrypted seed count. Compare the roots with the independently approved
+standby locations before signing off on the inventory digest. Both offline
+reconciliation and the mounted audit check roles and counts even if a root
+loses its last listed seed. The mounted audit also walks each root and checks
+the topology and content. Recollect any earlier topology-bound inventory that
+lacks this map. Inventory data alone cannot prove a location omitted from
+both the approved scope and the collection.
+
 The version 1 register maps each absolute `directory.key` path under
 `envelopes` to its `owner`, the envelope digest in `sha256`, and `use`
 set to `retained`. The catalog owner is `antfly/standalone/metadata/v1`.

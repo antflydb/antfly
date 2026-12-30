@@ -33,14 +33,20 @@ import test_replication_conformance as replication
 import test_standby as ha
 from helpers import wait_until
 from recovery_files import file_sha256
-from retained_root import audit_standby_metadata_retirement
+from retained_root import (
+    audit_standby_metadata_retirement,
+    qualify_directory_inventory,
+    standby_metadata_register,
+)
 
 _SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(_SCRIPTS))
     from recovery.operation_standby_rewrap import capture_roles, serve_standby_observer
+    from recovery.standby_inventory import standalone_directory
 
 _OWNER = "antfly/standalone/metadata/v1"
+_LIVE_PRIMARY = "metadata-primary-live"
 _ROTATION = storage.envelope_rotation
 
 # Keep implementation diagnostics in the fixture. Never include exception
@@ -259,6 +265,86 @@ def _confirm_rejoin(cluster, plan, turn, report, ready):
             report = current
 
 
+def _audit_live_key(
+    binary, stores, ring, manifest, live, expected, *, envelope_pin, profiles=None
+):
+    """Replay a real dependency first and require clearance on the recovered pair."""
+    blocked = profiles is None
+    assert set(expected) == (
+        {_LIVE_PRIMARY}
+        if blocked
+        else {"metadata", "metadata-primary", "metadata-standby"}
+    )
+    assert live["wrapping_key_id"] == _LIVE_PRIMARY
+    command = [
+        sys.executable,
+        _SCRIPTS / "verify_retained_backup_keys.py",
+        manifest,
+        "--antfly",
+        binary,
+        "--require-key-descriptors",
+        *(arg for store in stores for arg in ("--directory-envelope-root", store)),
+        "--standalone-metadata-keyring",
+        ring,
+        "--retiring-key",
+        _LIVE_PRIMARY,
+    ]
+    if profiles is not None:
+        command.extend(("--keyring-profiles", profiles))
+    audit = subprocess.run(command, capture_output=True, timeout=90)
+    assert audit.returncode == int(blocked), (
+        "primary retirement preflight"
+        if blocked
+        else "primary retirement after recovery",
+        audit.returncode,
+    )
+    report = json.loads(audit.stdout)
+    assert report["status"] == (
+        "retirement_dependency" if blocked else "verified_clear"
+    )
+    rows = {row["ref"]: row for row in report["copies"]}
+    assert len(rows) == len(report["copies"]) == sum(map(len, expected.values()))
+    for key, refs in expected.items():
+        for ref in refs:
+            item = rows[ref]
+            assert (
+                item["key_dependency"]["key_reference"]
+                == item["wrapping_key_id"]
+                == key
+            )
+            assert item["status"] == (
+                "requires_key" if key == _LIVE_PRIMARY else "verified_other_key"
+            )
+    # A replacement store, a different catalog, or an empty scan must never
+    # count as releasing the primary key that actually served the replay.
+    primary = _LIVE_PRIMARY if blocked else "metadata-primary"
+    (envelope,) = (
+        rows[ref] for ref in expected[primary] if rows[ref]["format"] == "directory_key"
+    )
+    assert envelope["object_id"] == live["store_id"]
+    digest = file_sha256(stores[0] / "directory.key").hex()
+    assert envelope["expected_sha256"] == digest
+    assert (digest == live["sha256"]) is blocked
+    proof = qualify_directory_inventory(
+        _SCRIPTS,
+        manifest,
+        stores,
+        report,
+        _LIVE_PRIMARY,
+        blocked=blocked,
+        envelope_pin=envelope_pin,
+    )
+    (scope,) = proof["scopes"]
+    assert {
+        (key["key_reference"], key["key_version"]): {
+            scope["resources"][use["resource_index"]]["resource"]["ref"]
+            for use in key["resources"]
+        }
+        for key in proof["key_index"]
+    } == {(key, None): refs for key, refs in expected.items()}
+    return len(rows), report["status"]
+
+
 @contextmanager
 def _rotate(cluster, node, store, before, ring, key_id, successor, other, lsn):
     """The harness owns process control. The worker must prove cold return."""
@@ -351,6 +437,27 @@ def _rotate(cluster, node, store, before, ring, key_id, successor, other, lsn):
         preview = turn("plan")
         assert preview["plan"]["estimated"]["files"] == 1
         node.stop()
+        blocked = None
+        if before["wrapping_key_id"] == _LIVE_PRIMARY:
+            # Only this role is stopped. Establish the dependency before
+            # permitting the controller to touch its original envelope.
+            assert node is cluster.primary
+            envelope_pin = standby_metadata_register(home, [store])
+            copies = standalone_directory(store, {}, 1)
+            assert {"wal_protection", "wal_current"} <= {
+                row.get("kind") for row in copies
+            }
+            manifest = home / "primary.json"
+            manifest.write_text(json.dumps(dict(version=1, copies=copies)))
+            blocked, _ = _audit_live_key(
+                node.binary,
+                [store],
+                ring,
+                manifest,
+                before,
+                {_LIVE_PRIMARY: {row["ref"] for row in copies}},
+                envelope_pin=envelope_pin,
+            )
         with _observe(cluster, plan):
             prepared = turn("advance", "--max-turns", "2")
             assert prepared["phase"] == "execute"
@@ -388,7 +495,7 @@ def _rotate(cluster, node, store, before, ring, key_id, successor, other, lsn):
         ready()
         # Verify actual data and any client retry under the rejoined role
         # before allowing the operation to leave the publication barrier.
-        yield
+        yield blocked
         done = _confirm_rejoin(cluster, plan, turn, report, ready)
         assert done["phase"] == "complete" and done == turn("status")
         assert done["evidence"]["publish"] == published
@@ -523,7 +630,7 @@ def _promote(backend, workload, acknowledged, primary_ring, monkeypatch, evidenc
     )
 
 
-def _retained(cluster, seed, stores, ring, successors, evidence):
+def _retained(cluster, seed, stores, ring, successors, live, evidence):
     """Both live KEKs changed. Immutable archives must still prevent retirement."""
     pins, generation, binding, retained, digest = seed
     # Both private WAL copies must agree with the observed, non-forced
@@ -587,19 +694,39 @@ def _retained(cluster, seed, stores, ring, successors, evidence):
             copies=2, retained=True, key_retirement_authorized=False
         )
         assert not list(scratch.iterdir())
+    envelope_pin = standby_metadata_register(cluster.root, stores)
     refs = audit_standby_metadata_retirement(
-        cluster.primary.binary, cluster.root, retained, stores, ring, successors
+        cluster.primary.binary,
+        cluster.root,
+        retained,
+        stores,
+        ring,
+        successors,
+        envelope_pin=envelope_pin,
     )
     assert len(refs["metadata"]) == 2
+    # The same complete inventory that refused to retire the seed key must
+    # clear the former live-only primary key, with no access to that key.
+    audited, cleared = _audit_live_key(
+        cluster.primary.binary,
+        stores,
+        ring,
+        cluster.root / "standby-retirement.json",
+        live,
+        refs,
+        envelope_pin=envelope_pin,
+        profiles=ring.parent / "metadata-profiles.json",
+    )
     evidence.record(
         "archives", generation=generation, sha256=digest, copies=len(refs["metadata"])
     )
-    evidence.record(
-        "retained", dependencies=sum(map(len, refs.values())), key_reference="metadata"
-    )
+    assert audited == sum(map(len, refs.values()))
+    evidence.record("retained", dependencies=audited, key_reference="metadata")
     evidence.record(
         "retirement",
         status="retirement_dependency",
+        live_key_reference=live["wrapping_key_id"],
+        live_key_status=cleared,
         live_stores_rewrapped=len(stores),
         retained_seeds=len(refs["metadata"]),
         omitted_seeds_rejected=True,
@@ -620,8 +747,9 @@ def qualify_standby(cluster, ring, monkeypatch, workload, evidence):
         source: ("metadata-primary", first),
         installed: ("metadata-standby", second),
     }
-    # Replay on the rewrapped standby, then rotate the primary. Keep the
-    # original receipt and row version through both cold restarts.
+    # The key used to acknowledge the write can clear after recovery while
+    # the immutable seeds still require their original wrapping key.
+    replay_ring = ha._auth_ring(cluster.root, _LIVE_PRIMARY)
     lsn = ha._primary_lsn(cluster)
     with _rotate(
         cluster,
@@ -634,6 +762,22 @@ def qualify_standby(cluster, ring, monkeypatch, workload, evidence):
         lsn,
     ):
         _standby_rows(cluster, workload)
+    with _rotate(
+        cluster,
+        primary,
+        source,
+        enrolled[source],
+        ring,
+        _LIVE_PRIMARY,
+        replay_ring,
+        second,
+        lsn,
+    ):
+        _standby_rows(cluster, workload)
+    live = _ROTATION.verify(
+        primary.binary, source, _OWNER, replay_ring, (_LIVE_PRIMARY,)
+    )
+    assert live["store_id"] == enrolled[source]["store_id"]
     with requests.Session() as session:
         session.headers["Connection"] = "close"
         url = primary.url + ha.DB_API_ROOT
@@ -647,18 +791,30 @@ def qualify_standby(cluster, ring, monkeypatch, workload, evidence):
             cluster,
             primary,
             source,
-            enrolled[source],
-            ring,
+            live,
+            replay_ring,
             *successors[source],
             second,
             acknowledged.lsn,
-        ):
+        ) as blocked:
+            # The envelope, WAL policy and current index each depend on this key.
+            assert blocked is not None and blocked >= 3
             _standby_rows(cluster, workload, include_later=True)
             assert backend.lookup("later", mounting=True) == acknowledged.committed
             retry = backend.batch(acknowledged.batch, key=acknowledged.key)
             assert retry.status_code == 201 and retry.json() == acknowledged.receipt
             assert backend.lookup("later") == acknowledged.committed
             assert ha._primary_lsn(cluster) == acknowledged.lsn
+        _ROTATION.verified_successor(
+            primary.binary,
+            source,
+            _OWNER,
+            replay_ring,
+            first,
+            {"id": _LIVE_PRIMARY},
+            {"id": successors[source][0]},
+            live,
+        )
         evidence.record(
             "independent_keys",
             primary_scope_id=enrolled[source]["store_id"],
@@ -693,4 +849,4 @@ def qualify_standby(cluster, ring, monkeypatch, workload, evidence):
         members.extend(durable)
     storage._assert_archive_device(cluster.root.parent, *members)
     evidence.record("journals", files=len(members), encrypted_volume=True)
-    _retained(cluster, seed, list(enrolled), ring, successors, evidence)
+    _retained(cluster, seed, list(enrolled), ring, successors, live, evidence)

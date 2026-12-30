@@ -23269,6 +23269,9 @@ def _standby_seed_scope(backup_plan, tmp_path, name, fmt, fault=None):
             {
                 "version": 1,
                 "copies": [dict(**item, path=str(seed), sha256=digest, size_bytes=256)],
+                "standby_roots": {
+                    str(tmp_path.resolve()): {"kind": "capture", "seed_count": 1}
+                },
             }
         )
     )

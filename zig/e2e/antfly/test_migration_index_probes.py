@@ -15,6 +15,7 @@
 
 """Offline assertions for the migration fixtures' serving endpoints."""
 
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -355,3 +356,185 @@ def test_standby_rewrite_requires_replay_and_cold_index_removal(
             retired_body_absent=True,
         )
         assert stages == ["promotion", "restart", "retired"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "early_clear",
+        "stale",
+        "other_store",
+        "missing_seed",
+        "stale_key",
+        "lost_ref",
+    ],
+)
+def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
+    tmp_path, monkeypatch, fault
+):
+    import standby_qualification as standby
+    from recovery.evidence import key_reference_index
+
+    store = tmp_path / "primary"
+    store.mkdir()
+    envelope = store / "directory.key"
+    envelope.write_bytes(b"working")
+    key = standby._LIVE_PRIMARY
+    original = dict(
+        store_id="same-primary",
+        sha256=standby.file_sha256(envelope).hex(),
+        wrapping_key_id=key,
+    )
+    receipts = []
+
+    def audit(command, **options):
+        assert command[command.index("--retiring-key") + 1] == key
+        assert command.count("--directory-envelope-root") == len(roots)
+        assert ("--keyring-profiles" in command) is not blocked
+        dependency = blocked and fault != "early_clear"
+        rows = []
+        for name, refs in expected.items():
+            for ref in sorted(refs):
+                if fault == "missing_seed" and ref == "activated":
+                    continue
+                stale = not blocked and fault == "stale_key" and ref == "wal"
+                wrapping = key if stale else name
+                rows.append(
+                    dict(
+                        ref=ref,
+                        format="directory_key" if ref == "primary" else "control",
+                        object_id="replacement"
+                        if not blocked and fault == "other_store"
+                        else original["store_id"],
+                        expected_sha256=standby.file_sha256(envelope).hex(),
+                        wrapping_key_id=wrapping,
+                        key_dependency=dict(key_reference=wrapping),
+                        status="requires_key" if dependency else "verified_other_key",
+                    )
+                )
+        return SimpleNamespace(
+            returncode=int(dependency),
+            stdout=json.dumps(
+                dict(
+                    status="retirement_dependency" if dependency else "verified_clear",
+                    copies=rows,
+                )
+            ),
+        )
+
+    def replay(scripts, manifest, stores, report, target, **options):
+        assert target == key and options["blocked"] is blocked
+        assert options["envelope_pin"] == pin
+        assert stores == roots
+        receipts.append(report["status"])
+        resources = [
+            dict(
+                resource=dict(ref=item["ref"]),
+                components=[
+                    dict(key_reference=item["wrapping_key_id"], key_version=None)
+                ],
+            )
+            for item in report["copies"]
+            if not (fault == "lost_ref" and item["ref"] == "retained")
+        ]
+        scopes = [dict(id="directories", resources=resources)]
+        return dict(scopes=scopes, key_index=key_reference_index(scopes))
+
+    monkeypatch.setattr(standby, "subprocess", SimpleNamespace(run=audit))
+    monkeypatch.setattr(standby, "qualify_directory_inventory", replay)
+    for blocked in (True, False):
+        roots = [store]
+        expected = {key: {"primary", "wal", "policy"}}
+        if not blocked:
+            roots.append(tmp_path / "standby")
+            if fault != "stale":
+                envelope.write_bytes(b"successor")
+            expected = {
+                "metadata": {"activated", "retained"},
+                "metadata-primary": {"primary", "wal", "policy"},
+                "metadata-standby": {"standby"},
+            }
+
+        pin = ("register", "b" * 64)
+
+        def check():
+            return standby._audit_live_key(
+                "binary",
+                roots,
+                "ring",
+                "manifest",
+                original,
+                expected,
+                envelope_pin=pin,
+                profiles=None if blocked else "profiles",
+            )
+
+        if fault == "early_clear" or (fault and not blocked):
+            with pytest.raises(AssertionError):
+                check()
+            return
+        assert check() == (
+            sum(map(len, expected.values())),
+            "retirement_dependency" if blocked else "verified_clear",
+        )
+    assert receipts == ["retirement_dependency", "verified_clear"]
+
+
+@pytest.mark.parametrize("changed", ["input", "receipt", None])
+def test_standby_audit_freezes_the_independent_register(tmp_path, monkeypatch, changed):
+    import retained_root
+
+    root = tmp_path / "metadata"
+    root.mkdir()
+    key = root / "directory.key"
+    key.write_bytes(b"stopped primary")
+    register, digest = retained_root.standby_metadata_register(tmp_path, [root])
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text("{}")
+    checked = []
+
+    def replay(scripts, base, scope, report, *, blocked):
+        assert blocked
+        copied = base / scope["replica_envelopes"]
+        assert copied != register and copied.read_bytes() == register.read_bytes()
+        assert scope["replica_envelopes_sha256"] == digest
+        assert json.loads(copied.read_bytes())["envelopes"] == {
+            str(key): dict(
+                owner="antfly/standalone/metadata/v1",
+                use="retained",
+                sha256=hashlib.sha256(key.read_bytes()).hexdigest(),
+            )
+        }
+        checked.append(True)
+        return {
+            "scopes": [
+                {
+                    "replica_envelopes_sha256": "a" * 64
+                    if changed == "receipt"
+                    else digest
+                }
+            ]
+        }
+
+    monkeypatch.setattr(retained_root, "_replay_inventory_plan", replay)
+    if changed == "input":
+        register.write_bytes(b"{}")
+
+    def run():
+        return retained_root.qualify_directory_inventory(
+            tmp_path,
+            inventory,
+            [root],
+            {},
+            "primary",
+            blocked=True,
+            envelope_pin=(register, digest),
+        )
+
+    if changed:
+        with pytest.raises(AssertionError):
+            run()
+    else:
+        assert run()["scopes"][0]["replica_envelopes_sha256"] == digest
+    assert checked == ([] if changed == "input" else [True])

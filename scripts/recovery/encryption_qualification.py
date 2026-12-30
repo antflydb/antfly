@@ -462,6 +462,8 @@ def _validate_standby(expect, row, mode):
     expect(
         "retirement",
         status="retirement_dependency",
+        live_key_reference="metadata-primary-live",
+        live_key_status="verified_clear",
         live_stores_rewrapped=2,
         retained_seeds=row["archives"]["copies"],
         omitted_seeds_rejected=True,
