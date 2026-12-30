@@ -7556,6 +7556,7 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
     const resident = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RESIDENT_DIGEST_METADATA");
     const Validation = struct {
         resident: bool,
+        plan_reads: bool,
         used: std.atomic.Value(usize) = .init(0),
         descriptors: []const vector_manifest.Segment,
         blocks: []const RetainedBlock,
@@ -7574,7 +7575,7 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
                         continue;
                     } else |_| {}
                 }
-                self.readers[i] = validateColdMappedBlock(shared.payload.mapped.bytes, self.descriptors[i]) catch {
+                self.readers[i] = validateColdMappedBlock(shared.payload.mapped.bytes, self.descriptors[i], self.plan_reads) catch {
                     self.failed.store(true, .monotonic);
                     return;
                 };
@@ -7582,7 +7583,13 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
             }
         }
     };
-    var validation: Validation = .{ .descriptors = store.manifest_segments, .blocks = blocks, .readers = readers, .resident = resident };
+    var validation: Validation = .{
+        .descriptors = store.manifest_segments,
+        .blocks = blocks,
+        .readers = readers,
+        .resident = resident,
+        .plan_reads = builtin.os.tag == .linux and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_VECTOR_OPEN_PLAN"),
+    };
     if (resident and use_metadata) {
         var last: ?*RetainedBlock.Shared = null;
         for (blocks) |block| if (block.shared.directory) |dir| {
@@ -7650,8 +7657,14 @@ fn readBlockValidated(store: *const Store, descriptor: vector_manifest.Segment) 
 // Native serving mappings use MADV_RANDOM for point reads. During cold
 // admission the reader walks the key and index regions in order. Allow normal
 // fault-driven readahead for that scan; never prefetch the entire vector arena.
-fn validateColdMappedBlock(bytes: []align(std.heap.page_size_min) u8, descriptor: vector_manifest.Segment) !vector_block.Reader {
+fn validateColdMappedBlock(bytes: []align(std.heap.page_size_min) u8, descriptor: vector_manifest.Segment, plan_reads: bool) !vector_block.Reader {
     if (comptime builtin.os.tag != .linux) return validateBlockBytes(bytes, descriptor);
+    if (plan_reads) {
+        // Leave the mapping in point-read mode and hint only verified
+        // metadata ranges. A failed hint falls back to demand reads.
+        if (bytes.len != descriptor.bytes) return error.VectorBlockDescriptorMismatch;
+        return validateDescriptor(try vector_block.Reader.initMapped(bytes), descriptor);
+    }
     std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.NORMAL) catch return validateBlockBytes(bytes, descriptor);
     defer if (!@import("dense_perf_experiments.zig").FrozenMappingAdvice.normal(.vector)) {
         std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.RANDOM) catch {};
@@ -7661,7 +7674,10 @@ fn validateColdMappedBlock(bytes: []align(std.heap.page_size_min) u8, descriptor
 
 fn validateBlockBytes(bytes: []const u8, descriptor: vector_manifest.Segment) !vector_block.Reader {
     if (bytes.len != descriptor.bytes) return error.VectorBlockDescriptorMismatch;
-    const reader = try vector_block.Reader.init(bytes);
+    return validateDescriptor(try vector_block.Reader.init(bytes), descriptor);
+}
+
+fn validateDescriptor(reader: vector_block.Reader, descriptor: vector_manifest.Segment) !vector_block.Reader {
     if (reader.generation != descriptor.generation or reader.shard_id != descriptor.shard_id or
         reader.covered_source_sequence != descriptor.covered_source_sequence or reader.admissionChecksum() != descriptor.admission_checksum)
         return error.VectorBlockDescriptorMismatch;

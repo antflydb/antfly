@@ -27,6 +27,7 @@ const Crc32 = @import("antfly_hash").Crc32;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const checked_region = @import("checked_region.zig");
+const mapped_read = @import("mapped_checksum_read.zig");
 
 const magic: [8]u8 = .{ 'A', 'F', 'V', 'B', 'L', 'K', 0, 0 };
 const version: u16 = 4;
@@ -1319,7 +1320,7 @@ pub const Reader = struct {
         }
         @memcpy(bytes[compact_index..][0..index.len], index);
         @memcpy(bytes[bytes.len - footer_size ..], &footer);
-        return .{ .bytes = bytes, .reader = try initView(bytes, bytes, false, source.logical_len) };
+        return .{ .bytes = bytes, .reader = try initView(bytes, bytes, false, source.logical_len, false) };
     }
 
     /// Admission established fixed-width keys, so sizing needs no second
@@ -1410,19 +1411,25 @@ pub const Reader = struct {
     }
 
     pub fn init(data: []const u8) !Reader {
-        return initView(data, data, false, null);
+        return initView(data, data, false, null, false);
+    }
+
+    /// Only for a pinned, native file mapping with random-access advice.
+    /// Key and index checksums still cover the same bytes as init().
+    pub fn initMapped(data: []align(std.heap.page_size_min) const u8) !Reader {
+        return initView(data, data, false, null, true);
     }
 
     /// Both slices must remain immutable and pinned together. The expected
     /// admission checksum comes from the selected native manifest descriptor.
     /// Payload CRCs are checked on demand, as for a native reader.
     pub fn initWithMetadata(payload: []const u8, image: []const u8, expected: u32) !Reader {
-        const r = try initView(payload, image, true, null);
+        const r = try initView(payload, image, true, null, false);
         if (r.admissionChecksum() != expected) return error.VectorBlockDescriptorMismatch;
         return r;
     }
 
-    fn initView(payload: []const u8, data: []const u8, split: bool, range_len: ?usize) !Reader {
+    fn initView(payload: []const u8, data: []const u8, split: bool, range_len: ?usize, comptime mapped: bool) !Reader {
         if (data.len < header_size + footer_size) return error.CorruptedVectorBlock;
         if (!std.mem.eql(u8, data[0..8], &magic)) return error.CorruptedVectorBlock;
         const block_version = readU16(data[8..10]);
@@ -1455,7 +1462,7 @@ pub const Reader = struct {
         if (index_region.len > data.len - footer_size - header_size) return error.CorruptedVectorBlock;
         const index_start = data.len - footer_size - index_region.len;
         if (split and (data.len > std.math.maxInt(u32) or count * 4 > index_start - header_size)) return error.CorruptedVectorBlock;
-        if (range_len == null and readU32(footer[32..36]) != Crc32.hash(data[index_start..][0..index_region.len])) return error.VectorBlockIndexChecksumMismatch;
+        if (range_len == null and readU32(footer[32..36]) != indexChecksum(data[index_start..][0..index_region.len], mapped)) return error.VectorBlockIndexChecksumMismatch;
         var reader: Reader = .{
             .data = payload,
             .compact = if (split) data else &.{},
@@ -1470,7 +1477,7 @@ pub const Reader = struct {
             .covered_source_sequence = covered_source_sequence,
             .encoding = encoding,
         };
-        reader.distinct_digest_vector_bytes = try reader.validateAndCount();
+        reader.distinct_digest_vector_bytes = try reader.validateAndCount(mapped);
         return reader;
     }
 
@@ -1790,10 +1797,46 @@ pub const Reader = struct {
     }
 
     pub fn validate(self: Reader) !void {
-        _ = try self.validateAndCount();
+        _ = try self.validateAndCount(false);
     }
 
-    fn validateAndCount(self: Reader) !?u64 {
+    fn indexChecksum(bytes: []const u8, comptime mapped: bool) u32 {
+        if (!mapped) return Crc32.hash(bytes);
+        var crc = Crc32.init();
+        var rest = bytes;
+        while (rest.len != 0) {
+            const window = rest[0..@min(rest.len, mapped_read.max_advice_bytes)];
+            var hint = mapped_read.advise(window);
+            defer hint.release();
+            crc.update(window);
+            rest = rest[window.len..];
+        }
+        return crc.final();
+    }
+
+    // Streaming writers interleave runs of keys with much larger vector
+    // arenas. Look ahead only across adjacent keys in the CRC-checked
+    // directory. Never trust a later offset or length for slicing. Each row
+    // still passes through entry() and entryKey() in the original order.
+    fn keyRunEnd(self: Reader, row: usize, first: Entry) usize {
+        const start = first.key_offset;
+        const limit = start + @min(self.index_offset - start, mapped_read.max_advice_bytes);
+        var end = @min(limit, start + first.key_len);
+        var i = row + 1;
+        while (i < self.count and end < limit) : (i += 1) {
+            const raw = self.indexBytes()[i * index_entry_size ..][0..index_entry_size];
+            if (readU64(raw[8..16]) != end) break;
+            const len = readU32(raw[16..20]);
+            if (len == 0 or len > limit - end) break;
+            end += len;
+        }
+        return end;
+    }
+
+    fn validateAndCount(self: Reader, comptime mapped: bool) !?u64 {
+        var hint: mapped_read.Hint = .{};
+        defer if (mapped) hint.release();
+        var hinted_end: usize = 0;
         var key_cursor = header_size + self.count * 4;
         var unique_bytes: ?u64 = 0;
         var previous: ?Writer.OrderingKey = null;
@@ -1802,6 +1845,11 @@ pub const Reader = struct {
             if (self.compact.len != 0) {
                 if (current.key_offset != key_cursor) return error.CorruptedVectorBlock;
                 key_cursor += current.key_len;
+            }
+            if (mapped and current.key_offset >= hinted_end) {
+                hint.release();
+                hinted_end = self.keyRunEnd(i, current);
+                hint = mapped_read.advise(self.data[current.key_offset..hinted_end]);
             }
             const current_key = try self.entryKey(current);
             if (keyHash(current_key) != current.hash) return error.CorruptedVectorBlock;
@@ -1957,6 +2005,41 @@ fn readU32(bytes: []const u8) u32 {
 }
 fn readU64(bytes: []const u8) u64 {
     return std.mem.readInt(u64, bytes[0..8], .big);
+}
+
+test "vector block planned admission checks the full directory and bounded key runs" {
+    const count = mapped_read.max_advice_bytes / index_entry_size + 2;
+    var writer = try Writer.init(std.testing.allocator, 1, 0, 1, count);
+    defer writer.deinit();
+    const key = "01234567890123456789012345678901";
+    for (0..count) |i| try writer.appendVector(key, i + 1, i + 1, &.{1});
+    const encoded = try writer.build();
+    defer std.testing.allocator.free(encoded);
+    const data = try std.heap.page_allocator.alloc(u8, encoded.len);
+    defer std.heap.page_allocator.free(data);
+    @memcpy(data, encoded);
+    const mapped = @as([]align(std.heap.page_size_min) u8, @alignCast(data));
+    const reader = try Reader.initMapped(mapped);
+    const native = try Reader.init(encoded);
+    try std.testing.expectEqual(native.admissionChecksum(), reader.admissionChecksum());
+    try std.testing.expectEqualDeep(try native.locationAt(count - 1), try reader.locationAt(count - 1));
+    const first = try reader.entry(0);
+    const last = try reader.entry(count - 1);
+    try std.testing.expectEqual(last.key_offset + last.key_len, reader.keyRunEnd(0, first));
+    // A corrupt or discontinuous later offset must never expand a hint.
+    const next = data[reader.index_offset + index_entry_size + 8 ..][0..8];
+    writeU64(next, std.math.maxInt(u64));
+    try std.testing.expectEqual(first.key_offset + first.key_len, reader.keyRunEnd(0, first));
+    @memcpy(data, encoded);
+    data[data.len - footer_size - 1] ^= 1;
+    try std.testing.expectError(error.VectorBlockIndexChecksumMismatch, Reader.initMapped(mapped));
+    @memcpy(data, encoded);
+    data[last.key_offset] ^= 1;
+    try std.testing.expectError(error.VectorBlockKeyChecksumMismatch, Reader.initMapped(mapped));
+    @memcpy(data, encoded);
+    data[last.vector_offset] ^= 1;
+    const damaged = try Reader.initMapped(mapped);
+    try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, damaged.get(key, count, count));
 }
 
 test "vector block preserves generation revisions and tombstones" {
