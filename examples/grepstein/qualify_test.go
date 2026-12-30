@@ -1008,3 +1008,30 @@ func TestReviewCountsIndependentlyTrackV1Evidence(t *testing.T) {
 		t.Fatalf("unexpected counts %+v", c)
 	}
 }
+
+func TestReviewQueueLinkRequiresBoundPage(t *testing.T) {
+	version := strings.Repeat("f", 64) + ":1"
+	r := corpusRecord{ID: "sample:A & B.pdf", Document: map[string]any{"version": version, "url": "private"}}
+	issue := literalIssue{ID: r.ID, Page: 27, Generation: 1<<63 + 1}
+	want := "/#review?generation=9223372036854775809&id=sample%3AA+%26+B.pdf&page=27&pipeline=v3_preserved&version=" + strings.Repeat("f", 64) + "%3A1"
+	if got := issue.reviewPath(correctedUnits, r); got != want {
+		t.Fatalf("got %q", got)
+	}
+	if issue.reviewPath(corpusUnits, r) != "" || issue.reviewPath("v3_preserved", r) != "" {
+		t.Fatal("linked unsupported pipeline")
+	}
+	for _, bad := range []literalIssue{{ID: r.ID, Page: 1}, {ID: r.ID, Generation: 1}, {ID: "other", Page: 1, Generation: 1}} {
+		if bad.reviewPath(correctedUnits, r) != "" {
+			t.Fatal("linked unbound issue")
+		}
+	}
+	r.ID, issue.ID = "bad\nid", "bad\nid"
+	if issue.reviewPath(correctedUnits, r) != "" {
+		t.Fatal("linked invalid document ID")
+	}
+	r.ID, issue.ID = "sample", "sample"
+	r.Document["version"] = "stale"
+	if issue.reviewPath(correctedUnits, r) != "" {
+		t.Fatal("linked invalid version")
+	}
+}

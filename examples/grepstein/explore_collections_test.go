@@ -70,7 +70,12 @@ func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
 		v := full
 		v.Grounding = strings.Replace(full.Grounding, `"version":1`, `"version":1,"draftable":true`, 1)
 		v.Grounding = strings.Replace(v.Grounding, `"text":"OPEN"`, fmt.Sprintf(`"text":%q`, tc.text), 1)
-		if got := v.reviewSuggestions("doj-01:EFTA00000027.pdf:p0000001", 1); got == nil || !got.WholePage || got.Draftable != tc.want {
+		got := v.reviewCandidates()
+		if got == nil || got.Draftable {
+			t.Fatal("missing suggestion or trusted embedded properties")
+		}
+		got.compareOriginal("doj-01:EFTA00000027.pdf:p0000001", 1, &literalBaseline{pages: []string{tc.text}})
+		if got == nil || !got.WholePage || got.Draftable != tc.want {
 			t.Fatalf("incorrect full-page draft for %q: %+v", tc.text, got)
 		}
 	}

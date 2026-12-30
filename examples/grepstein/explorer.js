@@ -441,8 +441,15 @@ function reviewControls(side, original, page, version, pipeline) {
           // Crops remain visible as evidence above. This is a local edit.
           const frame = failure ? failure.review_evidence : data.comparison.review_evidence;
           const item = frame?.candidates?.length === 1 ? frame.candidates[0] : null;
-          const draftText = frame?.draft || item?.text;
-          if (frame?.draftable === true && frame.whole_page === true && !item?.detail && item?.box?.length === 4 && item.box[0] === 0 && item.box[1] === 0 &&
+          const corroborated = frame?.v1_match === "exact" && item?.text === data.comparison.v1;
+          const projected = frame?.v1_match === "grid_and_heading" && !!frame.draft;
+          const draftText = projected ? frame.draft : item?.text;
+          if (frame?.whole_page && !corroborated && !projected) {
+            const hint = document.createElement("p");
+            hint.textContent = "Comparison only. The alternate reading lacks a verified match to v1. Check the original before editing.";
+            verification.append(hint);
+          }
+          if ((corroborated || projected) && frame?.draftable === true && frame.whole_page === true && !item?.detail && item?.box?.length === 4 && item.box[0] === 0 && item.box[1] === 0 &&
               frame.width > 0 && frame.height > 0 && item.box[2] === frame.width && item.box[3] === frame.height &&
               draftText !== data.text) {
             button(verification, "Use full-page suggestion as draft", () => {

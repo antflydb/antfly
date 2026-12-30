@@ -521,6 +521,15 @@ Updating the execution setting preserves completed artifacts. Use a targeted
 reprocess to try it on previously failed work. Qualification on individual
 pages does not establish the recovery rate for the corpus.
 
+On a truncated sparse page, an explicitly configured higher-resolution
+recovery render can supply two overlapping observations. If one contains
+useful text and the other returns nothing or just the footer, a third slot
+can isolate a single printed label. This costs at most one additional read
+within the existing call and time limits. These observations stay separate
+and never complete a page automatically. A grounded reader can stop before
+the token limit if a caption or redaction enters a sustained loop. Such
+a response still counts as truncated.
+
 The LightOnOCR models return
 Markdown, including table structure, through the same native reader API.
 `ocr.render.sampling` defaults to `auto`: smooth continuous-tone PDF images
@@ -1513,6 +1522,13 @@ grepstein qualify --url "$ANTFLY_URL" --table "$TABLE" --state "$STATE" \
   --pipeline v3_preserved --compare-to v1 --review-queue ./v3-review.jsonl
 ```
 
+For page-level findings, open the queue's `review_path` on the private
+Admin origin. It identifies the PDF window, original page, source version
+and candidate generation. The dashboard checks the source before showing
+the page and checks the generation when you load the full transcript.
+Regenerate the queue if either has changed. The link grants no access and
+carries no review decision. Keep the file and review links private.
+
 Both coverage policies check every independent v3 record before refusing
 a migration. Invalid source or page bindings invalidate that record.
 A changed publication seal or review journal invalidates the entire scan.
@@ -1915,11 +1931,12 @@ in the bottom margin. Missing evidence, empty detections and malformed boxes
 provide no hint. Opening the comparison runs no inference and grants no
 verification. The reviewer decision remains bound to the published page.
 For a failed page or a completed page flagged for review, **Use full-page
-suggestion as draft** loads an attributable whole-page alternative into
-the editor. It never submits the draft. Crops, figure markup and readings
-missing the required page stamp remain evidence for comparison only. When a
-suggestion differs from either earlier transcript, confirm before loading it.
-Remove generated commentary and check every visible word before publishing.
+suggestion as draft** requires an exact v1 match and a valid page stamp.
+A contact sheet can also supply a draft when its cells, heading and stamp
+match the original grid. The editor leaves synthetic image cells empty.
+Check every visible word, mark and any extra PDF text against the original.
+Crops and other readings remain visible for comparison only. Loading a draft
+never publishes or verifies the page.
 
 Use **Review full v2 transcript** or **Review full v3 transcript** on a
 flagged page. Compare every line, identifier and table cell with the

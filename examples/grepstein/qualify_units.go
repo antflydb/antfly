@@ -482,7 +482,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 								proof.Detection = p.reviewDetection()
 							}
 							geometry := reviewGeometry{alternateEvidence: p.alternateEvidence, Method: p.Method, Quality: p.Receipt}
-							proof.Suggestions, proof.Retained = geometry.reviewSuggestions(id, units+1), geometry.retainedReading()
+							proof.Suggestions, proof.Retained = geometry.reviewCandidates(), geometry.retainedReading()
 							if proof.Retained != nil && geometry.alternateDisagrees(text) {
 								proof.Retained.Disputed = true
 							}
@@ -516,7 +516,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							report.preview.comparison, report.preview.change = binding, change
 							report.preview.SolidPanel = solidPanelHint(p.Trigger, text)
 							report.preview.Text = text
-							report.preview.Suggestions = p.reviewSuggestions(id, units+1)
+							report.preview.Suggestions = p.reviewCandidates()
 							report.preview.Suggestions.compareOriginal(id, units+1, comparisons[0].primary)
 							if report.includes(units+1) || !report.canVerifySibling {
 								units++

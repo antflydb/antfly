@@ -213,6 +213,20 @@ type literalIssue struct {
 	Reason           string `json:"reason"`
 }
 
+// A fragment keeps the locator out of initial HTTP requests and server
+// logs. It selects a page for inspection, never an operation or decision.
+// Leave generations as decimal strings, including values above 2^53.
+func (issue literalIssue) reviewPath(units string, record corpusRecord) string {
+	pipeline, ok := strings.CutPrefix(units, "document_units_")
+	version, _ := record.Document["version"].(string)
+	if !ok || !reviewPipeline(pipeline) || !reviewVersion.MatchString(version) || len(version) > 85 ||
+		issue.Page < 1 || issue.Generation == 0 || issue.ID != record.ID || strings.TrimSpace(issue.ID) == "" || len(issue.ID) > 1024 ||
+		issue.ID == "." || issue.ID == ".." || strings.ContainsAny(issue.ID, "/\\") || strings.IndexFunc(issue.ID, func(r rune) bool { return r < 32 }) >= 0 || strings.ContainsRune(issue.ID, '\uFFFD') {
+		return ""
+	}
+	return "/#review?" + url.Values{"pipeline": {pipeline}, "id": {issue.ID}, "page": {fmt.Sprint(issue.Page)}, "version": {version}, "generation": {fmt.Sprint(issue.Generation)}}.Encode()
+}
+
 // Count original pages within a sealed source window, never reason
 // strings. A failed page can also disagree with both frozen transcripts.
 // No corpus-wide map or transcript retention is needed.
@@ -540,7 +554,11 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 				q.queueCounts.addWindow(window)
 				for _, issue := range window {
 					if queue != nil {
-						if e := queue.Encode(issue); e != nil {
+						entry := struct {
+							literalIssue
+							Path string `json:"review_path,omitempty"`
+						}{issue, issue.reviewPath(pipeline.units, record)}
+						if e := queue.Encode(entry); e != nil {
 							counts.Unlock()
 							return e
 						}

@@ -131,17 +131,6 @@ func containsBarcode(text, code string) bool {
 	return false
 }
 
-// Only the authenticated page comparison knows the original page identity.
-// Keep crops, generated descriptions and unbound alternatives visible for
-// inspection, but do not offer them as literal transcript drafts.
-func (g alternateEvidence) reviewSuggestions(id string, page int) *reviewCandidates {
-	suggestions := g.reviewCandidates()
-	if suggestions != nil && suggestions.WholePage {
-		suggestions.Draftable = draftEvidence(id, page, suggestions.Items[0].Text)
-	}
-	return suggestions
-}
-
 // Do not let an embedded model assertion authorize a draft. The normal
 // document check intentionally allows references to other pages in prose.
 // A one-click draft has a stricter identity and markup requirement.
@@ -161,13 +150,19 @@ func draftEvidence(id string, page int, text string) bool {
 // Only the private comparison has the original grid. Detail reads may
 // match its cells but can never supply a complete transcript draft.
 func (c *reviewCandidates) compareOriginal(id string, page int, ref *literalBaseline) {
-	if c == nil || ref == nil || page < 1 || page > len(ref.pages) || len(c.Items) != 1 {
+	if c == nil {
+		return
+	}
+	// Draft eligibility belongs to this comparison. A correct stamp alone
+	// does not corroborate a number or exclude generated commentary.
+	c.Match, c.Draft, c.Draftable = "", "", false
+	if ref == nil || page < 1 || page > len(ref.pages) || len(c.Items) != 1 {
 		return
 	}
 	text := c.Items[0].Text
 	old := ref.pages[page-1]
-	if c.WholePage && c.Draftable && text == old {
-		c.Match = "exact"
+	if c.WholePage && text == old && draftEvidence(id, page, text) {
+		c.Match, c.Draftable = "exact", true
 		return
 	}
 	if !ref.sheets[page] || len(old) > maxSheetBytes {
@@ -215,7 +210,10 @@ func (c *reviewCandidates) compareOriginal(id string, page int, ref *literalBase
 func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 	receipt := g.Recovery
 	plain := receipt.Route == "quality_retry" && receipt.Calls <= 2
-	bands := receipt.Route == "regions" && receipt.Calls == 2
+	// The first band can be the only admitted read if preparation of
+	// the second band failed. Require a bound detail and a review receipt
+	// even in that case. Never turn a band into a full-page suggestion.
+	bands := receipt.Route == "regions" && receipt.Calls <= 3
 	if (!plain && receipt.Route != "detected" && !bands) || receipt.Outcome != "review" || receipt.Calls < 1 || receipt.Calls > 8 || len(g.Grounding) == 0 || len(g.Grounding) > 2<<20 {
 		return nil
 	}
