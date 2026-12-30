@@ -3648,7 +3648,18 @@ pub const RaftTableApplyStateMachine = struct {
                 const binding: ?*CheckpointBinding = if (driver == .mounted) @ptrCast(@alignCast(ptr)) else null;
                 if (binding) |b| if (b.group != group_id) return error.InvalidTimelineOwner;
                 const self: *RaftTableApplyStateMachine = if (binding) |b| b.owner else @ptrCast(@alignCast(ptr));
-                try self.applyReadyInternal(group_id, snapshot, committed_entries, read_states, own_projection, if (driver == .raft) .raft else .{ .quepaxa = binding });
+                self.applyReadyInternal(group_id, snapshot, committed_entries, read_states, own_projection, if (driver == .raft) .raft else .{ .quepaxa = binding }) catch |err| {
+                    if (!isRetryableDataApply(err) and err != error.Canceled)
+                        std.log.warn("replicated apply failed driver={s} group={} first={} last={} snapshot={} err={s}", .{
+                            @tagName(driver),
+                            group_id,
+                            if (committed_entries.len == 0) 0 else committed_entries[0].index,
+                            if (committed_entries.len == 0) 0 else committed_entries[committed_entries.len - 1].index,
+                            snapshot != null,
+                            @errorName(err),
+                        });
+                    return err;
+                };
             }
         }.run;
     }
@@ -64040,6 +64051,9 @@ pub fn runFromIterator(
     defer data_server.stopPhysicalMaintenance();
 
     try supervisor.publishReady();
+    errdefer if (supervisor.failure()) |fatal| {
+        std.log.err("data runtime stopped component={s} task={s} err={s}", .{ fatal.component, fatal.task, @errorName(fatal.err) });
+    };
     while (!supervisor.shouldStop(termination_signals.cancellationRequested())) {
         if (data_server.publicListenerFailure()) |err| return supervisor.fail("data", "public-http", err);
         if (health_server) |hs| if (hs.runtimeFailure()) |err| return supervisor.fail("health", "http", err);
