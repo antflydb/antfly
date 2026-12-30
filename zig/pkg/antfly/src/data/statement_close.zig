@@ -839,8 +839,8 @@ pub const CloseSchedule = struct {
         }
     };
 
-    /// FIFO keeps every range's first attempt ahead of any retries.
-    /// Time spent visiting siblings counts toward the cooldown.
+    /// Drain after the first sweep. Order retries by readiness with FIFO
+    /// ties so an eligible sibling never waits behind a cooling owner.
     pub const Retries = struct {
         pub const capacity = 2 * slice_attempts;
         jobs: [capacity]Visit = undefined,
@@ -885,7 +885,15 @@ pub const CloseSchedule = struct {
 
         fn append(queue: *Retries, next: Visit) void {
             std.debug.assert(queue.count < capacity);
-            queue.jobs[(queue.head + queue.count) % capacity] = next;
+            // Usually appended in time order. A deferred vote can be ready
+            // before a busy retry, even across the end of the ring.
+            var at = queue.head + queue.count;
+            while (at > queue.head) : (at -= 1) {
+                const prev = queue.jobs[(at - 1) % capacity];
+                if (prev.ready_ns <= next.ready_ns) break;
+                queue.jobs[at % capacity] = prev;
+            }
+            queue.jobs[at % capacity] = next;
             queue.count += 1;
         }
 
@@ -1345,6 +1353,32 @@ fn checkCloseRounds() !void {
     const first = Schedule.Visit{ .table = "orders", .table_id = 9, .group = 1, .catalog_until = 40 * ms, .started_ns = 0 };
     var schedule: Schedule = .{};
     var retries: Schedule.Retries = .{};
+
+    // A vote yielded to its siblings. It can run immediately even when
+    // the first sibling hit a busy owner. Neither job gets a new budget.
+    {
+        var queue: Schedule.Retries = .{ .head = Schedule.Retries.capacity - 1 };
+        try std.testing.expect(try queue.busy(&schedule, first, goal, error.StorageBusy, 0, end));
+        for (2..4) |group| {
+            var vote = first;
+            vote.group = group;
+            vote.started_ns = 100 * std.time.ns_per_us;
+            queue.behindSiblings(vote, goal);
+        }
+        for (2..4) |group| {
+            const vote = queue.pop();
+            try std.testing.expectEqual(group, vote.group);
+            try std.testing.expect(vote.ready_ns <= vote.started_ns);
+            try std.testing.expectEqual(0, vote.attempt);
+            try std.testing.expectEqual(first.catalog_until, vote.catalog_until);
+            try std.testing.expect(!vote.orderedTarget(goal, null).allow_reorder);
+        }
+        const busy = queue.pop();
+        try std.testing.expectEqual(first.group, busy.group);
+        try std.testing.expectEqual(first.deadline(), busy.deadline());
+        try std.testing.expectEqual(Schedule.busy_retry_ns, busy.ready_ns);
+        try std.testing.expectEqual(1, busy.attempt);
+    }
 
     // One busy owner becomes available four milliseconds after dispatch.
     // Other siblings finish first, without inheriting either cooldown.
