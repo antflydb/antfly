@@ -775,7 +775,7 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 	source := "gs://originals/objects/sha256/" + digest + ".pdf?generation=123"
 	record := corpusRecord{ID: "pdf", Document: map[string]any{"mime_type": "application/pdf", "url": source, "version": digest + ":123", "metadata": map[string]any{"page_start": 26.0, "page_end": 27.0, "original_pages": 48.0}}}
 	profile, _ := processingProfile("pdf")
-	for _, problem := range []string{"", "solid_panel", "hybrid", "rejected", "moving_rejection", "two_bad_pages", "retryable", "changed", "bad_page", "unexpected_failure", "inherited", "inherited_changed", "inherited_partial", "inherited_late_loss"} {
+	for _, problem := range []string{"", "solid_panel", "hybrid", "rejected", "rejected_complete", "inherited_rejected", "moving_rejection", "two_bad_pages", "retryable", "changed", "bad_page", "unexpected_failure", "inherited", "inherited_changed", "inherited_partial", "inherited_late_loss"} {
 		t.Run(problem, func(t *testing.T) {
 			loads := 0
 			inherited := strings.HasPrefix(problem, "inherited")
@@ -790,7 +790,7 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 				case strings.Contains(r.URL.Path, "/artifacts/"):
 					_, name, _ := strings.Cut(r.URL.Path, "/artifacts/")
 					m := map[string]any{"source_url": source, "source_fingerprint": "f", "generation": 3, "unit_count": 2, "route_type": "pdf", "_parent_doc_key": "pdf", "_artifact_name": name, "pdf_sha256": digest, "ocr_attempted_count": 2, "ocr_failed_count": 0, "incomplete_unit_count": 0, "retryable_incomplete_unit_count": 0}
-					if name == correctedUnits || inherited && name == corpusUnits {
+					if (name == correctedUnits && problem != "rejected_complete") || inherited && name == corpusUnits {
 						loads++
 						m["ocr_failed_count"], m["incomplete_unit_count"], m["ocr_failed_page_numbers"] = 1, 1, []int{failed}
 						if problem == "retryable" {
@@ -805,7 +805,7 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 					}
 					raw, _ := json.Marshal(m)
 					m["document_id"], m["artifact_name"], m["manifest_json"], m["merge_status"] = "pdf", name, string(raw), "converged"
-					if name == correctedUnits && (problem == "rejected" || problem == "moving_rejection") {
+					if name == correctedUnits && (problem == "rejected" || problem == "moving_rejection" || problem == "rejected_complete" || problem == "inherited_rejected") {
 						seq := 9
 						if problem == "moving_rejection" {
 							seq += loads
@@ -820,7 +820,7 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 					for page := 1; page <= 2; page++ {
 						text := "One two three four"
 						method, state, task, used := "ocr_text", "completed", "completed", true
-						if (candidate || inherited && strings.Contains(string(payload), corpusUnits)) && page == failed {
+						if (candidate && problem != "rejected_complete" || inherited && strings.Contains(string(payload), corpusUnits)) && page == failed {
 							if candidate && problem == "inherited_changed" {
 								text += " extra"
 							}
@@ -870,6 +870,32 @@ func TestReviewQueueSeparatesTerminalFailuresFromSiblingDisagreements(t *testing
 			defer srv.Close()
 			var issues []literalIssue
 			q, err := scanRecord(t.Context(), srv.Client(), srv.URL, record, profile, correctedUnits, nil, false, corpusUnits, &issues)
+			if problem == "rejected" || problem == "moving_rejection" || problem == "rejected_complete" || problem == "inherited_rejected" {
+				doc := reviewSource{URL: source, Version: digest + ":123", Mime: "application/pdf"}
+				doc.Metadata.First, doc.Metadata.Last, doc.Metadata.Total = 26, 27, 48
+				for _, readOnly := range []bool{true, false} {
+					var view reviewComparison
+					binding, text, e := inspectTranscript(t.Context(), srv.Client(), srv.URL, record.ID, correctedUnits, doc, 27, reviewEvent{}, &view, readOnly)
+					if binding != nil || text != "" || len(view.InheritedFailures) > 0 {
+						t.Fatalf("issued binding for rejected sibling %+v", view)
+					}
+					if !readOnly || problem == "moving_rejection" {
+						if e == nil || view.Repair != nil || readOnly && !strings.Contains(e.Error(), "refresh changed") {
+							t.Fatalf("unsafe preview or edit %+v %v", view, e)
+						}
+					} else if e != nil || view.Repair == nil || view.Repair.Binding != nil || !view.Repair.RejectedRefresh ||
+						view.Repair.Generation != "3" || view.Repair.Text != "One two" || view.Primary != "One two three four" || view.Secondary != "One two three four" ||
+						(len(view.Repair.FailedPages) == 0) != (problem == "rejected_complete") {
+						t.Fatalf("missing read-only comparison %+v %v", view, e)
+					}
+				}
+				if problem == "rejected_complete" || problem == "inherited_rejected" {
+					if err != nil || q.Complete || len(issues) == 0 || issues[0].Reason != "refresh_failed" {
+						t.Fatalf("missing refresh failure %+v %v", issues, err)
+					}
+					return
+				}
+			}
 			if problem == "moving_rejection" {
 				if err == nil || !strings.Contains(err.Error(), "refresh changed") {
 					t.Fatalf("accepted changed refresh %v", err)
@@ -1095,6 +1121,18 @@ func TestReviewCountsIndependentlyTrackV1Evidence(t *testing.T) {
 	})
 	if c.Pages != 4 || c.Failed != 2 || c.NewFailures != 1 || c.Evidence != 2 || c.Affected != 2 || c.Blocked != 2 {
 		t.Fatalf("unexpected counts %+v", c)
+	}
+}
+
+func TestReviewQueueRequiresIntactWindow(t *testing.T) {
+	siblings := []literalIssue{{Reason: "refresh_failed"}, {Page: 1, Reason: "failed_ocr"}, {Page: 2, Reason: "literal_regression"}}
+	if needsRegeneration(siblings) {
+		t.Fatal("ordinary failed page must remain repairable")
+	}
+	for _, reason := range []string{"invalid_literal_evidence", "invalid_photo_stamp", "invalid_literal_quality"} {
+		if !needsRegeneration(append(siblings, literalIssue{Page: 3, Reason: reason})) {
+			t.Fatalf("linked an invalid window with %s", reason)
+		}
 	}
 }
 

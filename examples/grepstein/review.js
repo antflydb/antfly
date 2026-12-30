@@ -171,8 +171,12 @@ function reviewControls(side, original, page, version, pipeline, expectedGenerat
       }
       if (failure && !failure.binding) {
         const repair = data.repair_required;
-        message.textContent = "Read only. Repair OCR on original pages " + repair.failed_pages.join(", ") +
-          " and reload before correcting or verifying this record.";
+        const failedPages = repair.failed_pages || [];
+        message.textContent = "Read only. " +
+          (repair.rejected_refresh ? "The refresh failed. This is the last published generation. " : "") +
+          (failedPages.length ? "Repair OCR on original pages " + failedPages.join(", ") +
+            " and reload before correcting or verifying this record." :
+            "Resolve the failed refresh and reload before reviewing this record.");
         const reading = (label, value) => {
           const title = document.createElement("strong"), content = document.createElement("pre");
           title.textContent = label;
@@ -204,7 +208,8 @@ function reviewControls(side, original, page, version, pipeline, expectedGenerat
       verification.append(info, text);
       if (failure) {
         const notice = document.createElement("p");
-        notice.textContent = (failure.solid_panel ? "The renderer found a solid panel above a footer. " : "") +
+        notice.textContent = (failure.rejected_refresh ? "The refresh failed. You are reviewing the last published generation. " : "") +
+          (failure.solid_panel ? "The renderer found a solid panel above a footer. " : "") +
           "OCR failed. Check the whole original, including margins, against both readings. Keep all visible text. Never infer what was hidden.";
         verification.append(notice);
         for (const item of failure.review_evidence?.candidates || []) {

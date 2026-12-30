@@ -226,10 +226,10 @@ test("review controls bind a decision to its source and never send a reviewer id
       text:"Readable", comparison:{inherited_failed_pages:[7], v1:"Prior",v2:"Prior"},
       verification:{generation:"7",change:"both_literal_regression"},decision:{event:""}});
     if (url.includes("&pipeline=v3_preserved") && failed === "target") return reply({version:"fixture:1",row_version:"49",
-      repair_required:{generation:"7",failed_pages:[6],text:"Footer",review_evidence:{draftable:true,v1_match:"exact",whole_page:true,width:120,height:30,candidates:[{box:[0,0,120,30],text:"Recovered row\nFooter"}]},binding:{generation:"7",original_page:6,reason:"failed_ocr"}},
+      repair_required:{generation:"7",rejected_refresh:true,failed_pages:[6],text:"Footer",review_evidence:{draftable:true,v1_match:"exact",whole_page:true,width:120,height:30,candidates:[{box:[0,0,120,30],text:"Recovered row\nFooter"}]},binding:{generation:"7",original_page:6,reason:"failed_ocr"}},
       comparison:{v1:"Recovered row\nFooter",v2:"Earlier"},decision:{event:""}});
     if (url.includes("&pipeline=v3_preserved") && failed) return reply({version:"fixture:1",
-      repair_required:{generation:"7",failed_pages:[7, 10],text:"Sibling reading",review_evidence:{width:120,height:48,candidates:[{text:"<script>unverified",box:[0,0,120,30],detail:{width:300,height:120,dpi:240,rotation_ccw:90}}]}},
+      repair_required:{generation:"7",rejected_refresh:failed === "rejected",failed_pages:failed === "rejected" ? null : [7, 10],text:"Sibling reading",review_evidence:{width:120,height:48,candidates:[{text:"<script>unverified",box:[0,0,120,30],detail:{width:300,height:120,dpi:240,rotation_ccw:90}}]}},
       comparison:{v1:"Original",v2:"Earlier reading"}});
     if (url.includes("&pipeline=v3_preserved") && displaced) return reply({version:"fixture:1", row_version:"48", text:"New text", correction_displaced:true,
       comparison:{v1:"First",v2:"Second"}, verification:{generation:"6"},decision:{action:"correct",event:"previous",transcript:"Prior <script> edit"}});
@@ -324,6 +324,12 @@ test("review controls bind a decision to its source and never send a reviewer id
   assert.ok(reviewButton("Read only. Repair OCR on original pages 7, 10 and reload before correcting or verifying this record."));
   assert.equal(reviewButton("Publish corrected transcript"), undefined);
   assert.equal(reviewButton("I verified the entire transcript"), undefined);
+  failed = "rejected";
+  await reviewButton("Review full v3_preserved transcript").onclick();
+  assert.ok(reviewButton("Read only. The refresh failed. This is the last published generation. Resolve the failed refresh and reload before reviewing this record."));
+  assert.ok(reviewButton("Sibling reading"));
+  assert.equal(reviewButton("Publish corrected transcript"), undefined);
+  assert.equal(reviewButton("I verified the entire transcript"), undefined);
   failed = "description";
   await reviewButton("Review full v3_preserved transcript").onclick();
   assert.equal(reviewButton("Use full-page suggestion as draft"), undefined);
@@ -343,6 +349,7 @@ test("review controls bind a decision to its source and never send a reviewer id
   assert.equal(reviewButton("Keep visible text · complete"), undefined);
   failed = "target";
   await reviewButton("Review full v3_preserved transcript").onclick();
+  assert.ok(descendants(f.viewer).some(el => el.textContent?.includes("You are reviewing the last published generation.")));
   assert.equal(reviewButton("I verified the entire transcript"), undefined);
   const retain = reviewButton("Keep visible text · obscured");
   const complete = reviewButton("Keep visible text · complete");

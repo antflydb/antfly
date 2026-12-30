@@ -214,6 +214,19 @@ type literalIssue struct {
 	Reason           string `json:"reason"`
 }
 
+// Admin verifies the entire window before offering a decision. A page with
+// invalid structural evidence prevents that walk even for a valid sibling.
+// Keep all findings, but don't offer unusable review links for this window.
+func needsRegeneration(issues []literalIssue) bool {
+	for _, i := range issues {
+		switch i.Reason {
+		case "invalid_literal_evidence", "invalid_photo_stamp", "invalid_literal_quality":
+			return true
+		}
+	}
+	return false
+}
+
 // A fragment keeps the locator out of initial HTTP requests and server
 // logs. It selects a page for inspection, never an operation or decision.
 // Leave generations as decimal strings, including values above 2^53.
@@ -557,12 +570,16 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 					err = nil
 				}
 				q.queueCounts.addWindow(window)
+				canOpen := queue != nil && !needsRegeneration(window)
 				for _, issue := range window {
 					if queue != nil {
 						entry := struct {
 							literalIssue
 							Path string `json:"review_path,omitempty"`
-						}{issue, issue.reviewPath(pipeline.units, record)}
+						}{literalIssue: issue}
+						if canOpen {
+							entry.Path = issue.reviewPath(pipeline.units, record)
+						}
 						if e := queue.Encode(entry); e != nil {
 							counts.Unlock()
 							return e
@@ -951,15 +968,10 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 			return q, err
 		}
 		// Mark only after every failed page and both references were checked.
-		if diagnostic && !rejected && comparisons.report.canVerifySibling {
+		if diagnostic && !rejected && comparisons.report.canVerifySibling && !needsRegeneration((*issues)[firstIssue:]) {
 			for i := firstIssue; i < len(*issues); i++ {
 				issue := &(*issues)[i]
-				switch issue.Reason {
-				case "invalid_literal_evidence", "invalid_photo_stamp", "invalid_literal_quality":
-					// A decision cannot repair an invalid page.
-				default:
-					issue.VerificationOnly = !comparisons.report.includes(issue.Page - int(first) + 1)
-				}
+				issue.VerificationOnly = !comparisons.report.includes(issue.Page - int(first) + 1)
 			}
 		}
 		q.Compared = *artifact.Units

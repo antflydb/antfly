@@ -1673,6 +1673,9 @@ and candidate generation. The dashboard checks the source before showing
 the page and checks the generation when you load the full transcript.
 Regenerate the queue if either has changed. The link grants no access and
 carries no review decision. Keep the file and review links private.
+A window with invalid literal evidence, an invalid photo stamp or invalid
+quality metadata keeps its findings but has no review links. Repair its
+structural evidence first. Admin checks the entire window on every review.
 
 Both coverage policies check every independent v3 record before refusing
 a migration. Invalid source or page bindings invalidate that record.
@@ -1685,8 +1688,12 @@ counts advisory pages separately and uses the same page policy as
 `migrate validate --coverage available`. The diagnostic skips index
 readiness and never authorizes a promotion. A rejected refresh adds a
 `refresh_failed` entry with the accepted sequence and terminal error.
-The previous generation remains available for inspection and guarded
-correction. Retry or repair the affected record before qualifying again.
+The last published generation remains available for inspection. Only a
+failed page can receive a correction while the refresh is unresolved.
+Other pages open read-only, even if v1 already had the same failures.
+Repair or retry the affected record, then regenerate the queue before
+verifying a sibling. A refresh that changes during review invalidates
+the preview.
 
 Use the exact candidate suffix. The queue file must be new and private.
 Each line identifies a record and, when bound, the original PDF page and
@@ -1752,7 +1759,8 @@ The draft can omit sequential image placeholders when the entire grid and
 heading match. Crops remain separate observations even when their labels
 agree. If a detected region times out, the private preview can still show
 bound observations from earlier slots. It marks the interruption. The
-failed retry cursor stays intact and no crop can supply a page draft. The original suggestion stays visible. These checks preserve review
+failed retry cursor stays intact and no crop can supply a page draft.
+The original suggestion stays visible. These checks preserve review
 fingerprints, warnings, corrections and the `complete` policy.
 
 To replay a private, independently checked snapshot without serving data,
@@ -1772,8 +1780,11 @@ rejected). Keep all files private. Use `v1` and `v2` in the previous
 directory and `v3_preserved` in the candidate directory. Each stem needs
 a `.json` page array in source order and a `-receipt.json` raw artifact
 response. Compare changes against the prior capture before updating the
-expected pages. The test supplies empty journal heads, runs entirely
-in process and has no promotion or inference path. Run live qualification
+expected pages. The test opens each distinct reviewable hold against the
+same snapshot and checks the generation and review binding or read-only
+preview. It skips invalid evidence that requires regeneration. It supplies
+empty journal heads, runs entirely in process and has no promotion or
+inference path. Run live qualification
 separately to check current generations, reviews and indexed search.
 
 A quality issue can also carry a `recovery_interruption` code, even when
