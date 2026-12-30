@@ -101,10 +101,7 @@ pub fn beginPromptLookupBatch(cb: *const ops.ComputeBackend, config: gpt_model.C
     if (!acceptsPhysicalImplementation(cb.vtable)) return null;
     const compute: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_GATED_BLOCK") or
-        platform.env.getenvBool("ANTFLY_INFERENCE_GEMMA4_DISABLE_RMSNORM_ADD_FUSION") or
-        platform.env.getenvBool("ANTFLY_GEMMA4_DISABLE_RMSNORM_ADD_FUSION") or
         (platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_DECODER_SLOT_OVERRIDE_LEVEL") orelse 4) != 4 or
-        (config.hasPle() and !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_PLE_GATE_FUSION", true)) or
         !hasLookupProjections(compute, config)) return null;
     return CudaCompute.CausalDecodeScope.begin(cb, rows, head);
 }
@@ -872,18 +869,15 @@ pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !voi
     if (self.cublaslt) |*blas| try blas.setPlanCacheCapacity(
         platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES") orelse 1024,
     );
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL") == null)
-        self.tuned_route_gates.q4_0_cublas_prefill = true;
+    self.tuned_route_gates.q4_0_cublas_prefill = true;
     // The qualified 80-token audio prompt benefits below the general
     // 128-row threshold. Singleton decode retains its GEMV contract.
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS") == null)
-        self.tuned_route_gates.q4_0_cublas_prefill_min_rows = 64;
+    self.tuned_route_gates.q4_0_cublas_prefill_min_rows = 64;
     if (self.kernels.gqa_prefill_profile == .automatic)
         self.kernels.gqa_prefill_profile = .flash_f16_sm89;
     // Split attention avoids serial per-key decode at long contexts. Its
     // F16 storage and exact E4B geometry are checked again at dispatch.
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_E4B_F16_WARP_SPLIT") == null)
-        self.kernels.f16_gqa_warp_split_enabled = self.kernels.gqa_attention_decode_f16_warp_stage1_f32 != null;
+    self.kernels.f16_gqa_warp_split_enabled = self.kernels.gqa_attention_decode_f16_warp_stage1_f32 != null;
     if (self.runtime_policy.split_attention == null) self.runtime_policy.split_attention = true;
     if (self.runtime_policy.split_attention_chunk == null) self.runtime_policy.split_attention_chunk = 64;
     // Exact-size reuse prevents small decoder temporaries from occupying
@@ -1656,7 +1650,7 @@ pub fn loadA4bResidentFromHostStore(
     // Prompt rows of the resident model take the vendor GEMM on a
     // dequantized BF16 copy of each Q4_0 projection (GB10, 3,617 tokens:
     // 5.1 against 2.9 s; a 291-token image prompt: 393 against 187 ms).
-    if (residentA4bHd72VisionDefaults(self) and platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL") == null)
+    if (residentA4bHd72VisionDefaults(self))
         self.tuned_route_gates.q4_0_cublas_prefill = true;
     // The vision tower's 42 MiB activations miss the temporary cache when a
     // small request has taken their buffer, and a fresh allocation that size
@@ -2773,10 +2767,6 @@ test "Gemma4 CUDA native F16 PLE preserves checkpoint bytes and exact F32 single
     try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var bf16 = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_BF16");
-    defer bf16.restore(a);
-    var half_env = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_F16");
-    defer half_env.restore(a);
     var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     try compute.configureGemma4Dense(true, true);
@@ -2805,14 +2795,8 @@ test "Gemma4 CUDA native F16 PLE preserves checkpoint bytes and exact F32 single
     compute.gemma4.e4b_sm89_qualified = false;
     try std.testing.expect(!cudaShouldKeepGemma4PleF16(&compute, name, &source));
     compute.gemma4.e4b_sm89_qualified = true;
-    _ = setenv("ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_F16", "0", 1);
-    try std.testing.expect(!cudaShouldKeepGemma4PleF16(&compute, name, &source));
-    _ = setenv("ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_F16", "1", 1);
     try std.testing.expect(cudaShouldKeepGemma4PleF16(&compute, name, &source));
     try std.testing.expect(!cudaShouldKeepGemma4PleF16(&compute, "unrelated.weight", &source));
-    _ = setenv("ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_BF16", "1", 1);
-    try std.testing.expect(!cudaShouldKeepGemma4PleF16(&compute, name, &source));
-    _ = unsetenv("ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_BF16");
     const loaded = weight_source_mod.LoadedWeight{ .tensor = source };
     try compute.insertWeightFromLoaded(try a.dupe(u8, name), &loaded);
     const weight = try cb.getWeight(name);
@@ -2859,10 +2843,6 @@ test "Gemma4 CUDA prepared shared prefill consumes owned embeddings on pruned an
     const a = std.testing.allocator;
     var slots = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_PREPARED_DECODER_SLOTS");
     defer slots.restore(a);
-    var shared = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_E4B_SHARED_KV_PREFILL");
-    defer shared.restore(a);
-    var prepared = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_E4B_PREPARED_SHARED_KV_PREFILL");
-    defer prepared.restore(a);
     _ = setenv("ANTFLY_INFERENCE_CUDA_PREPARED_DECODER_SLOTS", "0", 1);
     var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
@@ -2890,8 +2870,7 @@ test "Gemma4 CUDA prepared shared prefill consumes owned embeddings on pruned an
         .kv_cache = .{ .sequence_id = 1, .pool_id = 0, .logical_block_count = 1, .tail_tokens = 3 },
     };
     const values: [3 * 2560]f32 = @splat(0.125);
-    for ([_][:0]const u8{ "1", "0" }) |enabled| {
-        _ = setenv("ANTFLY_INFERENCE_CUDA_E4B_PREPARED_SHARED_KV_PREFILL", enabled, 1);
+    {
         const input = try cb.fromFloat32Shape(&values, &.{ 3, 2560 });
         // The public API consumes input even when a missing model weight
         // aborts before layer zero. Allocator leak checks own the CT header.

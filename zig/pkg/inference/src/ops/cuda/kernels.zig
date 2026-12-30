@@ -2110,24 +2110,6 @@ test "CUDA RMS Q8 tiled launch rejects overlapping outputs before GPU work" {
     try std.testing.expectError(error.InvalidCudaState, module.launchRmsQ8Mirror(&context, .norm, 2560, .{ .ptr = 0x70000, .len = input.len }, .{ .ptr = q8.ptr, .len = 1 }, input, weight, .{}, .{}, 1e-6));
 }
 
-test "CUDA E4B prefetch keeps A100 on generic kernels and requires GB10 opt in" {
-    var module = KernelModule{
-        .e4b_head_prefetch_l2 = @ptrFromInt(1),
-        .e4b_pair_prefetch_l2 = @ptrFromInt(2),
-        .e4b_down_prefetch_l2 = @ptrFromInt(3),
-    };
-    const routes = [_]KernelModule.E4bPrefetchRoute{ .head, .pair, .down };
-    for (routes, 0..) |route, index| {
-        // Even an inherited GB10 flag cannot select its kernels on SM80.
-        try std.testing.expect(module.e4bPrefetchFunctionForDevice(true, 8, 0, route) == null);
-        try std.testing.expect(module.e4bPrefetchFunctionForDevice(true, 12, 0, route) == null);
-        try std.testing.expect(module.e4bPrefetchFunctionForDevice(false, 12, 1, route) == null);
-        try std.testing.expectEqual(@as(driver_mod.CUfunction, @ptrFromInt(index + 1)), module.e4bPrefetchFunctionForDevice(true, 12, 1, route));
-    }
-    var missing = KernelModule{};
-    try std.testing.expect(missing.e4bPrefetchFunctionForDevice(true, 12, 1, .head) == null);
-}
-
 pub const KernelModule = struct {
     module: driver_mod.CUmodule = null,
     runtime_jit_modules: [quant_kernel_compiler.first_generated_artifacts.len]driver_mod.CUmodule =
@@ -2224,11 +2206,6 @@ pub const KernelModule = struct {
     linear_triple_bias_f32_tile4_r2: driver_mod.CUfunction = null,
     rms_norm_f32_register_2816: driver_mod.CUfunction = null,
     rms_norm_f32: driver_mod.CUfunction = null,
-    e4b_head_prefetch_l2: driver_mod.CUfunction = null,
-    e4b_pair_prefetch_l2: driver_mod.CUfunction = null,
-    e4b_down_prefetch_l2: driver_mod.CUfunction = null,
-    e4b_prefetch_reported: [3]bool = @splat(false),
-    e4b_prefetch_missing_reported: [3]bool = @splat(false),
     rms_q8_1_2560: driver_mod.CUfunction = null,
     rms_add_q8_1_2560: driver_mod.CUfunction = null,
     rms_add_scale_q8_1_2560: driver_mod.CUfunction = null,
@@ -2789,9 +2766,6 @@ pub const KernelModule = struct {
         if (std.mem.startsWith(u8, field, "sdpa_f32_hd72_")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "prefix_softmax_bf16_warp32") or std.mem.eql(u8, field, "prefix_softmax_bf16_block1024")) return "antfly_" ++ field;
         // Reuse the existing unmasked F32 row program's historical device ABI.
-        if (std.mem.eql(u8, field, "e4b_head_prefetch_l2")) return "antfly_gemma4_e4b_head_prefetch_l2";
-        if (std.mem.eql(u8, field, "e4b_pair_prefetch_l2")) return "antfly_gemma4_e4b_pair_prefetch_l2";
-        if (std.mem.eql(u8, field, "e4b_down_prefetch_l2")) return "antfly_gemma4_e4b_down_prefetch_l2";
         if (std.mem.eql(u8, field, "rms_q8_1_2560")) return "antfly_rms_q8_1_2560_tile256";
         if (std.mem.eql(u8, field, "rms_add_q8_1_2560")) return "antfly_rms_add_q8_1_2560_tile256";
         if (std.mem.eql(u8, field, "rms_add_scale_q8_1_2560")) return "antfly_rms_add_scale_q8_1_2560_tile256";
@@ -2930,7 +2904,6 @@ pub const KernelModule = struct {
             std.mem.eql(u8, field, "value_contiguous_f16_cols4_splitk_combine")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "attention_register_tiles_f16_d64")) return registerTileArtifactEligible(cuda_artifact.hasBf16WmmaCodeFor(major, minor), major, minor);
         if (comptime std.mem.eql(u8, field, "linear_q4_0_raw_bf16_m64n32")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
-        if (comptime std.mem.eql(u8, field, "e4b_down_prefetch_l2")) return major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "linear_q4_0_f32_tc_hmma_bf16")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "linear_q4_0_bf16_staged")) return major == 8 and minor == 9 and bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "linear_q4_0_bf16_staged_64x64")) return major == 12 and minor == 1 and bundledQ4_0TcHmmaBf16Supported(major, minor);
@@ -3646,7 +3619,7 @@ pub const KernelModule = struct {
         loaded.gqa_score_prework_mode = gqa_score_prework_mode;
         loaded.gqa_score_prework_consumer_mode = gqa_score_prework_consumer_mode;
         loaded.gliner25_attention = gliner25_attention;
-        loaded.f16_gqa_warp_split_enabled = ctx.info.compute_major == 8 and ctx.info.compute_minor == 9 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_E4B_F16_WARP_SPLIT", false);
+        loaded.f16_gqa_warp_split_enabled = false;
         // `cp.async` needs SM 8.0.
         loaded.f16_staged_group_decode_enabled = ctx.info.compute_major >= 8 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_F16_STAGED_GROUP_DECODE", true);
         loaded.grouped_flash_prefill_enabled = ctx.info.compute_major >= 8 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GROUPED_FLASH_PREFILL", true);
@@ -4194,9 +4167,6 @@ pub const KernelModule = struct {
                     }
                 }
                 if (rows > 1) {
-                    if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_ROWS8_C4", false)) {
-                        if (@field(self, row_schedules.linear8.kernel_field)) |function| return .{ .family = family, .leaf = .rows8, .function = function, .variant = .rows8_c4 };
-                    }
                     if (@field(self, row_schedules.linear4.kernel_field)) |function| return .{ .family = family, .leaf = .rows4, .function = function, .variant = .rows4 };
                     if (@field(self, row_schedules.linear2.kernel_field)) |function| return .{ .family = family, .leaf = .rows2, .function = function, .variant = .rows2 };
                 }
@@ -5678,8 +5648,7 @@ pub const KernelModule = struct {
 
         // The staged head matches tile8's partials bit for bit and reads the
         // tile with 16-byte loads; it covers rows of up to ten Q6_K blocks.
-        const staged: ?struct { function: driver_mod.CUfunction, threads: usize } = if (!use_a4b_stage1 and weight_raw.ptr % 16 == 0 and
-            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q6_K_LM_HEAD_STAGED", true))
+        const staged: ?struct { function: driver_mod.CUfunction, threads: usize } = if (!use_a4b_stage1 and weight_raw.ptr % 16 == 0)
             if (row_blocks <= 6 and self.linear_q6_k_q8_1_argmax_rows_stage1_staged_rb6 != null)
                 .{ .function = self.linear_q6_k_q8_1_argmax_rows_stage1_staged_rb6, .threads = 768 }
             else if (row_blocks <= 10 and self.linear_q6_k_q8_1_argmax_rows_stage1_staged_rb10 != null)
@@ -5688,8 +5657,7 @@ pub const KernelModule = struct {
                 null
         else
             null;
-        const prefetch = if (staged == null and use_e4b_stage1) self.e4bPrefetchFunction(ctx, .head) else null;
-        const stage1 = if (staged) |s| s.function else if (prefetch) |function| function else if (use_a4b_stage1)
+        const stage1 = if (staged) |s| s.function else if (use_a4b_stage1)
             self.linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b orelse return error.CudaKernelUnavailable
         else if (use_e4b_stage1)
             self.linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b orelse return error.CudaKernelUnavailable
@@ -5702,7 +5670,6 @@ pub const KernelModule = struct {
         const stage1_threads: usize = if (staged) |s| s.threads else if (stage_head_tile and cuda_artifact.is_fatbin) 768 else if (use_a4b_stage1) 192 else if (use_e4b_stage1) 160 else q6KQ8_1Tile8Stage1Threads(row_blocks);
         const shared_bytes = if (stage_head_tile) q6_k_col_tile8 * row_blocks * q6_k_block_bytes else 0;
         try launchBlocksShared(stage1, ctx, partial_count, stage1_threads, shared_bytes, &stage1_params);
-        if (prefetch != null) self.noteE4bPrefetchLaunch(.head);
 
         var dst_ptr = dst.ptr;
         var col_tiles_u32 = try toU32(col_tiles);
@@ -6079,51 +6046,6 @@ pub const KernelModule = struct {
         var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr, &bias_ptr, &rows_u32, &in_dim_u32, &out_dim_u32 });
         const bindings = [_]F32RowBinding{ .{ .pointer = &dst_ptr, .base = dst_ptr, .row_bytes = out_dim * @sizeOf(f32) }, .{ .pointer = &input_ptr, .base = input_ptr, .row_bytes = in_dim * @sizeOf(f32) } };
         try launchF32RowTiles(function, ctx, rows, in_dim, out_dim, &rows_u32, &bindings, &params);
-    }
-
-    const E4bPrefetchRoute = enum { head, pair, down };
-
-    fn e4bPrefetchFunction(self: *KernelModule, ctx: *const context_mod.CudaContext, route: E4bPrefetchRoute) driver_mod.CUfunction {
-        const enabled = platform.env.getenvBoolDefault(switch (route) {
-            .head => "ANTFLY_INFERENCE_CUDA_E4B_HEAD_PREFETCH_L2",
-            .pair => "ANTFLY_INFERENCE_CUDA_E4B_PAIR_PREFETCH_L2",
-            .down => "ANTFLY_INFERENCE_CUDA_E4B_DOWN_PREFETCH_L2",
-        }, false);
-        return self.e4bPrefetchFunctionForDevice(enabled, ctx.info.compute_major, ctx.info.compute_minor, route);
-    }
-
-    fn e4bPrefetchFunctionForDevice(self: *KernelModule, enabled: bool, compute_major: i32, compute_minor: i32, route: E4bPrefetchRoute) driver_mod.CUfunction {
-        if (!enabled) return null;
-        const index = @backingInt(route);
-        const device_supported = compute_major == 12 and compute_minor == 1;
-        const function = if (device_supported) switch (route) {
-            .head => self.e4b_head_prefetch_l2,
-            .pair => self.e4b_pair_prefetch_l2,
-            .down => self.e4b_down_prefetch_l2,
-        } else null;
-        if (function == null) {
-            if (!self.e4b_prefetch_missing_reported[index]) {
-                self.e4b_prefetch_missing_reported[index] = true;
-                std.log.warn("cuda_e4b_prefetch: route={s} requested=1 active=0 reason={s}", .{
-                    @tagName(route), if (device_supported) @as([]const u8, "kernel_unavailable") else "unsupported_device",
-                });
-            }
-            return null;
-        }
-        return function;
-    }
-
-    fn noteE4bPrefetchLaunch(self: *KernelModule, route: E4bPrefetchRoute) void {
-        const index = @backingInt(route);
-        if (!self.e4b_prefetch_reported[index]) {
-            self.e4b_prefetch_reported[index] = true;
-            const symbol = switch (route) {
-                .head => "antfly_gemma4_e4b_head_prefetch_l2",
-                .pair => "antfly_gemma4_e4b_pair_prefetch_l2",
-                .down => "antfly_gemma4_e4b_down_prefetch_l2",
-            };
-            std.log.info("cuda_e4b_prefetch: route={s} requested=1 active=1 cache=L2 next_column=1 arithmetic=unchanged kernel={s}", .{ @tagName(route), symbol });
-        }
     }
 
     pub const RmsQ8Operation = enum { norm, add, add_scale };
@@ -11038,13 +10960,7 @@ pub const KernelModule = struct {
             selection.score_capacity;
         // The paired schedule was qualified for the short contiguous F16
         // workspace. Keep the paged and longer-context consumers available.
-        const short_contiguous_value = if (warp_value != null and r.block_count == 0 and
-            r.physical_token_capacity <= 544 and score_capacity_u32 <= 544 and
-            r.value_row_bytes % 8 == 0 and r.v.ptr % 4 == 0 and
-            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CONTIGUOUS_VALUE_PREFETCH32", false))
-            self.value_contiguous_f16_pair2_prefetch32_warp_prefix
-        else
-            null;
+        const short_contiguous_value = null;
         // Both short-context shapes preserve the chronological F32 recurrence
         // with four columns per lane. The global head spans four 128-column tiles.
         const four_column_value = if (warp_value != null and fourColumnValueEligible(request, score_capacity_u32, r.v.ptr) and
@@ -14669,19 +14585,14 @@ pub const KernelModule = struct {
             }
         }
         if (rows == 1 and in_dim == 2560 and out_dim == 10240) {
-            if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_ACTIVATION_Q8_1_TILE4_W5_E4B_FFN", true)) {
-                if (self.linear_q4_0_pair_activation_q8_1_f32_tile4_w5_e4b_ffn) |function| {
-                    var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_gate_ptr, &weight_up_ptr, &activation_u32 });
-                    try launchBlocks(function, ctx, out_dim / q4_0_col_tile, q4_0_tiled_threads_w5, &params);
-                    return;
-                }
+            if (self.linear_q4_0_pair_activation_q8_1_f32_tile4_w5_e4b_ffn) |function| {
+                var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_gate_ptr, &weight_up_ptr, &activation_u32 });
+                try launchBlocks(function, ctx, out_dim / q4_0_col_tile, q4_0_tiled_threads_w5, &params);
+                return;
             }
-            const prefetch = self.e4bPrefetchFunction(ctx, .pair);
-            const selected = if (prefetch != null) prefetch else self.linear_q4_0_pair_activation_q8_1_f32_tile4_w8_e4b_ffn;
-            if (selected) |function| {
+            if (self.linear_q4_0_pair_activation_q8_1_f32_tile4_w8_e4b_ffn) |function| {
                 var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_gate_ptr, &weight_up_ptr, &activation_u32 });
                 try launchBlocks(function, ctx, out_dim / q4_0_col_tile, q4_0_tiled_threads, &params);
-                if (prefetch != null) self.noteE4bPrefetchLaunch(.pair);
                 return;
             }
         }
@@ -15404,7 +15315,7 @@ const q4_k_col_tile: usize = 4;
 const q4_k_row_tile: usize = 2;
 
 fn q6KQ8_1Tile8Stage1Threads(row_blocks: usize) usize {
-    if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q6_K_LM_HEAD_Q8_1_TILE8_EXACT_THREADS", false)) {
+    {
         return q4_k_tiled_threads;
     }
     const task_count = row_blocks * 16;
@@ -23813,28 +23724,11 @@ test "CUDA immutable packed activation recipes preserve row and special shape se
     module.linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows = @ptrFromInt(112);
     module.linear_q4_0_q8_1_f32_tile4_w8_rows2 = @ptrFromInt(128);
     module.linear_q4_0_q8_1_f32_tile4_w8_rows4 = @ptrFromInt(144);
-    const Env = struct {
-        extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-        extern "c" fn unsetenv([*:0]const u8) c_int;
-    };
-    const flag = "ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_ROWS8_C4";
-    const old = if (platform.env.getenv(flag)) |value| try std.testing.allocator.dupeSentinel(u8, value, 0) else null;
-    defer if (old) |value| std.testing.allocator.free(value);
-    defer if (old) |value| {
-        _ = Env.setenv(flag, value.ptr, 1);
-    } else {
-        _ = Env.unsetenv(flag);
-    };
-    try std.testing.expectEqual(@as(c_int, 0), Env.setenv(flag, "0", 1));
     for ([_]usize{ 1, 2, 3, 4, 5, 8, 9, 16 }) |rows| {
         const recipe = module.q4_0Q8_1Recipe(.tile4_w8, rows, 10240, 2560).?;
         try std.testing.expectEqual(if (rows == 1) KernelModule.Q4_0Q8_1Recipe.Leaf.row else .rows4, recipe.leaf);
         try std.testing.expectEqual(if (rows == 1) Q4_0Q8_1PrefillRowsVariant.single else .rows4, recipe.variant);
     }
-    module.linear_q4_0_q8_1_f32_tile4_w8_rows8_c4 = @ptrFromInt(160);
-    try std.testing.expectEqual(@as(c_int, 0), Env.setenv(flag, "1", 1));
-    try std.testing.expectEqual(KernelModule.Q4_0Q8_1Recipe.Leaf.rows8, module.q4_0Q8_1Recipe(.tile4_w8, 3, 10240, 2560).?.leaf);
-    module.linear_q4_0_q8_1_f32_tile4_w8_rows8_c4 = null;
     module.linear_q4_0_q8_1_f32_tile4_w8_rows4 = null;
     try std.testing.expectEqual(KernelModule.Q4_0Q8_1Recipe.Leaf.rows2, module.q4_0Q8_1Recipe(.tile4_w8, 3, 10240, 2560).?.leaf);
     module.linear_q4_0_q8_1_f32_tile4_w8_rows2 = null;
@@ -23886,18 +23780,6 @@ test "CUDA immutable packed special leaves preserve integer oracle bounds and ca
     defer ctx.deinit();
     var module = try KernelModule.load(&ctx);
     defer module.unload(&ctx);
-    const Env = struct {
-        extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-        extern "c" fn unsetenv([*:0]const u8) c_int;
-    };
-    const row_flag = "ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_ROWS8_C4";
-    const old_row = if (platform.env.getenv(row_flag)) |value| try a.dupeSentinel(u8, value, 0) else null;
-    defer if (old_row) |value| a.free(value);
-    defer if (old_row) |value| {
-        _ = Env.setenv(row_flag, value.ptr, 1);
-    } else {
-        _ = Env.unsetenv(row_flag);
-    };
     // Exercise the packaged schedules on the available CUDA device without
     // broadening their separately qualified SM89 production admission.
     module.q4_q8_projection_k256_n2560 = loadOptionalFunction(&ctx, module.module, "antfly_gemma4_small_ple_projection_q8_1_f32") orelse return error.CudaKernelUnavailable;
@@ -23912,7 +23794,7 @@ test "CUDA immutable packed special leaves preserve integer oracle bounds and ca
         .{ .rows = 3, .width = 32, .columns = 9, .family = .tile8, .leaf = .generic },
         .{ .rows = 3, .width = 32, .columns = 9, .family = .tile4_w8, .leaf = .rows2 },
         .{ .rows = 5, .width = 32, .columns = 9, .family = .tile4_w8, .leaf = .rows4 },
-        .{ .rows = 9, .width = 32, .columns = 9, .family = .tile4_w8, .leaf = .rows8 },
+        .{ .rows = 9, .width = 32, .columns = 9, .family = .tile4_w8, .leaf = .rows4 },
         .{ .rows = 3, .width = 10240, .columns = 2560, .family = .tile4_w8, .leaf = .down_rows },
         .{ .rows = 1, .width = 2048, .columns = 2560, .family = .tile4, .leaf = .row },
         .{ .rows = 1, .width = 10240, .columns = 2560, .family = .tile4_w8, .leaf = .row },
@@ -23921,7 +23803,6 @@ test "CUDA immutable packed special leaves preserve integer oracle bounds and ca
             .k256_n2560, .k2560_n256, .down_single => true,
             else => false,
         };
-        try std.testing.expectEqual(@as(c_int, 0), Env.setenv(row_flag, if (case.leaf == .rows8) "1" else "0", 1));
         const row2 = module.linear_q4_0_q8_1_f32_tile4_w8_rows2;
         const row4 = module.linear_q4_0_q8_1_f32_tile4_w8_rows4;
         const row8 = module.linear_q4_0_q8_1_f32_tile4_w8_rows8_c4;

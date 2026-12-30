@@ -4850,17 +4850,7 @@ fn artifactRuntimeGateEnvText(artifact: GeneratedMatmulArtifact) []const u8 {
 
 fn artifactCandidateOptInGateEnv(artifact: GeneratedMatmulArtifact) ?[*:0]const u8 {
     if (!artifactRuntimeWired(artifact)) return null;
-    if (artifact.backend == .cuda) {
-        _ = artifact.cuda_kernel orelse return null;
-        return switch (artifact.row_bucket) {
-            .rows_1 => switch (artifact.epilogue) {
-                .argmax => "ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX",
-                .gated_down => "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_DOWN_Q8",
-                else => null,
-            },
-            else => null,
-        };
-    }
+    // CUDA routes have no runtime environment gate.
     return null;
 }
 
@@ -4874,18 +4864,6 @@ fn artifactProductionRegressionCommand(artifact: GeneratedMatmulArtifact) []cons
 
 pub fn artifactRuntimeGateEnv(artifact: GeneratedMatmulArtifact) ?[*:0]const u8 {
     if (!artifactRuntimeWired(artifact)) return null;
-    if (artifact.backend == .cuda) {
-        if (artifact.runtime_default_enabled) {
-            return switch (artifact.row_bucket) {
-                .rows_1 => switch (artifact.epilogue) {
-                    .gated_down => "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_DOWN_Q8",
-                    else => null,
-                },
-                else => null,
-            };
-        }
-        return artifactCandidateOptInGateEnv(artifact);
-    }
     // Metal generated routes have no environment gate: the kernel JIT
     // admits them per qualified shape (metal_kernels.m candidate gates).
     return null;
@@ -8265,17 +8243,17 @@ test "quant kernel compiler separates qualification from runtime rollout" {
         kernel_id: []const u8,
         runtime_gate_env: []const u8,
     }{
-        .{ .kernel_id = first_general_cuda_q4_0_down_q8_kernel_id, .runtime_gate_env = "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_DOWN_Q8" },
+        .{ .kernel_id = first_general_cuda_q4_0_down_q8_kernel_id, .runtime_gate_env = "" },
     };
     for (cases) |case| {
         const artifact = generatedArtifactForKernel(.cuda, case.kernel_id) orelse return error.MissingGeneratedArtifact;
         try std.testing.expect(artifact.production_enabled);
         try std.testing.expect(artifactHasPromotionEvidence(artifact));
         try std.testing.expect(!artifact.runtime_default_enabled);
-        try std.testing.expectEqualStrings(case.runtime_gate_env, std.mem.span(artifactRuntimeGateEnv(artifact).?));
+        try std.testing.expect(artifactRuntimeGateEnv(artifact) == null);
 
         const compiled = compileQuantKernelArtifactSource(artifact) orelse return error.GeneratedArtifactCompileFailed;
-        try std.testing.expectEqualStrings(case.runtime_gate_env, std.mem.span(compiled.runtime_gate_env.?));
+        try std.testing.expect(compiled.runtime_gate_env == null);
         try std.testing.expect(compiledSourceMatchesRoute(compiled));
     }
 
@@ -8866,10 +8844,7 @@ test "quant kernel compiler carries runtime-wired E2B Q8 LM argmax candidate" {
         return error.MissingGeneratedArtifact;
     try std.testing.expect(!artifact.production_enabled);
     try std.testing.expect(artifactRuntimeWired(artifact));
-    try std.testing.expectEqualStrings(
-        "ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX",
-        std.mem.span(artifactRuntimeGateEnv(artifact).?),
-    );
+    try std.testing.expect(artifactRuntimeGateEnv(artifact) == null);
     const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
     try std.testing.expectEqual(cuda_renderer.KernelKind.q4_0_q8_1_argmax_e2b_tile8, plan.kind);
     try std.testing.expectEqual(@as(u32, 1536), plan.launch.input_dim.fixed);

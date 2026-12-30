@@ -6316,7 +6316,7 @@ const F32AudioDeclaration = struct {
             if (comptime !@import("build_options").enable_cuda) unreachable;
             const borrowed = (try projector.existing(norm_name)) orelse try projectorVectorWeightCt(self.plan.cb, self.plan.allocator, projector.store, norm_name, width);
             const weight = try projector.bind(norm_name, borrowed);
-            break :physical (try projector.compute.projectorAudioNormMirror(weight, self.plan.rows, width)) orelse return error.UnsupportedGroupedAudioWorkspace;
+            break :physical (try projector.compute.projectorAudioNormMirror(weight, width)) orelse return error.UnsupportedGroupedAudioWorkspace;
         } else try self.plan.scratch(.{ .f32_norm = .{ .name = try hf_weights.resolve(&resolved, norm_name), .rows = self.plan.rows, .width = width } });
         var result = try self.make(width);
         if (bytes != 0) result.mirror = try self.plan.addSlot(.{ .allocate = bytes });

@@ -212,7 +212,7 @@ fn cudaPrefillProfileIntervalLayers() usize {
 
 fn gemmaCudaPrefetchLookaheadLayers() usize {
     if (is_freestanding) return 4;
-    return @max(@as(usize, 1), platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_PREFETCH_LOOKAHEAD_LAYERS") orelse 4);
+    return @max(@as(usize, 1), 4);
 }
 
 pub const Config = gpt_config.Config;
@@ -2359,7 +2359,6 @@ pub fn forwardPrefillHiddenFromEmbeddingsWithLayer0Overrides(
         .cuda => getenvBool("ANTFLY_INFERENCE_CUDA_MULTIMODAL_SHARED_KV_PREFILL") or
             @import("../ops/cuda/cuda_compute.zig").CudaCompute.nativePrefillPolicySelected(cb) or
             (@import("../ops/cuda/cuda_compute.zig").CudaCompute.gemma4SharedKvPrefillEnabled(cb) and
-                platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_E4B_PREPARED_SHARED_KV_PREFILL", true) and
                 preparedSharedKvPrefillEligible(config, overrides, batch, seq_len, decode_context)),
         else => false,
     };
@@ -10107,13 +10106,7 @@ fn branchGemma4LayerOutputScaleDebug() bool {
     return getenvBool("ANTFLY_INFERENCE_GEMMA4_BRANCH_LAYER_OUTPUT_SCALE");
 }
 
-fn disableGemmaRmsNormAddResidualFusionDebug() bool {
-    return getenvBool("ANTFLY_INFERENCE_GEMMA4_DISABLE_RMSNORM_ADD_FUSION") or
-        getenvBool("ANTFLY_GEMMA4_DISABLE_RMSNORM_ADD_FUSION");
-}
-
 fn allowGemmaRmsNormAddResidualFusion(trace_sink: ?*ActivationTraceSink) bool {
-    if (disableGemmaRmsNormAddResidualFusionDebug()) return false;
     if (trace_sink != null) return false;
     if (debugTensorStatsEnabled()) return false;
     if (debugTensorSampleIndex() != null) return false;

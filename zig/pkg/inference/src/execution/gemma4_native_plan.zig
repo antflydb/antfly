@@ -176,13 +176,6 @@ pub const Plan = struct {
     }
 };
 
-/// Multi-row Q4_0 projections read the resident GGUF blocks through int8
-/// activation tiles, so no BF16 mirror or tensor-core pack is built or
-/// admitted. `ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0` restores both copies.
-pub fn quantizedProjections() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES", true);
-}
-
 pub const Geometry = struct {
     donor_layers: usize,
     projection_input_width: usize = 0,

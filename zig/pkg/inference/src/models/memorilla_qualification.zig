@@ -74,9 +74,6 @@ pub const forbidden_cuda_flags = [_][*:0]const u8{
     "ANTFLY_CUDA_ALLOW_PLANNED_FALLBACK",
     "ANTFLY_CUDA_FORCE_EVAL_SYNC",
     "ANTFLY_GEMMA4_MTP_PROFILE_SYNC",
-    "ANTFLY_INFERENCE_CUDA_RMS_NORM_BF16_MIRROR",
-    "ANTFLY_INFERENCE_CUDA_FUSED_GATE_UP_BF16",
-    "ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_BF16",
     "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY",
     "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC",
     "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS",
@@ -123,7 +120,7 @@ pub fn requireCudaExecutionStats(stats: anytype) !void {
     const bf16_matrices = researchBf16Matrices();
     inline for (@typeInfo(@TypeOf(stats)).@"struct".field_names) |name| {
         if (comptime std.mem.startsWith(u8, name, "bf16_") or std.mem.startsWith(u8, name, "f16_") or
-            std.mem.eql(u8, name, "rms_norm_bf16_mirror_hits") or std.mem.eql(u8, name, "fused_gate_up_bf16_hits"))
+            std.mem.eql(u8, name, "rms_norm_bf16_mirror_hits"))
         {
             // The research mode's BF16 routes, including the RMS-norm BF16
             // mirror that feeds its BF16 projections.
@@ -159,7 +156,6 @@ test "Memorilla execution proof rejects reduced precision and every host fallbac
         bf16_future_kernel_calls: usize = 0,
         f16_cublaslt_activation_staging_calls: usize = 0,
         rms_norm_bf16_mirror_hits: usize = 0,
-        fused_gate_up_bf16_hits: usize = 0,
         host_attention_fallbacks: usize = 0,
         paged_attention_host_fallbacks: usize = 0,
         rope_host_fallbacks: usize = 0,
@@ -172,7 +168,7 @@ test "Memorilla execution proof rejects reduced precision and every host fallbac
             var bad = Stats{};
             @field(bad, name) = 1;
             const precision = comptime std.mem.startsWith(u8, name, "bf16_") or std.mem.startsWith(u8, name, "f16_") or
-                std.mem.eql(u8, name, "rms_norm_bf16_mirror_hits") or std.mem.eql(u8, name, "fused_gate_up_bf16_hits");
+                std.mem.eql(u8, name, "rms_norm_bf16_mirror_hits");
             try std.testing.expectError(if (precision) error.UnsupportedMemorillaPrecision else error.UnsupportedMemorillaCudaPolicy, requireCudaExecutionStats(bad));
         }
     }

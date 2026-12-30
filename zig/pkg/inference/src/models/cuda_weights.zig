@@ -132,7 +132,7 @@ pub fn resolveCudaA4bGptInferenceConfig(
     else
         0;
     // The mirrors exist only without the int8 activation tiles.
-    const mirrors_mb: u32 = if (@import("../execution/gemma4_native_plan.zig").quantizedProjections()) 0 else backend_contracts.resident_expert_prefill_weights_mb;
+    const mirrors_mb: u32 = 0;
     const prefill_weights_mb: u32 = @intCast(@min(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB") orelse mirrors_mb + planes_mb, 64 * 1024));
     const sized = backend_contracts.deviceSizedResidentExpertRequest(request, backend_contracts.qualifiedGeometry(detected.geometry) orelse detected.geometry, device_bytes, prefill_scratch_mb, prefill_weights_mb);
     return try backend_contracts.buildCudaA4bInferenceConfig(sized, detected.geometry);
@@ -984,8 +984,7 @@ pub fn prepareWithOptions(
                 } else if (cuda_compute.kernels.gqa_prefill_profile == .flash_f16_sm89 or cuda_compute.kernels.gqa_prefill_profile == .required_flash_f16_sm89) {
                     cuda_compute.kernels.single_kv_flash_prefill = plan.flash_prefill;
                 }
-                if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX") == null)
-                    cuda_compute.tuned_route_gates.lm_head_q8_1_argmax = true;
+                cuda_compute.tuned_route_gates.lm_head_q8_1_argmax = true;
             }
             plan.warp_decode = plan.warp_decode and (qualified_warp or requested_sm89);
             if (plan.warp_decode) {
@@ -1146,13 +1145,7 @@ pub fn prepareWithOptions(
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1 and
         try uploadPackedDeciderWeights(cuda_compute, resident_uploads.items);
     if (packed_decider) std.log.info("inference_model_load backend=cuda phase=packed_dense_weights weights={d} bytes={d}", .{ resident_uploads.items.len, cuda_compute.packed_dense_weight_storage.len });
-    const packed_q4_mirrors = if (!packed_decider and !model_manifest.decider_declared and
-        (gliner_precision == .auto or gliner_precision == .fp32) and
-        platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PACKED_DENSE_Q4_MIRROR_UPLOAD") and
-        cuda_compute.canPackMappedQ4MirrorUploads())
-        try uploadPackedMappedQ4Mirrors(cuda_compute, resident_uploads.items)
-    else
-        false;
+    const packed_q4_mirrors = false;
     if (packed_q4_mirrors) std.log.info("cuda_a4b: packed dense Q4 and BF16 mirrors bytes={d} weights={d}", .{
         cuda_compute.packed_dense_weight_storage.len,
         cuda_compute.resident_weights.count(),

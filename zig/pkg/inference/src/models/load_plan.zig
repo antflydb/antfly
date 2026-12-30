@@ -815,7 +815,7 @@ pub fn withNativeAuxiliaryAdmissionForPolicy(man: manifest_mod.ModelManifest, ba
         const arch = try @import("../architectures/model_definition.zig").detectArchitectureWithGgufFile(man.allocator, root, man, store.ggufFile());
         if (arch == .gpt and (explicit or native_plan.automaticArtifact(arch.gpt, store.ggufFile()))) admitted: {
             const selected = native_plan.Geometry.resolve(arch.gpt) orelse break :admitted;
-            if (native_plan.quantizedProjections()) {
+            {
                 result.automatic_cuda_plan_unfunded = !explicit;
                 break :admitted;
             }
@@ -1417,7 +1417,7 @@ test "automatic native load admission uses parsed inventory independent of gener
     manifest.gguf_generator_gemma4 = false;
     const plan = try estimateModelLoadAdmission(path, manifest, .{ .backend = .cuda }, null, false);
     // Projections on the quantized weights fund no mirror.
-    const mirrors: usize = if (native_plan.quantizedProjections()) 0 else 4508876800;
+    const mirrors: usize = 0;
     try std.testing.expectEqual(mirrors, plan.optional_cuda_peak_weight_bytes);
     try std.testing.expectEqual(mirrors, plan.optional_cuda_resident_weight_bytes);
     try std.testing.expectEqual(mirrors == 0, plan.automatic_cuda_plan_unfunded);
