@@ -3209,3 +3209,64 @@ cgroup with a populated device counter, also set
 `ANTFLY_BENCH_DENSE_IO_DEVICE` and `ANTFLY_BENCH_RETAINED_STAGE_IO=1`
 to validate that the traversal subintervals balance with device totals.
 This extra instrumentation runs outside the timed pressure arms.
+
+### Seeded checkpoint comparison at 300 read IOPS
+
+One run per configuration, with 4 vCPUs, 896 MiB of cgroup memory,
+no swap, 768 dimensions, four-bit cosine HBC and effort 0.50. Throughput
+counts only the 4,096 new rows through searchable convergence. Load reads
+also include the explicit rewrite. Serving p95 measures the separate
+5,120-row database. First and repeat p95 use 20 queries each on the new
+65,536-row database. Peak anonymous memory is the largest sampled value.
+
+| Policy | Rows/s | Rewrite ms | Rewrite reads | Load reads | Served | Serving p95 ms | First p95 ms | Repeat p95 ms | Peak anon MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Control | 813 | 2222 | 684 | 2,165 | 15 | 126.3 | 2301.6 | 12.4 | 717 |
+| Three stages requested | 887 | 2044 | 617 | 1,962 | 14 | 124.3 | 2085.5 | 11.5 | 686 |
+| Plus scan inputs | 867 | 2016 | 617 | 1,981 | 14 | 117.5 | 2400.4 | 13.0 | 713 |
+| SST navigation | 809 | 2243 | 684 | 2,164 | 15 | 218.2 | 2299.2 | 11.9 | 719 |
+| Topology only | 791 | 1992 | 617 | 2,100 | 15 | 217.2 | 2296.0 | 13.0 | 714 |
+
+All 73 scheduled serving requests completed without skips or errors.
+Each configuration published one full 41,105,024-byte checkpoint
+inside the measured rewrite, about 10,035 bytes per inserted row.
+All five returned identical ordered results through maintenance and
+reopen. Synthetic exhaustive recall was 274/400 at 20 and 1,362/2,000
+at 100. These fractions describe the generated fixture only.
+
+All three planner configurations issued 15 topology hints covering
+2,084,864 bytes. Scan and directory advice stayed at zero, including with
+additional scan inputs. Both combined configurations failed the explicit
+three-stage coverage check. The navigation control recorded no index
+evictions, so this workload cannot establish a retention benefit either.
+
+Topology alone reproduced the reduction from 684 to 617 reads (9.8%).
+The device read 35,995,648 bytes in each rewrite interval. With topology,
+the rewrite took 1.99 s versus 2.22 s. The 67 operations saved at
+300 IOPS account for about 223 ms of that 230 ms difference. The inserts
+were searchable in 5.18 s versus 5.04 s, before the measured rewrite.
+Through publication the times were 7.17 s versus 7.26 s. No change to
+defaults is justified by these single runs. The first-query distribution
+remains far slower than the repeat pass.
+
+The timed synthetic worker had SHA-256
+`74600f5d26676b1a1c05516483f9eb288529c05f115d9daeb599ed631d0d5589`. The small
+`check-seed` regression needed a separate correction for the two extra
+documents when dividing 8,192 rows into ten groups. The timed
+`controlled` schedule uses its ordinary per-hit eligibility checks and
+does not execute that assertion.
+
+The short Linux check initially used the page allocator for persistent
+DB objects. The cgroup recorded an OOM kill at 896 MiB. The same check
+passed at 4 GiB. After switching to the timed fixture's process allocator,
+both `check-seed` and `check-flat-seed` passed at 896 MiB in a stripped
+debug build. The latter sets `centroid_directory_mode` to `flat_exact`
+for this check only. Automatic routing normally bypasses that path on
+8,192 rows. The five timed runs already used the process allocator.
+
+With stage tracing enabled, the flat check recorded one persisted
+centroid lookup, eight admission scopes and eight ordered-read scopes
+on each open. Device reads and bytes summed to the measured interval
+on both opens for both routing modes. Ordered results matched across
+publication and reopen within each mode. This validates counter coverage.
+It does not compare retrieval quality across routing modes.

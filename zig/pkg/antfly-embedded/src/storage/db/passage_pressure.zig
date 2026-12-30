@@ -61,11 +61,17 @@ fn generated(id: usize) [dims]f32 {
 }
 
 fn configure(db: anytype, a: std.mem.Allocator) !void {
+    return configureWithRouting(db, a, false);
+}
+
+fn configureWithRouting(db: anytype, a: std.mem.Allocator, flat: bool) !void {
     try db.setSchemaJson(a,
         \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
     );
     try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
-    try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json =
+    try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = if (flat)
+        \\{"field":"embedding","dims":768,"metric":"cosine","external":true,"quantization_bits":4,"centroid_directory_mode":"flat_exact"}
+    else
         \\{"field":"embedding","dims":768,"metric":"cosine","external":true,"quantization_bits":4}
     });
 }
@@ -631,12 +637,14 @@ fn truth(rows: usize, answers: []const Result) !void {
 // remain in a pinned WAL at checkpoint time. An empty plan would preserve
 // the digest too, so require the native range scorer on both opens.
 pub fn checkSubgroupPublication(comptime DB: type, path: []const u8) !void {
-    return checkPublication(DB, path, 0);
+    return checkPublication(DB, path, 0, false);
 }
 
-fn checkPublication(comptime DB: type, path: []const u8, comptime seed_rows: usize) !void {
+fn checkPublication(comptime DB: type, path: []const u8, comptime seed_rows: usize, flat: bool) !void {
     const rows = 8192;
-    const a = std.heap.page_allocator;
+    // Use the timed fixture's allocator. Giving every small persistent
+    // allocation a page of its own exhausts the constrained Linux cgroup.
+    const a = platform.allocator.processAllocator(std.heap.page_allocator);
     var first: [8]Result = undefined;
     for (0..2) |iteration| {
         var manager = Manager.init(.{});
@@ -652,7 +660,7 @@ fn checkPublication(comptime DB: type, path: []const u8, comptime seed_rows: usi
         });
         defer db.closeOwned();
         if (iteration == 0) {
-            try configure(db, a);
+            try configureWithRouting(db, a, flat);
             if (seed_rows != 0) {
                 _ = try ingest(db, seed_rows, true);
                 try consolidate(db);
@@ -704,6 +712,7 @@ fn checkPublication(comptime DB: type, path: []const u8, comptime seed_rows: usi
                 bytes += @field(totals, name).bytes;
             }
             try std.testing.expect(totals.traversal.spans >= first.len);
+            if (flat) try std.testing.expect(totals.scan_admission.spans >= first.len);
             try std.testing.expectEqual(delta.reads, reads);
             try std.testing.expectEqual(delta.bytes, bytes);
             emit("traversal_check", .{ .iteration = iteration, .device = delta, .stage_io = totals });
@@ -871,7 +880,8 @@ fn reportCache(cache: *const Cache, manager: *Manager, phase: []const u8) void {
 }
 
 pub fn run(comptime DB: type, temporary_path: []const u8, schedule: []const u8) !void {
-    if (std.mem.eql(u8, schedule, "check-seed")) return checkPublication(DB, temporary_path, 6144);
+    if (std.mem.eql(u8, schedule, "check-seed")) return checkPublication(DB, temporary_path, 6144, false);
+    if (std.mem.eql(u8, schedule, "check-flat-seed")) return checkPublication(DB, temporary_path, 6144, true);
     const controlled = std.mem.eql(u8, schedule, "controlled");
     if (!controlled and !std.mem.eql(u8, schedule, "live")) return error.InvalidSchedule;
     const rows = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_ROWS") orelse 65536;
