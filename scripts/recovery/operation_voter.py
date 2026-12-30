@@ -767,6 +767,135 @@ def _prefix(entries, pending, progress):
     return count, digest([[n, entries[n]] for n in names[:count]])
 
 
+class StoppedPlan:
+    """Read and execute a pinned envelope plan under its caller's authority.
+
+    Live callers certify admission against surviving voters. Detached callers
+    certify a different physical copy and never receive a rejoin receipt.
+    """
+
+    def __init__(self, backend, spec, *, limit=None):
+        self.backend = backend
+        self.spec = spec
+        raw = read_bytes(
+            pin_file(spec["plan"]),
+            limit=_MAX_INPUT if limit is None else min(limit, _MAX_INPUT),
+        )
+        self.size = len(raw)
+        require(
+            hashlib.sha256(raw).hexdigest() == spec["plan_sha256"],
+            "unapproved voter plan",
+        )
+        plan = json.loads(raw, object_pairs_hook=unique_fields)
+        self.root_id = plan["root_id"]
+        self.groups = plan["groups"]
+        require(
+            type(plan["version"]) is int
+            and plan["version"] == 2
+            and plan["backend"] == backend
+            and backend in ("raft", "quepaxa")
+            and re.fullmatch("[0-9a-f]{32}", self.root_id)
+            and int(self.root_id, 16)
+            and type(self.groups) is list
+            and self.groups
+            and all(map(_id, self.groups))
+            and self.groups == sorted(set(self.groups))
+            and type(plan["stores"]) is dict
+            and plan["stores"],
+            "stopped plan differs from approved voter",
+        )
+        self.approved = plan
+        self.total = len(plan["stores"])
+        rings = {}
+        dependencies = keyring_ids(plan["current"], rings) | keyring_ids(
+            plan["successor"], rings
+        )
+        if "retained_keyring" in plan:
+            dependencies |= keyring_ids(plan["retained_keyring"], rings, retained=True)
+        if "independent_auth" in plan:
+            dependencies |= keyring_ids(plan["independent_auth"]["keyring"], rings)
+        self.dependencies = sorted(dependencies)
+
+    def inspect(self, ctx, data, *, permit, extra=(), locked_root=None):
+        """Reconcile a lost reply before admitting another bounded batch."""
+        s = self.spec
+        data.setdefault("files", 0)
+        data.setdefault("prefix", digest([]))
+        data.setdefault("batches", 0)
+        batch = min(ctx.max_rows, 128)
+        writing = ctx.phase == "execute"
+        limit = batch if writing else 0
+
+        def admit_batch(entries, pending):
+            complete, _ = _prefix(entries, pending, data)
+            delta = complete - data["files"]
+            require(
+                len(entries) == self.total
+                and (
+                    delta == 0
+                    or (
+                        delta <= batch
+                        and ((ctx.retry and writing) or ctx.phase == "cancel")
+                    )
+                ),
+                "unacknowledged voter progress outside claimed batch",
+            )
+            # A crash may have committed part or all of this batch. Return
+            # that progress before authorizing another envelope.
+            return permit(0 if delta or not pending else limit, pending)
+
+        result = rewrap_stopped_voter.run(
+            [
+                "--antfly",
+                s["antfly"],
+                "--root",
+                s["root"],
+                "--root-id",
+                self.root_id,
+                "--backend",
+                self.backend,
+                *[item for g in self.groups for item in ("--group", str(g))],
+                "--current",
+                s["current"],
+                "--successor",
+                s["successor"],
+                "--plan",
+                s["plan"],
+                "--expect-plan-sha256",
+                s["plan_sha256"],
+                "--max-envelopes",
+                str(limit),
+                *extra,
+            ],
+            check_current=ctx.check,
+            admit_batch=admit_batch,
+            deadline=ctx.deadline,
+            plan_limit=self.size,
+            locked_root=locked_root,
+        )
+        files, prefix = _prefix(result["stores"], result["pending"], data)
+        require(
+            result["plan_sha256"] == s["plan_sha256"]
+            and files <= data["files"] + batch
+            and len(result["stores"]) == self.total,
+            "invalid voter receipt",
+        )
+        if files > data["files"]:
+            data["batches"] += 1
+        data.update(files=files, prefix=prefix)
+        receipt = dict(
+            plan_sha256=s["plan_sha256"],
+            envelopes_sha256=prefix,
+            stores_sha256=digest(result["stores"]),
+            directory_keys_sha256=digest(
+                {name: row["sha256"] for name, row in result["stores"].items()}
+            ),
+            pending=self.total - files,
+            files=files,
+        )
+        return receipt, result["stores"]
+
+
 class VoterRewrapAdapter:
     """One authenticated batch per exclusive operation turn."""
 
@@ -888,13 +1017,6 @@ class VoterRewrapAdapter:
                 "invalid pre-stop QuePaxa authority",
             )
         self.root_id = before["roots"][voter]["root_id"]
-        raw = read_bytes(pin_file(spec["plan"]), limit=_MAX_INPUT)
-        self.size = len(raw)
-        require(
-            hashlib.sha256(raw).hexdigest() == spec["plan_sha256"],
-            "unapproved voter plan",
-        )
-        plan = json.loads(raw, object_pairs_hook=unique_fields)
         private = before["cancelled"]
         if private is not None:
             require(
@@ -920,32 +1042,18 @@ class VoterRewrapAdapter:
         self.groups = sorted(
             map(int, groups.keys() | (private["owners"].keys() if private else set()))
         )
+        self.stopped = StoppedPlan(backend, spec)
         require(
-            plan["version"] == 2
-            and plan["root_id"] == self.root_id
-            and plan["backend"] == backend
-            and plan["groups"] == self.groups
-            and plan["stores"],
+            self.stopped.root_id == self.root_id and self.stopped.groups == self.groups,
             "stopped plan differs from approved voter",
         )
-        self.approved = plan
-        self.total = len(plan["stores"])
-        rings = {}
-        dependencies = keyring_ids(plan["current"], rings) | keyring_ids(
-            plan["successor"], rings
-        )
-        if "retained_keyring" in plan:
-            dependencies |= keyring_ids(plan["retained_keyring"], rings, retained=True)
-        if "independent_auth" in plan:
-            dependencies |= keyring_ids(plan["independent_auth"]["keyring"], rings)
-        self.dependencies = sorted(dependencies)
         self.budget = _recovery_budget(spec, self.describe())
 
     def describe(self):
         s = self.spec
         return dict(
             scope=f"{self.backend}/{s['before']['cluster']}/data/{s['voter']}/{self.root_id}",
-            dependencies=self.dependencies,
+            dependencies=self.stopped.dependencies,
             prerequisites=[
                 "exclusive stopped data root",
                 "fresh catalog and survivor quorum",
@@ -953,14 +1061,16 @@ class VoterRewrapAdapter:
                 "retain both keyrings through rejoin",
             ],
             estimated=dict(
-                files=self.total, groups=len(self.groups), plan_bytes=self.size
+                files=self.stopped.total,
+                groups=len(self.groups),
+                plan_bytes=self.stopped.size,
             ),
         )
 
     @contextmanager
     def admit(self, ctx, data):
         require(
-            self.size <= min(ctx.max_bytes, ctx.memory_bytes // 32)
+            self.stopped.size <= min(ctx.max_bytes, ctx.memory_bytes // 32)
             and self.budget.observation <= min(_MAX_INPUT, ctx.memory_bytes // 32),
             "voter inventory exceeds budget",
         )
@@ -974,7 +1084,7 @@ class VoterRewrapAdapter:
 
     def _rejoin_inputs(self):
         """Yield every immutable control needed after the cold restart."""
-        spec, plan = self.spec, self.approved
+        spec, plan = self.spec, self.stopped.approved
         root = Path(spec["root"])
         yield Path(spec["plan"]), spec["plan_sha256"], None
         for role in ("current", "successor", "retained_keyring"):
@@ -1014,8 +1124,8 @@ class VoterRewrapAdapter:
     def _check_rejoin_budget(self, ctx, pending):
         # The approved local keyring provider wraps a fixed-size payload. The
         # only envelope field whose size can change is the UTF-8 wrapping ID.
-        growth = len(self.approved["successor"]["id"].encode()) - len(
-            self.approved["current"]["id"].encode()
+        growth = len(self.stopped.approved["successor"]["id"].encode()) - len(
+            self.stopped.approved["current"]["id"].encode()
         )
         left = ctx.max_bytes - max(0, growth) * len(pending)
         for path, _, _ in self._rejoin_inputs():
@@ -1045,84 +1155,13 @@ class VoterRewrapAdapter:
         return tuple(pins)
 
     def _inspect(self, ctx, data):
-        s = self.spec
-        data.setdefault("files", 0)
-        data.setdefault("prefix", digest([]))
-        data.setdefault("batches", 0)
-        batch = min(ctx.max_rows, 128)
-        writing = ctx.phase == "execute"
-        limit = batch if writing else 0
-
-        def admit_batch(entries, pending):
-            complete, _ = _prefix(entries, pending, data)
-            delta = complete - data["files"]
-            require(
-                len(entries) == self.total
-                and (
-                    delta == 0
-                    or (
-                        delta <= batch
-                        and ((ctx.retry and writing) or ctx.phase == "cancel")
-                    )
-                ),
-                "unacknowledged voter progress outside claimed batch",
-            )
+        def permit(limit, pending):
             if ctx.phase in ("validate", "execute"):
                 self._check_rejoin_budget(ctx, pending)
-            # A crash may have committed part or all of this batch. Return
-            # that progress before authorizing another envelope.
-            return 0 if delta or not pending else self.budget.batch(limit, data["cut"])
+            return self.budget.batch(limit, data["cut"])
 
-        result = rewrap_stopped_voter.run(
-            [
-                "--antfly",
-                s["antfly"],
-                "--root",
-                s["root"],
-                "--root-id",
-                self.root_id,
-                "--backend",
-                self.backend,
-                *[item for g in self.groups for item in ("--group", str(g))],
-                "--current",
-                s["current"],
-                "--successor",
-                s["successor"],
-                "--plan",
-                s["plan"],
-                "--expect-plan-sha256",
-                s["plan_sha256"],
-                "--max-envelopes",
-                str(limit),
-                *self.extra,
-            ],
-            check_current=ctx.check,
-            admit_batch=admit_batch,
-            deadline=ctx.deadline,
-            plan_limit=self.size,
-        )
-        files, prefix = _prefix(result["stores"], result["pending"], data)
-        require(
-            result["plan_sha256"] == s["plan_sha256"]
-            and files <= data["files"] + batch
-            and len(result["stores"]) == self.total,
-            "invalid voter receipt",
-        )
-        if files > data["files"]:
-            data["batches"] += 1
-        data.update(files=files, prefix=prefix)
-        return dict(
-            placement_sha256=self.membership,
-            voter=s["voter"],
-            plan_sha256=s["plan_sha256"],
-            envelopes_sha256=prefix,
-            stores_sha256=digest(result["stores"]),
-            directory_keys_sha256=digest(
-                {name: row["sha256"] for name, row in result["stores"].items()}
-            ),
-            pending=self.total - files,
-            files=files,
-        )
+        receipt, _ = self.stopped.inspect(ctx, data, permit=permit, extra=self.extra)
+        return dict(receipt, placement_sha256=self.membership, voter=self.spec["voter"])
 
     def validate(self, ctx, data):
         self._inspect(ctx, data)
@@ -1155,7 +1194,7 @@ class VoterRewrapAdapter:
             receipt == ctx.evidence["verify"]
             and receipt["requires_cold_rejoin"] is True
             and receipt["pending"] == 0
-            and receipt["files"] == self.total == data["files"]
+            and receipt["files"] == self.stopped.total == data["files"]
             and receipt["envelopes_sha256"] == data["prefix"]
             and receipt["plan_sha256"] == self.spec["plan_sha256"]
             and receipt["placement_sha256"] == self.membership

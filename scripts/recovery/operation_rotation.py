@@ -485,60 +485,53 @@ def serve_rotation_observer(
     )
 
     def capture(challenge):
-        try:
-            deadline = challenge["deadline"] / 1e9
-            roots = _roots(cluster)
-            processes = voter._processes(cluster, offline)
-            require(
-                cluster.backend == cluster.data_backend == plan["backend"]
-                and digest(roots) == target["roots_sha256"]
-                and sorted(map(int, roots)) == target["voters"]
-                and cluster.data_api_urls[slot] == target["origin"] + "/db/v1"
-                and (offline is None or challenge["phase"] == "retire"),
-                "managed deployment changed",
+        deadline = challenge["deadline"] / 1e9
+        roots = _roots(cluster)
+        processes = voter._processes(cluster, offline)
+        require(
+            cluster.backend == cluster.data_backend == plan["backend"]
+            and digest(roots) == target["roots_sha256"]
+            and sorted(map(int, roots)) == target["voters"]
+            and cluster.data_api_urls[slot] == target["origin"] + "/db/v1"
+            and (offline is None or challenge["phase"] == "retire"),
+            "managed deployment changed",
+        )
+        restricted = challenge["phase"] == "retire"
+        config = recovery_config if offline else _config(cluster.data_procs[slot])
+        material, startup, paths, pins = _keys(config, target, restricted=restricted)
+        require(material == target["keys_sha256"], "successor material changed")
+        replica = _replica(cluster, target)
+        receipt = (
+            _stopped(
+                cluster.binary,
+                replica,
+                inventory,
+                paths,
+                target,
+                plan["limits"],
+                deadline,
             )
-            restricted = challenge["phase"] == "retire"
-            config = recovery_config if offline else _config(cluster.data_procs[slot])
-            material, startup, paths, pins = _keys(
-                config, target, restricted=restricted
-            )
-            require(material == target["keys_sha256"], "successor material changed")
-            replica = _replica(cluster, target)
-            receipt = (
-                _stopped(
-                    cluster.binary,
-                    replica,
-                    inventory,
-                    paths,
-                    target,
-                    plan["limits"],
-                    deadline,
-                )
-                if offline
-                else None
-            )
-            members = _members(cluster, target, offline, roots, deadline)
-            selector = _selector(replica, deadline)
-            require(
-                processes == voter._processes(cluster, offline)
-                and roots == _roots(cluster)
-                and current_generations(pins.items()),
-                "observer generation changed",
-            )
-            return dict(
-                target=digest(target),
-                pid=processes["data"][str(target["store_id"])],
-                startup=startup,
-                selector=selector,
-                receipt=receipt,
-                **members,
-            )
-        except Exception as exc:
-            if observation_error is not None:
-                observation_error(exc)
-            raise
+            if offline
+            else None
+        )
+        members = _members(cluster, target, offline, roots, deadline)
+        selector = _selector(replica, deadline)
+        require(
+            processes == voter._processes(cluster, offline)
+            and roots == _roots(cluster)
+            and current_generations(pins.items()),
+            "observer generation changed",
+        )
+        return dict(
+            target=digest(target),
+            pid=processes["data"][str(target["store_id"])],
+            startup=startup,
+            selector=selector,
+            receipt=receipt,
+            **members,
+        )
 
-    return _OBSERVER.serve(plan, capture)
+    return _OBSERVER.serve(plan, capture, observation_error=observation_error)
 
 
 class ManagedReplicaRotationAdapter:

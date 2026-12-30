@@ -48,7 +48,7 @@ from .evidence import (
 PHASES = ("plan", "validate", "prepare", "execute", "verify", "publish", "retire")
 TERMINAL = ("complete", "cancelled")
 ACTIONS = ("plan", "status", "advance", "pause", "resume", "cancel")
-KINDS = ("migrate", "rotate", "rewrap", "recover", "restore", "retire")
+KINDS = ("migrate", "rotate", "rewrap", "recover", "restore", "reconcile", "retire")
 BACKENDS = ("local", "raft", "quepaxa", "hot_standby")
 MAX_CHECKPOINT = 256 * 1024
 _TAG = b"antfly/encryption/operation/v1\0"
@@ -234,7 +234,15 @@ def _validate(state, initial):
         and (
             state["error"] is None
             or state["error"]
-            in ("deadline", "interrupted", "busy", "rejected", "io", "adapter")
+            in (
+                "deadline",
+                "interrupted",
+                "busy",
+                "rejected",
+                "io",
+                "adapter",
+                "observation_unavailable",
+            )
         ),
         "invalid operation progress",
     )
@@ -389,7 +397,13 @@ class Cursor:
         return report
 
 
+class ObservationUnavailable(ValueError):
+    """An enrolled observer could not confirm a fresh safety boundary."""
+
+
 def _error(exc):
+    if isinstance(exc, ObservationUnavailable):
+        return "observation_unavailable"
     if isinstance(exc, (TimeoutError, RecoveryDeadlineExceeded)):
         return "deadline"
     if isinstance(exc, InterruptedError):
@@ -445,7 +459,9 @@ def _dispatch(cursor, adapter, deadline, check_current):
         # attempt. No leadership, learner or promotion authority is persisted.
         run = getattr(adapter, phase)
         data = deepcopy(state["data"])
-        if plan["backend"] == "local":
+        # Local inventory reconciliation also holds a per-turn evidence
+        # lease. A replicated adapter must always implement admission.
+        if plan["backend"] == "local" and not hasattr(adapter, "admit"):
             step = run(ctx, data)
         else:
             with adapter.admit(ctx, data) as guard:

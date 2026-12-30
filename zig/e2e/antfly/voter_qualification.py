@@ -35,6 +35,8 @@ import test_backup_restore as backup
 from encryption_qualification import Evidence, Workload, range_rows
 from recovery_files import file_sha256
 from replica_operation import ReplicaOperation
+from retained_root import qualify_directory_inventory
+from detached_operation import operate_detached
 from test_encrypted_volume_recovery import keyring
 
 SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
@@ -848,8 +850,11 @@ class Migration:
             and Path(row["path"]).parent.name != "change_journal"
         ]
         assert roots
-        _, report = backup._audit_rotated_copies(
+        inventory, report = backup._audit_rotated_copies(
             target, copies, roots, successor, "migration", predecessor=True
+        )
+        qualify_directory_inventory(
+            SCRIPTS, inventory, roots, report, "migration", blocked=False
         )
         return copies, report
 
@@ -906,8 +911,11 @@ class Migration:
         assert {
             Path(row["path"]) for row in copies if row["format"] == "directory_key"
         } == pins.keys()
-        _, blocked = backup._audit_rotated_copies(
+        inventory, blocked = backup._audit_rotated_copies(
             target, copies, roots, predecessor, "migration"
+        )
+        qualify_directory_inventory(
+            SCRIPTS, inventory, roots, blocked, "migration", blocked=True
         )
         dependent = {
             row["ref"] for row in blocked["copies"] if row["status"] == "requires_key"
@@ -920,7 +928,21 @@ class Migration:
             sha256=backup.canonical_json_sha256(retained),
         )
         recovered, invoke = backup._rewrap_stopped_groups(
-            target, history, groups, predecessor, successor
+            target,
+            history,
+            groups,
+            predecessor,
+            successor,
+            operate=partial(
+                operate_detached,
+                target,
+                history,
+                donor,
+                predecessor,
+                successor,
+                inventory,
+            ),
+            detached=True,
         )
         assert {row["store_id"] for row in recovered.values()} == set(retained)
         assert all(

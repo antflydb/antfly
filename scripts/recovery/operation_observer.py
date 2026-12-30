@@ -42,7 +42,7 @@ from .evidence import (
     publish_checkpoint_bytes,
     unique_fields,
 )
-from .operations import require
+from .operations import ObservationUnavailable, require
 
 SAMPLE_NS = 10_000_000_000
 
@@ -144,7 +144,15 @@ class Observer:
                         os.unlink(item.name, dir_fd=fd)
 
     def sample(
-        self, adapter, ctx, limit, *, observe=None, approved=None, deadline=None
+        self,
+        adapter,
+        ctx,
+        limit,
+        *,
+        observe=None,
+        approved=None,
+        deadline=None,
+        restore_position=None,
     ):
         ctx.check()
         challenge = dict(
@@ -154,6 +162,8 @@ class Observer:
             deadline=deadline
             or min(int(ctx.deadline * 1e9), time.monotonic_ns() + SAMPLE_NS),
         )
+        if restore_position is not None:
+            challenge["job_id"], challenge["cursor"] = restore_position
         if observe is None:
             response = self.receive(adapter.spec, challenge, limit, ctx.check)
         else:
@@ -165,10 +175,13 @@ class Observer:
             and time.monotonic_ns() < challenge["deadline"],
             "stale or replayed operation observation",
         )
+        ctx.check()
+        if response[1] is None:
+            raise ObservationUnavailable("fresh observation unavailable")
         return response[1]
 
     @contextmanager
-    def serve(self, plan, capture, *, seal=None):
+    def serve(self, plan, capture, *, seal=None, observation_error=None):
         """Only accept challenges scoped to the immutable approved plan."""
         seal = seal or self.seal
         spec = deepcopy(plan["spec"])
@@ -194,8 +207,12 @@ class Observer:
                             continue
                         try:
                             sample = capture(deepcopy(challenge))
-                        except Exception:
-                            # No service diagnostics, credentials or raw responses go to disk.
+                        except Exception as exc:
+                            # Diagnostics stay inside the operator process. No
+                            # service response, credentials or raw errors reach disk.
+                            if observation_error is not None:
+                                with suppress(Exception):
+                                    observation_error(exc)
                             sample = None
                         if (
                             not request.exists()

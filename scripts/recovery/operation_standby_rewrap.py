@@ -357,18 +357,13 @@ def serve_standby_observer(cluster, plan, *, observation_error=None):
     role = plan["spec"]["role"]
 
     def capture(challenge):
-        try:
-            return capture_roles(
-                cluster,
-                offline=None if challenge["phase"] == "retire" else role,
-                timeout=min(5, (challenge["deadline"] - time.monotonic_ns()) / 1e9),
-            )
-        except Exception as exc:
-            if observation_error is not None:
-                observation_error(exc)
-            raise
+        return capture_roles(
+            cluster,
+            offline=None if challenge["phase"] == "retire" else role,
+            timeout=min(5, (challenge["deadline"] - time.monotonic_ns()) / 1e9),
+        )
 
-    return _OBSERVER.serve(plan, capture)
+    return _OBSERVER.serve(plan, capture, observation_error=observation_error)
 
 
 def _validate_before(spec):

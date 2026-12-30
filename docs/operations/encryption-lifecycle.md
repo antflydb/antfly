@@ -8,8 +8,10 @@ the installed controller before choosing a plan.
 python3 scripts/encryption_operation.py capabilities
 ```
 
-Select one advertised `backend` and `operation`. Keep that backend throughout
-recovery. `cohort` allows a group of local plans. `cold_rejoin` requires
+Select an advertised `backend`, `operation` and scope. If `spec_scope` is
+`null`, omit `spec.scope`. Otherwise set it to exactly the advertised value.
+The scope chooses which artifact the operation owns. Keep the backend
+unchanged throughout recovery. `cohort` allows a group of local plans. `cold_rejoin` requires
 operator-controlled restart. The operator owns the maintenance fence,
 mounts and retention. A submitted job can continue after the CLI exits.
 
@@ -89,6 +91,13 @@ operation, table and rewrap scope where applicable. **Publication and
 reclamation proceed one member at a time.** Fence the cohort and resume
 only the parent.
 
+## Rewrap or rotate a portable archive
+
+Use the [portable archive procedure](encryption-archive.md) with
+`backend=local` and `spec.scope=portable_archive`. Rewrap keeps the stream
+and data key. Rotation writes a new encrypted stream. Restore the successor
+in a separate drill and include both generations in the dependency inventory.
+
 ## Advance and inspect
 
 ```sh
@@ -138,7 +147,10 @@ new migration plan. Keep the original receipt and source digest.
 Run the matching Python observer during live turns. In `spec`, set
 `observer_dir` to a separate private directory, `observer_secret` to a private
 32-byte file and `observer_sha256` to its SHA-256 digest. Challenges expire
-within ten seconds. Restore the observer and retry if one expires. For
+within ten seconds. If a fresh authenticated
+sample is unavailable, check the observer, challenge age, quorum and the
+selected member before retrying. An observation failure leaves publication
+blocked. A conflicting identity requires reconciliation before proceeding. For
 restore and rotation keep the same submitter, using `ANTFLY_TOKEN` or
 `ANTFLY_USERNAME` and `ANTFLY_PASSWORD`.
 
@@ -179,6 +191,38 @@ Both portable adapters also require `archive`, `archive_size`, `archive_sha256`,
   2. Once `progress.stopped_verified=true`, restart that follower with the
      verified configuration. Resume live observation without the stopped inputs.
      Advance and check `cold_recovery` and `successor_only` in `evidence.retire`.
+
+## Rewrap a detached voter copy
+
+Keep the copy fenced and offline. Mount its original donor separately for
+the entire operation. Use the original `raft` or `quepaxa` backend, operation
+`rewrap` and `spec.scope=detached_voter`. Supply absolute paths for the copy
+`root`, `donor`, `antfly`, `current` and `successor` keyrings, stopped-voter
+`plan` and independent `inventory`. Pin those last two files with
+`plan_sha256` and `inventory_sha256`. Capture `spec.frozen` before mutation
+with [capture_copy](../../scripts/recovery/operation_detached.py) using both
+root paths, the decoded stopped plan and the approved limits. The
+[example](../../zig/e2e/antfly/detached_operation.py) shows how to resume
+after a lost receipt.
+
+A detached copy remains offline after verification. This receipt provides
+no evidence of live quorum, voter rejoin or permission to retire the donor.
+
+## Reconcile retained resources
+
+Use `backend=local` and `operation=reconcile` to check a pinned version 3
+inventory without modifying stores. Supply the absolute `spec.plan`, its
+`plan_sha256`, and sorted, unique `scopes`, `keys` and `archive_ciphers`
+arrays. Pin independent control reports and include at least one scope and
+one key or cipher. Keep live recovery claims in the separate retirement plan.
+
+Read `evidence.verify.dependency_manifest_sha256`, `dependencies` and
+`blocked_scopes`. The first 64 affected zero-based positions in the approved
+scope list appear in `blocked_scope_indices`. Reconcile every remaining
+dependency using the full report. Unresolved evidence fails the operation.
+Even a completed inventory with zero dependencies has
+`evidence.retire.status=inventory_only` and `deletion_authorized=false`.
+Use a new audit after `valid_until` or if the evidence changes.
 
 ## Verify before retirement
 

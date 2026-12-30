@@ -12071,7 +12071,9 @@ def _rewrap_stopped_groups(
     expect_open=False,
     expect_issuer=False,
     operate=None,
+    detached=False,
 ):
+    assert not detached or operate is not None
     root = root.resolve(strict=True)
     key_id = json.loads(successor.read_text())["active"]
     identity = (root / "root_identity.checkpoint").read_bytes()
@@ -12157,7 +12159,7 @@ def _rewrap_stopped_groups(
         assert len(partial["pending"]) == count - 1
         completion.write_bytes(invoke("--max-envelopes", str(count - 1)))
     else:
-        # Only the admitted controller can mutate a serving fleet member.
+        # The controller holds either live-voter or detached-copy authority.
         # Independently reopen the resulting envelopes in a fresh process.
         evidence = operate(plan, count, invoke)
         completion.write_bytes(invoke())
@@ -12167,7 +12169,13 @@ def _rewrap_stopped_groups(
         assert json.loads(invoke("--max-envelopes", str(count))) == final
     else:
         assert evidence["stores_sha256"] == canonical_json_sha256(final["stores"])
-        assert evidence["requires_cold_rejoin"] is True
+        if detached:
+            assert evidence["detached"] is True
+            assert (
+                not {"voter", "requires_cold_rejoin", "rejoin_sha256"} & evidence.keys()
+            )
+        else:
+            assert evidence["requires_cold_rejoin"] is True
         assert evidence["directory_keys_sha256"] == canonical_json_sha256(
             {name: row["sha256"] for name, row in final["stores"].items()}
         )
@@ -26486,20 +26494,28 @@ def _same_backend_table_recovery(
                     "--cipher",
                     "aes256-gcm",
                 )
-                cli(
-                    "backup",
-                    "rewrap",
-                    "--input",
-                    original,
-                    "--out",
-                    archive,
-                    "--keyring",
-                    writer,
-                    "--new-keyring",
-                    recovery,
-                )
-                original.unlink()
-                writer.unlink()
+                if qualification:
+                    from archive_operation import handoff_archive
+
+                    archive = work / "archive-handoff" / archive.name
+                    handoff_archive(
+                        binary, original, writer, archive, recovery, storage_mode
+                    )
+                else:
+                    cli(
+                        "backup",
+                        "rewrap",
+                        "--input",
+                        original,
+                        "--out",
+                        archive,
+                        "--keyring",
+                        writer,
+                        "--new-keyring",
+                        recovery,
+                    )
+                    original.unlink()
+                    writer.unlink()
                 if not source_encrypted and indexes:
                     assert not contains_marker(archive, markers + indexes.markers)
                 if source_encrypted:

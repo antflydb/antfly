@@ -491,14 +491,9 @@ def serve_standby_restore_observer(
     rings = tuple(rings)
 
     def capture(challenge):
-        try:
-            return _capture(cluster, session, mount, rings, probe, approved, challenge)
-        except Exception as exc:
-            if observation_error is not None:
-                observation_error(exc)
-            raise
+        return _capture(cluster, session, mount, rings, probe, approved, challenge)
 
-    return _OBSERVER.serve(approved, capture)
+    return _OBSERVER.serve(approved, capture, observation_error=observation_error)
 
 
 class StandbyRestoreAdapter(staged.StagedTableRestoreAdapter):

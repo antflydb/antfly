@@ -1104,6 +1104,8 @@ class ZigValidationScopeTests(unittest.TestCase):
                     "zig/bench/consensus/test_native_raft_return_repair.py",
                     "scripts/test_raft_return_receipt.py",
                     "scripts/test_operation_voter.py",
+                    "scripts/test_operation_archive.py",
+                    "scripts/test_operation_detached.py",
                     "scripts/test_operation_rotation.py",
                     "scripts/test_operation_replica.py",
                     "scripts/test_operation_retirement.py",

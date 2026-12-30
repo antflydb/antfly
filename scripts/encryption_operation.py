@@ -56,6 +56,24 @@ def _local(plan, checkpoint):
     return ADAPTERS[plan["operation"]](spec, checkpoint)
 
 
+def _inventory(plan, _checkpoint):
+    from recovery.operation_retirement import InventoryAdapter
+
+    return InventoryAdapter(plan)
+
+
+def _archive(plan, checkpoint):
+    from recovery.operation_archive import ArchiveAdapter
+
+    return ArchiveAdapter(plan, checkpoint)
+
+
+def _detached(plan, checkpoint):
+    from recovery.operation_detached import DetachedAdapter
+
+    return DetachedAdapter(plan, checkpoint)
+
+
 def _replica(plan, _checkpoint):
     from recovery.operation_replica import ReplicaRestoreAdapter
 
@@ -104,14 +122,30 @@ class Capability:
     factory: Callable
     cold_rejoin: bool = False
     cohort: bool = False
+    # A scope which changes the physical ownership boundary must be
+    # explicitly selected in the authenticated spec. Never infer it from
+    # paths, optional fields or the outcome of opening another adapter.
+    explicit: bool = False
+
+    @property
+    def selector(self):
+        return self.scope if self.explicit else ""
 
 
 def _capabilities():
+    yield "local", "reconcile", Capability("retained_inventory", _inventory)
     local = Capability("managed_table", _local, cohort=True)
     yield "local", "restore", Capability("managed_directory", _local, cohort=True)
     for operation in ("migrate", "rewrap", "rotate", "recover", "retire"):
         yield "local", operation, local
+    for operation in ("rewrap", "rotate"):
+        yield (
+            "local",
+            operation,
+            Capability("portable_archive", _archive, explicit=True),
+        )
     for backend in ("raft", "quepaxa"):
+        yield backend, "rewrap", Capability("detached_voter", _detached, explicit=True)
         for operation in ("migrate", "restore"):
             yield backend, operation, Capability("portable_table", _replica, True)
         yield backend, "rewrap", Capability("stopped_voter", _voter, True)
@@ -128,7 +162,16 @@ def _capabilities():
     yield "hot_standby", "rewrap", Capability("stopped_node", _standby_rewrap, True)
 
 
-ROUTES = {(b, op): cap for b, op, cap in _capabilities()}
+def _routes():
+    routes = {}
+    for backend, operation, cap in _capabilities():
+        key = backend, operation, cap.selector
+        require(key not in routes, "ambiguous operation capability")
+        routes[key] = cap
+    return routes
+
+
+ROUTES = _routes()
 
 
 def capabilities():
@@ -142,22 +185,26 @@ def capabilities():
                 backend=backend,
                 operation=operation,
                 scope=cap.scope,
+                spec_scope=cap.selector or None,
                 cold_rejoin=cap.cold_rejoin,
                 cohort=cap.cohort,
             )
-            for (backend, operation), cap in sorted(ROUTES.items())
+            for (backend, operation, _), cap in sorted(ROUTES.items())
         ],
     )
 
 
 def implementation(plan, checkpoint):
-    route = ROUTES.get((plan["backend"], plan["operation"]))
-    require(route is not None, "unsupported replication capability")
+    spec = plan["spec"]
+    require(type(spec) is dict, "unsupported operation scope")
+    selector = spec.get("scope", "")
     require(
-        isinstance(plan["spec"], dict)
-        and (route.cohort or "members" not in plan["spec"]),
+        type(selector) is str and ("scope" not in spec or selector),
         "unsupported operation scope",
     )
+    route = ROUTES.get((plan["backend"], plan["operation"], selector))
+    require(route is not None, "unsupported replication capability or operation scope")
+    require(route.cohort or "members" not in spec, "unsupported operation scope")
     return route.factory(plan, checkpoint)
 
 

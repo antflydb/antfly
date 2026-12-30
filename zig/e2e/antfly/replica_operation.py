@@ -56,10 +56,19 @@ if sys.argv[-1] == "--fixture-lose-stage":
     Cursor.save = save
 try:
     report = encryption_operation.run(sys.argv[2:])
-except OperationFailed as exc:
-    cause = exc.__cause__
-    where = [[Path(f.filename).name, f.lineno] for f in traceback.extract_tb(cause.__traceback__)]
-    print(json.dumps(dict(exc.report, failure=[type(cause).__name__, where])))
+except Exception as exc:
+    # Include failures before a durable claim too. Never serialize exception
+    # messages, arguments, locals, request bodies, or full paths.
+    report = exc.report if isinstance(exc, OperationFailed) else {}
+    failure = []
+    cause = exc
+    for _ in range(4):
+        where = [[Path(f.filename).name, f.lineno] for f in traceback.extract_tb(cause.__traceback__)]
+        failure.append([type(cause).__name__, where])
+        cause = cause.__cause__ or cause.__context__
+        if cause is None:
+            break
+    print(json.dumps(dict(report, failure=failure)))
     sys.exit(1)
 print(json.dumps(report))
 """
@@ -181,6 +190,10 @@ class StagedOperation:
             return interrupted
         assert result.stdout, ("replica controller failed", action, result.returncode)
         report = json.loads(result.stdout)
+        if result.returncode and not report.get("claimed"):
+            raise AssertionError(
+                ("unclaimed operation turn", action, report.get("failure"))
+            )
         assert report.get("plan", {}).get(
             "plan_sha256"
         ) == backup.canonical_json_sha256(self.plan), (action, report.get("error"))
@@ -324,5 +337,9 @@ class ReplicaOperation(StagedOperation):
 
     def observer(self):
         return serve_replica_observer(
-            self.target, self.session, self.plan, quepaxa_samples=self.quepaxa_samples
+            self.target,
+            self.session,
+            self.plan,
+            quepaxa_samples=self.quepaxa_samples,
+            observation_error=self.observation_error,
         )

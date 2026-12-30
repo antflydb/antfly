@@ -711,11 +711,13 @@ def observer(case, monkeypatch):
     case.cluster = cluster
     case.primary = keyring
     case.observe = None
+    case.observer_failures = []
     with replica.serve_replica_observer(
         cluster,
         SimpleNamespace(get=get),
         case.plan,
         quepaxa_samples=LocalCluster.catalog,
+        observation_error=lambda exc: case.observer_failures.append(type(exc).__name__),
     ):
         yield case
 
@@ -789,8 +791,13 @@ def test_operator_reader_requires_exact_mount_reporter_and_endpoint(observer):
     case = observer
     workspace = case.cluster.process_env["TMPDIR"]
     case.cluster.process_env["TMPDIR"] = str(case.checkpoint.parent)
-    with pytest.raises(operations.OperationFailed):
+    with pytest.raises(operations.OperationFailed) as denied:
         case.turn()
+    assert case.observer_failures == ["ValueError"]
+    assert denied.value.report["error"] == "observation_unavailable"
+    serialized = json.dumps(denied.value.report)
+    assert str(case.checkpoint.parent) not in serialized
+    assert "outside approved volume" not in serialized
     assert not case.stage.exists()
     case.cluster.process_env["TMPDIR"] = workspace
     advance_to(case.turn, "publish")

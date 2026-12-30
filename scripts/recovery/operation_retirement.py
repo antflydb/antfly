@@ -22,6 +22,10 @@ report. Hot standby pins standby_refs and an absolute antfly executable for
 offline checkpoint/archive verification. It accepts retained seed inventories,
 never a live voter roster or a promotion request.
 
+The read-only local reconcile operation names only frozen evidence. It may
+report retained dependencies, including mixed live and archived generations.
+It cannot substitute for recovery, authorize retirement or issue clearance.
+
 Use a new operation ID and fresh evidence plan after expiry or replacement.
 The final operator approval confirms only the listed inventory. A cloud or
 key-management controller must separately reconcile its own current holdings.
@@ -206,7 +210,12 @@ class _Cut:
         for recovery in recoveries.values():
             self.expect(recovery["path"], recovery["sha256"])
         streamed = set()
-        if self.binary:
+        if adapter.operation == "reconcile":
+            require(
+                not recoveries and not self.binary,
+                "inventory cannot issue recovery receipts",
+            )
+        elif self.binary:
             require(
                 all(item["audit"] == audit.LOCAL for item in entries)
                 and "voter_recovery" not in recoveries
@@ -263,7 +272,7 @@ class _Cut:
         self.binding = digest(
             [[str(path), list(generation)] for path, generation in self.pins]
         )
-        if not self.binary:
+        if adapter.operation == "retire" and not self.binary:
             _require_voters(
                 adapter.backend,
                 spec["clusters"],
@@ -314,7 +323,13 @@ class _Cut:
         )
         self.check()
         require(
-            result["status"] == audit.CLEAR
+            (
+                result["status"] == audit.CLEAR
+                or (
+                    self.adapter.operation == "reconcile"
+                    and result["status"] == audit.DEPENDENCY
+                )
+            )
             and result["plan_sha256"] == spec["plan_sha256"],
             "retirement blocked by retained dependencies or incomplete recovery",
         )
@@ -338,9 +353,15 @@ class _Cut:
             and sorted(row["cipher"] for row in fleet.get("archive_ciphers", ()))
             == spec["archive_ciphers"]
             and all(
-                row["status"] == audit.CLEAR
-                and not row["dependencies"]
-                and not row["unresolved"]
+                not row["unresolved"]
+                and (
+                    (row["status"] == audit.CLEAR and not row["dependencies"])
+                    or (
+                        self.adapter.operation == "reconcile"
+                        and row["status"] == audit.DEPENDENCY
+                        and row["dependencies"]
+                    )
+                )
                 for row in (*fleet["keys"], *fleet.get("archive_ciphers", ()))
             )
             and all(
@@ -350,7 +371,32 @@ class _Cut:
             ),
             "incomplete retirement reconciliation",
         )
-        if self.binary:
+        observation = {}
+        if self.adapter.operation == "reconcile":
+            # Pin the full report by digest. Keep paths and cloud identifiers
+            # out of the durable receipt and the progress feed.
+            members = 0
+            affected = set()
+            uses = 0
+            for target in (*fleet["keys"], *fleet.get("archive_ciphers", ())):
+                for dependency in target["dependencies"]:
+                    uses += 1
+                    affected.add(dependency["scope_id"])
+            require(
+                bool(uses) == (result["status"] == audit.DEPENDENCY)
+                and affected.issubset(spec["scopes"]),
+                "unattributed inventory dependencies",
+            )
+            observation = dict(
+                dependencies=uses,
+                blocked_scopes=len(affected),
+                blocked_scope_indices=[
+                    i
+                    for i, identity in enumerate(spec["scopes"])
+                    if identity in affected
+                ][:64],
+            )
+        elif self.binary:
             # A verifier archive alone cannot clear unrelated retired keys
             # from a live database. This is a retained seed cut only.
             resources = [
@@ -383,64 +429,14 @@ class _Cut:
             reconciliation_sha256=digest(result),
             key_index_sha256=digest(manifest["key_index"]),
             recovery_members=members,
+            **observation,
             scopes=len(manifest["scopes"]),
             resources=sum(len(scope["resources"]) for scope in manifest["scopes"]),
             valid_until=self.end.strftime("%Y-%m-%dT%H:%M:%SZ"),
         )
 
 
-class RetirementAdapter:
-    operation = "retire"
-
-    def __init__(self, plan, *, clock=_clock):
-        self.backend = plan["backend"]
-        self.clock = clock
-        self.limits = deepcopy(plan["limits"])
-        self.approved = digest(plan)
-        spec = self.spec = deepcopy(plan["spec"])
-        standby = self.backend == "hot_standby"
-        members = "standby_refs" if standby else "clusters"
-        require(
-            self.backend in ("raft", "quepaxa", "hot_standby")
-            and plan["operation"] == self.operation
-            and type(spec) is dict
-            and spec.keys()
-            == {"plan", "plan_sha256", "scopes", "keys", "archive_ciphers", members}
-            | ({"antfly"} if standby else set())
-            and _path(spec["plan"])
-            and valid_nonempty_pin(spec["plan_sha256"])
-            and (not standby or _path(spec["antfly"]))
-            and all(
-                _names(spec[k]) for k in ("scopes", "keys", "archive_ciphers", members)
-            )
-            and spec["scopes"]
-            and spec[members]
-            and (spec["keys"] or spec["archive_ciphers"]),
-            "invalid replicated retirement operation",
-        )
-        self.members = spec[members]
-
-    def describe(self):
-        return dict(
-            scope="retirement:"
-            + digest([self.backend, self.members, self.spec["scopes"]]),
-            dependencies=[
-                "plan:" + self.spec["plan_sha256"],
-                "targets:" + digest([self.spec["keys"], self.spec["archive_ciphers"]]),
-            ],
-            estimated=dict(
-                scopes=len(self.spec["scopes"]),
-                keys=len(self.spec["keys"]),
-                archive_ciphers=len(self.spec["archive_ciphers"]),
-                cohorts=len(self.members),
-            ),
-            prerequisites=[
-                "time-bounded independently pinned inventories and recovery reports",
-                "matching cold recovery on every enrolled member",
-                "explicit approval of the reconciled evidence cut",
-            ],
-        )
-
+class _EvidenceAdapter:
     @contextmanager
     def admit(self, ctx, data):
         require(plan_digest(self, ctx) == self.approved, "retirement plan changed")
@@ -499,6 +495,93 @@ class RetirementAdapter:
         proof = self.cut.verify()
         return Step(self._record(data), evidence=proof)
 
+    def check_completed(self, report, deadline, check_current):
+        """Replays, including status, cannot extend an expired approval."""
+        require(
+            report["plan"]["plan_sha256"] == self.approved, "retirement plan changed"
+        )
+        evidence = report["evidence"]
+        receipt = evidence["retire"]
+        cut = _Cut(
+            self, deadline, check_current, receipt["checked_at"], receipt["valid_until"]
+        )
+        require(
+            cut.binding == evidence["verify"]["inventory_generation_sha256"],
+            "retirement evidence replaced after approval",
+        )
+        proof = cut.verify()
+        require(
+            proof == evidence["verify"]
+            and digest(proof)
+            == evidence["publish"]["verification_sha256"]
+            == receipt["verification_sha256"]
+            and receipt["valid_until"] == proof["valid_until"],
+            "stale retirement evidence",
+        )
+        cut.check()
+
+    def cancel(self, ctx, data):
+        ctx.check()
+        return Step(
+            data,
+            evidence=dict(
+                cancelled=True, keys_destroyed=False, deletion_authorized=False
+            ),
+        )
+
+
+class RetirementAdapter(_EvidenceAdapter):
+    operation = "retire"
+
+    def __init__(self, plan, *, clock=_clock):
+        self.backend = plan["backend"]
+        self.clock = clock
+        self.limits = deepcopy(plan["limits"])
+        self.approved = digest(plan)
+        spec = self.spec = deepcopy(plan["spec"])
+        standby = self.backend == "hot_standby"
+        members = "standby_refs" if standby else "clusters"
+        require(
+            self.backend in ("raft", "quepaxa", "hot_standby")
+            and plan["operation"] == self.operation
+            and type(spec) is dict
+            and spec.keys()
+            == {"plan", "plan_sha256", "scopes", "keys", "archive_ciphers", members}
+            | ({"antfly"} if standby else set())
+            and _path(spec["plan"])
+            and valid_nonempty_pin(spec["plan_sha256"])
+            and (not standby or _path(spec["antfly"]))
+            and all(
+                _names(spec[k]) for k in ("scopes", "keys", "archive_ciphers", members)
+            )
+            and spec["scopes"]
+            and spec[members]
+            and (spec["keys"] or spec["archive_ciphers"]),
+            "invalid replicated retirement operation",
+        )
+        self.members = spec[members]
+
+    def describe(self):
+        return dict(
+            scope="retirement:"
+            + digest([self.backend, self.members, self.spec["scopes"]]),
+            dependencies=[
+                "plan:" + self.spec["plan_sha256"],
+                "targets:" + digest([self.spec["keys"], self.spec["archive_ciphers"]]),
+            ],
+            estimated=dict(
+                scopes=len(self.spec["scopes"]),
+                keys=len(self.spec["keys"]),
+                archive_ciphers=len(self.spec["archive_ciphers"]),
+                cohorts=len(self.members),
+            ),
+            prerequisites=[
+                "time-bounded independently pinned inventories and recovery reports",
+                "matching cold recovery on every enrolled member",
+                "explicit approval of the reconciled evidence cut",
+            ],
+        )
+
     def publish(self, ctx, data):
         proof = self.cut.verify()
         require(proof == ctx.evidence["verify"], "retirement recovery changed")
@@ -531,36 +614,81 @@ class RetirementAdapter:
             ),
         )
 
-    def check_completed(self, report, deadline, check_current):
-        """Replays, including status, cannot extend an expired approval."""
-        require(
-            report["plan"]["plan_sha256"] == self.approved, "retirement plan changed"
-        )
-        evidence = report["evidence"]
-        receipt = evidence["retire"]
-        cut = _Cut(
-            self, deadline, check_current, receipt["checked_at"], receipt["valid_until"]
-        )
-        require(
-            cut.binding == evidence["verify"]["inventory_generation_sha256"],
-            "retirement evidence replaced after approval",
-        )
-        proof = cut.verify()
-        require(
-            proof == evidence["verify"]
-            and digest(proof)
-            == evidence["publish"]["verification_sha256"]
-            == receipt["verification_sha256"]
-            and receipt["valid_until"] == proof["valid_until"],
-            "stale retirement evidence",
-        )
-        cut.check()
 
-    def cancel(self, ctx, data):
-        ctx.check()
+class InventoryAdapter(_EvidenceAdapter):
+    """Account for a pinned set of observations without retirement authority."""
+
+    operation = "reconcile"
+    backend = "local"
+
+    def __init__(self, plan, *, clock=_clock):
+        self.clock = clock
+        self.limits = deepcopy(plan["limits"])
+        self.approved = digest(plan)
+        spec = self.spec = deepcopy(plan["spec"])
+        require(
+            plan["backend"] == self.backend
+            and plan["operation"] == self.operation
+            and type(spec) is dict
+            and spec.keys()
+            == {"plan", "plan_sha256", "scopes", "keys", "archive_ciphers"}
+            and _path(spec["plan"])
+            and valid_nonempty_pin(spec["plan_sha256"])
+            and all(_names(spec[k]) for k in ("scopes", "keys", "archive_ciphers"))
+            and spec["scopes"]
+            and (spec["keys"] or spec["archive_ciphers"]),
+            "invalid retained inventory operation",
+        )
+
+    def describe(self):
+        spec = self.spec
+        return dict(
+            scope="retained-inventory:" + digest(spec["scopes"]),
+            dependencies=[
+                "plan:" + spec["plan_sha256"],
+                "targets:" + digest([spec["keys"], spec["archive_ciphers"]]),
+            ],
+            estimated=dict(
+                scopes=len(spec["scopes"]),
+                keys=len(spec["keys"]),
+                archive_ciphers=len(spec["archive_ciphers"]),
+            ),
+            prerequisites=[
+                "time-bounded independently pinned inventories and reports",
+                "separate verified recovery and retirement approval before key removal",
+            ],
+        )
+
+    def publish(self, ctx, data):
+        proof = self.cut.verify()
+        require(proof == ctx.evidence["verify"], "inventory changed before publication")
+        return Step(
+            self._record(data),
+            evidence=dict(
+                verification_sha256=digest(proof),
+                valid_until=proof["valid_until"],
+                inventory_only=True,
+                deletion_authorized=False,
+            ),
+        )
+
+    def retire(self, ctx, data):
+        proof = self.cut.verify()
+        require(
+            proof == ctx.evidence["verify"]
+            and ctx.evidence["publish"]["verification_sha256"] == digest(proof),
+            "inventory changed after publication",
+        )
+        data = self._record(data)
         return Step(
             data,
             evidence=dict(
-                cancelled=True, keys_destroyed=False, deletion_authorized=False
+                status="inventory_only",
+                dependencies=proof["dependencies"],
+                checked_at=data["observed_at"],
+                valid_until=proof["valid_until"],
+                verification_sha256=digest(proof),
+                keys_destroyed=False,
+                deletion_authorized=False,
             ),
         )

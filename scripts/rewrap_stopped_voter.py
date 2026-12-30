@@ -752,7 +752,13 @@ def rotate_locked(args, root, fd, pins, auth=None):
 
 
 def run(
-    argv=None, *, check_current=None, admit_batch=None, deadline=None, plan_limit=None
+    argv=None,
+    *,
+    check_current=None,
+    admit_batch=None,
+    deadline=None,
+    plan_limit=None,
+    locked_root=None,
 ):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--antfly", default="antfly")
@@ -827,6 +833,19 @@ def run(
         )
     else:
         require(args.retained_profile is None, "unexpected retained profile")
+    if locked_root is not None:
+        # A detached-copy turn keeps this same descriptor locked across the
+        # stopped batch and the independent retained-inventory verifier.
+        import fcntl
+
+        root, fd = locked_root
+        require(
+            root == args.root.absolute()
+            and os.path.samestat(os.fstat(fd), root.lstat()),
+            "changed stopped voter lease",
+        )
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return reconcile(args, root, fd)
     return with_voter_root(args, reconcile)
 
 

@@ -40,7 +40,6 @@ import hashlib
 import json
 import os
 import re
-import secrets
 import subprocess
 import time
 from abc import ABC, abstractmethod
@@ -57,7 +56,7 @@ from .evidence import canonical_json_sha256 as digest, remaining_seconds, unique
 from .generations import current_generations, root_generation, scratch_identity
 from .key_dependency import EnvelopeDependency, archive_ciphers, valid_nonempty_pin
 from .native import check_backup_id, native_report
-from .operation_observer import Observer, SAMPLE_NS, plan_digest
+from .operation_observer import Observer, plan_digest
 from .operations import Step, require
 from .replica_directories import table_directories
 
@@ -472,7 +471,9 @@ def _capture(cluster, session, plan, challenge, quepaxa_samples):
     )
 
 
-def serve_replica_observer(cluster, session, plan, *, quepaxa_samples=None):
+def serve_replica_observer(
+    cluster, session, plan, *, quepaxa_samples=None, observation_error=None
+):
     """Only read via the operator's enrolled cluster, never a URL from a challenge."""
     approved = deepcopy(plan)
     return _OBSERVER.serve(
@@ -480,6 +481,7 @@ def serve_replica_observer(cluster, session, plan, *, quepaxa_samples=None):
         lambda challenge: _capture(
             cluster, session, approved, challenge, quepaxa_samples
         ),
+        observation_error=observation_error,
     )
 
 
@@ -582,30 +584,14 @@ class StagedTableRestoreAdapter(ABC):
         self.authority_fingerprints = (spec["observer_sha256"],)
 
     def _sample(self, ctx, data):
-        ctx.check()
-        challenge = dict(
-            nonce=secrets.token_hex(32),
-            plan=self.approved,
-            phase=ctx.phase,
-            deadline=min(int(ctx.deadline * 1e9), time.monotonic_ns() + SAMPLE_NS),
-            job_id=data.get("job_id"),
-            cursor=data.get("cursor"),
+        row = self.observer.sample(
+            self,
+            ctx,
+            min(262144, ctx.memory_bytes // 16),
+            observe=self.observe,
+            approved=self.approved,
+            restore_position=(data.get("job_id"), data.get("cursor")),
         )
-        response = (
-            self.observe(deepcopy(challenge))
-            if self.observe
-            else self.observer.receive(
-                self.spec, challenge, min(262144, ctx.memory_bytes // 16), ctx.check
-            )
-        )
-        require(
-            type(response) is list
-            and len(response) == 2
-            and response[0] == digest(challenge)
-            and time.monotonic_ns() < challenge["deadline"],
-            "stale replica observation",
-        )
-        row = response[1]
         require(
             isinstance(row, dict) and row["destination_sha256"] == digest(self.dest),
             "wrong replica destination",

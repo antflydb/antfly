@@ -53,12 +53,12 @@ def publish(scope, path):
     path.write_text(json.dumps(scope))
 
 
-def case(backend, path, scope, now, **approval):
+def case(backend, path, scope, now, *, observe=False, **approval):
     state = path.parent / "lifecycle"
     state.mkdir(mode=0o700)
     plan = dict(
         version=1,
-        operation="retire",
+        operation="reconcile" if observe else "retire",
         operation_id=secrets.token_hex(16),
         backend=backend,
         limits=dict(max_rows=1, max_bytes=1 << 20, memory_bytes=8 << 20, concurrency=1),
@@ -82,7 +82,12 @@ def case(backend, path, scope, now, **approval):
     )
 
     def turn(action="advance", **options):
-        adapter = retirement_lifecycle.RetirementAdapter(h.plan, clock=lambda: h.now)
+        factory = (
+            retirement_lifecycle.InventoryAdapter
+            if observe
+            else retirement_lifecycle.RetirementAdapter
+        )
+        adapter = factory(h.plan, clock=lambda: h.now)
         return operations.run(
             h.plan,
             h.slot,
@@ -191,6 +196,58 @@ def standby(inventories, standby_files, standby_cli, tmp_path):
     h.report = tmp_path / scope["report"]
     h.inventory = tmp_path / scope["inventory"]
     return h
+
+
+def inventory_case(inventories, blocked):
+    scope, reports, write, now = inventories
+    # A read-only mixed-provider inventory has no voter or promotion authority.
+    scope["scopes"] = [item for item in scope["scopes"] if item["id"] in ("gcs", "ebs")]
+    scope["fleet_retiring_keys"] = sorted(
+        {key for item in scope["scopes"] for key in item["retiring_keys"]}
+    )
+    if blocked:
+        report = reports["gcs"]
+        target = report["retiring_keys"][0]
+        report["copies"][0].update(kms_key_name=target, required_retiring_keys=[target])
+        report["status"] = audit.DEPENDENCY
+    path = write()
+    publish(scope, path)
+    return case("local", path, scope, now, observe=True)
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_reconcile_observes_but_never_authorizes_retirement(inventories, blocked):
+    h = inventory_case(inventories, blocked)
+    for _ in range(14):
+        result = h.turn()
+        assert "required_approval" not in result
+        if result["finished"]:
+            break
+    assert result["phase"] == "complete"
+    proof = result["evidence"]["verify"]
+    assert proof["dependencies"] == int(blocked)
+    assert proof["blocked_scope_indices"] == ([1] if blocked else [])
+    assert proof["recovery_members"] == 0
+    assert result["evidence"]["publish"]["inventory_only"]
+    assert result["evidence"]["retire"]["status"] == "inventory_only"
+    assert not result["evidence"]["retire"]["deletion_authorized"]
+    assert audit.CLEAR not in json.dumps(result)
+    assert h.turn(action="status") == result
+    replace(h.file)
+    with pytest.raises(ValueError):
+        h.turn(action="status")
+
+
+def test_reconcile_cannot_bind_a_replicated_receipt(inventories):
+    h = inventory_case(inventories, True)
+    h.turn()
+    h.plan["backend"] = "quepaxa"
+    with pytest.raises(ValueError):
+        h.turn()
+    h.plan["backend"] = "local"
+    h.plan["operation"] = "retire"
+    with pytest.raises(ValueError):
+        h.turn()
 
 
 def test_rolling_clear(voters):

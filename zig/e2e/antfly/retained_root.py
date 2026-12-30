@@ -17,6 +17,7 @@
 
 import hashlib
 import json
+import secrets
 import shutil
 import subprocess
 import sys
@@ -535,7 +536,7 @@ def audit_standby_metadata_retirement(
         retiring_keys=["metadata"],
         retiring_archive_ciphers=[],
     )
-    proof = _replay_standby_metadata_plan(scripts, base, scope, result["started_at"])
+    proof = _replay_inventory_plan(scripts, base, scope, result, blocked=True)
     (approved,) = proof["scopes"]
     assert approved["replica_envelopes_sha256"] == register_digest
     assert {
@@ -584,18 +585,116 @@ def _check_standby_metadata_controls(result, controls, copies, expected, owner):
     return refs
 
 
-def _replay_standby_metadata_plan(scripts, base, scope, started_at):
-    plan = base / "standby-plan.json"
+def qualify_inventory_operation(scripts, path, result):
+    """Compare the durable inventory result with the independent fleet verifier."""
+    source = path.read_bytes()
+    cohort = json.loads(source)
+    token = secrets.token_hex(16)
+    state = path.parent / f"inventory-controller-{token}"
+    state.mkdir(mode=0o700)
+    controller = state / "authority"
+    controller.touch(mode=0o600)
+    controller.write_bytes(secrets.token_bytes(32))
+    plan = state / "plan.json"
+    plan.write_text(
+        json.dumps(
+            dict(
+                version=1,
+                backend="local",
+                operation="reconcile",
+                operation_id=token,
+                limits=dict(
+                    max_rows=1,
+                    max_bytes=128 << 20,
+                    memory_bytes=128 << 20,
+                    concurrency=1,
+                ),
+                spec=dict(
+                    plan=str(path.resolve(strict=True)),
+                    plan_sha256=hashlib.sha256(source).hexdigest(),
+                    keys=sorted(cohort["fleet_retiring_keys"]),
+                    archive_ciphers=[],
+                    scopes=sorted(row["id"] for row in cohort["scopes"]),
+                ),
+            )
+        )
+    )
+
+    def invoke(action, *flags):
+        receipt = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                scripts / "encryption_operation.py",
+                action,
+                "--plan",
+                plan,
+                "--state-dir",
+                state,
+                "--controller-secret-file",
+                controller,
+                *flags,
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        assert receipt.returncode == 0, (receipt.stdout[:1024], receipt.stderr[:256])
+        return json.loads(receipt.stdout)
+
+    initial = invoke("plan")
+    final = invoke(
+        "advance", "--if-match", initial["checkpoint_sha256"], "--max-turns", "16"
+    )
+    assert final["phase"] == "complete" and final == invoke("status")
+    assert "required_approval" not in final
+    proof = final["evidence"]["verify"]
+    manifest = result["dependency_manifest"]
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    assert proof["dependency_manifest_sha256"] == hashlib.sha256(canonical).hexdigest()
+    dependencies = sum(len(r["dependencies"]) for r in result["fleet"]["keys"])
+    assert proof["dependencies"] == dependencies
+    assert bool(dependencies) == (result["status"] == "retirement_dependency")
+    assert final["evidence"]["retire"]["status"] == "inventory_only"
+    assert final["evidence"]["retire"]["deletion_authorized"] is False
+    return manifest
+
+
+def qualify_directory_inventory(scripts, inventory, roots, report, target, *, blocked):
+    # Keep an independent copy. The stopped-voter verifier reuses its
+    # output path on the next generation, even after a lost receipt.
+    base = inventory.parent / ("inventory-observation-" + secrets.token_hex(16))
+    base.mkdir(mode=0o700)
+    frozen = base / "inventory.json"
+    frozen.write_bytes(inventory.read_bytes())
+    audit = base / "report.json"
+    audit.write_text(json.dumps(report))
+    scope = dict(
+        id="directories",
+        audit="retained-backup-keys",
+        scope=dict(repository_roots=[], directory_envelope_roots=list(map(str, roots))),
+        inventory=frozen.name,
+        inventory_sha256=hashlib.sha256(frozen.read_bytes()).hexdigest(),
+        report=audit.name,
+        report_sha256=hashlib.sha256(audit.read_bytes()).hexdigest(),
+        key_dependency_version=1,
+        retiring_keys=[target],
+        retiring_archive_ciphers=[],
+    )
+    return _replay_inventory_plan(scripts, base, scope, report, blocked=blocked)
+
+
+def _replay_inventory_plan(scripts, base, scope, report, *, blocked):
+    plan = base / "retained-plan.json"
     plan.write_text(
         json.dumps(
             dict(
                 version=3,
                 require_audit_pins=True,
-                not_before=started_at,
+                not_before=report["started_at"],
                 valid_until=(
                     datetime.now(timezone.utc) + timedelta(minutes=5)
                 ).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                fleet_retiring_keys=["metadata"],
+                fleet_retiring_keys=scope["retiring_keys"],
                 scopes=[scope],
             )
         )
@@ -610,8 +709,8 @@ def _replay_standby_metadata_plan(scripts, base, scope, started_at):
         capture_output=True,
         timeout=30,
     )
-    assert replay.returncode == 1, (replay.stdout, replay.stderr)
-    return json.loads(replay.stdout)["dependency_manifest"]
+    assert replay.returncode == int(blocked), (replay.stdout, replay.stderr)
+    return qualify_inventory_operation(scripts, plan, json.loads(replay.stdout))
 
 
 def _check_directory_retirement(

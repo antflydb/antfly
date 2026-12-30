@@ -344,10 +344,22 @@ def test_operation_discovery_and_dispatch_are_one_contract(capsys):
     assert report["actions"] == list(ops.ACTIONS)
     assert report["terminal"] == list(ops.TERMINAL)
     rows = report["capabilities"]
-    routes = {(r["backend"], r["operation"]): r for r in rows}
-    assert len(rows) == len(routes) == len(tuple(cli._capabilities()))
-    assert routes.keys() == cli.ROUTES.keys()
-    assert set(operation_managed.ADAPTERS) | {"restore"} == set(ops.KINDS)
+    indexed = {(r["backend"], r["operation"], r["spec_scope"] or ""): r for r in rows}
+    assert len(rows) == len(indexed) == len(tuple(cli._capabilities()))
+    assert indexed.keys() == cli.ROUTES.keys()
+    routes = {(b, op): row for (b, op, scope), row in indexed.items() if not scope}
+    explicit = {key for key in indexed if key[2]}
+    assert explicit == {
+        ("raft", "rewrap", "detached_voter"),
+        ("quepaxa", "rewrap", "detached_voter"),
+        ("local", "rotate", "portable_archive"),
+        ("local", "rewrap", "portable_archive"),
+    }
+    for key in explicit:
+        row = indexed[key]
+        assert row["scope"] == row["spec_scope"]
+        assert not row["cold_rejoin"] and not row["cohort"]
+    assert set(operation_managed.ADAPTERS) | {"restore", "reconcile"} == set(ops.KINDS)
     for backend, allowed in (
         ("local", set(ops.KINDS)),
         ("raft", {"migrate", "restore", "rewrap", "rotate", "retire"}),
@@ -362,7 +374,7 @@ def test_operation_discovery_and_dispatch_are_one_contract(capsys):
                     cli.implementation(plan, None)
                 continue
             row = routes[backend, operation]
-            assert row["cohort"] == (backend == "local")
+            assert row["cohort"] == (backend == "local" and operation != "reconcile")
             assert row["cold_rejoin"] == (
                 backend != "local" and operation not in ("recover", "retire")
             )
@@ -372,7 +384,24 @@ def test_operation_discovery_and_dispatch_are_one_contract(capsys):
                     cli.implementation(plan, None)
     assert {b for b, op in routes} == set(ops.BACKENDS)
     for operation in ("migrate", "restore", "rewrap"):
-        assert cli.ROUTES["raft", operation] == cli.ROUTES["quepaxa", operation]
+        assert cli.ROUTES["raft", operation, ""] == cli.ROUTES["quepaxa", operation, ""]
+
+
+@pytest.mark.parametrize("backend", ops.BACKENDS)
+@pytest.mark.parametrize("operation", ops.KINDS)
+@pytest.mark.parametrize(
+    "scope",
+    [None, False, 0, "", [], {}, "unknown", "detached_voter", "portable_archive"],
+)
+def test_scope_is_unambiguous_before_opening_any_store(backend, operation, scope):
+    import encryption_operation as cli
+
+    if scope and type(scope) is str and (backend, operation, scope) in cli.ROUTES:
+        spec = dict(scope=scope, members=[])
+    else:
+        spec = dict(scope=scope)
+    with pytest.raises(ValueError, match="scope"):
+        cli.implementation(dict(backend=backend, operation=operation, spec=spec), None)
 
 
 @pytest.mark.parametrize("action", ("status", "plan", "advance"))

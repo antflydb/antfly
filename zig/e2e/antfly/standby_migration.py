@@ -280,6 +280,8 @@ def _export(work, binary, cli, workload, evidence, archive, key):
         _assert_rows(node, workload)
         _assert_index(node, workload)
         observed = observed or _raw_marker(table, markers)
+        original = work / "standby-source.afe"
+        writer = ha._auth_ring(work, "archive-writer")
         repo = source.root / "export"
         repo.mkdir()
         cli(
@@ -298,9 +300,9 @@ def _export(work, binary, cli, workload, evidence, archive, key):
             "--format",
             "portable",
             "--out",
-            archive,
+            original,
             "--keyring",
-            key,
+            writer,
             "--cipher",
             "aes256-gcm",
         )
@@ -315,8 +317,12 @@ def _export(work, binary, cli, workload, evidence, archive, key):
         )
     finally:
         source.close()
-    # Only the authenticated portable file survives the source deployment.
+    # The donor has stopped. Keep its archive and old key independent
+    # of the receiver's isolated restore inputs and their cleanup.
+    from archive_operation import handoff_archive
+
     assert not repo.exists()
+    handoff_archive(binary, original, writer, archive, key, workload.mode)
     verified = json.loads(
         cli(
             work,
@@ -552,7 +558,8 @@ def migrated_primary(work, monkeypatch, workload: Workload, evidence: Evidence):
         node = cluster.primary
         with TemporaryDirectory(dir=work) as scratch:
             root = Path(scratch).resolve(strict=True)
-            archive, key = root / "standby.afe", ha._auth_ring(root, "archive")
+            archive = root / "archive-handoff" / "standby.afe"
+            key = ha._auth_ring(root, "archive")
             digest, probes = _export(
                 work, binary, cli, workload, evidence, archive, key
             )
