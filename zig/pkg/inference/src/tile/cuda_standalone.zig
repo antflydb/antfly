@@ -539,7 +539,7 @@ pub const paged_causal_tiles_f16 = nativeProfile("paged_causal_prefill_f16_m128n
 pub const dense_bf16_projection_k16_entries = .{ .m16n32 = "antfly_dense_q4_0_bf16_projection_k16_m16n32", .m48n32 = "antfly_dense_q4_0_bf16_projection_k16_m48n32" };
 pub const dense_bf16_projection_k16 = nativeProfile("dense_bf16_projection_k16", "dense_bf16_projection_k16.ptx", "dense_bf16_projection_k16.cu", 80, dense_bf16_projection_k16_entries, &.{ "--fmad=false", "-std=c++17" });
 
-/// Entries of the `lib/tile` dense Q4_0 int8-tile projection (`dense_q4_0_i8_projection`).
+/// Entries of the `lib/tile` dense Q4_0 and Q8_0 int8-tile projection (`dense_q4_0_i8_projection`).
 pub const dense_q4_0_i8_projection_entries = .{
     .quantize = "antfly_quantize_f32_i8_row_tiles",
     .m16n32 = "antfly_dense_q4_0_i8_projection_m16n32",
@@ -549,6 +549,11 @@ pub const dense_q4_0_i8_projection_entries = .{
     .m80n32 = "antfly_dense_q4_0_i8_projection_m80n32",
     .gated_pair_m16 = "antfly_gated_pair_q4_0_i8_row_tiles_m16",
     .gated_pair_m64 = "antfly_gated_pair_q4_0_i8_row_tiles_m64",
+    .q8_m16n32 = "antfly_dense_q8_0_i8_projection_m16n32",
+    .q8_m32n32 = "antfly_dense_q8_0_i8_projection_m32n32",
+    .q8_m48n64 = "antfly_dense_q8_0_i8_projection_m48n64",
+    .q8_m64n48 = "antfly_dense_q8_0_i8_projection_m64n48",
+    .q8_m80n32 = "antfly_dense_q8_0_i8_projection_m80n32",
     .routed_records = "antfly_routed_q8_1_records",
     .routed_m32n128 = "antfly_routed_q4_0_q8_1_records_m32n128",
 };

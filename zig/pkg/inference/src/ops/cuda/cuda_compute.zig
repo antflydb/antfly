@@ -720,6 +720,7 @@ const CudaDispatchRoute = enum {
     dense_cuda,
     f32_cuda,
     q4_i8_tiles,
+    q8_i8_tiles,
 };
 
 const CudaDispatchEpilogue = enum {
@@ -11516,58 +11517,60 @@ test "Q8_0 packed-only uploads take decoder layer projections and keep tables ra
     try std.testing.expect(!q8PackedProjectionWeight("model.layers.0.self_attn.q_proj.weight", storage));
 }
 
-test "CUDA packed-only Q8_0 projections match the GGUF upload at one and several rows" {
+test "CUDA packed-only Q8_0 projections take tensor cores at one row and the int8 tiles bit for bit at several" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
+    const i8_tile = @import("antfly_tile").dense_q4_0_i8_projection;
     var compute = try CudaCompute.testing.init(a);
     defer compute.deinit();
     if (!cudaTensorCoreQuantAvailable(&compute)) return error.SkipZigTest;
     const cb = compute.computeBackend();
     const in_dim = 256;
     const out_dim = 128;
-    var raw: [out_dim * (in_dim / 32) * 34]u8 = undefined;
-    for (0..out_dim * (in_dim / 32)) |block| {
+    const blocks = in_dim / 32;
+    var raw: [out_dim * blocks * 34]u8 = undefined;
+    for (0..out_dim * blocks) |block| {
         const scale: f16 = @floatCast(0.01 + 0.001 * @as(f32, @floatFromInt(block % 7)));
         std.mem.writeInt(u16, raw[block * 34 ..][0..2], @bitCast(scale), .little);
         for (raw[block * 34 + 2 ..][0..32], 0..) |*q, i| q.* = @bitCast(@as(i8, @intCast(@as(i32, @intCast((block * 31 + i * 17) % 255)) - 127)));
     }
     const weight_names = [_][]const u8{ "model.layers.0.mlp.gate_proj.weight", "model.layers.0.mlp.up_proj.weight" };
-    for ([_]bool{ false, true }, 0..) |packed_only, arm| {
-        compute.q8_packed_projections = packed_only;
-        for (weight_names) |name| {
-            var key_buf: [64]u8 = undefined;
-            const key = try std.fmt.bufPrint(&key_buf, "{s}{s}", .{ if (arm == 0) "raw." else "", name });
-            const loaded = weight_source_mod.LoadedWeight{
-                .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "", .allocator = a, .owns_data = false, .owns_shape = false },
-                .quantized = true,
-                .quantized_storage = .{ .tensor_type = .{ .known = .Q8_0 }, .raw_bytes = &raw, .shape = &.{ out_dim, in_dim }, .allocator = a },
-            };
-            try compute.insertWeightFromLoaded(try a.dupe(u8, key), &loaded);
-        }
+    compute.q8_packed_projections = true;
+    for (weight_names) |name| {
+        const loaded = weight_source_mod.LoadedWeight{
+            .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "", .allocator = a, .owns_data = false, .owns_shape = false },
+            .quantized = true,
+            .quantized_storage = .{ .tensor_type = .{ .known = .Q8_0 }, .raw_bytes = &raw, .shape = &.{ out_dim, in_dim }, .allocator = a },
+        };
+        try compute.insertWeightFromLoaded(try a.dupe(u8, name), &loaded);
     }
     compute.q8_packed_projections = false;
     const packed_entry = compute.resident_weights.getPtr(weight_names[0]).?;
     try std.testing.expect(q8PackedOnly(packed_entry));
     try std.testing.expectEqual(@as(usize, raw.len), packed_entry.tc_quant.?.bytes);
-    try std.testing.expect(!q8PackedOnly(compute.resident_weights.getPtr("raw." ++ "model.layers.0.mlp.gate_proj.weight").?));
+    const packed_host = try packQ8_0TensorCore(a, &raw, in_dim, out_dim);
+    defer a.free(packed_host.bytes);
 
-    var input_values: [5 * in_dim]f32 = undefined;
-    for (&input_values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) * 0.05;
-    var expected: [5 * out_dim]f32 = undefined;
-    {
-        var dense: [out_dim * in_dim]f32 = undefined;
-        try quant_codec.dequantizeToFloat32(.{ .known = .Q8_0 }, &raw, &dense);
-        for (0..5) |r| for (0..out_dim) |c| {
-            var sum: f64 = 0;
-            for (0..in_dim) |k| sum += @as(f64, input_values[r * in_dim + k]) * dense[c * in_dim + k];
-            expected[r * out_dim + c] = @floatCast(sum);
-        };
-    }
+    const max_rows = 35;
+    var input_values: [max_rows * in_dim]f32 = undefined;
+    for (&input_values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7) % 23)) - 11)) * 0.05 + @as(f32, @floatFromInt(i / in_dim)) * 0.01;
+    var dense: [out_dim * in_dim]f32 = undefined;
+    try quant_codec.dequantizeToFloat32(.{ .known = .Q8_0 }, &raw, &dense);
     const packed_gate = try cb.getWeight(weight_names[0]);
     defer cb.free(packed_gate);
     const packed_up = try cb.getWeight(weight_names[1]);
     defer cb.free(packed_up);
-    for ([_]usize{ 1, 5 }) |rows| {
+    for ([_]usize{ 1, 5, 35 }) |rows| {
+        // The int8 tiles' chain on the host: records of each 16-row tile.
+        const tiles = (rows + 15) / 16;
+        const records = try a.alloc([i8_tile.record_bytes]u8, tiles * blocks);
+        defer a.free(records);
+        for (0..tiles) |t| for (0..blocks) |b| {
+            var values: [16][32]f32 = @splat(@splat(0));
+            const count = @min(16, rows - t * 16);
+            for (0..count) |r| @memcpy(&values[r], input_values[(t * 16 + r) * in_dim + b * 32 ..][0..32]);
+            records[t * blocks + b] = i8_tile.quantizeRecord(values[0..count]);
+        };
         const input = try cb.fromFloat32Shape(input_values[0 .. rows * in_dim], &.{ @intCast(rows), in_dim });
         defer cb.free(input);
         const single = try cb.linearNoBias(input, packed_gate, rows, in_dim, out_dim);
@@ -11578,9 +11581,22 @@ test "CUDA packed-only Q8_0 projections match the GGUF upload at one and several
         for ([_]CT{ single, pair.first, pair.second }) |output| {
             const actual = try cb.toFloat32(output, a);
             defer a.free(actual);
-            for (actual, expected[0 .. rows * out_dim]) |got, want| try std.testing.expectApproxEqAbs(want, got, 5e-2 + 2e-3 * @abs(want));
+            for (0..rows) |r| for (0..out_dim) |c| {
+                var exact: f64 = 0;
+                for (0..in_dim) |k| exact += @as(f64, input_values[r * in_dim + k]) * dense[c * in_dim + k];
+                const got = actual[r * out_dim + c];
+                if (rows == 1) {
+                    // F16 WMMA: activations rounded to F16.
+                    try std.testing.expectApproxEqAbs(exact, @as(f64, got), 5e-2 + 2e-3 * @abs(exact));
+                } else {
+                    const expected = i8_tile.projectQ8Reference(records[(r / 16) * blocks ..][0..blocks], r % 16, packed_host.bytes, c, out_dim);
+                    try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(got)));
+                    try std.testing.expectApproxEqAbs(exact, @as(f64, got), 0.1 + 1e-2 * @abs(exact));
+                }
+            };
         }
     }
+    try std.testing.expect(compute.dense_q4_0_i8_tiles.q8_projection_calls >= 6);
 }
 
 test "Decide Q8 projection mirrors bind exact encoder roles" {
@@ -24996,6 +25012,24 @@ fn tryQ4_0I8Tiles(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, input: *cons
     return true;
 }
 
+/// A several-row projection over a Q8_0 weight held only in the tensor-core
+/// layout takes the int8 activation tiles (m16n8k32 integer products) rather
+/// than the F16 WMMA kernel: the input is quantized per 32-value block, as
+/// the GGUF q8_1 projections do.
+fn q8I8TilesEligible(self: *const CudaCompute, weight: *const CudaTensor, rows: usize, in_dim: usize, out_dim: usize) bool {
+    if (rows < 2 or !q8PackedOnly(weight) or !dense_q4_0_i8_tiles_mod.supportsDevice(&self.ctx.info)) return false;
+    return dense_q4_0_i8_tiles_mod.q8Accepts(rows, in_dim, out_dim, tcQuantBuffer(weight, .q8_0_hmma).?);
+}
+
+fn tryQ8I8Tiles(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, input: *const CudaTensor, weight: *const CudaTensor, rows: usize, in_dim: usize, out_dim: usize) !bool {
+    if (!q8I8TilesEligible(self, weight, rows, in_dim, out_dim)) return false;
+    var tiles = try stageQ4_0I8Tiles(self, input, rows, in_dim);
+    defer releaseDeviceBuffer(self, &tiles);
+    try self.dense_q4_0_i8_tiles.projectQ8(&self.ctx, dst, tiles, tcQuantBuffer(weight, .q8_0_hmma).?, rows, in_dim, out_dim);
+    self.dispatch_stats.note(self.allocator, .linear_no_bias, .q8_0, .q8_i8_tiles, .none, .none, rows, in_dim, out_dim, 0);
+    return true;
+}
+
 /// Gate and up projections of one input with `activation(gate) * up`
 /// quantized straight into the down projection's tiles, then the down
 /// projection: no F32 intermediate of the FFN width.
@@ -26210,7 +26244,9 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
         switch (quant_type) {
             .known => |known| switch (known) {
                 .Q8_0 => if (if (q8PackedOnly(weight_tensor)) .tc_hmma else q8NoBiasVariant(rows, in_dim, out_dim)) |variant| {
-                    if (try launchQ8TcHmmaNoBias(self, variant, device, input_tensor.buffer, weight_tensor, rows, in_dim, out_dim)) {
+                    if (try tryQ8I8Tiles(self, device, input_tensor, weight_tensor, rows, in_dim, out_dim)) {
+                        // Int8 activation tiles against the tensor-core layout.
+                    } else if (try launchQ8TcHmmaNoBias(self, variant, device, input_tensor.buffer, weight_tensor, rows, in_dim, out_dim)) {
                         self.dispatch_stats.note(self.allocator, .linear_no_bias, .q8_0, .q8_tc_hmma, .none, .none, rows, in_dim, out_dim, 0);
                     } else {
                         try self.kernels.launchLinearQ8_0VariantF32(simtQMatmulFallbackVariant(variant), &self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim);
