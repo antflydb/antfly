@@ -1753,8 +1753,12 @@ For a four-column numeric ledger, the old export can put its first data
 row in the header and number the remaining rows from zero. Compare that
 layout to an empty header followed by all the data rows only when both
 machine readings retain the same PDF rows. Check every digit against both
-tables, including leading zeroes, and require the exact footer. Never
-project these comparison rules into a transcript or a human decision.
+tables, including leading zeroes, and require the exact footer. A sibling
+correction can mark an otherwise completed ledger's OCR task `partial`.
+The same comparison applies when the only reason is `unverified_text_layer`
+and the native layer has complete run and glyph diagnostics. Keep the
+warning and the comparison against both readings in review. Never project
+these comparison rules into a transcript or a human decision.
 
 Private review distinguishes exact readings, matching grids and grids
 with different headings. Inspect each suggestion against the original.
