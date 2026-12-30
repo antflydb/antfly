@@ -4205,6 +4205,12 @@ fn releaseExternalHistory(a: std.mem.Allocator, authority: ExternalAuthority, re
     return authority.advance(authority.ptr, a, record, .{ .history_released = released });
 }
 
+fn uncertainParticipantReply(err: anyerror) bool {
+    return err == error.RaftBatchWriteOutcomeUnknown or
+        err == error.RaftBatchWriteTransportOutcomeUnknown or
+        isTransportUnavailable(err);
+}
+
 fn releaseParticipantReceipts(
     a: std.mem.Allocator,
     worker: ParticipantWorker,
@@ -4285,8 +4291,7 @@ fn deliverExternalPhase(
         } else if (slot.err) |err| {
             // These errors permit observing an existing ACK, never blind
             // resubmission of an ambiguous command.
-            if (isTransportUnavailable(err) or retryStatementDelivery(err) or
-                err == error.RaftBatchWriteOutcomeUnknown or err == error.RaftBatchWriteTransportOutcomeUnknown or
+            if (uncertainParticipantReply(err) or retryStatementDelivery(err) or
                 (operation == .visibility and err == error.EnrichmentWaitTimeout))
             {
                 lost |= bit;
@@ -4460,9 +4465,12 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                 // Losing a receipt-release or final handoff reply cannot
                 // undo a proved anonymous commit. Keep its exact visibility
                 // result without inferring retirement from an absent row.
-                return handoffResolvedTransaction(a, worker, authority, owner, record, options) catch |err| switch (err) {
-                    error.SqlPreparedTransactionNotFound, error.MetadataMutationOutcomeUnknown, error.CommitDecisionUnknown => if (statelessCommitOutcome(record) != null) record else err,
-                    else => err,
+                return handoffResolvedTransaction(a, worker, authority, owner, record, options) catch |err| {
+                    const ambiguous = err == error.SqlPreparedTransactionNotFound or
+                        err == error.MetadataMutationOutcomeUnknown or err == error.CommitDecisionUnknown or
+                        uncertainParticipantReply(err);
+                    if (ambiguous and statelessCommitOutcome(record) != null) return record;
+                    return err;
                 };
             },
         }
@@ -15636,6 +15644,16 @@ test "distributed txn external coordinator freezes authority and resumes every l
         reservation_failure: ?anyerror = null,
         retirement_checks: usize = 0,
 
+        const lost_replies = [_]anyerror{
+            error.SqlPreparedTransactionNotFound,
+            error.MetadataMutationOutcomeUnknown,
+            error.CommitDecisionUnknown,
+            error.RaftBatchWriteOutcomeUnknown,
+            error.RaftBatchWriteTransportOutcomeUnknown,
+            error.ConnectionResetByPeer,
+            error.Timeout,
+        };
+
         fn wrongReader(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: u64) anyerror!StatementResult {
             return error.TestUnexpectedStatusProbe;
         }
@@ -16088,14 +16106,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         graph.operation_id = graph.txn_id;
         graph.manifest_digest = try external_registry.manifestDigest(a, &graph_parts, graph.metadata_incarnation);
         const graph_owner = try graph.owner(a);
-        for ([_]anyerror{
-            error.SqlPreparedTransactionNotFound,
-            error.MetadataMutationOutcomeUnknown,
-            error.CommitDecisionUnknown,
-            error.RaftBatchWriteOutcomeUnknown,
-            error.RaftBatchWriteTransportOutcomeUnknown,
-            error.ConnectionResetByPeer,
-        }) |lost| {
+        for (Harness.lost_replies) |lost| {
             for ([_]u64{ 0, 2 }) |repair| {
                 var delivered: Harness = .{ .handoff_error = lost, .record = .{
                     .identity = graph,
@@ -16187,14 +16198,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         authority.read = Harness.read;
 
         authority.advance = Harness.loseHandoff;
-        for ([_]anyerror{
-            error.SqlPreparedTransactionNotFound,
-            error.MetadataMutationOutcomeUnknown,
-            error.CommitDecisionUnknown,
-            error.RaftBatchWriteOutcomeUnknown,
-            error.RaftBatchWriteTransportOutcomeUnknown,
-            error.ConnectionResetByPeer,
-        }) |lost| {
+        for (Harness.lost_replies) |lost| {
             race = .{ .record = prepared, .handoff_error = lost };
             try std.testing.expectError(lost, recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{}));
             try std.testing.expectEqual(.retired, race.record.phase);
