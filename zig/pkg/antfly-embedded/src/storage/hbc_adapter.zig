@@ -14752,6 +14752,15 @@ pub const HBCIndex = struct {
             self.lifecycle_test.compact_hint_bytes += result.patch_stats.compact_hint_bytes;
             self.lifecycle_test.directory_hint_bytes += result.patch_stats.directory_hint_bytes;
             self.lifecycle_test.window_entries += result.patch_stats.window_entries;
+            // ReleaseFast strips info logs. Emit one compact record at the
+            // publication fence so a configured planner cannot get credit
+            // for an attempted, abandoned or delta-only checkpoint.
+            if (platform.env.getenv("ANTFLY_BENCH_PASSAGE_SCHEDULE") != null) {
+                const published_advice = &result.patch_stats;
+                std.debug.print("passage_publication kind={s} bytes={} page_plan_calls={} page_plan_bytes={} scan_plan_calls={} scan_plan_bytes={} directory_plan_calls={} directory_plan_bytes={}\n", .{
+                    @tagName(build.kind), result.segment_len, published_advice.page_plan_calls, published_advice.page_plan_bytes, published_advice.scan_plan_calls, published_advice.scan_plan_bytes, published_advice.directory_plan_calls, published_advice.directory_plan_bytes,
+                });
+            }
             if (self.lifecycle_test.periods) |periods| periods.record(build.admitted_test_ns.load(.acquire), build.completed_ns);
         }
         // The staged root is retained until build teardown. Report the

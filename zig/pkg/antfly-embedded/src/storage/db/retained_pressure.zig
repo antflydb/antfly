@@ -224,6 +224,17 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     var cache = if (mib == 0) null else try Cache.initFallible(storage_alloc, mib * 1024 * 1024);
     defer if (cache) |*c| c.deinit();
     if (cache) |*c| c.attachResourceManager(manager.?);
+    if (cache) |*c| {
+        const active = c.navigationEnabled();
+        const compact = @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SST_COMPACT_PREFIXES");
+        if (active != @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SST_NAVIGATION") or (compact and !active))
+            return error.UnavailableNavigationBudget;
+        std.debug.print("retained_navigation {f}\n", .{std.json.fmt(.{
+            .enabled = active,
+            .compact = compact,
+            .ceiling = c.combinedLimit(),
+        }, .{})});
+    }
     const db = try DB.openOwned(storage_alloc, path, .{
         .lsm_cache = if (cache) |*c| c else null,
         .resource_manager = manager,

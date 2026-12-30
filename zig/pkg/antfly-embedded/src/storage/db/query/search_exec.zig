@@ -15533,6 +15533,9 @@ fn deriveNativeDenseConstraintsAlloc(
         out.filter_ids = req.filter_ids;
     }
 
+    const DeviceIo = @import("../../benchmark_device_io.zig").SearchIo;
+    const before_filter = DeviceIo.enter(.filter);
+    defer DeviceIo.restore(before_filter);
     const apply_broad_live_docs = apply_live_all_docs and
         !(try canSkipBroadLiveDenseConstraint(req, executor));
     const doc_constraints_start_ns = if (measure) platform_time.monotonicNs() else 0;
@@ -15553,6 +15556,7 @@ fn deriveNativeDenseConstraintsAlloc(
     });
     if (measure) doc_constraints_ns = platform_time.monotonicNs() - doc_constraints_start_ns;
     defer doc_constraints.deinit(alloc);
+    if (before_filter != null) _ = DeviceIo.enter(.mapping);
 
     if (doc_constraints.positive_filter) {
         var mapped: []u64 = &.{};
@@ -19842,6 +19846,11 @@ fn searchDenseInternalScoped(
         };
 
         const stage_io = vectorindex_mod.hbc_index.passage_io;
+        // Device deltas include helper threads. Nested rerank and payload
+        // intervals restore traversal on exit, so no read is counted twice.
+        const DeviceIo = @import("../../benchmark_device_io.zig").SearchIo;
+        const before_traversal = DeviceIo.enter(.traversal);
+        defer DeviceIo.restore(before_traversal);
         const parent_stage = stage_io.enter(.search);
         defer _ = stage_io.enter(parent_stage);
         const hbc_search_start = platform_time.monotonicNs();
@@ -20150,6 +20159,7 @@ fn searchDenseInternalScoped(
             else => return err,
         };
         _ = stage_io.enter(parent_stage);
+        if (before_traversal != null) _ = DeviceIo.enter(.identity);
         profile.hbc_search_ns += platform_time.monotonicNs() - hbc_search_start;
         defer results.deinit();
 
@@ -20262,6 +20272,7 @@ fn searchDenseInternalScoped(
         // predicates; post-processing also consumes the native ID constraints.
         try lookupDenseHitDocOrdinals(alloc, hydration_req, executor, native_constraints.ordinal_hint, hit_vector_ids.items, hits.items, if (collect_hbc_profile) profile else null);
         _ = stage_io.enter(parent_stage);
+        DeviceIo.restore(before_traversal);
         profile.doc_ordinal_lookup_ns += platform_time.monotonicNs() - ordinal_lookup_start;
 
         const postprocess_start = platform_time.monotonicNs();
@@ -20284,6 +20295,8 @@ fn searchDenseInternalScoped(
             if (executor.load_projected_documents != null and candidate_postprocess_req.include_stored and !group_chunk_parents and !unresolved_stored_filters) {
                 const projection_stage = stage_io.enter(.projection);
                 defer _ = stage_io.enter(projection_stage);
+                const before_projection = DeviceIo.enter(.projection);
+                defer DeviceIo.restore(before_projection);
                 const source_profile = try loadMissingProjectedDenseHitDocuments(alloc, candidate_postprocess_req, executor, owned.hits);
                 profile.load_projected_document_ns +|= source_profile.total_ns;
                 projected_source_profile.requested_count += source_profile.requested_count;
@@ -20307,6 +20320,8 @@ fn searchDenseInternalScoped(
         if (postprocess_req.include_stored and !group_chunk_parents) {
             const projection_stage = stage_io.enter(.projection);
             defer _ = stage_io.enter(projection_stage);
+            const before_projection = DeviceIo.enter(.projection);
+            defer DeviceIo.restore(before_projection);
             const source_profile = if (page.deferMembers())
                 try loadMissingProjectedHitDocuments(.primaries, alloc, postprocess_req, executor, result.hits)
             else if (executor.load_page_documents != null)

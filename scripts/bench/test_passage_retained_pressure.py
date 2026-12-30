@@ -84,6 +84,25 @@ def fixture():
 
 
 class RetainedPressureTest(unittest.TestCase):
+    def test_navigation_receipt_requires_an_observed_bounded_table_cache(self):
+        info = dict(enabled=True, compact=False, ceiling=448 * 2**20)
+        observed = [{"table": {}}]
+        pressure.validate_navigation(info, 128, observed)
+        pressure.validate_navigation(None, 128, observed)
+        for invalid in [
+            info | {"enabled": False},
+            info | {"ceiling": 0},
+            info | {"ceiling": 641 * 2**20},
+            info | {"enabled": 1},
+            dict(enabled=False, compact=True, ceiling=1),
+        ]:
+            with self.assertRaises(ValueError):
+                pressure.validate_navigation(invalid, 128, observed)
+        with self.assertRaises(ValueError):
+            pressure.validate_navigation(info, 0, observed)
+        with self.assertRaises(ValueError):
+            pressure.validate_navigation(info, 128, [{}])
+
     def test_release_requires_positive_cost_and_observed_pages(self):
         for observation in [
             dict(released_pages=1),
@@ -246,6 +265,24 @@ class RetainedPressureTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "stage sampling"):
             comparison([fixture(), traced])
+        detailed = fixture()
+        for p in detailed["passes"]:
+            p["io"].update(row["io"])
+            p["stage_io"] = {
+                k: dict(spans=1, reads=0, bytes=0) for k in pressure.DEVICE_STAGES
+            } | row["stage_io"]
+            p["stage_io"]["traversal"] = p["stage_io"]["other"]
+            p["stage_io"]["other"] = dict(spans=1, reads=0, bytes=0)
+        self.assertEqual(
+            1, comparison([detailed])[0]["passes"][0]["stage_io"]["traversal"]["reads"]
+        )
+        with self.assertRaisesRegex(ValueError, "stage sampling"):
+            comparison([detailed, traced])
+        with self.assertRaises(ValueError):
+            pressure.stage_totals([row, detailed["passes"][0]])
+        del detailed["passes"][0]["stage_io"]["mapping"]
+        with self.assertRaisesRegex(ValueError, "incomplete stage"):
+            comparison([detailed])
         del traced["passes"][0]["stage_io"]
         with self.assertRaisesRegex(ValueError, "stage sampling"):
             comparison([traced])

@@ -202,7 +202,7 @@ pub const CatchUp = struct {
 /// This identifies *when* I/O was charged, not which file issued each read.
 /// A reset or missing sample invalidates the measurement, never the search.
 pub const SearchIo = struct {
-    pub const Phase = enum { other, rerank, payload };
+    pub const Phase = enum { other, filter, mapping, traversal, rerank, payload, identity, projection };
     const Bucket = struct {
         spans: u64 = 0,
         reads: u64 = 0,
@@ -210,8 +210,13 @@ pub const SearchIo = struct {
     };
     pub const Totals = struct {
         other: Bucket = .{},
+        filter: Bucket = .{},
+        mapping: Bucket = .{},
+        traversal: Bucket = .{},
         rerank: Bucket = .{},
         payload: Bucket = .{},
+        identity: Bucket = .{},
+        projection: Bucket = .{},
     };
     const supported = @import("builtin").is_test and @import("builtin").os.tag == .linux;
     threadlocal var active: ?*SearchIo = null;
@@ -258,6 +263,10 @@ pub const SearchIo = struct {
         return previous;
     }
 
+    pub fn restore(previous: ?Phase) void {
+        if (previous) |phase| _ = enter(phase);
+    }
+
     pub fn finish(self: *@This(), after: Device) !Totals {
         if (self.invalid or self.current != .other) return error.InvalidSearchIo;
         try self.advance(.other, after);
@@ -268,7 +277,7 @@ pub const SearchIo = struct {
         const base: Device = .{ .reads = 10, .bytes = 40, .writes = 0, .written = 0 };
         var meter: SearchIo = .{ .last = base };
         var now = base;
-        for ([_]Phase{ .rerank, .payload, .rerank, .other }) |phase| {
+        for ([_]Phase{ .filter, .mapping, .traversal, .rerank, .payload, .rerank, .traversal, .identity, .projection, .other }) |phase| {
             now.reads += 1;
             now.bytes += 4;
             try meter.advance(phase, now);
@@ -276,6 +285,10 @@ pub const SearchIo = struct {
         const totals = try meter.finish(now);
         try std.testing.expectEqual(1, totals.payload.reads);
         try std.testing.expectEqual(2, totals.rerank.reads);
+        try std.testing.expectEqual(2, totals.traversal.reads);
+        inline for (.{ "filter", "mapping", "identity", "projection" }) |field| {
+            try std.testing.expectEqual(1, @field(totals, field).reads);
+        }
         try std.testing.expectEqual(4, totals.other.bytes);
         try std.testing.expectError(error.DeviceCounterReset, meter.finish(base));
         try meter.advance(.rerank, now);

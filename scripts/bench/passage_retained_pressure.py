@@ -211,12 +211,57 @@ def validate_admission(samples, memory, cache_mib):
                 raise ValueError("invalid SST index counters")
 
 
+def validate_navigation(policy, cache_mib, admission):
+    if policy is None:  # Receipts from before the navigation experiment.
+        return
+    if (
+        not isinstance(policy, dict)
+        or set(policy) != {"ceiling", "enabled", "compact"}
+        or not cache_mib
+        or not admission
+        or not all("table" in row for row in admission)
+        or type(policy["enabled"]) is not bool
+        or type(policy["compact"]) is not bool
+        or type(policy["ceiling"]) is not int
+        or not 0
+        < policy["ceiling"]
+        <= (cache_mib + (512 if policy["enabled"] else 0)) * 2**20
+        or (policy["compact"] and not policy["enabled"])
+    ):
+        raise ValueError("invalid SST navigation policy")
+
+
+LEGACY_STAGES = ("other", "rerank", "payload")
+DEVICE_STAGES = (
+    *LEGACY_STAGES,
+    "filter",
+    "mapping",
+    "traversal",
+    "identity",
+    "projection",
+)
+
+
+def stage_layout(row):
+    stages = row.get("stage_io")
+    if stages is None:
+        return None
+    if isinstance(stages, dict):
+        for layout in (DEVICE_STAGES, LEGACY_STAGES):
+            if stages.keys() == set(layout):
+                return layout
+    raise ValueError("incomplete stage counters")
+
+
 def stage_totals(rows):
     """Require non-overlapping, complete intervals for every traced request."""
     if all(r.get("stage_io") is None for r in rows):
         return None
     keys = ("spans", "reads", "bytes")
-    totals = {k: dict.fromkeys(keys, 0) for k in ("other", "rerank", "payload")}
+    layout = stage_layout(rows[0])
+    if layout is None:
+        raise ValueError("missing initial stage counters")
+    totals = {k: dict.fromkeys(keys, 0) for k in layout}
     for row in rows:
         stages = row.get("stage_io")
         if not isinstance(stages, dict) or stages.keys() != totals.keys():
@@ -337,6 +382,7 @@ def measure(args):
     samples = []
     memory = []
     admission = []
+    navigation = None
     cache_mib = int(os.environ.get("ANTFLY_BENCH_RETAINED_CACHE_MIB", "0"))
     ledger = os.environ.get("ANTFLY_BENCH_RETAINED_ALLOCATIONS") == "1"
     monitor = (
@@ -370,7 +416,11 @@ def measure(args):
 
         try:
             for line in process.stdout:
-                if "retained_admission " in line:
+                if "retained_navigation " in line:
+                    if navigation is not None or opened:
+                        raise ValueError("unexpected navigation marker")
+                    navigation = json.loads(line.split("retained_navigation ", 1)[1])
+                elif "retained_admission " in line:
                     admission.append(
                         json.loads(line.split("retained_admission ", 1)[1])
                     )
@@ -431,7 +481,18 @@ def measure(args):
     if monitor or memory:
         validate_memory(memory, args.queries, args.passes, args.stride, ledger)
     validate_admission(admission, memory, cache_mib)
+    validate_navigation(navigation, cache_mib, admission)
+    requested = os.environ.get("ANTFLY_EXPERIMENT_SST_NAVIGATION") == "1"
+    compact = os.environ.get("ANTFLY_EXPERIMENT_SST_COMPACT_PREFIXES") == "1"
+    if (
+        (requested or compact or cache_mib)
+        and navigation is None
+        or navigation is not None
+        and (navigation["enabled"] != requested or navigation["compact"] != compact)
+    ):
+        raise ValueError("SST navigation settings did not take effect")
     result = dict(
+        navigation=navigation,
         release_ns=release_ns,
         released_pages=released_pages,
         memory=memory,
