@@ -12086,6 +12086,15 @@ pub const MetadataHttpService = struct {
                 const count = (try store.getTableTransitionFence(group, current.table_id)).range_membership.count;
                 if (count < 2 or count > 4096) return error.InvalidTableTransitionFence;
                 request.deadline_ns = deadline +| count * 2 * std.time.ns_per_s;
+                // Keep both routes live until every donor checkpoint has
+                // been sealed for this receiver. The source worker drains
+                // interrupted deliveries and records the handoff proof.
+                if ((try store.sourceCheckpointActorsFiltered(group, row.donor_group_id, null, true)).len != 0) {
+                    // Parent discovery uses the installer's IO clock. The
+                    // source worker and its HTTP transports run on platform
+                    // time, which can have a different origin on Darwin.
+                    if (!try self.prepareOnlineMergeSourceCheckpoints(a, row, try request.platformDeadline())) return;
+                }
                 return orderSplitAdmission(self, a, term, row, inspector, request);
             }
         } else if (row.phase == .prepare or row.phase == .replay_deltas) {
@@ -12819,7 +12828,10 @@ pub const MetadataHttpService = struct {
         for (prior.ranges) |route| {
             const proof = try driver.discoverProof(false, row.table_contract.table_name, prior.table, route.group, nonce, placements, stores, false, signed, .{ .selected = route }) orelse return error.ReadUnavailable;
             if (!std.meta.eql(proof.placement, route.placement) or proof.primary_root != route.primary_root) return error.StatementPlacementChanged;
-            debt = debt or !proof.drained;
+            if (!proof.drained) {
+                std.log.debug("statement barrier did not drain table={d} group={d} merge={}", .{ prior.table, route.group, merging });
+                debt = true;
+            }
         }
         try driver.checkpoint();
         if (merging) {
@@ -14371,7 +14383,7 @@ pub const MetadataHttpService = struct {
     pub fn admitFreshNativeReplicationBootstrap(self: *MetadataHttpService, deadline_ns: ?u64) !void {
         try ensureCdcWorkPermit(self);
         if (self.cdc_payload_store == null) return error.SourcePayloadStorageUnavailable;
-        _ = try self.ensureTableTopologyProtocolReadyWithContext(.{ .deadline_ns = deadline_ns }, @import("source_control.zig").payload_prewrite_protocol_version);
+        _ = try self.ensureTableTopologyProtocolReadyWithContext(.{ .deadline_ns = deadline_ns }, @import("source_control.zig").native_bootstrap_decoder_floor);
     }
 
     pub fn commitNativeReplicationSnapshotPage(
@@ -29848,6 +29860,7 @@ test "source control requires its coordinated decoder floor before metadata prop
         contract.epoch_attempt_retirement_protocol_version,
         contract.epoch_attempt_progress_protocol_version,
         metadata_topology_protocol.source_restore_guard_version,
+        contract.stream_progress_protocol_version,
     };
     for (floors[0 .. floors.len - 1], floors[1..]) |previous, next|
         try std.testing.expect(previous < next);
@@ -29883,6 +29896,14 @@ test "source control requires its coordinated decoder floor before metadata prop
     const retained = try contract.encodeWrite(a, write);
     defer a.free(retained);
     try std.testing.expectEqual(contract.manifest_protocol_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_source_control = retained }));
+    write.mutation.reserve.source_commit_at_ms = 10;
+    const timed = try contract.encodeWrite(a, write);
+    defer a.free(timed);
+    try std.testing.expectEqual(contract.stream_progress_protocol_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_source_control = timed }));
+    write.mutation = .{ .commit = .{ .sequence = 1, .receipt_digest = @splat(6), .reference = "committed", .applied_at_ms = 11 } };
+    const committed = try contract.encodeWrite(a, write);
+    defer a.free(committed);
+    try std.testing.expectEqual(contract.stream_progress_protocol_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_source_control = committed }));
 }
 
 test "changefeed control requires its coordinated decoder floor before metadata proposal" {

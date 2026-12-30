@@ -2319,6 +2319,7 @@ pub const StreamingReplicationRunner = struct {
             .expected_checkpoint = resume_cut,
             .payload_digest = control.digest(payload),
             .accepted_at_ns = platform_time.realtimeNs(),
+            .source_commit_at_ms = if (transaction.len == 0) null else transaction[transaction.len - 1].commit_timestamp_ms,
         }, requests, snapshot, context);
     }
 

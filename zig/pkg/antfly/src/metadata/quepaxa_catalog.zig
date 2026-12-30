@@ -154,7 +154,7 @@ pub fn isNativeRelationDecoder(version: u16) bool {
 }
 
 pub fn topologyActivationDecoder(version: u16) ?u16 {
-    if (version == topology_protocol.statement_version) return version;
+    if (version == topology_protocol.statement_version or version == topology_protocol.stream_progress_version) return version;
     if (@import("catalog_lifecycle.zig").supportsDecoder(version) or isNativeRelationDecoder(version)) return version;
     return if (version <= table_topology_version)
         0
@@ -1629,8 +1629,8 @@ pub fn Group(comptime Peer: type) type {
 
         // Enroll before taking the first irreversible table fence. A new
         // work owner can recover with a quorum in the same configuration.
-        fn mountedSuccessorActivation(self: *const Self) topology_protocol.Activation {
-            var value = self.topologyActivation(topology_protocol.statement_version);
+        fn mountedSuccessorActivation(self: *const Self, floor: u16) topology_protocol.Activation {
+            var value = self.topologyActivation(@max(floor, topology_protocol.statement_version));
             value.statement_decoder_v1 = true;
             return value;
         }
@@ -1640,12 +1640,13 @@ pub fn Group(comptime Peer: type) type {
         /// A capability append invalidates that prefix like any other write.
         pub fn ensureMountedSuccessorActivation(self: *Self, request: RequestContext) !void {
             try request.ensureActive();
-            const activation = self.mountedSuccessorActivation();
             const cut = try self.readCut();
-            const enrolled = try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, activation.version);
-            if (try self.store.topologyActivation(cut.group)) |prior| {
-                if (prior.satisfies(activation)) return;
-            }
+            const enrolled = try self.enrollDecoderCapabilityAt(cut, statement_decoder_key, topology_protocol.statement_version);
+            const prior = try self.store.topologyActivation(cut.group);
+            // Re-enrollment may follow a newer numeric decoder activation.
+            // Carry that floor forward without treating it as statement proof.
+            const activation = self.mountedSuccessorActivation(if (prior) |value| value.version else 0);
+            if (prior) |value| if (value.satisfies(activation)) return;
             const observed = if (enrolled) try self.readCut() else cut;
             const bytes = try std.json.Stringify.valueAlloc(self.peer.alloc, activation, .{});
             defer self.peer.alloc.free(bytes);
@@ -1655,7 +1656,7 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn mountedSuccessorReady(self: *Self) !bool {
-            const activation = self.mountedSuccessorActivation();
+            const activation = self.mountedSuccessorActivation(topology_protocol.statement_version);
             const applied = try self.store.topologyActivation(self.peer.log.config.group) orelse return false;
             return applied.satisfies(activation) and try self.decoderCapabilityReady(statement_decoder_key, activation.version);
         }
@@ -1853,12 +1854,12 @@ pub fn Group(comptime Peer: type) type {
                 // Only mountedSuccessorActivation can certify statement support
                 // on this backend. Numeric activation cannot confer it.
                 if (activation.statement_decoder_v1 and
-                    !std.meta.eql(activation, self.mountedSuccessorActivation())) return error.WrongCatalogCut;
+                    !std.meta.eql(activation, self.mountedSuccessorActivation(activation.version))) return error.WrongCatalogCut;
                 if (activation.version > table_topology_version) {
                     const decoder = catalogDecoderVersion(activation.version) orelse return error.ApplicationDecoderUnavailable;
                     if (prefix == null) return error.WrongCatalogCut;
                     if (activation.statement_decoder_v1) {
-                        if (!try self.decoderCapabilityReady(statement_decoder_key, activation.version)) return error.ApplicationDecoderUnavailable;
+                        if (!try self.decoderCapabilityReady(statement_decoder_key, topology_protocol.statement_version)) return error.ApplicationDecoderUnavailable;
                     } else if (!std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
                     if (std.mem.indexOfScalar(u16, &ProofPolicy.enrollment_versions, activation.version) != null) {
                         // No proposal has been encoded or dispatched. A failed

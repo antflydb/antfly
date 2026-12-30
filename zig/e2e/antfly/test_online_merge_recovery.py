@@ -1634,6 +1634,7 @@ class CdcUploadFault(OwnerLinkFault):
         self.original = None
         self.merge_permitted = False
         self.acceptance_upload = None
+        self.source_scopes = {}
         self.committed_transactions = {}
         self.source_transactions = {}
         self.reclaimed = threading.Event()
@@ -1663,6 +1664,18 @@ class CdcUploadFault(OwnerLinkFault):
     def block(self, index, body):
         command = self.upload(body)
         with self.lock:
+            # The bind normally precedes the fault. Use the exact committed
+            # actor identity when checking whether its owner is draining.
+            if body.get("_fault_path", "").endswith("/source-scope/control-v1"):
+                intent = body.get("intent") or (body.get("recovery") or {}).get(
+                    "command", {}
+                ).get("intent")
+                if intent:
+                    spec = intent["spec"]
+                    self.source_scopes[self.wire_bytes(spec["binding"])] = {
+                        "actor_table_id": spec["actor_table_id"],
+                        "source_id": spec["source_id"],
+                    }
             if self.healed or not self.armed:
                 return False
             if self.original is not None and not self.merge_permitted:
@@ -1976,6 +1989,25 @@ def test_cdc_seal_fault_holds_only_the_interrupted_frozen_payload():
             "_fault_path": "/internal/groups/7/source-plan/observe-v1",
         },
     )
+
+
+@pytest.mark.parametrize("operation", ("submit", "recover"))
+def test_cdc_fault_identifies_checkpoint_actor_before_upload(operation):
+    fault = CdcUploadFault("cdc_accepted")
+    actor = {"actor_table_id": 11, "source_id": [4] * 32}
+    binding = bytes([1] * 32)
+    intent = {"spec": actor | {"binding": list(binding)}}
+    request = {
+        "_fault_path": "/internal/v1/groups/9/tables/docs/source-scope/control-v1",
+        "operation": operation,
+    }
+    if operation == "submit":
+        request["intent"] = intent
+    else:
+        request["recovery"] = {"command": {"intent": intent}}
+    assert not fault.block(0, request)
+    assert fault.source_scopes == {binding: actor}
+    assert not fault.reply_dropped.is_set()
 
 
 def test_cdc_accepted_fault_matches_committed_upload_without_forwarded_publish():
@@ -2899,9 +2931,13 @@ def test_native_cdc_snapshot_and_stream_survive_cold_metadata_quorum(
         source["require_exact_cutover"] = True
     with requests.Session() as session:
         session.headers["Connection"] = "close"
-        backups._create_cluster_table_when_admitted(
+        published = backups._create_cluster_table_when_admitted(
             cluster, session, table, {"num_shards": 1, "replication_sources": [source]}
         )
+        assert published["statement_ready"] is True
+        [registered] = published["replication_sources"]
+        assert registered["slot_name"] == source["slot_name"]
+        assert registered["publication_name"] == source["publication_name"]
         assert wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
             timeout_s=90,
@@ -2928,9 +2964,41 @@ def test_native_cdc_snapshot_and_stream_survive_cold_metadata_quorum(
         assert wait_until(lambda: has_name("user-2", "Bob"), timeout_s=75), (
             cluster.debug_logs()
         )
+
+        def projected_change():
+            for snapshot in cluster.metadata_snapshots(annotate_names=False):
+                if snapshot is None:
+                    continue
+                for row in snapshot.get("replication_source_statuses", []):
+                    if (
+                        int(row["table_id"]) == cluster.table_ids[table]
+                        and row["source_ordinal"] == 0
+                        and row.get("last_source_commit_at_ms", 0) > 0
+                        and row.get("last_change_applied_at_ms", 0) > 0
+                    ):
+                        return (
+                            row["last_source_commit_at_ms"],
+                            row["last_change_applied_at_ms"],
+                        )
+            return None
+
+        # Wait for the checkpoint itself, since the row can be visible first.
+        before = wait_until(projected_change, timeout_s=60, interval_s=0.5)
+        assert before, cluster.debug_logs()
         cluster.restart_cold_majority(metadata=True, voters=(0, 1))
+        assert wait_until(
+            lambda: projected_change() == before, timeout_s=60, interval_s=0.5
+        ), cluster.debug_logs()
         cdc._run_psql(f"update {provider} set name = 'Robert' where id = 'user-2';")
         assert wait_until(lambda: has_name("user-2", "Robert"), timeout_s=80), (
+            cluster.debug_logs()
+        )
+
+        def update_projected():
+            after = projected_change()
+            return after and after[0] > before[0] and after[1] >= before[1]
+
+        assert wait_until(update_projected, timeout_s=60, interval_s=0.5), (
             cluster.debug_logs()
         )
         cdc._run_psql(f"delete from {provider} where id = 'user-2';")
@@ -3424,9 +3492,9 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
                 donor_index + 1 if donor_index + 1 < len(ranges) else donor_index - 1
             ]["group_id"]
         )
-        physical = next(
-            row["name"] for row in view["tables"] if int(row["table_id"]) == table_id
-        )
+        target = next(row for row in view["tables"] if int(row["table_id"]) == table_id)
+        physical = target["name"]
+        statement_merge = target.get("statement_timeline") is not None
         next_route = coordinator_index(30)
 
         def submit_merge(remaining):
@@ -3444,6 +3512,26 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
                 timeout=min(20, remaining),
             )
 
+        merge_progress = {}
+
+        def active_merge(view):
+            for merge in view["merge_transitions"]:
+                if (
+                    int(merge["donor_group_id"]) != donor
+                    or int(merge["receiver_group_id"]) != receiver
+                ):
+                    continue
+                merge_progress.update(
+                    phase=merge["phase"],
+                    online_phase=(merge.get("online") or {}).get("phase"),
+                    rollback_reason=merge.get("rollback_reason"),
+                )
+                assert merge["phase"] not in ("rolling_back", "rolled_back"), (
+                    f"{merge_progress}\n{cluster.debug_logs()}"
+                )
+                return merge
+            return None
+
         def observe_merge(remaining):
             nonlocal next_route
             route = next_route % len(cluster.metadata_admin_urls)
@@ -3451,11 +3539,7 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             observed = cluster.metadata_snapshot(
                 route, request_timeout_s=min(2, remaining)
             )
-            return any(
-                int(merge["donor_group_id"]) == donor
-                and int(merge["receiver_group_id"]) == receiver
-                for merge in observed["merge_transitions"]
-            )
+            return active_merge(observed) is not None
 
         backups._admit_metadata_transition(submit_merge, observe_merge, timeout_s=45)
         coordinator = coordinator_index(20)
@@ -3467,19 +3551,62 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
 
         if fault.window == "cdc_accepted":
 
+            def transfer_pending():
+                binding = fault.wire_bytes(fault.original["command"]["spec"]["binding"])
+                with fault.lock:
+                    actor = fault.source_scopes.get(binding)
+                if actor is None:
+                    return False
+                assert int(actor["actor_table_id"]) == table_id
+                query = actor | {
+                    "metadata_group_id": owner["metadata_group_id"],
+                    "metadata_incarnation": owner["metadata_incarnation"],
+                    "minimum_applied_index": 1,
+                }
+                try:
+                    result = session.post(
+                        cluster.metadata_admin_urls[coordinator_index(10)]
+                        + "/internal/v1/catalog/source-scope-capture-v1",
+                        headers=backups.internal_service_headers()
+                        | {"X-Antfly-Routing-Remaining-Ms": "1500"},
+                        json={"version": 1, "query": query},
+                        timeout=3,
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    cluster.assert_processes_alive()
+                    return False
+                if result.status_code in (409, 503, 504):
+                    return False
+                assert result.status_code == 200, result.text
+                assert (
+                    result.headers["X-Antfly-Source-Scope-Capture"] == "read-index-v1"
+                )
+                snapshot = result.json()["snapshot"]
+                assert snapshot["spec"]["source_id"] == actor["source_id"]
+                return snapshot.get("checkpoint_transfer", False)
+
             def draining():
                 view = topology_during_recovery()
                 if view is None:
                     return False
-                return any(
-                    int(merge["donor_group_id"]) == donor
-                    and int(merge["receiver_group_id"]) == receiver
-                    and (merge.get("online") or {}).get("phase") == "tail"
-                    for merge in view["merge_transitions"]
-                )
+                merge = active_merge(view)
+                if merge is None:
+                    return False
+                # Statement merges hold the prepare row while the accepted
+                # source transaction drains. Online merges reach the tail.
+                if statement_merge:
+                    return (
+                        merge["phase"] == "prepare"
+                        and merge.get("online") is None
+                        and merge.get("rollback_reason") is None
+                        # Prepare alone only proves merge admission. Hold the
+                        # fault until the actor has ordered its transfer.
+                        and transfer_pending()
+                    )
+                return (merge.get("online") or {}).get("phase") == "tail"
 
             assert wait_until(draining, timeout_s=90, interval_s=0.5), (
-                f"{fault.failed_responses()}\n{cluster.debug_logs()}"
+                f"{merge_progress} {fault.failed_responses()}\n{cluster.debug_logs()}"
             )
             fault.heal()
 
@@ -3487,15 +3614,17 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             view = topology_during_recovery()
             if view is None:
                 return False
+            active_merge(view)
             routes = {
                 int(row["group_id"])
                 for row in view["ranges"]
                 if int(row["table_id"]) == table_id
             }
+            merge_progress["routes"] = sorted(routes)
             return donor not in routes and receiver in routes
 
         assert wait_until(cutover, timeout_s=120, interval_s=0.5), (
-            f"{fault.failed_responses()}\n{cluster.debug_logs()}"
+            f"{merge_progress} {fault.failed_responses()}\n{cluster.debug_logs()}"
         )
         assert fault.reclaimed.wait(60), cluster.debug_logs()
         after = wait_until(
@@ -3539,7 +3668,6 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             "X-Antfly-Catalog-Route-Deadline-Ms": "1000",
         }
 
-        merge_progress = {}
         stale_reply = None
 
         def merge_finished():
@@ -3551,13 +3679,8 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
                 for placement in state["placement_intents"]
                 if int(placement["record"]["group_id"]) == donor
             ]
-            for merge in state["merge_transitions"]:
-                if (
-                    int(merge["donor_group_id"]) == donor
-                    and int(merge["receiver_group_id"]) == receiver
-                ):
-                    merge_progress["phase"] = merge["phase"]
-                    return merge["phase"] == "finalized"
+            if merge := active_merge(state):
+                return merge["phase"] == "finalized"
             # Metadata can collect the terminal transition before this poll.
             # Cutover and reclamation have already been observed, so require
             # the retired donor's placement to be gone as well.
@@ -4783,48 +4906,9 @@ def test_merge_admission_rejects_late_success(uncertain):
 
 @pytest.fixture
 def cdc_destination_policy(cdc_replication_spool, monkeypatch, tmp_path):
-    import hmac
-    import secrets
-
-    from test_standalone_trusted_principal import _token
-
-    path = tmp_path / "cdc-policy.json"
-    secret = secrets.token_hex(32)
-    subject = "cloud_api_key:cdc-fixture"
+    table = f"cdc_origin_{time.time_ns()}"
     target = f"cdc_target_{time.time_ns()}"
-
-    def publish(allow):
-        now = int(time.time())
-        grants = [{"subject": subject, "expires": now + 300, "tables": [target]}]
-        body = json.dumps(
-            {
-                "issuer": "cloudaf",
-                "tenant": "instance",
-                "issued": now,
-                "expires": now + 300,
-                "excluded": [],
-                "grants": grants if allow else [],
-            }
-        )
-        signature = hmac.digest(
-            secret.encode(), b"antfly.destination-policy.v1\0" + body.encode(), "sha256"
-        )
-        tmp = path.with_suffix(".new")
-        tmp.write_text(
-            json.dumps(
-                {
-                    "secrets": [
-                        {"key": "antfly.trusted_principal.secret", "value": secret},
-                        {"key": "antfly.trusted_principal.issuer", "value": "cloudaf"},
-                        {
-                            "key": "antfly.trusted_principal.destinations",
-                            "value": signature.hex() + "." + body,
-                        },
-                    ]
-                }
-            )
-        )
-        tmp.replace(path)
+    path, token, publish = cdc.destination_grant(tmp_path, table, target)
 
     def with_policy(command):
         def wrapped(*args, **kwargs):
@@ -4832,19 +4916,9 @@ def cdc_destination_policy(cdc_replication_spool, monkeypatch, tmp_path):
 
         return wrapped
 
-    publish(True)
     cls = backups.ThreeByThreeBackupCluster
     for method in ("_metadata_command", "_data_command"):
         monkeypatch.setattr(cls, method, with_policy(getattr(cls, method)))
-    table = f"cdc_origin_{time.time_ns()}"
-    token = _token(
-        secret,
-        tenant="instance",
-        subject=subject,
-        tables=[table],
-        operations=["admin"],
-        destination_tables=[target],
-    )
     return table, target, token, publish
 
 

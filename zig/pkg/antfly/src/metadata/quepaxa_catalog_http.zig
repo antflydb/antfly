@@ -1354,7 +1354,8 @@ fn AdapterFor(comptime Group: type) type {
                 version == control.checkpoint_authority.successor_protocol_version or
                 version == topology_protocol.source_successor_retirement_guard_version or
                 version == control.payload_prewrite_protocol_version or
-                version == control.epoch_attempt_progress_protocol_version;
+                version == control.epoch_attempt_progress_protocol_version or
+                version == control.stream_progress_protocol_version;
         }
 
         const ReplicationSourceWorker = @import("quepaxa_replication_source_worker.zig").Worker(CatalogMutation);

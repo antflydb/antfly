@@ -641,7 +641,10 @@ pub const lost_native_settlement_version: u16 = 394;
 /// Earlier pre-release decoders lack the complete two-parent cut or
 /// the prepared registry's indivisible visibility decision.
 pub const statement_version: u16 = 399;
-pub const current_version: u16 = statement_version;
+/// Scoped CDC checkpoints retain the provider commit time and the
+/// observation of destination completion in the same catalog transition.
+pub const stream_progress_version: u16 = @import("source_control.zig").stream_progress_protocol_version;
+pub const current_version: u16 = stream_progress_version;
 
 pub fn indexPublicationBeginVersion(scoped: bool) u16 {
     return if (scoped) index_command_fence_version else index_publication_head_version;
@@ -968,6 +971,11 @@ test "metadata raft apply store statement frontier mounted split requires statem
     other = statement;
     other.statement_decoder_v1 = false;
     try std.testing.expect(!other.satisfies(statement));
+    other.version = stream_progress_version;
+    try std.testing.expect(!other.satisfies(statement));
+    other.statement_decoder_v1 = true;
+    try std.testing.expect(other.satisfies(statement));
+    try std.testing.expect(!statement.satisfies(other));
     other = statement;
     other.version = statement_version - 1;
     try std.testing.expect(!other.satisfies(statement));

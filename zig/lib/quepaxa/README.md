@@ -3235,6 +3235,29 @@ counts and retirement use that binding. Reseeding preserves it. A staged
 restore resolves destinations within the restore plan before consulting
 the live catalog. A caller cannot supply a storage binding in a public route.
 
+[Source control](../../pkg/antfly/src/metadata/source_control.zig) binds a
+nonempty change batch to its provider commit time at reservation. The
+publisher records when it observed destination completion in the same
+catalog command that advances the committed checkpoint. Replays and idle
+polls leave both times unchanged. Decoder 400 adds this evidence. It
+preserves the separate requirement for named statement decoder votes.
+
+A range merge first records its prepare phase and asks the source actor
+to transfer its checkpoint. An in-flight coordinator can deliver an
+existing decision to the participants in its frozen roster while new
+decisions remain fenced. Transfer waits for participant acknowledgments
+and, on commit, the matching publication proof. Cutover requires both
+the incoming and outgoing checkpoint records to agree with the merge
+attempt. Rollback reopens the donor only against the recorded attempt.
+
+The [PostgreSQL interruption test](../../e2e/antfly/test_online_merge_recovery.py)
+restarts the metadata coordinator during upload start, chunk transfer,
+sealing and acceptance. At acceptance the test observes an ordered
+transfer on the source actor before healing the link. All eight cases
+passed on stripped Debug servers, four per engine. The [recovery
+matrix](../../e2e/antfly/replication_recovery_matrix.txt) runs the same
+cases against release candidates.
+
 The [hosted grant scenarios](../../e2e/antfly/test_online_merge_recovery.py)
 cover creating a source with its table and attaching one through the managed
 sources API. Both engines copied the initial row, lost the metadata worker,
