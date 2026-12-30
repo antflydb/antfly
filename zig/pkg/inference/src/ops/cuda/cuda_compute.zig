@@ -32567,10 +32567,12 @@ fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: u
     const planned_f16 = allow_planned_f16 and f16_shape and f16_requested and self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
         (if (self.gemma4.native_plan) |plan| plan.vision_f16 else false);
     const sm121 = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
-    const tiled_vision = allow_planned_f16 and num_heads == 16 and head_dim == 72;
-    // Width-72 vision attention takes the F16 tensor-core tiles in place of
-    // the F32 vendor products; ANTFLY_INFERENCE_CUDA_ATTENTION_TILES=0
-    // restores them.
+    // Width-72 vision attention, and reduced-precision attention past 8,192
+    // keys at any tile width (an image at its largest budget: 9,882 patches),
+    // takes the F16 tensor-core flash tiles (one pass over the keys, F32
+    // online softmax and accumulation) in place of the F32 vendor products.
+    const long_reduced = allow_planned_f16 and seq_len > 8192;
+    const tiled_vision = allow_planned_f16 and ((num_heads == 16 and head_dim == 72) or long_reduced);
     if (tiled_vision) {
         const q = tensorFromCt(q_ct);
         const k = tensorFromCt(k_ct);
@@ -63567,6 +63569,71 @@ test "CUDA tiled F32 unmasked attention takes sequences past 8192 keys and match
             try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), actual[row * hidden + head * dim + column], 0.00002);
         }
     };
+}
+
+test "CUDA reduced attention past 8192 keys takes the F16 flash tiles and matches F64 as the F32 routes do" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    if (compute.ctx.info.compute_major < 8) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    // Both tile widths of the Gemma 4 towers at the largest image budget
+    // (1,098 tokens, 9,882 patches).
+    for ([_][2]usize{ .{ 2, 64 }, .{ 2, 72 } }) |shape_case| {
+        const sequence = 9882;
+        const heads = shape_case[0];
+        const dim = shape_case[1];
+        const hidden = heads * dim;
+        const count = sequence * hidden;
+        const q_data = try a.alloc(f32, count);
+        defer a.free(q_data);
+        const k_data = try a.alloc(f32, count);
+        defer a.free(k_data);
+        const v_data = try a.alloc(f32, count);
+        defer a.free(v_data);
+        for (q_data, k_data, v_data, 0..) |*q, *k, *v, i| {
+            q.* = @sin(@as(f32, @floatFromInt(i)) * 0.113) * 0.75;
+            k.* = @cos(@as(f32, @floatFromInt(i * 3)) * 0.071) * 0.5;
+            v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 127)) - 63)) / 64;
+        }
+        const shape = [_]i32{ sequence, @intCast(hidden) };
+        const q = try cb.fromFloat32Shape(q_data, &shape);
+        defer cb.free(q);
+        const k = try cb.fromFloat32Shape(k_data, &shape);
+        defer cb.free(k);
+        const v = try cb.fromFloat32Shape(v_data, &shape);
+        defer cb.free(v);
+        const launches = compute.stats.attention_tiles_f16_launches;
+        const result = try sdpaUnmaskedReduced(&compute, q, k, v, 1, sequence, heads, dim);
+        defer cb.free(result);
+        try std.testing.expectEqual(launches + 1, compute.stats.attention_tiles_f16_launches);
+        const actual = try cb.toFloat32(result, a);
+        defer a.free(actual);
+        const scores = try a.alloc(f64, sequence);
+        defer a.free(scores);
+        // The same bound as the F32 routes': measured 3.0e-6 (width 64)
+        // and 2.2e-6 (width 72) on a GB10.
+        var worst: f64 = 0;
+        for (0..heads) |head| for ([_]usize{ 0, sequence / 2, sequence - 1 }) |row| {
+            var maximum: f64 = -std.math.inf(f64);
+            for (scores, 0..) |*score, key| {
+                score.* = 0;
+                for (0..dim) |column| score.* += @as(f64, q_data[row * hidden + head * dim + column]) * @as(f64, k_data[key * hidden + head * dim + column]);
+                score.* /= @sqrt(@as(f64, @floatFromInt(dim)));
+                maximum = @max(maximum, score.*);
+            }
+            var denominator: f64 = 0;
+            for (scores) |score| denominator += @exp(score - maximum);
+            for (0..dim) |column| {
+                var expected: f64 = 0;
+                for (scores, 0..) |score, key| expected += @exp(score - maximum) / denominator * @as(f64, v_data[key * hidden + head * dim + column]);
+                worst = @max(worst, @abs(expected - actual[row * hidden + head * dim + column]));
+            }
+        };
+        std.debug.print("reduced attention d{d} 9882 keys: max |F16 tiles - F64| = {e}\n", .{ dim, worst });
+        try std.testing.expect(worst < 0.00002);
+    }
 }
 
 test "Gemma4 CUDA raw Q4 upload avoids mirrors and preserves prefill and decode" {
