@@ -128,7 +128,7 @@ def _process(cluster, primary):
     return proc
 
 
-def _directory(binary, root, owner, ring, deadline, pins, material):
+def _directory(binary, root, owner, ring, deadline, pins, material, memory_bytes):
     """Read only a private, single-key ring. Do not return key material."""
     _scope(root)
     path = Path(ring)
@@ -149,6 +149,7 @@ def _directory(binary, root, owner, ring, deadline, pins, material):
     report = native_report(
         verification_command(binary, root, owner, path),
         remaining_seconds(deadline),
+        memory_bytes=memory_bytes,
     )
     dependency = EnvelopeDependency.directory_receipt(report, owner=owner, path=root)
     require(
@@ -167,7 +168,15 @@ def _directory(binary, root, owner, ring, deadline, pins, material):
 
 
 def _enrollment(
-    cluster, mount, rings, archive_keyring, *, primary, deadline, prior=None
+    cluster,
+    mount,
+    rings,
+    archive_keyring,
+    *,
+    primary,
+    deadline,
+    memory_bytes,
+    prior=None,
 ):
     """Authenticate the stores and retain only identities and commitments."""
     node = cluster.primary
@@ -208,6 +217,7 @@ def _enrollment(
         deadline,
         pins,
         material,
+        memory_bytes,
     )
     workflow = _directory(
         binary[-1][0],
@@ -217,6 +227,7 @@ def _enrollment(
         deadline,
         pins,
         material,
+        memory_bytes,
     )
     require(
         metadata["store"] != workflow["store"]
@@ -280,6 +291,8 @@ def standby_restore_destination(cluster, mount, rings, archive_keyring, expected
         archive_keyring,
         primary=False,
         deadline=time.monotonic() + SAMPLE_NS / 1e9,
+        # Before plan creation use the smallest lifecycle memory allowance.
+        memory_bytes=4 << 20,
     )
     return dict(
         dest,
@@ -402,6 +415,7 @@ def _capture(cluster, session, mount, rings, probe, plan, challenge):
         spec["archive_keyring"] if not primary and not challenge["job_id"] else None,
         primary=primary,
         deadline=deadline,
+        memory_bytes=plan["limits"]["memory_bytes"],
         prior=dest,
     )
     require(
@@ -453,6 +467,7 @@ def _capture(cluster, session, mount, rings, probe, plan, challenge):
                 None,
                 primary=primary,
                 deadline=deadline,
+                memory_bytes=plan["limits"]["memory_bytes"],
                 prior=dest,
             ),
             "enrollment changed during recovery verification",

@@ -265,7 +265,9 @@ class VoterRecoveryAdapter(RetainedCohort):
                 self.owners[name],
                 Path(self.spec["keyring"]),
             )
-            row = native_report(command, deadline=ctx.deadline)
+            row = native_report(
+                command, deadline=ctx.deadline, memory_bytes=ctx.memory_bytes
+            )
             require(
                 row == self.entries[name], "detached recovery differs from enrollment"
             )

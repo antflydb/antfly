@@ -46,7 +46,7 @@ from . import lifecycle, managed, operation_restore as restore, operations
 from .authority import managed_inputs, pin_file, read_bytes
 from .evidence import canonical_json_sha256 as digest, unique_fields
 from .generations import current_generations
-from .operation_managed import ADAPTERS
+from .operation_managed import ADAPTERS, managed_cold_bytes
 from .operations import Step, require
 
 # Leave room for both historical receipts and the private replay state.
@@ -350,7 +350,7 @@ class FleetAdapter:
         for peer in self.order:
             if peer in published:
                 turn.confirm_published(peer, published[peer])
-            elif peer != key or not ctx.retry:
+            elif peer != key or not ctx.dispatched(key):
                 turn.confirm(peer, "verify")
         result = turn.call(key, "publish", advance=True)
         published[key] = result.evidence
@@ -380,7 +380,7 @@ class FleetAdapter:
         for peer in self.order:
             if peer in retired:
                 turn.confirm_removed(peer, retired[peer])
-            elif not (armed and ctx.retry and peer == key):
+            elif not (armed and ctx.dispatched(key) and peer == key):
                 turn.confirm_published(peer, turn.receipt(peer, "publish"))
         if not armed:
             data["retirement_gate"] = gate
@@ -399,8 +399,23 @@ class FleetAdapter:
         # Visit the whole cohort independently of the execution cursor.
         data.pop("execute_pending", None)
         for peer, proof in cancelled.items():
-            if "retained_stage" in proof:
+            if self.restoring:
+                self.adapters[peer].check_cleanup(
+                    turn.context(peer, "cancel"), data["states"][peer], proof
+                )
+            elif "retained_stage" in proof:
                 turn.confirm_retained_stage(peer, proof["retained_stage"])
+            elif (
+                self.operation in ("rotate", "rewrap")
+                and "cancelled_version" in proof
+                or self.operation == "migrate"
+                and "removed" in proof
+            ):
+                require(
+                    data["states"][peer]["phase"] == "cancelled"
+                    and turn.call(peer, "cancel").evidence == proof,
+                    "member cancellation receipt changed",
+                )
         key, result = turn.batch()
         if result.done:
             cancelled[key] = result.evidence
@@ -488,7 +503,11 @@ class _BarrierBudget:
 
     def limits(self, key):
         limits = dict(self.fleet.plans[key]["limits"])
-        if self.sizes and (self.fleet.restoring or self.ctx.phase != "execute"):
+        if self.sizes and (
+            self.fleet.restoring
+            or self.fleet.operation == "rewrap"
+            or self.ctx.phase != "execute"
+        ):
             # Bound native expansion before dispatch. Leave enough room for
             # every sibling, including ones yet to produce their first page.
             remaining = self.ctx.max_bytes - sum(self.sizes.values()) + self.sizes[key]
@@ -511,27 +530,20 @@ class _BarrierBudget:
     def managed(self, key, pin):
         if self.ctx.phase == "cancel":
             return
-        files = []
-        if pin.stage is not None:
-            files.extend(pin.stage[2][1:])
-        if pin.active is not None:
-            files.append(pin.active[1])
-        # Historical reads authenticate the predecessor as well as the
-        # current table. Other operations only inspect predecessor metadata.
-        if (
-            self.fleet.operation in ("recover", "retire")
-            and pin.predecessor is not None
-        ):
-            files.append(pin.predecessor[1])
-        sizes = [generation[2] for generation in files if generation is not None]
-        if sizes:
+        size = managed_cold_bytes(pin, self.fleet.adapters[key].plan)
+        if size is not None:
             require(
-                max(sizes) <= self.fleet.plans[key]["limits"]["max_bytes"],
+                size <= self.fleet.plans[key]["limits"]["max_bytes"],
                 "managed member exceeds byte limit",
             )
-            self.sizes[key] = sum(sizes)
+            self.sizes[key] = size
             self.check()
-            self.data.setdefault("cold_bytes", {})[key] = self.sizes[key]
+            # Publish only committed reservations. Exclude the one-byte
+            # placeholders used for members which have not yet been seen.
+            # A reclaimed predecessor can reduce the next cold footprint.
+            measured = self.data.setdefault("cold_bytes", {})
+            measured[key] = self.sizes[key]
+            self.data["bytes"] = sum(measured.values())
 
 
 class _Turn:
@@ -618,12 +630,18 @@ class _Turn:
         return self.ctx.evidence[phase]["receipts"][key]
 
     def context(self, key, phase, *, advance=False):
+        require(
+            not advance or self.ctx.dispatch_member in (None, key),
+            "fleet dispatch belongs to a different member",
+        )
         return replace(
             self.ctx,
             operation_id=key,
             phase=phase,
             check_current=self.check,
             retry=advance and self.ctx.retry,
+            dispatch_member=self.ctx.dispatch_member if advance else None,
+            save_dispatch=self.ctx.save_dispatch if advance else None,
             evidence={stage: self.receipt(key, stage) for stage in self.ctx.evidence},
             **self.budget.limits(key),
         )
@@ -636,7 +654,7 @@ class _Turn:
                 # Keep every sibling pinned while this one changes generation.
                 self.held.pop(key, None)
 
-        def retain(pin, authority):
+        def retain(pin, authority, *, reserve_only=False):
             with self.guard:
                 self.check()
                 if pin is not None:
@@ -644,8 +662,12 @@ class _Turn:
                         pin.identity == self.fleet.mounts[key].identity,
                         "member reopened on a different store",
                     )
-                    self.held[key] = pin
+                    # Admit the full footprint under the shared lock before
+                    # a cold read starts. The adapter owns the live pin until
+                    # close, including the unlink in an approved retirement.
                     self.budget.managed(key, pin)
+                    if not reserve_only:
+                        self.held[key] = pin
                 else:
                     for path, _ in authority:
                         self.fleet.check_restore_input(path)
@@ -848,19 +870,7 @@ class _Turn:
                         "restore staging changed",
                     )
                 if key in self.data.get("retired", {}):
-                    retained = not restore.path_absent(member.parent / state["stage"])
-                    if retained:
-                        member._stage(ctx, state)
-                    require(
-                        self.data["retired"][key]
-                        == dict(
-                            published=True,
-                            tree_sha256=tree["tree_sha256"],
-                            private_staging_retained=retained,
-                            source_retired=False,
-                        ),
-                        "restore cleanup receipt changed",
-                    )
+                    member.check_cleanup(ctx, state, self.data["retired"][key])
 
             check()
             # Authenticate the whole tree once under its leases. Metadata
@@ -896,7 +906,12 @@ class _Turn:
         ):
             require(member.table not in db.list_tables(), "cancelled stage published")
             actual = lifecycle._verified_stage(
-                db, member.plan, stage, secret, pin.pin_stage
+                db,
+                member.plan,
+                stage,
+                secret,
+                pin.pin_stage,
+                operation_id=self.data["states"][key].get("adopted_owner", key),
             )
             require(
                 stage == dict(actual, file_id=stage["file_id"], rows=stage["rows"]),
@@ -945,7 +960,7 @@ class _Turn:
                 secret,
                 False,
                 None,
-                pin_predecessor=pin.pin_predecessor,
+                pin_predecessor=member.predecessor_pin(ctx, pin, check),
                 pin_active=pin.pin_cold_active,
                 deadline=ctx.deadline,
             )
@@ -967,6 +982,7 @@ class _Turn:
             )
             check()
         self.held[key] = pin
+        self.budget.managed(key, pin)
         self.check()
 
     def finish(self, field):
@@ -975,12 +991,23 @@ class _Turn:
             return Step(self.data, done=False)
         receipts = self.data.pop(field)
         if self.fleet.restoring and field in ("retired", "cancelled"):
-            for key, member in self.fleet.adapters.items():
-                receipts[key]["unclaimed_staging_present"] = member.has_unclaimed_stage(
+            unclaimed = {
+                key: member.has_unclaimed_stage(
                     self.context(key, self.ctx.phase),
                     self.data["states"][key],
                     self.fleet.mounts[key].identity,
                 )
+                for key, member in self.fleet.adapters.items()
+            }
+            # A sibling inventory may block. Recheck every claimed stage
+            # after the last scan, including those released in prior turns.
+            for key, member in self.fleet.adapters.items():
+                member.check_cleanup(
+                    self.context(key, self.ctx.phase),
+                    self.data["states"][key],
+                    receipts[key],
+                )
+                receipts[key]["unclaimed_staging_present"] = unclaimed[key]
         proof = self.fleet._receipt(self.ctx.phase, receipts)
         self.check()
         return Step(self.data, evidence=proof)

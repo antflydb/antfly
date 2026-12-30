@@ -1,0 +1,104 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Bounded report collection with isolated local Python workers."""
+
+import json
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from recovery import drills, native
+
+
+def _worker(source):
+    return [sys.executable, "-IB", "-c", "import sys, os, time\n" + source]
+
+
+def test_report_drains_stdout_while_sending_a_large_request(tmp_path):
+    request = b"a" * (512 << 10)
+    source = """
+sys.stdout.buffer.write(b" " * (512 << 10))
+sys.stdout.buffer.flush()
+payload = sys.stdin.buffer.read()
+print(len(payload))
+"""
+    assert native.native_report(
+        _worker(source), 5, request=request, scratch=tmp_path, memory_bytes=32 << 20
+    ) == len(request)
+    assert not list(tmp_path.iterdir())
+
+
+def test_exact_native_report_limit_and_predecode_rejection(monkeypatch):
+    limit = 128 << 10
+    source = f'sys.stdout.write("{{}}".ljust({limit}))'
+    budget = limit * 32
+    assert native.native_report(_worker(source), 5, memory_bytes=budget) == {}
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            json, "loads", lambda *a, **kw: pytest.fail("oversized JSON decoded")
+        )
+        # The extra byte must abort collection even if the worker keeps its
+        # output pipe open and never consumes the controller's request.
+        over = source + '\nsys.stdout.write(" ")\nsys.stdout.flush()\ntime.sleep(30)'
+        with pytest.raises(ValueError, match="exceeds memory budget"):
+            native.native_report(
+                _worker(over), 5, memory_bytes=budget, request=b"x" * (512 << 10)
+            )
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_expired_worker_is_reaped_with_the_expected_deadline_error(closed):
+    command = _worker(("os.close(1)\n" if closed else "") + "time.sleep(30)")
+    with pytest.raises(subprocess.TimeoutExpired):
+        native.native_report(command, 0.1, memory_bytes=4 << 20)
+    with pytest.raises(TimeoutError, match="native command expired"):
+        native.native_report(
+            command, 30, deadline=time.monotonic() + 0.1, memory_bytes=4 << 20
+        )
+
+
+def test_rejected_report_does_not_expose_diagnostics_or_parse_invalid_evidence():
+    source = """
+os.close(0)
+print("sensitive")
+print("sensitive", file=sys.stderr)
+sys.exit(7)
+"""
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        native.native_report(
+            _worker(source), 5, memory_bytes=4 << 20, request=b"q" * (512 << 10)
+        )
+    assert failure.value.returncode == 7
+    assert failure.value.stdout is None and failure.value.stderr is None
+    with pytest.raises(ValueError, match="repeated JSON field"):
+        native.native_report(
+            _worker("""print('{"a":1,"a":2}')"""), 5, memory_bytes=4 << 20
+        )
+
+
+def test_archive_cli_receipt_limit_preserves_unbounded_drill_diagnostics(tmp_path):
+    args = SimpleNamespace(antfly=sys.executable, timeout_seconds=5)
+    bounded = drills.recovery_cli(args, tmp_path, report_memory_bytes=4 << 20)
+    with pytest.raises(ValueError, match="exceeds memory budget"):
+        bounded(*_worker('print("a" * (129 << 10))')[1:])
+    rejected = bounded(*_worker('print("private", file=sys.stderr)\nsys.exit(7)')[1:])
+    assert rejected.returncode == 7 and rejected.stderr is None
+    normal = drills.recovery_cli(args, tmp_path)
+    result = normal(*_worker('print("denied", file=sys.stderr)\nsys.exit(7)')[1:])
+    assert result.returncode == 7 and result.stderr == b"denied\n"

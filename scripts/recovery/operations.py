@@ -53,6 +53,16 @@ KINDS = ("migrate", "rotate", "rewrap", "recover", "restore", "reconcile", "reti
 BACKENDS = ("local", "raft", "quepaxa", "hot_standby")
 MAX_CHECKPOINT = 256 * 1024
 MAX_VERIFIERS = 8
+_DISPATCH = "_dispatch_intent"
+_ERRORS = (
+    "deadline",
+    "interrupted",
+    "busy",
+    "rejected",
+    "io",
+    "adapter",
+    "observation_unavailable",
+)
 _TAG = b"antfly/encryption/operation/v1\0"
 
 
@@ -67,6 +77,15 @@ def _number(value, minimum=1, maximum=2**63 - 1):
 
 def _text(value):
     return isinstance(value, str) and 0 < len(value) <= 1024 and value.isprintable()
+
+
+def valid_operation_id(value):
+    """Only a nonzero 16-byte identity may name a journal or member."""
+    return (
+        type(value) is str
+        and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+        and int(value, 16) != 0
+    )
 
 
 def _json(value):
@@ -97,6 +116,23 @@ class Context:
     retry: bool
     controller_sha256: str | None = None
     concurrency: int = 1
+    dispatch_member: str | None = None
+    save_dispatch: Callable[[str], None] | None = None
+
+    def dispatched(self, member=None):
+        """A failed admission can claim a turn without reaching its writer."""
+        return self.retry and self.dispatch_member == (member or self.operation_id)
+
+    def before_dispatch(self):
+        """Durably bind one writer to the exact approved input after preflight."""
+        self.check()
+        if not self.dispatched():
+            require(
+                self.dispatch_member is None and self.save_dispatch is not None,
+                "operation has no matching dispatch authority",
+            )
+            self.save_dispatch(self.operation_id)
+        self.check()
 
     def check(self):
         lifecycle.check_deadline(self.deadline)
@@ -110,9 +146,7 @@ def describe(plan, adapter):
         and set(plan)
         == {"version", "operation_id", "operation", "backend", "limits", "spec"}
         and _number(plan["version"], 1, 1)
-        and _text(plan["operation_id"])
-        and re.fullmatch("[0-9a-f]{32}", plan["operation_id"])
-        and int(plan["operation_id"], 16) != 0
+        and valid_operation_id(plan["operation_id"])
         and plan["operation"] in KINDS
         and plan["backend"] in BACKENDS
         and type(plan["spec"]) is dict,
@@ -209,6 +243,49 @@ def _read(directory, path, secret):
     return saved["state"]
 
 
+def _progress(state):
+    return {k: v for k, v in state["data"].items() if k != _DISPATCH}
+
+
+def _intent(state, member):
+    # The plan fixes the destination name and key identities. Private
+    # progress fixes the actual staged name or predecessor and the precise
+    # member cut (including earlier sibling receipts). Attempt counts,
+    # pauses and error reports may change while this intent is outstanding.
+    return dict(
+        member=member,
+        binding=digest(
+            [
+                state["slot"],
+                state["plan"]["plan_sha256"],
+                state["phase"],
+                member,
+                state["evidence"],
+                _progress(state),
+            ]
+        ),
+    )
+
+
+def _writer_phase(state):
+    plan = state["plan"]
+    if plan["backend"] in ("raft", "quepaxa"):
+        # Arming the native rotation slot is a read-only observation.
+        # Only the following submission may leave a pending writer.
+        return (
+            plan["operation"] == "rotate"
+            and state["phase"] == "publish"
+            and "source" in state["data"]
+            and "cut" not in state["data"]
+        )
+    return plan["backend"] == "local" and (
+        state["phase"] == "publish"
+        and state["plan"]["operation"] in ("migrate", "rotate", "rewrap", "restore")
+        or state["phase"] == "retire"
+        and state["plan"]["operation"] == "retire"
+    )
+
+
 def _validate(state, initial):
     require(
         type(state) is dict
@@ -241,19 +318,7 @@ def _validate(state, initial):
         )
         and type(state["data"]) is dict
         and type(state["evidence"]) is dict
-        and (
-            state["error"] is None
-            or state["error"]
-            in (
-                "deadline",
-                "interrupted",
-                "busy",
-                "rejected",
-                "io",
-                "adapter",
-                "observation_unavailable",
-            )
-        ),
+        and (state["error"] is None or state["error"] in _ERRORS),
         "invalid operation progress",
     )
     required = {
@@ -277,6 +342,24 @@ def _validate(state, initial):
         "invalid operation claim",
     )
     require(not state["error"] or state["claimed"], "invalid operation error")
+    if _DISPATCH in state["data"]:
+        intent = state["data"][_DISPATCH]
+        require(
+            state["claimed"]
+            and _writer_phase(state)
+            and type(intent) is dict
+            and valid_operation_id(intent.get("member"))
+            and (
+                intent["member"] == state["plan"]["operation_id"]
+                or (
+                    state["plan"]["backend"] == "local"
+                    and type(state["data"].get("states")) is dict
+                    and intent["member"] in state["data"]["states"]
+                )
+            )
+            and intent == _intent(state, intent["member"]),
+            "invalid mutation intent",
+        )
 
 
 def _private_directory(directory):
@@ -301,16 +384,65 @@ def _locked(path, writable):
         os.close(directory)
 
 
+# A preview and each accepted turn must leave space to report a failed
+# attempt, pause, and retry that same input even as journal counters grow.
+_CONTROL_MAXIMUM = dict(
+    phase=max((*PHASES, "cancel"), key=len),
+    revision=2**63 - 1,
+    attempts=2**63 - 1,
+    turns=2**63 - 1,
+    paused=False,
+    claimed=False,
+    publication_started=False,
+    error=max(_ERRORS, key=len),
+)
+
+
+def _checkpoint_bytes(state, secret):
+    encoded = _json(state)
+    envelope = _json(
+        dict(
+            state=state,
+            tag=hmac.digest(secret, _TAG + encoded, "sha256").hex(),
+        )
+    )
+    reserve = 0
+    if state["phase"] not in TERMINAL:
+        controls = {k: state[k] for k in _CONTROL_MAXIMUM}
+        reserve = len(_json(_CONTROL_MAXIMUM)) - len(_json(controls))
+        # Do not accept a verified cut that cannot record its writer
+        # intent. The member ID and the binding are fixed-width hex.
+        if _writer_phase(state) and _DISPATCH not in state["data"]:
+            marker = {_DISPATCH: dict(member="0" * 32, binding="0" * 64)}
+            reserve += len(_json(marker)) - 2 + int(bool(state["data"]))
+    require(
+        len(envelope) + reserve <= MAX_CHECKPOINT,
+        "operation progress exceeds checkpoint budget",
+    )
+    frozen = json.loads(encoded)
+    require(frozen == state, "operation progress is not JSON")
+    # A final observer sample may advance the adapter's in-memory floor
+    # during the file sync. Commit only the exact cut which was signed.
+    return envelope, frozen
+
+
 class Cursor:
     """Atomic intent and receipt in a single authenticated slot."""
 
-    def __init__(self, directory, path, plan, secret, check_invocation):
+    def __init__(self, directory, path, resolve_plan, secret, check_invocation):
         self.check_invocation = check_invocation
         self.directory = directory
         self.path = path
         self.secret = secret
+        self.generation = lifecycle._generation(path, directory)
+        loaded = _read(directory, path, secret)
+        require(
+            (loaded is None) == (self.generation is None),
+            "operation checkpoint replaced",
+        )
+        check_invocation()
         self.initial = dict(
-            plan=plan,
+            plan=resolve_plan(loaded),
             slot=lifecycle._checkpoint_scope(path, directory),
             phase="plan",
             revision=0,
@@ -323,16 +455,13 @@ class Cursor:
             evidence={},
             error=None,
         )
-        self.generation = lifecycle._generation(path, directory)
-        loaded = _read(directory, path, secret)
-        require(
-            (loaded is None) == (self.generation is None),
-            "operation checkpoint replaced",
-        )
         self.state = self.initial if loaded is None else loaded
         _validate(self.state, self.initial)
         if loaded is not None:
             os.fsync(directory)
+        else:
+            # A dry run must reject a plan which cannot fit its first slot.
+            _checkpoint_bytes(self.initial, secret)
         self.check()
 
     def check(self):
@@ -342,22 +471,11 @@ class Cursor:
             "operation checkpoint changed",
         )
 
-    def save(self, **fields):
+    def save(self, *, before_replace=None, **fields):
         state = dict(self.state, **fields)
         state["revision"] += 1
         _validate(state, self.initial)
-        encoded = _json(state)
-        envelope = _json(
-            dict(
-                state=state,
-                tag=hmac.digest(self.secret, _TAG + encoded, "sha256").hex(),
-            )
-        )
-        require(
-            len(envelope) <= MAX_CHECKPOINT,
-            "operation progress exceeds checkpoint budget",
-        )
-        require(json.loads(encoded) == state, "operation progress is not JSON")
+        envelope, state = _checkpoint_bytes(state, self.secret)
 
         # File sync may outlast the deadline or a mounted control generation.
         # Only an error annotation may outlive the turn. It cannot advance
@@ -370,6 +488,12 @@ class Cursor:
         def replace_current():
             admitted()
             self.check()
+            if before_replace is not None:
+                # The file sync can span an election or authority change.
+                # A failed fence must leave the original claim untouched.
+                before_replace()
+                admitted()
+                self.check()
 
         self.check()
         initial = self.generation is None
@@ -402,7 +526,7 @@ class Cursor:
         report = dict(
             public,
             checkpoint_sha256=digest(state),
-            progress_sha256=digest(state["data"]),
+            progress_sha256=digest(_progress(state)),
             progress={
                 k: v
                 for k, v in state["data"].items()
@@ -483,6 +607,21 @@ def _dispatch(cursor, adapter, deadline, check_current):
         check_current()
         cursor.check()
 
+    # Persist the intent separately from a turn claim and never make it
+    # adapter progress. A successful step replaces it with the new cut.
+    original = _progress(state)
+    prior_dispatch = state["data"].get(_DISPATCH)
+    admission_check = None
+
+    def save_dispatch(member):
+        check()
+        require(_DISPATCH not in cursor.state["data"], "duplicate mutation intent")
+        cursor.save(
+            data={**original, _DISPATCH: _intent(state, member)},
+            before_replace=admission_check,
+        )
+        check()
+
     ctx = Context(
         plan["operation_id"],
         phase,
@@ -495,32 +634,16 @@ def _dispatch(cursor, adapter, deadline, check_current):
         state["claimed"],
         hashlib.sha256(cursor.secret).hexdigest(),
         concurrency=plan["limits"]["concurrency"],
+        dispatch_member=prior_dispatch["member"] if prior_dispatch else None,
+        save_dispatch=save_dispatch,
     )
-    try:
-        ctx.check()
-        # Replicated adapters acquire a fresh backend-owned fence on every
-        # attempt. No leadership, learner or promotion authority is persisted.
-        run = getattr(adapter, phase)
-        data = deepcopy(state["data"])
-        # Local inventory reconciliation also holds a per-turn evidence
-        # lease. A replicated adapter must always implement admission.
-        if plan["backend"] == "local" and not hasattr(adapter, "admit"):
-            step = run(ctx, data)
-        else:
-            with adapter.admit(ctx, data) as guard:
 
-                def check_admission():
-                    check()
-                    guard.check()
-
-                guarded = replace(ctx, check_current=check_admission)
-                guarded.check()
-                step = run(guarded, data)
-                guarded.check()
+    def accept(step):
         ctx.check()
         require(
             isinstance(step, Step)
             and type(step.data) is dict
+            and _DISPATCH not in step.data
             and type(step.done) is bool,
             "invalid operation step",
         )
@@ -541,7 +664,7 @@ def _dispatch(cursor, adapter, deadline, check_current):
                         and getattr(adapter, f"incremental_{phase}", False) is True
                     )
                 )
-                and digest(step.data) != digest(state["data"]),
+                and digest(step.data) != digest(original),
                 "operation stalled",
             )
         if step.done and phase in ("verify", "publish", "retire", "cancel"):
@@ -554,12 +677,39 @@ def _dispatch(cursor, adapter, deadline, check_current):
             require(step.evidence is None, "premature operation evidence")
         ctx.check()
         cursor.save(
+            before_replace=admission_check,
             phase=next_phase,
             data=step.data,
             claimed=False,
             evidence=evidence,
             turns=state["turns"] + 1,
         )
+
+    try:
+        ctx.check()
+        # Replicated adapters acquire a fresh backend-owned fence on every
+        # attempt. No leadership, learner or promotion authority is persisted.
+        run = getattr(adapter, phase)
+        data = deepcopy(original)
+        # Local inventory reconciliation also holds a per-turn evidence
+        # lease. A replicated adapter must always implement admission.
+        if plan["backend"] == "local" and not hasattr(adapter, "admit"):
+            accept(run(ctx, data))
+        else:
+            with adapter.admit(ctx, data) as guard:
+
+                def check_admission():
+                    check()
+                    guard.check()
+
+                guarded = replace(ctx, check_current=check_admission)
+                admission_check = guarded.check
+                guarded.check()
+                step = run(guarded, data)
+                guarded.check()
+                # Keep the live fence and any stopped-store lease through
+                # replacement of the claim by the authenticated receipt.
+                accept(step)
     except Exception as exc:
         # Retain the exact input even after a committed, unacknowledged turn.
         cursor.check()
@@ -575,7 +725,8 @@ def run(
     checkpoint,
     *,
     operator_secret,
-    adapter,
+    adapter=None,
+    adapter_factory=None,
     action="advance",
     deadline=None,
     expected=None,
@@ -594,19 +745,58 @@ def run(
         type(deadline) in (int, float) and math.isfinite(deadline), "invalid deadline"
     )
     lifecycle.check_deadline(deadline)
-    plan = describe(deepcopy(plan), adapter)
-    # An observer gets no authority to write the controller journal, even
-    # if one key was mounted under two different paths.
     require(
-        hashlib.sha256(operator_secret).hexdigest()
-        not in getattr(adapter, "authority_fingerprints", ()),
-        "controller and operation authorities must use independent secrets",
+        (adapter is None) != (adapter_factory is None), "expected one operation adapter"
     )
+    request = deepcopy(plan)
     path = Path(checkpoint)
     require(
-        path.name == plan["operation_id"] + ".json",
+        type(request) is dict
+        and valid_operation_id(request.get("operation_id"))
+        and path.name == request["operation_id"] + ".json",
         "checkpoint must use the operation ID",
     )
+
+    def resolve_plan(saved):
+        nonlocal adapter
+        if adapter is None:
+            if (
+                action in ("status", "pause", "resume")
+                and saved is not None
+                and saved.get("phase") not in TERMINAL
+            ):
+                # Controllers may lose access to a volume, keyring or observer
+                # between turns. Only the authenticated, unfinished slot can
+                # supply its own description. No adapter work is admitted.
+                approved = saved.get("plan")
+                require(
+                    type(approved) is dict
+                    and approved.get("plan_sha256") == digest(request)
+                    and all(
+                        approved.get(k) == request[k]
+                        for k in (
+                            "version",
+                            "operation_id",
+                            "operation",
+                            "backend",
+                            "limits",
+                        )
+                    ),
+                    "operation plan changed",
+                )
+                return approved
+            # New slots, terminal evidence, cancellation and every advance
+            # require the current adapter and its full admission checks.
+            adapter = adapter_factory()
+        description = describe(request, adapter)
+        # An observer gets no authority to write the controller journal,
+        # even if one key was mounted under two different paths.
+        require(
+            hashlib.sha256(operator_secret).hexdigest()
+            not in getattr(adapter, "authority_fingerprints", ()),
+            "controller and operation authorities must use independent secrets",
+        )
+        return description
 
     def check_invocation():
         lifecycle.check_deadline(deadline)
@@ -614,8 +804,11 @@ def run(
         lifecycle.check_deadline(deadline)
 
     with _locked(path, action not in ("plan", "status")) as directory:
-        cursor = Cursor(directory, path, plan, operator_secret, check_invocation)
+        cursor = Cursor(
+            directory, path, resolve_plan, operator_secret, check_invocation
+        )
         state = cursor.state
+        plan = state["plan"]
         phase = state["phase"]
         check_invocation()
         cursor.check()
@@ -659,10 +852,14 @@ def run(
                 is True,
                 "publication already authorized",
             )
-            if phase != "cancel" or state["paused"]:
+            if phase != "cancel":
                 cursor.save(
                     phase="cancel", paused=False, claimed=False, error=None, evidence={}
                 )
+            elif state["paused"]:
+                # The same cancellation may have already committed its
+                # native cleanup. Unpausing must not erase that claim.
+                cursor.save(paused=False)
         else:
             require(not state["paused"], "operation paused")
             if phase == "plan":

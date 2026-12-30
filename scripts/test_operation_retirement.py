@@ -33,6 +33,7 @@ from recovery import operation_retirement as retirement_lifecycle, operations
 from recovery.evidence import canonical_json_sha256 as digest, RecoveryDeadlineExceeded
 from recovery.replica_roster import PLACEMENT_FORMAT
 from test_operation_managed import LostReply, advance_to
+from test_operations import after_receipt_sync
 
 retirement = fixtures.retirement
 inventories = fixtures.inventories
@@ -392,6 +393,20 @@ def test_completion_is_historical_after_expiry_or_generation_change(voters, acti
     replace(h.inventory)
     with pytest.raises(ValueError, match="replaced"):
         h.turn(action)
+
+
+def test_retirement_rechecks_evidence_expiry_after_receipt_sync(voters, monkeypatch):
+    h = voters
+    approved = advance_to(h.turn, "retire")["required_approval"]
+    expires = audit.timestamp(h.scope["valid_until"])
+    after_receipt_sync(monkeypatch, "complete", lambda: setattr(h, "now", expires))
+    with pytest.raises(operations.OperationFailed) as failed:
+        h.turn(approval=approved)
+    report = failed.value.report
+    assert report == h.turn("status") and report["claimed"]
+    assert report["phase"] == "retire" and "retire" not in report["evidence"]
+    assert report["required_approval"] == approved
+    assert "expired" in str(failed.value.__cause__)
 
 
 def test_expiry_after_proposal_requires_new_plan(voters):

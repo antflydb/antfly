@@ -23,17 +23,31 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier, get_ident
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 import encryption_operation as cli
 import test_operation_restore as restore_cases
 from recovery import lifecycle, managed, operation_restore as restore, operations
+from recovery.evidence import RecoveryDeadlineExceeded
 from recovery.operation_fleet import MAX_MEMBERS, FleetAdapter
 from recovery.operation_managed import Migration
 from recovery.operations import Step
-from test_managed_lifecycle import managed_operation_fixture, rewrap_plan, rotation
-from test_operation_managed import LostReply, advance_to
+from test_managed_lifecycle import (
+    managed_operation_fixture,
+    rewrap_plan,
+    rotation,
+    rotation_job,
+    rotation_source,
+)
+from test_operation_managed import (
+    LostReply,
+    RewrapStore,
+    advance_to,
+    check_staged_rewrap,
+    rewrap_table as rewrap_fixture,
+)
 
 
 def _plan(kind, spec, batch, operation_id=None):
@@ -168,7 +182,8 @@ def fleet(tmp_path, monkeypatch):
         if ctx.phase == "publish":
             assert ctx.evidence["verify"] == dict(stage=run.stage[k])
             if k in run.active:
-                assert ctx.retry
+                assert ctx.dispatched()
+            ctx.before_dispatch()
             run.active[k] = run.stage[k]
             return Step(
                 dict(state, published_file_id=k),
@@ -448,6 +463,9 @@ def test_managed_aggregate_footprint_is_rechecked_across_restarts(
     def measure(self, ctx, state):
         result = old(self, ctx, state)
         pin = managed.StorePin(self.spec["directory"], "node", migration=True)
+        # A resumed installation and the active pin can identify the same
+        # physical file. It should consume six bytes, not twelve.
+        pin.pin_stage(2, "bc" * 16)
         pin.pin_cold_active(2, None)
         self.retain_pins(pin, ())
         return result
@@ -485,14 +503,25 @@ def test_only_cold_checks_can_overlap_within_the_fleet_budget(
         barrier.wait()
         return run(member, ctx, state)
 
+    receipt = FleetAdapter._receipt
+
+    def ordered_receipt(adapter, phase, receipts):
+        # Parallel workers rejoin in plan order before canonical JSON
+        # serialization sorts the member IDs for the signed checkpoint.
+        if phase == "verify":
+            assert list(receipts) == fleet.keys
+        return receipt(adapter, phase, receipts)
+
     with monkeypatch.context() as patch:
         patch.setattr(Migration, "verify", check)
+        patch.setattr(FleetAdapter, "_receipt", ordered_receipt)
         verified = fleet()
     assert verified["phase"] == "publish" and not fleet.active
     assert set(calls) == set(fleet.keys)
     assert len({v[0] for v in calls.values()}) == parallel
     assert len({v[1] for v in calls.values()}) == 1
-    assert list(verified["evidence"]["verify"]["receipts"]) == fleet.keys
+    assert set(verified["evidence"]["verify"]["receipts"]) == set(fleet.keys)
+    assert fleet("status")["evidence"]["verify"] == verified["evidence"]["verify"]
     assert fleet()["phase"] == "publish"
     assert list(fleet.active) == fleet.keys[:1]
 
@@ -672,6 +701,7 @@ def test_cancel_rechecks_adoptable_receipt_before_finalizing(fleet, monkeypatch)
         table="reports",
         table_id=2,
         stage_id=secrets.token_hex(16),
+        operation_id=fleet.keys[0],
         state="verified",
         file_id=secrets.token_hex(16),
         rows=3,
@@ -710,6 +740,10 @@ def test_cancel_rechecks_adoptable_receipt_before_finalizing(fleet, monkeypatch)
     with pytest.raises(operations.OperationFailed):
         fleet("cancel")
     job["file_sha256"] = saved
+    job["operation_id"] = fleet.keys[1]
+    with pytest.raises(operations.OperationFailed):
+        fleet("cancel")
+    job["operation_id"] = fleet.keys[0]
     assert fleet("cancel")["phase"] == "cancelled"
 
 
@@ -740,6 +774,44 @@ def test_fleet_rejects_invalid_member_before_admission(fleet, change):
     with pytest.raises(ValueError):
         fleet()
     assert not fleet.calls
+
+
+def test_authenticated_controls_survive_a_missing_fleet_volume(fleet):
+    advance_to(fleet, "execute")
+    observed = fleet()
+    calls = list(fleet.calls)
+    original = fleet.stores[1].root
+    detached = original.rename(original.with_name("detached"))
+
+    # The last signed progress remains available without inspecting either
+    # store. Pause and resume are conditional journal controls only.
+    assert fleet("status") == observed
+    paused = fleet("pause", "--if-match", observed["checkpoint_sha256"])
+    assert paused["wait_for"] == "resume" and paused["progress"] == observed["progress"]
+    with pytest.raises(ValueError, match="changed since preview"):
+        fleet("resume", "--if-match", observed["checkpoint_sha256"])
+    fleet.plan["limits"]["max_bytes"] -= 1
+    with pytest.raises(ValueError, match="plan changed"):
+        fleet("status")
+    fleet.plan["limits"]["max_bytes"] += 1
+    key = fleet.key.read_bytes()
+    fleet.key.write_bytes(os.urandom(32))
+    with pytest.raises(ValueError, match="unauthenticated"):
+        fleet("resume")
+    fleet.key.write_bytes(key)
+    assert fleet("status") == paused
+    resumed = fleet("resume", "--if-match", paused["checkpoint_sha256"])
+    assert not resumed["paused"] and resumed["turns"] == observed["turns"]
+    for action in ("advance", "cancel", "plan"):
+        with pytest.raises((OSError, ValueError)):
+            fleet(action)
+        assert fleet("status") == resumed
+    assert fleet.calls == calls
+    detached.rename(original)
+    assert (
+        fleet("advance", "--if-match", resumed["checkpoint_sha256"])["turns"]
+        == observed["turns"] + 1
+    )
 
 
 @pytest.mark.parametrize("change", ["shrink", "reorder", "authority", "mount"])
@@ -788,7 +860,11 @@ def test_real_two_directory_recovery_and_retirement(
         turn = Fleet(tmp_path, stores, plans)
         if change == "rotate":
             turn.plan["limits"].update(memory_bytes=128 << 20, concurrency=2)
-        advance_to(turn, "publish")
+        approved = advance_to(turn, "publish")
+        if plans[0].get("scope") == "file":
+            proofs = approved["evidence"]["verify"]["receipts"]
+            for store, plan, key in zip(stores, plans, turn.keys, strict=True):
+                check_staged_rewrap(store, plan, key, proofs[key])
         turn.lose(monkeypatch, "published")
         with pytest.raises(ValueError, match="authorized"):
             turn("cancel")
@@ -855,8 +931,337 @@ def test_real_two_directory_recovery_and_retirement(
     _retire(tmp_path, monkeypatch, stores, sources, paths)
 
 
-def test_retirement_reconciles_each_missing_generation(tmp_path, monkeypatch):
+def test_cancel_rechecks_each_unlinked_migration_and_owner(tmp_path, monkeypatch):
+    stores = [_store(tmp_path / label) for label in ("a", "b")]
+    for store in stores:
+        Path(store.migrate["source"]).write_bytes(b"plaintext")
+        store.jobs = []
+    turn = Fleet(tmp_path, stores, [s.migrate for s in stores])
+
+    @contextmanager
+    def opened(directory, *args, store_pin, **kwargs):
+        store = next(s for s in stores if s.root == directory)
+
+        def copy(name, schema, **request):
+            stage_id = secrets.token_hex(16)
+            store.stage = (
+                directory / "embedded/tables" / (".antfly-protected-" + stage_id)
+            )
+            store.stage.mkdir()
+            (store.stage / "table.aflite").write_bytes(b"copy")
+            job = dict(
+                table=name,
+                table_id=2,
+                operation_id=request["operation_id"],
+                stage_id=stage_id,
+                file_id=secrets.token_hex(16),
+                rows=1,
+                source_sha256=request["source_sha256"],
+                state="copying",
+                file_sha256=None,
+            )
+            store.jobs.append(job)
+            return dict(job, verified=False)
+
+        def cancel(name, *, file_id, operator_secret):
+            assert store.jobs.pop()["file_id"] == file_id
+            (store.stage / "table.aflite").unlink()
+            store.stage.rmdir()
+
+        yield SimpleNamespace(
+            list_tables=lambda: [],
+            migrate_plaintext_table=copy,
+            pending_plaintext_migrations=lambda **kw: store.jobs,
+            cancel_plaintext_copy=cancel,
+        )
+        store_pin.confirm_active_close()
+
+    monkeypatch.setattr(lifecycle, "open_offline", opened)
+    advance_to(turn, "execute")
+    for _ in stores:
+        assert turn()["phase"] == "execute"
+    for _ in stores:
+        assert turn("cancel")["phase"] == "cancel"
+    left, right = stores
+    left.jobs[0]["operation_id"] = turn.keys[1]
+    with pytest.raises(operations.OperationFailed):
+        turn("cancel")
+    assert left.stage.is_dir() and right.stage.is_dir()
+    left.jobs[0]["operation_id"] = turn.keys[0]
+    assert turn("cancel")["phase"] == "cancel"
+    assert not left.stage.exists()
+    left.stage.mkdir()
+    with pytest.raises(operations.OperationFailed) as blocked:
+        turn("cancel")
+    assert "cancelled migration stage reappeared" in str(blocked.value.__cause__)
+    assert right.stage.is_dir()
+    left.stage.rmdir()
+    final = turn("cancel")
+    assert final["phase"] == "cancelled"
+    assert not any(s.jobs or s.stage.exists() for s in stores)
+
+
+@pytest.fixture
+def rotating(tmp_path, monkeypatch):
+    """Use real store pins and controller checkpoints with an in-process SDK."""
+    stores = [_store(tmp_path / label) for label in ("a", "b")]
+    plans = [dict(rotation(), operation_id=secrets.token_hex(16)) for _ in stores]
+    turn = Fleet(tmp_path, stores, plans)
+    turn.stores = stores
+    for store, plan in zip(stores, plans, strict=True):
+        store.table = Mock()
+        store.catalog = store.table.policy.return_value = dict(policy=dict(table_id=4))
+        store.files = [dict(role="active", version=None, presence="file")]
+        store.table.file_inventory.return_value = dict(
+            table_id=4, file_generations=store.files
+        )
+        store.table.key_dependencies.return_value = dict(
+            file_id=plan["expected_file_id"]
+        )
+        store.version = secrets.token_hex(16)
+        tables = store.root / "embedded/tables"
+        store.source = tables / "4.aflite"
+        store.source.write_bytes(b"source")
+        store.candidate = tables / managed._filename(4, store.version)
+
+        def rekey(*, s=store, p=plan, **request):
+            assert request["operation_id"] == p["operation_id"]
+            if request.get("cancel"):
+                s.candidate.unlink()
+                s.files[1].update(role="cancelled", presence="missing")
+                job = s.catalog.pop("field_rekey")
+                s.catalog["retired_generations"] = dict(
+                    files=[
+                        dict(
+                            version=bytes.fromhex(s.version),
+                            keys=dict(
+                                file_id=bytes.fromhex(s.version),
+                                file_wrapping_key_id="new",
+                                field_wrapping_key_id="new",
+                            ),
+                            cancelled_rekey=dict(
+                                operation_id=job["operation_id"],
+                                source_file_id=job["source_file_id"],
+                            ),
+                        )
+                    ]
+                )
+                return dict(
+                    cancelled=True,
+                    complete=False,
+                    cleanup="removed",
+                    rows_copied=0,
+                    file_id=p["expected_file_id"],
+                )
+            if request["stage_only"]:
+                if not s.candidate.exists():
+                    s.candidate.write_bytes(b"candidate")
+                    s.files.append(
+                        dict(role="pending", version=s.version, presence="file")
+                    )
+                    s.catalog["field_rekey"] = rotation_job(p, s.version)
+                return dict(
+                    cancelled=False,
+                    complete=False,
+                    rows_copied=1,
+                    file_id=p["expected_file_id"],
+                    staged_file_id=s.version,
+                )
+            s.catalog.update(
+                field_rekey=rotation_job(p, s.version, rows=1),
+                retired_generations=dict(files=[rotation_source(p)]),
+            )
+            s.files[0]["role"], s.files[1]["role"] = "retired", "active"
+            s.table.key_dependencies.return_value = dict(
+                file_id=s.version,
+                file_wrapping_key_id="new",
+                field_wrapping_key_id="new",
+            )
+            return dict(
+                cancelled=False, complete=True, rows_copied=1, file_id=s.version
+            )
+
+        store.table.rekey_field.side_effect = rekey
+
+    @contextmanager
+    def opened(directory, *args, store_pin, **kwargs):
+        store = next(s for s in stores if s.root == directory)
+        yield SimpleNamespace(protected_table=lambda name: store.table)
+        store_pin.confirm_active_close()
+
+    monkeypatch.setattr(lifecycle, "open_offline", opened)
+    return turn
+
+
+@pytest.mark.parametrize("cohort", [False, True])
+@pytest.mark.parametrize("fault", ["predecessor", "operation", "rows"])
+def test_retention_rechecks_rotation_successor_and_history(rotating, cohort, fault):
+    turn = rotating
+    left, right = turn.stores
+    if cohort:
+        advance_to(turn, "publish")
+        assert turn()["phase"] == "publish"
+    else:
+        turn.plan = turn.members[0]
+        advance_to(turn, "retire")
+    job = left.catalog["field_rekey"]
+    original = dict(job)
+    if fault == "predecessor":
+        parked = left.source.rename(left.root / "removed")
+    elif fault == "operation":
+        job["operation_id"] = bytes.fromhex(turn.keys[1])
+    else:
+        job["rows_copied"] += 1
+    with pytest.raises(operations.OperationFailed):
+        turn()
+    assert right.files[0]["role"] == "active"
+    if fault == "predecessor":
+        parked.rename(left.source)
+    else:
+        job.update(original)
+    assert advance_to(turn, "complete")["finished"]
+
+
+def test_dispatched_rotation_reconciles_without_second_rekey(rotating, monkeypatch):
+    turn = rotating
+    left, right = turn.stores
+    advance_to(turn, "publish")
+    turn.lose(monkeypatch, "published")
+    assert left.files[1]["role"] == "active"
+    calls = left.table.rekey_field.call_count
+    assert turn()["phase"] == "publish"
+    assert left.table.rekey_field.call_count == calls
+    assert right.files[1]["role"] == "pending"
+    assert advance_to(turn, "complete")["finished"]
+
+
+def test_cancel_rechecks_signed_rotation_and_absence(rotating):
+    turn = rotating
+    left, right = turn.stores
+    advance_to(turn, "verify")
+    assert turn("cancel")["phase"] == "cancel"
+    count = left.table.rekey_field.call_count
+    record = left.catalog["retired_generations"]["files"][0]["cancelled_rekey"]
+    original = record["operation_id"]
+    record["operation_id"] = bytes.fromhex(turn.keys[1])
+    with pytest.raises(operations.OperationFailed):
+        turn("cancel")
+    record["operation_id"] = original
+    left.candidate.write_bytes(b"reappeared")
+    with pytest.raises(operations.OperationFailed):
+        turn("cancel")
+    assert right.candidate.exists()
+    left.candidate.unlink()
+    assert turn("cancel")["phase"] == "cancelled"
+    assert not right.candidate.exists()
+    assert left.table.rekey_field.call_count == count
+
+
+rewrap_table = rewrap_fixture
+
+
+@pytest.fixture
+def rewrapping(tmp_path, monkeypatch, rewrap_table):
+    stores = [_store(tmp_path / label) for label in ("a", "b")]
+    copies = [
+        RewrapStore(s.root, s.operator.read_bytes(), rewrap_table) for s in stores
+    ]
+    turn = Fleet(tmp_path, stores, [c.plan for c in copies])
+    turn.plan["limits"].update(max_bytes=24, memory_bytes=128 << 20, concurrency=2)
+    for c, member in zip(copies, turn.members, strict=True):
+        c.key = member["operation_id"]
+        member["limits"]["max_bytes"] = 18
+    turn.copies = copies
+
+    def opened(directory, *args, **kwargs):
+        return next(c for c in copies if c.root == directory).opened(
+            directory, *args, **kwargs
+        )
+
+    monkeypatch.setattr(lifecycle, "open_offline", opened)
+    return turn
+
+
+def test_rewrap_fleet_stages_every_member_before_first_publication(
+    rewrapping, monkeypatch
+):
+    turn = rewrapping
+    left, right = turn.copies
+    advance_to(turn, "verify")
+    assert left.calls == right.calls == ["stage"]
+    approved = turn()
+    assert approved["phase"] == "publish"
+    for copy in turn.copies:
+        proof = approved["evidence"]["verify"]["receipts"][copy.key]
+        assert proof["successor"] == copy.receipt and proof["cold_reopen"]
+        assert copy.catalog["file_rewrap"]["published"] is False
+    # A peer whose signed seal changed must stop the first cutover.
+    right.catalog["file_rewrap"]["verified_envelope_sha256"] = [188] * 32
+    with pytest.raises(operations.OperationFailed):
+        turn()
+    assert all("publish" not in c.calls for c in turn.copies)
+    right.catalog["file_rewrap"]["verified_envelope_sha256"] = [170] * 32
+    turn.lose(monkeypatch, "published")
+    assert left.files[0]["role"] == "retired" and right.files[0]["role"] == "active"
+    assert turn()["phase"] == "publish"
+    # Matching keys and versions alone do not prove who published a copy.
+    left.retained["rewrap_operation_id"] = list(bytes.fromhex(right.key))
+    with pytest.raises(operations.OperationFailed):
+        turn()
+    assert "publish" not in right.calls
+    left.retained["rewrap_operation_id"] = list(bytes.fromhex(left.key))
+    assert advance_to(turn, "complete")["finished"]
+    for copy in turn.copies:
+        # Each child allowed 18 bytes. Reserving the sibling's 12 bytes
+        # and this source's 6 leaves only 6 for the staged SDK request.
+        assert set(copy.caps) == {6}
+        assert copy.calls.count("stage") == 1
+        assert copy.source.is_file() and copy.candidate.read_bytes() == b"active"
+
+
+@pytest.mark.parametrize("fault", ["owner", "missing"])
+def test_cancel_rechecks_retained_file_rewrap_siblings(rewrapping, fault):
+    turn = rewrapping
+    left, right = turn.copies
+    advance_to(turn, "verify")
+    # Record both reservations before the queue revisits the first one.
+    for _ in range(3):
+        assert turn("cancel")["phase"] == "cancel"
+    assert left.calls == ["stage", "cancel"] and right.calls == ["stage"]
+    if fault == "owner":
+        left.retained["rewrap_operation_id"] = list(bytes.fromhex(right.key))
+    else:
+        left.candidate.rename(left.root / "parked")
+        left.files[1]["presence"] = "missing"
+    with pytest.raises(operations.OperationFailed):
+        turn("cancel")
+    assert right.calls == ["stage"]
+    if fault == "owner":
+        left.retained["rewrap_operation_id"] = list(bytes.fromhex(left.key))
+    else:
+        (left.root / "parked").rename(left.candidate)
+        left.files[1]["presence"] = "file"
+    final = turn("cancel")
+    assert final["phase"] == "cancelled"
+    for copy in turn.copies:
+        assert final["evidence"]["cancel"]["receipts"][copy.key]["cleanup_required"]
+        assert copy.calls == ["stage", "cancel"]
+        assert copy.candidate.is_file() and copy.source.read_bytes() == b"source"
+
+
+def test_rewrap_fleet_reserves_both_sources_and_copies_before_writing(rewrapping):
+    turn = rewrapping
+    turn.plan["limits"]["max_bytes"] = 23
+    with pytest.raises(operations.OperationFailed) as caught:
+        turn()
+    assert "byte limit" in str(caught.value.__cause__)
+    assert all(not c.calls and not c.candidate.exists() for c in turn.copies)
+
+
+@pytest.fixture
+def historical(tmp_path, monkeypatch):
     """Exercise the real historical adapter without the native library."""
+    verified, reclaimed, windows = [], [], []
     stores = [_store(tmp_path / label) for label in ("a", "b")]
     sources = []
     paths = []
@@ -894,7 +1299,17 @@ def test_retirement_reconciles_each_missing_generation(tmp_path, monkeypatch):
                 ],
             )
 
-        def reclaim(suffix, *, envelope_sha256, operator_secret):
+        def verify(suffix, *, operator_secret, timeout_ms):
+            assert suffix is None and operator_secret == secret
+            assert 0 < timeout_ms <= 60_000
+            windows.append(("verify", timeout_ms))
+            verified.append(old)
+            return old.read_bytes()
+
+        def reclaim(suffix, *, envelope_sha256, operator_secret, timeout_ms):
+            assert 0 < timeout_ms <= 60_000
+            windows.append(("reclaim", timeout_ms))
+            reclaimed.append(old)
             assert (
                 suffix is None
                 and envelope == envelope_sha256
@@ -914,7 +1329,7 @@ def test_retirement_reconciles_each_missing_generation(tmp_path, monkeypatch):
             policy=lambda: policy,
             key_dependencies=lambda **kw: dict(file_id=sources[i]["expected_file_id"]),
             file_inventory=inventory,
-            verify_retired_file=lambda *a, **kw: old.read_bytes(),
+            verify_retired_file=verify,
             reclaim_retired_file=reclaim,
         )
         check_current()
@@ -923,6 +1338,196 @@ def test_retirement_reconciles_each_missing_generation(tmp_path, monkeypatch):
         check_current()
 
     monkeypatch.setattr(lifecycle, "open_offline", opened)
+    return SimpleNamespace(
+        stores=stores,
+        sources=sources,
+        paths=paths,
+        verified=verified,
+        reclaimed=reclaimed,
+        windows=windows,
+    )
+
+
+def test_retirement_verification_and_unlink_share_one_deadline(
+    tmp_path, historical, monkeypatch
+):
+    h = historical
+    plans = [dict(p, operation="retire", table="reports") for p in h.sources]
+    turn = Fleet(tmp_path, h.stores, plans)
+    turn.plan = turn.members[0]
+    approval = advance_to(turn, "retire")["required_approval"]
+    args = ("--retirement-approval", approval)
+    h.windows.clear()
+    # Simulate a one-second cold read. A retry gets a new deadline,
+    # but every dispatch during that retry shares the same window.
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0 + len(h.verified))
+    turn.timeout = 1
+    with pytest.raises(operations.OperationFailed) as caught:
+        turn("advance", *args)
+    assert isinstance(caught.value.__cause__, RecoveryDeadlineExceeded)
+    assert not h.reclaimed and h.paths[0].exists()
+    turn.timeout = 3
+    assert turn("advance", *args)["finished"]
+    assert h.windows == [("verify", 1000), ("verify", 3000), ("reclaim", 2000)]
+
+
+@pytest.mark.parametrize("operation", ["recover", "retire"])
+@pytest.mark.parametrize("cohort", [False, True], ids=["standalone", "cohort"])
+def test_reserve_predecessor_before_cold_read(tmp_path, historical, operation, cohort):
+    h = historical
+    plans = [dict(p, operation=operation, table="reports") for p in h.sources]
+    turn = Fleet(tmp_path, h.stores, plans)
+    # Both files fit separately, but opening them together exceeds this
+    # member's budget even when the parent has room for the whole cohort.
+    turn.members[0]["limits"]["max_bytes"] = 13
+    if not cohort:
+        turn.plan = turn.members[0]
+    advance_to(turn, "execute")
+    for _ in range(2):
+        with pytest.raises(operations.OperationFailed) as caught:
+            turn()
+        assert "history exceeds byte limit" in str(caught.value.__cause__)
+        assert not h.verified and not h.reclaimed
+        assert all(p.is_file() for p in h.paths)
+    h.paths[0].write_bytes(b"smaller")
+    assert turn()["phase"] in ("execute", "verify")
+    assert h.verified == [h.paths[0]] and not h.reclaimed
+
+
+@pytest.mark.parametrize("cohort", [False, True], ids=["standalone", "cohort"])
+def test_retirement_rechecks_bytes_after_approval(tmp_path, historical, cohort):
+    h = historical
+    plans = [dict(p, operation="retire", table="reports") for p in h.sources]
+    turn = Fleet(tmp_path, h.stores, plans)
+    turn.members[0]["limits"]["max_bytes"] = 14
+    if not cohort:
+        turn.plan = turn.members[0]
+    approval = advance_to(turn, "retire")["required_approval"]
+    args = ("--retirement-approval", approval)
+    if cohort:
+        assert turn("advance", *args)["phase"] == "retire"  # Arm the gate.
+    h.verified.clear()
+    h.paths[0].write_bytes(b"over-limit")
+    for _ in range(2):
+        with pytest.raises(operations.OperationFailed) as caught:
+            turn("advance", *args)
+        assert "history exceeds byte limit" in str(caught.value.__cause__)
+        assert h.paths[0] not in h.verified and not h.reclaimed
+        assert all(p.is_file() for p in h.paths)
+
+
+def test_parallel_history_reserves_growth_under_fleet_lock(
+    tmp_path, monkeypatch, historical
+):
+    h = historical
+    plans = [dict(p, operation="recover", table="reports") for p in h.sources]
+    turn = Fleet(tmp_path, h.stores, plans)
+    turn.plan["limits"].update(concurrency=2, max_bytes=29, memory_bytes=128 << 20)
+    for member in turn.members:
+        member["limits"]["max_bytes"] = 15
+    advance_to(turn, "verify")
+    h.verified.clear()
+    for path in h.paths:
+        path.write_bytes(b"retained+")
+    # Both workers receive a 15-byte allowance based on the previous
+    # 14-byte observations. Only one can claim the final shared byte.
+    admitted = Barrier(2, timeout=5)
+    original = lifecycle.open_offline
+
+    @contextmanager
+    def opened(*args, **kwargs):
+        with original(*args, **kwargs) as db:
+            admitted.wait()
+            yield db
+
+    with monkeypatch.context() as m:
+        m.setattr(lifecycle, "open_offline", opened)
+        with pytest.raises(operations.OperationFailed) as caught:
+            turn()
+    assert "fleet byte budget" in str(caught.value.__cause__)
+    assert len(h.verified) <= 1 and not h.reclaimed
+    assert caught.value.report["progress"]["bytes"] == 28
+    h.paths[0].write_bytes(b"retained")
+    published = turn()
+    assert published["phase"] == "publish" and published["progress"]["bytes"] == 29
+
+
+@pytest.mark.parametrize("cohort", [False, True])
+def test_only_dispatched_unlink_may_reconcile_absence(
+    tmp_path, historical, monkeypatch, cohort
+):
+    h = historical
+    plans = [dict(p, operation="retire", table="reports") for p in h.sources]
+    turn = Fleet(tmp_path, h.stores, plans)
+    if not cohort:
+        turn.plan = turn.members[0]
+    slot = turn.state / (turn.plan["operation_id"] + ".json")
+    verified = advance_to(turn, "retire")
+    args = ("--retirement-approval", verified["required_approval"])
+    if cohort:
+        assert verified["progress"]["bytes"] == 28
+        # The durable all-member gate does not authorize a missing file.
+        assert turn("advance", *args)["phase"] == "retire"
+        parked = h.paths[1].rename(tmp_path / "sibling")
+        with pytest.raises(operations.OperationFailed):
+            turn("advance", *args)
+        parked.rename(h.paths[1])
+
+    held = h.paths[0].rename(tmp_path / "prior")
+    for _ in range(2):
+        with pytest.raises(operations.OperationFailed) as failed:
+            turn("advance", *args)
+        assert failed.value.report["claimed"]
+        assert (
+            operations._DISPATCH not in json.loads(slot.read_bytes())["state"]["data"]
+        )
+        assert not h.reclaimed
+    held.rename(h.paths[0])
+
+    # Lose the reply after the actual unlink and before its receipt.
+    save = operations.Cursor.save
+
+    def lose(cursor, **fields):
+        if fields.get("claimed") is False and fields.get("phase") in (
+            "retire",
+            "complete",
+        ):
+            raise LostReply
+        return save(cursor, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(operations.Cursor, "save", lose)
+        with pytest.raises(LostReply):
+            turn("advance", *args)
+    assert h.reclaimed == [h.paths[0]] and not h.paths[0].exists()
+    intent = json.loads(slot.read_bytes())["state"]["data"][operations._DISPATCH]
+    assert intent["member"] == turn.keys[0]
+    assert turn("pause")["paused"]
+    resumed = turn("resume")
+    assert resumed["claimed"] and resumed["required_approval"] == args[1]
+    assert resumed["plan"] == verified["plan"]
+    assert operations._DISPATCH not in json.dumps(resumed)
+    done = turn("advance", *args)
+    assert operations._DISPATCH not in json.loads(slot.read_bytes())["state"]["data"]
+    if cohort:
+        assert done["phase"] == "retire"
+        assert done["progress"]["bytes"] == 20
+        # No replay authority follows the turn cursor to the next member.
+        parked = h.paths[1].rename(tmp_path / "next")
+        with pytest.raises(operations.OperationFailed):
+            turn("advance", *args)
+        parked.rename(h.paths[1])
+        done = turn("advance", *args)
+        assert done["progress"]["bytes"] == 12
+    assert done["phase"] == "complete"
+    assert not h.paths[0].exists() and h.paths[1].exists() is not cohort
+
+
+def test_retirement_reconciles_each_missing_generation(
+    tmp_path, monkeypatch, historical
+):
+    h = historical
+    stores, sources, paths = h.stores, h.sources, h.paths
     plans = [dict(p, operation="recover", table="reports") for p in sources]
     # Two 6-byte primaries and two 8-byte predecessors coexist at the
     # recovery barrier. A single file fits easily in the smaller budget.
@@ -937,6 +1542,8 @@ def test_retirement_reconciles_each_missing_generation(tmp_path, monkeypatch):
             with pytest.raises(operations.OperationFailed) as caught:
                 recovery()
             assert "fleet byte budget" in str(caught.value.__cause__)
+            # The oversized sibling was never handed to the native reader.
+            assert h.verified == [paths[0]] and not h.reclaimed
             assert all(p.is_file() for p in paths)
         else:
             assert advance_to(recovery, "complete")["finished"]
@@ -1071,7 +1678,9 @@ def test_restore_aggregate_cap_follows_expansion_and_closed_files(
         caps.append(args[args.index("--max-expanded-bytes") + 1])
         return SimpleNamespace(stdout=json.dumps(turn.worker.header), returncode=0)
 
-    monkeypatch.setattr(restore.drills, "recovery_cli", lambda *_: verify)
+    monkeypatch.setattr(
+        restore.drills, "recovery_cli", lambda *_, report_memory_bytes: verify
+    )
     if fault == "expansion":
         with pytest.raises(operations.OperationFailed) as caught:
             turn()
@@ -1202,6 +1811,57 @@ def test_restore_prepare_pause_retry_and_cancel_without_sources(restoring, monke
     assert list(home.glob(".antfly-restore-*")) == [unknown]
     assert not any(p.exists() for p in turn.targets)
     assert not turn.worker.attempts
+
+
+@pytest.mark.parametrize("fault", ["reappeared", "removed", "replaced", "late"])
+def test_cancel_rechecks_each_restore_stage_before_completion(
+    restoring, monkeypatch, fault
+):
+    turn = restoring
+    advance_to(turn, "execute")
+    first, second = [next(t.parent.glob(".antfly-restore-*")) for t in turn.targets]
+    retained = fault in ("removed", "replaced")
+    if retained:
+        turn()  # A completed import leaves a nonempty stage to inventory.
+    assert turn("cancel")["phase"] == "cancel"
+    assert first.exists() is retained
+    parked = first.parent / "parked"
+    if retained:
+        first.rename(parked)
+
+    def foreign():
+        first.mkdir(mode=0o700)
+        (first / "unowned").write_bytes(b"foreign")
+
+    scan = restore.RestoreAdapter.has_unclaimed_stage
+
+    def late(member, ctx, state, identity):
+        if ctx.operation_id == turn.keys[1]:
+            foreign()
+        return scan(member, ctx, state, identity)
+
+    with monkeypatch.context() as m:
+        if fault == "late":
+            m.setattr(restore.RestoreAdapter, "has_unclaimed_stage", late)
+        elif fault != "removed":
+            foreign()
+        with pytest.raises(operations.OperationFailed) as caught:
+            turn("cancel")
+        assert "restore" in str(caught.value.__cause__)
+        # A changed prior receipt blocks further cleanup. A late change
+        # during the last scan must still block publication of the receipt.
+        assert second.exists() is (fault != "late")
+    if fault != "removed":
+        assert (first / "unowned").read_bytes() == b"foreign"
+        first.rename(first.parent / "quarantine")
+    if retained:
+        parked.rename(first)
+    final = turn("cancel")
+    assert final["phase"] == "cancelled"
+    proof = final["evidence"]["cancel"]["receipts"][turn.keys[0]]
+    assert proof["private_staging_retained"] is retained
+    assert not proof["unclaimed_staging_present"]
+    assert not any(p.exists() for p in turn.targets)
 
 
 def test_restore_import_and_cleanup_lose_independent_replies(restoring, monkeypatch):

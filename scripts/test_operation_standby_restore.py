@@ -89,7 +89,8 @@ def case(tmp_path, monkeypatch, harness):
         rows={"one": {"body": "SENSITIVE-ROW"}}, index="by_body", matched=["one"]
     )
 
-    def native(args, timeout):
+    def native(args, timeout, *, memory_bytes):
+        assert memory_bytes in (4 << 20, 64 << 20)
         assert args[1:3] == ["storage", "verify-directory-key"]
         assert args[5] in rings and 0 < timeout <= 10
         report = roles.envelope(args[3])

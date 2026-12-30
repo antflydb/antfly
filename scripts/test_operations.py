@@ -42,6 +42,26 @@ def test_streamed_plan_needs_eof_before_the_deadline():
         os.close(writer)
 
 
+def after_receipt_sync(patch, phase, callback, *, dispatch=False):
+    """Inject a change after the receipt file is durable, before replacement."""
+    persist = ops.publish_checkpoint_bytes
+
+    def save(directory, path, expected, **options):
+        state = json.loads(expected)["state"]
+        target = ops._DISPATCH in state["data"] if dispatch else not state["claimed"]
+        if state["phase"] == phase and target:
+            check = options["replace_if"]
+
+            def before_replace():
+                callback()
+                check()
+
+            options["replace_if"] = before_replace
+        return persist(directory, path, expected, **options)
+
+    patch.setattr(ops, "publish_checkpoint_bytes", save)
+
+
 class Crash(BaseException):
     pass
 
@@ -179,6 +199,112 @@ def test_control_at_safe_boundaries(case, phase):
     assert "publish" not in {phase for phase, _ in owner.started}
 
 
+def test_local_writer_intent_is_private_and_bound_to_the_cut(case):
+    owner, plan, pin, turn = case
+    while (before := turn())["phase"] != "publish":
+        pass
+    original = owner.publish
+
+    def publish(ctx, data):
+        assert ops._DISPATCH not in data
+        if not ctx.retry:
+            raise ops.ObservationUnavailable()
+        if not ctx.dispatched():
+            ctx.before_dispatch()
+            raise Crash
+        return original(ctx, data)
+
+    owner.publish = publish
+    with pytest.raises(ops.OperationFailed) as unavailable:
+        turn()
+    assert unavailable.value.report["claimed"]
+    assert ops._DISPATCH not in json.loads(pin.read_bytes())["state"]["data"]
+    with pytest.raises(Crash):
+        turn()
+    checkpoint = pin.read_bytes()
+    state = json.loads(checkpoint)["state"]
+    assert state["data"][ops._DISPATCH]["member"] == plan["operation_id"]
+    public = turn(action="status")
+    assert public["plan"] == before["plan"]
+    assert public["progress_sha256"] == before["progress_sha256"]
+    assert public["checkpoint_sha256"] != before["checkpoint_sha256"]
+    assert ops._DISPATCH not in json.dumps(public)
+
+    for change in ("name", "member", "evidence", "phase"):
+        other = deepcopy(state)
+        if change == "name":
+            other["data"]["source_path"] = "different"
+        elif change == "member":
+            other["data"][ops._DISPATCH]["member"] = "e" * 32
+        elif change == "evidence":
+            other["evidence"]["verify"]["detail"] = "changed"
+        else:
+            other["phase"] = "retire"
+            other["evidence"]["publish"] = {"published": True}
+        with pytest.raises(ValueError, match="mutation intent"):
+            ops._validate(other, state)
+
+    # An attacker cannot turn an unsent claim into a retry or remove an
+    # existing intent without invalidating the checkpoint authentication.
+    changed = json.loads(checkpoint)
+    del changed["state"]["data"][ops._DISPATCH]
+    pin.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="unauthenticated operation checkpoint"):
+        turn()
+    pin.write_bytes(checkpoint)
+    assert turn()["phase"] == "retire"
+    assert ops._DISPATCH not in json.loads(pin.read_bytes())["state"]["data"]
+
+
+def test_dry_run_rejects_an_unrecordable_plan(case):
+    owner, _, pin, turn = case
+    description = owner.describe()
+    description["dependencies"] = ["x" * 1024] * (ops.MAX_CHECKPOINT // 1024)
+    owner.describe = lambda: description
+    for action in ("plan", "status", "advance"):
+        with pytest.raises(ValueError, match="checkpoint budget"):
+            turn(action=action)
+    assert not pin.exists() and not owner.started
+
+
+def test_verified_progress_must_leave_room_for_writer_and_controls(case):
+    owner, _, pin, turn = case
+    while (before := turn())["phase"] != "verify":
+        pass
+    checkpoint = json.loads(pin.read_bytes())
+    checkpoint["state"].update(
+        phase="publish", data={"private": ""}, evidence={"verify": {"verified": True}}
+    )
+    # The receipt itself fits, but the following writer intent would not.
+    available = ops.MAX_CHECKPOINT - len(ops._json(checkpoint))
+    padding = available - 100
+
+    def verify(ctx, data):
+        return ops.Step({"private": "x" * padding}, evidence={"verified": True})
+
+    owner.verify = verify
+    with pytest.raises(ops.OperationFailed) as failure:
+        turn()
+    assert "checkpoint budget" in str(failure.value.__cause__)
+    assert failure.value.report["phase"] == before["phase"]
+    assert failure.value.report["progress"] == before["progress"]
+
+    padding -= 256
+    assert turn()["phase"] == "publish"
+
+    def interrupted(ctx, data):
+        ctx.before_dispatch()
+        raise ops.ObservationUnavailable
+
+    owner.publish = interrupted
+    with pytest.raises(ops.OperationFailed) as failure:
+        turn()
+    assert failure.value.report["error"] == "observation_unavailable"
+    assert turn(action="pause")["claimed"] and not turn(action="resume")["paused"]
+    owner.publish = owner._step
+    assert turn()["phase"] == "retire"
+
+
 def test_mandatory_recovery_before_publication(case):
     owner, plan, pin, turn = case
     owner.verify = lambda ctx, data: ops.Step(data)
@@ -210,6 +336,39 @@ def test_retirement_requires_checkpoint_bound_evidence(case):
     assert turn(approval=observed["required_approval"])["finished"]
 
 
+def test_controls_require_real_admission_for_new_slots_and_completed_evidence(case):
+    owner, plan, pin, turn = case
+    loaded = []
+
+    def load():
+        loaded.append(True)
+        return owner
+
+    def status():
+        return ops.run(
+            plan,
+            pin,
+            adapter_factory=load,
+            action="status",
+            operator_secret=turn.keywords["operator_secret"],
+        )
+
+    assert status()["phase"] == "plan" and not pin.exists()
+    assert loaded == [True]
+    assert turn()["phase"] == "prepare" and status()["phase"] == "prepare"
+    assert loaded == [True]
+    while not turn()["finished"]:
+        pass
+
+    def stale(*args):
+        raise ValueError("expired evidence")
+
+    owner.check_completed = stale
+    with pytest.raises(ValueError, match="expired evidence"):
+        status()
+    assert loaded == [True, True]
+
+
 def test_leadership_and_quorum_rechecked_on_resume(case):
     owner, plan, pin, turn = case
     plan["backend"] = "quepaxa"
@@ -225,6 +384,23 @@ def test_leadership_and_quorum_rechecked_on_resume(case):
     owner.block = False
     assert turn()["turns"] == 1
     assert owner.started[-1] == ("validate", True)
+
+
+@pytest.mark.parametrize("bad_id", ["0" * 32, "AA" * 16, "ab" * 15, "unrelated"])
+def test_controller_validates_slot_identity_before_open(case, monkeypatch, bad_id):
+    _, plan, pin, turn = case
+
+    def unexpected_open(*args):
+        pytest.fail("opened an invalid operation slot")
+
+    monkeypatch.setattr(ops, "_locked", unexpected_open)
+    with pytest.raises(ValueError, match="operation ID"):
+        ops.run(
+            dict(plan, operation_id=bad_id),
+            pin.with_name(bad_id + ".json"),
+            action="status",
+            **turn.keywords,
+        )
 
 
 def test_binds_plan_limits_location_and_secret(case, tmp_path):
@@ -306,6 +482,31 @@ def test_receipt_rechecks_invocation_across_both_syncs(case, monkeypatch, fault)
         assert observed["phase"] == "validate" and observed["claimed"]
         assert turn()["phase"] == "prepare"
         assert owner.started[-1] == ("validate", True)
+
+
+def test_lost_authority_during_receipt_sync_preserves_writer_intent(case, monkeypatch):
+    owner, _, pin, turn = case
+    while turn()["phase"] != "publish":
+        pass
+    writes = []
+
+    def publish(ctx, data):
+        ctx.before_dispatch()
+        if not ctx.dispatched():
+            writes.append(ctx.operation_id)
+        return owner._step(ctx, data)
+
+    owner.publish = publish
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, "retire", lambda: setattr(owner, "term", 2))
+        with pytest.raises(ops.OperationFailed) as rejected:
+            turn()
+    report = rejected.value.report
+    assert report["error"] == "busy" and report["claimed"]
+    assert report["phase"] == "publish" and "publish" not in report["evidence"]
+    assert ops._DISPATCH in json.loads(pin.read_bytes())["state"]["data"]
+    assert turn()["phase"] == "retire" and len(writes) == 1
+    assert ops._DISPATCH not in json.loads(pin.read_bytes())["state"]["data"]
 
 
 def test_expired_publish_intent_does_not_close_cancellation(case, monkeypatch):

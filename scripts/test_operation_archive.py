@@ -557,6 +557,29 @@ def test_uncertain_publication_requires_same_verified_file(case, monkeypatch, st
     assert len(h.mutations) == 1 and h.target.read_bytes() == h.output
 
 
+def test_failed_archive_preflight_cannot_adopt_external_rename(case, monkeypatch):
+    h = case
+    h.until("publish")
+
+    def unavailable(*args, **kwargs):
+        raise operations.ObservationUnavailable()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, "digest_pinned", unavailable)
+        with pytest.raises(operations.OperationFailed) as failed:
+            h.turn()
+    assert failed.value.report["error"] == "observation_unavailable"
+    assert operations._DISPATCH not in json.loads(h.slot.read_bytes())["state"]["data"]
+    # Even the exact candidate at the approved destination needs a writer intent.
+    (candidate,) = h.mutations
+    candidate.rename(h.target)
+    for _ in range(2):
+        with pytest.raises(operations.OperationFailed) as failed:
+            h.turn()
+        assert "conflicts with verified staging" in str(failed.value.__cause__)
+    assert h.target.read_bytes() == h.output
+
+
 def test_racing_destination_never_overwritten(case, monkeypatch):
     h = case
     h.until("publish")

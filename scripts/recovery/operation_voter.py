@@ -742,6 +742,10 @@ class _Admission:
                 "voter recovery cut is too large or cannot be replayed",
             )
             self.data["cut"] = self.floor
+            if ctx.phase == "publish":
+                # Freeze the digest and its anti-regression floor together.
+                # A fresh pre-replacement check may veto that exact cut.
+                self.data["outage_sha256"] = digest(sample)
         self.sample = sample
         self.first = False
         require(
@@ -1074,13 +1078,7 @@ class VoterRewrapAdapter:
             and self.budget.observation <= min(_MAX_INPUT, ctx.memory_bytes // 32),
             "voter inventory exceeds budget",
         )
-        admission = _Admission(self, ctx, data)
-        yield admission
-        # Final confirmation happens after the adapter has returned. Persist
-        # only anti-regression floors and the last outage digest. The next
-        # turn must acquire admission anew.
-        if ctx.phase == "publish":
-            data["outage_sha256"] = digest(admission.sample)
+        yield _Admission(self, ctx, data)
 
     def _rejoin_inputs(self):
         """Yield every immutable control needed after the cold restart."""

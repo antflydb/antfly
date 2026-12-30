@@ -27,12 +27,23 @@ import pytest
 import encryption_operation
 import rewrap_stopped_voter
 import test_operation_detached as shared
-from recovery import operation_detached as detached, operations
+from recovery import native, operation_detached as detached, operations
 from recovery.operation_voter_recovery import VoterRecoveryAdapter, recovery_spec
 from recovery.stopped_rotation import locked_voter_root
 
 voter = shared.voter
 case = shared.case
+
+
+@pytest.fixture(autouse=True)
+def budgeted_verifier(case, monkeypatch):
+    # The detached voter fixture models verification with subprocess.run
+    # and reserves Popen for its separate, leased audit process.
+    def bounded(command, *, memory_bytes, **options):
+        assert memory_bytes == case.plan["limits"]["memory_bytes"]
+        return subprocess.run(command, **options)
+
+    monkeypatch.setattr(native, "_bounded_report", bounded)
 
 
 def _recovery(case, *, successor=False):

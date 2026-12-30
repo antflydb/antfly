@@ -37,6 +37,13 @@ class Context:
     operation_id = "91" * 16
     controller_sha256 = None
     retry = False
+    dispatch_member = None
+    dispatched = operations.Context.dispatched
+    before_dispatch = operations.Context.before_dispatch
+
+    def save_dispatch(self, member):
+        self.dispatch_member = member
+
     max_rows = 16
     max_bytes = 64 * 1024 * 1024
     memory_bytes = 128 * 1024 * 1024
@@ -354,8 +361,9 @@ def harness(tmp_path, monkeypatch):
         assert args[args.index("--max-input-bytes") + 1] == 7
         return SimpleNamespace(stdout=json.dumps(h.header), returncode=0)
 
-    def worker(command, timeout, *, request, scratch):
+    def worker(command, timeout, *, request, scratch, memory_bytes):
         assert 0 < timeout <= 30
+        assert 0 < memory_bytes <= ctx.memory_bytes
         assert json.loads(request)[1] == ["docs"]
         if Path(command[2]).name == "managed_restore_worker.py":
             assert command[-1] == spec["archive_sha256"]
@@ -368,7 +376,11 @@ def harness(tmp_path, monkeypatch):
             h.opened.append(Path(command[3]))
         return h.proof
 
-    monkeypatch.setattr(restore.drills, "recovery_cli", lambda *_: verify)
+    def recovery_cli(*args, report_memory_bytes):
+        assert 0 < report_memory_bytes <= ctx.memory_bytes
+        return verify
+
+    monkeypatch.setattr(restore.drills, "recovery_cli", recovery_cli)
     monkeypatch.setattr(restore, "native_report", worker)
     h.run = lambda phases, data=None: _run(adapter, ctx, phases, data)
     return h
@@ -547,6 +559,65 @@ def test_execute_restarts_after_lost_reply_without_reusing_candidate(harness):
     assert (h.adapter.target / "wal").read_bytes() == b"active"
 
 
+@pytest.mark.parametrize("dispatched", [False, True])
+def test_restore_only_adopts_its_own_rename(harness, monkeypatch, dispatched):
+    h = harness
+    advance = _runner(h.adapter.parent, h.spec)
+    _advance_verified(advance)
+    rename = restore._publish_new_checkpoint
+
+    def lost(*args):
+        rename(*args)
+        raise InterruptedError()
+
+    def unavailable(*args):
+        raise operations.ObservationUnavailable()
+
+    with monkeypatch.context() as patch:
+        if dispatched:
+            patch.setattr(restore, "_publish_new_checkpoint", lost)
+        else:
+            patch.setattr(restore.RestoreAdapter, "_cold", unavailable)
+        with pytest.raises(operations.OperationFailed) as failed:
+            advance()
+    if dispatched:
+        assert failed.value.report["error"] == "interrupted"
+        assert advance("pause")["paused"] and advance("resume")["claimed"]
+        assert advance()["phase"] == "retire"
+        assert advance()["phase"] == "complete"
+    else:
+        assert failed.value.report["error"] == "observation_unavailable"
+        (h.attempts[0] / "database").rename(h.adapter.target)
+        for _ in range(2):
+            with pytest.raises(operations.OperationFailed) as failed:
+                advance()
+            assert "conflicting restore destination" in str(failed.value.__cause__)
+    assert (h.adapter.target / "wal").read_bytes() == b"active"
+
+
+def test_restore_rechecks_tree_after_dispatch_intent_sync(harness, monkeypatch):
+    h = harness
+    advance = _runner(h.adapter.parent, h.spec)
+    _advance_verified(advance)
+    save = operations.Cursor.save
+
+    def drift(cursor, **fields):
+        save(cursor, **fields)
+        if operations._DISPATCH in fields.get("data", {}):
+            # Same directory, inode and file length. The authenticated cut
+            # has still changed while the writer waited for its journal.
+            (h.attempts[0] / "database/wal").write_bytes(b"edited")
+
+    monkeypatch.setattr(operations.Cursor, "save", drift)
+    with pytest.raises(operations.OperationFailed) as failed:
+        advance()
+    assert "restore generation changed" in str(failed.value.__cause__)
+    assert not h.adapter.target.exists()
+    with pytest.raises(operations.OperationFailed):
+        advance()
+    assert not h.adapter.target.exists()
+
+
 def test_crash_after_exclusive_rename_before_receipt(harness, monkeypatch):
     h = harness
     verified = h.run("validate prepare execute verify")
@@ -667,6 +738,35 @@ def test_cancel_only_releases_empty_owned_stage(harness):
     cancelled = h.run("cancel", prepared.data)
     assert not cancelled.evidence["private_staging_retained"] and not stage.exists()
     assert h.run("cancel", prepared.data).evidence == cancelled.evidence
+
+
+@pytest.mark.parametrize("action", ["cancel", "retire"])
+def test_restore_cleanup_rechecks_released_name_after_inventory(
+    harness, monkeypatch, action
+):
+    h = harness
+    phases = (
+        "validate prepare"
+        if action == "cancel"
+        else "validate prepare execute verify publish"
+    )
+    progress = h.run(phases).data
+    stage = h.adapter.parent / progress["stage"]
+    scan = h.adapter.has_unclaimed_stage
+
+    def replace_stage(*args):
+        assert not stage.exists()
+        stage.mkdir(mode=0o700)
+        (stage / "foreign").write_bytes(b"unknown")
+        return scan(*args)
+
+    with monkeypatch.context() as m:
+        m.setattr(h.adapter, "has_unclaimed_stage", replace_stage)
+        with pytest.raises(ValueError, match="restore (stage|cleanup receipt) changed"):
+            h.run(action, progress)
+    assert (stage / "foreign").read_bytes() == b"unknown"
+    stage.rename(h.adapter.parent / "quarantine")
+    assert not h.run(action, progress).evidence["private_staging_retained"]
 
 
 @pytest.mark.parametrize("corrupt", ["replaced", "intent", "unexpected", "missing"])

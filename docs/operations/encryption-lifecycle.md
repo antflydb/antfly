@@ -40,6 +40,15 @@ optional multi-store verification described below. Adapters use these budgets
 for batches, probes, files and working buffers. Budget native process memory
 and temporary disk separately.
 
+For a worker invoked through the controller's
+[bounded native report reader](../../scripts/recovery/native.py), reserve
+one thirty-second of `memory_bytes` for the encoded result, up to 16 MiB.
+The reader stops an oversized report before decoding JSON. The remaining
+space covers decoded objects and other controller work. This limit applies
+to a single report. It does not set an operating system limit on the worker.
+A worker may have reached its durable write before its report failed.
+Inspect the checkpoint and retry with the same operation ID.
+
 ## Rotate an offline managed table
 
 Stop other access to the directory. Replace the sample identities, paths
@@ -97,6 +106,22 @@ source after this page has been verified. A vanished stage, changed
 generation or failed digest comparison stops the operation. Publication
 never starts another import.
 
+For file rewrap, reserve enough `max_bytes` for the source and a second
+image. During `execute` the owner fences writes, stages an encrypted copy
+and records the successor version and envelope digest. Reads still use the
+source. The `verify` turn cold-opens the recorded successor. Inspect
+`evidence.verify.successor` before publication. The controller supplies
+that exact receipt again at cutover. If verification fails, keep the source
+fenced and the staged file intact. Resume the same operation or cancel it
+before publication. Reconcile any retained cancelled copy before retiring
+its keys. A field rewrap checks the proposed envelope and commits one
+record during publication.
+
+When verifying or removing a predecessor, include the active file and
+predecessor in the byte budget. Verification checks the committed image
+with the historical keys. Removal repeats verification before unlinking.
+An inventory of working key envelopes alone cannot authorize removal.
+
 [Local restore](../../scripts/recovery/operation_restore.py) uses a separate
 `spec` with `archive`, `archive_size`, `archive_sha256`, `archive_keyring`,
 `destination`, `antfly`, `options`, `operator_secret`, `directory_keyring`,
@@ -130,7 +155,10 @@ resume only the parent.
   For managed files include every generation the operation must open,
   including historical predecessors. The controller checks measured growth
   before acknowledging a native batch. Reserve separate disk headroom for
-  the batch itself.
+  the batch itself. For managed cohorts, `progress.bytes` sums the latest
+  committed reservation for each member seen so far. It includes retained
+  predecessors and any allowance for a staged file rewrap. It excludes
+  members awaiting their first measurement and can fall after reclamation.
 
 ## Rewrap or rotate a portable archive
 
@@ -185,6 +213,30 @@ antfly_operation advance --if-match "$CHECKPOINT" --timeout-seconds 120 --max-tu
 deadline. Only `advance` accepts multiple turns, up to 1024 under one deadline.
 Batches stop for cold rejoin or approval. Check the exit status and JSON
 `error` before proceeding.
+
+If a volume, provider or keyring becomes unavailable, the CLI can read
+`status`, `pause` or `resume` an existing unfinished checkpoint using the
+approved plan and controller secret. A pause takes effect between durable
+turns. Resume clears that flag. Neither control starts a worker. Every
+subsequent change to the underlying data requires fresh adapter admission.
+Completed operations still require their applicable evidence checks.
+The 256 KiB checkpoint budget reserves space for retry, pause and dispatch
+metadata so these controls remain available as evidence accumulates.
+
+A claim records the start of an attempt. For a local publication,
+predecessor removal or replicated rotation, the controller saves the intended write **after**
+checking the live inputs and **before** invoking the writer. It binds this
+intent to the plan, phase, evidence and member. An admission failure can
+therefore leave a claim without authorizing the controller to accept an
+existing destination or a missing predecessor. A lost reply after dispatch
+requires the same verified inputs and reconciliation of the recorded write.
+The private intent stays in the authenticated checkpoint until the turn
+commits. For operations with a live admission guard, the controller holds
+it until the receipt is committed. It checks the guard again after syncing
+the staged receipt and before replacing the claim. If leadership changes
+during that interval, fetch the latest checkpoint and have the new owner
+reconcile the same attempt. Use the new checkpoint digest even if the
+public phase is unchanged.
 
 Read `wait_for` to coordinate with the operator. The controller derives
 this field from the last durable receipt, including after a lost reply.

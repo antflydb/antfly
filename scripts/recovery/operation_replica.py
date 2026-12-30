@@ -178,7 +178,7 @@ def replica_destination(cluster):
     )
 
 
-def _envelopes(cluster, groups, roots, deadline):
+def _envelopes(cluster, groups, roots, deadline, memory_bytes):
     """Authenticate every restored table and change journal under its own owner."""
     binary = pin_executable(cluster.cli_binary)
     pins = list(binary)
@@ -204,6 +204,7 @@ def _envelopes(cluster, groups, roots, deadline):
                 report = native_report(
                     verification_command(binary[-1][0], directory, owner, ring[-1][0]),
                     remaining_seconds(deadline),
+                    memory_bytes=memory_bytes,
                 )
                 dependency = EnvelopeDependency.directory_receipt(
                     report, owner=owner, path=directory
@@ -422,7 +423,11 @@ def _capture(cluster, session, plan, challenge, quepaxa_samples):
             placement_sha256=digest(sample["placement"]),
             reports_sha256=digest(sample["reports"]),
             envelopes_sha256=_envelopes(
-                cluster, groups, roots, challenge["deadline"] / 1e9
+                cluster,
+                groups,
+                roots,
+                challenge["deadline"] / 1e9,
+                plan["limits"]["memory_bytes"],
             ),
             processes=processes,
         )
@@ -679,6 +684,7 @@ class StagedTableRestoreAdapter(ABC):
                 ],
                 remaining_seconds(ctx.deadline),
                 scratch=self.repository,
+                memory_bytes=ctx.memory_bytes,
             )
         except subprocess.TimeoutExpired:
             raise TimeoutError("replica command expired") from None

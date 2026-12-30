@@ -25,7 +25,6 @@ import argparse
 import json
 import math
 import os
-import re
 import select
 import sys
 import time
@@ -208,7 +207,7 @@ def capabilities():
     )
 
 
-def implementation(plan, checkpoint):
+def _capability(plan):
     spec = plan["spec"]
     require(type(spec) is dict, "unsupported operation scope")
     selector = spec.get("scope", "")
@@ -219,7 +218,11 @@ def implementation(plan, checkpoint):
     route = ROUTES.get((plan["backend"], plan["operation"], selector))
     require(route is not None, "unsupported replication capability or operation scope")
     require(route.cohort or "members" not in spec, "unsupported operation scope")
-    return route.factory(plan, checkpoint)
+    return route
+
+
+def implementation(plan, checkpoint):
+    return _capability(plan).factory(plan, checkpoint)
 
 
 _MAX_PLAN_BYTES = 1024 * 1024
@@ -289,9 +292,7 @@ def run(argv=None):
     plan = json.loads(raw, object_pairs_hook=unique_fields)
     del raw
     require(
-        type(plan) is dict
-        and isinstance(plan.get("operation_id"), str)
-        and re.fullmatch("[0-9a-f]{32}", plan["operation_id"]),
+        type(plan) is dict and operations.valid_operation_id(plan.get("operation_id")),
         "invalid operation ID",
     )
     operator = read_secret(args.controller_secret_file)
@@ -303,14 +304,25 @@ def run(argv=None):
         )
 
     current()
-    adapter = implementation(plan, path)
+    capability = _capability(plan)
+    adapter = None
+
+    def load_adapter():
+        # Status, pause and resume on an unfinished operation only need the
+        # controller secret, plan and authenticated checkpoint. Reuse an
+        # adapter across bounded turns, with fresh admission on every turn.
+        nonlocal adapter
+        if adapter is None:
+            adapter = capability.factory(plan, path)
+        return adapter
+
     expected = args.if_match
     for _ in range(args.max_turns):
         observed = operations.run(
             plan,
             path,
             operator_secret=operator,
-            adapter=adapter,
+            adapter_factory=load_adapter,
             action=args.action,
             deadline=deadline,
             check_current=current,

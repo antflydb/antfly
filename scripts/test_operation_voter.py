@@ -32,6 +32,7 @@ import rewrap_stopped_voter as rotate
 from recovery import operations, operation_voter as controller
 from recovery.replica_roster import CATALOG_GROUP, voter_set_fingerprint
 import test_rewrap_stopped_voter
+from test_operations import after_receipt_sync
 
 voter = test_rewrap_stopped_voter.voter
 
@@ -726,6 +727,78 @@ def _published(operation):
             assert not report["finished"]
             return report
     pytest.fail("voter did not reach rejoin barrier")
+
+
+@pytest.mark.parametrize("action", ["advance", "cancel"])
+@pytest.mark.parametrize("fault", ["lost_quorum", "deadline"])
+def test_voter_rechecks_receipt_after_sync(operation, monkeypatch, action, fault):
+    op = operation
+    execute_ready(op)
+    assert op.run()["progress"]["files"] == 2
+    before = op.run("status")
+    synced = False
+    monotonic = time.monotonic
+    deadline = monotonic() + 10
+
+    def synced_receipt():
+        nonlocal synced
+        synced = True
+
+    def observer(challenge):
+        result = op.observe(challenge)
+        if synced and fault == "lost_quorum":
+            del result[1]["reports"]["57"]["6"]
+        return result
+
+    phase = "execute" if action == "advance" else "cancelled"
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, phase, synced_receipt)
+        if fault == "deadline":
+            patch.setattr(
+                time, "monotonic", lambda: deadline if synced else monotonic()
+            )
+        with pytest.raises(operations.OperationFailed) as caught:
+            op.run(action, callback=observer, deadline=deadline)
+    report = caught.value.report
+    assert synced and report == op.run("status")
+    assert report["claimed"] and not report["finished"] and not report["evidence"]
+    assert report["phase"] == ("execute" if action == "advance" else "cancel")
+    assert report["progress"] == before["progress"]
+    if fault == "deadline":
+        assert report["error"] == "deadline"
+    count = len(op.voter.writes)
+    assert count == (4 if action == "advance" else 2)
+    retry = op.run(action, expected=report["checkpoint_sha256"])
+    assert retry["phase"] == phase
+    assert retry["progress"]["files"] == count and len(op.voter.writes) == count
+
+
+def test_voter_publication_rejects_lost_quorum_during_sync(operation, monkeypatch):
+    op = operation
+    for _ in range(10):
+        if op.run()["phase"] == "publish":
+            break
+    else:
+        pytest.fail("publication not reached")
+    samples = []
+
+    def changed(challenge):
+        result = op.observe(challenge)
+        if samples:
+            del result[1]["reports"]["57"]["6"]
+        return result
+
+    with monkeypatch.context() as patch:
+        after_receipt_sync(patch, "retire", lambda: samples.append("lost"))
+        with pytest.raises(operations.OperationFailed):
+            op.run(callback=changed)
+    held = op.run("status")
+    assert held["phase"] == "publish" and held["claimed"]
+    assert "publish" not in held["evidence"]
+    report = op.run()
+    assert report["phase"] == "retire" and report["wait_for"] == "cold_rejoin"
+    op.cluster.data_procs[0] = process(13)
+    assert op.run()["finished"] and len(op.voter.writes) == 5
 
 
 def test_cli_max_turns_stops_at_rejoin_and_resumes_the_same_receipt(operation):

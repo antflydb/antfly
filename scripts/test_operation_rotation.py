@@ -29,6 +29,7 @@ import encryption_operation
 from recovery import operation_rotation as rotation, operations
 from recovery.evidence import canonical_json_sha256 as digest
 from test_operation_managed import advance_to
+from test_operations import after_receipt_sync
 
 
 @pytest.fixture(params=["raft", "quepaxa"])
@@ -199,12 +200,22 @@ def test_lost_post_and_rejoin_on_independent_controller_turns(case):
     with pytest.raises(operations.OperationFailed) as exc:
         h.turn()
     assert exc.value.report["error"] == "deadline"
+    intent = json.loads(h.checkpoint.read_bytes())["state"]["data"][
+        operations._DISPATCH
+    ]
+    assert intent["member"] == h.plan["operation_id"]
+    assert h.turn("pause")["paused"]
+    assert not h.turn("resume")["paused"]
     with pytest.raises(ValueError, match="publication"):
         h.turn("cancel")
     h.row["pid"] += 10
     h.row["live"]["5"] = ["10", 1]
     h.reporter = 10
     assert h.turn()["phase"] == "publish"
+    assert (
+        operations._DISPATCH
+        not in json.loads(h.checkpoint.read_bytes())["state"]["data"]
+    )
     h.phase = "rotation_committed"
     assert h.turn()["phase"] == "publish"
     h.phase = "rotation_selected"
@@ -388,6 +399,40 @@ def test_same_reporter_needs_a_fresh_heartbeat(case):
         case.turn()
     case.row["live"]["5"][1] += 1
     assert case.turn()["finished"]
+
+
+def test_failed_admission_of_armed_slot_cannot_adopt_an_unrelated_cut(case):
+    case.ready()
+    case.replay = "33" * 32
+    with pytest.raises(operations.OperationFailed) as failed:
+        case.turn()
+    assert failed.value.report["claimed"] and not case.mutate
+    case.replay = None
+    case.phase = "rotation_selected"
+    case.row["selector"] = "22" * 32
+    for _ in range(2):
+        with pytest.raises(operations.OperationFailed) as retry:
+            case.turn()
+        assert "rotation predates publication" in str(retry.value.__cause__)
+        state = json.loads(case.checkpoint.read_bytes())["state"]
+        assert operations._DISPATCH not in state["data"] and not case.mutate
+
+
+def test_rotation_admission_cannot_expire_while_syncing_dispatch(case, monkeypatch):
+    case.ready()
+    now = time.monotonic()
+    with monkeypatch.context() as patch:
+
+        def slow_sync():
+            patch.setattr(time, "monotonic", lambda: now + 11)
+
+        after_receipt_sync(patch, "publish", slow_sync, dispatch=True)
+        with pytest.raises(operations.OperationFailed) as failed:
+            case.turn(deadline=now + 30)
+        assert "stale rotation admission" in str(failed.value.__cause__)
+    state = json.loads(case.checkpoint.read_bytes())["state"]
+    assert operations._DISPATCH not in state["data"] and not case.mutate
+    assert case.turn()["phase"] == "publish" and len(case.mutate) == 1
 
 
 def test_admission_deadline_expiry_rejects_before_dispatch(case, monkeypatch):
@@ -671,7 +716,8 @@ def test_rotated_generation_reopens_with_successor_only(
     elif fault == "field":
         expected["field_key_id"] = "changed"
 
-    def verify(command, timeout, *, request):
+    def verify(command, timeout, *, request, memory_bytes):
+        assert memory_bytes == 2**25
         assert timeout > 0
         if command[2] == "verify-raft-cohort-selection":
             return selected

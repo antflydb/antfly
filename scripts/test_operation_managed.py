@@ -20,6 +20,7 @@ import os
 import secrets
 import time
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,9 +29,18 @@ import pytest
 
 import encryption_operation as cli
 from recovery import lifecycle, managed, operations
-from recovery.evidence import canonical_json_sha256 as digest
-from recovery.operation_managed import Migration, Rotate
-from test_managed_lifecycle import managed_operation_fixture, rewrap_plan, rotation
+from recovery.evidence import RecoveryDeadlineExceeded, canonical_json_sha256 as digest
+from recovery.operation_managed import Migration, Rewrap, Rotate
+from test_managed_lifecycle import (
+    cancel_installed_rewrap,
+    managed_operation_fixture,
+    publish_rewrap,
+    rewrap_plan,
+    rotation,
+)
+from test_managed_lifecycle import rewrap_table as rewrap_fixture
+
+rewrap_table = rewrap_fixture
 
 
 class LostReply(BaseException):
@@ -339,6 +349,7 @@ def test_rotation_copy_verification_and_publication_share_one_deadline(
         lambda: None,
         {},
         False,
+        save_dispatch=lambda _: None,
     )
     stage = adapter.execute(ctx, dict(source=digest(active)))
     verified = adapter.verify(replace(ctx, phase="verify"), stage.data)
@@ -355,6 +366,402 @@ def test_rotation_copy_verification_and_publication_share_one_deadline(
     for step in (stage, verified, receipt):
         assert "timeout_ms" not in json.dumps([step.data, step.evidence])
         assert "max_batch_bytes" not in json.dumps([step.data, step.evidence])
+
+
+class RewrapStore:
+    """Model SDK catalog replies and exercise real file pins on disk."""
+
+    receipt = dict(version="ee" * 16, file_envelope_sha256="aa" * 32)
+
+    def __init__(self, root, secret, template, version=None):
+        self.root, self.secret = root, secret
+        self.table = deepcopy(template)
+        self.catalog = self.table.policy.return_value
+        self.files = self.table.file_inventory.return_value["file_generations"]
+        self.files[0]["version"] = version
+        self.plan = rewrap_plan(self.table, secret, "file", "new")
+        tables = root / "embedded/tables"
+        self.source = tables / managed._filename(2, version)
+        self.source.write_bytes(b"source")
+        self.candidate = tables / managed._filename(2, self.receipt["version"])
+        self.calls, self.caps = [], []
+        self.table.rewrap_key.side_effect = self.rewrap
+        self.after = lambda phase: None
+
+    @contextmanager
+    def opened(self, directory, mount, options, secret, check_current, *, store_pin):
+        assert directory == self.root and secret == self.secret
+        check_current()
+        yield SimpleNamespace(protected_table=lambda name: self.table)
+        store_pin.confirm_active_close()
+        check_current()
+
+    def reserve(self, *, present=True, sealed=True):
+        version = self.plan["version"]
+        self.catalog["file_rewrap"] = dict(
+            operation_id=list(bytes.fromhex(self.key)),
+            file_id=[171] * 16,
+            source_fenced=True,
+            published=False,
+            source_version=None if version is None else list(bytes.fromhex(version)),
+            successor=dict(version=[238] * 16, wrapping_key_id="new"),
+            verified_envelope_sha256=[170] * 32 if sealed else None,
+        )
+        self.files.append(
+            dict(
+                role="pending",
+                version="ee" * 16,
+                presence="file" if present else "missing",
+            )
+        )
+        self.source.write_bytes(b"fenced")
+        if present:
+            self.candidate.write_bytes(b"sealed")
+
+    @property
+    def retained(self):
+        return self.catalog["retired_generations"]["files"][0]
+
+    def rewrap(
+        self,
+        scope,
+        key,
+        *,
+        operator_secret,
+        timeout_ms,
+        operation_id,
+        cancel=False,
+        max_file_bytes=None,
+        stage_only=False,
+        verified_successor=None,
+    ):
+        assert scope == "file" and key == "new" and operator_secret == self.secret
+        assert operation_id == self.key and 0 < timeout_ms <= 60_000
+        job = self.catalog.get("file_rewrap")
+        if cancel:
+            assert (
+                not stage_only and verified_successor is None and not job["published"]
+            )
+            self.calls.append("cancel")
+            if self.candidate.exists():
+                cancel_installed_rewrap(self.catalog, self.files)
+                self.retained["rewrap_operation_id"] = job["operation_id"]
+            else:
+                self.files.pop()
+                del self.catalog["file_rewrap"]
+            self.source.write_bytes(b"source")
+        else:
+            self.caps.append(max_file_bytes)
+            if verified_successor is None:
+                assert stage_only
+                self.calls.append("stage")
+                if job is None:
+                    self.reserve()
+                else:
+                    assert job["verified_envelope_sha256"] is None
+                    if not self.candidate.exists():
+                        self.candidate.write_bytes(b"sealed")
+                    self.files[1]["presence"] = "file"
+                    job["verified_envelope_sha256"] = [170] * 32
+            elif stage_only:
+                assert verified_successor == self.receipt and not job["published"]
+                self.calls.append("verify")
+            else:
+                assert verified_successor == self.receipt
+                self.calls.append("publish")
+                if job is None:
+                    return False  # The previous reply was lost after cutover.
+                if not job["published"]:
+                    self.files.pop()
+                    publish_rewrap(self.table)
+                    self.retained["rewrap_operation_id"] = job["operation_id"]
+                    job["published"] = True
+                    self.after("fenced")
+                self.candidate.write_bytes(b"active")
+                del self.catalog["file_rewrap"]
+        self.after(self.calls[-1])
+        return True
+
+
+@pytest.fixture
+def file_rewrap(staged_copy, rewrap_table, monkeypatch):
+    plan = staged_copy.plan
+    spec = plan["spec"]
+    secret = Path(spec["operator_secret"]).read_bytes()
+    h = RewrapStore(Path(spec["directory"]), secret, rewrap_table, version="bc" * 16)
+    spec["plan"] = h.plan
+    plan["operation"] = "rewrap"
+    h.key = plan["operation_id"]
+    plan["limits"]["max_bytes"] = 12
+    h.limits = plan["limits"]
+    checkpoint = staged_copy.source.with_name(h.key + ".json")
+    controller = os.urandom(32)
+    monkeypatch.setattr(lifecycle, "open_offline", h.opened)
+
+    def turn(action="advance"):
+        return operations.run(
+            plan,
+            checkpoint,
+            operator_secret=controller,
+            action=action,
+            deadline=time.monotonic() + 10,
+            adapter=Rewrap(spec, checkpoint),
+        )
+
+    h.turn = turn
+    return h
+
+
+@pytest.mark.parametrize("lost", ["stage", "verify", "fenced", "publish"])
+def test_file_rewrap_reconciles_lost_reply_once(file_rewrap, lost):
+    h = file_rewrap
+    due = {
+        "stage": "execute",
+        "verify": "verify",
+        "fenced": "publish",
+        "publish": "publish",
+    }[lost]
+    advance_to(h.turn, due)
+
+    def interrupt(phase):
+        if phase == lost:
+            raise LostReply
+
+    h.after = interrupt
+    with pytest.raises(LostReply):
+        h.turn()
+    assert h.turn("status")["claimed"]
+    h.after = lambda phase: None
+    if due != "publish":
+        approved = advance_to(h.turn, "publish")
+        assert approved["evidence"]["verify"]["successor"] == h.receipt
+        assert h.catalog["file_rewrap"]["published"] is False
+        assert h.files[0]["role"] == "active"
+    result = advance_to(h.turn, "complete")
+    assert result["evidence"]["retire"]["retained"]
+    assert h.source.is_file() and h.candidate.read_bytes() == b"active"
+    assert h.calls.count("stage") == 1
+    assert h.calls.count("verify") == (2 if due != "publish" else 1)
+    assert h.calls.count("publish") == (2 if due == "publish" else 1)
+    assert set(h.caps) == {6}
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "owner",
+        "legacy",
+        "source",
+        "version",
+        "envelope",
+        "unsealed",
+        "unfenced",
+        "missing",
+    ],
+)
+def test_file_rewrap_rejects_changed_stage_before_cutover(file_rewrap, fault):
+    h = file_rewrap
+    advance_to(h.turn, "publish")
+    job = h.catalog["file_rewrap"]
+    if fault == "owner":
+        job["operation_id"] = [1] * 16
+    elif fault == "legacy":
+        del job["operation_id"]
+    elif fault == "source":
+        h.table.key_dependencies.return_value["key_dependencies"][
+            "file_envelope_sha256"
+        ] = "68" * 32
+    elif fault == "version":
+        job["successor"]["version"] = [221] * 16
+        h.files[1]["version"] = "dd" * 16
+        h.candidate.rename(h.candidate.with_name(managed._filename(2, "dd" * 16)))
+    elif fault == "envelope":
+        job["verified_envelope_sha256"] = [187] * 32
+    elif fault == "unsealed":
+        job["verified_envelope_sha256"] = None
+    elif fault == "unfenced":
+        job["source_fenced"] = False
+    else:
+        h.candidate.unlink()
+        h.files[1]["presence"] = "missing"
+    with pytest.raises(operations.OperationFailed) as caught:
+        h.turn()
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert h.calls == ["stage", "verify"] and not job["published"]
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_file_rewrap_resumes_unsealed_copy_under_same_reservation(
+    file_rewrap, installed
+):
+    h = file_rewrap
+    advance_to(h.turn, "execute")
+
+    def interrupt(*args, **kwargs):
+        h.reserve(present=installed, sealed=False)
+        raise LostReply
+
+    h.table.rewrap_key.side_effect = interrupt
+    with pytest.raises(LostReply):
+        h.turn()
+    h.table.rewrap_key.side_effect = h.rewrap
+    job = h.catalog["file_rewrap"]
+    owner = job["operation_id"]
+    job["operation_id"] = [1] * 16
+    with pytest.raises(operations.OperationFailed):
+        h.turn()
+    assert not h.calls
+    job["operation_id"] = owner
+    assert h.turn()["phase"] == "verify"
+    assert advance_to(h.turn, "complete")["finished"]
+    assert h.calls == ["stage", "verify", "publish"]
+
+
+def test_file_rewrap_pins_candidate_through_cold_verification(file_rewrap):
+    h = file_rewrap
+    advance_to(h.turn, "verify")
+
+    def replace(phase):
+        assert phase == "verify"
+        h.candidate.rename(h.root / "parked")
+        h.candidate.write_bytes(b"sealed")
+
+    h.after = replace
+    with pytest.raises(operations.OperationFailed) as caught:
+        h.turn()
+    assert "predecessor changed" in str(caught.value.__cause__)
+    assert h.calls == ["stage", "verify"] and h.files[0]["role"] == "active"
+
+
+@pytest.mark.parametrize("phase", ["validate", "execute", "completion"])
+def test_file_rewrap_reserves_source_and_candidate_before_copy(file_rewrap, phase):
+    h = file_rewrap
+    if phase == "validate":
+        h.limits["max_bytes"] = 11
+    else:
+        advance_to(h.turn, "execute")
+        if phase == "execute":
+            h.source.write_bytes(b"enlarged")
+        else:
+            h.after = lambda _: h.candidate.write_bytes(b"oversize")
+    with pytest.raises(operations.OperationFailed) as caught:
+        h.turn()
+    assert "byte limit" in str(caught.value.__cause__)
+    assert h.calls == (["stage"] if phase == "completion" else [])
+    if phase == "completion":
+        h.after = lambda _: None
+        assert h.turn("cancel")["phase"] == "cancel"
+        assert h.turn("cancel")["evidence"]["cancel"]["cleanup_required"]
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_file_rewrap_cancel_reconciles_interrupted_copy(file_rewrap, installed):
+    h = file_rewrap
+    advance_to(h.turn, "execute")
+
+    def interrupt(*args, **kwargs):
+        h.reserve(present=installed, sealed=False)
+        raise LostReply
+
+    h.table.rewrap_key.side_effect = interrupt
+    with pytest.raises(LostReply):
+        h.turn()
+    h.table.rewrap_key.side_effect = h.rewrap
+    assert h.turn("cancel")["phase"] == "cancel"
+    assert not h.calls
+
+    def lost(phase):
+        assert phase == "cancel"
+        raise LostReply
+
+    h.after = lost
+    with pytest.raises(LostReply):
+        h.turn("cancel")
+    if installed:
+        h.retained["rewrap_operation_id"] = [0] * 16
+        with pytest.raises(operations.OperationFailed):
+            h.turn("cancel")
+        h.retained["rewrap_operation_id"] = list(bytes.fromhex(h.key))
+    else:
+        h.catalog["retired_generations"] = dict(
+            files=[
+                dict(
+                    version=[152] * 16,
+                    cancelled_rewrap=True,
+                    rewrap_operation_id=list(bytes.fromhex(h.key)),
+                )
+            ]
+        )
+        with pytest.raises(operations.OperationFailed) as caught:
+            h.turn("cancel")
+        assert "unaccounted retained file rewrap" in str(caught.value.__cause__)
+        del h.catalog["retired_generations"]
+    assert h.turn("pause")["paused"]
+    result = h.turn("cancel")
+    assert result["phase"] == "cancelled"
+    assert result["evidence"]["cancel"] == dict(
+        unpublished=True,
+        cancelled_version=h.receipt["version"],
+        retained=installed,
+        cleanup_required=installed,
+    )
+    assert h.calls == ["cancel"] and h.candidate.exists() is installed
+    assert h.source.read_bytes() == b"source"
+
+
+def test_one_shot_cannot_take_over_a_controller_rewrap(file_rewrap):
+    h = file_rewrap
+    advance_to(h.turn, "verify")
+    with pytest.raises(ValueError, match="different file rewrap"):
+        lifecycle._rewrap_observation(h.table, h.plan, h.secret)
+    h.catalog["file_rewrap"]["operation_id"] = [1] * 16
+    with pytest.raises(operations.OperationFailed):
+        h.turn("cancel")
+    assert h.calls == ["stage"] and h.candidate.exists()
+
+
+def test_field_rewrap_spends_only_remaining_publication_deadline(
+    staged_copy, rewrap_table, monkeypatch
+):
+    scope = "field"
+    h = staged_copy
+    secret = Path(h.plan["spec"]["operator_secret"]).read_bytes()
+    plan = rewrap_plan(rewrap_table, secret, scope, "new")
+    adapter = Rewrap(dict(h.plan["spec"], plan=plan), h.source.with_suffix(".json"))
+    source = digest(rewrap_table.key_dependencies.return_value)
+    clock = [100.0]
+
+    @contextmanager
+    def opened(*args, **kwargs):
+        clock[0] += 1
+        yield SimpleNamespace(protected_table=lambda name: rewrap_table)
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(lifecycle, "open_offline", opened)
+    rewrap_table.rewrap_key.side_effect = TimeoutError("interrupted native rewrap")
+    ctx = operations.Context(
+        h.plan["operation_id"],
+        "publish",
+        clock[0] + 3 + 1 / 1024,
+        1,
+        4 << 20,
+        1 << 20,
+        lambda: None,
+        {"verify": {"source": source}},
+        False,
+        save_dispatch=lambda _: None,
+    )
+    with pytest.raises(TimeoutError, match="interrupted native rewrap"):
+        adapter.publish(ctx, dict(source=source))
+    rewrap_table.rewrap_key.assert_called_once_with(
+        scope, "new", operator_secret=secret, cancel=False, timeout_ms=2001
+    )
+    # An expired retry cannot dispatch the mutation again.
+    with pytest.raises(RecoveryDeadlineExceeded):
+        adapter.publish(
+            replace(ctx, retry=True, deadline=clock[0] + 0.5), dict(source=source)
+        )
+    assert rewrap_table.rewrap_key.call_count == 1
 
 
 def test_migration_rejects_large_source_at_validation(staged_copy):
@@ -410,7 +817,7 @@ def test_migration_reconciles_a_lost_final_window_once(staged_copy, monkeypatch)
 
 @pytest.mark.parametrize("adopt", [False, True])
 @pytest.mark.parametrize("action", ["advance", "cancel"])
-@pytest.mark.parametrize("change", ["lost", "digest", "unsealed"])
+@pytest.mark.parametrize("change", ["lost", "digest", "unsealed", "owner"])
 def test_migration_rechecks_sealed_reservation(staged_copy, adopt, action, change):
     h = staged_copy
     advance_to(h.turn, "verify")
@@ -426,6 +833,8 @@ def test_migration_rechecks_sealed_reservation(staged_copy, adopt, action, chang
         h.jobs.clear()
     elif change == "digest":
         h.jobs[0]["file_sha256"] = secrets.token_hex(32)
+    elif change == "owner":
+        h.jobs[0]["operation_id"] = secrets.token_hex(16)
     else:
         h.jobs[0].update(state="copying", file_sha256=None)
     with pytest.raises(operations.OperationFailed):
@@ -433,6 +842,85 @@ def test_migration_rechecks_sealed_reservation(staged_copy, adopt, action, chang
     if action == "cancel":
         expected = "cancel"
     assert h.calls == [1] and h.turn("status")["phase"] == expected
+
+
+@pytest.mark.parametrize("adopt", [False, True])
+def test_migration_rechecks_owner_after_verification(staged_copy, adopt):
+    h = staged_copy
+    if adopt:
+        advance_to(h.turn, "verify")
+        receipt = h.turn("cancel")["evidence"]["cancel"]["retained_stage"]
+        h.plan["spec"]["retained_stage"] = receipt
+        h.plan["operation_id"] = secrets.token_hex(16)
+        # Explicit adoption can also pin a standalone, unowned stage.
+        h.jobs[0]["operation_id"] = None
+    advance_to(h.turn, "publish")
+    h.jobs[0]["operation_id"] = secrets.token_hex(16)
+    before = list(h.calls)
+    for _ in range(2):
+        with pytest.raises(operations.OperationFailed) as failed:
+            h.turn()
+        assert "migration reservation changed" in str(failed.value.__cause__)
+    assert h.calls == before
+
+
+@pytest.mark.parametrize("dispatched", [False, True])
+def test_migration_only_reconciles_its_own_publication(
+    staged_copy, monkeypatch, dispatched
+):
+    h = staged_copy
+    advance_to(h.turn, "publish")
+    job = h.jobs[0]
+    tables = Path(h.plan["spec"]["directory"]) / "embedded/tables"
+    stage = tables / (".antfly-protected-" + job["stage_id"])
+    active = tables / "2.aflite"
+    original = lifecycle.open_offline
+    calls = []
+
+    def install():
+        (stage / "table.aflite").rename(active)
+        stage.rmdir()
+        h.jobs.clear()
+
+    def lost(*args, **kwargs):
+        assert kwargs["publish"] and kwargs["reservation"] == job
+        calls.append(job["file_id"])
+        install()
+        raise LostReply
+
+    @contextmanager
+    def opened(*args, **kwargs):
+        with original(*args, **kwargs) as db:
+            db.finish_plaintext_migration = lost
+            db.list_tables = lambda: ["orders"] if active.exists() else []
+            db.protected_table = lambda name: SimpleNamespace(
+                key_dependencies=lambda **kw: dict(file_id=job["file_id"]),
+                file_inventory=lambda **kw: dict(
+                    table_id=2,
+                    file_generations=[
+                        dict(role="active", version=None, presence="file")
+                    ],
+                ),
+                policy=lambda: dict(policy=dict(table_id=2)),
+            )
+            yield db
+
+    monkeypatch.setattr(lifecycle, "open_offline", opened)
+    if dispatched:
+        with pytest.raises(LostReply):
+            h.turn()
+        assert advance_to(h.turn, "complete")["finished"]
+        assert calls == [job["file_id"]]
+    else:
+        h.jobs.clear()
+        with pytest.raises(operations.OperationFailed):
+            h.turn()
+        install()
+        with pytest.raises(operations.OperationFailed) as failed:
+            h.turn()
+        assert "predates writer intent" in str(failed.value.__cause__)
+        assert not calls
+    assert active.read_bytes() == h.payload
 
 
 def migrated(case):
@@ -540,6 +1028,25 @@ def check_successor(store, key_id):
             assert table.get(decrypt, key, decrypt=True) == (doc, private)
 
 
+def check_staged_rewrap(store, plan, operation_id, proof):
+    """Observe the actual catalog before the controller can publish."""
+    with lifecycle.open_offline(
+        store.root, store.mount, store.options, store.secret, lambda: None
+    ) as db:
+        table = db.protected_table(plan["table"])
+        job = table.policy()["file_rewrap"]
+        assert job["source_fenced"] and not job["published"]
+        assert lifecycle._raw(job["operation_id"]).hex() == operation_id
+        assert proof["cold_reopen"] and proof["successor"] == dict(
+            version=lifecycle._raw(job["successor"]["version"]).hex(),
+            file_envelope_sha256=lifecycle._raw(job["verified_envelope_sha256"]).hex(),
+        )
+        files = table.file_inventory(operator_secret=store.secret)["file_generations"]
+        observed = {f["role"]: f["version"] for f in files if f["presence"] == "file"}
+        assert observed["active"] == plan["version"]
+        assert observed["pending"] == proof["successor"]["version"] != plan["version"]
+
+
 def test_rewrap_verify_retire(store):
     import antfly_embedded as af
 
@@ -552,7 +1059,14 @@ def test_rewrap_verify_retire(store):
             )
             plan["table"] = "reports"
         turn = store.start(plan)
-        advance_to(turn, "publish")
+        approved = advance_to(turn, "publish")
+        if scope == "file":
+            check_staged_rewrap(
+                store,
+                plan,
+                approved["plan"]["operation_id"],
+                approved["evidence"]["verify"],
+            )
         store.lose(turn, "retire")
         assert advance_to(turn, "complete")["evidence"]["retire"]["retained"]
     check_predecessor(

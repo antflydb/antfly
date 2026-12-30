@@ -602,7 +602,9 @@ class RestoreAdapter:
             deadline=ctx.deadline,
             timeout_seconds=remaining_seconds(ctx.deadline),
         )
-        cli = drills.recovery_cli(args, self.parent, inputs.observed)
+        cli = drills.recovery_cli(
+            args, self.parent, inputs.observed, report_memory_bytes=ctx.memory_bytes
+        )
 
         def bounded(*args):
             ctx.check()
@@ -670,6 +672,7 @@ class RestoreAdapter:
                 remaining_seconds(ctx.deadline),
                 request=inputs.request,
                 scratch=scratch,
+                memory_bytes=ctx.memory_bytes,
             )
         except subprocess.TimeoutExpired:
             raise TimeoutError("managed restore deadline exceeded") from None
@@ -776,7 +779,7 @@ class RestoreAdapter:
         # progress commit. A matching name alone cannot authorize adoption.
         installed = not path_absent(self.target)
         _require(
-            installed == path_absent(database) and (not installed or ctx.retry),
+            installed == path_absent(database) and (not installed or ctx.dispatched()),
             "conflicting restore destination",
         )
         current = self.target if installed else database
@@ -794,6 +797,17 @@ class RestoreAdapter:
             )
             # The SDK released its read leases at close. Recheck the exact
             # authenticated cut under exclusive source and target leases.
+            # Bind the same file metadata across the intent sync without
+            # rereading the contents of a large verified tree.
+            if not installed:
+                candidate = root_generation(
+                    database,
+                    progress["tree"]["bytes"],
+                    progress["tree"]["files"],
+                    independent=True,
+                    single_filesystem=True,
+                    check_member=lambda *_: ctx.check(),
+                )
             _require(
                 _snapshot(ctx, current)
                 == (progress["tree"], evidence["leases_sha256"]),
@@ -803,6 +817,17 @@ class RestoreAdapter:
             self._check(ctx, progress, inputs)
             self._unused_ownership()
             if not installed:
+                self._absent()
+                ctx.before_dispatch()
+                _require(
+                    candidate.matches(database)
+                    and _staging_members(attempt_fd, locks, has_database=True)
+                    == progress["markers"],
+                    "restore generation changed",
+                )
+                self._attempt(ctx, progress)
+                self._check(ctx, progress, inputs)
+                self._absent()
                 _publish_new_checkpoint(
                     parent_fd, database.relative_to(self.parent), self.target.name
                 )
@@ -885,16 +910,40 @@ class RestoreAdapter:
             retained = self._release(ctx, progress)
         return self._cleanup_receipt(ctx, progress, retained, published=False)
 
-    def _cleanup_receipt(self, ctx, progress, retained, *, published):
+    @staticmethod
+    def _cleanup_evidence(progress, retained, *, published):
         evidence = dict(
             published=published, private_staging_retained=retained, source_retired=False
         )
         if published:
             evidence["tree_sha256"] = progress["tree"]["tree_sha256"]
+        return evidence
+
+    def check_cleanup(self, ctx, progress, receipt):
+        """Reconcile the claimed name, which the unclaimed scan excludes."""
+        if progress:
+            self._check(ctx, progress)
+        retained = "stage" in progress and not path_absent(
+            self.parent / progress["stage"]
+        )
+        if retained:
+            # A replacement under the same name is never ours to adopt.
+            self._stage(ctx, progress)
+        _require(
+            receipt
+            == self._cleanup_evidence(
+                progress, retained, published=progress.get("published") is True
+            ),
+            "restore cleanup receipt changed",
+        )
+        ctx.check()
+
+    def _cleanup_receipt(self, ctx, progress, retained, *, published):
+        evidence = self._cleanup_evidence(progress, retained, published=published)
         if progress and not self.defer_stage_inventory:
-            evidence["unclaimed_staging_present"] = self.has_unclaimed_stage(
-                ctx, progress, progress["parent"]
-            )
+            unclaimed = self.has_unclaimed_stage(ctx, progress, progress["parent"])
+            self.check_cleanup(ctx, progress, evidence)
+            evidence["unclaimed_staging_present"] = unclaimed
         ctx.check()
         return Step(progress, evidence=evidence)
 

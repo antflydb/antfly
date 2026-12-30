@@ -63,6 +63,7 @@ from recovery.key_dependency import (
     descriptor_fields,
     valid_nonempty_pin,
 )
+from recovery.native import run_command
 
 
 def recovery_deadline(args):
@@ -77,7 +78,7 @@ def pin_recovery_cli(args):
     return args.cli_pins
 
 
-def recovery_cli(args, work, observed=()):
+def recovery_cli(args, work, observed=(), *, report_memory_bytes=None):
     deadline = recovery_deadline(args)
     # Direct callers start their own command sequence. A prepared provider
     # drill must instead retain the generation selected before acquisition.
@@ -97,14 +98,23 @@ def recovery_cli(args, work, observed=()):
 
     def antfly(*command):
         confirm()
-        result = subprocess.run(
+        # Standalone denial drills inspect stderr. Lifecycle archive checks
+        # consume only a bounded JSON report and discard all diagnostics.
+        outputs = (
+            dict(capture_output=True)
+            if report_memory_bytes is None
+            else dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        )
+        result = run_command(
             [str(cli), *map(str, command)],
+            deadline=None,
+            memory_bytes=report_memory_bytes,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
             cwd=work,
             env=scratch_environment(work),
             timeout=remaining_seconds(deadline),
             check=False,
+            **outputs,
         )
         remaining_seconds(deadline)
         confirm()

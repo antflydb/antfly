@@ -18,7 +18,9 @@
 import hashlib
 import heapq
 import json
+import os
 import re
+import selectors
 import subprocess
 import time
 from copy import deepcopy
@@ -50,26 +52,110 @@ def verification_timeout(args):
     return verification_deadline(args, now) - now
 
 
-def run_command(command, *, deadline, timeout=None, **options):
+def _bounded_report(
+    command, *, timeout, memory_bytes, input=None, check=False, **options
+):
+    """Drain a private binary report while feeding the worker's optional request."""
+    # Leave room for decoded text, JSON containers, and the caller's inventory.
+    # This bounds the controller's report buffer, not the child process's RSS.
+    if type(memory_bytes) is not int or memory_bytes < 32:
+        raise ValueError("invalid native report memory budget")
+    limit = min(16 << 20, memory_bytes // 32)
+    if (
+        options.get("stdout") != subprocess.PIPE
+        or options.get("stderr") != subprocess.DEVNULL
+        or options.get("stdin") not in (None, subprocess.DEVNULL)
+    ):
+        raise ValueError("expected a private native report")
+    pending = memoryview(input or b"")
+    options["stdin"] = subprocess.PIPE if pending else subprocess.DEVNULL
+    output = bytearray()
+    cutoff = time.monotonic() + timeout
+
+    def remaining():
+        left = cutoff - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return left
+
+    with (
+        selectors.DefaultSelector() as pipes,
+        subprocess.Popen(command, bufsize=0, **options) as worker,
+    ):
+        try:
+            pipes.register(worker.stdout, selectors.EVENT_READ)
+            if pending:
+                os.set_blocking(worker.stdin.fileno(), False)
+                pipes.register(worker.stdin, selectors.EVENT_WRITE)
+            while pipes.get_map():
+                for key, event in pipes.select(remaining()):
+                    if event & selectors.EVENT_WRITE:
+                        try:
+                            sent = os.write(key.fd, pending[:65536])
+                        except BlockingIOError:
+                            continue
+                        except BrokenPipeError:
+                            # A worker may reject its inputs before reading stdin.
+                            sent = len(pending)
+                        pending = pending[sent:]
+                        if not pending:
+                            pipes.unregister(key.fd)
+                            worker.stdin.close()
+                    else:
+                        block = os.read(key.fd, min(65536, limit + 1 - len(output)))
+                        if not block:
+                            pipes.unregister(key.fd)
+                        elif len(output) + len(block) > limit:
+                            raise ValueError("native report exceeds memory budget")
+                        else:
+                            output.extend(block)
+            status = worker.wait(timeout=remaining())
+            remaining()
+        except BaseException:
+            if worker.poll() is None:
+                worker.kill()
+            raise
+    if check and status:
+        raise subprocess.CalledProcessError(status, command)
+    return subprocess.CompletedProcess(command, status, stdout=output)
+
+
+def run_command(command, *, deadline, timeout=None, memory_bytes=None, **options):
     """Keep the per-command cap and charge every process to the same turn."""
     if deadline is None:
         if timeout is None:
             raise ValueError("native command requires a time limit")
-        return subprocess.run(command, timeout=timeout, **options)
-    left = remaining_seconds(deadline)
-    timeout = left if timeout is None else min(timeout, left)
+    else:
+        left = remaining_seconds(deadline)
+        timeout = left if timeout is None else min(timeout, left)
     try:
-        result = subprocess.run(command, timeout=timeout, **options)
+        if memory_bytes is None:
+            result = subprocess.run(command, timeout=timeout, **options)
+        else:
+            result = _bounded_report(
+                command, timeout=timeout, memory_bytes=memory_bytes, **options
+            )
     except subprocess.TimeoutExpired:
+        if deadline is None:
+            raise
         # The lifecycle journal only exposes the classified error to operators.
         raise TimeoutError("native command expired") from None
     # Process creation and final output collection can exceed communicate's
     # timeout. A late mutation is reconciled from disk by the next turn.
-    remaining_seconds(deadline)
+    if deadline is not None:
+        remaining_seconds(deadline)
     return result
 
 
-def native_report(command, timeout=None, *, request=None, scratch=None, deadline=None):
+def native_report(
+    command,
+    timeout=None,
+    *,
+    request=None,
+    scratch=None,
+    deadline=None,
+    memory_bytes=None,
+):
     env = None
     if scratch is not None and (timeout is None or timeout > 0):
         # A filesystem probe on the staging mount can block before dispatch.
@@ -86,6 +172,7 @@ def native_report(command, timeout=None, *, request=None, scratch=None, deadline
     run = run_command(
         command,
         deadline=deadline,
+        memory_bytes=memory_bytes,
         stdin=subprocess.DEVNULL if request is None else None,
         input=request,
         env=env,

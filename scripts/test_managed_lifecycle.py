@@ -2245,6 +2245,7 @@ def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
         {"stage_id": None},
         {"stage_id": "incomplete"},
         {"stage_id": "bf" * 16},
+        {"operation_id": "de" * 16},
         {"table_id": 7},
         {"state": "copying", "file_sha256": None},
         {"state": "copying"},
@@ -6378,6 +6379,7 @@ def interrupted_migration(tmp_path):
         "duplicate",
         "changed_before_cleanup",
         "stage_changed_before_cleanup",
+        "controller_owned",
     ],
 )
 def test_cancel_copy_requires_exact_unverified_reservation(
@@ -6407,6 +6409,7 @@ def test_cancel_copy_requires_exact_unverified_reservation(
         job.update(
             {
                 "verified": {"state": "verified"},
+                "controller_owned": {"operation_id": "de" * 16},
                 "digest": {"file_sha256": "ee" * 32},
                 "source": {"source_sha256": "bb" * 32},
                 "file_id": {"file_id": "cd" * 16},

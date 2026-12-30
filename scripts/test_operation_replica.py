@@ -136,7 +136,8 @@ def staged_case(tmp_path, monkeypatch, harness, backend, destination=None):
         inventory=dict(shards=1),
     )
 
-    def native(argv, timeout, *, scratch):
+    def native(argv, timeout, *, scratch, memory_bytes):
+        assert memory_bytes == plan["limits"]["memory_bytes"]
         assert timeout > 0 and scratch == repository
         args = argv[4:]
 
@@ -663,6 +664,7 @@ def observer(case, monkeypatch):
     def native(args, timeout, **kwargs):
         if args[1] != "storage":
             return old(args, timeout, **kwargs)
+        assert kwargs["memory_bytes"] == case.plan["limits"]["memory_bytes"]
         assert args[2] == "verify-directory-key" and args[-1] == keyring
         report_hash = restored._sha(args[3])
         case.verified.append(args[4])

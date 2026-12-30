@@ -363,6 +363,7 @@ def _stopped(binary, replica, inventory, rings, target, limits, deadline):
             ],
             remaining_seconds(deadline),
             request=None if body is None else json.dumps(body).encode(),
+            memory_bytes=limits["memory_bytes"],
         )
         require(
             report["format"] == item["format"]
@@ -613,6 +614,8 @@ class ManagedReplicaRotationAdapter:
             digest(self.target) == self.identity and self.principal == _submitter(),
             "rotation authority changed",
         )
+        if self.submitting:
+            require(time.monotonic() - self.started < 10, "stale rotation admission")
 
     @contextmanager
     def admit(self, ctx, data):
@@ -632,6 +635,7 @@ class ManagedReplicaRotationAdapter:
         require(
             data.get("principal", self.principal) == self.principal, "principal changed"
         )
+        self.submitting = False
         self.started = time.monotonic()
         self.sample = _OBSERVER.sample(
             self,
@@ -747,7 +751,7 @@ class ManagedReplicaRotationAdapter:
 
     def publish(self, ctx, data):
         # Preserve the verification cut independently while the native
-        # worker advances. Only an already claimed submission may be replayed.
+        # worker advances. A failed admission alone cannot adopt a native cut.
         source = data.get("source", data["floor"])
         require(
             ctx.evidence["verify"] == self._verified(dict(data, floor=source)),
@@ -760,8 +764,13 @@ class ManagedReplicaRotationAdapter:
             require(status["phase"] == "installed", "sequence already taken")
             return Step(dict(self._progress(data), source=source), done=False)
         if status["phase"] == "installed":
-            ctx.check()
-            require(time.monotonic() - self.started < 10, "stale rotation admission")
+            # Recheck the observer freshness while syncing dispatch intent.
+            # A slow journal cannot turn a stale sample into POST authority.
+            self.submitting = True
+            try:
+                ctx.before_dispatch()
+            finally:
+                self.submitting = False
             _request(self.target, ctx.deadline, inspect=False)
             # A POST reply, even a terminal one, is never recovery evidence.
             ctx.check()
@@ -771,7 +780,7 @@ class ManagedReplicaRotationAdapter:
                 "target restarted during submission",
             )
         else:
-            require(ctx.retry or "cut" in data, "rotation predates publication")
+            require(ctx.dispatched() or "cut" in data, "rotation predates publication")
         phase = status["phase"]
         cut = {key: status[key] for key in _CUT}
         require(

@@ -540,7 +540,7 @@ class ArchiveAdapter:
             token = names.get(name)
             require(
                 token
-                and (not installed or ctx.retry)
+                and (not installed or ctx.dispatched())
                 and list(token[:-1]) == data["candidate"][:-1]
                 and (installed or list(token) == data["candidate"]),
                 "archive publication conflicts with verified staging",
@@ -556,6 +556,14 @@ class ArchiveAdapter:
                 _file(current, private=True) == token, "archive changed before publish"
             )
             if not installed:
+                require(
+                    self._inventory(ctx, data)[0] == names, "archive staging changed"
+                )
+                ctx.before_dispatch()
+                check()
+                require(
+                    self._inventory(ctx, data)[0] == names, "archive staging changed"
+                )
                 _publish_new_checkpoint(fd, stage, self.target.name)
             os.fsync(fd)
             published, _, _ = self._inventory(ctx, data)
