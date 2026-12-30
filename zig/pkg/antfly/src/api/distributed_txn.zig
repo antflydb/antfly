@@ -3277,6 +3277,22 @@ pub const ExternalAuthority = struct {
         try record.validateOwned(a, owner);
         return record;
     }
+
+    /// A foreground caller and a recovery worker can deliver the same
+    /// decision. On a lost CAS, follow a strictly newer durable decision
+    /// from this admission. Never replay the stale action or infer success
+    /// from absence. The bounded driver rechecks the remaining ACK masks.
+    fn advanceDelivery(self: *const ExternalAuthority, a: std.mem.Allocator, owner: external_registry.Owner, before: ExternalRecord, action: ExternalAction) !ExternalRecord {
+        return self.advance(self.ptr, a, before, action) catch |err| {
+            if (err != error.CatalogGenerationChanged) return err;
+            const current = (try self.readOwned(a, owner)) orelse return err;
+            if (current.revision <= before.revision or current.decision == null) return err;
+            if (before.decision != null and !std.meta.eql(before.decision, current.decision))
+                return error.ExternalTransactionDecisionChanged;
+            if (action == .handoff and current.phase != .retired) return err;
+            return current;
+        };
+    }
 };
 const publication_wire = @import("logical_replication_capture_worker.zig");
 const publication_installation = @import("../system_catalog/replication/installation.zig");
@@ -4255,7 +4271,7 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
     }
     if (external_registry.recoveryDecision(record, now_ns)) |decision| {
         const version = try authority.next_version(authority.ptr, record.identity.begin_timestamp);
-        record = try authority.advance(authority.ptr, a, record, switch (decision) {
+        record = try authority.advanceDelivery(a, owner, record, switch (decision) {
             .abort => .{ .abort = version },
             .commit => .{ .commit = .{ .version = version, .sync_level = record.identity.commit_sync_level } },
         });
@@ -4282,7 +4298,7 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                 for (slots[0..record.participants.len], 0..) |slot, i| if (slot.completed) {
                     completed |= @as(u64, 1) << @intCast(i);
                 };
-                if (completed != 0) record = try authority.advance(authority.ptr, a, record, if (operation == .activate) .{ .activate = completed } else .{ .resolve = completed });
+                if (completed != 0) record = try authority.advanceDelivery(a, owner, record, if (operation == .activate) .{ .activate = completed } else .{ .resolve = completed });
                 if (failure) |err| return err;
             },
             .resolved => {
@@ -4312,7 +4328,7 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                         complete |= bit;
                         if (slot.repair) repair |= bit;
                     };
-                    if (complete != 0) record = try authority.advance(authority.ptr, a, record, .{ .visibility = .{ .complete = complete, .repair = repair } });
+                    if (complete != 0) record = try authority.advanceDelivery(a, owner, record, .{ .visibility = .{ .complete = complete, .repair = repair } });
                     if (failure) |err| return err;
                     continue;
                 }
@@ -4367,7 +4383,7 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     // Include the coordinator only after every primary ACK.
                     try releaseParticipantReceipts(a, worker, authority, options, record, coordinator, owner, ids);
                 }
-                record = try authority.advance(authority.ptr, a, record, .handoff);
+                record = try authority.advanceDelivery(a, owner, record, .handoff);
                 return record;
             },
         }

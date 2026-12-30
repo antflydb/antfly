@@ -125,6 +125,14 @@ existing upload can only read its admission. A missing job cannot be
 recreated by that worker. A conditional rejection requires the original
 undecided preparation at its observed revision.
 
+The foreground worker and the recovery driver may both advance a decided
+job. If a compare-and-set loses, the caller can resume at a strictly
+newer durable revision of the same admission. It keeps the winning commit
+version, verifies any decision it already saw and sends only the remaining
+participant work. A lost handoff requires proof of retirement. A missing
+job, an unchanged revision or a different owner cannot prove progress.
+The original deadline and the per-pass work limit still apply.
+
 The storage owner provides a receipt at the applied prefix. For an
 imported history the signed cut already covers the result. For a live
 quorum log the reader checks scope, expiry, prefix coverage and the result
