@@ -11453,6 +11453,10 @@ test "several-row Q8_0 projections of any 64-aligned width take the tiled kernel
     try std.testing.expect(!q8MultiRowTiledShape(1, 1024, 2048));
     try std.testing.expect(!q8MultiRowTiledShape(216, 1024, 2));
     try std.testing.expect(!useMxbaiQ8TiledKernel(216, 1000, 2048));
+    // A prompt-sized gate/up pair runs as two tiled projections; one row
+    // keeps the pair kernel.
+    try std.testing.expect(q8PairTakesTiledProjections(216, 1024, 3072));
+    try std.testing.expect(!q8PairTakesTiledProjections(1, 1024, 3072));
 }
 
 test "Decide Q8 projection mirrors bind exact encoder roles" {
@@ -11558,6 +11562,10 @@ fn useMxbaiQ8TiledKernel(rows: usize, in_dim: usize, out_dim: usize) bool {
     return rows > 0 and in_dim % 256 == 0 and
         (isApprovedQuantLinearShape(in_dim, out_dim) or structured_encoder_binding.ettinProjectionShape(in_dim, out_dim) or
             q8MultiRowTiledShape(rows, in_dim, out_dim));
+}
+
+fn q8PairTakesTiledProjections(rows: usize, in_dim: usize, out_dim: usize) bool {
+    return rows >= 2 and q8NoBiasVariant(rows, in_dim, out_dim) != null;
 }
 
 /// A several-row Q8_0 projection of any 64-aligned width takes the tiled
@@ -27941,7 +27949,10 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
     const use_hybrid_bf16 = mirror_a != null and mirror_b != null;
     const weight_a_bf16 = if (use_hybrid_bf16) mirror_a.? else weight_a_tensor.buffer;
     const weight_b_bf16 = if (use_hybrid_bf16) mirror_b.? else weight_b_tensor.buffer;
-    const use_q8 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q8_0) and isKnownQuant(weight_b_tensor, .Q8_0);
+    // A prompt-sized Q8_0 pair is two tiled projections: the tile4 pair
+    // kernel reads both matrices once per row.
+    const use_q8 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q8_0) and isKnownQuant(weight_b_tensor, .Q8_0) and
+        !q8PairTakesTiledProjections(rows, in_dim, out_dim);
     const use_q4_0 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q4_0) and isKnownQuant(weight_b_tensor, .Q4_0);
     // A prompt-sized pair is two matrix-tile (or plane GEMM) projections;
     // the fused pair kernel is per-value. The branch below already prefers
