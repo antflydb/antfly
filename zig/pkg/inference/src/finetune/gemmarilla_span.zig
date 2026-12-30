@@ -308,3 +308,189 @@ test "Gemmarilla span labels preserve UTF-8 byte fallback and abstention counts"
     stats.add(ex, false, false);
     try std.testing.expectEqualDeep(Summary{ .answerable = 2, .proposed_exact = 1, .accepted_wrong = 1, .missing = 1, .missing_open = 1, .conflicting = 1 }, stats);
 }
+
+const candidates = @import("../pipelines/gemmarilla_candidates.zig");
+const Features = candidates.Features;
+
+pub const RankTraining = struct {
+    const Group = struct { first: usize, end: usize, gold: usize };
+    top_k: usize,
+    rows: std.ArrayList(Features) = .empty,
+    groups: std.ArrayList(Group) = .empty,
+
+    pub fn deinit(self: *RankTraining, a: A) void {
+        self.rows.deinit(a);
+        self.groups.deinit(a);
+    }
+
+    /// The ranker sees only naturally proposed candidates, including hard
+    /// negatives in the right passage. Never inject a label into the pool.
+    pub fn add(self: *RankTraining, a: A, example: Example, pool: candidates.Pool) !void {
+        const first = self.rows.items.len;
+        var gold: ?usize = null;
+        for (pool.docs) |doc| {
+            for (doc) |p| {
+                if (example.matches(p.document, p.offset, p.answer)) gold = self.rows.items.len;
+                try self.rows.append(a, p.features);
+            }
+        }
+        if (gold == null or self.rows.items.len - first < 2) {
+            self.rows.shrinkRetainingCapacity(first);
+            return;
+        }
+        try self.groups.append(a, .{ .first = first, .end = self.rows.items.len, .gold = gold.? });
+    }
+
+    /// Listwise cross-entropy. Centering cancels inside each query softmax.
+    /// Fold the inverse standard deviations into the exported weights.
+    pub fn fitRanker(self: *RankTraining) !candidates.Reranker {
+        if (self.groups.items.len == 0) return error.NoRankableSpanLabels;
+        const n: f64 = @floatFromInt(self.rows.items.len);
+        var means: Features = @splat(0);
+        var scale: Features = @splat(0);
+        for (self.rows.items) |row| {
+            for (&means, row) |*m, x| m.* += x / n;
+        }
+        for (self.rows.items) |row| {
+            for (&scale, means, row) |*s, m, x| s.* += (x - m) * (x - m) / n;
+        }
+        for (&scale) |*s| s.* = 1 / @sqrt(@max(1e-6, s.*));
+        var weights: Features = @splat(0);
+        const queries: f64 = @floatFromInt(self.groups.items.len);
+        for (0..200) |_| {
+            var grad: Features = @splat(0);
+            for (self.groups.items) |group| {
+                var buffer: [2 * candidates.limit]f64 = undefined;
+                const logits = buffer[0 .. group.end - group.first];
+                const rows = self.rows.items[group.first..group.end];
+                var peak = -std.math.inf(f64);
+                for (rows, logits) |row, *z| {
+                    z.* = 0;
+                    for (row, weights, scale) |x, w, s| z.* += x * w * s;
+                    peak = @max(peak, z.*);
+                }
+                var total: f64 = 0;
+                for (logits) |*z| {
+                    z.* = @exp(z.* - peak);
+                    total += z.*;
+                }
+                for (rows, logits, group.first..) |row, z, i| {
+                    const d = z / total - @as(f64, @floatFromInt(@intFromBool(i == group.gold)));
+                    for (&grad, row, scale) |*g, x, s| g.* += d * x * s;
+                }
+            }
+            for (&weights, grad) |*w, g| w.* -= 0.1 * (g / queries + 0.03 * w.*);
+        }
+        for (&weights, scale) |*w, s| w.* *= s;
+        const ranker = candidates.Reranker{ .top_k = self.top_k, .weights = weights };
+        try ranker.validate();
+        return ranker;
+    }
+};
+
+pub const Oracle = struct {
+    answerable: usize = 0,
+    retrieved: usize = 0,
+    raw_exact: usize = 0,
+    hits: [candidates.limit]usize = @splat(0),
+
+    /// Rank is one-based within the labeled document, before reranking.
+    pub fn add(self: *Oracle, example: Example, pool: candidates.Pool) ?usize {
+        const label = example.gold orelse return null;
+        self.answerable += 1;
+        var found: ?usize = null;
+        var raw: ?candidates.Proposal = null;
+        for (pool.docs, pool.documents) |doc, index| {
+            if (index == label.document) self.retrieved += 1;
+            for (doc) |p| {
+                if (raw == null or p.best.score > raw.?.best.score) raw = p;
+                if (example.matches(p.document, p.offset, p.answer)) found = p.rank;
+            }
+        }
+        if (raw) |p| self.raw_exact += @intFromBool(example.matches(p.document, p.offset, p.answer));
+        if (found) |rank| {
+            for (self.hits[rank - 1 .. pool.top_k]) |*count| count.* += 1;
+        }
+        return found;
+    }
+};
+
+test "Gemmarilla top K spans preserve occurrence, passage, UTF-8 and score ties" {
+    try @import("../architectures/built.zig").skipUnless(.gpt);
+    const Mock = struct {
+        pub fn decode(_: @This(), _: A, ids: []const i32) ![]const u8 {
+            return switch (ids[0]) {
+                1 => "Ada",
+                2 => " ",
+                3 => if (ids.len == 1) "�" else "é",
+                5 => " 12",
+                6 => ",345",
+                else => unreachable,
+            };
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = copy.Prepared{ .ranking = .{ 1, 0 }, .counts = &.{ 3, 4 }, .ids = &.{ 1, 2, 1, 3, 4, 5, 6 }, .continues = &.{}, .features = &.{} };
+    const texts = [_][]const u8{ "Who?", "é 12,345", "Ada Ada" };
+    const vectors: [3 * 768]f32 = @splat(0);
+    const bounds = try span.docBounds(a, input.counts);
+    var scores = try span.Logits.fromInterleaved(a, &.{ 2, 1, 3, 1, 1, 1, 3, 1, 1, 2, 9, 2, 2, 9, 1, 1 }, 8);
+    defer scores.deinit();
+    const pool = try candidates.extract(a, Mock{}, &texts, &vectors, input, bounds, scores, 4, null);
+    try std.testing.expectEqual(3, pool.docs[0].len);
+    try std.testing.expectEqualStrings("Ada", pool.docs[0][0].answer);
+    try std.testing.expectEqualStrings("Ada Ada", pool.docs[0][1].answer);
+    try std.testing.expectEqual(4, pool.docs[0][2].offset);
+    try std.testing.expectEqual(3, pool.docs[1].len);
+    try std.testing.expectEqualStrings("é", pool.docs[1][0].answer);
+    try std.testing.expectEqualStrings("12,345", pool.docs[1][1].answer);
+    try std.testing.expectEqual(3, pool.docs[1][1].offset);
+    var oracle = Oracle{};
+    var example = Example{ .question = texts[0], .documents = texts[1..], .gold = .{ .document = 1, .start = 4, .end = 7 } };
+    try std.testing.expectEqual(@as(?usize, 3), oracle.add(example, pool));
+    example.gold = null;
+    try std.testing.expectEqual(@as(?usize, null), oracle.add(example, pool));
+    try std.testing.expectEqual(1, oracle.answerable);
+    try std.testing.expectEqual(1, oracle.retrieved);
+    try std.testing.expectEqual(0, oracle.raw_exact);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 0, 1, 1 }, oracle.hits[0..4]);
+    const one = try candidates.extract(a, Mock{}, &texts, &vectors, input, bounds, scores, 1, null);
+    try std.testing.expectEqual(1, one.docs[0].len);
+    try std.testing.expectEqual(1, one.docs[1].len);
+    try std.testing.expectError(error.InvalidSpanTopK, candidates.extract(a, Mock{}, &texts, &vectors, input, bounds, scores, 0, null));
+    try std.testing.expectError(error.InvalidSpanTopK, candidates.extract(a, Mock{}, &texts, &vectors, input, bounds, scores, 33, null));
+}
+
+test "Gemmarilla listwise reranking learns second choice and checks conflicts across passages only" {
+    try @import("../architectures/built.zig").skipUnless(.gpt);
+    const a = std.testing.allocator;
+    var set = RankTraining{ .top_k = 2 };
+    defer set.deinit(a);
+    const wrong = candidates.Proposal{ .document = 0, .rank = 1, .offset = 0, .answer = "Ada", .best = .{ .start = 0, .end = 0, .score = 5, .null_score = 0 }, .features = @splat(0) };
+    var right = wrong;
+    right.rank = 2;
+    right.offset = 4;
+    right.answer = "Bob";
+    right.features[4] = 1;
+    right.best = .{ .start = 1, .end = 1, .score = 2, .null_score = 0 };
+    var doc = [_]candidates.Proposal{ wrong, right };
+    var pool = candidates.Pool{ .top_k = 2, .docs = .{ &doc, &.{} } };
+    var example = Example{ .question = "Who?", .documents = &.{"Ada Bob Zoe"}, .gold = .{ .document = 0, .start = 8, .end = 11 } };
+    try set.add(a, example, pool);
+    try std.testing.expectError(error.NoRankableSpanLabels, set.fitRanker());
+    example.gold = .{ .document = 0, .start = 4, .end = 7 };
+    try set.add(a, example, pool);
+    const ranker = try set.fitRanker();
+    for (&doc) |*p| p.rerank_score = try ranker.score(p.features);
+    const verifier = copy.Verifier{ .schema = "antfly.gemmarilla.evidence.v2", .head_sha256 = "head", .weights = @splat(0), .intercept = 1, .threshold = 0, .reranker = ranker };
+    const choice = (try copy.verifyPool(verifier, pool)).?;
+    try std.testing.expectEqualStrings("Bob", choice.answer);
+    try std.testing.expectEqual(.supported, choice.check.decision);
+    var other = doc[0];
+    other.document = 1;
+    pool.docs[1] = &.{other};
+    try std.testing.expectEqual(.conflict, (try copy.verifyPool(verifier, pool)).?.check.decision);
+    try std.testing.expect((try copy.verifyPool(verifier, .{ .top_k = 2 })) == null);
+}

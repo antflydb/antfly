@@ -104,7 +104,7 @@ end cross-entropy over document tokens plus the learned null position.
 CUDA computes contextual features, readout logits, weight gradients
 and clipped Adam updates. Zig computes the softmax loss and its logit
 gradient on the host. The default mode trains only `out.weight` at
-0.0005. Zero epochs fits just the verifier.
+0.0005. Zero epochs freezes the span head and still fits the verifier.
 
 Use `--full-head` to backpropagate through the input projection, both
 bidirectional transformer blocks, layer norms, position and document
@@ -139,6 +139,62 @@ require the correct document, byte offset and literal text. The
 verified extractor returns `UNKNOWN` when closed. The copy gate simply
 decides whether to show an excerpt to Gemma. These metrics measure
 extraction and abstention, independently of generated answer quality.
+
+### Top-K extraction and reranking
+
+Use `--top-k K` with K from 1 to 32. K is a per-passage budget.
+These commands measure the frozen head, fit a reranker and evaluate the
+new verified policy. The first command can also run without `--verified`
+on a head that lacks a verifier.
+
+```sh
+"$DEV" gpt eval-gemmarilla-span --model frozen-head train.jsonl cal.jsonl test.jsonl \
+  --encoder "$ENCODER" --verified --top-k 32 > oracle.jsonl
+"$DEV" gpt train-gemmarilla-span --model frozen-head train.jsonl cal.jsonl ranked-head \
+  --encoder "$ENCODER" --epochs 0 --top-k 8
+"$DEV" gpt eval-gemmarilla-span --model ranked-head train.jsonl cal.jsonl test.jsonl \
+  --encoder "$ENCODER" --verified > ranked.jsonl
+```
+
+Search the two highest-similarity passages independently. Enumerate up
+to 30 tokens per span using the same start plus end score as copy mode.
+Keep only whole, single-sentence spans with literal UTF-8 boundaries.
+Whitespace variants of one occurrence share a slot. Equal scores keep
+the earliest start, then the earliest end. The same text elsewhere in
+the passage has its own slot. K=1 can therefore differ from the original
+unfiltered best span.
+
+In evaluation, `--top-k` adds diagnostics from the same forward pass.
+Each row includes candidate document, rank, half-open byte range, margin
+over null and optional reranker score. Slice the original UTF-8 bytes to
+recover the phrase. `oracle_rank` is the exact label's one-based rank
+in its passage, or null for a miss or a negative. In the final summary,
+`oracle.hits_at_k` and `oracle.recall_at_k` run from 1 through K.
+The denominator includes **all** answerable questions, including misses
+at retrieval. Rates are null when there are no positives. `retrieved`
+counts positives with the right passage in the top two. `raw_exact`
+counts exact matches for the single highest-scoring eligible span
+across passages. The ordinary policy metrics still measure the actual
+proposal and acceptance decision.
+
+During training, `--top-k` adds a listwise linear reranker after head
+updates. With `--epochs 0` the encoder and head both stay frozen.
+The ranker learns from training questions whose natural candidate pool
+contains the exact labeled occurrence and at least one competitor.
+It minimizes softmax cross-entropy over both passages together, using
+the nine support features, separate start and end margins, byte and word
+length, capitalization, digit and numeric-question indicators and
+punctuation. This small model fits in Zig on the host. CUDA runs the
+encoder and span head. Calibration fits the verifier on each passage's
+reranked winner. Empty pools abstain. Different supported winners from
+two passages cause a conflict. The highest-ranked winner must itself
+pass verification.
+
+A version 2 `verifier.json` stores K and the reranker alongside the
+verifier tied to the head digest. Both `--extract-verified` and
+`--verified` use it automatically. A different evaluation K requires a
+separate fitted policy. Copy mode and version 1 verified selection keep
+their existing decisions when diagnostics are requested.
 
 ## Precomputed vectors
 
@@ -700,3 +756,50 @@ For the CUDA training regression test, set
 Gemmarilla tests compare training and serving logits before and after
 a checkpoint round trip, vary document boundaries at constant sequence
 length, exercise both attention blocks and check the null target.
+
+### Top-K candidates on GB10
+
+We froze the dual-layer checkpoint and reused the 336 training rows,
+248 calibration rows and held-out splits from the full span experiment.
+The Debug CUDA run used pinned Nix Zig 0.17.0. Adding K=32 diagnostics
+to the original verifier reproduced the selected document, margin,
+verification, exact-match and acceptance decisions on all 500 rows.
+
+The table counts answerable examples where the labeled occurrence
+appeared among the first K eligible spans of the correct passage.
+
+| Evaluation set | Questions | K=1 | K=4 | K=8 | K=16 | K=32 |
+|---|---:|---:|---:|---:|---:|---:|
+| Natural language | 96 | 22 | 48 | 57 | 68 | 73 |
+| Synthetic facts | 96 | 83 | 94 | 96 | 96 | 96 |
+| Earlier SQuAD | 92 | 20 | 35 | 45 | 58 | 67 |
+
+On the natural-language split the correct passage was available in
+all 96 cases. K=8 found 16 of 32 DROP, 18 of 32 SQuAD v2 and 23 of
+32 TriviaQA answers. The highest-scoring eligible span across passages
+matched exactly on 20 questions before reranking.
+
+We fitted independent rankers at K=1 and K=8, then added an exploratory
+K=32 run. The training pools yielded 91, 172 and 209 eligible questions
+with 182, 2,631 and 12,054 candidates respectively. Each verifier used
+440 passage winners from the calibration split. Changing K also changes
+which training questions supply gradients and which spans calibrate the
+verifier. The following numbers compare complete policies.
+
+| Verified policy | Natural exact proposals | Natural accepted correct / wrong | Synthetic accepted correct / wrong | Earlier SQuAD accepted correct / wrong |
+|---|---:|---:|---:|---:|
+| Original | 17 | 5 / 1 | 79 / 0 | 2 / 6 |
+| Reranked K=1 | 19 | 5 / 1 | 83 / 3 | 2 / 7 |
+| Reranked K=8 | 21 | 5 / 3 | 95 / 0 | 3 / 8 |
+| Reranked K=32 | 22 | 6 / 4 | 95 / 0 | 3 / 8 |
+
+All four policies rejected all 96 natural missing-evidence cases,
+96 synthetic missing cases and 24 synthetic conflicts. At K=8, only
+one of the 21 exact natural proposals came from below the first rank
+in its passage, compared with 12 of 95 synthetic proposals. At K=32
+the natural pool contained 73 answers, the ranker selected 22, and
+the verifier accepted six of those. Wider search exposes substantially
+more answers than this linear ranker recovers. Keep reranking opt-in
+and check acceptance errors on a separate target-domain split before
+deployment. These are extraction results on filtered examples. The
+experiment did not run Gemma generation.

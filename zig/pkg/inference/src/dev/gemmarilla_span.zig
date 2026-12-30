@@ -20,6 +20,7 @@ const service = @import("../server/gemmarilla_service.zig");
 const train = @import("../finetune/gemmarilla_span.zig");
 const Full = @import("../finetune/gemmarilla_span_full.zig").Full;
 const span = @import("../pipelines/memorilla_span.zig");
+const candidates = @import("../pipelines/gemmarilla_candidates.zig");
 const copy = @import("../pipelines/gemmarilla_span.zig");
 const file = @import("../util/c_file.zig");
 const digest = @import("../models/memorilla.zig").digest;
@@ -31,6 +32,7 @@ const Options = struct {
     full: bool = false,
     epochs: usize = 1,
     verified: bool = false,
+    top_k: ?usize = null,
 
     fn parse(args: []const []const u8, training: bool) !Options {
         var opts = Options{};
@@ -50,6 +52,10 @@ const Options = struct {
             if (i == args.len) return error.MissingArgument;
             if (std.mem.eql(u8, key, "--encoder")) {
                 opts.encoder = args[i];
+            } else if (std.mem.eql(u8, key, "--top-k")) {
+                const k = try std.fmt.parseInt(usize, args[i], 10);
+                if (k == 0 or k > candidates.limit) return error.InvalidSpanTopK;
+                opts.top_k = k;
             } else if (training and std.mem.eql(u8, key, "--lr")) {
                 explicit_lr = true;
                 opts.lr = try std.fmt.parseFloat(f32, args[i]);
@@ -89,7 +95,8 @@ fn read(a: A, questions: *Questions, path: []const u8, split: Split) ![]const tr
 const Mode = union(enum) {
     readout: *train.Readout,
     full: *Full,
-    calibrate: *std.ArrayList(train.Sample),
+    rank: *train.RankTraining,
+    calibrate: struct { samples: *std.ArrayList(train.Sample), model: ?candidates.Reranker },
 };
 
 fn pass(a: A, svc: *service.Service, mode: Mode, examples: []const train.Example, lr: f32) !f64 {
@@ -98,6 +105,7 @@ fn pass(a: A, svc: *service.Service, mode: Mode, examples: []const train.Example
     var loss: f64 = 0;
     for (examples, 0..) |example, index| {
         errdefer std.debug.print("span record {d} failed\n", .{index + 1});
+        if (mode == .rank and example.gold == null) continue;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const tmp = arena.allocator();
@@ -106,13 +114,27 @@ fn pass(a: A, svc: *service.Service, mode: Mode, examples: []const train.Example
         const input = try copy.prepareInputs(tmp, loaded, &svc.sp, &svc.enc.cb, cfg, texts, vectors);
         const bounds = try span.docBounds(tmp, input.counts);
         switch (mode) {
-            .calibrate => |set| {
+            .rank => |set| {
                 var scores = try loaded.device.?.forward(tmp, &loaded.head, input.features, input.counts);
                 defer scores.deinit();
+                const pool = try candidates.extract(tmp, &svc.sp, texts, vectors, input, bounds, scores, set.top_k, null);
+                try set.add(a, example, pool);
+            },
+            .calibrate => |cal| {
+                var scores = try loaded.device.?.forward(tmp, &loaded.head, input.features, input.counts);
+                defer scores.deinit();
+                if (cal.model) |model| {
+                    const pool = try candidates.extract(tmp, &svc.sp, texts, vectors, input, bounds, scores, model.top_k, model);
+                    for (0..bounds.len) |i| {
+                        const p = pool.winner(i) orelse continue;
+                        try cal.samples.append(a, .{ .x = p.support(), .positive = example.matches(p.document, p.offset, p.answer) });
+                    }
+                    continue;
+                }
                 for (0..bounds.len) |i| {
                     const c = try copy.candidate(tmp, &svc.sp, texts, vectors, input.ranking, input.ids, bounds, scores.start, scores.end, i);
                     if (!c.valid) continue;
-                    try set.append(a, .{ .x = c.features, .positive = example.matches(input.ranking[i], c.offset, c.answer) });
+                    try cal.samples.append(a, .{ .x = c.features, .positive = example.matches(input.ranking[i], c.offset, c.answer) });
                 }
             },
             .full => |model| {
@@ -151,7 +173,7 @@ fn pack(a: A, loaded: *const copy.Loaded, mode: Mode) ![]u8 {
             return bytes;
         },
         .readout => |model| model,
-        .calibrate => unreachable,
+        .rank, .calibrate => unreachable,
     };
     var tensor = try reader.readTensor("out.weight");
     defer tensor.deinit();
@@ -162,18 +184,22 @@ fn pack(a: A, loaded: *const copy.Loaded, mode: Mode) ![]u8 {
     return bytes;
 }
 
-fn save(a: A, io: std.Io, output: []const u8, loaded: *const copy.Loaded, bytes: []const u8, samples: []const train.Sample) !void {
+fn save(a: A, io: std.Io, output: []const u8, loaded: *const copy.Loaded, bytes: []const u8, samples: []const train.Sample, model: ?candidates.Reranker) !void {
     var config = loaded.config;
     const hash = digest(bytes);
     config.weights_sha256 = &hash;
-    const verifier = try train.fit(samples, &hash);
+    var verifier = try train.fit(samples, &hash);
+    if (model) |m| {
+        verifier.schema = "antfly.gemmarilla.evidence.v2";
+        verifier.reranker = m;
+    }
     const cwd = std.Io.Dir.cwd();
     try cwd.createDir(io, output, .default_dir);
     errdefer cwd.deleteTree(io, output) catch {};
     var dir = try cwd.openDir(io, output, .{});
     defer dir.close(io);
     try write(io, dir, "span-head.safetensors", bytes);
-    try write(io, dir, "verifier.json", try std.json.Stringify.valueAlloc(a, verifier, .{}));
+    try write(io, dir, "verifier.json", try std.json.Stringify.valueAlloc(a, verifier, .{ .emit_null_optional_fields = false }));
     try write(io, dir, "span.json", try std.json.Stringify.valueAlloc(a, config, .{}));
     var checked = try copy.Loaded.load(a, output, .verified);
     defer checked.deinit();
@@ -214,10 +240,17 @@ pub fn tune(a: A, io: std.Io, args: direct.Args) !void {
     loaded.head.deinit();
     loaded.head = trained;
     try loaded.prepare(a, &svc.enc.cb);
+    const model = if (opts.top_k) |k| blk: {
+        var set = train.RankTraining{ .top_k = k };
+        defer set.deinit(a);
+        _ = try pass(a, svc, .{ .rank = &set }, training, opts.lr);
+        std.debug.print("rank_queries={d} rank_candidates={d} top_k={d}\n", .{ set.groups.items.len, set.rows.items.len, k });
+        break :blk try set.fitRanker();
+    } else null;
     var samples: std.ArrayList(train.Sample) = .empty;
     defer samples.deinit(a);
-    _ = try pass(a, svc, .{ .calibrate = &samples }, calibration, opts.lr);
-    try save(tmp, io, args.rest[2], loaded, bytes, samples.items);
+    _ = try pass(a, svc, .{ .calibrate = .{ .samples = &samples, .model = model } }, calibration, opts.lr);
+    try save(tmp, io, args.rest[2], loaded, bytes, samples.items, model);
     std.debug.print("verifier_candidates={d} output={s}\n", .{ samples.items.len, args.rest[2] });
 }
 
@@ -238,13 +271,18 @@ pub fn evaluate(a: A, io: std.Io, args: direct.Args) !void {
     else
         try service.Service.createSpanTrainer(io, opts.encoder, args.model);
     defer svc.destroy();
+    const reranker = if (svc.loaded.?.verifier) |v| v.reranker else null;
+    const k = opts.top_k orelse if (reranker) |r| r.top_k else 0;
+    if (reranker) |r| if (r.top_k != k) return error.InvalidSpanTopK;
+    var oracle = train.Oracle{};
     var stats = train.Summary{};
     for (held, 0..) |example, i| {
         errdefer std.debug.print("span evaluation record {d} failed\n", .{i + 1});
         var row = std.heap.ArenaAllocator.init(a);
         defer row.deinit();
         const alloc = row.allocator();
-        const result = try svc.infer(io, alloc, .{ .question = example.question, .documents = example.documents }, null, .{}, .{ .io = io, .native_call_policy = .in_process }, null);
+        var pool = candidates.Pool{ .top_k = k };
+        const result = try svc.evaluateSpan(io, alloc, .{ .question = example.question, .documents = example.documents }, if (k > 0) &pool else null);
         const ev = result.evidence.?;
         const tokens = try svc.sp.encode(alloc, example.documents[ev.document]);
         const ids = try alloc.alloc(i32, tokens.len);
@@ -254,11 +292,28 @@ pub fn evaluate(a: A, io: std.Io, args: direct.Args) !void {
         const offset = prefix.len + literal.len - std.mem.trimStart(u8, literal, " \r\n\t").len;
         const exact = example.matches(ev.document, offset, ev.span_text);
         stats.add(example, exact, ev.open);
-        const json = try std.json.Stringify.valueAlloc(alloc, .{ .index = i + 1, .document = ev.document, .exact = exact, .open = ev.open, .margin = ev.margin, .verification = ev.verification }, .{});
+        const Proposal = struct { document: usize, rank: usize, start: usize, end: usize, margin: f64, rerank_score: ?f64 };
+        var proposals: std.ArrayList(Proposal) = .empty;
+        for (pool.docs) |doc| {
+            for (doc) |p| try proposals.append(alloc, .{ .document = p.document, .rank = p.rank, .start = p.offset, .end = p.offset + p.answer.len, .margin = p.best.score - p.best.null_score, .rerank_score = p.rerank_score });
+        }
+        const json = try std.json.Stringify.valueAlloc(alloc, .{ .index = i + 1, .document = ev.document, .exact = exact, .open = ev.open, .margin = ev.margin, .verification = ev.verification, .oracle_rank = if (k > 0) oracle.add(example, pool) else null, .candidates = proposals.items }, .{});
         try std.Io.File.stdout().writeStreamingAll(io, json);
         try std.Io.File.stdout().writeStreamingAll(io, "\n");
     }
-    const summary = try std.json.Stringify.valueAlloc(tmp, .{ .policy = svc.policy, .head = svc.loaded.?.config.weights_sha256, .metrics = stats }, .{});
+    var recall: [candidates.limit]?f64 = @splat(null);
+    if (oracle.answerable > 0) {
+        for (oracle.hits[0..k], recall[0..k]) |hits, *rate| rate.* = @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(oracle.answerable));
+    }
+    const summary = try std.json.Stringify.valueAlloc(tmp, .{ .policy = svc.policy, .head = svc.loaded.?.config.weights_sha256, .metrics = stats, .oracle = if (k == 0) null else .{
+        .top_k = k,
+        .answerable = oracle.answerable,
+        .retrieved = oracle.retrieved,
+        .raw_exact = oracle.raw_exact,
+        .hits_at_k = oracle.hits[0..k],
+        .recall_at_k = recall[0..k],
+        .reranked = reranker != null,
+    } }, .{});
     try std.Io.File.stdout().writeStreamingAll(io, summary);
     try std.Io.File.stdout().writeStreamingAll(io, "\n");
 }

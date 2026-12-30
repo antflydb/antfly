@@ -16,6 +16,7 @@
 //! Optional Gemmarilla evidence selector. Only the bidirectional head and
 //! span search are shared with Qwen. The encoder, ID space and profile differ.
 const std = @import("std");
+const candidates = @import("gemmarilla_candidates.zig");
 const span = @import("memorilla_span.zig");
 const encoder = @import("../architectures/embedding_gemma2.zig");
 const model = @import("../models/memorilla.zig");
@@ -89,7 +90,7 @@ fn topTwo(vectors: []const f32) ![2]usize {
     return best;
 }
 
-fn dot(vectors: []const f32, i: usize) f64 {
+pub fn dot(vectors: []const f32, i: usize) f64 {
     var score: f64 = 0;
     for (vectors[0..768], vectors[(1 + i) * 768 ..][0..768]) |q, d| score += @as(f64, q) * d;
     return score;
@@ -156,12 +157,15 @@ pub const Verifier = struct {
     schema: []const u8,
     head_sha256: []const u8,
     weights: [9]f64,
+    reranker: ?candidates.Reranker = null,
     intercept: f64,
     threshold: f64,
 
     fn load(a: A, root: []const u8, hash: []const u8) !Verifier {
         const v = try std.json.parseFromSliceLeaky(Verifier, a, try read(a, root, "verifier.json", 4096), .{});
-        if (!std.mem.eql(u8, v.schema, "antfly.gemmarilla.evidence.v1") or !std.mem.eql(u8, hash, v.head_sha256) or !std.math.isFinite(v.threshold) or !std.math.isFinite(v.intercept)) return error.InvalidSpanVerifier;
+        const schema = if (v.reranker != null) "antfly.gemmarilla.evidence.v2" else "antfly.gemmarilla.evidence.v1";
+        if (v.reranker) |r| try r.validate();
+        if (!std.mem.eql(u8, v.schema, schema) or !std.mem.eql(u8, hash, v.head_sha256) or !std.math.isFinite(v.threshold) or !std.math.isFinite(v.intercept)) return error.InvalidSpanVerifier;
         for (v.weights) |w| if (!std.math.isFinite(w)) return error.InvalidSpanVerifier;
         return v;
     }
@@ -178,6 +182,8 @@ const Check = struct {
     score: f64,
     threshold: f64,
     alternative_score: ?f64 = null,
+    candidate_rank: ?usize = null,
+    rerank_score: ?f64 = null,
     decision: enum { supported, insufficient, conflict, fragment, multiple_sentences },
 };
 
@@ -194,7 +200,7 @@ const Words = struct {
     }
 };
 
-fn containsWord(text: []const u8, target: []const u8) bool {
+pub fn containsWord(text: []const u8, target: []const u8) bool {
     var it = Words{ .rest = text };
     while (it.next()) |w| if (std.ascii.eqlIgnoreCase(w, target)) return true;
     return false;
@@ -209,7 +215,7 @@ fn hasDigit(w: []const u8) bool {
 }
 
 // The trained verifier expects these byte boundaries and this feature order.
-fn supportFeatures(q: []const u8, doc: []const u8, offset: usize, answer: []const u8, margin: f64, similarity: f64) [9]f64 {
+pub fn supportFeatures(q: []const u8, doc: []const u8, offset: usize, answer: []const u8, margin: f64, similarity: f64) [9]f64 {
     const separators = ".!?;\n";
     const begin = if (std.mem.lastIndexOfAny(u8, doc[0..offset], separators)) |pos| pos + 1 else 0;
     const end = offset + answer.len;
@@ -243,7 +249,7 @@ fn supportFeatures(q: []const u8, doc: []const u8, offset: usize, answer: []cons
     return .{ std.math.clamp(margin, -16, 16), similarity, ratio(matches, count, 0), ratio(local, count, 0), ratio(named, names, 1), ratio(nearby, names, 1), if (named < names) 1 else 0, if (count > 0 and count == local) 1 else 0, ratio(overlap, count, 0) };
 }
 
-fn crossesBoundary(value: []const u8) bool {
+pub fn crossesBoundary(value: []const u8) bool {
     for (value, 0..) |c, i| {
         if (c == '\n' or c == '\r') return true;
         if (i + 1 < value.len and (c == '.' or c == '!' or c == '?' or c == ';') and (value[i + 1] == ' ' or value[i + 1] == '\t')) return true;
@@ -287,8 +293,35 @@ fn verify(a: A, sp: *Processor, v: Verifier, texts: []const []const u8, vectors:
         const score = try v.score(c.features);
         options[i] = .{ .best = c.best, .answer = c.answer, .valid = c.valid, .check = .{ .score = score, .threshold = v.threshold, .decision = if (!c.valid) .fragment else if (score < v.threshold) .insufficient else .supported } };
     }
-    if (bounds.len == 2) {
-        if (options[1].valid and (!options[0].valid or options[1].check.score > options[0].check.score)) std.mem.swap(Ranked, &options[0], &options[1]);
+    return decide(options[0..bounds.len]);
+}
+
+/// Only the highest ranked candidate in each passage is verified. Other
+/// spans in the same passage are alternatives, never independent witnesses.
+pub fn verifyPool(v: Verifier, pool: candidates.Pool) !?Ranked {
+    var options: [2]Ranked = undefined;
+    var n: usize = 0;
+    for (0..2) |i| {
+        const p = pool.winner(i) orelse continue;
+        const score = try v.score(p.support());
+        options[n] = .{ .best = p.best, .answer = p.answer, .valid = true, .check = .{
+            .score = score,
+            .threshold = v.threshold,
+            .candidate_rank = p.rank,
+            .rerank_score = p.rerank_score,
+            .decision = if (score >= v.threshold) .supported else .insufficient,
+        } };
+        n += 1;
+    }
+    if (n == 0) return null;
+    return decide(options[0..n]);
+}
+
+fn decide(options: []Ranked) Ranked {
+    if (options.len == 2) {
+        const first = options[0].check;
+        const second = options[1].check;
+        if (options[1].valid and (!options[0].valid or (second.rerank_score orelse second.score) > (first.rerank_score orelse first.score))) std.mem.swap(Ranked, &options[0], &options[1]);
         options[0].check.alternative_score = options[1].check.score;
         if (options[0].check.decision == .supported and options[1].check.decision == .supported and !std.ascii.eqlIgnoreCase(options[0].answer, options[1].answer)) options[0].check.decision = .conflict;
     }
@@ -373,7 +406,7 @@ pub fn prepareInputs(a: A, loaded: *const Loaded, sp: *Processor, cb: *const CB,
     return .{ .ranking = ranking, .counts = counts, .ids = doc_ids[0..total], .continues = continues[0..total], .features = features[0 .. total * spec.width] };
 }
 
-pub fn select(a: A, io: std.Io, loaded: *const Loaded, sp: *Processor, cb: *const CB, cfg: encoder.Config, texts: []const []const u8, vectors: []const f32) !Evidence {
+pub fn select(a: A, io: std.Io, loaded: *const Loaded, sp: *Processor, cb: *const CB, cfg: encoder.Config, texts: []const []const u8, vectors: []const f32, trace: ?*candidates.Pool) !Evidence {
     const policy = loaded.policy;
     const spec = loaded.spec;
     const input = try prepareInputs(a, loaded, sp, cb, cfg, texts, vectors);
@@ -386,7 +419,27 @@ pub fn select(a: A, io: std.Io, loaded: *const Loaded, sp: *Processor, cb: *cons
     defer logits.deinit();
     for (logits.start, logits.end) |s, e| if (!std.math.isFinite(s) or !std.math.isFinite(e)) return error.InvalidMemorillaStates;
     const bounds = try span.docBounds(a, counts);
-    const ranked = if (loaded.verifier) |v| try verify(a, sp, v, texts, vectors, ranking, doc_ids, bounds, logits.start, logits.end) else null;
+    const reranker = if (loaded.verifier) |v| v.reranker else null;
+    const k = if (trace) |p| p.top_k else if (reranker) |m| m.top_k else 0;
+    const pool = if (k != 0) try candidates.extract(a, sp, texts, vectors, input, bounds, logits, k, reranker) else null;
+    if (trace) |p| p.* = pool orelse return error.InvalidSpanTopK;
+    const ranked = if (loaded.verifier) |v| blk: {
+        if (reranker == null) break :blk try verify(a, sp, v, texts, vectors, ranking, doc_ids, bounds, logits.start, logits.end);
+        break :blk try verifyPool(v, pool.?) orelse return .{
+            .policy = policy,
+            .open = false,
+            .margin = 0,
+            .threshold = spec.gate_threshold,
+            .verification = .{ .decision = .fragment, .score = 0, .threshold = v.threshold },
+            .document = ranking[0],
+            .token_start = 0,
+            .token_end = 0,
+            .span_text = "",
+            .window_start = 0,
+            .window_ids = &.{},
+            .window_text = "",
+        };
+    } else null;
     const best = if (ranked) |r| r.best else try span.bestSpan(logits.start, logits.end, bounds, spec.max_span_tokens);
     const window = try span.evidenceWindow(continues, best.start, best.end, bounds, spec.window_tokens, spec.left_fraction);
     const which = @as(usize, @intFromBool(best.start >= counts[0]));
@@ -433,7 +486,7 @@ pub fn supported(window: []const u8, answer: []const u8) bool {
     return false;
 }
 
-fn whole(window: []const u8, start: usize, end: usize) bool {
+pub fn whole(window: []const u8, start: usize, end: usize) bool {
     return (start == 0 or !wordByte(window[start - 1])) and (end == window.len or !wordByte(window[end])) and
         !(start >= 2 and numericJoin(window[start - 1]) and std.ascii.isDigit(window[start - 2]) and std.ascii.isDigit(window[start])) and
         !(end + 1 < window.len and numericJoin(window[end]) and std.ascii.isDigit(window[end + 1]) and std.ascii.isDigit(window[end - 1]));

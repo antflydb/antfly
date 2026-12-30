@@ -18,6 +18,7 @@
 const std = @import("std");
 const a = std.heap.c_allocator;
 const copy = @import("../pipelines/gemmarilla_span.zig");
+const Pool = @import("../pipelines/gemmarilla_candidates.zig").Pool;
 const module = @import("../pipelines/gemmarilla.zig");
 const native = @import("../ops/native_compute.zig");
 const file = @import("../util/c_file.zig");
@@ -419,17 +420,23 @@ pub const Service = struct {
 
     /// Result slices borrow the request arena. Detach all cancellation state before reuse.
     pub fn infer(self: *Service, io: std.Io, tmp: std.mem.Allocator, request: Request, max_tokens: ?usize, limits: Limits, control: Control, admission: ?Admission) !Result {
-        return self.inferImpl(io, tmp, request, max_tokens, limits, control, admission, if (self.loaded) |*h| h else null, null);
+        return self.inferImpl(io, tmp, request, max_tokens, limits, control, admission, if (self.loaded) |*h| h else null, null, null);
     }
 
     /// Run one arm of the dev evaluator without swapping service-owned state.
     /// Both readers share the frozen encoder, span head and decoder, never KV.
     pub fn inferForEvaluation(self: *Service, io: std.Io, tmp: std.mem.Allocator, request: Request, limit: usize, weights: *Weights, hybrid: bool) !Result {
         if (self.qa == null or self.loaded == null or self.policy != .learned or weights.reader != self.qa.?.weights.reader) return error.InvalidMemorillaConfig;
-        return self.inferImpl(io, tmp, request, limit, .{}, .{ .io = io, .native_call_policy = .in_process }, null, if (hybrid) &self.loaded.? else null, weights);
+        return self.inferImpl(io, tmp, request, limit, .{}, .{ .io = io, .native_call_policy = .in_process }, null, if (hybrid) &self.loaded.? else null, weights, null);
     }
 
-    fn inferImpl(self: *Service, io: std.Io, tmp: std.mem.Allocator, request: Request, max_tokens: ?usize, limits: Limits, control: Control, admission: ?Admission, span_head: ?*const copy.Loaded, reader_override: ?*Weights) !Result {
+    /// Capture proposals from the same forward pass used for extraction.
+    pub fn evaluateSpan(self: *Service, io: std.Io, tmp: std.mem.Allocator, request: Request, pool: ?*Pool) !Result {
+        if (self.qa != null or self.loaded == null) return error.InvalidMemorillaConfig;
+        return self.inferImpl(io, tmp, request, null, .{}, .{ .io = io, .native_call_policy = .in_process }, null, &self.loaded.?, null, pool);
+    }
+
+    fn inferImpl(self: *Service, io: std.Io, tmp: std.mem.Allocator, request: Request, max_tokens: ?usize, limits: Limits, control: Control, admission: ?Admission, span_head: ?*const copy.Loaded, reader_override: ?*Weights, pool: ?*Pool) !Result {
         try control.check();
         const limit = if (self.qa) |qa| @min(max_tokens orelse qa.prompt.max_new_tokens, qa.prompt.max_new_tokens) else 1;
         if (limit == 0) return error.InvalidMaxTokens;
@@ -460,7 +467,7 @@ pub const Service = struct {
             var span_lease = if (admission) |owner| try owner.scratch(cuda, @max(head, try text_admission.textEncoderWorkspace(770)), features) else null;
             defer if (span_lease) |*held| held.release();
             const cfg = factory.getEmbeddingGemma2Config(self.enc.session).?;
-            break :blk try copy.select(tmp, io, h, &self.sp, &self.enc.cb, cfg, texts, vectors);
+            break :blk try copy.select(tmp, io, h, &self.sp, &self.enc.cb, cfg, texts, vectors, pool);
         } else null;
         const qa = if (self.qa) |*q| q else {
             const ev = evidence.?;
