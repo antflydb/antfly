@@ -6949,6 +6949,27 @@ pub const NativeGenerationPipeline = struct {
 
     /// The sequence's planned-step state: its views of the paged KV and the
     /// plan its steps run under, made on its first planned step.
+    /// The guides shared by every planned-step sequence of one model on one
+    /// backend in this process (`plainKvState`), kept for the process.
+    var plain_kv_guides_lock: std.atomic.Mutex = .unlocked;
+    var plain_kv_guides: std.AutoHashMapUnmanaged(u64, *plan_mod.Guides) = .empty;
+
+    fn plainKvGuides(config: *const gpt_mod.Config, backend: ops.BackendKind) ?*plan_mod.Guides {
+        const key = config.fingerprint() ^ (@as(u64, @backingInt(backend)) *% 0x9e3779b97f4a7c15);
+        platform.sync.lockYielding(&plain_kv_guides_lock);
+        defer plain_kv_guides_lock.unlock();
+        const entry = plain_kv_guides.getOrPut(std.heap.page_allocator, key) catch return null;
+        if (!entry.found_existing) {
+            const made = std.heap.page_allocator.create(plan_mod.Guides) catch {
+                _ = plain_kv_guides.remove(key);
+                return null;
+            };
+            made.* = plan_mod.Guides.init(std.heap.page_allocator);
+            entry.value_ptr.* = made;
+        }
+        return entry.value_ptr.*;
+    }
+
     fn plainKvState(self: *NativeGenerationPipeline, decode_state: *NativeDecodeState, length: usize) !*PlainKvDecode {
         const sequence_id = decode_state.sequence_id orelse return error.InvalidPagedKvState;
         // The prefill already filled this sequence's paged KV; a new
@@ -6979,6 +7000,13 @@ pub const NativeGenerationPipeline = struct {
             // recurrent state would advance twice over a rerun, so a
             // recurrent model's first step still asks.
             options.assume_optional_answers = self.gpt_config.family != .qwen3_5;
+            // Every sequence of the model shares one guide set: a chunk or
+            // step at a row count this sequence has not run defers the
+            // optional entries the model's plans always saw answer, instead
+            // of ending a segment to ask each (E4B 4k: 21 asks on the last
+            // chunk). A wrong guess diverges once and the loops rerun.
+            options.guides = plainKvGuides(&self.gpt_config, self.cb.kind());
+            options.share_entry_outcomes = true;
             made.* = .{ .cache = cache, .plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options), .sequence_id = sequence_id, .owner = owner };
             // The backend's arena layouts outlive this sequence's plan; the
             // step's scratch and block tables follow the sequence's reserved
