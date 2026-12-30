@@ -9182,15 +9182,11 @@ test "metal runtime source narrowly gates the small-row split GQA route" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "if (needs_explicit_split_barrier) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "runtime->decode_gqa_split_calls += 1"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "runtime->decode_gqa_split_schedule_calls[launch->shape][variant_index] += 1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "decode_gqa_split_explicitly_requested"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "decode_gqa_split_swa_override_value != NULL"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "decode_gqa_split_global_override_value != NULL"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, host_source, "bool decode_gqa_split_strict_failure = false;"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "if (decode_gqa_split_strict_failure) return failure_code;"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "if (decode_gqa_split_strict_failure) return -15;"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "maxTotalThreadsPerThreadgroup >= ANTFLY_METAL_DECODE_GQA_SPLIT_STAGE_THREADS"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "decode_gqa_split unavailable; using paged attention fallback"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "(runtime->decode_gqa_split_explicitly_requested &&"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_SCRATCH_MAX_BYTES 2105344u"));
     // The explicitly gated frame-scratch mode double-buffers split-GQA
     // scratch so an active frame never aliases the previously submitted one.

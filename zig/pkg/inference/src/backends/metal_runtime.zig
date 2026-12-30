@@ -14342,11 +14342,8 @@ test "metal prefill direct KV is selected-only, bounded, rollback-safe, and coun
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, "uint kc_start = 0u; if (p.swa_scan_clamp != 0u && p.sliding_window != 0u)"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, "for (uint kc = kc_start; kc < p.kv_tokens; kc += 32u)"));
 
-    // Resolve the rollback once per runtime. A process-global lazy cache would
-    // race when independent model runtimes are created concurrently.
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "BOOL swa_scan_clamp_enabled;"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime->swa_scan_clamp_enabled ="));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime.swa_scan_clamp_enabled = source_runtime->swa_scan_clamp_enabled"));
+    // The clamp is the only path: no per-runtime rollback state remains.
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "swa_scan_clamp_enabled"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "antfly_metal_swa_scan_clamp_disabled"));
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "bool contiguous = tokens - 1u <= UINT32_MAX - offsets[0];"));
@@ -14392,7 +14389,7 @@ test "metal DeBERTa flash4 eligibility dispatches the flash4 pipeline" {
 
     const eligibility = std.mem.indexOf(u8, function_source, "if (flash4_attention_requested &&").?;
     const dispatch = std.mem.indexOf(u8, function_source, "antfly_metal_set_compute_pipeline(flash_encoder, (runtime->disentangled_relative_attention_f32_flash4_pipeline))").?;
-    const fallback = std.mem.indexOf(u8, function_source, "if (force_tg &&").?;
+    const fallback = std.mem.indexOf(u8, function_source, "runtime->deberta_attention_legacy_calls += 1").?;
     try std.testing.expect(eligibility < dispatch);
     try std.testing.expect(dispatch < fallback);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function_source, "runtime->deberta_attention_flash_calls += 1"));

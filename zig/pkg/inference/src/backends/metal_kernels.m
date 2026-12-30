@@ -69470,7 +69470,7 @@ int antfly_metal_decode_runtime_disentangled_relative_attention_f32_device(
         // The bounded batched-MPS route wins for material encoder shapes while
         // accounting for retained graph-plan capacity. Flash4 is the
         // allocation-free fallback and remains numerically gated against the
-        // host reference. The legacy `_tg` kernel stays opt-in for debugging.
+        // host reference.
         const size_t mps_attention_scratch_max_bytes = antfly_metal_deberta_mps_attention_scratch_max_bytes(runtime);
         const BOOL mps_attention_requested =
             mps_attention_scratch_max_bytes != 0 &&
