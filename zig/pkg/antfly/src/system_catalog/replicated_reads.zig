@@ -197,8 +197,12 @@ pub fn project(
             break :blk std.json.Stringify.valueAlloc(a, table, .{});
         },
         .resolve_many => |request| blk: {
+            const projection = operation.CatalogTiming.begin(context.catalog_timing, "projection_ns");
             const result = try store.resolveSystemCatalogIdentitiesWithContext(a, group, request, context);
+            projection.stop();
             defer result.deinit(a);
+            const encoding = operation.CatalogTiming.begin(context.catalog_timing, "encode_ns");
+            defer encoding.stop();
             break :blk std.json.Stringify.valueAlloc(a, result, .{});
         },
         else => return error.UnsupportedOperation,

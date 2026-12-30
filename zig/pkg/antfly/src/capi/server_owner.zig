@@ -3150,7 +3150,10 @@ pub fn metadataApplyStoreProjection(
                         .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
                         .cancellation = ownerQueryCancellation(&request.control),
                     };
-                    const value = handle.store.resolveSystemCatalogIdentitiesWithContext(a, group_id, input, context) catch |err| break :blk storageOwnerStatusFromError(err);
+                    const value = handle.store.resolveSystemCatalogIdentitiesWithCapture(a, group_id, input, context, .{
+                        .ctx = request.captured_ctx,
+                        .notify = request.captured_fn,
+                    }) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .catalog_write_validation => |name| {
@@ -4184,7 +4187,14 @@ pub fn metadataApplyStoreProjection(
             const Read = @import("../metadata/resolver_catalog_read.zig").Request;
             var parsed = record_reader.parseFromSlice(Read, alloc, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);
             defer parsed.deinit();
-            const value = handle.store.resolverCatalogRead(alloc, request.group_id, parsed.value) catch |err| break :blk storageOwnerStatusFromError(err);
+            if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
+            const value = handle.store.resolverCatalogReadWithBudget(alloc, request.group_id, parsed.value, .{
+                .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
+                .cancellation = ownerQueryCancellation(&request.control),
+            }, .{
+                .ctx = request.captured_ctx,
+                .notify = request.captured_fn,
+            }) catch |err| break :blk if (err == error.CatalogRoutingSnapshotTimeout) .timeout else storageOwnerStatusFromError(err);
             out_json.* = .{ .ptr = value.ptr, .len = @intCast(value.len) };
             break :blk .ok;
         },

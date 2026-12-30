@@ -4912,7 +4912,7 @@ pub const Store = struct {
         // soon as we unlink. Redo reclamation stays outside read_mutex.
         if (@import("builtin").is_test) if (pin.before_unpin) |hook| hook.run(hook.ptr);
         if (pin.inode_entry) |entry| inode_lock.unpinReader(entry, io, .{ .data = pin.sequence, .metadata = pin.sequence });
-        if (generation.file.redo) |*redo| redo.shared.unpinAndReclaimIfNeeded(std.heap.page_allocator, io, pin.sequence);
+        if (generation.file.redo) |*redo| redo.shared.unpin(io, pin.sequence);
 
         self.read_mutex.lockUncancelable(io);
         std.debug.assert(generation.references > 0);
@@ -5757,6 +5757,8 @@ pub const Store = struct {
     pub fn copyStableSnapshotBounded(self: *Store, dest_path: []const u8, replace: bool, limit: u64, token: @import("antfly_cancellation").CancellationToken) !native.StableSnapshotReport {
         // Pin the committed checkpoint and redo frontier under writer admission.
         // The potentially large export runs on its own reader after admission releases.
+        var phase: enum { admission, sync, pin, export_image } = .admission;
+        errdefer std.log.debug("lite retained snapshot failed phase={s}", .{@tagName(phase)});
         var reader = blk: {
             _ = self.exclusive_waiting.fetchAdd(1, .monotonic);
             defer _ = self.exclusive_waiting.fetchSub(1, .monotonic);
@@ -5767,7 +5769,9 @@ pub const Store = struct {
             defer self.mutex.unlock();
             try token.check();
             if (self.secret_store_uncertain or self.file.redo_frontier_uncertain or self.file.checkpoint_publication_uncertain) return error.OutcomeUnknown;
+            phase = .sync;
             if (!self.read_only and self.file.durable_header != null) try self.file.sync();
+            phase = .pin;
             break :blk try self.file.openGenerationReader(self.allocator, self.file.runtime(), .{
                 .read_only = true,
                 .pin_read_checkpoint = true,
@@ -5778,6 +5782,7 @@ pub const Store = struct {
         };
         defer reader.close();
         const cancel: maintenance.CancelToken = .{ .parent = token };
+        phase = .export_image;
         return reader.copyQuerySnapshot(dest_path, replace, limit, &cancel);
     }
 
@@ -7327,8 +7332,9 @@ pub const Store = struct {
         const redo = self.file.redo orelse return;
         if (redo.checkpointing) return;
         const io = self.file.runtime();
-        var overlay_entries: u64 = 0;
-        for (0..3) |root_idx| overlay_entries += redo.shared.count(io, @intCast(root_idx));
+        // A long-lived pin keeps old keys available, but cannot make
+        // them fresh maintenance work or trip the pending entry ceiling.
+        const work = redo.shared.foldWork(io, redo.checkpoint_sequence);
         // Idle (§9: background checkpoints run when idle, or when the log
         // is more than 50% full): this call runs on every one of
         // `rideAlongFlushLoop`'s wakes, not only the full periodic
@@ -7392,9 +7398,8 @@ pub const Store = struct {
         // below) would otherwise hold an ever-growing unfolded overlay
         // indefinitely. See `redo_idle_overlay_entry_ceiling`'s own doc
         // comment; checked independently of idleness, like `threshold_due`.
-        const overlay_entry_ceiling_exceeded = overlay_entries >= self.redo_idle_overlay_entry_ceiling;
-        const has_overlay_work = (idle_long_enough or overlay_entry_ceiling_exceeded) and
-            (overlay_entries != 0 or redo.shared.pagesCount(io) != 0);
+        const overlay_entry_ceiling_exceeded = work.pending_keys >= self.redo_idle_overlay_entry_ceiling;
+        const has_overlay_work = (idle_long_enough or overlay_entry_ceiling_exceeded) and work.pending();
         // Threshold: byte usage past the halfway point, well before the
         // emergency 25%-remaining backpressure (`maybeAutoCheckpointRedoLog`)
         // would ever fire. Checked independently of `has_overlay_work` (and
@@ -8668,12 +8673,7 @@ pub const Store = struct {
     /// behavior for a store with no managed consumers.
     pub fn serviceRetirement(self: *Store, is_owner: bool, budget: replay_chunks.RetirementBudget) !replay_chunks.RetirementStats {
         if (!is_owner) return error.RetirementRequiresOwner;
-        const requested = self.retirement_queue.requested();
-        var safe_ceiling = try apply_state.minAppliedSequenceAcrossAllConsumers(self.allocator, self);
-        if (self.extra_consumer_progress_fn) |fn_| {
-            safe_ceiling = @min(safe_ceiling, try fn_(self.extra_consumer_progress_ctx.?, self.allocator));
-        }
-        const target = replay_chunks.clampRetireTarget(requested, safe_ceiling);
+        const target = try self.retirement_queue.captureTarget(self.allocator, self, .exclusive) orelse return .{ .done = false };
         return try retireReplaySlice(self, "", false, target, budget, false);
     }
 };
@@ -11361,6 +11361,46 @@ fn tryLockStoreExclusive(store: *Store) bool {
 
 fn testPath(allocator: Allocator, tmp: std.testing.TmpDir, name: []const u8) ![]u8 {
     return try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name });
+}
+
+test "lite query snapshot seals deferred reclamation before opening its regionless generation reader" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "reclaim-source.aflite");
+    defer a.free(path);
+    const dest = try testPath(a, tmp, "retained.aflite");
+    defer a.free(dest);
+    var store = try Store.createWithOptions(a, path, .{ .exclusive = true, .use_redo_log = true });
+    defer store.close();
+    store.maintenance_start_suppressed = true;
+    const file = &store.file;
+    file.test_region_unusable = true;
+    for (0..8) |i| {
+        try file.beginTransaction();
+        try file.putDocument("alpha", if (i == 7) "published" else "old");
+        try file.commitTransaction();
+    }
+    try file.checkpointRedoLog();
+    const before = file.durableSequence();
+    _ = try file.reclaimPagesForMaintenanceWithCancel(4096, null, false);
+    const tip = file.committedSequence();
+    try std.testing.expect(tip > before);
+    try std.testing.expectEqual(before, file.durableSequence());
+
+    // Keep the lease across export. Closing or writing again first would
+    // clear the stale visibility hint that made this open return FileBusy.
+    const exported = try store.copyStableSnapshotBounded(dest, false, std.math.maxInt(u64), .none);
+    try std.testing.expectEqual(tip, exported.checkpoint_sequence);
+    try std.testing.expectEqual(tip, file.durableSequence());
+    try file.beginTransaction();
+    try file.putDocument("alpha", "newer");
+    try file.commitTransaction();
+    var snapshot = try native.NativeFile.openWithIo(a, std.testing.io, dest, .{ .read_only = true });
+    defer snapshot.close();
+    const data = (try snapshot.getDocumentAlloc(a, "alpha")) orelse return error.TestUnexpectedResult;
+    defer a.free(data);
+    try std.testing.expectEqualStrings("published", data);
 }
 
 test "lite query snapshot releases the writer during a cancellable export" {

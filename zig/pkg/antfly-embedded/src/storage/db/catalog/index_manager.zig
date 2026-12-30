@@ -178,6 +178,7 @@ fn restoredNativeGenerationId(index_name: []const u8, config_hash: u64, restore_
     return if (value == 0) 1 else value;
 }
 const index_generation_manifest = @import("../derived/index_generation_manifest.zig");
+const index_repair_state = @import("../derived/index_repair_state.zig");
 
 fn checkRepairCancelled(cancel_check: ?types.RepairCancelCheck) !void {
     if (cancel_check) |check| {
@@ -1654,6 +1655,8 @@ pub const IndexManager = struct {
     artifact_projection_root: u128 = 0,
     /// 0 = idle, 1 = queued/running, 2 = rerun requested while active.
     repair_cleanup_state: std.atomic.Value(u8) = .init(0),
+    /// Borrowed from the DB until its cleanup lane has drained.
+    repair_cleanup_checkpoint: ?index_repair_state.Location = null,
     /// Durable generated-artifact cleanup uses the same single-flight shape,
     /// but runs in bounded pages so it cannot monopolize structural locks.
     artifact_cleanup_state: std.atomic.Value(u8) = .init(0),
@@ -4213,6 +4216,8 @@ pub const IndexManager = struct {
         relation_drops: types.GraphRelationDrops = .{},
 
         read_owner: ?*GraphReadOwner = null,
+        /// Physical identity retained at open or successful repair adoption.
+        ready_identity: ?[32]u8 = null,
         /// Volatile source refresh frontier for enrichment adjacency. Protected
         /// by apply_mutex; never certifies consumer completion or replay retention.
         /// A recreated/reopened generation starts from its durable checkpoint.
@@ -15167,23 +15172,23 @@ pub const IndexManager = struct {
         const entry = self.graphIndex(cfg.name) orelse return false;
         if (coverageGenerationForConfig(entry.config) != coverageGenerationForConfig(cfg) or
             !try @import("../../../api/index_metadata.zig").isDagPromotion(self.alloc, entry.config.config_json, cfg.config_json)) return false;
-        var runtime_store = try initRuntimeStore(self.alloc, store);
-        defer runtime_store.deinit();
-        {
-            var read = try runtime_store.store.beginRead();
-            defer read.abort();
-            try @import("../../../graph/dag_authority.zig").SourceFence.requireWritable(&read);
-            const namespace = (try @import("../doc_identity.zig").loadNamespaceTxn(&read)) orelse return error.GraphConstraintNotReady;
-            try @import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &read, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
-        }
         const old = entry.config;
+        const live = try self.activeIndexSelectionForConfig(old);
+        defer self.alloc.free(live.path);
+        if (!std.mem.eql(u8, live.path, entry.rebuild_root_path) or
+            !std.meta.eql(live.graph_ready, entry.ready_identity)) return error.IndexRootPointerChanged;
         const json = try self.alloc.dupe(u8, cfg.config_json);
         errdefer self.alloc.free(json);
         entry.config.config_json = json;
         entry.config.coverage_config_fingerprint = null;
         errdefer entry.config = old;
         try populateCoverageConfigFingerprint(self.alloc, &entry.config);
-        try self.persistCatalog(store);
+        try self.persistCatalogWithAtomicMutation(store, null, .{ .dag_promotion = .{
+            .prior_hash = types.indexConfigHash(old),
+            .config = &entry.config,
+            .ready = live.graph_ready,
+            .relative = if (live.graph_ready != null) live.path[self.base_path.len + 1 ..] else "",
+        } });
         self.alloc.free(old.config_json);
         return true;
     }
@@ -15765,7 +15770,7 @@ pub const IndexManager = struct {
             if (status) |removal| removal.commit(self);
         } else {
             const scanned = if (backfill == .retained_external) backfill.retained_external.count else null;
-            try self.persistCatalogWithAtomicMutation(store, admission, if (scanned) |value| .{ .name = stored_cfg.name, .value = value } else null);
+            try self.persistCatalogWithAtomicMutation(store, admission, if (scanned) |value| .{ .dense_target = .{ .name = stored_cfg.name, .value = value } } else null);
         }
         admission_committed = true;
         if (replaces == null) self.storeGeneratedEnrichmentTargetCache(has_generated_enrichment_targets);
@@ -17971,6 +17976,10 @@ pub const IndexManager = struct {
                 if (native and !dense.index.experimentalPostingWalAuthoritative()) return error.InvalidIndexRootPointer;
                 dense.native_physical_v2 = native;
             },
+            .graph => |*graph| {
+                if (native) return error.InvalidIndexRootPointer;
+                graph.ready_identity = manifest.identity(replacement_relative_path);
+            },
             else => if (native) return error.InvalidIndexRootPointer,
         }
 
@@ -18244,21 +18253,15 @@ pub const IndexManager = struct {
             try entry.index.retireLegacyLsmArtifactsAfterCatalogFence();
         }
 
-        // Once no durable repair intent protects rollback, canonical roots
-        // selected through a pointer contain only stale generation data plus
-        // the pointer file. Prune that stale data before collecting orphaned
-        // shadow roots.
-        for (self.text_indexes.items) |entry| self.cleanupCanonicalRootAfterPointer(entry.config.name);
-        for (self.dense_indexes.items) |entry| self.cleanupCanonicalRootAfterPointer(entry.config.name);
-        for (self.sparse_indexes.items) |entry| self.cleanupCanonicalRootAfterPointer(entry.config.name);
-        for (self.graph_indexes.items) |entry| self.cleanupCanonicalRootAfterPointer(entry.config.name);
-        for (self.algebraic_indexes.items) |entry| {
-            if (try self.cleanupCanonicalAlgebraicGenerationAfterPointerPage(entry.config.name)) return true;
-        }
-        for (self.status_only_index_configs) |cfg| switch (cfg.kind) {
-            .algebraic => if (try self.cleanupCanonicalAlgebraicGenerationAfterPointerPage(cfg.name)) return true,
-            else => self.cleanupCanonicalRootAfterPointer(cfg.name),
-        };
+        // A scheduled cleanup can execute after another repair installed
+        // its pointer and before it retired the rollback anchor. Inspect
+        // the live checkpoint at execution, including on a reopened owner.
+        var repairs = try self.repairCleanupState();
+        defer if (repairs) |*state| state.deinit(self.alloc);
+        var canonical: std.ArrayListUnmanaged(*const types.IndexConfig) = .empty;
+        defer canonical.deinit(self.alloc);
+        var orphans: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer orphans.deinit(self.alloc);
 
         var active_roots = std.StringHashMapUnmanaged(void).empty;
         defer {
@@ -18266,18 +18269,16 @@ pub const IndexManager = struct {
             while (it.next()) |entry| self.alloc.free(entry.key_ptr.*);
             active_roots.deinit(self.alloc);
         }
-        // The filesystem pointer is the publication authority even when this
-        // manager has not loaded the corresponding catalog row yet. That is a
-        // normal window during Raft apply/restart and between cooperating DB
-        // handles. Restricting liveness to the in-memory catalog lets a stale
-        // cleanup view collect a newly published generation after its
-        // construction marker is cleared, leaving a fail-closed pointer to a
-        // missing root. Discover every canonical pointer before considering a
-        // repair-shadow root orphaned; roots are unique, so the construction
-        // marker protects the pre-pointer window and the pointer protects the
-        // post-publication window.
-        try self.collectPublishedRepairShadowRoots(&active_roots);
-        try self.collectActiveRepairShadowRoots(&active_roots);
+        try self.collectActiveRepairShadowRoots(&active_roots, &canonical);
+        if (repairs) |state| for (state.entries.items) |entry| {
+            const intent = entry.intent;
+            for ([_]?[]const u8{ intent.candidate_relative_path, intent.previous_active_relative_path }) |path| {
+                const relative = path orelse continue;
+                // Paths were validated by the repair decoder.
+                const root = relative[0..std.mem.indexOfScalar(u8, relative, '/').?];
+                try self.keepRepairShadowRoot(&active_roots, root);
+            }
+        };
         if (builtin.is_test) {
             if (test_repair_shadow_cleanup_after_pointer_snapshot) |hook| try hook.callback(hook.context);
         }
@@ -18299,14 +18300,37 @@ pub const IndexManager = struct {
             const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.base_path, name });
             defer self.alloc.free(path);
             if (self.graphRootRetained(path) or self.repairShadowInProgress(path)) continue;
-            // The inventory above is only a scan optimization. A cooperating
-            // manager may publish this root and durably clear its construction
-            // marker after that scan. Re-read canonical publication authority
-            // now, after observing marker absence and before deleting either
-            // primary or algebraic state. The publisher's marker -> pointer ->
-            // marker-clear order makes one of these two checks protect every
-            // live generation.
-            if (try self.publishedRepairShadowRootSelected(io, name)) continue;
+            try orphans.append(self.alloc, name);
+        }
+        // Publication writes a pointer before clearing the construction
+        // marker. Inspect locators after observing absence of every candidate
+        // marker, even if this owner has not loaded the catalog entry yet.
+        orphans.items.len = try self.filterRepairShadowOrphans(io, orphans.items);
+        if (canonical.items.len == 0 and orphans.items.len == 0) return false;
+
+        // Pointer installation and rollback both require a durable intent
+        // first. Retry the page if a cooperating owner advanced its checkpoint
+        // during discovery. Never hold the checkpoint lock over deletion.
+        if (self.repair_cleanup_checkpoint != null) {
+            var current = try self.repairCleanupState();
+            defer if (current) |*state| state.deinit(self.alloc);
+            if ((current == null) != (repairs == null)) return true;
+            if (current) |state| {
+                if (!state.identity.eql(repairs.?.identity) or state.control_revision != repairs.?.control_revision) return true;
+            }
+        }
+        for (canonical.items) |cfg| {
+            if (repairs) |state| if (state.findIndex(cfg.name)) |i| {
+                const intent = state.entries.items[i].intent;
+                if (intent.previous_pointer_captured and intent.previous_active_relative_path == null) continue;
+            };
+            if (cfg.kind == .algebraic) {
+                if (try self.cleanupCanonicalAlgebraicGenerationAfterPointerPage(cfg.name)) return true;
+            } else self.cleanupCanonicalRootAfterPointer(cfg.name);
+        }
+        for (orphans.items) |name| {
+            const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.base_path, name });
+            defer self.alloc.free(path);
             if (try self.cleanupAlgebraicNamespacesInRepairRootPage(io, path, name)) return true;
             try self.deleteIndexDirUsingIoIfPresentFallible(path);
         }
@@ -27662,7 +27686,92 @@ pub const IndexManager = struct {
         return (try self.activeIndexSelectionForConfig(cfg)).path;
     }
 
-    const ActiveIndexSelection = struct { path: []u8, native_v2: bool = false };
+    /// The immutable READY file describes the physical graph built by repair.
+    /// An integrity-only promotion changes its logical policy in the catalog.
+    /// Bind the two in the same primary commit as the new replay checkpoint,
+    /// without rewriting READY or including receiver-local data in the schema.
+    const PromotedGraph = struct {
+        const prefix = "\x00\x00__metadata__:dag_ready_v1:";
+        const Hash = std.crypto.hash.sha2.Sha256;
+
+        fn key(name: []const u8) [prefix.len + 32]u8 {
+            var out: [prefix.len + 32]u8 = undefined;
+            @memcpy(out[0..prefix.len], prefix);
+            Hash.hash(name, out[prefix.len..], .{});
+            return out;
+        }
+
+        fn remove(txn: anytype, name: []const u8) !void {
+            txn.delete(&key(name)) catch |err| if (err != error.NotFound) return err;
+        }
+
+        // Keep the root, projection epoch and exact shadow identity readable
+        // without a loaded catalog, a valid pointer or a readable READY file.
+        const Value = [88]u8;
+
+        fn read(txn: anytype, name: []const u8) !?Value {
+            const raw = txn.get(&key(name)) catch |err| switch (err) {
+                error.NotFound => return null,
+                else => return err,
+            };
+            if (raw.len != @sizeOf(Value)) return error.IndexGenerationManifestMismatch;
+            return raw[0..@sizeOf(Value)].*;
+        }
+
+        fn localTo(value: *const Value, root: u128) bool {
+            return std.mem.readInt(u128, value[0..16], .little) == root;
+        }
+
+        fn retains(txn: anytype, root: u128, name: []const u8, shadow: []const u8) !bool {
+            const value = (read(txn, name) catch |err| switch (err) {
+                error.IndexGenerationManifestMismatch => return true,
+                else => return err,
+            }) orelse return false;
+            if (!localTo(&value, root)) return false;
+            var id: [32]u8 = undefined;
+            Hash.hash(shadow, &id, .{});
+            if (!std.mem.eql(u8, &id, value[24..56])) return false;
+            // A completed replacement supersedes this binding. An in-flight
+            // replacement separately retains its previous root in the intent.
+            const progress = (try apply_state.loadProgressTxn(txn, name)) orelse return true;
+            return progress.generation <= std.mem.readInt(u64, value[16..24], .little);
+        }
+
+        fn seal(root: u128, cfg: types.IndexConfig, generation: u64, ready: [32]u8, relative: []const u8) !Value {
+            if (root == 0 or generation == 0) return error.ArtifactRepairRequired;
+            var value: Value = undefined;
+            std.mem.writeInt(u128, value[0..16], root, .little);
+            std.mem.writeInt(u64, value[16..24], generation, .little);
+            Hash.hash(std.mem.sliceTo(relative, '/'), value[24..56], .{});
+            var material: [104]u8 = undefined;
+            @memcpy(material[0..56], value[0..56]);
+            std.mem.writeInt(u64, material[56..64], coverageGenerationForConfig(cfg), .little);
+            std.mem.writeInt(u64, material[64..72], types.indexConfigHash(cfg), .little);
+            @memcpy(material[72..], &ready);
+            Hash.hash(&material, value[56..], .{});
+            return value;
+        }
+    };
+
+    fn verifyPromotedGraph(self: *const IndexManager, cfg: types.IndexConfig, ready: ?[32]u8, relative: []const u8) !void {
+        const mismatch = error.IndexGenerationManifestMismatch;
+        const store = self.primary_store orelse return if (ready == null) {} else mismatch;
+        var txn = try store.beginProbeTxn();
+        defer txn.abort();
+        const value = try PromotedGraph.read(&txn, cfg.name) orelse return if (ready == null) {} else mismatch;
+        // Native snapshots flatten graph files to the canonical path on
+        // a new root. Loss of the selected pointer on this root is an error.
+        if (ready == null) {
+            if (PromotedGraph.localTo(&value, self.artifact_projection_root)) return error.InvalidIndexRootPointer;
+            return;
+        }
+        const progress = (try apply_state.loadProgressTxn(&txn, cfg.name)) orelse return mismatch;
+        if (progress.config_hash != types.indexConfigHash(cfg)) return mismatch;
+        const expected = try PromotedGraph.seal(self.artifact_projection_root, cfg, progress.generation, ready.?, relative);
+        if (!std.mem.eql(u8, &expected, &value)) return mismatch;
+    }
+
+    const ActiveIndexSelection = struct { path: []u8, native_v2: bool = false, graph_ready: ?[32]u8 = null };
 
     /// Pin path and format to one locator and one ready manifest before the
     /// backend can create files. A crash between the native manifest and v2
@@ -27673,17 +27782,18 @@ pub const IndexManager = struct {
         if (comptime builtin.os.tag == .freestanding) return .{ .path = canonical_path };
         var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
         defer io_impl.deinit();
-        const pointer = (try self.readIndexRootPointer(io_impl.io(), canonical_path, cfg.name)) orelse return .{ .path = canonical_path };
+        const pointer = (try self.readIndexRootPointer(io_impl.io(), canonical_path, cfg.name)) orelse {
+            if (cfg.kind == .graph) try self.verifyPromotedGraph(cfg, null, "");
+            return .{ .path = canonical_path };
+        };
         defer self.alloc.free(pointer.relative);
         const active_path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.base_path, pointer.relative });
         errdefer self.alloc.free(active_path);
-        var manifest = index_generation_manifest.loadReadyWithStorage(
+        var manifest = index_generation_manifest.loadNamedWithStorage(
             self.generationContext(),
             self.alloc,
             active_path,
-            null,
             cfg.name,
-            types.indexConfigHash(cfg),
         ) catch |err| switch (err) {
             error.FileNotFound, error.InvalidIndexGenerationManifest => {
                 if (pointer.native_v2) return error.InvalidIndexRootPointer;
@@ -27696,8 +27806,13 @@ pub const IndexManager = struct {
         if (native != pointer.native_v2) return error.InvalidIndexRootPointer;
         if (native and (cfg.kind != .dense_vector or !try self.hasNativePostingAuthority(active_path, cfg.name)))
             return error.InvalidIndexRootPointer;
+        const ready = if (cfg.kind == .graph) manifest.identity(pointer.relative) else null;
+        if (manifest.config_hash != types.indexConfigHash(cfg)) {
+            if (ready == null) return error.IndexGenerationManifestMismatch;
+            try self.verifyPromotedGraph(cfg, ready, pointer.relative);
+        }
         self.alloc.free(canonical_path);
-        return .{ .path = active_path, .native_v2 = native };
+        return .{ .path = active_path, .native_v2 = native, .graph_ready = ready };
     }
 
     fn relativeRepairIndexRootForActivePath(self: *const IndexManager, name: []const u8, active_path: []const u8) ![]u8 {
@@ -27708,116 +27823,106 @@ pub const IndexManager = struct {
         return try self.alloc.dupe(u8, relative);
     }
 
-    fn collectActiveRepairShadowRoots(self: *IndexManager, active_roots: *std.StringHashMapUnmanaged(void)) !void {
-        for (self.text_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.dense_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.sparse_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.graph_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.algebraic_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.status_only_index_configs) |cfg| try self.collectActiveRepairShadowRoot(active_roots, cfg.name);
-    }
-
-    /// Collect generation roots named by durable canonical pointers without
-    /// consulting the in-memory catalog or validating the pointed-to payload.
-    /// Payload validation belongs to serving/open. Cleanup must instead treat
-    /// even a corrupt or temporarily unavailable published generation as live:
-    /// corruption is repair debt, never deletion authority.
-    fn collectPublishedRepairShadowRoots(
-        self: *IndexManager,
-        active_roots: *std.StringHashMapUnmanaged(void),
-    ) !void {
-        if (builtin.os.tag == .freestanding) return;
-        const indexes_path = try std.fs.path.join(self.alloc, &.{ self.base_path, "indexes" });
-        defer self.alloc.free(indexes_path);
-
-        var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
-        defer io_impl.deinit();
-        const io = io_impl.io();
-        const names = try self.generationDirectoryNamesAlloc(indexes_path);
-        defer lsm_backend_mod.Storage.freeFileNames(self.alloc, names);
-        for (names) |name| {
-            const canonical_path = try std.fs.path.join(self.alloc, &.{ indexes_path, name });
-            defer self.alloc.free(canonical_path);
-            const pointer = (self.readIndexRootPointer(io, canonical_path, name) catch |err| switch (err) {
-                error.InvalidIndexRootPointer => continue,
-                else => return err,
-            }) orelse continue;
-            const relative = pointer.relative;
-            defer self.alloc.free(relative);
-            const separator = std.mem.indexOfScalar(u8, relative, '/') orelse continue;
-            const root = relative[0..separator];
-            if (active_roots.contains(root)) continue;
-            try active_roots.put(self.alloc, try self.alloc.dupe(u8, root), {});
-        }
-    }
-
-    fn repairShadowRootContainsIndex(
-        self: *const IndexManager,
-        io: std.Io,
-        candidate_root: []const u8,
-        index_name: []const u8,
-    ) !bool {
-        const candidate_index_path = try std.fs.path.join(self.alloc, &.{
-            self.base_path,
-            candidate_root,
-            "indexes",
-            index_name,
-        });
-        defer self.alloc.free(candidate_index_path);
-        if (self.generation_storage) |storage| {
-            const files = try storage.listFileNamesAlloc(self.alloc, candidate_index_path);
-            defer lsm_backend_mod.Storage.freeFileNames(self.alloc, files);
-            if (files.len != 0) return true;
-            const dirs = try storage.listDirectoryNamesAlloc(self.alloc, candidate_index_path);
-            defer lsm_backend_mod.Storage.freeFileNames(self.alloc, dirs);
-            return dirs.len != 0;
-        }
-        std.Io.Dir.cwd().access(io, candidate_index_path, .{}) catch |err| switch (err) {
-            error.FileNotFound => return false,
+    fn repairCleanupState(self: *IndexManager) !?index_repair_state.State {
+        const location = self.repair_cleanup_checkpoint orelse return null;
+        return index_repair_state.loadAt(self.alloc, location) catch |err| switch (err) {
+            error.FileNotFound => null,
             else => return err,
         };
-        return true;
     }
 
-    /// Revalidate deletion authority for one candidate without requiring its
-    /// catalog row or pointed-to payload to be readable. A malformed pointer
-    /// protects every candidate that contains that pointer owner's index, but
-    /// does not prevent unrelated generations from being reclaimed. This is
-    /// the narrowest fail-closed boundary available without trusting corrupt
-    /// pointer bytes.
-    fn publishedRepairShadowRootSelected(self: *IndexManager, io: std.Io, candidate_root: []const u8) !bool {
-        if (builtin.os.tag == .freestanding) return false;
+    fn keepRepairShadowRoot(self: *IndexManager, active_roots: *std.StringHashMapUnmanaged(void), root: []const u8) !void {
+        if (active_roots.contains(root)) return;
+        const owned = try self.alloc.dupe(u8, root);
+        errdefer self.alloc.free(owned);
+        try active_roots.put(self.alloc, owned, {});
+    }
+
+    fn collectActiveRepairShadowRoots(
+        self: *IndexManager,
+        active_roots: *std.StringHashMapUnmanaged(void),
+        canonical: *std.ArrayListUnmanaged(*const types.IndexConfig),
+    ) !void {
+        inline for (.{ self.text_indexes.items, self.dense_indexes.items, self.sparse_indexes.items, self.graph_indexes.items, self.algebraic_indexes.items }) |indexes| {
+            for (indexes) |*entry| try self.collectActiveRepairShadowRoot(active_roots, canonical, &entry.config);
+        }
+        for (self.status_only_index_configs) |*cfg| try self.collectActiveRepairShadowRoot(active_roots, canonical, cfg);
+    }
+
+    /// Compact the candidate list after a single pass over durable locators.
+    /// A pointer protects its root even if its payload is unreadable. A
+    /// malformed pointer protects only shadows containing that index name.
+    fn filterRepairShadowOrphans(self: *IndexManager, io: std.Io, candidates: [][]const u8) !usize {
+        if (builtin.os.tag == .freestanding or candidates.len == 0) return candidates.len;
         const indexes_path = try std.fs.path.join(self.alloc, &.{ self.base_path, "indexes" });
         defer self.alloc.free(indexes_path);
-
         const names = try self.generationDirectoryNamesAlloc(indexes_path);
         defer lsm_backend_mod.Storage.freeFileNames(self.alloc, names);
+        var published = std.StringHashMapUnmanaged(void).empty;
+        defer {
+            var it = published.keyIterator();
+            while (it.next()) |key| self.alloc.free(key.*);
+            published.deinit(self.alloc);
+        }
+        var malformed = std.StringHashMapUnmanaged(void).empty;
+        defer malformed.deinit(self.alloc);
         for (names) |name| {
             const canonical_path = try std.fs.path.join(self.alloc, &.{ indexes_path, name });
             defer self.alloc.free(canonical_path);
             const pointer = (self.readIndexRootPointer(io, canonical_path, name) catch |err| switch (err) {
                 error.InvalidIndexRootPointer => {
-                    if (try self.repairShadowRootContainsIndex(io, candidate_root, name)) return true;
+                    try malformed.put(self.alloc, name, {});
                     continue;
                 },
                 else => return err,
             }) orelse continue;
-            const relative = pointer.relative;
-            defer self.alloc.free(relative);
-            const separator = std.mem.indexOfScalar(u8, relative, '/') orelse {
-                if (try self.repairShadowRootContainsIndex(io, candidate_root, name)) return true;
+            defer self.alloc.free(pointer.relative);
+            const separator = std.mem.indexOfScalar(u8, pointer.relative, '/') orelse {
+                try malformed.put(self.alloc, name, {});
                 continue;
             };
-            if (std.mem.eql(u8, relative[0..separator], candidate_root)) return true;
+            try self.keepRepairShadowRoot(&published, pointer.relative[0..separator]);
         }
-        return false;
+
+        var kept_orphans: usize = 0;
+        next: for (candidates) |root| {
+            if (published.contains(root)) continue;
+            if (malformed.count() != 0 or self.primary_store != null) {
+                // A lost canonical directory cannot erase the durable
+                // binding of a promoted graph to its receiver and epoch.
+                const path = try std.fs.path.join(self.alloc, &.{ self.base_path, root, "indexes" });
+                defer self.alloc.free(path);
+                const children = try self.generationDirectoryNamesAlloc(path);
+                defer lsm_backend_mod.Storage.freeFileNames(self.alloc, children);
+                for (children) |name| if (malformed.contains(name)) continue :next;
+                if (children.len != 0) {
+                    if (self.primary_store) |store| {
+                        var txn = try store.beginProbeTxn();
+                        defer txn.abort();
+                        for (children) |name| {
+                            if (try PromotedGraph.retains(&txn, self.artifact_projection_root, name, root)) continue :next;
+                        }
+                    }
+                }
+            }
+            candidates[kept_orphans] = root;
+            kept_orphans += 1;
+        }
+        return kept_orphans;
+    }
+
+    fn publishedRepairShadowRootSelected(self: *IndexManager, io: std.Io, candidate_root: []const u8) !bool {
+        var roots = [_][]const u8{candidate_root};
+        return try self.filterRepairShadowOrphans(io, &roots) == 0;
     }
 
     fn collectActiveRepairShadowRoot(
         self: *IndexManager,
         active_roots: *std.StringHashMapUnmanaged(void),
-        index_name: []const u8,
+        canonical: *std.ArrayListUnmanaged(*const types.IndexConfig),
+        cfg: *const types.IndexConfig,
     ) !void {
+        const index_name = cfg.name;
         const canonical_path = try self.indexPath(index_name);
         defer self.alloc.free(canonical_path);
         const relative = (self.readActiveIndexRootPointer(canonical_path, index_name) catch |err| switch (err) {
@@ -27828,10 +27933,8 @@ pub const IndexManager = struct {
             else => return err,
         }) orelse return;
         defer self.alloc.free(relative);
-        var iter = std.mem.splitScalar(u8, relative, '/');
-        const root = iter.next() orelse return;
-        if (active_roots.contains(root)) return;
-        try active_roots.put(self.alloc, try self.alloc.dupe(u8, root), {});
+        try canonical.append(self.alloc, cfg);
+        try self.keepRepairShadowRoot(active_roots, relative[0..std.mem.indexOfScalar(u8, relative, '/').?]);
     }
 
     fn deleteIndexRootForName(self: *const IndexManager, name: []const u8, canonical_path: []const u8) void {
@@ -28898,7 +29001,8 @@ pub const IndexManager = struct {
                     graph_cfg.shorthand_asset = null;
                 }
 
-                const path = try self.activeIndexPathForConfig(cfg);
+                const selection = try self.activeIndexSelectionForConfig(cfg);
+                const path = selection.path;
                 defer self.alloc.free(path);
 
                 const forward_path = try std.fmt.allocPrint(self.alloc, "{s}/forward", .{path});
@@ -28950,6 +29054,7 @@ pub const IndexManager = struct {
                 errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
 
                 var entry = GraphIndex{
+                    .ready_identity = selection.graph_ready,
                     .apply_mutex = apply_mutex,
                     .config = cloned_cfg,
                     .edge_type_configs = graph_cfg.edge_type_configs,
@@ -29180,11 +29285,16 @@ pub const IndexManager = struct {
         try self.persistCatalogWithAtomicMutation(store, null, null);
     }
 
+    const CatalogProjection = union(enum) {
+        dense_target: struct { name: []const u8, value: u64 },
+        dag_promotion: struct { prior_hash: u64, config: *const types.IndexConfig, ready: ?[32]u8, relative: []const u8 },
+    };
+
     fn persistCatalogWithAtomicMutation(
         self: *IndexManager,
         store: anytype,
         atomic_mutation: ?AtomicCatalogMutation,
-        dense_target: ?struct { name: []const u8, value: u64 },
+        projection: ?CatalogProjection,
     ) !void {
         const data = try serializeCatalog(self.alloc, self);
         defer self.alloc.free(data);
@@ -29194,7 +29304,20 @@ pub const IndexManager = struct {
         errdefer txn.abort();
         try @import("../relational/integrity/topology.zig").requireUnfencedOrUnchanged(&txn, index_catalog_key, data);
         try txn.put(index_catalog_key, data);
-        if (dense_target) |target| try @import("../dense_artifact_counters.zig").stageScannedTarget(self.alloc, &txn, target.name, target.value);
+        if (projection) |effect| switch (effect) {
+            .dense_target => |target| try @import("../dense_artifact_counters.zig").stageScannedTarget(self.alloc, &txn, target.name, target.value),
+            .dag_promotion => |promotion| {
+                const cfg = promotion.config.*;
+                try @import("../../../graph/dag_authority.zig").SourceFence.requireWritable(&txn);
+                const namespace = (try @import("../doc_identity.zig").loadNamespaceTxn(&txn)) orelse return error.GraphConstraintNotReady;
+                try @import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &txn, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
+                const generation = try apply_state.rebindProjectionConfigTxn(&txn, cfg.name, promotion.prior_hash, types.indexConfigHash(cfg));
+                if (promotion.ready) |ready| {
+                    const value = try PromotedGraph.seal(self.artifact_projection_root, cfg, generation orelse return error.ArtifactRepairRequired, ready, promotion.relative);
+                    try txn.put(&PromotedGraph.key(cfg.name), &value);
+                }
+            },
+        };
         if (atomic_mutation) |mutation| switch (mutation) {
             .batch => |batch| {
                 for (batch.puts) |write| try txn.put(write.key, write.value);
@@ -29384,6 +29507,7 @@ pub const IndexManager = struct {
         }
         try @import("../relational/integrity/topology.zig").requireUnfencedOrUnchanged(&txn, index_catalog_key, data);
         try @import("../artifact_projection_certificate.zig").remove(&txn, excluded_name);
+        try PromotedGraph.remove(&txn, excluded_name);
         try txn.put(index_catalog_key, data);
         if (delete_scope) |scope| try txn.deleteIndexCatalogScope(scope);
         var retiring_names: std.ArrayList([]const u8) = .empty;
@@ -45669,6 +45793,40 @@ test "repair shadow cleanup revalidates a pointer published after inventory" {
     try std.testing.expect(try cleaner.publishedRepairShadowRootSelected(std.testing.io, root_name));
 }
 
+test "repair shadow cleanup rechecks the rollback inventory before collecting an orphan" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(base);
+    const path = try index_repair_state.checkpointPathAlloc(alloc, base);
+    defer alloc.free(path);
+    const orphan = try std.fs.path.join(alloc, &.{ base, ".repair-shadow-unclaimed" });
+    defer alloc.free(orphan);
+    try fs_paths.createDirPathPortable(std.testing.io, orphan);
+    var manager = try IndexManager.init(alloc, base);
+    defer manager.deinit();
+    manager.repair_cleanup_checkpoint = .nativeWithIo(path, std.testing.io);
+    const Restart = struct {
+        location: index_repair_state.Location,
+
+        fn run(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var state = try index_repair_state.loadOrCreateAt(std.testing.allocator, self.location, 1);
+            defer state.deinit(std.testing.allocator);
+        }
+    };
+    {
+        var restart: Restart = .{ .location = manager.repair_cleanup_checkpoint.? };
+        test_repair_shadow_cleanup_after_pointer_snapshot = .{ .context = &restart, .callback = Restart.run };
+        defer test_repair_shadow_cleanup_after_pointer_snapshot = null;
+        try std.testing.expect(try manager.cleanupInactiveRepairShadowRootsPage());
+        try std.Io.Dir.cwd().access(std.testing.io, orphan, .{});
+    }
+    try std.testing.expect(!try manager.cleanupInactiveRepairShadowRootsPage());
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, orphan, .{}));
+}
+
 test "repair shadow cleanup isolates malformed pointer ownership" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -45997,6 +46155,109 @@ test "native pointer validation reads authority through configured storage" {
         defer alloc.free(selected);
         try std.testing.expectEqualStrings(relative, selected);
     }
+}
+
+test "db DAG catalog activation accepts only the promoted receiver and physical graph generation" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cfg: types.IndexConfig = .{
+        .name = "taxonomy",
+        .kind = .graph,
+        .config_json =
+        \\{"edge_types":[{"name":"broader","field":"parents","topology":"dag"}]}
+        ,
+        .coverage_generation = 41,
+    };
+    const relative = ".repair-shadow-9/indexes/taxonomy";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const path_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(path_z);
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, root);
+    defer manager.deinit();
+    manager.primary_store = &store;
+    manager.artifact_projection_root = 19;
+    const target = try std.fs.path.join(alloc, &.{ root, relative });
+    defer alloc.free(target);
+    const canonical = try manager.indexPath(cfg.name);
+    defer alloc.free(canonical);
+    const context = manager.generationContext();
+    const write = index_generation_manifest.writeReadyForPhysicalFormatWithStorage;
+    try write(context, alloc, target, 9, cfg.name, 17, 13, .legacy_lsm);
+    try manager.writeActiveIndexRootPointer(canonical, relative);
+    const checkpoint: apply_state.ProjectionCheckpoint = .{
+        .applied_sequence = 18,
+        .generation = 2,
+        .config_hash = types.indexConfigHash(cfg),
+    };
+    try apply_state.saveProjectionCheckpoint(&store, cfg.name, checkpoint);
+    const mismatch = error.IndexGenerationManifestMismatch;
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(cfg));
+    const binding = IndexManager.PromotedGraph;
+    var manifest = try index_generation_manifest.loadReadyWithStorage(context, alloc, target, 9, cfg.name, 17);
+    defer manifest.deinit(alloc);
+    const bound = try binding.seal(manager.artifact_projection_root, cfg, checkpoint.generation, manifest.identity(relative), relative);
+    try store.put(&binding.key(cfg.name), &bound);
+    const active = try manager.activeIndexSelectionForConfig(cfg);
+    defer alloc.free(active.path);
+    try std.testing.expectEqualStrings(target, active.path);
+    // Matching catalog and checkpoint hashes alone cannot bless a different
+    // receiver, coverage generation or same-path replacement.
+    manager.artifact_projection_root += 1;
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(cfg));
+    manager.artifact_projection_root -= 1;
+    var other = cfg;
+    other.coverage_generation += 1;
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(other));
+    try write(context, alloc, target, 10, cfg.name, 17, 13, .legacy_lsm);
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(cfg));
+    try write(context, alloc, target, 9, cfg.name, 17, 13, .legacy_lsm);
+    var successor = checkpoint;
+    successor.generation += 1;
+    try apply_state.saveProjectionCheckpoint(&store, cfg.name, successor);
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(cfg));
+    try apply_state.saveProjectionCheckpoint(&store, cfg.name, checkpoint);
+    try manager.clearActiveIndexRootPointer(canonical);
+    try std.testing.expectError(error.InvalidIndexRootPointer, manager.activeIndexSelectionForConfig(cfg));
+    // Even losing the entire locator directory must protect precisely
+    // the attested shadow, without leaking an unrelated same-name root.
+    try std.Io.Dir.cwd().deleteDir(io, canonical);
+    const stale = try std.fs.path.join(alloc, &.{ root, ".repair-shadow-8/indexes/taxonomy" });
+    defer alloc.free(stale);
+    try write(context, alloc, stale, 8, cfg.name, 17, 12, .legacy_lsm);
+    while (try manager.cleanupInactiveRepairShadowRootsPage()) {}
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, stale, .{}));
+    try manager.writeActiveIndexRootPointer(canonical, relative);
+    const recovered = try manager.activeIndexSelectionForConfig(cfg);
+    defer alloc.free(recovered.path);
+    try std.testing.expectEqualStrings(target, recovered.path);
+
+    // A well-formed pointer alone is not proof of a successor. Lose the
+    // intended successor before the checkpoint moves, then restore A.
+    const next_relative = ".repair-shadow-10/indexes/taxonomy";
+    try manager.writeActiveIndexRootPointer(canonical, next_relative);
+    while (try manager.cleanupInactiveRepairShadowRootsPage()) {}
+    try manager.writeActiveIndexRootPointer(canonical, relative);
+    const original = try manager.activeIndexSelectionForConfig(cfg);
+    defer alloc.free(original.path);
+    try std.testing.expectEqualStrings(target, original.path);
+
+    // A completed replacement can release the old directory even when the
+    // logical policy is unchanged and the original binding is still on disk.
+    const next_target = try std.fs.path.join(alloc, &.{ root, next_relative });
+    defer alloc.free(next_target);
+    try write(context, alloc, next_target, 10, cfg.name, checkpoint.config_hash, 18, .legacy_lsm);
+    try manager.writeActiveIndexRootPointer(canonical, next_relative);
+    try apply_state.saveProjectionCheckpoint(&store, cfg.name, successor);
+    while (try manager.cleanupInactiveRepairShadowRootsPage()) {}
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target, .{}));
+    const replaced = try manager.activeIndexSelectionForConfig(cfg);
+    defer alloc.free(replaced.path);
+    try std.testing.expectEqualStrings(next_target, replaced.path);
 }
 
 test "native pointer validation rejects interrupted activation and preserves legacy generations" {

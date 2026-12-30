@@ -238,7 +238,7 @@ fn stripAliasFences(a: A, body: []const u8, physical_indexes: []const u8) !?[]u8
         if (fence.name.len == 0 or fence.name.len > 256 or fence.incarnation == 0) return error.InvalidQueryRequest;
         const config = catalog.value.object.get(fence.name) orelse return error.TableGenerationChanged;
         const identity = (try @import("indexes.zig").indexRuntimeIdentity(a, fence.name, config)) orelse return error.TableGenerationChanged;
-        if (identity.incarnation != fence.incarnation) return error.TableGenerationChanged;
+        if (!fence.matches(identity.incarnation, identity.config_hash)) return error.TableGenerationChanged;
     }
     _ = parsed.value.object.orderedRemove("_index_alias_fences");
     return try std.json.Stringify.valueAlloc(a, parsed.value, .{});

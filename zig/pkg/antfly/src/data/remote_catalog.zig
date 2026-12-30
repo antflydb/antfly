@@ -171,7 +171,11 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                         @max(1, remaining_ns / std.time.ns_per_ms),
                     ));
                     attempts += 1;
-                    const read = client.readSystemCatalog(self.base_uris[index], input, attempt_ms, &cancellation) catch |err| {
+                    var sample: antfly.public_api.operation.CatalogTiming = .{};
+                    const profile = if (input == .resolve_many) request.catalog_timing else null;
+                    var accepted = false;
+                    defer if (profile) |result| result.includeAttempt(&sample, accepted);
+                    const read = client.readSystemCatalogObserved(self.base_uris[index], input, attempt_ms, &cancellation, if (profile != null) &sample else null) catch |err| {
                         switch (input.readFailure(err, self.sql_snapshot_floor != 0)) {
                             .snapshot_unavailable => return error.SqlStatementReadUnavailable,
                             .propagate => return err,
@@ -213,6 +217,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                     // A successful body alone cannot qualify the read on QuePaxa.
                     if (self.sql_snapshot_floor != 0 and input.requiresSqlSnapshotCapability() and read.sql_snapshot_version < self.sql_snapshot_floor)
                         return error.SqlStatementReadUnavailable;
+                    accepted = true;
                     self.noteMetadataAuthoritySuccess(index);
                     if (request.sql_scope_supersession_ready) |ready| ready.* = read.sql_scope_supersession_ready;
                     if (request.sql_sequence_decoder_ready) |ready| ready.* = read.sql_sequence_decoder_ready;

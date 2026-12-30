@@ -25,6 +25,10 @@ pub const QueryProfile = struct { name: []const u8, target: []const u8, id: []co
 pub fn executionIndexesAlloc(store: anytype, alloc: std.mem.Allocator, group: u64, name: []const u8, revision: u64, standalone: bool) ![]u8 {
     const bytes = try store.resolverCatalogRead(alloc, group, .{ .table_name = name, .expected_revision = revision, .standalone = standalone });
     defer alloc.free(bytes);
+    return executionIndexesFromPageAlloc(alloc, bytes);
+}
+
+pub fn executionIndexesFromPageAlloc(alloc: std.mem.Allocator, bytes: []const u8) ![]u8 {
     var parsed = try record_reader.parseFromSlice(Page, alloc, bytes, .{});
     defer parsed.deinit();
     return alloc.dupe(u8, parsed.value.executionIndexes());
