@@ -17,7 +17,7 @@
 //! Keep this module free of storage, inference, and control-runtime imports.
 
 // Includes identity and replay journal failures from ordered copy and cleanup.
-// A superseded native snapshot is distinct from an apply error.
+// Preserve superseded native snapshots and fenced primary writes separately.
 pub const abi_version: u32 = 102;
 
 /// Stable semantic identities used for control flow across compiled runtime

@@ -1533,6 +1533,12 @@ test "seed replica policy mismatch survives compiled runtime boundaries" {
 }
 
 test "registered storage-kernel errors are unique and round trip without losing identity" {
+    try std.testing.expectEqual(@as(u32, 102), abi.abi_version);
+    const superseded = failureFromError(error.NativeSnapshotSuperseded, .storage_owner, abi.abi_version, 23);
+    try validateFailureEnvelope(superseded.status, &superseded, abi.abi_version);
+    try std.testing.expectError(error.InvalidBoundaryFailureIdentity, validateFailureEnvelope(superseded.status, &superseded, 101));
+    try std.testing.expectEqual(@as(u32, 1244), @backingInt(superseded.status));
+    try std.testing.expectError(error.NativeSnapshotSuperseded, statusToError(superseded.status));
     const fenced = failureFromError(error.PrimaryFenced, .storage_owner, abi.abi_version, 23);
     try validateFailureEnvelope(fenced.status, &fenced, abi.abi_version);
     try std.testing.expectEqual(@as(u32, 1245), @backingInt(fenced.status));
@@ -1815,7 +1821,6 @@ test "ordered DAG rejections retain distinct identities across the storage owner
 }
 
 test "document job failures retain distinct semantic identities at the compiled boundary" {
-    try std.testing.expectEqual(@as(u32, 101), abi.abi_version);
     try std.testing.expectEqual(@as(u32, 839), @backingInt(statusFromError(error.InvalidDocumentCheckpoint)));
     try std.testing.expectEqual(@as(u32, 840), @backingInt(statusFromError(error.TooManyActiveJobs)));
     try std.testing.expectEqual(@as(u32, 842), @backingInt(statusFromError(error.ReadTransientFailure)));
