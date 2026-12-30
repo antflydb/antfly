@@ -39,7 +39,7 @@ fn pairedProjectionUse(index: usize, entry: []const u8) r.ProgramUse {
 }
 
 pub const regions = r.regions(&.{
-    r.shared(r.nativeFamily("src/graph/templates/cuda_attention_scalar_phases.cuh", "", "attention.scalar_phases", struct {
+    r.shared(r.nativeFamily("../../lib/tile/src/templates/cuda_attention_scalar_phases.cuh", "", "attention.scalar_phases", struct {
         pub const source_0 = @import("antfly_tile").native_attention.CausalWindow.cudaSource() ++ @import("antfly_tile").native_attention.DecodeReplay.cudaSource();
     }), &.{.{ .operation = "attention.window_replay", .source = "../../lib/tile/src/native_attention.zig", .scope = .phase, .precision = "native wrapping U32 bounds and ordered device scalar acquisition", .schedule = "caller-owned guards; scalar and first/last-query tile bounds" }}),
     r.shared(r.metalFamily("training.adamw", metal_phases.adamw), &.{.{ .operation = "training.adamw", .source = "../../lib/tile/src/native_math.zig", .scope = .phase, .precision = "F32 ordered moments and decay", .schedule = "pointwise; preserve aliasing, gradient clear and optional flag" }}),
@@ -51,6 +51,12 @@ pub const regions = r.regions(&.{
     r.shared(r.cudaFamily("attention.relative_helpers", @import("native/attention_programs.zig").cuda_relative), &.{.{ .operation = "projection.ordered_products", .source = "../../lib/tile/src/native_projection.zig", .scope = .phase, .precision = "F32 combined relative products and probability VJP dot", .schedule = "ordered scalar coordinates; forward and backward share the identical score helper" }}),
     r.shared(r.nativeFamily("src/ops/cuda/kernels/relative_attention_tensor_tiles.cuh", "", "attention.relative_online.schedule0", @import("native/attention_programs.zig").cuda_tensor_online), &.{.{ .operation = "attention.online", .source = "../../lib/tile/src/native_attention.zig", .scope = .phase, .precision = "F32 finite-sentinel guards and expf; preserve F16/BF16 publication", .schedule = "native MMA/warp schedule retains maximum, probability reduction and rescale barriers" }}),
     r.shared(r.nativeFamily("src/ops/cuda/kernels/relative_attention_tensor_tiles.cuh", "", "attention.relative_online.schedule1", @import("native/attention_programs.zig").cuda_tensor_online), &.{.{ .operation = "attention.online", .source = "../../lib/tile/src/native_attention.zig", .scope = .phase, .precision = "F32 finite-sentinel guards and expf; preserve F16/BF16 publication", .schedule = "native MMA/warp schedule retains maximum, probability reduction and rescale barriers" }}),
+    r.nativeFamily("src/ops/cuda/kernels/bf16_mirror_epilogues.cuh", "", "normalization.layer_norm_bf16_mirror", struct {
+        pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").bf16_mirror_epilogues.layer_norm_cuda_source, .cuda);
+    }),
+    r.nativeFamily("src/ops/cuda/kernels/bf16_mirror_epilogues.cuh", "", "elementwise.gelu_erf_bf16_mirror", struct {
+        pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").bf16_mirror_epilogues.gelu_cuda_source, .cuda);
+    }),
     r.nativeFamily("src/ops/cuda/kernels/gliner25_attention_fp32.cuh", "", "attention.disentangled_rows_f32", struct {
         pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").disentangled_attention_rows.cuda_source, .cuda);
     }),
@@ -178,15 +184,6 @@ pub const regions = r.regions(&.{
     // The runtime-wired opt-in Q4_0 candidates and the q8_1 row quantizer (formerly in the quant-kernel-codegen dev matmul region).
     r.cudaFamily("quant_cuda.q4_0_q8_1_candidates", struct {
         pub const source_0 = @import("antfly_tile").q4_0_projection_rows.candidate_region;
-    }),
-    // Bodies of the five Q4_0 gated pair q8_1 ABI shells (formerly quant-kernel-codegen "cuda e4b ffn").
-    r.cudaFamily("quant_cuda.gated_pair_q8_1", struct {
-        const gated = @import("antfly_tile").q4_0_gated_pair_q8_1;
-        pub const source_0 = gated.body(.single);
-        pub const source_1 = gated.body(.pair);
-        pub const source_2 = gated.body(.columns_first);
-        pub const source_3 = gated.body(.rows_first);
-        pub const source_4 = gated.body(.packed_weights_first);
     }),
     r.cudaFamily("quant_cuda.tc_hmma", @import("native/cuda_quant_cuda_tc_hmma.zig")),
     r.cudaFamily("quant_cuda.k_quant", @import("native/cuda_quant_cuda_k_quant.zig")),

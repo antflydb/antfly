@@ -501,7 +501,7 @@ pub const MetalJitRouteScope = struct {
                 (self.quant_format_mask & bit) != 0 and self.observedShapes(op.format).len != 0
             else
                 false,
-            .microkernel, .attention => false,
+            .attention => false,
         };
     }
 
@@ -572,7 +572,6 @@ fn metalJitRuntimeIdentity(
                 artifact.runtime_shape.min_in_dim,
             },
         ),
-        .microkernel => |op| std.fmt.bufPrint(buffer, "op=microkernel,kind={s}", .{@tagName(op.kind)}),
         .attention => |op| std.fmt.bufPrint(
             buffer,
             "op=attention,kind={s},head_dim={d}",
@@ -594,7 +593,6 @@ fn metalJitScheduleIdentity(
                 quant_kernel_compiler.metalGeneratedColsPerThreadgroup(op.format, op.row_bucket, op.epilogue),
             },
         ),
-        .microkernel => |op| op.schedule,
         .attention => |op| op.schedule,
     };
     return std.fmt.bufPrint(
@@ -621,7 +619,6 @@ fn metalJitScheduleIdentity(
 fn metalJitRequiredThreads(artifact: quant_kernel_compiler.GeneratedArtifact) usize {
     return switch (artifact.op) {
         .small_batch_matmul => |op| quant_kernel_compiler.metalGeneratedThreadsPerThreadgroup(op.format, op.row_bucket, op.epilogue),
-        .microkernel => |op| op.schedule.threads_per_threadgroup,
         .attention => |op| op.schedule.threads_per_threadgroup,
     };
 }
@@ -14253,7 +14250,6 @@ pub const RawRuntimeMemoryStats = extern struct {
     generated_attention_flash_prefill_hd512_calls: u64 = 0,
     attention_prefill_direct_kv_calls: u64 = 0,
     attention_prefill_paged_kv_calls: u64 = 0,
-    generated_rms_norm_calls: u64 = 0,
     prepared_frame_fast_path_calls: u64 = 0,
     prepared_frame_fallback_calls: u64 = 0,
     frame_begin_count: u64 = 0,
@@ -14427,9 +14423,6 @@ test "metal generated attention and RMS opt-ins are fail-closed and execution-co
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "runtime->generated_attention_flash_prefill_calls += 1"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "runtime->generated_attention_flash_prefill_hd512_calls += 1"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime->attention_flash_hd512_generated_pipeline = antfly_metal_make_pipeline"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_PREFILL_FLASH_HD512"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime->generated_rms_norm_calls += 1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "return antfly_metal_encode_rms_norm_generated("));
 }
 
 test "metal Q6_K high-row matrix route is shape-gated, rollback-gated, and counted" {
@@ -14584,10 +14577,10 @@ test "resident sampling seed sequence is race-free" {
 test "metal prefill direct KV is selected-only, bounded, rollback-safe, and counted" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
-    const generated = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/ops/metal/generated/attention_prefill_flash.metal", std.testing.allocator, .limited(1024 * 1024));
+    const generated = try quant_kernel_compiler.renderArtifactSourceAt(std.testing.allocator, quant_kernel_compiler.first_prefill_flash_metal_source_path);
     defer std.testing.allocator.free(generated);
 
-    // The checked-in renderer output and embedded hd256 source both start at
+    // The rendered artifact and embedded hd256 source both start at
     // the first 32-token tile that can intersect the live sliding window.
     const hd256_start = std.mem.indexOf(u8, source, "kernel void antfly_paged_attention_prefill_flash_generated_msl_v1(") orelse return error.TestUnexpectedResult;
     const hd256_end = std.mem.indexOf(u8, source[hd256_start..], "kernel void antfly_paged_attention_prefill_flash_hd512_generated_msl_v1(") orelse return error.TestUnexpectedResult;
@@ -18692,7 +18685,6 @@ test "metal runtime JIT route scope is model and operation specific" {
                 try std.testing.expectEqual(expected, included);
                 if (included and artifact.production_enabled) included_production += 1;
             },
-            .microkernel => try std.testing.expect(!included),
             .attention => try std.testing.expect(!included),
         }
     }
@@ -19357,13 +19349,6 @@ test "metal runtime JIT schedule validation enforces reflected device limits" {
         }
         @compileError("missing production Metal artifact");
     };
-    const decode = comptime blk: {
-        for (quant_kernel_compiler.first_generated_artifacts) |artifact| {
-            if (artifact.backend == .metal and artifact.opKind() == .attention and
-                artifact.attentionOp().?.kind == .decode_1x) break :blk artifact;
-        }
-        @compileError("missing generated Metal decode attention artifact");
-    };
     const flash_hd512 = comptime blk: {
         for (quant_kernel_compiler.first_generated_artifacts) |artifact| {
             if (artifact.backend == .metal and artifact.opKind() == .attention and
@@ -19386,8 +19371,8 @@ test "metal runtime JIT schedule validation enforces reflected device limits" {
     pipeline.max_total_threads_per_threadgroup = 1;
     try std.testing.expectError(error.MetalJitThreadgroupLimitExceeded, validateMetalJitSchedule(matmul, device, pipeline));
     pipeline.max_total_threads_per_threadgroup = 1024;
-    device.max_threadgroup_memory_length = 32 * 1024;
-    try std.testing.expectError(error.MetalJitThreadgroupMemoryLimitExceeded, validateMetalJitSchedule(decode, device, pipeline));
+    device.max_threadgroup_memory_length = 13_887;
+    try std.testing.expectError(error.MetalJitThreadgroupMemoryLimitExceeded, validateMetalJitSchedule(flash_hd512, device, pipeline));
     device.max_threadgroup_memory_length = 13_888;
     try validateMetalJitSchedule(flash_hd512, device, pipeline);
 
@@ -45099,7 +45084,6 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
     const enable_env = "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD";
     const disable_env = "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD";
     const generated_enable_env = "ANTFLY_METAL_ENABLE_FLASH_PREFILL_GENERATED";
-    const generated_disable_env = "ANTFLY_METAL_DISABLE_FLASH_PREFILL_GENERATED";
     const original_enable = if (std.c.getenv(enable_env)) |value|
         try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
     else
@@ -45109,10 +45093,6 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
     else
         null;
     const original_generated_enable = if (std.c.getenv(generated_enable_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    const original_generated_disable = if (std.c.getenv(generated_disable_env)) |value|
         try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
     else
         null;
@@ -45135,17 +45115,10 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
         } else {
             _ = unsetenv(generated_enable_env);
         }
-        if (original_generated_disable) |value| {
-            _ = setenv(generated_disable_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(generated_disable_env);
-        }
     }
     try std.testing.expectEqual(@as(c_int, 0), setenv(enable_env, "1", 1));
     try std.testing.expectEqual(@as(c_int, 0), unsetenv(disable_env));
     try std.testing.expectEqual(@as(c_int, 0), setenv(generated_enable_env, "1", 1));
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv(generated_disable_env));
 
     const Exercise = struct {
         fn run(expect_direct: bool, output: []f32) !void {

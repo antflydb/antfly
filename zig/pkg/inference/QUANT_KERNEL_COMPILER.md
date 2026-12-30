@@ -1,5 +1,15 @@
 # Quant Kernel Compiler
 
+> Status (2026-12-29): quant-kernel-codegen is retired. tile-kernel-codegen is
+> the one kernel generator and owns every native region; generated artifacts
+> have no checked-in `.cu`/`.metal` copies or `quant_kernel_*.json` manifests.
+> Tests, tools and the runtime JIT render each artifact in memory
+> (`quant_kernel_compiler.renderArtifactSource`). The microkernel op kind and
+> its RMSNorm renderer are deleted (no artifact used them); `OpKind` is
+> `small_batch_matmul` or `attention`. Older sections below that mention
+> checked-in copies, manifests, microkernels or `quant-kernel-codegen` describe
+> that history.
+
 ## Scope
 
 The quant kernel compiler is a build-time Antfly inference tool for GGUF quant
@@ -34,66 +44,37 @@ The dispatch-facing API is still the existing graph planning contract:
   artifacts, route registry, benchmark manifests, promotion evidence policy, and
   the `metal_production_schedules` table (the single source for each generated
   Metal route's dispatch schedule: threads/cols/reduction).
-- `src/graph/quant_kernel_metal_renderer.zig`: the descriptor-driven Metal
+- `zig/lib/tile/src/quant_metal_renderer.zig`: the descriptor-driven Metal
   renderer. `renderKernel(kernel_id, decoder, schedule, epilogue)` builds a full
   standalone MSL kernel from one canonical small-batch skeleton parametrized by
   the schedule, with per-format dequant math supplied as `FormatDecoder` leaf
   fragments over a shared `antfly_qk_*` vocabulary. This is what makes a route's
   body a function of its schedule rather than frozen text.
-- `src/graph/quant_kernel_cuda_renderer.zig`: the typed CUDA renderer. Each
+- `zig/lib/tile/src/quant_cuda_renderer.zig`: the typed CUDA renderer. Each
   artifact selects a validated `KernelLowering` and exact launch contract (grid
   mapping, output tile, threads, static/dynamic shared memory, and dimension
-  constraints). The Q4_0 MMV/MM/pair family shares one parameterized projection
-  skeleton; fixed fused-FFN bodies remain explicit specializations behind exact
-  640-thread/256-thread and model-dimension contracts.
+  constraints). The Q4_K small-batch and projection artifacts share one
+  parameterized lowering; the Q4_0 Q8_1 gated-down and LM-head argmax bodies
+  remain explicit specializations behind exact launch contracts.
 - `src/backends/metal_kernels.m`: native Metal runtime and provider lowering.
 
 Production Metal compiles the inline kernel copies embedded in
-`metal_kernels.m`. Those copies are **single-sourced from the renderer**: there
-are no hand-pasted body constants. `renderMetalRuntimeQuantRegion` builds the
-region by rendering each route from `metal_production_schedules` (schedule +
-`FormatDecoder` + epilogue) via `renderRuntimeRegion`, and the checked-in
-`.metal` files render from the *same* renderer at comptime
-(`renderMetalSmallBatchSource`, and `renderMetalMicrokernelSource` for
-microkernels). `zig build quant-kernel-codegen -- --write` writes both the
-`.metal` files and the marker-delimited region of `metal_kernels.m`
-(`// quant-kernel-codegen:begin/end generated quant kernels`); `--check` verifies
-both byte-for-byte. So a schedule edit fully regenerates the kernel text and the
-runtime copy, the checked-in sources, and the source fingerprints cannot drift by
-construction — re-tuning a route is a table edit + `--write`, never a hand-paste.
-(The former frozen `metal_rt_body_*`/`metal_rt_helper_*` constants,
-`metal_runtime_quant_sections` table, and `metal_runtime_body_pins` hash table are
-all gone.) The runtime-validated tuned text is the canonical text: runtime-route
-correctness and promotion timing evidence are measured against the same bytes that
-`xcrun` source checks compile. One shared helper (`antfly_q8_0_block_scale`) is
-owned by the handwritten termite kernels outside the region; the codegen check
-verifies the compiler's duplicated copy still matches it.
+`metal_kernels.m`. Those copies are single-sourced from the renderer:
+`quant_metal_renderer` renders each route from `metal_production_schedules`
+(schedule + `FormatDecoder` + epilogue) into the tile region
+`quant_metal.runtime_region`, which `zig build tile-kernel-codegen -- --write`
+writes and `--check` verifies byte for byte. A schedule edit is a table edit
+plus `--write`, never a hand-paste. CUDA renders matmul, attention, flash
+prefill and split-K decode kernels through `quant_cuda_renderer` for NVRTC
+(`emitRuntimeArtifactSource`).
 
-Generated artifacts are checked in:
-
-- `src/ops/metal/generated/*.metal`: generated Metal candidates (promoted
-  kernels included; promotion is recorded in the manifest, not by a separate
-  file copy).
-- `src/ops/cuda/generated/quant_kernel_*.cu`: generated CUDA candidates.
-  These files are rendered from typed plans rather than stored source templates.
-  Benchmark-qualified CUDA kernels and explicitly runtime-wired dev candidates
-  are also embedded in the
-  `src/ops/cuda/artifacts/inference_cuda_kernels.{cu,ptx,fatbin,_sm89.cubin}`
-  bundle. The dev candidates remain default-off and keep
-  `production_enabled: false`; standalone generated files are never direct
-  artifact inputs. Compiler tests validate every renderer-owned helper fragment
-  and complete kernel body against the canonical bundle source.
-- `src/ops/cuda/generated/evidence/*.json`: checked-in CUDA promotion
-  benchmark evidence.
-- `src/ops/cuda/generated/quant_kernel_*.json`: spec, artifact, benchmark, and
-  conformance manifests. The path is historical; the manifests cover both CUDA
-  and Metal.
-
-`zig build quant-kernel-codegen -- --check` verifies the single generated
-source path for every manifested artifact plus the marker-delimited runtime
-region of `metal_kernels.m`. Stale or missing generated files or a drifted
-runtime region fail the codegen check instead of becoming a packaging surprise
-during review.
+Generated artifacts are not checked in. `renderArtifactSource` renders any
+registered artifact in memory; `zig build quant-kernel-metal-check` compiles
+every Metal artifact offline with `xcrun metal`, and
+`tile-kernel-codegen --emit-cuda-attention <kind> <path>` writes one CUDA
+attention artifact for candidate cubin builds. `source_path` stays as the
+artifact's name in route metadata and evidence. Checked-in CUDA promotion
+evidence remains under `src/ops/cuda/generated/evidence/`.
 
 ## Op-Kind Framework
 
@@ -109,9 +90,9 @@ Key design rule: **keep the matmul path byte-identical.** Non-matmul routes live
 in the authoritative `first_generated_artifacts` registry as a tagged
 `GeneratedOp`. Matmul promotion and benchmark code consumes the derived
 `first_generated_matmul_artifacts` compatibility view; attention and microkernel
-views are derived from the same registry. The codegen routing seam is
-`compiledSourceForArtifact` (`native_quant_kernel_codegen.zig`), which switches
-on `artifact.opKind()`.
+views are derived from the same registry. The render seam is
+`renderArtifactSource` (`quant_kernel_compiler.zig`), which switches on
+`artifact.opKind()`.
 
 Rendering: `RegionKernel` is op-kind-aware (defaulted fields keep matmul
 construction byte-identical); `renderRuntimeRegion` dispatches body rendering per
@@ -121,20 +102,15 @@ op-kinds. `renderMicrokernel` / `renderRmsNormKernel` are self-contained (no
 sourced the same way as matmul, via a comptime `renderMetalMicrokernelSource`
 constant.
 
-**First non-matmul route (landed): RMSNorm** (`op_kind = .microkernel`, kernel
-`antfly_rms_norm_generated_msl_v1`, `src/ops/metal/generated/microkernel_rms_norm.metal`).
-Pure f32, one threadgroup per row, threadgroup-tree reduction. It is opt-in
-(`ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED`); when requested, the regular rows
-encoder routes through the generated kernel and records `generated_rms_norm`.
-Pipeline creation fails closed if the requested function cannot be built. The
-hand-written `antfly_apply_rms_norm_rows` stays the default production
-baseline. Conformance runs on
-device via a sister FFI (`antfly_metal_run_generated_microkernel_check`) against
-a self-contained CPU reference (validated bit-identical vs the hand-written kernel,
-`max_abs_error ≤ ~3e-6` across `n∈{1,2,3,4} × d∈{64,128,512,2048,4096}`).
+**RMSNorm microkernel (removed).** The generated Metal RMSNorm
+(`antfly_rms_norm_generated_msl_v1`, opt-in `ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED`)
+was deleted on 2026-12-29: on an M4 Max it was no faster than the hand-written
+rows path at any Gemma 4 E2B/E4B depth and changed E4B greedy token ids.
 
-**Attention (landed as dev-only candidates).** The compiler owns generated
-decode-1x paged-attention and flash-prefill routes under `op_kind = .attention`,
+**Attention (landed as dev-only candidates).** The compiler owns the generated
+Metal flash-prefill routes under `op_kind = .attention` (the generated Metal
+decode-1x candidate `antfly_paged_attention_1x_generated_msl_v1` was deleted on
+2026-12-29: 134 against 157-160 tok/s on Gemma 4 E2B short decode, M4 Max),
 with `AttentionSchedule` and the shared Metal attention renderer providing the
 lowering. CUDA also has a typed `AttentionRenderPlan` for dense GQA decode,
 specialized to `q_seq_len=1`, `head_dim=256`, and the nullable device-scalar ABI.
@@ -221,7 +197,7 @@ metadata, every helper fragment, and every complete promoted body.
 4. From `zig/pkg/inference`, run:
 
    ```sh
-   zig build quant-kernel-codegen -- --write
+   zig build tile-kernel-codegen -- --write
    ```
 
 5. Review the generated Metal/CUDA manifest diffs.
@@ -281,7 +257,7 @@ zig build quant-kernel-metal-runtime-check -Dmetal=true -Dcuda=false -- \
 **Re-tuning an already-promoted route** (change its schedule, keep it promoted):
 edit its `metal_production_schedules` entry, update the schedule-marker guardrail
 tests (e.g. the hybrid reduction's `lane_id >= {N}u` where `N = threads/32`), then
-`quant-kernel-codegen -- --write` — the renderer regenerates the body, the
+`tile-kernel-codegen -- --write` — the renderer regenerates the body, the
 `.metal` file, and the runtime region from the new schedule (no hand-paste of a
 body constant), and run the production-regression gate. The gate's decode-runtime
 timing is the real arbiter — verify a genuine improvement via a before/after A/B
@@ -344,91 +320,31 @@ the manifest preserves that distinction. Runtime dispatch stays driver-only
 
 ## Current CUDA State
 
-The current checked-in state has 5 promotion-evidenced generated CUDA
-artifacts, all Q4_0, measured on an NVIDIA L4 (driver 580.159.03, CUDA 13.2
-nvcc; evidence JSONs under `src/ops/cuda/generated/evidence/`). Their runtime
-routes remain explicit opt-ins pending model-level release evidence:
+The current checked-in state has one promotion-evidenced generated CUDA
+artifact, measured on an NVIDIA L4 (driver 580.159.03, CUDA 13.2 nvcc;
+evidence JSON under `src/ops/cuda/generated/evidence/`):
 
 | kernel | plan | handwritten baseline | measured speedup (geomean) |
 |---|---|---|---|
-| `antfly_q4_0_mmv_f32_v1` | `cuda/q4_0/rows_1/none/mmv` | `antfly_linear_q4_0_f32_tile4` | 1.18 (worst shape 1.02, LM head 1.30) |
-| `antfly_q4_0_mm_f32_v1` | `cuda/q4_0/rows_9_64/none/mm` | `antfly_linear_q4_0_f32` | 5.91 eligible-shape geomean (worst 2.62; 0.75 at in_dim=256 is excluded) |
-| `antfly_q4_0_pair_mmv_f32_v1` | `cuda/q4_0/rows_1/pair/mmv` | `antfly_linear_q4_0_pair_nobias_f32_tile4_w4` | 1.29 |
-| `antfly_q4_0_pair_activation_q8_1_mmv_v1` | `cuda/q4_0/rows_1/pair_activation/mmv` | `antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn` | 1.28 |
-| `antfly_q4_0_down_q8_1_mmv_v1` | `cuda/q4_0/rows_1/gated_down/mmv` | `antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down` | 1.31 |
+| `antfly_q4_0_down_q8_1_mmv_v1` | `cuda/q4_0/rows_1/gated_down/mmv` | `antfly_linear_q4_0_q8_1_f32_row_w8` | pending remeasurement |
 
-The `pair_activation` and `gated_down` epilogues describe the tuned Gemma4
-E4B decode FFN contract (q8_1-quantized activations via DP4A; `pair_activation`
-also fuses the activation multiply and q8_1 output requantization; both are
-hardcoded to the 2560/10240 E4B dims and CUDA-only). Their win over the tuned
-handwritten kernels comes from fetching q4_0 weight words as aligned u16 pairs
-instead of four single-byte loads. They dispatch inside the existing opt-in
-`ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE` path and also
-require their own `ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR_Q8=1` or
-`..._DOWN_Q8=1` opt-in.
-Measured e2e on the tuned E4B QAT llama.cpp pair harness: about -2.1% Antfly
-E2E median and +3% decode from the pair kernel (the down kernel's increment is
-below the harness noise floor); the paired margin vs llama.cpp roughly halved.
-The `pair_activation` output comparison is quantization-aware: the harness
-bounds the dequantized output diff by the global amax quantization step, which
-is looser than the manifest's `correctness_tolerance_abs` field (that field
-applies to the f32-output targets).
+The checked-in evidence was measured against the removed
+`antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down` leaf. The catalog baseline is
+now the production rows=1 Q4_0 x Q8_1 leaf, and
+`bench-cuda --quant-compiler-q4-0-down-q8-ptx` compares against it and reports
+`bit_identical`. The kernel has no dispatch caller: its only caller was the
+removed Q8_1 gate-up precompute FFN. It stays in the catalog, `bench-cuda` and
+the CUDA kernel JIT (its only route kind) until that measurement decides
+whether it is promoted or deleted. The `gated_down` epilogue consumes a
+q8_1-quantized activation via DP4A and fetches q4_0 weight words as aligned u16
+pairs instead of four single-byte loads.
 
-Speedups are geomeans across the Gemma4 E2B QAT dispatch shapes recorded in the
-bench targets (`bench-cuda --quant-compiler-q4-0-{mmv,mm,pair}-ptx`), with
-CPU-reference and baseline-output max-abs-diff at or below 3e-6. The mm
-evidence also records a losing shape: `in_dim=256` (E2B PLE projection) runs at
-about 0.75x the handwritten baseline, so the runtime route only claims rows
-9..64 shapes with `in_dim >= 512` (`cuda_q4_0_generated_mm_min_in_dim` in
-`cuda_compute.zig`); narrower shapes stay on the handwritten kernel. The mmv
-bench additionally cross-checks the Gemma4 LM-head shape (`1536 -> 262144`)
-generated-vs-baseline on device (the CPU reference is skipped above
-`quant_compiler_q4_0_max_reference_out_dim` because it dequantizes the full
-weight tensor to dense f32).
+The generated Q4_0 mmv, mm, pair and pair-activation programs and the E2B FFN
+candidates were removed because they were never default routes.
 
-End-to-end impact, Gemma4 E2B QAT (`--backend cuda`, 128 tokens, generated
-kernels explicitly enabled vs disabled, interleaved runs, bit-identical output):
-
-- prefill: 146-151 ms vs 200-201 ms (about -25%).
-- decode: 61.1/60.8 tok/s vs 59.6/59.5 tok/s (about +2.4%).
-- end-to-end total: 2241/2257 ms vs 2349/2353 ms (about -4.5%).
-- per-run generated launches: 16256 mmv + 92 mm + 4445 pair, zero fallbacks.
-
-Q4_K-only models are unaffected by construction (the promoted routes are keyed
-to Q4_0): clipclap embeddings are bit-identical with the kernels on/off (all
-quant matmuls ride the q4_k tensor-core route), and gliner2 passes the
-`scripts/gliner2/verify_gliner2_cuda.sh` native/CUDA parity gate with identical entity
-counts and warm extraction timing unchanged (12.0 vs 12.1 ms).
-
-Runtime dispatch for the five promoted CUDA routes is default-off. Their
-manifest records keep `production_enabled: true` for benchmark qualification,
-set `runtime_default_enabled: false`, and report the positive opt-in variable
-as `runtime_gate_env`. Enable only
-the route under evaluation with `ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MMV=1`,
-`..._MM=1`, `..._PAIR=1`, `..._PAIR_Q8=1`, or `..._DOWN_Q8=1`; target
-restrictions still apply. The corresponding per-kernel `DISABLE_` variables
-override those opt-ins. `ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0=1` is the master
-rollback and disables every generated Q4_0 route, including FFN candidates.
-The two `_Q8` kernels additionally require the opt-in
-`ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE` tuned path.
-Actual launch counts are reported by `generate --print-timing` as
-`cuda_q4_0_generated_counts:` with per-kernel hit/fallback counters (also in
-`--json-timing`); a fallback dispatches the handwritten baseline for that
-call.
-
-The Q4_0 `pair` epilogue (two no-bias projections sharing one input) is
-CUDA-only; Metal is carved out in `supportsEpilogueForBackend` and keeps its
-own Q4_0 small-batch route unchanged.
-
-Dispatch precedence note: when explicitly enabled, the rows==1 Q4_0 pair
-generated kernel runs ahead of the default-on handwritten
-`ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_TILE4_W4` path (that env defaults to true, so
-it is the production default rather than an opt-in experiment). To select the
-handwritten pair kernel during an opt-in A/B, set
-`ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_PAIR=1`. The plain
-`linearNoBias` route keeps the opposite order: the genuinely opt-in tile8 and
-tile4_w4 experiment envs (default off) still take precedence over the
-generated mmv kernel when explicitly enabled.
+The Q4_0 `pair` epilogue (two no-bias projections sharing one input) is carved
+out for Metal in `supportsEpilogueForBackend`; Metal keeps its own Q4_0
+small-batch route.
 
 Local reproduction note: the manifest-pinned commands build benchmark modules
 as fatbins containing `sm_75`, `sm_80`, `sm_89`, and `sm_90` cubins plus a
@@ -519,7 +435,7 @@ Current local validation snapshot:
 - `zig build test -Dmetal=true -Dcuda=false -- --test-filter "quant kernel compiler"`
   covers descriptor determinism, IR generation, route summaries, manifests,
   generated source freshness, doc guardrails, and CPU/reference checks.
-- `zig build quant-kernel-codegen -- --check-metal` compiles the generated and
+- `zig build quant-kernel-metal-check` compiles the generated and
   promoted Metal sources through `xcrun`.
 - `zig build quant-kernel-metal-production-regression-check -Dmetal=true -Dcuda=false`
   runs the 7 promoted kernels across 14 generated-vs-handwritten cases.
@@ -663,7 +579,7 @@ The minimal path for a matmul format/epilogue is:
    the kernel from the schedule + decoder + epilogue.**
 3. Add generated source/artifact metadata for the route.
 4. Add route/conformance expectations.
-5. `zig build quant-kernel-codegen -- --write` to regenerate the `.metal` file,
+5. `zig build tile-kernel-codegen -- --write` to regenerate the `.metal` file,
    the `metal_kernels.m` region, and the manifests; `--check` to byte-verify.
 6. Prove CPU/reference correctness and route coverage.
 7. Leave the route opt-in until promotion evidence and production regression
@@ -682,7 +598,7 @@ implementation):
 3. Wire its standalone source renderer. The codegen tool and Metal runtime
    region both iterate the unified registry, while operation-specific harness
    views are derived at comptime.
-4. Run `zig build quant-kernel-codegen -- --write`, then `--check`. Registry
+4. Run `zig build tile-kernel-codegen -- --write`, then `--check`. Registry
    validation rejects missing sources, empty identities, and duplicate global
    kernel IDs or source paths in normal codegen builds.
 5. Add a conformance case: a CPU reference and (if the buffer layout differs from
@@ -716,10 +632,10 @@ sweep → conformance → decode-runtime-gate → promote loop (with the existin
 machine-load-aware timing discipline) would make exploiting the new op-kinds
 cheap.
 
-**CUDA renderer (FIRST FAMILIES DONE).** The first six quant CUDA artifacts render
-from typed backend plans. Q4_0 MMV, 8-row MM, and paired MMV share one projection
-lowering; Q4_K small batch and the two fixed q8_1 FFN routes are tagged families
-with validated launch contracts. A seventh, operation-typed CUDA artifact covers
+**CUDA renderer (FIRST FAMILIES DONE).** The quant CUDA artifacts render from
+typed backend plans. Q4_K small batch and projection share one lowering; the
+Q4_0 Q8_1 gated-down route and the Q4_0/Q6_K Q8_1 LM-head argmax stage-1 kernels
+are tagged families with validated launch contracts. An operation-typed CUDA artifact covers
 the first GQA decode-attention specialization without placeholder quant route
 fields. Artifact manifest v4 serializes exact CUDA launch metadata, and checked-in
 `.cu` files are full-byte goldens. Remaining work is broader quant and attention
@@ -727,11 +643,9 @@ coverage, schedule variants/autotuning, and making the marker-delimited
 production CUDA region codegen-owned rather than separately deployed with strict
 fragment drift validation.
 
-The Q4_0 Q8_1 pair-activation and gated-down CUDA families now use runtime
-`rows`, `in_dim`, and `out_dim` launch parameters instead of Gemma E4B constants.
-They are therefore valid candidates for E2B and future compatible shapes, but
-shape generality is not promotion evidence: the E2B long-decode comparison
-currently keeps Q8_1 FFN precompute default-off. The generated online-softmax
+The Q4_0 Q8_1 gated-down CUDA family uses runtime `rows`, `in_dim`, and
+`out_dim` launch parameters instead of Gemma E4B constants. Shape generality is
+not promotion evidence. The generated online-softmax
 GQA decode route is independently gated and remains covered by exact-token and
 paired llama.cpp benchmarks. Continuous batching uses the same rule: all
 multi-row CUDA execution remains experimental until the long-run KV

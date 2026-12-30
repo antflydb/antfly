@@ -67,8 +67,8 @@ STRICT_RUNTIME_ENVIRONMENT_SCHEMA = "antfly.cuda_candidate.runtime_environment.v
 ARTIFACT_FRESHNESS_SCHEMA = "antfly.gemma4_cuda_candidate.artifact_freshness.v1"
 RUNTIME_GUARD_SCHEMA = "antfly.gemma4_cuda_candidate.runtime_guard.v1"
 REQUIRED_CUDA_ARTIFACTS = (
-    "generated_manifest",
     "renderer_source",
+    "renderer_templates",
     "compiler_source",
     "runtime_bundle_source",
     "runtime_ptx",
@@ -93,10 +93,6 @@ STRICT_ZIG_GLOBAL_CACHE_DIR = pathlib.Path("/tmp/antfly-releasefast-global-cache
 class CandidateKind(enum.Enum):
     GENERATED_ATTENTION = "generated-attention"
     Q4_0_Q8_1_LM_HEAD_ARGMAX = "q4-0-q8-1-lm-head-argmax"
-    Q6_K_Q8_1_LM_HEAD_ARGMAX = "q6-k-q8-1-lm-head-argmax"
-    Q4_0_Q8_1_E2B_FFN = "q4-0-q8-1-e2b-ffn"
-    Q4_0_Q8_1_E2B_FFN_PAIR_ONLY = "q4-0-q8-1-e2b-ffn-pair-only"
-    Q4_0_E2B_FFN_EXACT = "q4-0-e2b-ffn-exact"
 
     def __str__(self) -> str:
         return self.value
@@ -322,11 +318,6 @@ GQA_PREFILL_TILED_F16_WARP_KERNEL_ID = "cuda.attention.gqa.prefill.tiled_f16_war
 GQA_PREFILL_FLASH_F16_SM89_KERNEL_ID = "cuda.attention.gqa.prefill.flash_f16_sm89"
 GQA_DECODE_SPLITK_ONLINE_SM89_KERNEL_ID = "cuda.attention.gqa.decode.splitk_online_sm89"
 Q4_0_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID = "cuda.quant.q4_0-q8_1.lm_head.argmax"
-Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID = "cuda.quant.q6_k-q8_1.lm_head.argmax"
-Q4_0_Q8_1_FFN_KERNEL_ID = "cuda.quant.q4_0-q8_1.ffn.generated"
-Q4_0_Q8_1_E2B_FFN_PAIR_ONLY_KERNEL_ID = "cuda.quant.q4_0-q8_1.ffn.e2b.pair_only"
-Q4_0_E2B_FFN_EXACT_KERNEL_ID = "cuda.quant.q4_0.ffn.e2b.f32_exact"
-Q4_0_GGML_Q8_1_E2B_FFN_KERNEL_ID = "cuda.decode.q4_0.ggml_q8_1_e2b_ffn"
 CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID = "cuda.cublaslt.bf16.prefill.sm89"
 PLE_GATE_BF16_MIRROR_FIRST_SM89_E2B_KERNEL_ID = (
     "cuda.ple.gate.prefill.bf16_mirror_first.sm89_e2b"
@@ -439,41 +430,6 @@ QUALIFICATION_PROFILES = {
     },
 }
 
-# The normal Gemma QAT tuning profile enables Q8_1 pair/down paths. This
-# candidate instead mirrors the raw-Q4_0 F32 pair-activation and tile4 down
-# kernels, so both validator arms must use that same F32 route.
-EXACT_E2B_FFN_F32_COMPARISON_ENVIRONMENT = (
-    ("ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_CATALOG_FFN_CANDIDATES", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY", "0"),
-    ("ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_ACTIVATION_Q8_1_DP4A", "0"),
-    ("ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_DP4A", "0"),
-    ("ANTFLY_INFERENCE_CUDA_Q4_0_GATED_DOWN_Q8_1_DP4A", "0"),
-    ("ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_TILE8", "0"),
-    ("ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_TILE4_W4", "0"),
-    ("ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_MMV", "1"),
-    ("ANTFLY_INFERENCE_CUDA_DEQUANTIZE_Q4_0_MATRIX_WEIGHTS_BF16", "0"),
-    ("ANTFLY_CUDA_DEQUANTIZE_QUANT_WEIGHTS", "0"),
-)
-
-E2B_FFN_COUPLED_COMPARISON_ENVIRONMENT = (
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY", "0"),
-)
-
-# The pair-only candidate changes exactly one boundary: generated gate/up
-# activation writes the same Q8_1 bytes as the staged F32 pair + quantize path,
-# while the existing handwritten Q8_1 down projection remains fixed in both
-# arms. Lock competing E2B candidate routes out of the comparison.
-E2B_FFN_PAIR_ONLY_COMPARISON_ENVIRONMENT = (
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_CATALOG_FFN_CANDIDATES", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR_Q8", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_DOWN_Q8", "0"),
-)
-
 SCORE_PREWORK_ATTENTION_COMPARISON_ENVIRONMENT = (
     ("ANTFLY_CUDA_DISABLE_TURBOQUANT_COMPRESSED_V", "1"),
     ("ANTFLY_INFERENCE_CUDA_TURBOQUANT_MIN_TOKENS", "0"),
@@ -490,15 +446,6 @@ SCORE_PREWORK_TILED64_ATTENTION_COMPARISON_ENVIRONMENT = (
 # value is the typed split-K decode gate owned by CandidateSpec.
 SPLITK_ONLINE_SM89_COMPARISON_ENVIRONMENT = tuple(
     warm_server_provenance.GEMMA4_E2B_SM89_FLASH_COMMON_ENV.items()
-)
-
-GGML_Q8_1_E2B_FFN_COMPARISON_ENVIRONMENT = (
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_CATALOG_FFN_CANDIDATES", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT", "0"),
-    ("ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY", "0"),
-    ("ANTFLY_INFERENCE_CUDA_DEQUANTIZE_Q4_0_MATRIX_WEIGHTS_BF16", "0"),
-    ("ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL", "0"),
 )
 
 CUBLASLT_BF16_PREFILL_COMPARISON_ENVIRONMENT = (
@@ -807,124 +754,6 @@ CANDIDATE_CATALOG = {
         ),
         legacy_kind=CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX,
     ),
-    Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID: CandidateSpec(
-        kernel_id=Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID,
-        environment_variable="ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX",
-        required_route_counters=(
-            RouteCounter(
-                "lm_head_argmax_generated_q6_k_q8_1_hits",
-                "generated Q6_K x Q8_1 LM-head argmax",
-            ),
-        ),
-        forbidden_route_counters=(
-            RouteCounter(
-                "lm_head_argmax_generated_q6_k_q8_1_fallbacks",
-                "generated Q6_K x Q8_1 LM-head argmax fallbacks",
-            ),
-        ),
-        legacy_kind=CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX,
-        requires_explicit_model=True,
-    ),
-    Q4_0_Q8_1_FFN_KERNEL_ID: CandidateSpec(
-        kernel_id=Q4_0_Q8_1_FFN_KERNEL_ID,
-        environment_variable="ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN",
-        required_route_counters=(
-            RouteCounter(
-                "q4_0_generated_e2b_pair_q8_hits",
-                "Q4_0 x Q8_1 generated E2B FFN pair route",
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_down_q8_hits",
-                "Q4_0 x Q8_1 generated E2B FFN down route",
-            ),
-        ),
-        forbidden_route_counters=(
-            RouteCounter(
-                "q4_0_generated_e2b_pair_q8_fallbacks",
-                "Q4_0 x Q8_1 generated E2B FFN pair fallbacks",
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_down_q8_fallbacks",
-                "Q4_0 x Q8_1 generated E2B FFN down fallbacks",
-            ),
-        ),
-        legacy_kind=CandidateKind.Q4_0_Q8_1_E2B_FFN,
-        fixed_comparison_environment=E2B_FFN_COUPLED_COMPARISON_ENVIRONMENT,
-    ),
-    Q4_0_Q8_1_E2B_FFN_PAIR_ONLY_KERNEL_ID: CandidateSpec(
-        kernel_id=Q4_0_Q8_1_E2B_FFN_PAIR_ONLY_KERNEL_ID,
-        environment_variable="ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY",
-        required_route_counters=(
-            RouteCounter(
-                "q4_0_generated_e2b_pair_only_hits", "generated E2B FFN pair-only route"
-            ),
-        ),
-        forbidden_route_counters=(
-            RouteCounter(
-                "q4_0_generated_e2b_pair_only_fallbacks",
-                "generated E2B FFN pair-only fallbacks",
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_pair_q8_hits",
-                "coupled generated E2B FFN pair route",
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_down_q8_hits", "generated E2B FFN down route"
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_exact_pair_f32_hits",
-                "exact F32 generated E2B FFN pair route",
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_exact_down_f32_hits",
-                "exact F32 generated E2B FFN down route",
-            ),
-        ),
-        legacy_kind=CandidateKind.Q4_0_Q8_1_E2B_FFN_PAIR_ONLY,
-        fixed_comparison_environment=E2B_FFN_PAIR_ONLY_COMPARISON_ENVIRONMENT,
-    ),
-    Q4_0_E2B_FFN_EXACT_KERNEL_ID: CandidateSpec(
-        kernel_id=Q4_0_E2B_FFN_EXACT_KERNEL_ID,
-        environment_variable="ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT",
-        required_route_counters=(
-            RouteCounter(
-                "q4_0_generated_e2b_exact_pair_f32_hits",
-                "exact F32 generated E2B FFN pair route",
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_exact_down_f32_hits",
-                "exact F32 generated E2B FFN down route",
-            ),
-        ),
-        forbidden_route_counters=(
-            RouteCounter(
-                "q4_0_generated_e2b_exact_pair_f32_fallbacks",
-                "exact F32 generated E2B FFN pair fallbacks",
-            ),
-            RouteCounter(
-                "q4_0_generated_e2b_exact_down_f32_fallbacks",
-                "exact F32 generated E2B FFN down fallbacks",
-            ),
-        ),
-        legacy_kind=CandidateKind.Q4_0_E2B_FFN_EXACT,
-        fixed_comparison_environment=EXACT_E2B_FFN_F32_COMPARISON_ENVIRONMENT,
-    ),
-    Q4_0_GGML_Q8_1_E2B_FFN_KERNEL_ID: CandidateSpec(
-        kernel_id=Q4_0_GGML_Q8_1_E2B_FFN_KERNEL_ID,
-        environment_variable="ANTFLY_INFERENCE_CUDA_SM89_Q4_0_Q8_1",
-        required_route_counters=(
-            RouteCounter("q4_0_ggml_q8_1_e2b_ffn_hits", "SM89 GGML Q8_1 E2B FFN route"),
-        ),
-        forbidden_route_counters=(
-            RouteCounter(
-                "q4_0_ggml_q8_1_e2b_ffn_fallbacks",
-                "SM89 GGML Q8_1 E2B FFN fallbacks",
-            ),
-        ),
-        fixed_comparison_environment=GGML_Q8_1_E2B_FFN_COMPARISON_ENVIRONMENT,
-        baseline_gate_value="off",
-        candidate_gate_value="ggml-ffn-v1",
-    ),
     CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID: CandidateSpec(
         kernel_id=CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID,
         environment_variable="ANTFLY_INFERENCE_CUDA_CUBLASLT_BF16_TUNING_PROFILE",
@@ -997,12 +826,8 @@ def parse_args() -> argparse.Namespace:
         choices=tuple(CandidateKind),
         default=None,
         help=(
-            "legacy candidate alias; generated-attention remains the default, "
-            "q4-0-q8-1-lm-head-argmax tests the generated E2B LM-head route, and "
-            "q6-k-q8-1-lm-head-argmax tests generated Q6_K LM-head stage 1, and "
-            "q4-0-q8-1-e2b-ffn tests the generated Q8-intermediate E2B FFN pair and down routes, and "
-            "q4-0-q8-1-e2b-ffn-pair-only tests the byte-exact generated E2B pair with handwritten down, and "
-            "q4-0-e2b-ffn-exact tests the exact F32 E2B FFN pair and down routes"
+            "legacy candidate alias; generated-attention remains the default and "
+            "q4-0-q8-1-lm-head-argmax tests the generated E2B LM-head route"
         ),
     )
     candidate_group.add_argument(
@@ -1250,11 +1075,7 @@ def parse_args() -> argparse.Namespace:
     args.require_locked_prompt_fixture = profile["require_locked_prompt_fixture"]
     if args.candidate is None and args.kernel_id is None:
         args.candidate = CandidateKind.GENERATED_ATTENTION
-    q6_selected = (
-        args.candidate == CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX
-        or args.kernel_id == Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID
-    )
-    if args.model is None and not q6_selected:
+    if args.model is None:
         args.model = (
             repo
             / ".models/unsloth/gemma-4-E2B-it-qat-GGUF/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf"
@@ -1406,13 +1227,18 @@ def _valid_sha256(value: object) -> bool:
 
 def _required_file_provenance(path: pathlib.Path) -> dict:
     resolved = path.resolve()
-    if not resolved.is_file():
+    if not resolved.is_file() and not resolved.is_dir():
         return {"path": str(resolved), "exists": False}
     return {"exists": True, **input_path_provenance(resolved)}
 
 
 def candidate_cuda_artifact_provenance(repo: pathlib.Path | None = None) -> dict:
-    """Hash the release-gate artifact set plus its generator sources."""
+    """Hash the release-gate artifact set plus its generator sources.
+
+    Generated kernels have no checked-in copies: they are rendered in memory
+    from the renderer, its templates and the compiler registry, and
+    `tile-kernel-codegen --check` proves the shipped regions match that render.
+    """
     repo = (
         pathlib.Path(__file__).resolve().parents[5] if repo is None else repo.resolve()
     )
@@ -1422,7 +1248,10 @@ def candidate_cuda_artifact_provenance(repo: pathlib.Path | None = None) -> dict
     files.update(
         {
             "renderer_source": _required_file_provenance(
-                graph / "quant_kernel_cuda_renderer.zig"
+                repo / "zig/lib/tile/src/quant_cuda_renderer.zig"
+            ),
+            "renderer_templates": _required_file_provenance(
+                repo / "zig/lib/tile/src/templates"
             ),
             "compiler_source": _required_file_provenance(
                 graph / "quant_kernel_compiler.zig"
@@ -1915,11 +1744,7 @@ def run_artifact_freshness_checks(
     source_command = [
         str(zig_path or "zig"),
         "build",
-        "quant-kernel-codegen",
-        "-Dcuda=true",
-        "-Dmetal=false",
-        "-Dcuda-artifacts=sm89",
-        "-Doptimize=fast",
+        "tile-kernel-codegen",
         "--",
         "--check",
     ]

@@ -2381,7 +2381,6 @@ pub const NativeQuantTimingStats = struct {
     metal_runtime_generated_attention_flash_prefill_hd512_calls: u64 = 0,
     metal_runtime_attention_prefill_direct_kv_calls: u64 = 0,
     metal_runtime_attention_prefill_paged_kv_calls: u64 = 0,
-    metal_runtime_generated_rms_norm_calls: u64 = 0,
     metal_runtime_prepared_frame_fast_path_calls: u64 = 0,
     metal_runtime_prepared_frame_fallback_calls: u64 = 0,
     metal_runtime_full_vocab_nucleus_sample_calls: u64 = 0,

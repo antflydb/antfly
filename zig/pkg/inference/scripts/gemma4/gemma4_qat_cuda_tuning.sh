@@ -21,7 +21,6 @@ gemma4_qat_cuda_tuning_env() {
   local capacity="${1:-${ANTFLY_CAPTURE_FORCE_KV_CAPACITY:-544}}"
   local decode_graph_replay="${antfly_decode_graph_replay:-${ANTFLY_DECODE_GRAPH_REPLAY:-required}}"
   local q4_rows="${antfly_q4_0_q8_1_prefill_rows:-${ANTFLY_Q4_0_Q8_1_PREFILL_ROWS:-1}}"
-  local gate_up_q8="${ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE:-${antfly_q4_0_gate_up_activation_q8_1_precompute:-${ANTFLY_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE:-0}}}"
   # Prefer the typed profile consumed by the CUDA module. The independent
   # legacy booleans remain an input-only compatibility bridge; emitting a
   # single canonical value prevents ambiguous route combinations from reaching
@@ -94,8 +93,6 @@ gemma4_qat_cuda_tuning_env() {
   esac
   local tile4_w8_min="${antfly_q4_0_linear_q8_1_tile4_w8_min_in_dim:-${ANTFLY_Q4_0_LINEAR_Q8_1_TILE4_W8_MIN_IN_DIM:-2048}}"
   local rows8_c4="${antfly_q4_0_linear_q8_1_rows8_c4:-${ANTFLY_Q4_0_LINEAR_Q8_1_ROWS8_C4:-1}}"
-  local pair_rows8_c2="${antfly_q4_0_pair_activation_q8_1_rows8_c2:-${ANTFLY_Q4_0_PAIR_ACTIVATION_Q8_1_ROWS8_C2:-1}}"
-  local pair_rows16_c1="${antfly_q4_0_pair_activation_q8_1_rows16_c1:-${ANTFLY_Q4_0_PAIR_ACTIVATION_Q8_1_ROWS16_C1:-1}}"
   local gemma_prewarm="${antfly_cuda_gemma_prefill_prewarm:-${ANTFLY_CUDA_GEMMA_PREFILL_PREWARM:-1}}"
   local prefill_first="${antfly_cuda_prefill_first_token:-${ANTFLY_CUDA_PREFILL_FIRST_TOKEN:-1}}"
   local prefill_coalesce="${antfly_cuda_prefill_first_token_coalesce_tokens:-${ANTFLY_CUDA_PREFILL_FIRST_TOKEN_COALESCE_TOKENS:-2048}}"
@@ -138,42 +135,6 @@ gemma4_qat_cuda_tuning_env() {
   local turboquant_split_attention="${antfly_turboquant_split_attention:-${ANTFLY_TURBOQUANT_SPLIT_ATTENTION:-${ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION:-0}}}"
   local turboquant_split_attention_chunk="${antfly_turboquant_split_attention_chunk:-${ANTFLY_TURBOQUANT_SPLIT_ATTENTION_CHUNK:-${ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK:-12}}}"
   local q4_0_q8_1_lm_head_argmax="${antfly_q4_0_q8_1_lm_head_argmax:-${ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX:-1}}"
-  local generated_q6_k_q8_1_lm_head_argmax="${antfly_generated_q6_k_q8_1_lm_head_argmax:-${ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX:-0}}"
-  local generated_e2b_ffn="${ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN:-${antfly_generated_q4_0_e2b_ffn:-0}}"
-  local generated_e2b_ffn_catalog="${ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_CATALOG_FFN_CANDIDATES:-$generated_e2b_ffn}"
-  local generated_e2b_ffn_exact="${ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT:-${antfly_generated_q4_0_e2b_ffn_exact:-0}}"
-  local generated_e2b_ffn_pair_only="${ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY:-${antfly_generated_q4_0_e2b_ffn_pair_only:-0}}"
-  local generated_e2b_ffn_catalog_enabled=0
-  local generated_e2b_ffn_exact_enabled=0
-  local generated_e2b_ffn_pair_only_enabled=0
-  case "$generated_e2b_ffn_catalog" in
-    1|true|on|yes) generated_e2b_ffn_catalog_enabled=1 ;;
-    0|false|off|no) ;;
-    *)
-      echo "invalid generated E2B FFN catalog candidate value: $generated_e2b_ffn_catalog" >&2
-      return 2
-      ;;
-  esac
-  case "$generated_e2b_ffn_exact" in
-    1|true|on|yes) generated_e2b_ffn_exact_enabled=1 ;;
-    0|false|off|no) ;;
-    *)
-      echo "invalid generated exact E2B FFN candidate value: $generated_e2b_ffn_exact" >&2
-      return 2
-      ;;
-  esac
-  case "$generated_e2b_ffn_pair_only" in
-    1|true|on|yes) generated_e2b_ffn_pair_only_enabled=1 ;;
-    0|false|off|no) ;;
-    *)
-      echo "invalid generated E2B FFN pair-only candidate value: $generated_e2b_ffn_pair_only" >&2
-      return 2
-      ;;
-  esac
-  if ((generated_e2b_ffn_catalog_enabled + generated_e2b_ffn_exact_enabled + generated_e2b_ffn_pair_only_enabled > 1)); then
-    echo "generated E2B FFN catalog, exact-F32, and pair-only candidates are mutually exclusive" >&2
-    return 2
-  fi
   local linear_q8_1_dp4a="${ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_DP4A:-1}"
   local pair_q8_1_dp4a="${ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_Q8_1_DP4A:-1}"
   local pair_activation_q8_1_dp4a="${ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_ACTIVATION_Q8_1_DP4A:-1}"
@@ -192,15 +153,12 @@ gemma4_qat_cuda_tuning_env() {
     ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION="$turboquant_split_attention"
     ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK="$turboquant_split_attention_chunk"
     ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_PRECOMPUTE=1
-    ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE="$gate_up_q8"
     ANTFLY_INFERENCE_CUDA_Q4_0_Q8_1_PREFILL_ROWS="$q4_rows"
     ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE="$gqa_decode_profile"
     ANTFLY_INFERENCE_CUDA_PLE_GATE_PREFILL_PROFILE="$ple_gate_prefill_profile"
     ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_TILE4_W8=1
     ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_TILE4_W8_MIN_IN_DIM="$tile4_w8_min"
     ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_ROWS8_C4="$rows8_c4"
-    ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_ACTIVATION_Q8_1_ROWS8_C2="$pair_rows8_c2"
-    ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_ACTIVATION_Q8_1_ROWS16_C1="$pair_rows16_c1"
     ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM="$gemma_prewarm"
     ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN="$prefill_first"
     ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN_COALESCE_TOKENS="$prefill_coalesce"
@@ -235,10 +193,6 @@ gemma4_qat_cuda_tuning_env() {
     ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY="$capacity"
     ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE="$generated_attention"
     ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX="$q4_0_q8_1_lm_head_argmax"
-    ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX="$generated_q6_k_q8_1_lm_head_argmax"
-    ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN="$generated_e2b_ffn"
-    ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT="$generated_e2b_ffn_exact"
-    ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY="$generated_e2b_ffn_pair_only"
   )
 
   if [[ "$gqa_use_runtime_default" -eq 0 ]]; then

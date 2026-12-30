@@ -57,11 +57,6 @@ def parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=False,
     )
-    parser.add_argument(
-        "--require-generated-q6-lm-head-argmax",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-    )
     parser.add_argument("--collect-only", action="store_true")
     return parser.parse_args()
 
@@ -83,9 +78,6 @@ def summarize_entry(output_tokens: int, summary: dict, pair_exit_code: int = 0) 
         "comparable_ratio": antfly_tps / comparable_tps,
         "graph_replay_ok": bool(summary["ok_graph_replay"]),
         "generated_attention_ok": bool(summary["ok_generated_attention"]),
-        "generated_q6_lm_head_argmax_ok": bool(
-            summary.get("ok_generated_q6_lm_head_argmax", False)
-        ),
     }
 
 
@@ -116,8 +108,6 @@ def evaluate(entries: list[dict], args: argparse.Namespace) -> dict:
         or all(entry["graph_replay_ok"] for entry in entries),
         "generated_attention": (not args.require_generated_attention)
         or all(entry["generated_attention_ok"] for entry in entries),
-        "generated_q6_lm_head_argmax": (not args.require_generated_q6_lm_head_argmax)
-        or all(entry["generated_q6_lm_head_argmax_ok"] for entry in entries),
     }
     return {
         "config": {
@@ -128,7 +118,6 @@ def evaluate(entries: list[dict], args: argparse.Namespace) -> dict:
             "max_cv": args.max_cv,
             "require_graph_replay": args.require_graph_replay,
             "require_generated_attention": args.require_generated_attention,
-            "require_generated_q6_lm_head_argmax": args.require_generated_q6_lm_head_argmax,
             "warmups": args.warmups,
             "repeats": args.repeats,
             "prompt": args.prompt,
@@ -185,12 +174,6 @@ def collect_entries(args: argparse.Namespace) -> list[dict]:
                 else "0",
                 "ANTFLY_GENERATED_ATTENTION_DECODE": "1"
                 if args.require_generated_attention
-                else "0",
-                "REQUIRE_GENERATED_Q6_LM_HEAD_ARGMAX": "1"
-                if args.require_generated_q6_lm_head_argmax
-                else "0",
-                "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX": "1"
-                if args.require_generated_q6_lm_head_argmax
                 else "0",
             }
         )

@@ -16,7 +16,10 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 
-namespace {
+// A named namespace, not an anonymous one: NVCC names internal-linkage
+// symbols after the source path, which would make the PTX depend on the
+// checkout location.
+namespace antfly_bf16_rows {
 constexpr unsigned kTile = 16;
 
 __device__ __forceinline__ void antfly_bf16_rows_mma(float acc[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
@@ -111,13 +114,13 @@ __device__ __forceinline__ void antfly_bf16_rows_projection(
         else reinterpret_cast<__nv_bfloat16*>(out)[index] = __float2bfloat16_rn(value);
     }
 }
-}  // namespace
+}  // namespace antfly_bf16_rows
 
 #define ANTFLY_BF16_ROWS_ENTRY(name, f32, split, tiles, groups, out_type) \
 extern "C" __global__ void __launch_bounds__(split * 32) name( \
     out_type* out, const __nv_bfloat16* x, const __nv_bfloat16* w, const __nv_bfloat16* bias, \
     unsigned rows, unsigned k, unsigned n, unsigned has_bias \
-) { antfly_bf16_rows_projection<f32, split, tiles, groups>(out, x, w, bias, rows, k, n, has_bias); }
+) { antfly_bf16_rows::antfly_bf16_rows_projection<f32, split, tiles, groups>(out, x, w, bias, rows, k, n, has_bias); }
 
 ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8, true, 8, 1, 1, float)
 ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8_rows16, true, 8, 1, 2, float)

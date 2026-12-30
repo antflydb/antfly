@@ -205,7 +205,7 @@ class OwnershipInventoryTest(unittest.TestCase):
     def test_rejects_overlap_and_unclosed_markers(self):
         for data in (
             b"// tile-codegen:begin a family\n",
-            b"// tile-codegen:begin a family\n// quant-kernel-codegen:begin b\n",
+            b"// tile-codegen:begin a family\n// tile-codegen:begin b family\n",
             b"// tile-codegen:begin a family\n// tile-codegen:end b family\n",
         ):
             with self.assertRaises(ValueError):

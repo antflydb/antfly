@@ -18,9 +18,15 @@ set -euo pipefail
 
 usage() {
   printf 'usage: %s [--check|--write|--check-source-policy] [--portable|--fatbin|--sm89|--all]\n' "$0"
-  printf 'Set NVCC to CUDA 13.2.86.\n'
-  printf 'Fatbin uses fast compression (format floor CUDA 12.4); deployment requires CUDA 13 native / 13.2 PTX driver support.\n'
+  printf 'Native code (fatbin SASS, sm89 cubin) builds with NVCC_NATIVE, CUDA %s; every PTX builds with NVCC_PTX, CUDA %s (PTX ISA 9.0).\n' "$native_release" "$ptx_release"
+  printf 'Fatbin uses fast compression (format floor CUDA 12.4); deployment requires Driver API 13.0.\n'
 }
+
+# Toolkit policy (docs/design/inference/kernel-authoring.md): native images
+# take the newest installed toolkit; every shipped PTX takes CUDA 13.0 (PTX
+# ISA 9.0) so it JITs on R580 and newer drivers.
+native_release="13.5.79"
+ptx_release="13.0.88"
 
 mode="check"
 artifact_mode="all"
@@ -97,33 +103,17 @@ check_source_policy() {
     exit 1
   fi
 
-  # Benchmark-qualified generated kernels live in the canonical section.
-  # Dev-only runtime-wired candidates are permitted only in the compiler-owned
-  # marker region; standalone generated files must never be copied wholesale.
+  # Generated kernels enter the bundle only through tile-kernel-codegen
+  # regions; standalone generated sources must never be copied wholesale.
   if grep -Eq 'Dev-only generated .*candidate from graph/quant_kernel_compiler\.zig|^[[:space:]]*//[[:space:]]*production_enabled=false' "$src"; then
-    printf 'error: standalone dev-only source was copied into the CUDA artifact bundle; use the compiler-managed runtime region\n' >&2
+    printf 'error: standalone dev-only source was copied into the CUDA artifact bundle; use a tile-kernel-codegen region\n' >&2
     exit 1
   fi
-
-  local runtime_dev_begin='// quant-kernel-codegen:begin generated CUDA runtime-wired dev matmul candidates (do not edit; run: zig build quant-kernel-codegen -- --write)'
-  local runtime_dev_end='// quant-kernel-codegen:end generated CUDA runtime-wired dev matmul candidates'
-  local runtime_dev_begin_count runtime_dev_end_count runtime_dev_candidate_count
-  runtime_dev_begin_count=$(grep -Fxc "$runtime_dev_begin" "$src" || true)
-  runtime_dev_end_count=$(grep -Fxc "$runtime_dev_end" "$src" || true)
-  runtime_dev_candidate_count=$(grep -Fc '// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.' "$src" || true)
-  if [ "$runtime_dev_begin_count" -ne 1 ] || [ "$runtime_dev_end_count" -ne 1 ]; then
-    printf 'error: CUDA artifact source must contain one compiler-managed runtime-wired candidate region (found begin=%s end=%s)\n' \
-      "$runtime_dev_begin_count" "$runtime_dev_end_count" >&2
-    exit 1
-  fi
-
-  CUDA_RUNTIME_WIRED_DEV_CANDIDATE_COUNT="$runtime_dev_candidate_count"
 }
 
 check_source_policy
 if [ "$source_policy_only" = "true" ]; then
-  printf 'CUDA artifact source policy passes: %s (%s compiler-managed dev-only runtime-wired candidates included)\n' \
-    "$src" "$CUDA_RUNTIME_WIRED_DEV_CANDIDATE_COUNT"
+  printf 'CUDA artifact source policy passes: %s\n' "$src"
   exit 0
 fi
 
@@ -131,7 +121,7 @@ fi
 # manifest regions are current. Fail before invoking nvcc so --check cannot
 # bless stale CUDA source and --write cannot publish artifacts from it. Source
 # regeneration remains a separate, explicit review step:
-#   zig build quant-kernel-codegen -- --write
+#   zig build tile-kernel-codegen -- --write
 if [ -n "${ZIG_BIN:-}" ]; then
   zig_bin="$ZIG_BIN"
 elif [ -n "${ANTFLY_ZIG:-}" ]; then
@@ -152,43 +142,37 @@ if [ ! -x "$zig_bin" ]; then
 fi
 (
   cd "$pkg_dir"
-  "$zig_bin" build quant-kernel-codegen tile-kernel-codegen -- --check
+  "$zig_bin" build tile-kernel-codegen -- --check
 )
 
-cuda_home="${CUDA_HOME:-}"
-
-if [ -n "${NVCC:-}" ]; then
-  nvcc="$NVCC"
-elif [ -n "$cuda_home" ] && [ -x "$cuda_home/bin/nvcc" ]; then
-  nvcc="$cuda_home/bin/nvcc"
-elif [ -x /usr/local/cuda-13.2/bin/nvcc ]; then
-  nvcc="/usr/local/cuda-13.2/bin/nvcc"
-else
-  nvcc="$(command -v nvcc || true)"
-fi
-
-if [ -z "$nvcc" ]; then
-  printf 'error: nvcc not found. Set CUDA_HOME or NVCC to the CUDA 13.2.86 toolkit.\n' >&2
-  exit 1
-fi
-
-version="$("$nvcc" --version)"
-case "$version" in
-  *"release 13.2, V13.2.86"*) ;;
-  *)
-    printf 'error: expected CUDA toolkit 13.2.86 for canonical artifact regeneration.\n' >&2
-    printf '%s\n' "$version" >&2
+pinned_nvcc() {
+  local env_value="$1" default_path="$2" release="$3" role="$4" found version
+  if [ -n "$env_value" ]; then found="$env_value"; else found="$default_path"; fi
+  if [ ! -x "$found" ]; then
+    printf 'error: %s nvcc not found at %s (CUDA %s).\n' "$role" "$found" "$release" >&2
     exit 1
-    ;;
-esac
+  fi
+  version="$("$found" --version)"
+  case "$version" in
+    *"V$release"*) ;;
+    *)
+      printf 'error: expected CUDA %s for %s artifacts.\n%s\n' "$release" "$role" "$version" >&2
+      exit 1
+      ;;
+  esac
+  printf '%s' "$found"
+}
+
+nvcc_native="$(pinned_nvcc "${NVCC_NATIVE:-}" /usr/local/cuda-13.5/bin/nvcc "$native_release" native)"
+nvcc_ptx="$(pinned_nvcc "${NVCC_PTX:-}" /usr/local/cuda-13.0/bin/nvcc "$ptx_release" PTX)"
+native_bin="$(dirname "$nvcc_native")"
+cuda_home="$(dirname "$native_bin")"
 
 cuobjdump=""
 if [ -n "${CUOBJDUMP:-}" ]; then
   cuobjdump="$CUOBJDUMP"
-elif [ -n "$cuda_home" ] && [ -x "$cuda_home/bin/cuobjdump" ]; then
-  cuobjdump="$cuda_home/bin/cuobjdump"
-elif [ -x /usr/local/cuda-13.2/bin/cuobjdump ]; then
-  cuobjdump="/usr/local/cuda-13.2/bin/cuobjdump"
+elif [ -x "$native_bin/cuobjdump" ]; then
+  cuobjdump="$native_bin/cuobjdump"
 else
   cuobjdump="$(command -v cuobjdump || true)"
 fi
@@ -215,36 +199,36 @@ required_symbols=(
   antfly_im2col_ntc_k3_s1_p1_f32
   antfly_im2col_nct_k3_s2_p1_f32
   antfly_im2col_ntc_k3_s2_p1_f32
-  antfly_gemma4_vision_norm_rope_f32
+  antfly_head_rms_rope_two_axis_d64_f32
   antfly_attention_register_tiles_f16_d64
-  antfly_linear_gemma4_q4_0_bf16_raw
+  antfly_linear_q4_0_raw_bf16_m64n32
   antfly_audio_logmel_f32
   antfly_audio_fft512_f32
   antfly_audio_conv_tiled_f32
   antfly_audio_conv_bf16_wmma
   antfly_audio_frontend_f32
-  antfly_embedding_gemma2_split_columns_bf16
-  antfly_embedding_gemma2_vision_rope_pack_bf16
+  antfly_split_packed_columns_bf16
+  antfly_rope_two_axis_scale_pack_bf16
   antfly_spatial_pool_gemm_f32_bf16_phases
-  antfly_embedding_gemma2_spatial_pool_f32
-  antfly_embedding_gemma2_packed_heads_bf16
-  antfly_embedding_gemma2_packed_gelu_bf16
-  antfly_embedding_gemma2_audio_segment_conv_f32
-  antfly_embedding_gemma2_native_vision_bf16
-  antfly_embedding_gemma2_norm_residual_bf16
-  antfly_embedding_gemma2_lookup_bf16
-  antfly_embedding_gemma2_pillow_horizontal_rgb8
-  antfly_embedding_gemma2_pillow_vertical_patches_f32
-  antfly_gemma4_audio_local_attention_f32
+  antfly_spatial_mean_pool_affine_f32
+  antfly_packed_qkv_head_rms_rope_bf16
+  antfly_packed_gelu_product_bf16
+  antfly_segment_depthwise_conv_f32
+  antfly_bidirectional_attention_d64_online_bf16
+  antfly_rms_norm_residual_row256_bf16
+  antfly_embedding_lookup_scaled_bf16
+  antfly_bicubic_resize_horizontal_rgb8
+  antfly_bicubic_resize_vertical_patches_f32
+  antfly_local_relative_attention_combined_f32
   antfly_local_relative_attention_independent_f32
   antfly_local_relative_source_pack_f32
   antfly_local_relative_source_softmax_f32
   antfly_local_relative_source_publish_bf16_values_f32
-  antfly_gemma4_audio_clamp_f32
-  antfly_gemma4_audio_glu_rows_f32
+  antfly_clamp_ordered_f32
+  antfly_glu_rows_f32
   antfly_causal_depthwise_f32
-  antfly_embedding_gemma2_rms_norm_bf16
-  antfly_embedding_gemma2_training_rms_norm_bf16
+  antfly_rms_norm_row256_bf16
+  antfly_rms_norm_vector_fold_training_bf16
   antfly_rms_contiguous_source_bf16
   antfly_rms_contiguous_source_bf16_values_f32
   antfly_round_bf16_f32
@@ -257,41 +241,41 @@ required_symbols=(
   antfly_rms_channel_source_finish_bf16_values_f32_kernel
   antfly_source_sinusoidal_bf16_values_f32_kernel
   antfly_source_clamp_bf16_values_f32_kernel
-  antfly_embedding_gemma2_training_rms_norm_input_vjp_f32
-  antfly_embedding_gemma2_training_pack_bhsd_bf16
-  antfly_embedding_gemma2_training_unpack_bhsd_bf16
-  antfly_embedding_gemma2_training_rope_bf16
-  antfly_embedding_gemma2_training_rope_vjp_f32
-  antfly_embedding_gemma2_attention_bf16
-  antfly_embedding_gemma2_attention_local_flash_bf16
+  antfly_rms_norm_input_vjp_training_f32
+  antfly_pack_bhsd_repeat_kv_training_bf16
+  antfly_unpack_bhsd_repeat_kv_training_bf16
+  antfly_rope_training_bf16
+  antfly_rope_vjp_training_f32
+  antfly_attention_warp_online_bf16
+  antfly_local_flash_attention_bf16
   antfly_attention_split_merge_bf16
   antfly_attention_efficient_bf16_hd256
-  antfly_embedding_gemma2_attention_softmax_bf16
+  antfly_attention_masked_softmax_bf16
   antfly_score_softmax_rows_keys_legacy_bf16_warp256
   antfly_score_softmax_prefix_bf16_warp256
-  antfly_embedding_gemma2_attention_normalized_softmax_bf16
-  antfly_embedding_gemma2_matmul_bf16
-  antfly_embedding_gemma2_gelu_mul_bf16
-  antfly_embedding_gemma2_gelu_mul_vjp_f32
-  antfly_embedding_gemma2_bf16_to_f32
-  antfly_embedding_gemma2_f32_to_bf16
-  antfly_embedding_gemma2_scale_bf16
-  antfly_embedding_gemma2_scale_device_bf16
-  antfly_embedding_gemma2_residual_bf16
-  antfly_embedding_gemma2_residual_vjp_f32
-  antfly_embedding_gemma2_training_contrastive_ce_f32
-  antfly_embedding_gemma2_training_softmax_f32
-  antfly_embedding_gemma2_training_softmax_vjp_f32
-  antfly_embedding_gemma2_mean_l2_f32
-  antfly_embedding_gemma2_training_mean_l2_f32
-  antfly_embedding_gemma2_mean_l2_vjp_f32
+  antfly_attention_normalized_softmax_bf16
+  antfly_matmul_rows_bf16
+  antfly_gelu_product_bf16
+  antfly_gelu_product_vjp_f32
+  antfly_widen_bf16_count_f32
+  antfly_narrow_f32_count_bf16
+  antfly_scale_bf16
+  antfly_scale_device_bf16
+  antfly_scaled_residual_bf16
+  antfly_scaled_residual_vjp_f32
+  antfly_contrastive_cross_entropy_training_f32
+  antfly_attention_softmax_training_f32
+  antfly_attention_softmax_vjp_training_f32
+  antfly_masked_mean_l2_f32
+  antfly_masked_mean_l2_training_f32
+  antfly_masked_mean_l2_vjp_f32
   antfly_prefix_l2_normalize_f32
   antfly_prefix_l2_accumulate_vjp_f32
-  antfly_embedding_gemma2_mrl_normalize_f32
-  antfly_embedding_gemma2_mrl_normalize_vjp_f32
-  antfly_embedding_gemma2_scale_device_f32_bf16
-  antfly_embedding_gemma2_accumulate_f32
-  antfly_embedding_gemma2_accumulate_bf16_boundary_f32
+  antfly_prefix_l2_normalize_d768_f32
+  antfly_prefix_l2_accumulate_vjp_d768_f32
+  antfly_scale_device_f32_bf16
+  antfly_accumulate_rows_f32
+  antfly_accumulate_bf16_boundary_f32
   antfly_attention_window_rows_f32
   antfly_gliner_qkv_rope_f32
   antfly_attention_window_tiles_f16_d64
@@ -514,33 +498,16 @@ required_symbols=(
   antfly_linear_q4_0_pair_nobias_f32_tile4_w4
   antfly_linear_q4_0_pair_activation_f32_tile4_w4
   antfly_linear_q4_0_f32_tile8
-  antfly_linear_q4_0_q8_1_f32_tile4_w10_e4b_down
   antfly_linear_q4_0_q8_1_f32_tile4_w8_rows2
   antfly_linear_q4_0_q8_1_f32_tile4_w8_rows4
   antfly_linear_q4_0_q8_1_f32_tile4_w8_rows8_c4
   antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows
-  antfly_q4_0_pair_activation_q8_1_e2b_6144_mmv_v1
-  antfly_q4_0_pair_activation_q8_1_e2b_12288_mmv_v1
-  antfly_q4_0_down_q8_1_e2b_6144_mmv_v1
-  antfly_q4_0_down_q8_1_e2b_12288_mmv_v1
-  antfly_quantize_f32_ggml_q8_1_rows_v1
-  antfly_q4_0_pair_activation_ggml_q8_1_e2b_6144_mmv_v1
-  antfly_q4_0_pair_activation_ggml_q8_1_e2b_12288_mmv_v1
-  antfly_q4_0_down_ggml_q8_1_e2b_6144_mmv_v1
-  antfly_q4_0_down_ggml_q8_1_e2b_12288_mmv_v1
   antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1
-  antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1
-  antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1
   antfly_linear_q4_0_pair_activation_q8_1_f32_tile4_w5_e4b_ffn
   antfly_gemma4_small_ffn_pair_q8_1_f32
   antfly_gemma4_small_ffn_down_q8_1_f32
   antfly_gemma4_small_ple_gate_q8_1_f32
   antfly_gemma4_small_ple_projection_q8_1_f32
-  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn
-  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows2
-  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows4
-  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows8_c2
-  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows16_c1
   antfly_linear_q4_0_pair_nobias_f32_tile8
   antfly_linear_q4_0_qkv_nobias_f32_tile8
   antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile8_rows4
@@ -573,16 +540,38 @@ required_symbols=(
   antfly_embedding_lookup_q6_k_f32
   antfly_embedding_lookup_i32_q6_k_f32
   antfly_embedding_add_weighted_i32_q6_k_f32
-  antfly_q4_0_mmv_f32_v1
-  antfly_q4_0_mm_f32_v1
-  antfly_q4_0_pair_mmv_f32_v1
-  antfly_q4_0_pair_activation_q8_1_mmv_v1
   antfly_q4_0_down_q8_1_mmv_v1
 )
 
 # Retire unreachable epilogues and the duplicate GELU export. Model adapters
 # share one GELU product; no-bias and Q4_K/Q8 epilogues remain reachable.
 retired_symbols=(
+  antfly_q4_0_mmv_f32_v1
+  antfly_q4_0_mm_f32_v1
+  antfly_q4_0_pair_mmv_f32_v1
+  antfly_q4_0_pair_activation_q8_1_mmv_v1
+  antfly_q4_0_pair_activation_q8_1_e2b_6144_mmv_v1
+  antfly_q4_0_pair_activation_q8_1_e2b_12288_mmv_v1
+  antfly_q4_0_down_q8_1_e2b_6144_mmv_v1
+  antfly_q4_0_down_q8_1_e2b_12288_mmv_v1
+  antfly_quantize_f32_ggml_q8_1_rows_v1
+  antfly_q4_0_pair_activation_ggml_q8_1_e2b_6144_mmv_v1
+  antfly_q4_0_pair_activation_ggml_q8_1_e2b_12288_mmv_v1
+  antfly_q4_0_down_ggml_q8_1_e2b_6144_mmv_v1
+  antfly_q4_0_down_ggml_q8_1_e2b_12288_mmv_v1
+  antfly_q4_0_pair_activation_f32_e2b_6144_exact_v1
+  antfly_q4_0_pair_activation_f32_e2b_12288_exact_v1
+  antfly_q4_0_down_f32_e2b_6144_exact_v1
+  antfly_q4_0_down_f32_e2b_12288_exact_v1
+  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn
+  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows2
+  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows4
+  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows8_c2
+  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows16_c1
+  antfly_linear_q4_0_q8_1_f32_tile4_e4b_attn_2048
+  antfly_linear_q4_0_q8_1_f32_tile4_e4b_attn_4096
+  antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down
+  antfly_linear_q4_0_q8_1_f32_tile4_w10_e4b_down
   antfly_flash_attention_unmasked_f16_hd64_w4
   antfly_attention_f32_bert_prefill_s256_hd64
   antfly_attention_f32_bert_prefill_s256_hd64_q8
@@ -657,18 +646,18 @@ write_or_check() {
       printf 'CUDA %s artifact is up to date: %s\n' "$label" "$dst"
     else
       printf 'error: CUDA %s artifact is stale: %s\n' "$label" "$dst" >&2
-      printf 'run %s --write --%s with CUDA 13.2 after reviewing the diff\n' "$0" "$label" >&2
+      printf 'run %s --write --%s after reviewing the diff\n' "$0" "$label" >&2
       exit 1
     fi
   fi
 }
 
 build_portable_ptx() {
-  "$nvcc" -ptx -arch=compute_75 "$src" -o "$tmp_ptx"
+  "$nvcc_ptx" -ptx -arch=compute_75 "$src" -o "$tmp_ptx"
   perl -0pi -e 's/[ \t]+\n/\n/g; s/\n+\z/\n/' "$tmp_ptx"
 
-  if ! grep -q '^\.version 9\.2' "$tmp_ptx"; then
-    printf 'error: generated PTX is not PTX ISA 9.2\n' >&2
+  if ! grep -q '^\.version 9\.0' "$tmp_ptx"; then
+    printf 'error: generated PTX is not PTX ISA 9.0\n' >&2
     exit 1
   fi
   if ! grep -q '^\.target sm_75' "$tmp_ptx"; then
@@ -680,17 +669,20 @@ build_portable_ptx() {
 }
 
 build_fatbin() {
-  # Compress every embedded image, favoring fast module decompression.
-  # Native instructions are unchanged; this format needs CUDA 12.4+ drivers.
-  "$nvcc" -fatbin --compress-mode=speed -Xfatbin=-compress-all "$src" -o "$tmp_fatbin" \
-    -gencode=arch=compute_75,code=sm_75 \
-    -gencode=arch=compute_80,code=sm_80 \
-    -gencode=arch=compute_89,code=sm_89 \
-    -gencode=arch=compute_90,code=sm_90 \
-    -gencode=arch=compute_100,code=sm_100 \
-    -gencode=arch=compute_110,code=sm_110 \
-    -gencode=arch=compute_120,code=sm_120 \
-    -gencode=arch=compute_75,code=compute_75
+  # Native SASS for every shipped target from the native toolkit, the
+  # compute_75 fallback PTX from the PTX toolkit, joined by the native
+  # toolkit's fatbinary. Every image is compressed for fast module loads
+  # (format floor CUDA 12.4); native instructions are unchanged by it.
+  local fatbin_tmp_dir
+  fatbin_tmp_dir="$(mktemp -d "$tmp_root/fatbin.XXXXXX")"
+  local images=()
+  for arch in 75 80 89 90 100 110 120 121; do
+    "$nvcc_native" -cubin -arch="sm_$arch" "$src" -o "$fatbin_tmp_dir/sm_$arch.cubin"
+    images+=("--image3=kind=elf,sm=$arch,file=$fatbin_tmp_dir/sm_$arch.cubin")
+  done
+  "$nvcc_ptx" -ptx -arch=compute_75 "$src" -o "$fatbin_tmp_dir/compute_75.ptx"
+  images+=("--image3=kind=ptx,sm=75,file=$fatbin_tmp_dir/compute_75.ptx")
+  "$native_bin/fatbinary" --create="$tmp_fatbin" -64 --compress-all --compress-mode=speed "${images[@]}"
 
   if [ ! -s "$tmp_fatbin" ]; then
     printf 'error: generated fatbin is empty\n' >&2
@@ -699,7 +691,7 @@ build_fatbin() {
   check_required_symbols "$tmp_fatbin"
   if [ -n "$cuobjdump" ]; then
     dump="$("$cuobjdump" --list-elf "$tmp_fatbin" 2>/dev/null || true)"
-    for arch in sm_75 sm_80 sm_89 sm_90 sm_100 sm_110 sm_120; do
+    for arch in sm_75 sm_80 sm_89 sm_90 sm_100 sm_110 sm_120 sm_121; do
       if ! grep -q "$arch" <<<"$dump"; then
         printf 'error: generated fatbin is missing %s\n' "$arch" >&2
         exit 1
@@ -714,7 +706,7 @@ build_fatbin() {
 }
 
 build_sm89() {
-  "$nvcc" -cubin -arch=sm_89 "$src" -o "$tmp_sm89"
+  "$nvcc_native" -cubin -arch=sm_89 "$src" -o "$tmp_sm89"
 
   if [ ! -s "$tmp_sm89" ]; then
     printf 'error: generated sm89 cubin is empty\n' >&2

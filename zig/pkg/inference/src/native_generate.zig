@@ -1973,7 +1973,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         },
                     );
                     print(
-                        "cuda_generate_lm_head_argmax_counts: fused_q8={d} fused_q4_0={d} fused_q4_0_q8_1={d} q4_0_q8_1_fallbacks={d} fused_q4={d} fused_q6={d} generated_q6_k_q8_1_hits={d} generated_q6_k_q8_1_fallbacks={d} fallbacks={d}\n",
+                        "cuda_generate_lm_head_argmax_counts: fused_q8={d} fused_q4_0={d} fused_q4_0_q8_1={d} q4_0_q8_1_fallbacks={d} fused_q4={d} fused_q6={d} fallbacks={d}\n",
                         .{
                             generate_stats.lm_head_argmax_fused_q8,
                             generate_stats.lm_head_argmax_fused_q4_0,
@@ -1981,8 +1981,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                             generate_stats.lm_head_argmax_q4_0_q8_1_fallbacks,
                             generate_stats.lm_head_argmax_fused_q4,
                             generate_stats.lm_head_argmax_fused_q6,
-                            generate_stats.lm_head_argmax_generated_q6_k_q8_1_hits,
-                            generate_stats.lm_head_argmax_generated_q6_k_q8_1_fallbacks,
                             generate_stats.lm_head_argmax_fallbacks,
                         },
                     );
@@ -2388,7 +2386,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                     },
                 );
                 print(
-                    "cuda_lm_head_argmax_counts: fused_q8={d} fused_q4_0={d} fused_q4_0_q8_1={d} q4_0_q8_1_fallbacks={d} fused_q4={d} fused_q6={d} generated_q6_k_q8_1_hits={d} generated_q6_k_q8_1_fallbacks={d} fallbacks={d}\n",
+                    "cuda_lm_head_argmax_counts: fused_q8={d} fused_q4_0={d} fused_q4_0_q8_1={d} q4_0_q8_1_fallbacks={d} fused_q4={d} fused_q6={d} fallbacks={d}\n",
                     .{
                         cuda_stats.lm_head_argmax_fused_q8,
                         cuda_stats.lm_head_argmax_fused_q4_0,
@@ -2396,8 +2394,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         cuda_stats.lm_head_argmax_q4_0_q8_1_fallbacks,
                         cuda_stats.lm_head_argmax_fused_q4,
                         cuda_stats.lm_head_argmax_fused_q6,
-                        cuda_stats.lm_head_argmax_generated_q6_k_q8_1_hits,
-                        cuda_stats.lm_head_argmax_generated_q6_k_q8_1_fallbacks,
                         cuda_stats.lm_head_argmax_fallbacks,
                     },
                 );
@@ -2472,45 +2468,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                     .{
                         cuda_stats.q4k_decode_fast_hits,
                         cuda_stats.q4k_decode_fast_fallbacks,
-                    },
-                );
-                print(
-                    "cuda_q4_0_generated_counts: mmv_hits={d} mmv_fallbacks={d} mm_hits={d} mm_fallbacks={d} pair_hits={d} pair_fallbacks={d} pair_q8_hits={d} pair_q8_fallbacks={d} down_q8_hits={d} down_q8_fallbacks={d} e2b_pair_q8_hits={d} e2b_pair_q8_fallbacks={d} e2b_down_q8_hits={d} e2b_down_q8_fallbacks={d} e2b_pair_only_hits={d} e2b_pair_only_fallbacks={d} e2b_exact_pair_f32_hits={d} e2b_exact_pair_f32_fallbacks={d} e2b_exact_down_f32_hits={d} e2b_exact_down_f32_fallbacks={d} catalog_resolve_attempts={d} catalog_resolve_misses={d} catalog_hits={d} catalog_fallbacks={d}\n",
-                    .{
-                        cuda_stats.q4_0_generated_mmv_hits,
-                        cuda_stats.q4_0_generated_mmv_fallbacks,
-                        cuda_stats.q4_0_generated_mm_hits,
-                        cuda_stats.q4_0_generated_mm_fallbacks,
-                        cuda_stats.q4_0_generated_pair_hits,
-                        cuda_stats.q4_0_generated_pair_fallbacks,
-                        cuda_stats.q4_0_generated_pair_q8_hits,
-                        cuda_stats.q4_0_generated_pair_q8_fallbacks,
-                        cuda_stats.q4_0_generated_down_q8_hits,
-                        cuda_stats.q4_0_generated_down_q8_fallbacks,
-                        cuda_stats.q4_0_generated_e2b_pair_q8_hits,
-                        cuda_stats.q4_0_generated_e2b_pair_q8_fallbacks,
-                        cuda_stats.q4_0_generated_e2b_down_q8_hits,
-                        cuda_stats.q4_0_generated_e2b_down_q8_fallbacks,
-                        cuda_stats.q4_0_generated_e2b_pair_only_hits,
-                        cuda_stats.q4_0_generated_e2b_pair_only_fallbacks,
-                        cuda_stats.q4_0_generated_e2b_exact_pair_f32_hits,
-                        cuda_stats.q4_0_generated_e2b_exact_pair_f32_fallbacks,
-                        cuda_stats.q4_0_generated_e2b_exact_down_f32_hits,
-                        cuda_stats.q4_0_generated_e2b_exact_down_f32_fallbacks,
-                        cuda_stats.generated_kernel_catalog_resolve_attempts,
-                        cuda_stats.generated_kernel_catalog_resolve_misses,
-                        cuda_stats.generated_kernel_catalog_hits,
-                        cuda_stats.generated_kernel_catalog_fallbacks,
-                    },
-                );
-                print(
-                    "cuda_q4_0_ggml_q8_1_counts: e2b_ffn_hits={d} e2b_ffn_fallbacks={d} quantize_fallbacks={d} pair_fallbacks={d} down_fallbacks={d}\n",
-                    .{
-                        cuda_stats.q4_0_ggml_q8_1_e2b_ffn_hits,
-                        cuda_stats.q4_0_ggml_q8_1_e2b_ffn_fallbacks,
-                        cuda_stats.q4_0_ggml_q8_1_quantize_fallbacks,
-                        cuda_stats.q4_0_ggml_q8_1_pair_fallbacks,
-                        cuda_stats.q4_0_ggml_q8_1_down_fallbacks,
                     },
                 );
                 print(
@@ -3389,21 +3346,7 @@ fn cudaStatsCompactJson(
         \\"lm_head_argmax_q4_0_q8_1_fallbacks":{d},
         \\"lm_head_argmax_fused_q4":{d},
         \\"lm_head_argmax_fused_q6":{d},
-        \\"lm_head_argmax_generated_q6_k_q8_1_hits":{d},
-        \\"lm_head_argmax_generated_q6_k_q8_1_fallbacks":{d},
         \\"lm_head_argmax_fallbacks":{d},
-        \\"q4_0_generated_e2b_pair_q8_hits":{d},
-        \\"q4_0_generated_e2b_pair_q8_fallbacks":{d},
-        \\"q4_0_generated_e2b_down_q8_hits":{d},
-        \\"q4_0_generated_e2b_down_q8_fallbacks":{d},
-        \\"q4_0_generated_e2b_exact_pair_f32_hits":{d},
-        \\"q4_0_generated_e2b_exact_pair_f32_fallbacks":{d},
-        \\"q4_0_generated_e2b_exact_down_f32_hits":{d},
-        \\"q4_0_generated_e2b_exact_down_f32_fallbacks":{d},
-        \\"generated_kernel_catalog_resolve_attempts":{d},
-        \\"generated_kernel_catalog_resolve_misses":{d},
-        \\"generated_kernel_catalog_hits":{d},
-        \\"generated_kernel_catalog_fallbacks":{d},
         \\
     ,
         .{
@@ -3423,33 +3366,12 @@ fn cudaStatsCompactJson(
             stats.lm_head_argmax_q4_0_q8_1_fallbacks,
             stats.lm_head_argmax_fused_q4,
             stats.lm_head_argmax_fused_q6,
-            stats.lm_head_argmax_generated_q6_k_q8_1_hits,
-            stats.lm_head_argmax_generated_q6_k_q8_1_fallbacks,
             stats.lm_head_argmax_fallbacks,
-            stats.q4_0_generated_e2b_pair_q8_hits,
-            stats.q4_0_generated_e2b_pair_q8_fallbacks,
-            stats.q4_0_generated_e2b_down_q8_hits,
-            stats.q4_0_generated_e2b_down_q8_fallbacks,
-            stats.q4_0_generated_e2b_exact_pair_f32_hits,
-            stats.q4_0_generated_e2b_exact_pair_f32_fallbacks,
-            stats.q4_0_generated_e2b_exact_down_f32_hits,
-            stats.q4_0_generated_e2b_exact_down_f32_fallbacks,
-            stats.generated_kernel_catalog_resolve_attempts,
-            stats.generated_kernel_catalog_resolve_misses,
-            stats.generated_kernel_catalog_hits,
-            stats.generated_kernel_catalog_fallbacks,
         },
     );
     try appendFmt(
         allocator,
         &out,
-        \\"q4_0_generated_e2b_pair_only_hits":{d},
-        \\"q4_0_generated_e2b_pair_only_fallbacks":{d},
-        \\"q4_0_ggml_q8_1_e2b_ffn_hits":{d},
-        \\"q4_0_ggml_q8_1_e2b_ffn_fallbacks":{d},
-        \\"q4_0_ggml_q8_1_quantize_fallbacks":{d},
-        \\"q4_0_ggml_q8_1_pair_fallbacks":{d},
-        \\"q4_0_ggml_q8_1_down_fallbacks":{d},
         \\"bf16_cublaslt_tuning_tuned_calls":{d},
         \\"bf16_cublaslt_tuning_heuristic_calls":{d},
         \\"bf16_cublaslt_tuning_api_fallbacks":{d},
@@ -3459,13 +3381,6 @@ fn cudaStatsCompactJson(
         \\
     ,
         .{
-            stats.q4_0_generated_e2b_pair_only_hits,
-            stats.q4_0_generated_e2b_pair_only_fallbacks,
-            stats.q4_0_ggml_q8_1_e2b_ffn_hits,
-            stats.q4_0_ggml_q8_1_e2b_ffn_fallbacks,
-            stats.q4_0_ggml_q8_1_quantize_fallbacks,
-            stats.q4_0_ggml_q8_1_pair_fallbacks,
-            stats.q4_0_ggml_q8_1_down_fallbacks,
             stats.bf16_cublaslt_tuning_tuned_calls,
             stats.bf16_cublaslt_tuning_heuristic_calls,
             stats.bf16_cublaslt_tuning_api_fallbacks,
@@ -3577,19 +3492,9 @@ fn cudaStatsCompactJson(
     return try out.toOwnedSlice(allocator);
 }
 
-test "compact CUDA stats serialize generated catalog and legacy FFN counters" {
+test "compact CUDA stats serialize prefill attention and device KV counters" {
     if (build_options.enable_cuda) {
         var stats = session_factory.CudaRuntimeStats{};
-        stats.q4_0_generated_e2b_pair_q8_hits = 11;
-        stats.q4_0_generated_e2b_pair_q8_fallbacks = 12;
-        stats.q4_0_generated_e2b_down_q8_hits = 13;
-        stats.q4_0_generated_e2b_down_q8_fallbacks = 14;
-        stats.q4_0_generated_e2b_pair_only_hits = 15;
-        stats.q4_0_generated_e2b_pair_only_fallbacks = 16;
-        stats.generated_kernel_catalog_resolve_attempts = 17;
-        stats.generated_kernel_catalog_resolve_misses = 18;
-        stats.generated_kernel_catalog_hits = 19;
-        stats.generated_kernel_catalog_fallbacks = 20;
         stats.launch_attention_gqa_prefill_tiled_f16_exact = 21;
         stats.launch_attention_gqa_prefill_tiled_f16_exact_hd256 = 22;
         stats.launch_attention_gqa_prefill_tiled_f16_exact_hd512 = 23;
@@ -3626,16 +3531,6 @@ test "compact CUDA stats serialize generated catalog and legacy FFN counters" {
         stats.device_kv_fail_shape = 54;
         const json = try cudaStatsCompactJson(std.testing.allocator, stats, 1);
         defer std.testing.allocator.free(json);
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"q4_0_generated_e2b_pair_q8_hits\":11"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"q4_0_generated_e2b_pair_q8_fallbacks\":12"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"q4_0_generated_e2b_down_q8_hits\":13"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"q4_0_generated_e2b_down_q8_fallbacks\":14"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"q4_0_generated_e2b_pair_only_hits\":15"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"q4_0_generated_e2b_pair_only_fallbacks\":16"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"generated_kernel_catalog_resolve_attempts\":17"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"generated_kernel_catalog_resolve_misses\":18"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"generated_kernel_catalog_hits\":19"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"generated_kernel_catalog_fallbacks\":20"));
         try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"launch_attention_gqa_prefill_tiled_f16_exact\":21"));
         try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"launch_attention_gqa_prefill_tiled_f16_exact_hd256\":22"));
         try std.testing.expect(std.mem.containsAtLeast(u8, json, 1, "\"launch_attention_gqa_prefill_tiled_f16_exact_hd512\":23"));
@@ -3792,8 +3687,7 @@ fn metalStatsCompactJson(
         \\"generated_flash_prefill":{d},
         \\"generated_flash_prefill_hd512":{d},
         \\"prefill_direct_kv":{d},
-        \\"prefill_paged_kv":{d},
-        \\"generated_rms_norm":{d}
+        \\"prefill_paged_kv":{d}
         \\}},
         \\"decode_gqa_split_policy":{{
         \\"min_kv":{d},
@@ -3818,7 +3712,6 @@ fn metalStatsCompactJson(
             provider.metal_runtime_generated_attention_flash_prefill_hd512_calls,
             provider.metal_runtime_attention_prefill_direct_kv_calls,
             provider.metal_runtime_attention_prefill_paged_kv_calls,
-            provider.metal_runtime_generated_rms_norm_calls,
             provider.metal_runtime_decode_gqa_split_min_kv_tokens,
             provider.metal_runtime_decode_gqa_split_below_min_kv_calls,
             provider.metal_runtime_prepared_frame_fast_path_calls,
@@ -5168,31 +5061,9 @@ fn writeJsonTiming(
                 \\"lm_head_argmax_q4_0_q8_1_fallbacks":{d},
                 \\"lm_head_argmax_fused_q4":{d},
                 \\"lm_head_argmax_fused_q6":{d},
-                \\"lm_head_argmax_generated_q6_k_q8_1_hits":{d},
-                \\"lm_head_argmax_generated_q6_k_q8_1_fallbacks":{d},
                 \\"lm_head_argmax_fallbacks":{d},
                 \\"q4k_decode_fast_hits":{d},
                 \\"q4k_decode_fast_fallbacks":{d},
-                \\"q4_0_generated_mmv_hits":{d},
-                \\"q4_0_generated_mmv_fallbacks":{d},
-                \\"q4_0_generated_mm_hits":{d},
-                \\"q4_0_generated_mm_fallbacks":{d},
-                \\"q4_0_generated_pair_hits":{d},
-                \\"q4_0_generated_pair_fallbacks":{d},
-                \\"q4_0_generated_pair_q8_hits":{d},
-                \\"q4_0_generated_pair_q8_fallbacks":{d},
-                \\"q4_0_generated_down_q8_hits":{d},
-                \\"q4_0_generated_down_q8_fallbacks":{d},
-                \\"q4_0_generated_e2b_pair_q8_hits":{d},
-                \\"q4_0_generated_e2b_pair_q8_fallbacks":{d},
-                \\"q4_0_generated_e2b_down_q8_hits":{d},
-                \\"q4_0_generated_e2b_down_q8_fallbacks":{d},
-                \\"q4_0_generated_e2b_pair_only_hits":{d},
-                \\"q4_0_generated_e2b_pair_only_fallbacks":{d},
-                \\"q4_0_generated_e2b_exact_pair_f32_hits":{d},
-                \\"q4_0_generated_e2b_exact_pair_f32_fallbacks":{d},
-                \\"q4_0_generated_e2b_exact_down_f32_hits":{d},
-                \\"q4_0_generated_e2b_exact_down_f32_fallbacks":{d},
                 \\
             ,
                 .{
@@ -5202,65 +5073,9 @@ fn writeJsonTiming(
                     cuda_stats.lm_head_argmax_q4_0_q8_1_fallbacks,
                     cuda_stats.lm_head_argmax_fused_q4,
                     cuda_stats.lm_head_argmax_fused_q6,
-                    cuda_stats.lm_head_argmax_generated_q6_k_q8_1_hits,
-                    cuda_stats.lm_head_argmax_generated_q6_k_q8_1_fallbacks,
                     cuda_stats.lm_head_argmax_fallbacks,
                     cuda_stats.q4k_decode_fast_hits,
                     cuda_stats.q4k_decode_fast_fallbacks,
-                    cuda_stats.q4_0_generated_mmv_hits,
-                    cuda_stats.q4_0_generated_mmv_fallbacks,
-                    cuda_stats.q4_0_generated_mm_hits,
-                    cuda_stats.q4_0_generated_mm_fallbacks,
-                    cuda_stats.q4_0_generated_pair_hits,
-                    cuda_stats.q4_0_generated_pair_fallbacks,
-                    cuda_stats.q4_0_generated_pair_q8_hits,
-                    cuda_stats.q4_0_generated_pair_q8_fallbacks,
-                    cuda_stats.q4_0_generated_down_q8_hits,
-                    cuda_stats.q4_0_generated_down_q8_fallbacks,
-                    cuda_stats.q4_0_generated_e2b_pair_q8_hits,
-                    cuda_stats.q4_0_generated_e2b_pair_q8_fallbacks,
-                    cuda_stats.q4_0_generated_e2b_down_q8_hits,
-                    cuda_stats.q4_0_generated_e2b_down_q8_fallbacks,
-                    cuda_stats.q4_0_generated_e2b_pair_only_hits,
-                    cuda_stats.q4_0_generated_e2b_pair_only_fallbacks,
-                    cuda_stats.q4_0_generated_e2b_exact_pair_f32_hits,
-                    cuda_stats.q4_0_generated_e2b_exact_pair_f32_fallbacks,
-                    cuda_stats.q4_0_generated_e2b_exact_down_f32_hits,
-                    cuda_stats.q4_0_generated_e2b_exact_down_f32_fallbacks,
-                },
-            );
-            try appendFmt(
-                allocator,
-                &cuda_out,
-                \\"q4_0_ggml_q8_1_e2b_ffn_hits":{d},
-                \\"q4_0_ggml_q8_1_e2b_ffn_fallbacks":{d},
-                \\"q4_0_ggml_q8_1_quantize_fallbacks":{d},
-                \\"q4_0_ggml_q8_1_pair_fallbacks":{d},
-                \\"q4_0_ggml_q8_1_down_fallbacks":{d},
-                \\
-            ,
-                .{
-                    cuda_stats.q4_0_ggml_q8_1_e2b_ffn_hits,
-                    cuda_stats.q4_0_ggml_q8_1_e2b_ffn_fallbacks,
-                    cuda_stats.q4_0_ggml_q8_1_quantize_fallbacks,
-                    cuda_stats.q4_0_ggml_q8_1_pair_fallbacks,
-                    cuda_stats.q4_0_ggml_q8_1_down_fallbacks,
-                },
-            );
-            try appendFmt(
-                allocator,
-                &cuda_out,
-                \\"generated_kernel_catalog_resolve_attempts":{d},
-                \\"generated_kernel_catalog_resolve_misses":{d},
-                \\"generated_kernel_catalog_hits":{d},
-                \\"generated_kernel_catalog_fallbacks":{d},
-                \\
-            ,
-                .{
-                    cuda_stats.generated_kernel_catalog_resolve_attempts,
-                    cuda_stats.generated_kernel_catalog_resolve_misses,
-                    cuda_stats.generated_kernel_catalog_hits,
-                    cuda_stats.generated_kernel_catalog_fallbacks,
                 },
             );
             try appendFmt(
@@ -5952,8 +5767,6 @@ fn writeJsonTiming(
                 \\"lm_head_argmax_q4_0_q8_1_fallbacks":{d},
                 \\"lm_head_argmax_fused_q4":{d},
                 \\"lm_head_argmax_fused_q6":{d},
-                \\"lm_head_argmax_generated_q6_k_q8_1_hits":{d},
-                \\"lm_head_argmax_generated_q6_k_q8_1_fallbacks":{d},
                 \\"lm_head_argmax_fallbacks":{d},
                 \\"mtp_verify_commit_device_hits":{d},
                 \\"mtp_verify_commit_device_fallbacks":{d},
@@ -5968,8 +5781,6 @@ fn writeJsonTiming(
                     cuda_stats.lm_head_argmax_q4_0_q8_1_fallbacks,
                     cuda_stats.lm_head_argmax_fused_q4,
                     cuda_stats.lm_head_argmax_fused_q6,
-                    cuda_stats.lm_head_argmax_generated_q6_k_q8_1_hits,
-                    cuda_stats.lm_head_argmax_generated_q6_k_q8_1_fallbacks,
                     cuda_stats.lm_head_argmax_fallbacks,
                     cuda_stats.mtp_verify_commit_device_hits,
                     cuda_stats.mtp_verify_commit_device_fallbacks,
@@ -6332,7 +6143,7 @@ fn printMetalQuantDispatchSummary(metal_snapshot: ops.BackendDebugTimingSnapshot
         },
     );
     print(
-        "metal_attention_dispatch: paged_1x={d} decode_gqa_split={d} generated_decode_1x={d} shared_decode={d} generated_flash_prefill={d} generated_flash_prefill_hd512={d} prefill_direct_kv={d} prefill_paged_kv={d} generated_rms_norm={d}\n",
+        "metal_attention_dispatch: paged_1x={d} decode_gqa_split={d} generated_decode_1x={d} shared_decode={d} generated_flash_prefill={d} generated_flash_prefill_hd512={d} prefill_direct_kv={d} prefill_paged_kv={d}\n",
         .{
             metal_snapshot.provider.metal_runtime_paged_attention_1x_calls,
             metal_snapshot.provider.metal_runtime_decode_gqa_split_calls,
@@ -6342,7 +6153,6 @@ fn printMetalQuantDispatchSummary(metal_snapshot: ops.BackendDebugTimingSnapshot
             metal_snapshot.provider.metal_runtime_generated_attention_flash_prefill_hd512_calls,
             metal_snapshot.provider.metal_runtime_attention_prefill_direct_kv_calls,
             metal_snapshot.provider.metal_runtime_attention_prefill_paged_kv_calls,
-            metal_snapshot.provider.metal_runtime_generated_rms_norm_calls,
         },
     );
     print(

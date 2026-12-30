@@ -147,7 +147,7 @@ pub const Plan = struct {
     /// apply operator overrides last, and retain physical/process admission.
     pub fn generationBudgetFloor(self: Plan, config: Config, backend_residency_bytes: usize, auxiliary: @import("../runtime/tier/memory.zig").Limits) !@import("../runtime/tier/memory.zig").Limits {
         const memory = @import("../runtime/tier/memory.zig");
-        const context_tokens = @min(@as(usize, config.max_position_embeddings), @import("../graph/quant_kernel_cuda_renderer.zig").FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxContextTokens());
+        const context_tokens = @min(@as(usize, config.max_position_embeddings), @import("antfly_tile").quant_cuda_renderer.FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxContextTokens());
         if (context_tokens < 2) return error.InvalidModelConfig;
         const component = memory.GptGenerationBudgetComponent{
             .backend = .cuda,
@@ -201,7 +201,7 @@ pub const Geometry = struct {
     /// Bound standalone execution by the installed physical query schedule.
     /// Explicit chunks and scheduler admission remain authoritative.
     pub fn prefillQueryLimit(_: Geometry) usize {
-        return @import("../graph/quant_kernel_cuda_renderer.zig").FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxQueryRows();
+        return @import("antfly_tile").quant_cuda_renderer.FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxQueryRows();
     }
 
     /// Rows an idle scheduler gives one prefill chunk. Activations are

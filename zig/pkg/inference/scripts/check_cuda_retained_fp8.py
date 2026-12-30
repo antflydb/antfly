@@ -19,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from benchmark_cuda_gqa_decode_splitk_online_prototype import Cuda, ptr, u32
+from cuda_driver import Cuda, ptr, u32
 
 
 def decode_e4m3(data):
@@ -291,7 +291,7 @@ def check(cuda):
 
 
 if __name__ == "__main__":
-    gpu = Cuda(require_sm89=False)
+    gpu = Cuda()
     try:
         check(gpu)
     finally:

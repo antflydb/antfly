@@ -290,10 +290,6 @@ fn encodeImpl(a: A, handle: *const manager.ModelHandle, documents: []const []con
     pipeline.config.batch_size = 4;
     pipeline.config.strict_max_length = true;
     pipeline.config.reject_truncation = true;
-    // Research-only (`researchFastPrefill`): pad each batch to its longest
-    // text instead of the 256-token limit. Causal attention and last-token
-    // pooling leave active rows unaffected; GEMM row counts change.
-    if (qualified.researchFastPrefill()) pipeline.config.trim_padding_to_batch_max = true;
     const cache_key = if (cache != null) PooledCache.batchKey(identity, documents, canonical, pipeline.config.trim_padding_to_batch_max) else null;
     const hit = if (cache) |entry| if (entry.key) |key| std.mem.eql(u8, &key, &cache_key.?) else false else false;
     var budget = TokenBudget{ .question_text = canonical };

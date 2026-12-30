@@ -35,13 +35,10 @@ from validate_gemma4_cuda_candidate import (
     CUBLASLT_BF16_PREFILL_COMPARISON_ENVIRONMENT,
     CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID,
     DEFAULT_CAPTURE_KV_PROMPT_HEADROOM,
-    E2B_FFN_PAIR_ONLY_COMPARISON_ENVIRONMENT,
-    EXACT_E2B_FFN_F32_COMPARISON_ENVIRONMENT,
     GEMMA4_LONG_CONTEXT_WORKLOAD,
     GENERATED_ATTENTION_KERNEL_ID,
     GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS_ENV,
     GENERATED_ATTENTION_SPLIT_KV_SPLITS_ENV,
-    GGML_Q8_1_E2B_FFN_COMPARISON_ENVIRONMENT,
     GQA_DECODE_SPLITK_ONLINE_SM89_KERNEL_ID,
     GQA_PREFILL_FLASH_F16_SM89_KERNEL_ID,
     GQA_PREFILL_TILED_F16_EXACT_KERNEL_ID,
@@ -50,11 +47,6 @@ from validate_gemma4_cuda_candidate import (
     PLE_GATE_BF16_MIRROR_FIRST_COMPARISON_ENVIRONMENT,
     PLE_GATE_BF16_MIRROR_FIRST_SM89_E2B_KERNEL_ID,
     REQUIRED_CUDA_ARTIFACTS,
-    Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID,
-    Q4_0_E2B_FFN_EXACT_KERNEL_ID,
-    Q4_0_GGML_Q8_1_E2B_FFN_KERNEL_ID,
-    Q4_0_Q8_1_E2B_FFN_PAIR_ONLY_KERNEL_ID,
-    Q4_0_Q8_1_FFN_KERNEL_ID,
     RUNTIME_CAPTURE_KV_CAPACITY_ENV,
     SCORE_PREWORK_ATTENTION_COMPARISON_ENVIRONMENT,
     SCORE_PREWORK_ATTENTION_KERNEL_ID,
@@ -263,18 +255,6 @@ def timing(
     decode_fast_fallbacks: int = 0,
     lm_argmax: int = 0,
     lm_argmax_fallbacks: int = 0,
-    generated_q6_lm_argmax: int = 0,
-    generated_q6_lm_argmax_fallbacks: int = 0,
-    ffn_pair: int = 0,
-    ffn_down: int = 0,
-    ffn_pair_fallbacks: int = 0,
-    ffn_down_fallbacks: int = 0,
-    ffn_pair_only: int = 0,
-    ffn_pair_only_fallbacks: int = 0,
-    exact_ffn_pair: int = 0,
-    exact_ffn_down: int = 0,
-    exact_ffn_pair_fallbacks: int = 0,
-    exact_ffn_down_fallbacks: int = 0,
     gqa_prefill_exact_hd256: int = 0,
     gqa_prefill_exact_hd512: int = 0,
     gqa_prefill_warp_hd256: int = 0,
@@ -286,8 +266,6 @@ def timing(
     gqa_prefill_flash_fallbacks: int = 0,
     gqa_prefill_flash_ineligible_fallbacks: int = 0,
     gqa_prefill_flash_symbol_fallbacks: int = 0,
-    ggml_e2b_ffn: int = 0,
-    ggml_e2b_ffn_fallbacks: int = 0,
     cublaslt_tuned_calls: int = 0,
     cublaslt_heuristic_calls: int = 0,
     cublaslt_api_fallbacks: int = 0,
@@ -338,18 +316,6 @@ def timing(
             "launch_attention_gqa_decode_fast_fallbacks": decode_fast_fallbacks,
             "lm_head_argmax_fused_q4_0_q8_1": lm_argmax,
             "lm_head_argmax_q4_0_q8_1_fallbacks": lm_argmax_fallbacks,
-            "lm_head_argmax_generated_q6_k_q8_1_hits": generated_q6_lm_argmax,
-            "lm_head_argmax_generated_q6_k_q8_1_fallbacks": generated_q6_lm_argmax_fallbacks,
-            "q4_0_generated_e2b_pair_q8_hits": ffn_pair,
-            "q4_0_generated_e2b_down_q8_hits": ffn_down,
-            "q4_0_generated_e2b_pair_q8_fallbacks": ffn_pair_fallbacks,
-            "q4_0_generated_e2b_down_q8_fallbacks": ffn_down_fallbacks,
-            "q4_0_generated_e2b_pair_only_hits": ffn_pair_only,
-            "q4_0_generated_e2b_pair_only_fallbacks": ffn_pair_only_fallbacks,
-            "q4_0_generated_e2b_exact_pair_f32_hits": exact_ffn_pair,
-            "q4_0_generated_e2b_exact_down_f32_hits": exact_ffn_down,
-            "q4_0_generated_e2b_exact_pair_f32_fallbacks": exact_ffn_pair_fallbacks,
-            "q4_0_generated_e2b_exact_down_f32_fallbacks": exact_ffn_down_fallbacks,
             "launch_attention_gqa_prefill_tiled_f16_exact_hd256": gqa_prefill_exact_hd256,
             "launch_attention_gqa_prefill_tiled_f16_exact_hd512": gqa_prefill_exact_hd512,
             "launch_attention_gqa_prefill_tiled_f16_warp_hd256": gqa_prefill_warp_hd256,
@@ -361,8 +327,6 @@ def timing(
             "launch_attention_gqa_prefill_flash_f16_sm89_fallbacks": gqa_prefill_flash_fallbacks,
             "launch_attention_gqa_prefill_flash_f16_sm89_ineligible_fallbacks": gqa_prefill_flash_ineligible_fallbacks,
             "launch_attention_gqa_prefill_flash_f16_sm89_symbol_fallbacks": gqa_prefill_flash_symbol_fallbacks,
-            "q4_0_ggml_q8_1_e2b_ffn_hits": ggml_e2b_ffn,
-            "q4_0_ggml_q8_1_e2b_ffn_fallbacks": ggml_e2b_ffn_fallbacks,
             "bf16_cublaslt_tuning_tuned_calls": cublaslt_tuned_calls,
             "bf16_cublaslt_tuning_heuristic_calls": cublaslt_heuristic_calls,
             "bf16_cublaslt_tuning_api_fallbacks": cublaslt_api_fallbacks,
@@ -866,7 +830,7 @@ class CandidateParityTest(unittest.TestCase):
         artifact_check.assert_called_once()
         source_command = source_check.call_args_list[0].args[0]
         self.assertEqual("/tools/zig", source_command[0])
-        self.assertIn("quant-kernel-codegen", source_command)
+        self.assertIn("tile-kernel-codegen", source_command)
         self.assertEqual("--check", source_command[-1])
         self.assertEqual(SCRIPTS.parents[1], source_check.call_args_list[0].args[-1])
         self.assertTrue(checks["generated_sources"]["passed"])
@@ -936,12 +900,9 @@ class CandidateParityTest(unittest.TestCase):
             root = pathlib.Path(temporary)
             graph = root / "zig/pkg/inference/src/graph"
             artifacts = root / "zig/pkg/inference/src/ops/cuda/artifacts"
-            generated = root / "zig/pkg/inference/src/ops/cuda/generated"
             graph.mkdir(parents=True)
             artifacts.mkdir(parents=True)
-            generated.mkdir(parents=True)
             paths = {
-                "generated_manifest": generated / "quant_kernel_artifacts.json",
                 "runtime_bundle_source": artifacts / "inference_cuda_kernels.cu",
                 "runtime_ptx": artifacts / "inference_cuda_kernels.ptx",
                 "runtime_fatbin": artifacts / "inference_cuda_kernels.fatbin",
@@ -949,7 +910,11 @@ class CandidateParityTest(unittest.TestCase):
             }
             for index, path in enumerate(paths.values(), start=1):
                 path.write_bytes(f"artifact-{index}".encode())
-            (graph / "quant_kernel_cuda_renderer.zig").write_bytes(b"renderer")
+            tile = root / "zig/lib/tile/src"
+            tile.mkdir(parents=True)
+            (tile / "quant_cuda_renderer.zig").write_bytes(b"renderer")
+            (tile / "templates").mkdir()
+            (tile / "templates/attention.cuh").write_bytes(b"template")
             (graph / "quant_kernel_compiler.zig").write_bytes(b"compiler")
             first = candidate_cuda_artifact_provenance(root)
             paths["runtime_ptx"].write_bytes(b"changed-ptx")
@@ -1160,7 +1125,7 @@ class CandidateParityTest(unittest.TestCase):
                 )
             self.assertEqual(2, run.call_count)
             source_command = run.call_args_list[0].args[0]
-            self.assertIn("quant-kernel-codegen", source_command)
+            self.assertIn("tile-kernel-codegen", source_command)
             self.assertEqual(1801, run.call_args_list[0].args[3])
             self.assertIn("--artifact-identity", run.call_args_list[1].args[0])
             self.assertEqual(1801, run.call_args_list[1].args[3])
@@ -1247,40 +1212,6 @@ class CandidateParityTest(unittest.TestCase):
                 ("ANTFLY_TEST_READBACK_MODE", "device=handoff"),
             ),
             resolve_common_environment(args, spec, candidate_environment),
-        )
-
-    def test_exact_e2b_ffn_pins_the_f32_comparison_profile(self):
-        with mock.patch.object(
-            sys,
-            "argv",
-            ["validate_gemma4_cuda_candidate.py", "--candidate", "q4-0-e2b-ffn-exact"],
-        ):
-            args = parse_args()
-        spec = resolve_candidate_spec(args)
-        self.assertEqual(
-            EXACT_E2B_FFN_F32_COMPARISON_ENVIRONMENT,
-            resolve_common_environment(
-                args, spec, resolve_candidate_environment(args, spec)
-            ),
-        )
-
-    def test_pair_only_e2b_ffn_pins_competing_routes_off(self):
-        with mock.patch.object(
-            sys,
-            "argv",
-            [
-                "validate_gemma4_cuda_candidate.py",
-                "--candidate",
-                "q4-0-q8-1-e2b-ffn-pair-only",
-            ],
-        ):
-            args = parse_args()
-        spec = resolve_candidate_spec(args)
-        self.assertEqual(
-            E2B_FFN_PAIR_ONLY_COMPARISON_ENVIRONMENT,
-            resolve_common_environment(
-                args, spec, resolve_candidate_environment(args, spec)
-            ),
         )
 
     def test_score_prework_catalog_pins_the_paged_f32_value_comparison_profile(self):
@@ -1644,25 +1575,7 @@ class CandidateParityTest(unittest.TestCase):
                     )
                 )
 
-    def test_ggml_and_cublaslt_catalog_profiles_are_typed_and_default_off(self):
-        ggml = CANDIDATE_CATALOG[Q4_0_GGML_Q8_1_E2B_FFN_KERNEL_ID]
-        self.assertEqual(
-            "ANTFLY_INFERENCE_CUDA_SM89_Q4_0_Q8_1", ggml.environment_variable
-        )
-        self.assertEqual("off", ggml.baseline_gate_value)
-        self.assertEqual("ggml-ffn-v1", ggml.candidate_gate_value)
-        self.assertEqual(
-            GGML_Q8_1_E2B_FFN_COMPARISON_ENVIRONMENT, ggml.fixed_comparison_environment
-        )
-        self.assertEqual(
-            ["q4_0_ggml_q8_1_e2b_ffn_hits"],
-            [item.name for item in ggml.required_route_counters],
-        )
-        self.assertEqual(
-            ["q4_0_ggml_q8_1_e2b_ffn_fallbacks"],
-            [item.name for item in ggml.forbidden_route_counters],
-        )
-
+    def test_cublaslt_catalog_profile_is_typed_and_default_off(self):
         cublaslt = CANDIDATE_CATALOG[CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID]
         self.assertEqual(
             "ANTFLY_INFERENCE_CUDA_CUBLASLT_BF16_TUNING_PROFILE",
@@ -1727,17 +1640,17 @@ class CandidateParityTest(unittest.TestCase):
             [counter.name for counter in spec.required_baseline_route_counters],
         )
 
-    def test_exact_e2b_ffn_rejects_overrides_of_the_f32_comparison_profile(self):
-        locked_name = "ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_ACTIVATION_Q8_1_DP4A"
+    def test_fixed_comparison_environment_rejects_candidate_and_common_overrides(self):
+        locked_name = "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL"
         with mock.patch.object(
             sys,
             "argv",
             [
                 "validate_gemma4_cuda_candidate.py",
-                "--candidate",
-                "q4-0-e2b-ffn-exact",
+                "--kernel-id",
+                CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID,
                 "--candidate-env",
-                f"{locked_name}=1",
+                f"{locked_name}=0",
             ],
         ):
             args = parse_args()
@@ -1750,10 +1663,10 @@ class CandidateParityTest(unittest.TestCase):
             "argv",
             [
                 "validate_gemma4_cuda_candidate.py",
-                "--candidate",
-                "q4-0-e2b-ffn-exact",
+                "--kernel-id",
+                CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID,
                 "--common-env",
-                f"{locked_name}=1",
+                f"{locked_name}=0",
             ],
         ):
             args = parse_args()
@@ -1882,67 +1795,6 @@ class CandidateParityTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be positive"):
             resolve_capture_kv_capacity(args)
 
-    def test_cli_selects_e2b_ffn_candidate(self):
-        with mock.patch.object(
-            sys,
-            "argv",
-            ["validate_gemma4_cuda_candidate.py", "--candidate", "q4-0-q8-1-e2b-ffn"],
-        ):
-            self.assertEqual(CandidateKind.Q4_0_Q8_1_E2B_FFN, parse_args().candidate)
-
-    def test_cli_selects_exact_e2b_ffn_candidate(self):
-        with mock.patch.object(
-            sys,
-            "argv",
-            ["validate_gemma4_cuda_candidate.py", "--candidate", "q4-0-e2b-ffn-exact"],
-        ):
-            self.assertEqual(CandidateKind.Q4_0_E2B_FFN_EXACT, parse_args().candidate)
-
-    def test_cli_selects_pair_only_e2b_ffn_candidate(self):
-        with mock.patch.object(
-            sys,
-            "argv",
-            [
-                "validate_gemma4_cuda_candidate.py",
-                "--candidate",
-                "q4-0-q8-1-e2b-ffn-pair-only",
-            ],
-        ):
-            self.assertEqual(
-                CandidateKind.Q4_0_Q8_1_E2B_FFN_PAIR_ONLY, parse_args().candidate
-            )
-
-    def test_cli_selects_pair_only_e2b_ffn_catalog_kernel(self):
-        with mock.patch.object(
-            sys,
-            "argv",
-            [
-                "validate_gemma4_cuda_candidate.py",
-                "--kernel-id",
-                Q4_0_Q8_1_E2B_FFN_PAIR_ONLY_KERNEL_ID,
-            ],
-        ):
-            args = parse_args()
-        self.assertEqual(
-            CANDIDATE_CATALOG[Q4_0_Q8_1_E2B_FFN_PAIR_ONLY_KERNEL_ID],
-            resolve_candidate_spec(args),
-        )
-
-    def test_cli_selects_q6_lm_head_candidate(self):
-        with mock.patch.object(
-            sys,
-            "argv",
-            [
-                "validate_gemma4_cuda_candidate.py",
-                "--candidate",
-                "q6-k-q8-1-lm-head-argmax",
-            ],
-        ):
-            args = parse_args()
-        self.assertEqual(CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX, args.candidate)
-        self.assertIsNone(args.model)
-        self.assertIsNone(args.model_label)
-
     def test_cli_selects_model_neutral_catalog_kernel(self):
         with mock.patch.object(
             sys,
@@ -1950,55 +1802,20 @@ class CandidateParityTest(unittest.TestCase):
             [
                 "validate_gemma4_cuda_candidate.py",
                 "--kernel-id",
-                Q4_0_Q8_1_FFN_KERNEL_ID,
+                CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID,
             ],
         ):
             args = parse_args()
             self.assertIsNone(args.candidate)
-            self.assertEqual(Q4_0_Q8_1_FFN_KERNEL_ID, args.kernel_id)
+            self.assertEqual(CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID, args.kernel_id)
             self.assertEqual(
-                CANDIDATE_CATALOG[Q4_0_Q8_1_FFN_KERNEL_ID],
+                CANDIDATE_CATALOG[CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID],
                 resolve_candidate_spec(args),
             )
             self.assertEqual(
-                resolve_candidate_spec(args), candidate_spec(Q4_0_Q8_1_FFN_KERNEL_ID)
+                resolve_candidate_spec(args),
+                candidate_spec(CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID),
             )
-
-    def test_cli_selects_exact_e2b_ffn_catalog_kernel(self):
-        with mock.patch.object(
-            sys,
-            "argv",
-            [
-                "validate_gemma4_cuda_candidate.py",
-                "--kernel-id",
-                Q4_0_E2B_FFN_EXACT_KERNEL_ID,
-            ],
-        ):
-            args = parse_args()
-        self.assertIsNone(args.candidate)
-        self.assertEqual(Q4_0_E2B_FFN_EXACT_KERNEL_ID, args.kernel_id)
-        self.assertEqual(
-            CANDIDATE_CATALOG[Q4_0_E2B_FFN_EXACT_KERNEL_ID],
-            resolve_candidate_spec(args),
-        )
-
-    def test_cli_selects_q6_model_neutral_catalog_kernel(self):
-        with mock.patch.object(
-            sys,
-            "argv",
-            [
-                "validate_gemma4_cuda_candidate.py",
-                "--kernel-id",
-                Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID,
-            ],
-        ):
-            args = parse_args()
-        self.assertIsNone(args.candidate)
-        self.assertEqual(Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID, args.kernel_id)
-        self.assertEqual(
-            CANDIDATE_CATALOG[Q6_K_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID],
-            resolve_candidate_spec(args),
-        )
 
     def test_cli_records_e4b_12b_model_and_config_labels(self):
         model = pathlib.Path("/models/google/gemma-4-12B-it-QAT-E4B.gguf")
@@ -2290,17 +2107,7 @@ class CandidateParityTest(unittest.TestCase):
             ),
         )
 
-    def test_ggml_and_cublaslt_candidate_route_attestation_is_fail_closed(self):
-        ggml = CANDIDATE_CATALOG[Q4_0_GGML_Q8_1_E2B_FFN_KERNEL_ID]
-        self.assertEqual([], validate_pair(timing(), timing(ggml_e2b_ffn=27), 64, ggml))
-        errors = validate_pair(
-            timing(),
-            timing(ggml_e2b_ffn=27, ggml_e2b_ffn_fallbacks=1),
-            64,
-            ggml,
-        )
-        self.assertIn("candidate reported SM89 GGML Q8_1 E2B FFN fallbacks: 1", errors)
-
+    def test_cublaslt_candidate_route_attestation_is_fail_closed(self):
         cublaslt = CANDIDATE_CATALOG[CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID]
         self.assertEqual(
             [],
@@ -2400,170 +2207,6 @@ class CandidateParityTest(unittest.TestCase):
             "candidate reported Q4_0 x Q8_1 LM-head argmax fallbacks: 1", errors
         )
 
-    def test_accepts_generated_q6_lm_head_candidate_with_exact_tokens_and_route(self):
-        spec = candidate_spec(CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX)
-        self.assertEqual(
-            [], validate_pair(timing(), timing(generated_q6_lm_argmax=64), 64, spec)
-        )
-
-    def test_rejects_generated_q6_lm_head_baseline_hit_missing_route_and_fallback(self):
-        spec = candidate_spec(CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX)
-        errors = validate_pair(
-            timing(generated_q6_lm_argmax=1),
-            timing(generated_q6_lm_argmax_fallbacks=1),
-            64,
-            spec,
-        )
-        self.assertIn(
-            "baseline unexpectedly used generated Q6_K x Q8_1 LM-head argmax", errors
-        )
-        self.assertIn(
-            "candidate did not use generated Q6_K x Q8_1 LM-head argmax", errors
-        )
-        self.assertIn(
-            "candidate reported generated Q6_K x Q8_1 LM-head argmax fallbacks: 1",
-            errors,
-        )
-
-    def test_accepts_e2b_ffn_candidate_when_both_routes_are_covered(self):
-        spec = candidate_spec(CandidateKind.Q4_0_Q8_1_E2B_FFN)
-        self.assertEqual(
-            [], validate_pair(timing(), timing(ffn_pair=32, ffn_down=16), 64, spec)
-        )
-
-    def test_rejects_e2b_ffn_baseline_hits_independently(self):
-        spec = candidate_spec(CandidateKind.Q4_0_Q8_1_E2B_FFN)
-        errors = validate_pair(
-            timing(ffn_pair=1, ffn_down=2),
-            timing(ffn_pair=32, ffn_down=16),
-            64,
-            spec,
-        )
-        self.assertIn(
-            "baseline unexpectedly used Q4_0 x Q8_1 generated E2B FFN pair route",
-            errors,
-        )
-        self.assertIn(
-            "baseline unexpectedly used Q4_0 x Q8_1 generated E2B FFN down route",
-            errors,
-        )
-
-    def test_rejects_e2b_ffn_partial_candidate_coverage(self):
-        spec = candidate_spec(CandidateKind.Q4_0_Q8_1_E2B_FFN)
-        pair_missing = validate_pair(timing(), timing(ffn_down=16), 64, spec)
-        down_missing = validate_pair(timing(), timing(ffn_pair=32), 64, spec)
-        self.assertIn(
-            "candidate did not use Q4_0 x Q8_1 generated E2B FFN pair route",
-            pair_missing,
-        )
-        self.assertNotIn(
-            "candidate did not use Q4_0 x Q8_1 generated E2B FFN down route",
-            pair_missing,
-        )
-        self.assertIn(
-            "candidate did not use Q4_0 x Q8_1 generated E2B FFN down route",
-            down_missing,
-        )
-        self.assertNotIn(
-            "candidate did not use Q4_0 x Q8_1 generated E2B FFN pair route",
-            down_missing,
-        )
-
-    def test_rejects_each_e2b_ffn_candidate_fallback(self):
-        spec = candidate_spec(CandidateKind.Q4_0_Q8_1_E2B_FFN)
-        errors = validate_pair(
-            timing(),
-            timing(
-                ffn_pair=32, ffn_down=16, ffn_pair_fallbacks=2, ffn_down_fallbacks=3
-            ),
-            64,
-            spec,
-        )
-        self.assertIn(
-            "candidate reported Q4_0 x Q8_1 generated E2B FFN pair fallbacks: 2", errors
-        )
-        self.assertIn(
-            "candidate reported Q4_0 x Q8_1 generated E2B FFN down fallbacks: 3", errors
-        )
-
-    def test_pair_only_e2b_ffn_requires_hits_without_fallback_or_coupled_routes(self):
-        spec = candidate_spec(CandidateKind.Q4_0_Q8_1_E2B_FFN_PAIR_ONLY)
-        self.assertEqual(
-            [], validate_pair(timing(), timing(ffn_pair_only=32), 64, spec)
-        )
-
-        errors = validate_pair(
-            timing(),
-            timing(ffn_pair_only=32, ffn_pair_only_fallbacks=1, ffn_down=1),
-            64,
-            spec,
-        )
-        self.assertIn(
-            "candidate reported generated E2B FFN pair-only fallbacks: 1", errors
-        )
-        self.assertIn("candidate reported generated E2B FFN down route: 1", errors)
-
-    def test_accepts_exact_e2b_ffn_candidate_when_both_routes_are_covered(self):
-        spec = candidate_spec(CandidateKind.Q4_0_E2B_FFN_EXACT)
-        self.assertEqual(
-            [],
-            validate_pair(
-                timing(), timing(exact_ffn_pair=32, exact_ffn_down=16), 64, spec
-            ),
-        )
-
-    def test_rejects_exact_e2b_ffn_baseline_hits_independently(self):
-        spec = candidate_spec(CandidateKind.Q4_0_E2B_FFN_EXACT)
-        errors = validate_pair(
-            timing(exact_ffn_pair=1, exact_ffn_down=2),
-            timing(exact_ffn_pair=32, exact_ffn_down=16),
-            64,
-            spec,
-        )
-        self.assertIn(
-            "baseline unexpectedly used exact F32 generated E2B FFN pair route", errors
-        )
-        self.assertIn(
-            "baseline unexpectedly used exact F32 generated E2B FFN down route", errors
-        )
-
-    def test_rejects_exact_e2b_ffn_partial_candidate_coverage(self):
-        spec = candidate_spec(CandidateKind.Q4_0_E2B_FFN_EXACT)
-        pair_missing = validate_pair(timing(), timing(exact_ffn_down=16), 64, spec)
-        down_missing = validate_pair(timing(), timing(exact_ffn_pair=32), 64, spec)
-        self.assertIn(
-            "candidate did not use exact F32 generated E2B FFN pair route", pair_missing
-        )
-        self.assertNotIn(
-            "candidate did not use exact F32 generated E2B FFN down route", pair_missing
-        )
-        self.assertIn(
-            "candidate did not use exact F32 generated E2B FFN down route", down_missing
-        )
-        self.assertNotIn(
-            "candidate did not use exact F32 generated E2B FFN pair route", down_missing
-        )
-
-    def test_rejects_each_exact_e2b_ffn_candidate_fallback(self):
-        spec = candidate_spec(CandidateKind.Q4_0_E2B_FFN_EXACT)
-        errors = validate_pair(
-            timing(),
-            timing(
-                exact_ffn_pair=32,
-                exact_ffn_down=16,
-                exact_ffn_pair_fallbacks=2,
-                exact_ffn_down_fallbacks=3,
-            ),
-            64,
-            spec,
-        )
-        self.assertIn(
-            "candidate reported exact F32 generated E2B FFN pair fallbacks: 2", errors
-        )
-        self.assertIn(
-            "candidate reported exact F32 generated E2B FFN down fallbacks: 3", errors
-        )
-
     def test_candidate_spec_requires_unique_route_counters(self):
         with self.assertRaisesRegex(ValueError, "at least one route counter"):
             CandidateSpec("cuda.test", "TEST_GATE", ())
@@ -2632,91 +2275,22 @@ class CandidateParityTest(unittest.TestCase):
         self.assertEqual("1", attention["candidate_gate_value"])
         self.assertEqual("decode", attention["route_phase"])
 
-        e2b_ffn = candidate_metadata(candidate_spec(CandidateKind.Q4_0_Q8_1_E2B_FFN))
-        self.assertEqual("q4_0_generated_e2b_pair_q8_hits", e2b_ffn["route_counter"])
-        self.assertEqual(
-            ["q4_0_generated_e2b_pair_q8_hits", "q4_0_generated_e2b_down_q8_hits"],
-            e2b_ffn["route_counters"],
-        )
-        self.assertEqual(
-            [
-                "q4_0_generated_e2b_pair_q8_fallbacks",
-                "q4_0_generated_e2b_down_q8_fallbacks",
-            ],
-            e2b_ffn["candidate_forbidden_counters"],
-        )
-
-        exact_e2b_ffn = candidate_metadata(
-            candidate_spec(CandidateKind.Q4_0_E2B_FFN_EXACT)
-        )
-        self.assertEqual(
-            "q4_0_generated_e2b_exact_pair_f32_hits", exact_e2b_ffn["route_counter"]
-        )
-        self.assertEqual(
-            [
-                "q4_0_generated_e2b_exact_pair_f32_hits",
-                "q4_0_generated_e2b_exact_down_f32_hits",
-            ],
-            exact_e2b_ffn["route_counters"],
-        )
-        self.assertEqual(
-            [
-                "q4_0_generated_e2b_exact_pair_f32_fallbacks",
-                "q4_0_generated_e2b_exact_down_f32_fallbacks",
-            ],
-            exact_e2b_ffn["candidate_forbidden_counters"],
-        )
-
-        q6_lm_head = candidate_metadata(
-            candidate_spec(CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX)
-        )
-        self.assertEqual(
-            "lm_head_argmax_generated_q6_k_q8_1_hits", q6_lm_head["route_counter"]
-        )
-        self.assertTrue(q6_lm_head["requires_explicit_model"])
-        self.assertEqual(
-            ["lm_head_argmax_generated_q6_k_q8_1_fallbacks"],
-            q6_lm_head["candidate_forbidden_counters"],
-        )
-
     def test_candidate_environment_only_changes_selected_route(self):
         attention = CANDIDATE_SPECS[CandidateKind.GENERATED_ATTENTION]
         lm_argmax = CANDIDATE_SPECS[CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX]
-        q6_lm_argmax = CANDIDATE_SPECS[CandidateKind.Q6_K_Q8_1_LM_HEAD_ARGMAX]
-        e2b_ffn = CANDIDATE_SPECS[CandidateKind.Q4_0_Q8_1_E2B_FFN]
-        exact_e2b_ffn = CANDIDATE_SPECS[CandidateKind.Q4_0_E2B_FFN_EXACT]
         env = {
             attention.environment_variable: "inherited-attention",
             lm_argmax.environment_variable: "inherited-lm",
-            q6_lm_argmax.environment_variable: "inherited-q6-lm",
-            e2b_ffn.environment_variable: "inherited-ffn",
-            exact_e2b_ffn.environment_variable: "inherited-exact-ffn",
         }
         overrides = (("ANTFLY_TEST_OVERRIDE", "candidate-only"),)
-        configure_candidate_environment(env, e2b_ffn, False, overrides)
+        configure_candidate_environment(env, lm_argmax, False, overrides)
         self.assertEqual("inherited-attention", env[attention.environment_variable])
-        self.assertEqual("inherited-lm", env[lm_argmax.environment_variable])
-        self.assertEqual("inherited-q6-lm", env[q6_lm_argmax.environment_variable])
-        self.assertEqual("inherited-exact-ffn", env[exact_e2b_ffn.environment_variable])
-        self.assertEqual("0", env[e2b_ffn.environment_variable])
+        self.assertEqual("0", env[lm_argmax.environment_variable])
         self.assertNotIn("ANTFLY_TEST_OVERRIDE", env)
-        configure_candidate_environment(env, e2b_ffn, True, overrides)
-        self.assertEqual("1", env[e2b_ffn.environment_variable])
+        configure_candidate_environment(env, lm_argmax, True, overrides)
+        self.assertEqual("inherited-attention", env[attention.environment_variable])
+        self.assertEqual("1", env[lm_argmax.environment_variable])
         self.assertEqual("candidate-only", env["ANTFLY_TEST_OVERRIDE"])
-
-    def test_exact_e2b_ffn_environment_only_changes_its_gate(self):
-        approximate = CANDIDATE_SPECS[CandidateKind.Q4_0_Q8_1_E2B_FFN]
-        exact = CANDIDATE_SPECS[CandidateKind.Q4_0_E2B_FFN_EXACT]
-        env = {
-            approximate.environment_variable: "inherited-approximate",
-            exact.environment_variable: "inherited-exact",
-        }
-        configure_candidate_environment(env, exact, False)
-        self.assertEqual("inherited-approximate", env[approximate.environment_variable])
-        self.assertEqual("0", env[exact.environment_variable])
-        configure_candidate_environment(env, exact, True)
-        self.assertEqual("inherited-approximate", env[approximate.environment_variable])
-        self.assertEqual("1", env[exact.environment_variable])
 
     def test_common_environment_applies_to_baseline_and_candidate(self):
         attention = CANDIDATE_SPECS[CandidateKind.GENERATED_ATTENTION]
@@ -2912,8 +2486,8 @@ class CandidateParityTest(unittest.TestCase):
         self.assertTrue(pathlib.Path(command[1]).is_absolute())
         self.assertTrue(pathlib.Path(command[3]).is_absolute())
 
-    def test_exact_e2b_ffn_run_case_applies_f32_locks_to_both_arms(self):
-        spec = candidate_spec(CandidateKind.Q4_0_E2B_FFN_EXACT)
+    def test_run_case_applies_fixed_comparison_locks_to_both_arms(self):
+        spec = CANDIDATE_CATALOG[CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID]
         seen_environments = []
         with tempfile.TemporaryDirectory() as temp_dir:
             args = type(
@@ -2932,7 +2506,7 @@ class CandidateParityTest(unittest.TestCase):
                 seen_environments.append(kwargs["env"])
                 timing_path = pathlib.Path(command[command.index("--json-timing") + 1])
                 timing_path.write_text(
-                    json.dumps(timing(exact_ffn_pair=1, exact_ffn_down=1)),
+                    json.dumps(timing(cublaslt_tuned_calls=1)),
                     encoding="utf-8",
                 )
                 return subprocess.CompletedProcess(command, 0, "token_ids: 0 1 2\n")
@@ -2953,7 +2527,7 @@ class CandidateParityTest(unittest.TestCase):
                     spec,
                     (),
                     4096,
-                    EXACT_E2B_FFN_F32_COMPARISON_ENVIRONMENT,
+                    CUBLASLT_BF16_PREFILL_COMPARISON_ENVIRONMENT,
                 )
                 run_case(
                     args,
@@ -2964,42 +2538,46 @@ class CandidateParityTest(unittest.TestCase):
                     spec,
                     (),
                     4096,
-                    EXACT_E2B_FFN_F32_COMPARISON_ENVIRONMENT,
+                    CUBLASLT_BF16_PREFILL_COMPARISON_ENVIRONMENT,
                 )
 
-        for name, value in EXACT_E2B_FFN_F32_COMPARISON_ENVIRONMENT:
+        for name, value in CUBLASLT_BF16_PREFILL_COMPARISON_ENVIRONMENT:
             self.assertEqual(value, seen_environments[0][name])
             self.assertEqual(value, seen_environments[1][name])
-        self.assertEqual("0", seen_environments[0][spec.environment_variable])
-        self.assertEqual("1", seen_environments[1][spec.environment_variable])
+        self.assertEqual(
+            spec.baseline_gate_value, seen_environments[0][spec.environment_variable]
+        )
+        self.assertEqual(
+            spec.candidate_gate_value, seen_environments[1][spec.environment_variable]
+        )
 
-    def test_uncatalogued_e4b_kernel_uses_explicit_route_contract(self):
+    def test_uncatalogued_kernel_uses_explicit_route_contract(self):
         with mock.patch.object(
             sys,
             "argv",
             [
                 "validate_gemma4_cuda_candidate.py",
                 "--kernel-id",
-                "cuda.quant.q4_0-q8_1.ffn.e4b-12b",
+                "cuda.custom.two-route",
                 "--candidate-environment-variable",
-                "ANTFLY_TEST_E4B_FFN",
+                "ANTFLY_TEST_TWO_ROUTE",
                 "--required-route-counters",
-                "q4_0_generated_pair_q8_hits=E4B pair,q4_0_generated_down_q8_hits=E4B down",
+                "antfly_test_first_hits=first route,antfly_test_second_hits=second route",
                 "--forbidden-route-counter",
-                "q4_0_generated_pair_q8_fallbacks=E4B pair fallback",
+                "antfly_test_first_fallbacks=first route fallback",
             ],
         ):
             spec = resolve_candidate_spec(parse_args())
         self.assertIsNone(spec.legacy_kind)
-        self.assertEqual("cuda.quant.q4_0-q8_1.ffn.e4b-12b", spec.kernel_id)
-        self.assertEqual("ANTFLY_TEST_E4B_FFN", spec.environment_variable)
+        self.assertEqual("cuda.custom.two-route", spec.kernel_id)
+        self.assertEqual("ANTFLY_TEST_TWO_ROUTE", spec.environment_variable)
         self.assertEqual(
-            ["q4_0_generated_pair_q8_hits", "q4_0_generated_down_q8_hits"],
+            ["antfly_test_first_hits", "antfly_test_second_hits"],
             [counter.name for counter in spec.required_route_counters],
         )
-        self.assertEqual("E4B pair", spec.required_route_counters[0].label)
+        self.assertEqual("first route", spec.required_route_counters[0].label)
         self.assertEqual(
-            ["q4_0_generated_pair_q8_fallbacks"],
+            ["antfly_test_first_fallbacks"],
             [counter.name for counter in spec.forbidden_route_counters],
         )
 

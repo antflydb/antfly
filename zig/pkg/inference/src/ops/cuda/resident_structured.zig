@@ -300,8 +300,43 @@ fn kernelInto(self: *Compute, request: boundary.Kernel, output: CT) !void {
     // Dimension 5 of an attention descriptor is the operands' reduced-type
     // mask: always F32 here.
     if (request.kind == .deberta_attention) params.dims[5] = 0;
+    if (self.gliner.boundary_bf16_activations and out.bf16_mirror.ptr == 0 and try mirroredEpilogue(self, request, inputs, out)) return;
     try self.launchGlinerBoundaryKernel(inputs, out.buffer, params, layout.work_items);
     self.stats.launch_other += 1;
+}
+
+/// With BF16 encoder weights, the norms and the GELU that feed their linears
+/// also store a BF16 copy of their F32 output (`bf16_mirror`), which the next
+/// linear reads instead of converting the activation. The F32 output is the
+/// boundary operator's, bit for bit. False when the epilogue is unavailable.
+fn mirroredEpilogue(self: *Compute, request: boundary.Kernel, inputs: [10]buffer.DeviceBuffer, out: anytype) !bool {
+    const centered_sum = request.kind == .add_norm_centered and request.dims[2] == 0;
+    if (request.kind != .norm and request.kind != .gelu and !centered_sum) return false;
+    const count = out.elem_count;
+    var mirror = cuda.allocDeviceBuffer(self, count * @sizeOf(u16)) catch return false;
+    const launched = blk: {
+        (switch (request.kind) {
+            .gelu => self.kernels.launchGeluErfF32Bf16Mirror(&self.ctx, out.buffer, mirror, inputs[0], count),
+            .norm => self.kernels.launchLayerNormResidualF32Bf16Mirror(&self.ctx, out.buffer, mirror, inputs[0], null, inputs[1], inputs[2], request.dims[0], request.dims[1], request.scalars[0]),
+            else => self.kernels.launchLayerNormResidualF32Bf16Mirror(&self.ctx, out.buffer, mirror, inputs[0], inputs[1], inputs[2], inputs[3], request.dims[0], request.dims[1], request.scalars[0]),
+        }) catch |err| switch (err) {
+            error.CudaKernelUnavailable => break :blk false,
+            else => {
+                cuda.releaseDeviceBuffer(self, &mirror);
+                return err;
+            },
+        };
+        break :blk true;
+    };
+    if (!launched) {
+        cuda.releaseDeviceBuffer(self, &mirror);
+        return false;
+    }
+    out.bf16_mirror = mirror;
+    out.owns_bf16_mirror = true;
+    self.stats.launch_other += 1;
+    self.stats.boundary_bf16_mirror_epilogues += 1;
+    return true;
 }
 
 fn kernel(self: *Compute, request: boundary.Kernel) !CT {
@@ -2199,6 +2234,96 @@ test "CUDA boundary retained forward transposes match pinned head dots and gradi
     else
         "493ecb9fe8ba5af61a55eabb753ce5858b96c34507a248a30233d30099008251";
     try std.testing.expectEqualStrings(expected, &std.fmt.bytesToHex(digest, .lower));
+}
+
+test "CUDA BF16 mirror epilogues keep the boundary operators' F32 bits and store RNE BF16" {
+    const a = std.testing.allocator;
+    var device = try @import("../../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    const self = device.backend;
+    const cb = self.computeBackend();
+    if (self.kernels.layer_norm_residual_f32_bf16_mirror == null or self.kernels.gelu_erf_f32_bf16_mirror == null) return error.SkipZigTest;
+    const Rne = struct {
+        fn bf16(value: f32) u16 {
+            const bits: u32 = @bitCast(value);
+            if (std.math.isNan(value)) return @intCast((bits >> 16) | 0x40);
+            const rounded = bits + 0x7fff + ((bits >> 16) & 1);
+            return @intCast(rounded >> 16);
+        }
+    };
+    for ([_][2]usize{ .{ 1, 768 }, .{ 7, 768 }, .{ 9, 100 }, .{ 33, 768 }, .{ 61, 3072 } }) |shape| {
+        const rows = shape[0];
+        const width = shape[1];
+        const count = rows * width;
+        const x = try a.alloc(f32, count);
+        defer a.free(x);
+        const r = try a.alloc(f32, count);
+        defer a.free(r);
+        const g = try a.alloc(f32, width);
+        defer a.free(g);
+        const bt = try a.alloc(f32, width);
+        defer a.free(bt);
+        var prng = std.Random.DefaultPrng.init(rows * 131 + width);
+        const random = prng.random();
+        for (x) |*v| v.* = random.floatNorm(f32) * 3;
+        for (r) |*v| v.* = random.floatNorm(f32);
+        for (g) |*v| v.* = 1 + random.floatNorm(f32) * 0.1;
+        for (bt) |*v| v.* = random.floatNorm(f32) * 0.1;
+        const xt = try upload(self, f32, x, &.{@intCast(count)}, .{});
+        defer cb.free(xt);
+        const rt = try upload(self, f32, r, &.{@intCast(count)}, .{});
+        defer cb.free(rt);
+        const gt = try upload(self, f32, g, &.{@intCast(width)}, .{});
+        defer cb.free(gt);
+        const bt_t = try upload(self, f32, bt, &.{@intCast(width)}, .{});
+        defer cb.free(bt_t);
+        for ([_]boundary.Kind{ .norm, .add_norm_centered, .gelu }) |kind| {
+            var request = boundary.Kernel{ .kind = kind };
+            switch (kind) {
+                .norm => {
+                    request.inputs[0] = xt;
+                    request.inputs[1] = gt;
+                    request.inputs[2] = bt_t;
+                    request.dims[0] = @intCast(rows);
+                    request.dims[1] = @intCast(width);
+                    request.scalars[0] = 1e-7;
+                },
+                .add_norm_centered => {
+                    request.inputs[0] = xt;
+                    request.inputs[1] = rt;
+                    request.inputs[2] = gt;
+                    request.inputs[3] = bt_t;
+                    request.dims[0] = @intCast(rows);
+                    request.dims[1] = @intCast(width);
+                    request.scalars[0] = 1e-7;
+                },
+                else => {
+                    request.inputs[0] = xt;
+                    request.dims[0] = @intCast(count);
+                },
+            }
+            self.gliner.boundary_bf16_activations = false;
+            const plain = try kernel(self, request);
+            defer cb.free(plain);
+            self.gliner.boundary_bf16_activations = true;
+            const mirrored = try kernel(self, request);
+            defer cb.free(mirrored);
+            self.gliner.boundary_bf16_activations = false;
+            const expected = try a.alloc(f32, count);
+            defer a.free(expected);
+            const actual = try a.alloc(f32, count);
+            defer a.free(actual);
+            try cb.boundaryDownload(plain, expected);
+            try cb.boundaryDownload(mirrored, actual);
+            try std.testing.expectEqualSlices(u32, @ptrCast(expected), @ptrCast(actual));
+            const mirror_buffer = tensor(mirrored).bf16_mirror;
+            try std.testing.expect(mirror_buffer.ptr != 0);
+            const halves = try a.alloc(u16, count);
+            defer a.free(halves);
+            try mirror_buffer.copyToHost(&self.ctx, std.mem.sliceAsBytes(halves));
+            for (actual, halves) |value, half| try std.testing.expectEqual(Rne.bf16(value), half);
+        }
+    }
 }
 
 test "CUDA boundary frozen span features match pinned feature bits" {

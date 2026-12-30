@@ -160,7 +160,6 @@ pub const native_rerank = @import("native_rerank.zig");
 pub const native_transcribe = @import("native_transcribe.zig");
 pub const native_qwen4_ops = @import("native_qwen4_ops.zig");
 pub const native_gguf_merge = @import("native_gguf_merge.zig");
-pub const native_quant_kernel_codegen = @import("native_quant_kernel_codegen.zig");
 /// antfly-inference-dev architecture subcommands; nothing in serving or the
 /// `antfly` CLI references it.
 pub const dev = @import("dev/root.zig");
@@ -180,7 +179,6 @@ pub const native_inspect = @import("native_inspect.zig");
 pub const cuda_info = @import("cuda_info.zig");
 pub const cuda_microbench = @import("bench/cuda_microbench.zig");
 pub const cuda_attention_diff = @import("quant_kernel_cuda_attention_diff.zig");
-pub const cuda_ffn_diff = @import("quant_kernel_cuda_ffn_diff.zig");
 pub const cuda_nvrtc = @import("ops/cuda/nvrtc.zig");
 pub const metal_runtime = @import("backends/metal_runtime.zig");
 pub const native_compute = struct {
@@ -389,7 +387,6 @@ test {
     _ = native_export;
     _ = native_quantize;
     _ = kernel_jit_profile_output;
-    _ = native_quant_kernel_codegen;
     // Evidence serialization and policy tests also run without a CUDA device.
     _ = cuda_microbench;
     _ = native_export_gguf;
@@ -460,7 +457,6 @@ test {
     if (build_options.enable_cuda) {
         _ = cuda_info;
         _ = cuda_attention_diff;
-        _ = cuda_ffn_diff;
         _ = cuda_nvrtc;
         _ = native_compute.cuda;
         _ = @import("ops/cuda/families/gemma4/a4b_prepared_pack.zig");

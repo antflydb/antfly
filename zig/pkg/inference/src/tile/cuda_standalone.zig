@@ -481,7 +481,7 @@ pub const relative_score_softmax = nativeProfile("relative_score_softmax_f32", "
 pub const quant_plane_f16_entries = .{ .q4_k = "antfly_q4_k_plane_f16", .q6_k = "antfly_q6_k_plane_f16" };
 pub const quant_plane_f16 = nativeProfile("quant_plane_f16", "quant_plane_f16.ptx", "quant_plane_f16.cu", 80, quant_plane_f16_entries, &.{ "--fmad=false", "-std=c++17" });
 
-pub const grouped_bf16_matmul_entries = .{ .bf16 = "antfly_bf16_grouped_mm", .bf16_staged = "antfly_bf16_grouped_mm_staged", .gated = "antfly_bf16_grouped_gated_mm", .weighted = "antfly_bf16_grouped_weighted_mm", .route_sum = "antfly_bf16_route_sum" };
+pub const grouped_bf16_matmul_entries = .{ .bf16 = "antfly_bf16_grouped_mm", .bf16_staged = "antfly_bf16_grouped_mm_staged", .gated = "antfly_bf16_grouped_gated_mm", .weighted = "antfly_bf16_grouped_weighted_mm", .route_sum = "antfly_bf16_route_sum", .bf16_paired = "antfly_bf16_grouped_mm_paired" };
 /// The final-logit softcap over logits rounded to BF16 values (`lib/tile`
 /// `logit_softcap`): the BF16 runtimes' published logits, read in place.
 /// (BF16-valued router logits are a selector of the shared `route_select`
@@ -518,7 +518,6 @@ pub const dense_q4_0_i8_projection = nativeProfile("dense_q4_0_i8_projection", "
 // the Memorilla runner. The attention and adapter schedules are independent.
 pub const memorilla_entries = .{
     .tiled = "memorilla_gqa_prefill_tiled_f32",
-    .flash = "memorilla_gqa_prefill_flash_bf16",
     .lora = "memorilla_lora_up_add_f32",
 };
 pub const memorilla = nativeProfile("memorilla", "memorilla_tiled_prefill.ptx", "memorilla_tiled_prefill.cu", 121, memorilla_entries, &.{"-std=c++17"});

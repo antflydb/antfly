@@ -593,12 +593,12 @@ Q2/Q3/Q4/Q5/Q6/Q8 families, plus opt-in generated RMSNorm, decode-1x paged
 attention, and flash-prefill attention. `QUANT_KERNEL_COMPILER.md` is the
 authoritative route and evidence inventory.
 
-Use `zig build quant-kernel-codegen -- --check` to verify generated sources and
-manifests, or `zig build quant-kernel-codegen -- --write` after intentionally
-changing the spec. Standalone generated CUDA source files are never direct
-artifact inputs. The canonical `artifacts/inference_cuda_kernels.cu` contains
+Use `zig build tile-kernel-codegen -- --check` to verify generated regions, or
+`zig build tile-kernel-codegen -- --write` after intentionally changing the
+spec. Generated artifacts have no standalone checked-in copies; they render in
+memory. The canonical `artifacts/inference_cuda_kernels.cu` contains
 both benchmark-qualified generated kernels and a compiler-managed region of
-default-off, runtime-wired dev candidates; the manifest records the distinction.
+default-off, runtime-wired dev candidates; the artifact registry records the distinction.
 Promotion requires correctness and sequential benchmark evidence, then CUDA
 13.2 artifact regeneration.
 
@@ -2474,12 +2474,7 @@ CUDA-present tests:
 
 Gemma 4 CUDA decode can opt into the generated head-dimension-256 online
 softmax attention kernel with
-`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1`. The generated Q4_0
-Q8_1 pair/down FFN kernels accept runtime row, input, and output dimensions,
-but the fused Q8_1 precompute route remains experimental because its long-run
-E2B throughput gate is slower than the established FFN route. Enable it with
-`ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE=1`; force it
-off with `ANTFLY_INFERENCE_CUDA_DISABLE_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE=1`.
+`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1`.
 
 Server continuous batching is typed configuration and defaults off:
 

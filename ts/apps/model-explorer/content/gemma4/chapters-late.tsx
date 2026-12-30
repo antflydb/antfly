@@ -56,9 +56,9 @@ export function Gemma4LateChapters({ spec, routes, kernelCensus }: ChaptersProps
         >
           <p>
             One schedule table describes every route as <code>format × row_bucket × epilogue</code>{" "}
-            plus tuning knobs; one renderer expands each row through a shared MSL skeleton into
-            checked-in <code>.metal</code> files. The command{" "}
-            <code>zig build quant-kernel-codegen -- --check</code> checks regeneration consistency.
+            plus tuning knobs; one renderer expands each row through a shared MSL skeleton into the
+            generated region of <code>metal_kernels.m</code>. The command{" "}
+            <code>zig build tile-kernel-codegen -- --check</code> checks regeneration consistency.
             This describes the static code-generation path; the repository also has an optional
             runtime kernel-JIT subsystem with separate mode and qualification controls.
           </p>

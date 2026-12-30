@@ -314,7 +314,7 @@ pub fn runFromArgs(
     if (std.mem.eql(u8, args[0], "gguf-merge")) return inference.native_gguf_merge.main(allocator, init.io, args[1..]);
     // Kernel generation and CUDA kernel benchmarks are architecture
     // independent and dev-only: they ship in no production CLI.
-    if (std.mem.eql(u8, args[0], "quant-kernel-codegen")) return inference.native_quant_kernel_codegen.main(allocator, init.io, args[1..]);
+    if (std.mem.eql(u8, args[0], "wgsl-quant-fixtures")) return writeWgslQuantFixtures(allocator, init.io, args[1..]);
     if (std.mem.eql(u8, args[0], "bench-cuda")) return inference.cuda_microbench.main(allocator, init.io, args[1..]);
     if (std.mem.eql(u8, args[0], "cuda-check")) return inference.cuda_info.checkMain(allocator, init.io, args[1..]);
     if (std.mem.eql(u8, args[0], "metal-info")) return inference.printMetalInfo();
@@ -327,6 +327,17 @@ pub fn runFromArgs(
     if (!std.mem.eql(u8, args[0], "--help") and !std.mem.eql(u8, args[0], "-h") and !std.mem.eql(u8, args[0], "help"))
         print("unknown command for a -Ddev-architectures build: {s}\n", .{args[0]});
     printUsage(usage_name);
+}
+
+/// Conformance data for web/test-webgpu-quant-conformance.mjs (not checked in).
+fn writeWgslQuantFixtures(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    if (args.len != 1) {
+        print("usage: antfly-inference-dev wgsl-quant-fixtures <fixtures.bin>\n", .{});
+        return error.InvalidArguments;
+    }
+    const data = try inference.graph.quant_kernel_wgsl_renderer.renderFixtures(allocator);
+    defer allocator.free(data);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[0], .data = data });
 }
 
 fn runCommand(
@@ -890,7 +901,7 @@ fn printArchitectureIndependentUsage() void {
     print(
         \\Development commands (every build):
         \\  gguf-merge <first-shard.gguf> <output.gguf>  Merge a split GGUF checkpoint into one file
-        \\  quant-kernel-codegen [--check|--write|...]    Verify or rewrite dev-generated quant kernel sources
+        \\  wgsl-quant-fixtures <fixtures.bin>            Write WebGPU quant shader conformance data
         \\  bench-cuda [options]                          Benchmark CUDA kernel shapes and record kernel evidence
         \\  cuda-check <check>...                         CUDA kernel smoke checks and Gemma 4 GGUF/HF weight parity
         \\  metal-info                                    Inspect Metal build and device availability

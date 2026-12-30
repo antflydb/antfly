@@ -1367,10 +1367,10 @@ tools by their former commands:
 | `diffusiongemma-ops <dir> <prompt> ...` | `diffusion_gemma generate --model <dir> <prompt> ...` |
 | `a4b-pack <dir> ...` (also `antfly inference a4b-pack`) | `gpt pack --model <dir> ...` |
 | `extract` / `transcribe` / `generate` for one model | `gliner extract`, `whisper transcribe`, `parakeet transcribe`, `gpt generate` |
-| `antfly inference quant-kernel-codegen ...` | `antfly-inference-dev quant-kernel-codegen ...` or `zig build quant-kernel-codegen -- ...` (architecture independent, in every dev build) |
+| `antfly inference quant-kernel-codegen ...` | Retired; `zig build tile-kernel-codegen -- ...` is the one kernel generator, and the WebGPU quant fixtures are `antfly-inference-dev wgsl-quant-fixtures <path>` |
 | `antfly inference bench-cuda ...` | `antfly-inference-dev bench-cuda ...` (architecture independent, in every dev build) |
 | `antfly inference metal-info` | `antfly-inference-dev metal-info` (architecture independent, in every dev build) |
-| `antfly inference cuda-info --e4b-q8-prefill-smoke`, `--gguf-meta`, `--gemma4-parity`, `--gemma4-hf-parity`, `--gemma4-cross-parity`, `--gemma4-cross-rmse`, `--gemma4-cross-layer0` | `antfly-inference-dev cuda-check <same flags>` (architecture independent, in every dev build); the shipped `cuda-info` keeps the device probe, `--smoke` and `--artifact-identity` |
+| `antfly inference cuda-info --gguf-meta`, `--gemma4-parity`, `--gemma4-hf-parity`, `--gemma4-cross-parity`, `--gemma4-cross-rmse`, `--gemma4-cross-layer0` | `antfly-inference-dev cuda-check <same flags>` (architecture independent, in every dev build); the shipped `cuda-info` keeps the device probe, `--smoke` and `--artifact-identity` |
 | `antfly inference smoke <target> <prompt> --draft-model <draft>` | `antfly-inference-dev gpt mtp-pair --model <target> <draft>` |
 | `antfly inference smoke <dir> <prompt> --inspect-only` | `antfly-inference-dev inspect <dir>` (architecture independent, in every dev build; GGUF only). The shipped `antfly` CLI has no `smoke` or `inspect` |
 | `antfly inference smoke <dir> <prompt> [--max-tokens N ...]` (generation) | `antfly inference generate <dir> <prompt> ...`; smoke's own load and decode loop is gone |
@@ -3109,9 +3109,9 @@ the device has room. All change the sums, so the A4B continuations were
 requalified against llama.cpp rather than against the earlier ids.
 
 - **Flash attention.** The Q16 flash kernels attend every chunk of 512
-  rows or more (`ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL=off` restores the
-  paged two-stage kernels). Attention at 3,477 tokens goes from 785 to
-  151 ms.
+  rows or more, the only route for Gemma 4 on SM121 (the environment
+  switch and its per-head and dense modes are removed). Attention at
+  3,477 tokens goes from 785 to 151 ms.
 - **Packed expert planes.** The routed tiles on the raw GGUF layout need a
   second MMA a block to reproduce the row kernels' half-block sums. The
   packed planes are a second copy of the expert weights laid out for one
@@ -17220,6 +17220,133 @@ deleted, with their launchers and tests:
 `embedding_gemma2_rms_norm_bf16` stays, as the packed-heads test's
 reference. EmbeddingGemma 2 text kernels wait for its port to plans, and
 the vision tower waits for the shared vision block.
+
+### Retiring quant-kernel-codegen, 2026-12-29
+
+Branch `plan-2106-tilemove2`. Goal: one kernel generator, tile-kernel-codegen.
+An audit found the quant generator itself dev-only, but most of its library
+is production runtime JIT. CUDA's `emitRuntimeArtifactSource` renders matmul,
+attention, flash prefill and split-K decode kernels through the CUDA renderer
+for NVRTC. Metal JIT and exact-shape tuning go through the Metal renderer. The
+artifact registry's `production_enabled` / `runtime_default_enabled` gate
+routes. So the renderers move to lib/tile as runtime emitters rather than
+being deleted. The standalone generated `.cu`/`.metal` copies, the four
+`quant_kernel_*.json` manifests, `quant_kernel_model_catalog`, the promotion
+strings and the evidence embeds are not read in production, and go with the
+generator.
+
+Moved to lib/tile so far, with byte-identical region text (only markers
+change):
+- boundary operators, the training attention replay phases and the Metal
+  attention phase macros (22 regions);
+- the quant WGSL shaders and `metal_param_abi.h`, now written by the tile
+  generator;
+- the dispatch model, op descriptors and kernel schedules
+  (`quant_dispatch`, `quant_kernel_op`, `quant_kernel_schedule`);
+- the CUDA and Metal renderers with their helpers and templates
+  (`quant_cuda_renderer`, `quant_metal_renderer`, `lib/tile/src/templates`);
+- the shared CUDA helper region, the Metal compatibility paged attention
+  region and the CUDA attention region (rendered from an ordered kernel list
+  that a compiler test checks against the registry).
+
+Deleted with the Q4_0 deletion branch, whose runtime callers it removed
+first: the promoted Q4_0 mmv, mm, pair and pair-q8 programs, the E2B
+q8_1/GGML/exact candidates, the GGML q8_1 quantizer, policy and dot form,
+the tile32_w5 gated pair shells, and the e4b attention and one-row down
+tiles. The kernel-cleanup branch deletes the Q6_K argmax dev candidates and
+the generated Metal decode-1x and RMSNorm kernels.
+
+The Metal runtime quant region then moved too (tile region
+`quant_metal.runtime_region`), so quant-kernel-codegen owned no region.
+
+Retired (23bd35fbcf): the exe, `native_quant_kernel_codegen.zig`,
+`quant_kernel_model_catalog`, the 45 standalone `.cu`/`.metal` copies, the
+four `quant_kernel_*.json` manifests with their serializers, and
+`kernel_source_owner` (compact/expand of stored copies). Artifacts render in
+memory (`quant_kernel_compiler.renderArtifactSource`). Before the copies went,
+a Debug test checked the render against every checked-in copy byte for byte.
+It passed on all of them. The generator's other modes moved:
+
+| Was (quant-kernel-codegen) | Now |
+|---|---|
+| `--check` / `--write` | `tile-kernel-codegen` (the test step depends on its check) |
+| `--inventory` | `tile-kernel-codegen --inventory` (regions, whole files, Metal routes) |
+| `--check-metal` | `quant-kernel-metal-runtime-check --offline-compile` (27 artifacts + 25 schedule renders) |
+| `--emit-wgsl-fixtures` | `antfly-inference-dev wgsl-quant-fixtures` |
+| generated score-prework `.cu` for the paged-attention diff | `tile-kernel-codegen --emit-cuda-attention <kind> <path>` |
+| `--inspect-model` / `--check-model` | deleted |
+
+Follow-ups on the same branch:
+- 52d514fe5b: regen-cuda-artifacts no longer requires the deleted dev region.
+  Since 82aae6ff13 that requirement had failed every source-policy check and
+  regeneration.
+- e56d1b6d4f: the microkernel op kind is deleted. Promotion is
+  `production_enabled`, with a test that every production artifact carries
+  passing evidence. Stale test pins from the Q4_0 deletion are fixed.
+- 46c5229b4e: `attention.disentangled_rows_f32` loses its boundary mode. The
+  kernel takes 10 parameters now, so its images come from the image series'
+  next regeneration.
+- 75308957f3: model-explorer reads its Metal routes from the inventory.
+
+Not done:
+- The Q4_0 down q8_1 promotion evidence still records the source fingerprint
+  from before 9b95495660. Two Debug tests fail until the image series
+  remeasures or deletes it.
+- The committed CUDA images predate the boundary ABI change and the Q4_0 and
+  Q6_K dev deletions.
+
+### E4B's 2560-wide Q6_K head, staged
+
+The fused 2560 head (`antfly_linear_q6_k_q8_1_argmax_rows_stage1_staged_rb10`)
+flipped one near-tie token at 130,898 tokens. Two Debug CUDA tests show the
+head and its q8_1 input are exact:
+- the fused head gives the unfused head's token across exact and near ties,
+  suppression and 24 seeds;
+- the 2560 RMS q8_1 mirror equals quantizing the norm's F32 output.
+
+The served discriminator then put the flip on plain-KV pipelining. With
+`ANTFLY_GPT_PLAIN_KV_PIPELINE=0` the fused head matches the unfused base. The
+repro went to the plan memory/replay owner.
+
+A staged F32 head (`antfly_linear_q6_k_q8_1_f32_rows_staged_rb10`) shares the
+staged argmax head's tile copy and column products. It folds the warp
+partials from the first partial, so its logits equal `tile8_e4b` bit for bit
+(u32 test, 8 seeds, zero blocks). It is the 2560 F32 head route for aligned
+weights.
+
+Kernel level, GB10, quiet GPU, no gate, 2560 × 262,144 Q6_K, each call
+including the q8_1 quantize, best of 3 × 100 calls:
+
+| Head | µs per call |
+|---|---|
+| quantize + `tile8_e4b` (before) | 3,075 |
+| quantize + staged F32 (after) | 2,317 |
+| fused staged argmax + reduce | 2,360 |
+
+Not done: served E4B timing on the new image.
+
+### Shared decode attention follows the live length
+
+Since 18f6b76410 the planned step's KV capacity is the whole reservation, and
+the shared decode grid covers that capacity. Every empty 128-key chunk still
+loaded Q, ran its barriers and reductions, and the combine walked every
+chunk. LightOnOCR-3's 4,096 page went from 28.5 to 39.6 s.
+
+Fix, CUDA dialect of `attention.decode_shared_cuda`:
+- a CTA whose chunk holds no live key returns before loading anything;
+- the combine reads the length from the step words and folds only the live
+  chunks.
+
+Skipped chunks contributed exact zeros. A Debug test compares a 97-chunk
+capacity grid with the live-length grid bit for bit, from 1 to 12,303 keys
+and with a window.
+
+Exposure: every planned CUDA decoder on paged F16 KV through
+`gqaPagedAttentionInto` (Qwen3.5/LightOnOCR, Gemma 4, Inkling 2, the Decider,
+DiffusionGemma).
+
+Not done: the served A/B, and the over-1,024-chunk decline (reservations
+past 131,072 tokens still decline to the slower kernel).
 
 ## The Decider on plans, round two, 2026-12-28
 

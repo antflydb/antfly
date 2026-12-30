@@ -1035,10 +1035,6 @@ pub fn prepareWithOptions(
     // The qualified managed path owns fresh KV and eager request state. The
     // generic SM121 capture defaults are for other serving profiles.
     if (model_manifest.memorilla_profile != null) cuda_compute.capture_gates = .{};
-    if (model_manifest.memorilla_profile != null and memorilla_qualification.researchFastPrefill()) {
-        cuda_compute.kernels.memorilla_research_fast_prefill = true;
-        std.log.info("memorilla_research_attention: cooperative f32 prefill (not a qualified identity) path={s}", .{model_path});
-    }
     if (model_manifest.memorilla_profile == .qwen3_decoder_f32_kv_f32_v1) {
         if (cuda_compute.cublaslt) |*blas| blas.memorilla_f32_prefill = true;
     }

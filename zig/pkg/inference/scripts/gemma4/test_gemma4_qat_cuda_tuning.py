@@ -312,14 +312,8 @@ class Gemma4QatCudaTuningTest(unittest.TestCase):
         self.assertEqual(
             "1", environment["ANTFLY_INFERENCE_CUDA_GREEDY_PENDING_TOKEN_READBACK"]
         )
-        self.assertEqual(
-            "0", environment["ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX"]
-        )
-        self.assertEqual(
-            "0", environment["ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT"]
-        )
-        self.assertEqual(
-            "0", environment["ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY"]
+        self.assertNotIn(
+            "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX", environment
         )
         self.assertEqual("1", environment["ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN"])
         self.assertEqual("0", environment["ANTFLY_INFERENCE_CUDA_TEMP_SLOT_PERIOD"])
@@ -423,103 +417,12 @@ class Gemma4QatCudaTuningTest(unittest.TestCase):
             "0", environment["ANTFLY_INFERENCE_CUDA_GREEDY_PENDING_TOKEN_READBACK"]
         )
 
-    def test_generated_q6_lm_head_gate_honors_ambient_override(self):
+    def test_q8_routes_honor_explicit_overrides(self):
         environment = configured_environment(
-            ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX="1",
-        )
-        self.assertEqual(
-            "1", environment["ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX"]
-        )
-
-    def test_exact_e2b_ffn_gate_honors_ambient_override(self):
-        environment = configured_environment(
-            ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT="1",
-        )
-        self.assertEqual(
-            "1", environment["ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT"]
-        )
-
-    def test_pair_only_e2b_ffn_gate_honors_ambient_override(self):
-        environment = configured_environment(
-            ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY="1",
-        )
-        self.assertEqual(
-            "1", environment["ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY"]
-        )
-
-    def test_e2b_ffn_candidate_modes_are_mutually_exclusive(self):
-        cases = (
-            {
-                "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN": "1",
-                "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY": "1",
-            },
-            {
-                "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT": "1",
-                "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY": "1",
-            },
-            {
-                "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_CATALOG_FFN_CANDIDATES": "1",
-                "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT": "1",
-            },
-        )
-        for overrides in cases:
-            with self.subTest(overrides=overrides):
-                environment = os.environ.copy()
-                environment.update(overrides)
-                completed = subprocess.run(
-                    [
-                        "bash",
-                        "-c",
-                        'source "$1"; gemma4_qat_cuda_tuning_env 777',
-                        "bash",
-                        str(TUNING_SCRIPT),
-                    ],
-                    check=False,
-                    capture_output=True,
-                    env=environment,
-                    text=True,
-                )
-                self.assertEqual(2, completed.returncode)
-                self.assertIn("mutually exclusive", completed.stderr)
-
-    def test_e2b_ffn_candidate_modes_reject_invalid_boolean(self):
-        environment = os.environ.copy()
-        environment["ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY"] = (
-            "sometimes"
-        )
-        completed = subprocess.run(
-            [
-                "bash",
-                "-c",
-                'source "$1"; gemma4_qat_cuda_tuning_env 777',
-                "bash",
-                str(TUNING_SCRIPT),
-            ],
-            check=False,
-            capture_output=True,
-            env=environment,
-            text=True,
-        )
-        self.assertEqual(2, completed.returncode)
-        self.assertIn(
-            "invalid generated E2B FFN pair-only candidate value", completed.stderr
-        )
-
-    def test_f32_ffn_comparison_q8_routes_honor_explicit_overrides(self):
-        environment = configured_environment(
-            ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE="0",
             ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_DP4A="0",
             ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_Q8_1_DP4A="0",
             ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_ACTIVATION_Q8_1_DP4A="0",
             ANTFLY_INFERENCE_CUDA_Q4_0_GATED_DOWN_Q8_1_DP4A="0",
-            ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN="0",
-            ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT="1",
-        )
-        self.assertEqual(
-            "0",
-            environment[
-                "ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE"
-            ],
         )
         self.assertEqual(
             "0", environment["ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_DP4A"]
@@ -530,12 +433,6 @@ class Gemma4QatCudaTuningTest(unittest.TestCase):
         )
         self.assertEqual(
             "0", environment["ANTFLY_INFERENCE_CUDA_Q4_0_GATED_DOWN_Q8_1_DP4A"]
-        )
-        self.assertEqual(
-            "0", environment["ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN"]
-        )
-        self.assertEqual(
-            "1", environment["ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT"]
         )
 
 

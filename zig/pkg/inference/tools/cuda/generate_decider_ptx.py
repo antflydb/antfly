@@ -14,7 +14,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regenerate the Decider CUDA family PTX with NVRTC 12.8 (SM80+ portable image)."""
+"""Regenerate the Decider CUDA family PTX with NVRTC 13.0 (SM80+ portable image).
+
+Every checked-in PTX is built with CUDA 13.0 (PTX ISA 9.0), the toolkit the
+Driver API 13.0 contract admits.
+"""
 
 import argparse
 import ctypes as c
@@ -27,12 +31,12 @@ p.add_argument(
     choices=["decider_attention", "decider_delta", "decider_activation"],
     default="decider_attention",
 )
-p.add_argument("--nvrtc", default="libnvrtc.so.12")
+p.add_argument("--nvrtc", default="libnvrtc.so.13")
 p.add_argument(
     "--include",
     action="append",
     required=True,
-    help="CUDA 12.8 include directory (repeat for crt headers)",
+    help="CUDA 13.0 include directory (repeat for crt headers)",
 )
 a = p.parse_args()
 root = Path(__file__).resolve().parents[2] / "src/ops/cuda"
@@ -70,7 +74,7 @@ if a.kernel == "decider_delta":
 
 major, minor = c.c_int(), c.c_int()
 check(lib.nvrtcVersion(c.byref(major), c.byref(minor)))
-assert (major.value, minor.value) == (12, 8), "use NVRTC 12.8"
+assert (major.value, minor.value) == (13, 0), "use NVRTC 13.0"
 check(
     lib.nvrtcCreateProgram(
         c.byref(program), program_source, f"{a.kernel}.cu".encode(), 0, None, None

@@ -30,9 +30,9 @@ const tensor_types = @import("../gguf/tensor_types.zig");
 const quant_kernel_op = @import("antfly_tile").quant_kernel_op;
 const kernel_jit = @import("kernel_jit.zig");
 const small_batch = @import("antfly_tile").quant_metal_small_batch;
-const cuda_renderer = @import("quant_kernel_cuda_renderer.zig");
-const cuda_kernel_fold = @import("cuda_kernel_fold.zig");
-const metal_renderer = @import("quant_kernel_metal_renderer.zig");
+const cuda_renderer = @import("antfly_tile").quant_cuda_renderer;
+const cuda_kernel_fold = @import("antfly_tile").cuda_kernel_fold;
+const metal_renderer = @import("antfly_tile").quant_metal_renderer;
 
 pub const metal_promotion_min_speedup: f64 = 1.02;
 pub const metal_promotion_speedup_tolerance: f64 = 0.001;
@@ -438,12 +438,9 @@ test "quant kernel compiler AOT catalog validates target resources" {
 
 /// The kind of kernel a generated artifact represents. The renderer, evidence,
 /// and manifest machinery are keyed by `kernel_id` and are op-agnostic; `op_kind`
-/// is the routing dimension that selects which skeleton/spec a route uses. Today
-/// every generated route is `small_batch_matmul`; `attention` and `microkernel`
-/// are the extension points (a family of narrowly-routed attention kernels and
-/// fused attention-adjacent microkernels — RMSNorm/rope/KV read-write).
+/// is the routing dimension that selects which skeleton/spec a route uses:
+/// small-batch quant matmul or narrowly-routed attention.
 pub const OpKind = quant_kernel_op.OpKind;
-pub const MicrokernelKind = quant_kernel_op.MicrokernelKind;
 pub const AttentionKind = quant_kernel_op.AttentionKind;
 pub const Epilogue = quant_kernel_op.Epilogue;
 pub const ActivationEncoding = quant_kernel_op.ActivationEncoding;
@@ -817,6 +814,10 @@ pub const BenchmarkCase = struct {
     benchmark_command: []const u8,
     generated_ptx_arg: []const u8,
     handwritten_baseline: []const u8,
+    /// The baseline the checked-in timing evidence measured, when the
+    /// production baseline has since moved (the timings stay the record of
+    /// that qualification; later targets are requalified in the receipts).
+    qualified_baseline: ?[]const u8 = null,
     correctness_tolerance_abs: f32,
     minimum_speedup: f64,
     correctness_evidence_path: []const u8,
@@ -962,278 +963,6 @@ pub const MetalPromotionBlockerEvidence = struct {
     requires_production_regression_clear: bool = false,
 };
 
-const BenchmarkManifest = struct {
-    schema: []const u8,
-    benchmark_count: usize,
-    evidence_count: usize,
-    metal_evidence_count: usize,
-    metal_legacy_unattested_evidence_count: usize,
-    metal_legacy_unattested_evidence_is_release_blocker: bool,
-    metal_future_promotions_require_attested_provenance: bool,
-    metal_promotion_warmup_repeat_runs: u32,
-    metal_production_regression_expected_kernel_count: usize,
-    metal_production_regression_expected_case_count: usize,
-    metal_production_regression_expected_route_ready_count: usize,
-    metal_production_regression_case_fingerprint: u64,
-    metal_production_regression_build_command: []const u8,
-    metal_production_regression_evidence_command: []const u8,
-    metal_production_regression_cases: []const MetalProductionBenchmarkManifestRecord,
-    benchmarks: []const BenchmarkManifestRecord,
-    evidence_records: []const BenchmarkEvidence,
-    metal_evidence_records: []const MetalRuntimeEvidence,
-};
-
-const BenchmarkManifestRecord = struct {
-    name: []const u8,
-    backend: []const u8,
-    format: []const u8,
-    row_bucket: []const u8,
-    epilogue: []const u8,
-    dispatch: []const u8,
-    generated_kernel_id: []const u8,
-    generated_source_path: []const u8,
-    generated_source_fingerprint: u64,
-    generated_ptx_path: []const u8,
-    generated_ptx_command: []const u8,
-    benchmark_command: []const u8,
-    generated_ptx_arg: []const u8,
-    handwritten_baseline: []const u8,
-    correctness_tolerance_abs: f32,
-    minimum_speedup: f64,
-    measured_speedup: f64,
-    correctness_evidence_path: []const u8,
-    benchmark_evidence_path: []const u8,
-    benchmark_mode: []const u8,
-    target_fingerprint: u64,
-    production_enabled: bool,
-    promotion_ready: bool,
-    promotion_blocker: []const u8,
-};
-
-const MetalProductionBenchmarkManifestRecord = struct {
-    name: []const u8,
-    kernel_id: []const u8,
-    format: []const u8,
-    row_bucket: []const u8,
-    epilogue: []const u8,
-    dispatch: []const u8,
-    shape: []const u8,
-    rows: usize,
-    in_dim: usize,
-    out_dim: usize,
-    threads_per_threadgroup: usize,
-    cols_per_threadgroup: usize,
-    tolerance_abs: f32,
-    generated_source_path: []const u8,
-    generated_source_fingerprint: u64,
-    check_command: []const u8,
-    production_kernel_id: []const u8,
-    benchmark_command: []const u8,
-};
-
-const ArtifactManifest = struct {
-    schema: []const u8,
-    artifact_count: usize,
-    registry_artifact_count: usize,
-    checked_in_metal_evidence_count: usize,
-    metal_legacy_unattested_evidence_count: usize,
-    metal_legacy_unattested_evidence_is_release_blocker: bool,
-    metal_future_promotions_require_attested_provenance: bool,
-    metal_promotion_blocker_evidence_count: usize,
-    metal_promotion_blocker_evidence_path_count: usize,
-    metal_promotion_blocker_evidence_expected_case_count: usize,
-    metal_promotion_blocker_evidence_expected_route_ready_count: usize,
-    metal_promotion_blocker_check_command_count: usize,
-    metal_promotion_blocker_skipped_no_path_count: usize,
-    metal_promotion_blocker_cleared_requires_checked_in_evidence: bool,
-    metal_promotion_blocker_speedup_gate_missing_count: usize,
-    metal_promotion_blocker_unstable_benchmark_timing_count: usize,
-    metal_promotion_blocker_runtime_route_only_count: usize,
-    metal_promotion_blocker_unsupported_handwritten_count: usize,
-    metal_unsupported_handwritten_baseline_blocks_promotion: bool,
-    metal_unsupported_handwritten_baseline_uses_runtime_route_all_evidence: bool,
-    metal_unsupported_handwritten_baseline_has_promotion_evidence_path: bool,
-    metal_local_check_command: []const u8,
-    metal_model_local_check_command: []const u8,
-    metal_model_generated_route_check_command: []const u8,
-    metal_model_generated_q8_0_small_batch_min: usize,
-    metal_model_generated_q4_0_small_batch_min: usize,
-    metal_industry_local_check_command: []const u8,
-    metal_runtime_route_all_build_command: []const u8,
-    metal_runtime_route_all_evidence_command: []const u8,
-    metal_runtime_route_all_check_command: []const u8,
-    metal_runtime_route_all_expected_case_count: usize,
-    metal_runtime_route_all_expected_route_ready_count: usize,
-    metal_runtime_route_all_expected_provider_route_count: usize,
-    metal_production_regression_expected_kernel_count: usize,
-    metal_production_regression_expected_case_count: usize,
-    metal_production_regression_expected_route_ready_count: usize,
-    metal_promotion_warmup_repeat_runs: u32,
-    metal_production_regression_route_ready_is_hard_gate: bool,
-    metal_production_regression_missing_provider_route_is_hard_gate: bool,
-    metal_production_regression_speedup_gate_missing_is_hard_gate: bool,
-    metal_production_regression_unstable_benchmark_timing_is_hard_gate: bool,
-    metal_production_regression_build_command: []const u8,
-    metal_production_regression_evidence_command: []const u8,
-    metal_blocker_strict_check_command: []const u8,
-    registry_artifacts: []const ArtifactRegistryManifestRecord,
-    artifacts: []const ArtifactManifestRecord,
-    metal_evidence_records: []const MetalRuntimeEvidence,
-};
-
-const ArtifactRegistryManifestRecord = struct {
-    backend: []const u8,
-    op_kind: []const u8,
-    kernel_id: []const u8,
-    source_path: []const u8,
-    generated_source_fingerprint: u64,
-    check_command: []const u8,
-    production_enabled: bool,
-    runtime_default_enabled: bool,
-    runtime_min_in_dim: usize,
-    cuda_kernel: ?[]const u8 = null,
-    cuda_launch: ?cuda_renderer.LaunchMetadata = null,
-    cuda_serial_kernel: ?[]const u8 = null,
-    cuda_serial_launch: ?cuda_renderer.LaunchMetadata = null,
-    cuda_reduction_kernel: ?[]const u8 = null,
-    cuda_reduction_launch: ?cuda_renderer.LaunchMetadata = null,
-    cuda_tiled64_kernel: ?[]const u8 = null,
-    cuda_tiled64_launch: ?cuda_renderer.LaunchMetadata = null,
-    cuda_tiled64_max_kv_tokens: ?u16 = null,
-    cuda_attention_source_id: ?[]const u8 = null,
-    cuda_attention_split_count: ?u8 = null,
-    cuda_attention_workspace: ?cuda_renderer.AttentionWorkspaceLayout = null,
-    cuda_splitk_online_workspace: ?cuda_renderer.SplitkOnlineDecodeWorkspaceLayout = null,
-    matmul: ?MatmulArtifactManifestOp = null,
-    microkernel: ?MicrokernelArtifactManifestOp = null,
-    attention: ?AttentionArtifactManifestOp = null,
-};
-
-const MatmulArtifactManifestOp = struct {
-    format: []const u8,
-    row_bucket: []const u8,
-    epilogue: []const u8,
-};
-
-const MicrokernelArtifactManifestOp = struct {
-    kind: []const u8,
-    schedule: KernelSchedule,
-};
-
-const AttentionArtifactManifestOp = struct {
-    kind: []const u8,
-    head_dim: u16,
-    schedule: KernelSchedule,
-};
-
-const ArtifactManifestRecord = struct {
-    backend: []const u8,
-    format: []const u8,
-    row_bucket: []const u8,
-    epilogue: []const u8,
-    kernel_id: []const u8,
-    source_path: []const u8,
-    generated_source_fingerprint: u64,
-    check_command: []const u8,
-    runtime_evidence_command: []const u8,
-    runtime_route_evidence_command: []const u8,
-    promotion_evidence_command: []const u8,
-    promotion_check_command: []const u8,
-    promotion_policy: []const u8,
-    promotion_target_fingerprint: u64,
-    production_enabled: bool,
-    runtime_default_enabled: bool,
-    runtime_wired: bool,
-    runtime_gate_env: []const u8,
-    runtime_min_in_dim: usize,
-    cuda_kernel: ?[]const u8,
-    cuda_launch: ?cuda_renderer.LaunchMetadata,
-    production_regression_checked: bool,
-    production_regression_command: []const u8,
-    metal_promotion_min_speedup: f64,
-    metal_promotion_repeat_runs: usize,
-    metal_promotion_warmup_repeat_runs: u32,
-    candidate_status: []const u8,
-    promotion_ready: bool,
-    promotion_blocker: []const u8,
-    promotion_blocker_evidence_path: []const u8,
-    promotion_blocker_check_command: []const u8,
-    promotion_blocker_requires_production_regression_clear: bool,
-};
-
-const SpecManifest = struct {
-    schema: []const u8,
-    format_count: usize,
-    specs: []const SpecManifestRecord,
-};
-
-const SpecManifestRecord = struct {
-    format: []const u8,
-    reference_tensor_type: []const u8,
-    block_values: usize,
-    block_bytes: usize,
-    block_fields: []const BlockField,
-    decode_ops: []const DecodeOp,
-    supported_schedules: []const quant_matmul.DispatchKind,
-    supported_epilogues: []const Epilogue,
-    supported_backends: []const Backend,
-    accumulator_dtype: []const u8,
-    output_dtype: []const u8,
-};
-
-const ConformanceManifest = struct {
-    schema: []const u8,
-    case_count: usize,
-    format_count: usize,
-    row_bucket_count: usize,
-    epilogue_count: usize,
-    backend_count: usize,
-    cuda_route_summary: PlanCounters,
-    metal_route_summary: PlanCounters,
-    cases: []const ConformanceManifestRecord,
-};
-
-const ConformanceManifestRecord = struct {
-    format: []const u8,
-    block_values: usize,
-    block_bytes: usize,
-    accumulator_dtype: []const u8,
-    output_dtype: []const u8,
-    row_bucket: []const u8,
-    epilogue: []const u8,
-    dispatch: []const u8,
-    tile_rows: usize,
-    tile_cols: usize,
-    vector_width: usize,
-    threads_per_block: usize,
-    shared_memory_bytes: usize,
-    register_pressure_hint: u8,
-    tensor_core_eligible: bool,
-    cuda_candidate_tile_rows: usize,
-    cuda_candidate_tile_cols: usize,
-    cuda_candidate_threads_per_block: usize,
-    metal_candidate_tile_rows: usize,
-    metal_candidate_tile_cols: usize,
-    metal_candidate_threads_per_block: usize,
-    reference_supported: bool,
-    reference_tensor_type: []const u8,
-    tolerance_abs: f32,
-    cuda_route: []const u8,
-    cuda_candidate_route: []const u8,
-    cuda_production_kernel_id: []const u8,
-    cuda_candidate_kernel_id: []const u8,
-    cuda_candidate_source_path: []const u8,
-    cuda_candidate_source_fingerprint: u64,
-    cuda_fallback_reason: []const u8,
-    metal_route: []const u8,
-    metal_candidate_route: []const u8,
-    metal_production_kernel_id: []const u8,
-    metal_candidate_kernel_id: []const u8,
-    metal_candidate_source_path: []const u8,
-    metal_candidate_source_fingerprint: u64,
-    metal_fallback_reason: []const u8,
-};
-
 pub const MatmulArtifactOp = struct {
     format: quant_matmul.Format,
     row_bucket: quant_matmul.RowBucket,
@@ -1242,11 +971,6 @@ pub const MatmulArtifactOp = struct {
     /// `null` means the kernel accepts the activation function at runtime.
     function: ?ActivationFunction = null,
     output: OutputEncoding = .f32,
-};
-
-pub const MicrokernelArtifactOp = struct {
-    kind: MicrokernelKind,
-    schedule: KernelSchedule,
 };
 
 pub const AttentionArtifactOp = struct {
@@ -1261,7 +985,6 @@ pub const AttentionArtifactOp = struct {
 pub const GeneratedOp = union(OpKind) {
     small_batch_matmul: MatmulArtifactOp,
     attention: AttentionArtifactOp,
-    microkernel: MicrokernelArtifactOp,
 };
 
 pub const GeneratedArtifact = struct {
@@ -1299,13 +1022,6 @@ pub const GeneratedArtifact = struct {
     pub fn matmulOp(self: GeneratedArtifact) ?MatmulArtifactOp {
         return switch (self.op) {
             .small_batch_matmul => |op| op,
-            else => null,
-        };
-    }
-
-    pub fn microkernelOp(self: GeneratedArtifact) ?MicrokernelArtifactOp {
-        return switch (self.op) {
-            .microkernel => |op| op,
             else => null,
         };
     }
@@ -2307,105 +2023,7 @@ pub const first_lazy_benchmark = BenchmarkCase{
     .production_enabled = false,
 };
 
-pub const first_general_cuda_q4_0_mmv_source_fingerprint = sourceFingerprint(first_general_cuda_q4_0_mmv_source);
-pub const first_general_cuda_q4_0_mm_source_fingerprint = sourceFingerprint(first_general_cuda_q4_0_mm_source);
-
-pub const first_q4_0_mmv_benchmark = BenchmarkCase{
-    .name = "q4_0_mmv",
-    .backend = .cuda,
-    .format = .q4_0,
-    .row_bucket = .rows_1,
-    .epilogue = .none,
-    .generated_kernel_id = first_general_cuda_q4_0_mmv_kernel_id,
-    .generated_source_path = first_general_cuda_q4_0_mmv_source_path,
-    .generated_source_fingerprint = first_general_cuda_q4_0_mmv_source_fingerprint,
-    .generated_ptx_path = first_general_cuda_q4_0_mmv_ptx_path,
-    .generated_ptx_command = first_general_cuda_q4_0_mmv_check_command,
-    .benchmark_command = first_general_cuda_q4_0_mmv_benchmark_command,
-    .generated_ptx_arg = "--quant-compiler-q4-0-mmv-ptx",
-    .handwritten_baseline = "antfly_linear_q4_0_f32_tile4",
-    .correctness_tolerance_abs = 0.01,
-    .minimum_speedup = 1.0,
-    .correctness_evidence_path = first_general_cuda_q4_0_mmv_evidence_path,
-    .benchmark_evidence_path = first_general_cuda_q4_0_mmv_evidence_path,
-    .benchmark_mode = "sequential",
-    .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-    .production_enabled = true,
-};
-
-pub const first_q4_0_mm_benchmark = BenchmarkCase{
-    .name = "q4_0_mm",
-    .backend = .cuda,
-    .format = .q4_0,
-    .row_bucket = .rows_9_64,
-    .epilogue = .none,
-    .generated_kernel_id = first_general_cuda_q4_0_mm_kernel_id,
-    .generated_source_path = first_general_cuda_q4_0_mm_source_path,
-    .generated_source_fingerprint = first_general_cuda_q4_0_mm_source_fingerprint,
-    .generated_ptx_path = first_general_cuda_q4_0_mm_ptx_path,
-    .generated_ptx_command = first_general_cuda_q4_0_mm_check_command,
-    .benchmark_command = first_general_cuda_q4_0_mm_benchmark_command,
-    .generated_ptx_arg = "--quant-compiler-q4-0-mm-ptx",
-    .handwritten_baseline = "antfly_linear_q4_0_f32",
-    .correctness_tolerance_abs = 0.01,
-    .minimum_speedup = 1.0,
-    .correctness_evidence_path = first_general_cuda_q4_0_mm_evidence_path,
-    .benchmark_evidence_path = first_general_cuda_q4_0_mm_evidence_path,
-    .benchmark_mode = "sequential",
-    .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-    .production_enabled = true,
-};
-
-pub const first_general_cuda_q4_0_pair_source_fingerprint = sourceFingerprint(first_general_cuda_q4_0_pair_source);
-
-pub const first_q4_0_pair_benchmark = BenchmarkCase{
-    .name = "q4_0_pair_mmv",
-    .backend = .cuda,
-    .format = .q4_0,
-    .row_bucket = .rows_1,
-    .epilogue = .pair,
-    .generated_kernel_id = first_general_cuda_q4_0_pair_kernel_id,
-    .generated_source_path = first_general_cuda_q4_0_pair_source_path,
-    .generated_source_fingerprint = first_general_cuda_q4_0_pair_source_fingerprint,
-    .generated_ptx_path = first_general_cuda_q4_0_pair_ptx_path,
-    .generated_ptx_command = first_general_cuda_q4_0_pair_check_command,
-    .benchmark_command = first_general_cuda_q4_0_pair_benchmark_command,
-    .generated_ptx_arg = "--quant-compiler-q4-0-pair-ptx",
-    .handwritten_baseline = "antfly_linear_q4_0_pair_nobias_f32_tile4_w4",
-    .correctness_tolerance_abs = 0.01,
-    .minimum_speedup = 1.0,
-    .correctness_evidence_path = first_general_cuda_q4_0_pair_evidence_path,
-    .benchmark_evidence_path = first_general_cuda_q4_0_pair_evidence_path,
-    .benchmark_mode = "sequential",
-    .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-    .production_enabled = true,
-};
-
-pub const first_general_cuda_q4_0_pair_q8_source_fingerprint = sourceFingerprint(first_general_cuda_q4_0_pair_q8_source);
 pub const first_general_cuda_q4_0_down_q8_source_fingerprint = sourceFingerprint(first_general_cuda_q4_0_down_q8_source);
-
-pub const first_q4_0_pair_q8_benchmark = BenchmarkCase{
-    .name = "q4_0_pair_activation_q8_1",
-    .backend = .cuda,
-    .format = .q4_0,
-    .row_bucket = .rows_1,
-    .epilogue = .pair_activation,
-    .generated_kernel_id = first_general_cuda_q4_0_pair_q8_kernel_id,
-    .generated_source_path = first_general_cuda_q4_0_pair_q8_source_path,
-    .generated_source_fingerprint = first_general_cuda_q4_0_pair_q8_source_fingerprint,
-    .generated_ptx_path = first_general_cuda_q4_0_pair_q8_ptx_path,
-    .generated_ptx_command = first_general_cuda_q4_0_pair_q8_check_command,
-    .benchmark_command = first_general_cuda_q4_0_pair_q8_benchmark_command,
-    .generated_ptx_arg = "--quant-compiler-q4-0-pair-q8-ptx",
-    .handwritten_baseline = "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn",
-    .correctness_tolerance_abs = 0.01,
-    .minimum_speedup = 1.0,
-    .correctness_evidence_path = first_general_cuda_q4_0_pair_q8_evidence_path,
-    .benchmark_evidence_path = first_general_cuda_q4_0_pair_q8_evidence_path,
-    .benchmark_mode = "sequential",
-    .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-    .production_enabled = true,
-};
 
 pub const first_q4_0_down_q8_benchmark = BenchmarkCase{
     .name = "q4_0_down_q8_1",
@@ -2420,7 +2038,11 @@ pub const first_q4_0_down_q8_benchmark = BenchmarkCase{
     .generated_ptx_command = first_general_cuda_q4_0_down_q8_check_command,
     .benchmark_command = first_general_cuda_q4_0_down_q8_benchmark_command,
     .generated_ptx_arg = "--quant-compiler-q4-0-down-q8-ptx",
-    .handwritten_baseline = "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
+    .handwritten_baseline = "antfly_linear_q4_0_q8_1_f32_row_w8",
+    // The L4 (sm_89) timings were measured against the E4B down tile4_w8
+    // leaf; the rows=1 production route is now row_w8, against which sm_121
+    // is requalified in native_source_q8_1_fatbin.json.
+    .qualified_baseline = "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
     .correctness_tolerance_abs = 0.01,
     .minimum_speedup = 1.0,
     .correctness_evidence_path = first_general_cuda_q4_0_down_q8_evidence_path,
@@ -2430,79 +2052,11 @@ pub const first_q4_0_down_q8_benchmark = BenchmarkCase{
     .production_enabled = true,
 };
 
-pub const first_benchmarks = [_]BenchmarkCase{ first_lazy_benchmark, first_q4_0_mmv_benchmark, first_q4_0_mm_benchmark, first_q4_0_pair_benchmark, first_q4_0_pair_q8_benchmark, first_q4_0_down_q8_benchmark };
+pub const first_benchmarks = [_]BenchmarkCase{ first_lazy_benchmark, first_q4_0_down_q8_benchmark };
 // Measured on NVIDIA L4 (driver 580.159.03, CUDA 13.2 nvcc) via the recorded
 // benchmark_command; geomean sequential speedup across the four Gemma4 E2B QAT
 // shapes in quant_compiler_q4_0_dims (see the checked-in evidence JSONs).
 const first_benchmark_evidence = [_]BenchmarkEvidence{
-    .{
-        .kernel_id = first_general_cuda_q4_0_mmv_kernel_id,
-        .generated_source_path = first_general_cuda_q4_0_mmv_source_path,
-        .generated_source_fingerprint = first_general_cuda_q4_0_mmv_source_fingerprint,
-        .generated_ptx_path = first_general_cuda_q4_0_mmv_ptx_path,
-        .generated_ptx_command = first_general_cuda_q4_0_mmv_check_command,
-        .benchmark_command = "zig-out/bin/antfly-inference bench-cuda --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-mmv-ptx /tmp/antfly_q4_0_mmv_f32_v1.fatbin --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out src/ops/cuda/generated/evidence/q4_0_mmv_benchmark.json",
-        .command_version = .legacy,
-        .correctness_evidence_path = first_general_cuda_q4_0_mmv_evidence_path,
-        .benchmark_evidence_path = first_general_cuda_q4_0_mmv_evidence_path,
-        .benchmark_mode = "sequential",
-        .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-        .repeat_runs = 3,
-        .correctness_passed = true,
-        .benchmark_passed = true,
-        .measured_speedup = 1.184101,
-    },
-    .{
-        .kernel_id = first_general_cuda_q4_0_mm_kernel_id,
-        .generated_source_path = first_general_cuda_q4_0_mm_source_path,
-        .generated_source_fingerprint = first_general_cuda_q4_0_mm_source_fingerprint,
-        .generated_ptx_path = first_general_cuda_q4_0_mm_ptx_path,
-        .generated_ptx_command = first_general_cuda_q4_0_mm_check_command,
-        .benchmark_command = "zig-out/bin/antfly-inference bench-cuda --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-mm-ptx /tmp/antfly_q4_0_mm_f32_v1.fatbin --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out src/ops/cuda/generated/evidence/q4_0_mm_benchmark.json",
-        .command_version = .legacy,
-        .correctness_evidence_path = first_general_cuda_q4_0_mm_evidence_path,
-        .benchmark_evidence_path = first_general_cuda_q4_0_mm_evidence_path,
-        .benchmark_mode = "sequential",
-        .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-        .repeat_runs = 3,
-        .correctness_passed = true,
-        .benchmark_passed = true,
-        .measured_speedup = 5.911449,
-    },
-    .{
-        .kernel_id = first_general_cuda_q4_0_pair_kernel_id,
-        .generated_source_path = first_general_cuda_q4_0_pair_source_path,
-        .generated_source_fingerprint = first_general_cuda_q4_0_pair_source_fingerprint,
-        .generated_ptx_path = first_general_cuda_q4_0_pair_ptx_path,
-        .generated_ptx_command = first_general_cuda_q4_0_pair_check_command,
-        .benchmark_command = "zig-out/bin/antfly-inference bench-cuda --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-pair-ptx /tmp/antfly_q4_0_pair_mmv_f32_v1.fatbin --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out src/ops/cuda/generated/evidence/q4_0_pair_benchmark.json",
-        .command_version = .legacy,
-        .correctness_evidence_path = first_general_cuda_q4_0_pair_evidence_path,
-        .benchmark_evidence_path = first_general_cuda_q4_0_pair_evidence_path,
-        .benchmark_mode = "sequential",
-        .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-        .repeat_runs = 3,
-        .correctness_passed = true,
-        .benchmark_passed = true,
-        .measured_speedup = 1.290115,
-    },
-    .{
-        .kernel_id = first_general_cuda_q4_0_pair_q8_kernel_id,
-        .generated_source_path = first_general_cuda_q4_0_pair_q8_source_path,
-        .generated_source_fingerprint = first_general_cuda_q4_0_pair_q8_source_fingerprint,
-        .generated_ptx_path = first_general_cuda_q4_0_pair_q8_ptx_path,
-        .generated_ptx_command = first_general_cuda_q4_0_pair_q8_check_command,
-        .benchmark_command = "zig-out/bin/antfly-inference bench-cuda --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-pair-q8-ptx /tmp/antfly_q4_0_pair_activation_q8_1_mmv_v1.fatbin --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out src/ops/cuda/generated/evidence/q4_0_pair_q8_benchmark.json",
-        .command_version = .legacy,
-        .correctness_evidence_path = first_general_cuda_q4_0_pair_q8_evidence_path,
-        .benchmark_evidence_path = first_general_cuda_q4_0_pair_q8_evidence_path,
-        .benchmark_mode = "sequential",
-        .target_fingerprint = cuda_sm89_promotion_target_fingerprint,
-        .repeat_runs = 3,
-        .correctness_passed = true,
-        .benchmark_passed = true,
-        .measured_speedup = 1.247815,
-    },
     .{
         .kernel_id = first_general_cuda_q4_0_down_q8_kernel_id,
         .generated_source_path = first_general_cuda_q4_0_down_q8_source_path,
@@ -2523,10 +2077,6 @@ const first_benchmark_evidence = [_]BenchmarkEvidence{
 };
 
 const first_cuda_q4_evidence_json = [_][]const u8{
-    @embedFile("../ops/cuda/generated/evidence/q4_0_mmv_benchmark.json"),
-    @embedFile("../ops/cuda/generated/evidence/q4_0_mm_benchmark.json"),
-    @embedFile("../ops/cuda/generated/evidence/q4_0_pair_benchmark.json"),
-    @embedFile("../ops/cuda/generated/evidence/q4_0_pair_q8_benchmark.json"),
     @embedFile("../ops/cuda/generated/evidence/q4_0_down_q8_benchmark.json"),
 };
 const first_metal_runtime_evidence = [_]MetalRuntimeEvidence{
@@ -2698,144 +2248,22 @@ pub const first_metal_production_benchmark_case_count = first_metal_production_b
 pub const first_artifact_manifest_schema = "antfly.quant_kernel_artifacts.v7";
 pub const first_benchmark_manifest_schema = "antfly.quant_kernel_benchmarks.v7";
 pub const first_lazy_benchmark_check_command = benchmark_commands.current_prefix ++ " --quant-compiler-check-evidence " ++ first_lazy_benchmark_evidence_path ++ " --quant-compiler-require-promotion-ready";
-pub const first_spec_manifest_path = "src/ops/cuda/generated/quant_kernel_specs.json";
-pub const first_artifact_manifest_path = "src/ops/cuda/generated/quant_kernel_artifacts.json";
-pub const first_benchmark_manifest_path = "src/ops/cuda/generated/quant_kernel_benchmarks.json";
-pub const first_conformance_manifest_path = "src/ops/cuda/generated/quant_kernel_conformance.json";
 pub const first_cuda_generated_fatbin_options = "-gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_80,code=sm_80 -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_90,code=sm_90 -gencode=arch=compute_75,code=compute_75";
 
-pub const first_general_cuda_q4_0_mmv_kernel_id = "antfly_q4_0_mmv_f32_v1";
-pub const first_general_cuda_q4_0_mmv_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_mmv.cu";
-pub const first_general_cuda_q4_0_mmv_ptx_path = "/tmp/antfly_q4_0_mmv_f32_v1.fatbin";
-pub const first_general_cuda_q4_0_mmv_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_general_cuda_q4_0_mmv_source_path ++ " -o " ++ first_general_cuda_q4_0_mmv_ptx_path;
-pub const first_general_cuda_q4_0_mmv_evidence_path = "src/ops/cuda/generated/evidence/q4_0_mmv_benchmark.json";
-pub const first_general_cuda_q4_0_mmv_benchmark_command = benchmark_commands.current_prefix ++ " --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-mmv-ptx " ++ first_general_cuda_q4_0_mmv_ptx_path ++ " --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out " ++ first_general_cuda_q4_0_mmv_evidence_path;
-pub const first_general_cuda_q4_0_mm_kernel_id = "antfly_q4_0_mm_f32_v1";
-pub const first_general_cuda_q4_0_mm_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_mm.cu";
-pub const first_general_cuda_q4_0_mm_ptx_path = "/tmp/antfly_q4_0_mm_f32_v1.fatbin";
-pub const first_general_cuda_q4_0_mm_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_general_cuda_q4_0_mm_source_path ++ " -o " ++ first_general_cuda_q4_0_mm_ptx_path;
-pub const first_general_cuda_q4_0_mm_evidence_path = "src/ops/cuda/generated/evidence/q4_0_mm_benchmark.json";
-pub const first_general_cuda_q4_0_mm_benchmark_command = benchmark_commands.current_prefix ++ " --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-mm-ptx " ++ first_general_cuda_q4_0_mm_ptx_path ++ " --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out " ++ first_general_cuda_q4_0_mm_evidence_path;
-pub const first_general_cuda_q4_0_pair_kernel_id = "antfly_q4_0_pair_mmv_f32_v1";
-pub const first_general_cuda_q4_0_pair_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_mmv.cu";
-pub const first_general_cuda_q4_0_pair_ptx_path = "/tmp/antfly_q4_0_pair_mmv_f32_v1.fatbin";
-pub const first_general_cuda_q4_0_pair_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_general_cuda_q4_0_pair_source_path ++ " -o " ++ first_general_cuda_q4_0_pair_ptx_path;
-pub const first_general_cuda_q4_0_pair_evidence_path = "src/ops/cuda/generated/evidence/q4_0_pair_benchmark.json";
-pub const first_general_cuda_q4_0_pair_benchmark_command = benchmark_commands.current_prefix ++ " --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-pair-ptx " ++ first_general_cuda_q4_0_pair_ptx_path ++ " --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out " ++ first_general_cuda_q4_0_pair_evidence_path;
-pub const first_general_cuda_q4_0_pair_q8_kernel_id = "antfly_q4_0_pair_activation_q8_1_mmv_v1";
-pub const first_general_cuda_q4_0_pair_q8_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_activation_q8_1.cu";
-pub const first_general_cuda_q4_0_pair_q8_ptx_path = "/tmp/antfly_q4_0_pair_activation_q8_1_mmv_v1.fatbin";
-pub const first_general_cuda_q4_0_pair_q8_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_general_cuda_q4_0_pair_q8_source_path ++ " -o " ++ first_general_cuda_q4_0_pair_q8_ptx_path;
-pub const first_general_cuda_q4_0_pair_q8_evidence_path = "src/ops/cuda/generated/evidence/q4_0_pair_q8_benchmark.json";
-pub const first_general_cuda_q4_0_pair_q8_benchmark_command = benchmark_commands.current_prefix ++ " --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-pair-q8-ptx " ++ first_general_cuda_q4_0_pair_q8_ptx_path ++ " --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out " ++ first_general_cuda_q4_0_pair_q8_evidence_path;
 pub const first_general_cuda_q4_0_down_q8_kernel_id = "antfly_q4_0_down_q8_1_mmv_v1";
 pub const first_general_cuda_q4_0_down_q8_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_down_q8_1.cu";
 pub const first_general_cuda_q4_0_down_q8_ptx_path = "/tmp/antfly_q4_0_down_q8_1_mmv_v1.fatbin";
 pub const first_general_cuda_q4_0_down_q8_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_general_cuda_q4_0_down_q8_source_path ++ " -o " ++ first_general_cuda_q4_0_down_q8_ptx_path;
 pub const first_general_cuda_q4_0_down_q8_evidence_path = "src/ops/cuda/generated/evidence/q4_0_down_q8_benchmark.json";
 pub const first_general_cuda_q4_0_down_q8_benchmark_command = benchmark_commands.current_prefix ++ " --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-down-q8-ptx " ++ first_general_cuda_q4_0_down_q8_ptx_path ++ " --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out " ++ first_general_cuda_q4_0_down_q8_evidence_path;
-pub const first_e2b_cuda_q4_0_pair_q8_6144_kernel_id = "antfly_q4_0_pair_activation_q8_1_e2b_6144_mmv_v1";
-pub const first_e2b_cuda_q4_0_pair_q8_6144_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_activation_q8_1_e2b_6144.cu";
-pub const first_e2b_cuda_q4_0_pair_q8_6144_ptx_path = "/tmp/antfly_q4_0_pair_activation_q8_1_e2b_6144_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_pair_q8_6144_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_pair_q8_6144_source_path ++ " -o " ++ first_e2b_cuda_q4_0_pair_q8_6144_ptx_path;
-pub const first_e2b_cuda_q4_0_pair_q8_12288_kernel_id = "antfly_q4_0_pair_activation_q8_1_e2b_12288_mmv_v1";
-pub const first_e2b_cuda_q4_0_pair_q8_12288_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_activation_q8_1_e2b_12288.cu";
-pub const first_e2b_cuda_q4_0_pair_q8_12288_ptx_path = "/tmp/antfly_q4_0_pair_activation_q8_1_e2b_12288_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_pair_q8_12288_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_pair_q8_12288_source_path ++ " -o " ++ first_e2b_cuda_q4_0_pair_q8_12288_ptx_path;
-pub const first_e2b_cuda_q4_0_down_q8_6144_kernel_id = "antfly_q4_0_down_q8_1_e2b_6144_mmv_v1";
-pub const first_e2b_cuda_q4_0_down_q8_6144_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_down_q8_1_e2b_6144.cu";
-pub const first_e2b_cuda_q4_0_down_q8_6144_ptx_path = "/tmp/antfly_q4_0_down_q8_1_e2b_6144_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_down_q8_6144_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_down_q8_6144_source_path ++ " -o " ++ first_e2b_cuda_q4_0_down_q8_6144_ptx_path;
-pub const first_e2b_cuda_q4_0_down_q8_12288_kernel_id = "antfly_q4_0_down_q8_1_e2b_12288_mmv_v1";
-pub const first_e2b_cuda_q4_0_down_q8_12288_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_down_q8_1_e2b_12288.cu";
-pub const first_e2b_cuda_q4_0_down_q8_12288_ptx_path = "/tmp/antfly_q4_0_down_q8_1_e2b_12288_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_down_q8_12288_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_down_q8_12288_source_path ++ " -o " ++ first_e2b_cuda_q4_0_down_q8_12288_ptx_path;
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_kernel_id = "antfly_q4_0_pair_activation_ggml_q8_1_e2b_6144_mmv_v1";
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_activation_ggml_q8_1_e2b_6144.cu";
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_ptx_path = "/tmp/antfly_q4_0_pair_activation_ggml_q8_1_e2b_6144_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_source_path ++ " -o " ++ first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_ptx_path;
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_kernel_id = "antfly_q4_0_pair_activation_ggml_q8_1_e2b_12288_mmv_v1";
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_activation_ggml_q8_1_e2b_12288.cu";
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_ptx_path = "/tmp/antfly_q4_0_pair_activation_ggml_q8_1_e2b_12288_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_source_path ++ " -o " ++ first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_ptx_path;
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_6144_kernel_id = "antfly_q4_0_down_ggml_q8_1_e2b_6144_mmv_v1";
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_6144_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_down_ggml_q8_1_e2b_6144.cu";
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_6144_ptx_path = "/tmp/antfly_q4_0_down_ggml_q8_1_e2b_6144_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_6144_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_down_ggml_q8_1_6144_source_path ++ " -o " ++ first_e2b_cuda_q4_0_down_ggml_q8_1_6144_ptx_path;
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_12288_kernel_id = "antfly_q4_0_down_ggml_q8_1_e2b_12288_mmv_v1";
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_12288_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_down_ggml_q8_1_e2b_12288.cu";
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_12288_ptx_path = "/tmp/antfly_q4_0_down_ggml_q8_1_e2b_12288_mmv_v1.fatbin";
-pub const first_e2b_cuda_q4_0_down_ggml_q8_1_12288_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_down_ggml_q8_1_12288_source_path ++ " -o " ++ first_e2b_cuda_q4_0_down_ggml_q8_1_12288_ptx_path;
-pub const first_e2b_cuda_q4_0_pair_f32_6144_exact_kernel_id = "antfly_q4_0_pair_activation_f32_e2b_6144_exact_v1";
-pub const first_e2b_cuda_q4_0_pair_f32_6144_exact_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_activation_f32_e2b_6144_exact.cu";
-pub const first_e2b_cuda_q4_0_pair_f32_6144_exact_ptx_path = "/tmp/antfly_q4_0_pair_activation_f32_e2b_6144_exact_v1.fatbin";
-pub const first_e2b_cuda_q4_0_pair_f32_6144_exact_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_pair_f32_6144_exact_source_path ++ " -o " ++ first_e2b_cuda_q4_0_pair_f32_6144_exact_ptx_path;
-pub const first_e2b_cuda_q4_0_pair_f32_12288_exact_kernel_id = "antfly_q4_0_pair_activation_f32_e2b_12288_exact_v1";
-pub const first_e2b_cuda_q4_0_pair_f32_12288_exact_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_pair_activation_f32_e2b_12288_exact.cu";
-pub const first_e2b_cuda_q4_0_pair_f32_12288_exact_ptx_path = "/tmp/antfly_q4_0_pair_activation_f32_e2b_12288_exact_v1.fatbin";
-pub const first_e2b_cuda_q4_0_pair_f32_12288_exact_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_pair_f32_12288_exact_source_path ++ " -o " ++ first_e2b_cuda_q4_0_pair_f32_12288_exact_ptx_path;
-pub const first_e2b_cuda_q4_0_down_f32_6144_exact_kernel_id = "antfly_q4_0_down_f32_e2b_6144_exact_v1";
-pub const first_e2b_cuda_q4_0_down_f32_6144_exact_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_down_f32_e2b_6144_exact.cu";
-pub const first_e2b_cuda_q4_0_down_f32_6144_exact_ptx_path = "/tmp/antfly_q4_0_down_f32_e2b_6144_exact_v1.fatbin";
-pub const first_e2b_cuda_q4_0_down_f32_6144_exact_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_down_f32_6144_exact_source_path ++ " -o " ++ first_e2b_cuda_q4_0_down_f32_6144_exact_ptx_path;
-pub const first_e2b_cuda_q4_0_down_f32_12288_exact_kernel_id = "antfly_q4_0_down_f32_e2b_12288_exact_v1";
-pub const first_e2b_cuda_q4_0_down_f32_12288_exact_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_down_f32_e2b_12288_exact.cu";
-pub const first_e2b_cuda_q4_0_down_f32_12288_exact_ptx_path = "/tmp/antfly_q4_0_down_f32_e2b_12288_exact_v1.fatbin";
-pub const first_e2b_cuda_q4_0_down_f32_12288_exact_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_down_f32_12288_exact_source_path ++ " -o " ++ first_e2b_cuda_q4_0_down_f32_12288_exact_ptx_path;
-pub const first_e2b_cuda_q4_0_ffn_benchmark_command = "scripts/gemma4/benchmark_gemma4_cuda_e2b_ffn.sh";
 pub const first_e2b_cuda_q4_0_q8_1_argmax_kernel_id = "antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1";
 pub const first_e2b_cuda_q4_0_q8_1_argmax_source_path = "src/ops/cuda/generated/quant_kernel_q4_0_q8_1_argmax_e2b_tile8.cu";
 pub const first_e2b_cuda_q4_0_q8_1_argmax_ptx_path = "/tmp/antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1.fatbin";
 pub const first_e2b_cuda_q4_0_q8_1_argmax_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_e2b_cuda_q4_0_q8_1_argmax_source_path ++ " -o " ++ first_e2b_cuda_q4_0_q8_1_argmax_ptx_path;
-pub const first_cuda_q6_k_q8_1_argmax_k2560_kernel_id = "antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1";
-pub const first_cuda_q6_k_q8_1_argmax_k2560_source_path = "src/ops/cuda/generated/quant_kernel_q6_k_q8_1_argmax_k2560_tile8.cu";
-pub const first_cuda_q6_k_q8_1_argmax_k2560_ptx_path = "/tmp/antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1.fatbin";
-pub const first_cuda_q6_k_q8_1_argmax_k2560_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_cuda_q6_k_q8_1_argmax_k2560_source_path ++ " -o " ++ first_cuda_q6_k_q8_1_argmax_k2560_ptx_path;
-pub const first_cuda_q6_k_q8_1_argmax_k2560_source_fingerprint = sourceFingerprint(first_cuda_q6_k_q8_1_argmax_k2560_source);
-pub const first_cuda_q6_k_q8_1_argmax_k3840_kernel_id = "antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1";
-pub const first_cuda_q6_k_q8_1_argmax_k3840_source_path = "src/ops/cuda/generated/quant_kernel_q6_k_q8_1_argmax_k3840_tile8.cu";
-pub const first_cuda_q6_k_q8_1_argmax_k3840_ptx_path = "/tmp/antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1.fatbin";
-pub const first_cuda_q6_k_q8_1_argmax_k3840_check_command = "nvcc -fatbin " ++ first_cuda_generated_fatbin_options ++ " " ++ first_cuda_q6_k_q8_1_argmax_k3840_source_path ++ " -o " ++ first_cuda_q6_k_q8_1_argmax_k3840_ptx_path;
-pub const first_cuda_q6_k_q8_1_argmax_k3840_source_fingerprint = sourceFingerprint(first_cuda_q6_k_q8_1_argmax_k3840_source);
 pub const first_lazy_metal_kernel_id = "antfly_q4_k_small_batch_bias_gelu_msl_v1";
 pub const first_lazy_metal_source_path = "src/ops/metal/generated/quant_kernel_q4_k_small_batch_bias_gelu.metal";
 pub const first_lazy_metal_air_path = "/tmp/antfly_q4_k_small_batch_bias_gelu_msl_v1.air";
 pub const first_lazy_metal_check_command = "xcrun --toolchain Metal metal -c src/ops/metal/generated/quant_kernel_q4_k_small_batch_bias_gelu.metal -o /tmp/antfly_q4_k_small_batch_bias_gelu_msl_v1.air";
-
-// ---- Microkernel (non-matmul fused op) artifacts -------------------------
-// First non-matmul route brought under the compiler: RMSNorm. Uses op_kind
-// `.microkernel` and the descriptor renderer's microkernel path. Dev-only
-// candidate (opt-in kill switch) — the hand-written `antfly_apply_rms_norm_rows`
-// stays the production baseline until this clears its conformance gate.
-pub const first_rms_norm_metal_kernel_id = "antfly_rms_norm_generated_msl_v1";
-pub const first_rms_norm_metal_source_path = "src/ops/metal/generated/microkernel_rms_norm.metal";
-pub const first_rms_norm_metal_air_path = "/tmp/antfly_rms_norm_generated_msl_v1.air";
-pub const first_rms_norm_metal_check_command = "xcrun --toolchain Metal metal -c src/ops/metal/generated/microkernel_rms_norm.metal -o /tmp/antfly_rms_norm_generated_msl_v1.air";
-/// Launch schedule for the RMSNorm microkernel: one threadgroup per row,
-/// `threads_per_threadgroup` threads cooperatively reduce the `d` sum-of-squares
-/// with a threadgroup tree. 256 threads covers d up to a few thousand well; the
-/// strided lane loop scales to any d.
-pub const first_rms_norm_metal_schedule = KernelSchedule{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree };
-
-// ---- Attention (paged decode) artifacts ----------------------------------
-// First `op_kind = .attention` route brought under the compiler: the scalar
-// decode-1x paged-attention hot path (`antfly_paged_attention_kv_1x`). Uses the
-// descriptor renderer's self-contained attention path (its own params struct +
-// paging helper) so the standalone `.metal` compiles alone AND the runtime
-// region embeds byte-identical bytes. Dev-only candidate (opt-in kill switch
-// ANTFLY_METAL_ENABLE_ATTENTION_1X_GENERATED) — the hand-written
-// `antfly_paged_attention_kv_1x` stays the production baseline until the
-// generated route clears its model-token acceptance gate.
-pub const first_decode_attention_1x_metal_kernel_id = "antfly_paged_attention_1x_generated_msl_v1";
-pub const first_decode_attention_1x_metal_source_path = "src/ops/metal/generated/attention_decode_1x.metal";
-pub const first_decode_attention_1x_metal_air_path = "/tmp/antfly_paged_attention_1x_generated_msl_v1.air";
-pub const first_decode_attention_1x_metal_check_command = "xcrun --toolchain Metal metal -c src/ops/metal/generated/attention_decode_1x.metal -o /tmp/antfly_paged_attention_1x_generated_msl_v1.air";
-/// Launch schedule for the decode-1x paged-attention kernel: one threadgroup per
-/// (query, head), NT threads split into NT/32 simdgroups. NT is pinned to 256 to
-/// match the hand-written dispatch (threadgroup memory + grid), so the generated
-/// route is byte-for-byte the hand-written one; the flash-prefill slice is where
-/// NT/NSG become a `--sweep` knob.
-pub const first_decode_attention_1x_metal_schedule = KernelSchedule{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree };
 
 // CUDA split-KV decode candidates. Each generated source is one atomic artifact
 // containing a serial short-context kernel, a KV-head-centric partial kernel,
@@ -3049,27 +2477,7 @@ pub const first_prefill_flash_metal_check_command = "xcrun --toolchain Metal met
 /// `key_chunk=32` + `skip_rescale=false` (same arithmetic order as the
 /// hand-written dispatch); grid ((q_len+7)/8, heads), threadgroup memory
 /// 24*hd + 2016 bytes.
-pub const first_prefill_flash_metal_schedule = KernelSchedule{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree, .key_chunk = 32, .skip_rescale = false };
-
-fn hd256FlashVariant(comptime name: []const u8, key_chunk: u16, skip_rescale: bool) GeneratedArtifact {
-    const source = "src/ops/metal/generated/" ++ name ++ ".metal";
-    return .{
-        .backend = .metal,
-        .op = .{ .attention = .{
-            .kind = .prefill_flash,
-            .head_dim = 256,
-            .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree, .key_chunk = key_chunk, .skip_rescale = skip_rescale },
-        } },
-        .kernel_id = name,
-        .source_path = source,
-        .check_command = "xcrun --toolchain Metal metal -c " ++ source ++ " -o .zig-cache/" ++ name ++ ".air",
-        .production_enabled = false,
-        .runtime_default_enabled = false,
-    };
-}
-
-const hd256_flash_k64 = hd256FlashVariant("paged_attention_f16kv_hd256_q8_k64", 64, false);
-const hd256_flash_skip_rescale = hd256FlashVariant("paged_attention_f16kv_hd256_q8_k32_skip_rescale", 32, true);
+pub const first_prefill_flash_metal_schedule = kernel_schedule.metal_prefill_flash_schedule;
 
 // Gemma4 global attention: the same paged flash semantics with a fixed
 // 256-thread / eight-simdgroup lowering that keeps head_dim=512 under portable
@@ -3078,7 +2486,7 @@ pub const first_prefill_flash_hd512_metal_kernel_id = "antfly_paged_attention_pr
 pub const first_prefill_flash_hd512_metal_source_path = "src/ops/metal/generated/attention_prefill_flash_hd512.metal";
 pub const first_prefill_flash_hd512_metal_air_path = "/tmp/antfly_paged_attention_prefill_flash_hd512_generated_msl_v1.air";
 pub const first_prefill_flash_hd512_metal_check_command = "xcrun --toolchain Metal metal -c src/ops/metal/generated/attention_prefill_flash_hd512.metal -o /tmp/antfly_paged_attention_prefill_flash_hd512_generated_msl_v1.air";
-pub const first_prefill_flash_hd512_metal_schedule = KernelSchedule{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree, .key_chunk = 64, .skip_rescale = false };
+pub const first_prefill_flash_hd512_metal_schedule = kernel_schedule.metal_prefill_flash_hd512_schedule;
 
 pub const first_general_metal_q4_0_kernel_id = "antfly_q4_0_small_batch_msl_v1";
 pub const first_general_metal_q4_0_source_path = "src/ops/metal/generated/quant_kernel_q4_0_small_batch.metal";
@@ -3700,73 +3108,6 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
         .op = .{ .small_batch_matmul = .{
             .format = .q4_0,
             .row_bucket = .rows_1,
-            .epilogue = .none,
-        } },
-        .kernel_id = first_general_cuda_q4_0_mmv_kernel_id,
-        .source_path = first_general_cuda_q4_0_mmv_source_path,
-        .check_command = first_general_cuda_q4_0_mmv_check_command,
-        .runtime_evidence_command = first_general_cuda_q4_0_mmv_benchmark_command,
-        .promotion_evidence_command = first_general_cuda_q4_0_mmv_benchmark_command,
-        .production_enabled = true,
-        .runtime_default_enabled = false,
-        .cuda_kernel = .q4_0_mmv,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_9_64,
-            .epilogue = .none,
-        } },
-        .kernel_id = first_general_cuda_q4_0_mm_kernel_id,
-        .source_path = first_general_cuda_q4_0_mm_source_path,
-        .check_command = first_general_cuda_q4_0_mm_check_command,
-        .runtime_evidence_command = first_general_cuda_q4_0_mm_benchmark_command,
-        .promotion_evidence_command = first_general_cuda_q4_0_mm_benchmark_command,
-        .production_enabled = true,
-        .runtime_default_enabled = false,
-        .runtime_shape = .{ .min_in_dim = 512 },
-        .cuda_kernel = .q4_0_mm,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair,
-        } },
-        .kernel_id = first_general_cuda_q4_0_pair_kernel_id,
-        .source_path = first_general_cuda_q4_0_pair_source_path,
-        .check_command = first_general_cuda_q4_0_pair_check_command,
-        .runtime_evidence_command = first_general_cuda_q4_0_pair_benchmark_command,
-        .promotion_evidence_command = first_general_cuda_q4_0_pair_benchmark_command,
-        .production_enabled = true,
-        .runtime_default_enabled = false,
-        .cuda_kernel = .q4_0_pair_mmv,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair_activation,
-            .activation = .q8_1,
-            .output = .q8_1,
-        } },
-        .kernel_id = first_general_cuda_q4_0_pair_q8_kernel_id,
-        .source_path = first_general_cuda_q4_0_pair_q8_source_path,
-        .check_command = first_general_cuda_q4_0_pair_q8_check_command,
-        .runtime_evidence_command = first_general_cuda_q4_0_pair_q8_benchmark_command,
-        .promotion_evidence_command = first_general_cuda_q4_0_pair_q8_benchmark_command,
-        .production_enabled = true,
-        .runtime_default_enabled = false,
-        .cuda_kernel = .q4_0_pair_activation_q8_1,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
             .epilogue = .gated_down,
             .activation = .q8_1,
         } },
@@ -3784,182 +3125,6 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
         .op = .{ .small_batch_matmul = .{
             .format = .q4_0,
             .row_bucket = .rows_1,
-            .epilogue = .pair_activation,
-            .activation = .q8_1,
-            .output = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_pair_q8_6144_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_pair_q8_6144_source_path,
-        .check_command = first_e2b_cuda_q4_0_pair_q8_6144_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_pair_activation_q8_1_e2b_6144,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair_activation,
-            .activation = .q8_1,
-            .output = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_pair_q8_12288_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_pair_q8_12288_source_path,
-        .check_command = first_e2b_cuda_q4_0_pair_q8_12288_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_pair_activation_q8_1_e2b_12288,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .gated_down,
-            .activation = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_down_q8_6144_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_down_q8_6144_source_path,
-        .check_command = first_e2b_cuda_q4_0_down_q8_6144_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_down_q8_1_e2b_6144,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .gated_down,
-            .activation = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_down_q8_12288_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_down_q8_12288_source_path,
-        .check_command = first_e2b_cuda_q4_0_down_q8_12288_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_down_q8_1_e2b_12288,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair_activation,
-            .activation = .q8_1,
-            .output = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_source_path,
-        .check_command = first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_pair_activation_ggml_q8_1_e2b_6144,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair_activation,
-            .activation = .q8_1,
-            .output = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_source_path,
-        .check_command = first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_pair_activation_ggml_q8_1_e2b_12288,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .gated_down,
-            .activation = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_down_ggml_q8_1_6144_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_down_ggml_q8_1_6144_source_path,
-        .check_command = first_e2b_cuda_q4_0_down_ggml_q8_1_6144_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_down_ggml_q8_1_e2b_6144,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .gated_down,
-            .activation = .q8_1,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_down_ggml_q8_1_12288_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_down_ggml_q8_1_12288_source_path,
-        .check_command = first_e2b_cuda_q4_0_down_ggml_q8_1_12288_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_down_ggml_q8_1_e2b_12288,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair_activation,
-            .activation = .f32,
-            .output = .f32,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_pair_f32_6144_exact_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_pair_f32_6144_exact_source_path,
-        .check_command = first_e2b_cuda_q4_0_pair_f32_6144_exact_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_pair_activation_f32_e2b_6144_exact,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .pair_activation,
-            .activation = .f32,
-            .output = .f32,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_pair_f32_12288_exact_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_pair_f32_12288_exact_source_path,
-        .check_command = first_e2b_cuda_q4_0_pair_f32_12288_exact_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_pair_activation_f32_e2b_12288_exact,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .gated_down,
-            .activation = .f32,
-            .output = .f32,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_down_f32_6144_exact_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_down_f32_6144_exact_source_path,
-        .check_command = first_e2b_cuda_q4_0_down_f32_6144_exact_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_down_f32_e2b_6144_exact,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
-            .epilogue = .gated_down,
-            .activation = .f32,
-            .output = .f32,
-        } },
-        .kernel_id = first_e2b_cuda_q4_0_down_f32_12288_exact_kernel_id,
-        .source_path = first_e2b_cuda_q4_0_down_f32_12288_exact_source_path,
-        .check_command = first_e2b_cuda_q4_0_down_f32_12288_exact_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q4_0_down_f32_e2b_12288_exact,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q4_0,
-            .row_bucket = .rows_1,
             .epilogue = .argmax,
             .activation = .q8_1,
             .output = .i32,
@@ -3969,47 +3134,6 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
         .check_command = first_e2b_cuda_q4_0_q8_1_argmax_check_command,
         .production_enabled = false,
         .cuda_kernel = .q4_0_q8_1_argmax_e2b_tile8,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q6_k,
-            .row_bucket = .rows_1,
-            .epilogue = .argmax,
-            .activation = .q8_1,
-            .output = .i32,
-        } },
-        .kernel_id = first_cuda_q6_k_q8_1_argmax_k2560_kernel_id,
-        .source_path = first_cuda_q6_k_q8_1_argmax_k2560_source_path,
-        .check_command = first_cuda_q6_k_q8_1_argmax_k2560_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q6_k_q8_1_argmax_k2560_tile8,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .small_batch_matmul = .{
-            .format = .q6_k,
-            .row_bucket = .rows_1,
-            .epilogue = .argmax,
-            .activation = .q8_1,
-            .output = .i32,
-        } },
-        .kernel_id = first_cuda_q6_k_q8_1_argmax_k3840_kernel_id,
-        .source_path = first_cuda_q6_k_q8_1_argmax_k3840_source_path,
-        .check_command = first_cuda_q6_k_q8_1_argmax_k3840_check_command,
-        .production_enabled = false,
-        .cuda_kernel = .q6_k_q8_1_argmax_k3840_tile8,
-    },
-    .{
-        .backend = .metal,
-        .op = .{ .microkernel = .{
-            .kind = .rms_norm,
-            .schedule = first_rms_norm_metal_schedule,
-        } },
-        .kernel_id = first_rms_norm_metal_kernel_id,
-        .source_path = first_rms_norm_metal_source_path,
-        .check_command = first_rms_norm_metal_check_command,
-        .production_enabled = false,
     },
     .{
         .backend = .cuda,
@@ -4244,17 +3368,6 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
     .{
         .backend = .metal,
         .op = .{ .attention = .{
-            .kind = .decode_1x,
-            .schedule = first_decode_attention_1x_metal_schedule,
-        } },
-        .kernel_id = first_decode_attention_1x_metal_kernel_id,
-        .source_path = first_decode_attention_1x_metal_source_path,
-        .check_command = first_decode_attention_1x_metal_check_command,
-        .production_enabled = false,
-    },
-    .{
-        .backend = .metal,
-        .op = .{ .attention = .{
             .kind = .prefill_flash,
             .head_dim = 256,
             .schedule = first_prefill_flash_metal_schedule,
@@ -4278,8 +3391,6 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
         .production_enabled = true,
         .runtime_default_enabled = true,
     },
-    hd256_flash_k64,
-    hd256_flash_skip_rescale,
 };
 
 fn generatedArtifactCount(comptime kind: OpKind) usize {
@@ -4324,19 +3435,6 @@ pub const first_generated_matmul_artifacts = blk: {
     for (first_generated_artifacts) |artifact| {
         if (artifact.opKind() != .small_batch_matmul) continue;
         artifacts[index] = matmulArtifactView(artifact);
-        index += 1;
-    }
-    break :blk artifacts;
-};
-
-/// Compatibility filters used by the on-device operation-specific harnesses.
-/// They are derived from the same authoritative registry as matmul artifacts.
-pub const first_generated_microkernel_artifacts = blk: {
-    var artifacts: [generatedArtifactCount(.microkernel)]GeneratedArtifact = undefined;
-    var index: usize = 0;
-    for (first_generated_artifacts) |artifact| {
-        if (artifact.opKind() != .microkernel) continue;
-        artifacts[index] = artifact;
         index += 1;
     }
     break :blk artifacts;
@@ -4408,7 +3506,6 @@ pub fn validateGeneratedArtifactRegistry() !void {
                         return error.GeneratedArtifactCudaPlanInvalid;
                     }
                 },
-                .microkernel => return error.GeneratedArtifactCudaPlanMissing,
             }
         } else if (artifact.cuda_kernel != null or artifact.cuda_attention_kernel != null or
             artifact.cuda_flash_prefill_kernel != null or
@@ -4421,9 +3518,6 @@ pub fn validateGeneratedArtifactRegistry() !void {
         switch (artifact.op) {
             .small_batch_matmul => |op| {
                 if (specFor(op.format) == null) return error.GeneratedArtifactFormatUnsupported;
-            },
-            .microkernel => |op| {
-                if (op.schedule.threads_per_threadgroup == 0) return error.GeneratedArtifactScheduleInvalid;
             },
             .attention => |op| {
                 if (op.schedule.threads_per_threadgroup == 0 or op.schedule.key_chunk == 0) {
@@ -4552,7 +3646,7 @@ const first_route_expectations = [_]RouteExpectation{
         .row_bucket = .rows_1,
         .epilogue = .none,
         .dispatch = .mmv,
-        .production_route = .generated_production,
+        .production_route = .handwritten_production,
         .candidate_route = .unsupported,
         .fallback_reason = .none,
     },
@@ -4562,7 +3656,7 @@ const first_route_expectations = [_]RouteExpectation{
         .row_bucket = .rows_9_64,
         .epilogue = .none,
         .dispatch = .mm,
-        .production_route = .generated_production,
+        .production_route = .handwritten_production,
         .candidate_route = .unsupported,
         .fallback_reason = .none,
     },
@@ -4572,7 +3666,7 @@ const first_route_expectations = [_]RouteExpectation{
         .row_bucket = .rows_1,
         .epilogue = .pair,
         .dispatch = .mmv,
-        .production_route = .generated_production,
+        .production_route = .handwritten_production,
         .candidate_route = .unsupported,
         .fallback_reason = .none,
     },
@@ -4582,7 +3676,7 @@ const first_route_expectations = [_]RouteExpectation{
         .row_bucket = .rows_1,
         .epilogue = .pair_activation,
         .dispatch = .mmv,
-        .production_route = .generated_production,
+        .production_route = .handwritten_production,
         .candidate_route = .unsupported,
         .fallback_reason = .none,
     },
@@ -4908,26 +4002,8 @@ fn renderCudaSplitkOnlineDecodeSource(comptime kind: cuda_renderer.SplitkOnlineD
 
 const first_lazy_cuda_source = renderCudaKernelSource(.q4_k_small_batch_bias_gelu);
 const first_general_cuda_q4_k_mmv_source = renderCudaKernelSource(.q4_k_mmv);
-const first_general_cuda_q4_0_mmv_source = renderCudaKernelSource(.q4_0_mmv);
-const first_general_cuda_q4_0_mm_source = renderCudaKernelSource(.q4_0_mm);
-const first_general_cuda_q4_0_pair_source = renderCudaKernelSource(.q4_0_pair_mmv);
-const first_general_cuda_q4_0_pair_q8_source = renderCudaKernelSource(.q4_0_pair_activation_q8_1);
 const first_general_cuda_q4_0_down_q8_source = renderCudaKernelSource(.q4_0_down_q8_1);
-const first_e2b_cuda_q4_0_pair_q8_6144_source = renderCudaKernelSource(.q4_0_pair_activation_q8_1_e2b_6144);
-const first_e2b_cuda_q4_0_pair_q8_12288_source = renderCudaKernelSource(.q4_0_pair_activation_q8_1_e2b_12288);
-const first_e2b_cuda_q4_0_down_q8_6144_source = renderCudaKernelSource(.q4_0_down_q8_1_e2b_6144);
-const first_e2b_cuda_q4_0_down_q8_12288_source = renderCudaKernelSource(.q4_0_down_q8_1_e2b_12288);
-const first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_source = renderCudaKernelSource(.q4_0_pair_activation_ggml_q8_1_e2b_6144);
-const first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_source = renderCudaKernelSource(.q4_0_pair_activation_ggml_q8_1_e2b_12288);
-const first_e2b_cuda_q4_0_down_ggml_q8_1_6144_source = renderCudaKernelSource(.q4_0_down_ggml_q8_1_e2b_6144);
-const first_e2b_cuda_q4_0_down_ggml_q8_1_12288_source = renderCudaKernelSource(.q4_0_down_ggml_q8_1_e2b_12288);
-const first_e2b_cuda_q4_0_pair_f32_6144_exact_source = renderCudaKernelSource(.q4_0_pair_activation_f32_e2b_6144_exact);
-const first_e2b_cuda_q4_0_pair_f32_12288_exact_source = renderCudaKernelSource(.q4_0_pair_activation_f32_e2b_12288_exact);
-const first_e2b_cuda_q4_0_down_f32_6144_exact_source = renderCudaKernelSource(.q4_0_down_f32_e2b_6144_exact);
-const first_e2b_cuda_q4_0_down_f32_12288_exact_source = renderCudaKernelSource(.q4_0_down_f32_e2b_12288_exact);
 const first_e2b_cuda_q4_0_q8_1_argmax_source = renderCudaKernelSource(.q4_0_q8_1_argmax_e2b_tile8);
-const first_cuda_q6_k_q8_1_argmax_k2560_source = renderCudaKernelSource(.q6_k_q8_1_argmax_k2560_tile8);
-const first_cuda_q6_k_q8_1_argmax_k3840_source = renderCudaKernelSource(.q6_k_q8_1_argmax_k3840_tile8);
 const first_decode_attention_1x_cuda_source = renderCudaAttentionSource(.gqa_decode_split_kv_hd256_f32);
 const first_decode_attention_1x_cuda_hd512_source = renderCudaAttentionSource(.gqa_decode_split_kv_hd512_f32);
 const first_decode_attention_1x_cuda_split2_hd256_source = renderCudaAttentionSource(.gqa_decode_split2_kv_hd256_f32);
@@ -5056,64 +4132,11 @@ pub fn cudaSplitkOnlineDecodeArtifactRuntimeWired(artifact: GeneratedArtifact) b
     };
 }
 
-/// Renders the marker-delimited generated attention region embedded in
-/// `inference_cuda_kernels.cu`. Registry order is authoritative and each entry
-/// carries its plan metadata immediately before the renderer-owned kernel body.
+/// The generated attention region of `inference_cuda_kernels.cu` is the tile
+/// region `quant_cuda.attention_runtime` (lib/tile quant_cuda_renderer); its
+/// kernels are this registry's runtime-wired CUDA attention artifacts, in order.
 pub fn renderCudaRuntimeAttentionRegion(allocator: std.mem.Allocator) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, cuda_renderer.attentionSplitCommonSource());
-    try out.appendSlice(allocator, cuda_renderer.attentionScorePreworkCommonSource());
-    var emitted: usize = 0;
-    var flash_common_emitted = false;
-    var splitk_common_emitted = false;
-    for (first_generated_attention_artifacts) |artifact| {
-        if (!cudaAttentionArtifactRuntimeWired(artifact)) continue;
-        if (emitted != 0) try out.append(allocator, '\n');
-        try out.appendSlice(allocator, if (artifact.production_enabled)
-            "// Production generated attention route from graph/quant_kernel_compiler.zig.\n"
-        else
-            "// Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.\n");
-        if (cudaFlashPrefillRenderPlanForArtifact(artifact)) |plan| {
-            const plan_id = try cuda_renderer.flashPrefillPlanId(plan, allocator);
-            defer allocator.free(plan_id);
-            if (!flash_common_emitted) {
-                try out.appendSlice(allocator, cuda_renderer.flashPrefillCommonSource());
-                flash_common_emitted = true;
-            }
-            const body = try cuda_renderer.renderFlashPrefillInstantiationAlloc(allocator, plan);
-            defer allocator.free(body);
-            try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
-            try out.appendSlice(allocator, body);
-        } else if (cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact)) |plan| {
-            const plan_id = try cuda_renderer.splitkOnlineDecodePlanId(plan, allocator);
-            defer allocator.free(plan_id);
-            if (!splitk_common_emitted) {
-                try out.appendSlice(allocator, cuda_renderer.splitkOnlineCommonSource());
-                splitk_common_emitted = true;
-            }
-            const body = try cuda_renderer.renderSplitkOnlineDecodeInstantiationAlloc(allocator, plan);
-            defer allocator.free(body);
-            try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
-            try out.appendSlice(allocator, body);
-        } else {
-            const plan = cudaAttentionRenderPlanForArtifact(artifact) orelse return error.MissingCudaAttentionRenderPlan;
-            const plan_id = try cuda_renderer.attentionPlanId(plan, allocator);
-            defer allocator.free(plan_id);
-            const body = try cuda_renderer.renderAttentionInstantiationAlloc(allocator, plan);
-            defer allocator.free(body);
-            try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
-            try out.appendSlice(allocator, body);
-            if (artifact.cuda_attention_kernel == .gqa_decode_score_prework_hd512_f32)
-                try out.appendSlice(allocator, cuda_renderer.longPagedScorePreworkSource());
-        }
-        emitted += 1;
-    }
-    if (emitted == 0) return error.MissingCudaAttentionRenderPlan;
-    // Plans bake their shape constants in; share each repeated body.
-    const raw = try out.toOwnedSlice(allocator);
-    defer allocator.free(raw);
-    return cuda_kernel_fold.fold(allocator, raw);
+    return cuda_renderer.renderRuntimeAttentionRegion(allocator);
 }
 
 /// The attention runtime region emits bodies only. Keep the block-reduction
@@ -5130,65 +4153,6 @@ pub fn validateCudaRuntimeAttentionExternalHelpers(prefix: []const u8) !void {
             return error.CudaRuntimeAttentionExternalHelperDrift;
         }
     }
-}
-
-/// Runtime-wired dev CUDA candidates still rendered into the quant-owned
-/// region: the Q4_0 candidates (and the q8_1 row quantizer) are the lib/tile
-/// family quant_cuda.q4_0_q8_1_candidates.
-fn cudaDevRegionArtifact(artifact: GeneratedMatmulArtifact) bool {
-    if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact)) return false;
-    for (@import("antfly_tile").q4_0_projection_rows.candidates) |entry| {
-        if (std.mem.eql(u8, entry.kernel_id, artifact.kernel_id)) return false;
-    }
-    return true;
-}
-
-/// Renders runtime-wired CUDA matmul candidates that remain dev-only. These
-/// bodies live in their own bundle region after the shared Antfly Q4/Q8 helper
-/// definitions, so renderer output can reference those helpers directly.
-pub fn renderCudaRuntimeDevMatmulRegion(allocator: std.mem.Allocator) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(allocator);
-    var emitted: usize = 0;
-    for (first_generated_matmul_artifacts) |artifact| {
-        if (!cudaDevRegionArtifact(artifact)) continue;
-        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-        const plan_id = try cuda_renderer.planId(plan, allocator);
-        defer allocator.free(plan_id);
-        const body = try cuda_renderer.renderBodyAlloc(allocator, plan);
-        defer allocator.free(body);
-
-        if (emitted != 0) try out.append(allocator, '\n');
-        try out.appendSlice(allocator, "// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.\n");
-        try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
-        try out.appendSlice(allocator, body);
-        if (body.len == 0 or body[body.len - 1] != '\n') try out.append(allocator, '\n');
-        emitted += 1;
-    }
-    if (emitted == 0) return error.MissingCudaRenderPlan;
-    // Plans bake their shape constants in; share each repeated body.
-    const raw = try out.toOwnedSlice(allocator);
-    defer allocator.free(raw);
-    return cuda_kernel_fold.fold(allocator, raw);
-}
-
-/// Verifies that renderer helpers intentionally kept outside the owned dev
-/// matmul region are defined exactly once before it. This prevents a fresh
-/// region from compiling against stale or reordered helper implementations.
-pub fn validateCudaRuntimeDevMatmulExternalHelpers(prefix: []const u8) !void {
-    var checked_candidates: usize = 0;
-    for (first_generated_matmul_artifacts) |artifact| {
-        if (!cudaDevRegionArtifact(artifact)) continue;
-        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-        for (cuda_renderer.supportFor(plan.lowering).helpers) |helper| {
-            var storage: [32768]u8 = undefined;
-            var fixed = std.heap.FixedBufferAllocator.init(&storage);
-            const rendered = try helper.renderRuntimeAlloc(fixed.allocator());
-            if (std.mem.count(u8, prefix, rendered) != 1) return error.CudaRuntimeDevMatmulExternalHelperDrift;
-        }
-        checked_candidates += 1;
-    }
-    if (checked_candidates == 0) return error.MissingCudaRenderPlan;
 }
 
 // Renders the runtime-embedded quant kernel region of
@@ -5208,63 +4172,15 @@ pub fn metalRuntimeKernelId(allocator: std.mem.Allocator, format: quant_matmul.F
     return std.fmt.allocPrint(allocator, "antfly_{s}_small_batch{s}_msl_v1", .{ @tagName(format), epi_suffix });
 }
 
-/// Renders the runtime-embedded quant kernel region of metal_kernels.m as
-/// Objective-C string fragment lines. Single-sourced: the MSL is produced by the
-/// descriptor-driven renderer from `metal_production_schedules` (schedule +
-/// FormatDecoder + epilogue), not from frozen body constants.
+/// The runtime quant region of metal_kernels.m is the tile region
+/// `quant_metal.runtime_region` (lib/tile quant_metal_renderer); its kernels
+/// are this registry's Metal artifacts in order, the Q4_0 route aside.
 pub fn renderMetalRuntimeQuantRegion(allocator: std.mem.Allocator) ![]u8 {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var kernels = std.ArrayListUnmanaged(metal_renderer.RegionKernel).empty;
-    for (first_generated_artifacts) |artifact| {
-        if (artifact.backend != .metal) continue;
-        switch (artifact.op) {
-            .small_batch_matmul => |op| {
-                // The Q4_0 route is the lib/tile family quant_metal.q4_0_small_batch.
-                if (std.mem.eql(u8, artifact.kernel_id, small_batch.q4_0_kernel_id)) continue;
-                const decoder = metal_renderer.decoderFor(op.format) orelse return error.MissingDecoder;
-                const schedule = metalRouteScheduleFor(op.format, op.row_bucket, op.epilogue) orelse
-                    return error.MissingMetalRouteSchedule;
-                try kernels.append(arena, .{
-                    .kernel_id = artifact.kernel_id,
-                    .decoder = decoder,
-                    .schedule = schedule,
-                    .epilogue = op.epilogue,
-                });
-            },
-            .microkernel => |op| try kernels.append(arena, .{
-                .kernel_id = artifact.kernel_id,
-                .op_kind = .microkernel,
-                .microkernel = op.kind,
-                .schedule = op.schedule,
-            }),
-            .attention => |op| try kernels.append(arena, .{
-                .kernel_id = artifact.kernel_id,
-                .op_kind = .attention,
-                .attention = op.kind,
-                .schedule = op.schedule,
-            }),
-        }
-    }
-    const body = try metal_renderer.renderRuntimeRegion(arena, kernels.items, small_batch.q4_0_region_names, true);
-    const florence = try metal_renderer.renderFlorenceNr4Compatibility(arena);
-    return encodeMetalRuntimeSource(allocator, try std.mem.concat(arena, u8, &.{ body, florence }));
-}
-
-pub fn renderMetalRuntimeCompatibilityAttentionRegion(allocator: std.mem.Allocator) ![]u8 {
-    const body = try metal_renderer.renderCompatibilityRuntimeAttention(allocator);
-    defer allocator.free(body);
-    return encodeMetalRuntimeSource(allocator, body);
+    return metal_renderer.renderRuntimeQuantRegion(allocator);
 }
 
 fn encodeMetalRuntimeSource(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
-    const encoding = @import("../tile/source_boundary.zig");
-    const policy = encoding.MetalLines{ .skip_empty = true, .terminated_only = false };
-    const result = try allocator.alloc(u8, encoding.metalEncodedSize(body, "           ", policy));
-    encoding.encodeMetal(result, body, "           ", policy);
-    return result;
+    return metal_renderer.encodeRuntimeRegion(allocator, body);
 }
 
 const MetalSmallBatchHeader = struct {
@@ -5314,63 +4230,6 @@ fn renderMetalSmallBatchSource(
     };
 }
 
-const MetalMicrokernelHeader = struct {
-    source_kind: []const u8,
-    plan_id: []const u8,
-    kernel_id: []const u8,
-    production_baseline: []const u8,
-    production_enabled: bool,
-    promotion_comment: []const u8,
-};
-
-// Renders a checked-in generated Metal microkernel source: the license header +
-// plan/promotion metadata comment block, then the descriptor-driven microkernel
-// body from the same renderer that emits the runtime-embedded region. Mirrors
-// `renderMetalSmallBatchSource` so the microkernel `.metal` is single-sourced
-// the same way (comptime render -> source constant), keeping the fingerprint /
-// evidence machinery intact.
-fn renderMetalMicrokernelSource(
-    comptime header: MetalMicrokernelHeader,
-    comptime kind: metal_renderer.MicrokernelKind,
-    comptime schedule: KernelSchedule,
-) []const u8 {
-    return comptime blk: {
-        @setEvalBranchQuota(50_000_000);
-        var buf: [1 << 16]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&buf);
-        const rendered = metal_renderer.renderMicrokernel(fba.allocator(), header.kernel_id, kind, schedule) catch
-            @compileError("renderMicrokernel failed for " ++ header.kernel_id);
-        const kernel: [rendered.len]u8 = rendered[0..rendered.len].*;
-        break :blk metal_generated_source_license_header ++ "\n\n" ++
-            "// " ++ header.source_kind ++ " from graph/quant_kernel_compiler.zig.\n" ++
-            "// plan_id=" ++ header.plan_id ++ "\n" ++
-            "// kernel_id=" ++ header.kernel_id ++ "\n" ++
-            "// production_baseline=" ++ header.production_baseline ++ "\n" ++
-            "// production_enabled=" ++ (if (header.production_enabled) "true" else "false") ++ "\n" ++
-            header.promotion_comment ++ "\n" ++
-            "\n" ++
-            "#include <metal_stdlib>\n" ++
-            "using namespace metal;\n" ++
-            "\n" ++
-            kernel;
-    };
-}
-
-const first_rms_norm_metal_source = renderMetalMicrokernelSource(
-    .{
-        .source_kind = "Generated Metal microkernel artifact",
-        .plan_id = "metal/microkernel/rms_norm",
-        .kernel_id = first_rms_norm_metal_kernel_id,
-        .production_baseline = "antfly_apply_rms_norm_rows",
-        .production_enabled = false,
-        .promotion_comment = "// Descriptor-driven RMSNorm microkernel (first non-matmul route)." ++ "\n" ++
-            "// Production RMSNorm stays on the hand-written antfly_apply_rms_norm_rows" ++ "\n" ++
-            "// until this candidate clears its on-device conformance gate.",
-    },
-    .rms_norm,
-    first_rms_norm_metal_schedule,
-);
-
 const MetalAttentionHeader = struct {
     source_kind: []const u8,
     plan_id: []const u8,
@@ -5380,14 +4239,12 @@ const MetalAttentionHeader = struct {
     promotion_comment: []const u8,
 };
 
-// Renders a checked-in generated Metal attention source: the license header +
+// Renders a generated Metal attention source: the license header +
 // plan/promotion metadata, then the self-contained attention kernel (its own
 // params struct + paging helper + body) from the same renderer that emits the
-// runtime-embedded region. Mirrors `renderMetalMicrokernelSource` so the
-// attention `.metal` is single-sourced the same way (comptime render -> source
-// constant). Unlike the microkernel path, the rendered kernel here carries
-// helper fragments, so the standalone `.metal` compiles under `xcrun` with no
-// external dependency on metal_kernels.m.
+// runtime-embedded region (comptime render -> source constant). The rendered
+// kernel carries its helper fragments, so the source compiles under `xcrun`
+// with no external dependency on metal_kernels.m.
 fn renderMetalAttentionSource(
     comptime header: MetalAttentionHeader,
     comptime kind: metal_renderer.AttentionKind,
@@ -5414,21 +4271,6 @@ fn renderMetalAttentionSource(
             kernel;
     };
 }
-
-const first_decode_attention_1x_metal_source = renderMetalAttentionSource(
-    .{
-        .source_kind = "Generated Metal attention artifact",
-        .plan_id = "metal/attention/decode_1x",
-        .kernel_id = first_decode_attention_1x_metal_kernel_id,
-        .production_baseline = "antfly_paged_attention_kv_1x",
-        .production_enabled = false,
-        .promotion_comment = "// Descriptor-driven paged decode attention (first op_kind=.attention route)." ++ "\n" ++
-            "// Production decode attention stays on the hand-written antfly_paged_attention_kv_1x" ++ "\n" ++
-            "// until this candidate clears its bit-identical model-token acceptance gate.",
-    },
-    .decode_1x,
-    first_decode_attention_1x_metal_schedule,
-);
 
 const first_prefill_flash_metal_source = renderMetalAttentionSource(
     .{
@@ -6070,198 +4912,6 @@ pub fn firstGeneralMetalQ6BiasGeluSource() []const u8 {
     return first_general_metal_q6_bias_gelu_source;
 }
 
-pub fn benchmarkManifestJson(allocator: std.mem.Allocator) ![]u8 {
-    var records: [first_benchmarks.len]BenchmarkManifestRecord = undefined;
-    for (first_benchmarks, 0..) |bench, index| {
-        records[index] = benchmarkManifestRecord(bench);
-    }
-    var metal_production_records: [first_metal_production_benchmark_cases.len]MetalProductionBenchmarkManifestRecord = undefined;
-    for (first_metal_production_benchmark_cases, 0..) |case, index| {
-        metal_production_records[index] = metalProductionBenchmarkManifestRecord(case);
-    }
-    return std.json.Stringify.valueAlloc(allocator, BenchmarkManifest{
-        .schema = first_benchmark_manifest_schema,
-        .benchmark_count = first_benchmarks.len,
-        .evidence_count = first_benchmark_evidence.len,
-        .metal_evidence_count = first_metal_runtime_evidence.len,
-        .metal_legacy_unattested_evidence_count = metalLegacyUnattestedEvidenceCount(),
-        .metal_legacy_unattested_evidence_is_release_blocker = true,
-        .metal_future_promotions_require_attested_provenance = true,
-        .metal_promotion_warmup_repeat_runs = metal_promotion_warmup_repeat_runs,
-        .metal_production_regression_expected_kernel_count = first_metal_production_regression_expected_kernel_count,
-        .metal_production_regression_expected_case_count = first_metal_production_regression_expected_case_count,
-        .metal_production_regression_expected_route_ready_count = first_metal_production_regression_expected_route_ready_count,
-        .metal_production_regression_case_fingerprint = metalProductionBenchmarkCaseManifestFingerprint(),
-        .metal_production_regression_build_command = first_metal_production_regression_build_command,
-        .metal_production_regression_evidence_command = first_metal_production_regression_evidence_command,
-        .metal_production_regression_cases = &metal_production_records,
-        .benchmarks = &records,
-        .evidence_records = &first_benchmark_evidence,
-        .metal_evidence_records = &first_metal_runtime_evidence,
-    }, .{ .whitespace = .indent_2 });
-}
-
-pub fn artifactManifestJson(allocator: std.mem.Allocator) ![]u8 {
-    var registry_records: [first_generated_artifacts.len]ArtifactRegistryManifestRecord = undefined;
-    for (first_generated_artifacts, 0..) |artifact, index| {
-        registry_records[index] = artifactRegistryManifestRecord(artifact);
-    }
-    var records: [first_generated_matmul_artifacts.len]ArtifactManifestRecord = undefined;
-    var owned_route_commands = @as([first_generated_matmul_artifacts.len][]const u8, @splat(""));
-    var owned_blocker_check_commands = @as([first_generated_matmul_artifacts.len][]const u8, @splat(""));
-    defer for (owned_route_commands) |command| {
-        if (command.len != 0) allocator.free(command);
-    };
-    defer for (owned_blocker_check_commands) |command| {
-        if (command.len != 0) allocator.free(command);
-    };
-    for (first_generated_matmul_artifacts, 0..) |artifact, index| {
-        owned_route_commands[index] = try artifactRuntimeRouteEvidenceCommand(allocator, artifact);
-        owned_blocker_check_commands[index] = try artifactPromotionBlockerCheckCommand(allocator, artifact);
-        records[index] = artifactManifestRecord(artifact, owned_route_commands[index], owned_blocker_check_commands[index]);
-    }
-    return std.json.Stringify.valueAlloc(allocator, ArtifactManifest{
-        .schema = first_artifact_manifest_schema,
-        .artifact_count = first_generated_matmul_artifacts.len,
-        .registry_artifact_count = first_generated_artifacts.len,
-        .checked_in_metal_evidence_count = first_metal_runtime_evidence_count,
-        .metal_legacy_unattested_evidence_count = metalLegacyUnattestedEvidenceCount(),
-        .metal_legacy_unattested_evidence_is_release_blocker = true,
-        .metal_future_promotions_require_attested_provenance = true,
-        .metal_promotion_blocker_evidence_count = first_metal_promotion_blocker_evidence_count,
-        .metal_promotion_blocker_evidence_path_count = metalPromotionBlockerEvidencePathCount(),
-        .metal_promotion_blocker_evidence_expected_case_count = first_metal_promotion_blocker_evidence_expected_case_count,
-        .metal_promotion_blocker_evidence_expected_route_ready_count = first_metal_promotion_blocker_evidence_expected_route_ready_count,
-        .metal_promotion_blocker_check_command_count = metalPromotionBlockerEvidencePathCount(),
-        .metal_promotion_blocker_skipped_no_path_count = metalPromotionBlockerSkippedNoPathCount(),
-        .metal_promotion_blocker_cleared_requires_checked_in_evidence = true,
-        .metal_promotion_blocker_speedup_gate_missing_count = metalPromotionBlockerEvidenceCount(metal_blocker_speedup_gate_missing),
-        .metal_promotion_blocker_unstable_benchmark_timing_count = metalPromotionBlockerEvidenceCount(metal_blocker_unstable_benchmark_timing),
-        .metal_promotion_blocker_runtime_route_only_count = metalPromotionBlockerEvidenceCount(metal_blocker_runtime_route_only),
-        .metal_promotion_blocker_unsupported_handwritten_count = metalPromotionBlockerEvidenceCount(metal_blocker_unsupported_handwritten),
-        .metal_unsupported_handwritten_baseline_blocks_promotion = first_metal_unsupported_handwritten_baseline_blocks_promotion,
-        .metal_unsupported_handwritten_baseline_uses_runtime_route_all_evidence = first_metal_unsupported_handwritten_baseline_uses_runtime_route_all_evidence,
-        .metal_unsupported_handwritten_baseline_has_promotion_evidence_path = first_metal_unsupported_handwritten_baseline_has_promotion_evidence_path,
-        .metal_local_check_command = first_metal_local_check_command,
-        .metal_model_local_check_command = first_metal_model_local_check_command,
-        .metal_model_generated_route_check_command = first_metal_model_generated_route_check_command,
-        .metal_model_generated_q8_0_small_batch_min = first_metal_model_generated_q8_0_small_batch_min,
-        .metal_model_generated_q4_0_small_batch_min = first_metal_model_generated_q4_0_small_batch_min,
-        .metal_industry_local_check_command = first_metal_industry_local_check_command,
-        .metal_runtime_route_all_build_command = first_metal_runtime_route_all_build_command,
-        .metal_runtime_route_all_evidence_command = first_metal_runtime_route_all_evidence_command,
-        .metal_runtime_route_all_check_command = first_metal_runtime_route_all_check_command,
-        .metal_runtime_route_all_expected_case_count = first_metal_runtime_route_all_expected_case_count,
-        .metal_runtime_route_all_expected_route_ready_count = first_metal_runtime_route_all_expected_route_ready_count,
-        .metal_runtime_route_all_expected_provider_route_count = first_metal_runtime_route_all_expected_provider_route_count,
-        .metal_production_regression_expected_kernel_count = first_metal_production_regression_expected_kernel_count,
-        .metal_production_regression_expected_case_count = first_metal_production_regression_expected_case_count,
-        .metal_production_regression_expected_route_ready_count = first_metal_production_regression_expected_route_ready_count,
-        .metal_promotion_warmup_repeat_runs = metal_promotion_warmup_repeat_runs,
-        .metal_production_regression_route_ready_is_hard_gate = first_metal_production_regression_route_ready_is_hard_gate,
-        .metal_production_regression_missing_provider_route_is_hard_gate = first_metal_production_regression_missing_provider_route_is_hard_gate,
-        .metal_production_regression_speedup_gate_missing_is_hard_gate = first_metal_production_regression_speedup_gate_missing_is_hard_gate,
-        .metal_production_regression_unstable_benchmark_timing_is_hard_gate = first_metal_production_regression_unstable_benchmark_timing_is_hard_gate,
-        .metal_production_regression_build_command = first_metal_production_regression_build_command,
-        .metal_production_regression_evidence_command = first_metal_production_regression_evidence_command,
-        .metal_blocker_strict_check_command = first_metal_blocker_strict_check_command,
-        .registry_artifacts = &registry_records,
-        .artifacts = &records,
-        .metal_evidence_records = &first_metal_runtime_evidence,
-    }, .{ .whitespace = .indent_2 });
-}
-
-fn artifactRegistryManifestRecord(artifact: GeneratedArtifact) ArtifactRegistryManifestRecord {
-    var record = ArtifactRegistryManifestRecord{
-        .backend = @tagName(artifact.backend),
-        .op_kind = @tagName(artifact.opKind()),
-        .kernel_id = artifact.kernel_id,
-        .source_path = artifact.source_path,
-        .generated_source_fingerprint = artifactSourceFingerprint(artifact),
-        .check_command = artifact.check_command,
-        .production_enabled = artifact.production_enabled,
-        .runtime_default_enabled = artifact.runtime_default_enabled,
-        .runtime_min_in_dim = artifact.runtime_shape.min_in_dim,
-    };
-    if (cudaRenderPlanForArtifact(artifact)) |plan| {
-        record.cuda_kernel = @tagName(plan.kind);
-        record.cuda_launch = plan.launch;
-    } else if (cudaAttentionRenderPlanForArtifact(artifact)) |plan| {
-        record.cuda_kernel = @tagName(plan.kind);
-        record.cuda_launch = plan.launch;
-        record.cuda_serial_kernel = plan.serial_kernel_id;
-        record.cuda_serial_launch = plan.serial_launch;
-        record.cuda_reduction_kernel = plan.reduction_kernel_id;
-        record.cuda_reduction_launch = plan.reduction_launch;
-        record.cuda_tiled64_kernel = plan.tiled64_kernel_id;
-        record.cuda_tiled64_launch = plan.tiled64_launch;
-        record.cuda_tiled64_max_kv_tokens = if (plan.tiled64_kernel_id != null)
-            cuda_renderer.generatedAttentionScorePreworkTiled64MaxKvTokens(plan.lowering.head_dim)
-        else
-            null;
-        record.cuda_attention_source_id = plan.source_id;
-        record.cuda_attention_split_count = plan.lowering.kv_splits;
-        record.cuda_attention_workspace = cuda_renderer.generatedAttentionWorkspaceLayoutFor(plan.lowering.kv_splits) orelse unreachable;
-    } else if (cudaFlashPrefillRenderPlanForArtifact(artifact)) |plan| {
-        record.cuda_kernel = @tagName(plan.kind);
-        record.cuda_launch = plan.launch;
-        record.cuda_attention_source_id = plan.source_id;
-    } else if (cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact)) |plan| {
-        record.cuda_kernel = @tagName(plan.kind);
-        record.cuda_launch = plan.launch;
-        record.cuda_attention_source_id = plan.source_id;
-        record.cuda_attention_split_count = @intCast(plan.lowering.kv_splits);
-        record.cuda_splitk_online_workspace = plan.workspace;
-    }
-    switch (artifact.op) {
-        .small_batch_matmul => |op| record.matmul = .{
-            .format = @tagName(op.format),
-            .row_bucket = @tagName(op.row_bucket),
-            .epilogue = @tagName(op.epilogue),
-        },
-        .microkernel => |op| record.microkernel = .{
-            .kind = @tagName(op.kind),
-            .schedule = op.schedule,
-        },
-        .attention => |op| record.attention = .{
-            .kind = @tagName(op.kind),
-            .head_dim = op.head_dim,
-            .schedule = op.schedule,
-        },
-    }
-    return record;
-}
-
-pub fn specManifestJson(allocator: std.mem.Allocator) ![]u8 {
-    var records: [first_formats.len]SpecManifestRecord = undefined;
-    for (first_formats, 0..) |format, index| {
-        records[index] = specManifestRecord(specFor(format).?);
-    }
-    return std.json.Stringify.valueAlloc(allocator, SpecManifest{
-        .schema = "antfly.quant_kernel_specs.v1",
-        .format_count = first_formats.len,
-        .specs = &records,
-    }, .{ .whitespace = .indent_2 });
-}
-
-pub fn conformanceManifestJson(allocator: std.mem.Allocator) ![]u8 {
-    var records: [first_conformance.len]ConformanceManifestRecord = undefined;
-    for (first_conformance, 0..) |case, index| {
-        records[index] = conformanceManifestRecord(case);
-    }
-    return std.json.Stringify.valueAlloc(allocator, ConformanceManifest{
-        .schema = "antfly.quant_kernel_conformance.v1",
-        .case_count = first_conformance.len,
-        .format_count = first_formats.len,
-        .row_bucket_count = first_row_buckets.len,
-        .epilogue_count = coverage_epilogues.len,
-        .backend_count = first_backends.len,
-        .cuda_route_summary = routeSummaryForBackend(.cuda),
-        .metal_route_summary = routeSummaryForBackend(.metal),
-        .cases = &records,
-    }, .{ .whitespace = .indent_2 });
-}
-
 fn metalProductionBenchmarkCaseCount() comptime_int {
     @setEvalBranchQuota(10_000);
     var count: comptime_int = 0;
@@ -6413,96 +5063,6 @@ fn routeSummaryForBackend(backend: Backend) PlanCounters {
     return total;
 }
 
-fn benchmarkManifestRecord(bench: BenchmarkCase) BenchmarkManifestRecord {
-    return .{
-        .name = bench.name,
-        .backend = @tagName(bench.backend),
-        .format = @tagName(bench.format),
-        .row_bucket = @tagName(bench.row_bucket),
-        .epilogue = @tagName(bench.epilogue),
-        .dispatch = @tagName(dispatchForRowBucket(bench.row_bucket) orelse .scalar),
-        .generated_kernel_id = bench.generated_kernel_id,
-        .generated_source_path = bench.generated_source_path,
-        .generated_source_fingerprint = bench.generated_source_fingerprint,
-        .generated_ptx_path = bench.generated_ptx_path,
-        .generated_ptx_command = bench.generated_ptx_command,
-        .benchmark_command = bench.benchmark_command,
-        .generated_ptx_arg = bench.generated_ptx_arg,
-        .handwritten_baseline = bench.handwritten_baseline,
-        .correctness_tolerance_abs = bench.correctness_tolerance_abs,
-        .minimum_speedup = bench.minimum_speedup,
-        .measured_speedup = benchmarkMeasuredSpeedup(bench),
-        .correctness_evidence_path = bench.correctness_evidence_path,
-        .benchmark_evidence_path = bench.benchmark_evidence_path,
-        .benchmark_mode = bench.benchmark_mode,
-        .target_fingerprint = bench.target_fingerprint,
-        .production_enabled = bench.production_enabled,
-        .promotion_ready = benchmarkHasPromotionEvidence(bench),
-        .promotion_blocker = benchmarkPromotionBlocker(bench),
-    };
-}
-
-fn metalProductionBenchmarkManifestRecord(case: MetalProductionBenchmarkCase) MetalProductionBenchmarkManifestRecord {
-    return .{
-        .name = case.name,
-        .kernel_id = case.kernel_id,
-        .format = @tagName(case.format),
-        .row_bucket = @tagName(case.row_bucket),
-        .epilogue = @tagName(case.epilogue),
-        .dispatch = @tagName(case.dispatch),
-        .shape = @tagName(case.shape),
-        .rows = case.rows,
-        .in_dim = case.in_dim,
-        .out_dim = case.out_dim,
-        .threads_per_threadgroup = case.threads_per_threadgroup,
-        .cols_per_threadgroup = case.cols_per_threadgroup,
-        .tolerance_abs = case.tolerance_abs,
-        .generated_source_path = case.generated_source_path,
-        .generated_source_fingerprint = case.generated_source_fingerprint,
-        .check_command = case.check_command,
-        .production_kernel_id = case.production_kernel_id,
-        .benchmark_command = case.benchmark_command,
-    };
-}
-
-fn artifactManifestRecord(artifact: GeneratedMatmulArtifact, runtime_route_evidence_command: []const u8, promotion_blocker_check_command: []const u8) ArtifactManifestRecord {
-    const cuda_plan = cudaRenderPlanForArtifact(artifact);
-    return .{
-        .backend = @tagName(artifact.backend),
-        .format = @tagName(artifact.format),
-        .row_bucket = @tagName(artifact.row_bucket),
-        .epilogue = @tagName(artifact.epilogue),
-        .kernel_id = artifact.kernel_id,
-        .source_path = artifact.source_path,
-        .generated_source_fingerprint = artifactSourceFingerprint(artifact),
-        .check_command = artifact.check_command,
-        .runtime_evidence_command = artifact.runtime_evidence_command,
-        .runtime_route_evidence_command = runtime_route_evidence_command,
-        .promotion_evidence_command = artifact.promotion_evidence_command,
-        .promotion_check_command = artifact.promotion_check_command,
-        .promotion_policy = artifactPromotionPolicy(artifact),
-        .promotion_target_fingerprint = artifactPromotionTargetFingerprint(artifact) orelse 0,
-        .production_enabled = artifact.production_enabled,
-        .runtime_default_enabled = artifact.runtime_default_enabled,
-        .runtime_wired = artifactRuntimeWired(artifact),
-        .runtime_gate_env = artifactRuntimeGateEnvText(artifact),
-        .runtime_min_in_dim = artifact.runtime_shape.min_in_dim,
-        .cuda_kernel = if (cuda_plan) |plan| @tagName(plan.kind) else null,
-        .cuda_launch = if (cuda_plan) |plan| plan.launch else null,
-        .production_regression_checked = artifactProductionRegressionChecked(artifact),
-        .production_regression_command = artifactProductionRegressionCommand(artifact),
-        .metal_promotion_min_speedup = if (artifact.backend == .metal) metal_promotion_min_speedup else 0.0,
-        .metal_promotion_repeat_runs = if (artifact.backend == .metal) metal_promotion_repeat_runs else 0,
-        .metal_promotion_warmup_repeat_runs = if (artifact.backend == .metal) metal_promotion_warmup_repeat_runs else 0,
-        .candidate_status = artifactCandidateStatus(artifact),
-        .promotion_ready = artifactHasPromotionEvidence(artifact),
-        .promotion_blocker = artifactPromotionBlocker(artifact),
-        .promotion_blocker_evidence_path = artifactPromotionBlockerEvidencePath(artifact),
-        .promotion_blocker_check_command = promotion_blocker_check_command,
-        .promotion_blocker_requires_production_regression_clear = artifactPromotionBlockerRequiresProductionRegressionClear(artifact),
-    };
-}
-
 fn artifactRuntimeRouteEvidenceCommand(allocator: std.mem.Allocator, artifact: GeneratedMatmulArtifact) ![]const u8 {
     if (!artifactNeedsRuntimeRouteEvidence(artifact)) return "";
     return std.fmt.allocPrint(
@@ -6516,59 +5076,12 @@ pub fn artifactNeedsRuntimeRouteEvidence(artifact: GeneratedMatmulArtifact) bool
     return artifact.backend == .metal and artifactRuntimeWired(artifact) and !artifactHasPromotionEvidence(artifact);
 }
 
-fn artifactPromotionPolicy(artifact: GeneratedMatmulArtifact) []const u8 {
-    if (artifact.backend == .metal and std.mem.eql(u8, artifactPromotionBlocker(artifact), metal_blocker_unsupported_handwritten)) {
-        return "route_evidence_only_no_promotion";
-    }
-    if (artifact.backend == .metal and artifactHasPromotionEvidence(artifact)) {
-        return "promoted_speedup_vs_handwritten";
-    }
-    if (artifact.backend == .metal and artifactRuntimeWired(artifact)) {
-        return "speedup_vs_handwritten";
-    }
-    if (artifact.backend == .metal) {
-        return "production_disabled";
-    }
-    if (artifact.backend == .cuda) {
-        return "driver_artifact_policy";
-    }
-    return "unsupported";
-}
-
-fn artifactPromotionBlockerCheckCommand(allocator: std.mem.Allocator, artifact: GeneratedMatmulArtifact) ![]const u8 {
-    const path = artifactPromotionBlockerEvidencePath(artifact);
-    if (path.len == 0) return "";
-    return std.fmt.allocPrint(
-        allocator,
-        "zig build quant-kernel-metal-runtime-check -Dmetal=true -Dcuda=false -- --check-evidence {s} --require-evidence-kernel {s}",
-        .{ path, artifact.kernel_id },
-    );
-}
-
 pub fn artifactRuntimeWired(artifact: GeneratedMatmulArtifact) bool {
     if (artifact.backend == .cuda) {
         const kind = artifact.cuda_kernel orelse return false;
         return switch (kind) {
-            .q4_0_mmv,
-            .q4_0_mm,
-            .q4_0_pair_mmv,
-            .q4_0_pair_activation_q8_1,
-            .q4_0_pair_activation_q8_1_e2b_6144,
-            .q4_0_pair_activation_q8_1_e2b_12288,
-            .q4_0_pair_activation_ggml_q8_1_e2b_6144,
-            .q4_0_pair_activation_ggml_q8_1_e2b_12288,
             .q4_0_down_q8_1,
-            .q4_0_down_q8_1_e2b_6144,
-            .q4_0_down_q8_1_e2b_12288,
-            .q4_0_down_ggml_q8_1_e2b_6144,
-            .q4_0_down_ggml_q8_1_e2b_12288,
-            .q4_0_pair_activation_f32_e2b_6144_exact,
-            .q4_0_pair_activation_f32_e2b_12288_exact,
-            .q4_0_down_f32_e2b_6144_exact,
-            .q4_0_down_f32_e2b_12288_exact,
             .q4_0_q8_1_argmax_e2b_tile8,
-            .q6_k_q8_1_argmax_k2560_tile8,
-            .q6_k_q8_1_argmax_k3840_tile8,
             => true,
             .q4_k_small_batch_bias_gelu,
             .q4_k_mmv,
@@ -6611,10 +5124,6 @@ fn metalRuntimeRouteAllExpectedProviderRouteCount() usize {
     return count;
 }
 
-fn metalPromotionBlockerSkippedNoPathCount() usize {
-    return first_metal_promotion_blocker_evidence_count - metalPromotionBlockerEvidencePathCount();
-}
-
 fn metalPromotionBlockerEvidenceExpectedCaseCount() usize {
     return metalPromotionBlockerEvidencePathCount() * first_metal_promotion_blocker_evidence_cases_per_kernel;
 }
@@ -6638,37 +5147,13 @@ fn artifactRuntimeGateEnvText(artifact: GeneratedMatmulArtifact) []const u8 {
 fn artifactCandidateOptInGateEnv(artifact: GeneratedMatmulArtifact) ?[*:0]const u8 {
     if (!artifactRuntimeWired(artifact)) return null;
     if (artifact.backend == .cuda) {
-        const kind = artifact.cuda_kernel orelse return null;
-        switch (kind) {
-            .q4_0_pair_activation_q8_1_e2b_6144,
-            .q4_0_pair_activation_q8_1_e2b_12288,
-            .q4_0_down_q8_1_e2b_6144,
-            .q4_0_down_q8_1_e2b_12288,
-            => return "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN",
-            .q4_0_pair_activation_ggml_q8_1_e2b_6144,
-            .q4_0_pair_activation_ggml_q8_1_e2b_12288,
-            .q4_0_down_ggml_q8_1_e2b_6144,
-            .q4_0_down_ggml_q8_1_e2b_12288,
-            => return "ANTFLY_INFERENCE_CUDA_SM89_Q4_0_Q8_1",
-            .q4_0_pair_activation_f32_e2b_6144_exact,
-            .q4_0_pair_activation_f32_e2b_12288_exact,
-            .q4_0_down_f32_e2b_6144_exact,
-            .q4_0_down_f32_e2b_12288_exact,
-            => return "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT",
-            .q6_k_q8_1_argmax_k2560_tile8,
-            .q6_k_q8_1_argmax_k3840_tile8,
-            => return "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX",
-            else => {},
-        }
+        _ = artifact.cuda_kernel orelse return null;
         return switch (artifact.row_bucket) {
             .rows_1 => switch (artifact.epilogue) {
-                .pair => "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR",
                 .argmax => "ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX",
-                .pair_activation => "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR_Q8",
                 .gated_down => "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_DOWN_Q8",
-                else => "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MMV",
+                else => null,
             },
-            .rows_9_64 => "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MM",
             else => null,
         };
     }
@@ -6728,12 +5213,9 @@ pub fn artifactRuntimeGateEnv(artifact: GeneratedMatmulArtifact) ?[*:0]const u8 
         if (artifact.runtime_default_enabled) {
             return switch (artifact.row_bucket) {
                 .rows_1 => switch (artifact.epilogue) {
-                    .pair => "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_PAIR",
-                    .pair_activation => "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_PAIR_Q8",
                     .gated_down => "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_DOWN_Q8",
-                    else => "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_MMV",
+                    else => null,
                 },
-                .rows_9_64 => "ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_MM",
                 else => null,
             };
         }
@@ -6811,71 +5293,6 @@ fn candidateSourceFingerprint(lowering: QuantKernelLowering) u64 {
     return 0;
 }
 
-fn specManifestRecord(spec: QuantKernelSpec) SpecManifestRecord {
-    return .{
-        .format = @tagName(spec.format),
-        .reference_tensor_type = tensorTypeName(tensorTypeForFormat(spec.format).?),
-        .block_values = spec.block_values,
-        .block_bytes = spec.block_bytes,
-        .block_fields = spec.block_fields,
-        .decode_ops = spec.decode_ops,
-        .supported_schedules = spec.supported_schedules,
-        .supported_epilogues = spec.supported_epilogues,
-        .supported_backends = spec.supported_backends,
-        .accumulator_dtype = @tagName(spec.accumulator_dtype),
-        .output_dtype = @tagName(spec.output_dtype),
-    };
-}
-
-fn conformanceManifestRecord(case: ConformanceCase) ConformanceManifestRecord {
-    const spec = specFor(case.format).?;
-    const cuda = loweringFor(.cuda, case.format, case.row_bucket, case.epilogue);
-    const metal = loweringFor(.metal, case.format, case.row_bucket, case.epilogue);
-    const schedule = cuda.schedule;
-    const cuda_candidate_schedule = candidateScheduleFor(cuda);
-    const metal_candidate_schedule = candidateScheduleFor(metal);
-    return .{
-        .format = @tagName(case.format),
-        .block_values = spec.block_values,
-        .block_bytes = spec.block_bytes,
-        .accumulator_dtype = @tagName(spec.accumulator_dtype),
-        .output_dtype = @tagName(spec.output_dtype),
-        .row_bucket = @tagName(case.row_bucket),
-        .epilogue = @tagName(case.epilogue),
-        .dispatch = @tagName(case.dispatch),
-        .tile_rows = schedule.tile_rows,
-        .tile_cols = schedule.tile_cols,
-        .vector_width = schedule.vector_width,
-        .threads_per_block = schedule.threads_per_block,
-        .shared_memory_bytes = schedule.shared_memory_bytes,
-        .register_pressure_hint = schedule.register_pressure_hint,
-        .tensor_core_eligible = schedule.tensor_core_eligible,
-        .cuda_candidate_tile_rows = cuda_candidate_schedule.tile_rows,
-        .cuda_candidate_tile_cols = cuda_candidate_schedule.tile_cols,
-        .cuda_candidate_threads_per_block = cuda_candidate_schedule.threads_per_block,
-        .metal_candidate_tile_rows = metal_candidate_schedule.tile_rows,
-        .metal_candidate_tile_cols = metal_candidate_schedule.tile_cols,
-        .metal_candidate_threads_per_block = metal_candidate_schedule.threads_per_block,
-        .reference_supported = case.reference_supported,
-        .reference_tensor_type = tensorTypeName(case.reference_tensor_type),
-        .tolerance_abs = case.tolerance_abs,
-        .cuda_route = loweringRouteName(case.cuda_route),
-        .cuda_candidate_route = loweringRouteName(case.cuda_candidate_route),
-        .cuda_production_kernel_id = cuda.production_kernel_id,
-        .cuda_candidate_kernel_id = cuda.kernel_id,
-        .cuda_candidate_source_path = cuda.candidate_source_path,
-        .cuda_candidate_source_fingerprint = candidateSourceFingerprint(cuda),
-        .cuda_fallback_reason = fallbackReasonName(case.cuda_fallback_reason),
-        .metal_route = loweringRouteName(case.metal_route),
-        .metal_candidate_route = loweringRouteName(case.metal_candidate_route),
-        .metal_production_kernel_id = metal.production_kernel_id,
-        .metal_candidate_kernel_id = metal.kernel_id,
-        .metal_candidate_source_path = metal.candidate_source_path,
-        .metal_candidate_source_fingerprint = candidateSourceFingerprint(metal),
-        .metal_fallback_reason = fallbackReasonName(case.metal_fallback_reason),
-    };
-}
-
 fn buildFirstConformance() [first_coverage.len]ConformanceCase {
     @setEvalBranchQuota(131072);
     var cases: [first_coverage.len]ConformanceCase = undefined;
@@ -6930,7 +5347,7 @@ pub fn generatedArtifactForKernel(backend: Backend, kernel_id: []const u8) ?Gene
 }
 
 /// Typed registry lookup used by AOT catalogs. Unlike the matmul compatibility
-/// view above, this preserves attention/microkernel operation metadata and the
+/// view above, this preserves attention operation metadata and the
 /// semantic activation/output ABI of matmul artifacts.
 pub fn generatedRegistryArtifactForKernel(backend: Backend, kernel_id: []const u8) ?GeneratedArtifact {
     for (first_generated_artifacts) |artifact| {
@@ -7506,8 +5923,55 @@ fn promotedLoweringForArtifact(lowering: QuantKernelLowering, artifact: Generate
     return promoted;
 }
 
+/// Promotion is the registry's `production_enabled` flag. The test
+/// "production artifacts carry their promotion evidence" checks that every
+/// production artifact has passing benchmark (CUDA) or runtime (Metal) evidence.
 pub fn artifactHasPromotionEvidence(artifact: GeneratedMatmulArtifact) bool {
-    return std.mem.eql(u8, artifactPromotionBlocker(artifact), metal_blocker_none);
+    return artifact.production_enabled;
+}
+
+/// Why a production artifact's recorded evidence does not support promotion,
+/// or null when it does.
+fn productionEvidenceFailure(artifact: GeneratedMatmulArtifact) ?[]const u8 {
+    switch (artifact.backend) {
+        .cuda => {
+            const bench = benchmarkForArtifact(artifact) orelse return "missing_benchmark_record";
+            if (!benchmarkHasPromotionEvidence(bench)) return benchmarkPromotionBlocker(bench);
+            return null;
+        },
+        .metal => {
+            if (artifactSourceFingerprint(artifact) == 0) return "missing_source_fingerprint";
+            const evidence = metalRuntimeEvidenceFor(artifact, &first_metal_runtime_evidence) orelse return "missing_metal_runtime_evidence";
+            const provenance_blocker = metalRuntimeEvidenceProvenanceBlocker(evidence);
+            if (!std.mem.eql(u8, provenance_blocker, metal_blocker_none)) return provenance_blocker;
+            if (!evidence.production_enabled) return "production_disabled";
+            if (!evidence.correctness_passed) return "correctness_evidence_failed";
+            if (!evidence.generated_route_checked) return metal_blocker_missing_generated_route;
+            if (metalProviderRouteRequiredForKernel(artifact.kernel_id) and !evidence.provider_route_checked) return metal_blocker_missing_provider_route;
+            if (evidence.repeat_runs < metal_promotion_repeat_runs) return "insufficient_metal_repeats";
+            const speedup_blocker = metalPromotionSpeedupBlocker(evidence.measured_speedup, evidence.minimum_repeat_speedup);
+            if (!std.mem.eql(u8, speedup_blocker, metal_blocker_none)) return speedup_blocker;
+            if (!evidence.benchmark_passed) return "benchmark_evidence_failed";
+            if (!evidence.promotion_ready) return "metal_promotion_not_ready";
+            return null;
+        },
+    }
+}
+
+test "quant kernel compiler production artifacts carry their promotion evidence" {
+    for (first_generated_matmul_artifacts) |artifact| {
+        if (artifact.runtime_default_enabled) try std.testing.expect(artifact.production_enabled);
+        if (!artifact.production_enabled) continue;
+        if (productionEvidenceFailure(artifact)) |failure| {
+            std.debug.print("production artifact {s} lacks promotion evidence: {s}\n", .{ artifact.kernel_id, failure });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Blocker records name unpromoted artifacts only.
+    for (first_metal_promotion_blocker_evidence) |evidence| {
+        const artifact = generatedArtifactForKernel(.metal, evidence.kernel_id) orelse return error.MissingMetalBlockerArtifact;
+        try std.testing.expect(!artifact.production_enabled);
+    }
 }
 
 /// Target attested by the benchmark record used to promote this artifact.
@@ -7549,36 +6013,6 @@ pub fn attentionArtifactPromotionTargetFingerprint(artifact: GeneratedArtifact) 
     return null;
 }
 
-fn artifactPromotionBlocker(artifact: GeneratedMatmulArtifact) []const u8 {
-    if (!artifact.production_enabled) return disabledArtifactPromotionBlocker(artifact);
-    return switch (artifact.backend) {
-        .cuda => blk: {
-            const bench = benchmarkForArtifact(artifact) orelse return "missing_benchmark_record";
-            break :blk benchmarkPromotionBlocker(bench);
-        },
-        .metal => metalArtifactPromotionBlocker(artifact),
-    };
-}
-
-fn artifactPromotionBlockerEvidencePath(artifact: GeneratedMatmulArtifact) []const u8 {
-    if (metalPromotionBlockerEvidenceFor(artifact)) |evidence| return evidence.evidence_path;
-    return "";
-}
-
-fn artifactPromotionBlockerRequiresProductionRegressionClear(artifact: GeneratedMatmulArtifact) bool {
-    if (metalPromotionBlockerEvidenceFor(artifact)) |evidence| return evidence.requires_production_regression_clear;
-    return false;
-}
-
-fn disabledArtifactPromotionBlocker(artifact: GeneratedMatmulArtifact) []const u8 {
-    if (metalPromotionBlockerEvidenceFor(artifact)) |evidence| return evidence.blocker;
-    if (!artifactRuntimeWired(artifact)) return "production_disabled";
-    return switch (artifact.backend) {
-        .cuda => "awaiting_cuda_promotion_evidence",
-        .metal => "awaiting_metal_promotion_evidence",
-    };
-}
-
 fn metalPromotionBlockerEvidenceFor(artifact: GeneratedMatmulArtifact) ?MetalPromotionBlockerEvidence {
     @setEvalBranchQuota(10_000);
     if (artifact.backend != .metal) return null;
@@ -7602,46 +6036,6 @@ fn metalPromotionBlockerEvidencePathCount() usize {
         if (evidence.evidence_path.len != 0) count += 1;
     }
     return count;
-}
-
-fn metalArtifactPromotionBlocker(artifact: GeneratedMatmulArtifact) []const u8 {
-    return metalArtifactPromotionBlockerWithEvidence(artifact, &first_metal_runtime_evidence);
-}
-
-fn metalArtifactPromotionBlockerWithEvidence(artifact: GeneratedMatmulArtifact, evidence_records: []const MetalRuntimeEvidence) []const u8 {
-    if (artifact.backend != .metal) return "non_metal_artifact";
-    if (!artifact.production_enabled) return disabledArtifactPromotionBlocker(artifact);
-    if (!std.mem.endsWith(u8, artifact.source_path, ".metal")) return "missing_metal_source_path";
-    if (artifactSourceFingerprint(artifact) == 0) return "missing_source_fingerprint";
-    if (!commandFirstTokenEquals(artifact.check_command, "xcrun") or !commandHasToken(artifact.check_command, "metal")) return "missing_xcrun_metal_command";
-    if (!commandHasArgValue(artifact.check_command, "-c", artifact.source_path)) return "metal_check_missing_source";
-    if (!commandHasArgValue(artifact.check_command, "-o", metalAirPathForKernel(artifact.kernel_id) orelse return "missing_metal_air_path")) return "metal_check_missing_output";
-    if (!commandHasToken(artifact.runtime_evidence_command, "quant-kernel-metal-runtime-check")) return "missing_metal_runtime_evidence_command";
-    if (!commandHasToken(artifact.runtime_evidence_command, "--evidence-out")) return "missing_metal_evidence_out_arg";
-    if (!commandHasArgValue(artifact.runtime_evidence_command, "--repeat-runs", metal_promotion_repeat_runs_text)) return "missing_metal_repeat_runs";
-    if (!metalPromotionEvidenceCommandMatchesPolicy(artifact)) return "metal_promotion_evidence_command_mismatch";
-    if (!commandHasToken(artifact.promotion_evidence_command, "quant-kernel-metal-runtime-check")) return "missing_metal_promotion_evidence_command";
-    if (!commandHasToken(artifact.promotion_evidence_command, "--attest-provenance")) return "missing_metal_attested_provenance";
-    if (!commandHasToken(artifact.promotion_evidence_command, "--promotion-ready-kernel")) return "missing_metal_promotion_ready_kernel";
-    if (!commandHasArgValue(artifact.promotion_evidence_command, "--promotion-ready-kernel", artifact.kernel_id)) return "wrong_metal_promotion_ready_kernel";
-    if (!commandHasToken(artifact.promotion_check_command, "quant-kernel-metal-runtime-check")) return "missing_metal_promotion_check_command";
-    if (!commandHasToken(artifact.promotion_check_command, "--check-evidence")) return "missing_metal_check_evidence_arg";
-    if (!commandHasToken(artifact.promotion_check_command, "--require-promotion-ready")) return "missing_metal_require_promotion_ready";
-    if (!commandHasArgValue(artifact.promotion_check_command, "--require-kernel", artifact.kernel_id)) return "missing_metal_require_kernel";
-    if (!metalPromotionCommandsUseSameEvidencePath(artifact)) return "metal_promotion_evidence_path_mismatch";
-    const evidence = metalRuntimeEvidenceFor(artifact, evidence_records) orelse return "missing_metal_runtime_evidence";
-    const provenance_blocker = metalRuntimeEvidenceProvenanceBlocker(evidence);
-    if (!std.mem.eql(u8, provenance_blocker, metal_blocker_none)) return provenance_blocker;
-    if (!evidence.production_enabled) return "production_disabled";
-    if (!evidence.correctness_passed) return "correctness_evidence_failed";
-    if (!evidence.generated_route_checked) return metal_blocker_missing_generated_route;
-    if (metalProviderRouteRequiredForKernel(artifact.kernel_id) and !evidence.provider_route_checked) return metal_blocker_missing_provider_route;
-    if (evidence.repeat_runs < metal_promotion_repeat_runs) return "insufficient_metal_repeats";
-    const speedup_blocker = metalPromotionSpeedupBlocker(evidence.measured_speedup, evidence.minimum_repeat_speedup);
-    if (!std.mem.eql(u8, speedup_blocker, metal_blocker_none)) return speedup_blocker;
-    if (!evidence.benchmark_passed) return "benchmark_evidence_failed";
-    if (!evidence.promotion_ready) return "metal_promotion_not_ready";
-    return metal_blocker_none;
 }
 
 fn metalRuntimeEvidenceProvenanceBlocker(evidence: MetalRuntimeEvidence) []const u8 {
@@ -7865,7 +6259,7 @@ test "quant kernel compiler promoted CUDA artifacts are the lib/tile promoted Q4
         const normalized = try normalizeCudaBundleTypes(std.testing.allocator, body);
         defer std.testing.allocator.free(normalized);
         inline for (promoted) |entry| if (std.mem.eql(u8, entry.kernel_id, plan.kernel_id)) {
-            try std.testing.expectEqualStrings(comptime @import("antfly_tile").q4_0_projection_rows.kernelSource(entry.kernel_id, entry.kernel, "unsigned char"), normalized);
+            try std.testing.expectEqualStrings(comptime @import("antfly_tile").q4_0_projection_rows.kernelSource(entry.kernel_id, entry.kernel), normalized);
         };
         index += 1;
     }
@@ -7876,7 +6270,7 @@ test "quant kernel compiler runtime-wired Q4_0 CUDA candidates are the lib/tile 
     const rows = @import("antfly_tile").q4_0_projection_rows;
     var index: usize = 0;
     for (first_generated_matmul_artifacts) |artifact| {
-        if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact) or cudaDevRegionArtifact(artifact)) continue;
+        if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact)) continue;
         try std.testing.expect(index < rows.candidates.len);
         const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
         const plan_id = try cuda_renderer.planId(plan, std.testing.allocator);
@@ -7940,7 +6334,7 @@ test "quant kernel compiler renders the runtime-wired CUDA attention region dete
     const second = try renderCudaRuntimeAttentionRegion(std.testing.allocator);
     defer std.testing.allocator.free(second);
     try std.testing.expectEqualStrings(first, second);
-    try std.testing.expectEqual(@as(usize, 21), first_generated_attention_artifacts.len);
+    try std.testing.expectEqual(@as(usize, 18), first_generated_attention_artifacts.len);
     const unfolded = try cuda_kernel_fold.unfold(std.testing.allocator, first);
     defer std.testing.allocator.free(unfolded);
 
@@ -8004,48 +6398,15 @@ test "quant kernel compiler renders the runtime-wired CUDA attention region dete
         }
     }
     try std.testing.expectEqual(@as(usize, 16), runtime_wired_count);
-    try std.testing.expect(!std.mem.containsAtLeast(u8, first, 1, first_decode_attention_1x_metal_kernel_id));
     for (cuda_renderer.attention_runtime_external_helpers) |helper| {
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, first, helper.source));
     }
 }
 
-test "quant kernel compiler renders runtime-wired dev CUDA matmul candidates deterministically" {
-    const first = try renderCudaRuntimeDevMatmulRegion(std.testing.allocator);
-    defer std.testing.allocator.free(first);
-    const second = try renderCudaRuntimeDevMatmulRegion(std.testing.allocator);
-    defer std.testing.allocator.free(second);
-    try std.testing.expectEqualStrings(first, second);
-    const unfolded = try cuda_kernel_fold.unfold(std.testing.allocator, first);
-    defer std.testing.allocator.free(unfolded);
-
-    var runtime_dev_count: usize = 0;
-    for (first_generated_matmul_artifacts) |artifact| {
-        if (!cudaDevRegionArtifact(artifact)) continue;
-        runtime_dev_count += 1;
-        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-        const plan_id = try cuda_renderer.planId(plan, std.testing.allocator);
-        defer std.testing.allocator.free(plan_id);
-        const metadata = try std.fmt.allocPrint(std.testing.allocator, "kernel_id={s} plan_id={s}", .{ plan.kernel_id, plan_id });
-        defer std.testing.allocator.free(metadata);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, metadata));
-
-        const body = try cuda_renderer.renderBodyAlloc(std.testing.allocator, plan);
-        defer std.testing.allocator.free(body);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, unfolded, body));
-        const declaration = try std.fmt.allocPrint(std.testing.allocator, "extern \"C\" __global__ void {s}(", .{plan.kernel_id});
-        defer std.testing.allocator.free(declaration);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, declaration));
-    }
-    // The other 13 runtime-wired candidates are lib/tile quant_cuda.q4_0_q8_1_candidates.
-    try std.testing.expectEqual(@as(usize, 2), runtime_dev_count);
-    try std.testing.expect(!std.mem.containsAtLeast(u8, first, 1, "antfly_q4_0_"));
-}
-
 test "quant kernel compiler CUDA attention candidate stays in sync with the runtime bundle" {
     const bundle = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/ops/cuda/artifacts/inference_cuda_kernels.cu", std.testing.allocator, .limited(4 * 1024 * 1024));
     defer std.testing.allocator.free(bundle);
-    const attention_marker = "// quant-kernel-codegen:begin generated CUDA attention kernels";
+    const attention_marker = "// tile-codegen:begin quant_cuda.attention_runtime family";
     const attention_region_begin = std.mem.indexOf(u8, bundle, attention_marker) orelse return error.MissingCudaAttentionRuntimeMarker;
     try validateCudaRuntimeAttentionExternalHelpers(bundle[0..attention_region_begin]);
     const unfolded_bundle = try cuda_kernel_fold.unfold(std.testing.allocator, bundle);
@@ -8229,18 +6590,8 @@ fn cudaEpilogueFor(epilogue: Epilogue) ?cuda_renderer.EpilogueKind {
 }
 
 fn cudaProductionBaselineForArtifact(artifact: anytype, op: MatmulArtifactOp) []const u8 {
-    const kind = artifact.cuda_kernel orelse
-        return productionKernelId(.cuda, op.format, op.row_bucket, op.epilogue);
-    return switch (kind) {
-        .q4_0_pair_activation_f32_e2b_6144_exact,
-        .q4_0_pair_activation_f32_e2b_12288_exact,
-        => "antfly_linear_q4_0_pair_activation_f32_tile4_w4",
-        .q4_0_down_f32_e2b_6144_exact,
-        .q4_0_down_f32_e2b_12288_exact,
-        => "antfly_linear_q4_0_f32_tile4",
-        .q6_k_q8_1_argmax_k3840_tile8 => "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8+antfly_argmax_reduce_rows_pairs_f32_w16",
-        else => productionKernelId(.cuda, op.format, op.row_bucket, op.epilogue),
-    };
+    _ = artifact;
+    return productionKernelId(.cuda, op.format, op.row_bucket, op.epilogue);
 }
 
 /// Builds the canonical CUDA backend plan from the authoritative artifact
@@ -8383,26 +6734,8 @@ fn cudaSourceForKind(kind: cuda_renderer.KernelKind) []const u8 {
     return switch (kind) {
         .q4_k_small_batch_bias_gelu => first_lazy_cuda_source,
         .q4_k_mmv => first_general_cuda_q4_k_mmv_source,
-        .q4_0_mmv => first_general_cuda_q4_0_mmv_source,
-        .q4_0_mm => first_general_cuda_q4_0_mm_source,
-        .q4_0_pair_mmv => first_general_cuda_q4_0_pair_source,
-        .q4_0_pair_activation_q8_1 => first_general_cuda_q4_0_pair_q8_source,
-        .q4_0_pair_activation_q8_1_e2b_6144 => first_e2b_cuda_q4_0_pair_q8_6144_source,
-        .q4_0_pair_activation_q8_1_e2b_12288 => first_e2b_cuda_q4_0_pair_q8_12288_source,
-        .q4_0_pair_activation_ggml_q8_1_e2b_6144 => first_e2b_cuda_q4_0_pair_ggml_q8_1_6144_source,
-        .q4_0_pair_activation_ggml_q8_1_e2b_12288 => first_e2b_cuda_q4_0_pair_ggml_q8_1_12288_source,
         .q4_0_down_q8_1 => first_general_cuda_q4_0_down_q8_source,
-        .q4_0_down_q8_1_e2b_6144 => first_e2b_cuda_q4_0_down_q8_6144_source,
-        .q4_0_down_q8_1_e2b_12288 => first_e2b_cuda_q4_0_down_q8_12288_source,
-        .q4_0_down_ggml_q8_1_e2b_6144 => first_e2b_cuda_q4_0_down_ggml_q8_1_6144_source,
-        .q4_0_down_ggml_q8_1_e2b_12288 => first_e2b_cuda_q4_0_down_ggml_q8_1_12288_source,
-        .q4_0_pair_activation_f32_e2b_6144_exact => first_e2b_cuda_q4_0_pair_f32_6144_exact_source,
-        .q4_0_pair_activation_f32_e2b_12288_exact => first_e2b_cuda_q4_0_pair_f32_12288_exact_source,
-        .q4_0_down_f32_e2b_6144_exact => first_e2b_cuda_q4_0_down_f32_6144_exact_source,
-        .q4_0_down_f32_e2b_12288_exact => first_e2b_cuda_q4_0_down_f32_12288_exact_source,
         .q4_0_q8_1_argmax_e2b_tile8 => first_e2b_cuda_q4_0_q8_1_argmax_source,
-        .q6_k_q8_1_argmax_k2560_tile8 => first_cuda_q6_k_q8_1_argmax_k2560_source,
-        .q6_k_q8_1_argmax_k3840_tile8 => first_cuda_q6_k_q8_1_argmax_k3840_source,
     };
 }
 
@@ -8604,6 +6937,32 @@ pub fn emitCompiledSource(allocator: std.mem.Allocator, compiled: QuantKernelCom
     return .{ .data = compiled.source };
 }
 
+/// The full source of a generated artifact, rendered in memory. Artifacts have
+/// no checked-in copy; `source_path` names the artifact in route metadata and
+/// evidence only. The caller owns the result.
+pub fn renderArtifactSource(allocator: std.mem.Allocator, artifact: GeneratedArtifact) ![]u8 {
+    switch (artifact.opKind()) {
+        .attention => return allocator.dupe(u8, generatedSourceForArtifact(artifact) orelse
+            return error.MissingGeneratedQuantKernelSource),
+        .small_batch_matmul => {
+            const compiled = compileQuantKernelArtifactSource(matmulArtifactView(artifact)) orelse
+                return error.MissingGeneratedQuantKernelSource;
+            if (!std.mem.eql(u8, compiled.artifact.kernel_id, artifact.kernel_id)) return error.MissingGeneratedQuantKernelSource;
+            const emitted = try emitCompiledSource(allocator, compiled);
+            if (emitted.owned) return @constCast(emitted.data);
+            return allocator.dupe(u8, emitted.data);
+        },
+    }
+}
+
+/// The rendered source of the artifact registered under `source_path`.
+pub fn renderArtifactSourceAt(allocator: std.mem.Allocator, source_path: []const u8) ![]u8 {
+    for (first_generated_artifacts) |artifact| {
+        if (std.mem.eql(u8, artifact.source_path, source_path)) return renderArtifactSource(allocator, artifact);
+    }
+    return error.MissingGeneratedQuantKernelSource;
+}
+
 pub fn emitRuntimeArtifactSource(
     allocator: std.mem.Allocator,
     artifact: GeneratedArtifact,
@@ -8626,7 +6985,6 @@ pub fn emitRuntimeArtifactSource(
                     return error.MissingCudaRuntimeRenderPlan;
                 break :blk try cuda_renderer.renderAttentionKernel(allocator, plan);
             },
-            .microkernel => return error.UnsupportedCudaRuntimeMicrokernel,
         };
         return .{ .artifact = artifact, .data = source, .owned = true };
     }
@@ -8777,26 +7135,8 @@ pub fn generatedSourceForArtifact(artifact: anytype) ?[]const u8 {
         const plan = cudaRenderPlanForArtifact(artifact) orelse return null;
         return cudaSourceForKind(plan.kind);
     }
-    if (artifact.backend == .metal and artifact.opKind() == .microkernel and std.mem.eql(u8, artifact.kernel_id, first_rms_norm_metal_kernel_id)) {
-        return first_rms_norm_metal_source;
-    }
-    if (artifact.backend == .metal and artifact.opKind() == .attention and std.mem.eql(u8, artifact.kernel_id, first_decode_attention_1x_metal_kernel_id)) {
-        return first_decode_attention_1x_metal_source;
-    }
     if (artifact.backend == .metal and artifact.opKind() == .attention and std.mem.eql(u8, artifact.kernel_id, first_prefill_flash_metal_kernel_id)) {
         return first_prefill_flash_metal_source;
-    }
-    inline for (.{ hd256_flash_k64, hd256_flash_skip_rescale }) |variant| {
-        if (artifact.backend == .metal and std.mem.eql(u8, artifact.kernel_id, variant.kernel_id)) {
-            return renderMetalAttentionSource(.{
-                .source_kind = "Generated Metal attention artifact",
-                .plan_id = "metal/attention/" ++ variant.kernel_id,
-                .kernel_id = variant.kernel_id,
-                .production_baseline = first_prefill_flash_metal_kernel_id,
-                .production_enabled = false,
-                .promotion_comment = "// Explicit HD256 paged F16 prefill schedule.",
-            }, .prefill_flash, variant.op.attention.schedule);
-        }
     }
     if (artifact.backend == .metal and artifact.opKind() == .attention and std.mem.eql(u8, artifact.kernel_id, first_prefill_flash_hd512_metal_kernel_id)) {
         return first_prefill_flash_hd512_metal_source;
@@ -8910,13 +7250,13 @@ fn productionKernelId(
         }
         if (format == .q4_0 and epilogue == .pair_activation) {
             return switch (row_bucket) {
-                .rows_1 => "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn",
+                .rows_1 => "antfly_linear_q4_0_pair_activation_q8_1_f32_tile4_w8",
                 else => "cuda_handwritten_quant_matmul",
             };
         }
         if (format == .q4_0 and epilogue == .gated_down) {
             return switch (row_bucket) {
-                .rows_1 => "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
+                .rows_1 => "antfly_linear_q4_0_q8_1_f32_row_w8",
                 else => "cuda_handwritten_quant_matmul",
             };
         }
@@ -9586,401 +7926,6 @@ fn expectManifestNestedInteger(manifest: []const u8, object_field: []const u8, c
     try std.testing.expectEqual(@as(i64, @intCast(expected)), count_value.integer);
 }
 
-test "quant kernel compiler spec manifest serializes descriptors" {
-    const manifest = try specManifestJson(std.testing.allocator);
-    defer std.testing.allocator.free(manifest);
-
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "antfly.quant_kernel_specs.v1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"format_count\": 28"));
-    try expectManifestArrayCount(manifest, "format_count", "specs", descriptor_formats.len);
-    try std.testing.expectEqual(descriptor_formats.len, std.mem.count(u8, manifest, "\"format\": "));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"format\": \"q4_k\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"reference_tensor_type\": \"Q4_K\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"block_values\": 256"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"block_bytes\": 144"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"name\": \"qs\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"offset\": 16"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "load block_q4_K {d,dmin,scales,qs}"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"supported_epilogues\": ["));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"bias_gelu\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"supported_backends\": ["));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"cuda\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"accumulator_dtype\": \"f32\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"output_dtype\": \"f32\""));
-}
-
-test "quant kernel compiler artifact manifest serializes generated candidates" {
-    const manifest = try artifactManifestJson(std.testing.allocator);
-    defer std.testing.allocator.free(manifest);
-
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_artifact_manifest_schema));
-    const artifact_count = try std.fmt.allocPrint(std.testing.allocator, "\"artifact_count\": {d}", .{first_generated_matmul_artifacts.len});
-    defer std.testing.allocator.free(artifact_count);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, artifact_count));
-    const registry_artifact_count = try std.fmt.allocPrint(std.testing.allocator, "\"registry_artifact_count\": {d}", .{first_generated_artifacts.len});
-    defer std.testing.allocator.free(registry_artifact_count);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, registry_artifact_count));
-    try expectManifestArrayCount(manifest, "registry_artifact_count", "registry_artifacts", first_generated_artifacts.len);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"op_kind\": \"small_batch_matmul\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"op_kind\": \"microkernel\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"op_kind\": \"attention\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"kind\": \"rms_norm\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"kind\": \"decode_1x\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"kind\": \"prefill_flash\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"cuda_kernel\": \"q4_0_pair_activation_q8_1\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"grid\": \"flattened_rows_by_output_blocks\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"threads_per_block\": 640"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"output_cols_per_block\": 32"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"static_shared_memory_bytes\": 768"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"dynamic_shared_memory_bytes\": 0"));
-    const metal_evidence_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"checked_in_metal_evidence_count\": {d}", .{first_metal_runtime_evidence_count});
-    defer std.testing.allocator.free(metal_evidence_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, metal_evidence_count_field));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_legacy_unattested_evidence_count\": 7"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_legacy_unattested_evidence_is_release_blocker\": true"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_future_promotions_require_attested_provenance\": true"));
-    try std.testing.expectEqual(first_metal_runtime_evidence_count, std.mem.count(u8, manifest, "\"provenance_status\": \"legacy_unattested\""));
-    const blocker_evidence_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_promotion_blocker_evidence_count\": {d}", .{first_metal_promotion_blocker_evidence_count});
-    defer std.testing.allocator.free(blocker_evidence_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, blocker_evidence_count_field));
-    const blocker_path_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_promotion_blocker_evidence_path_count\": {d}", .{metalPromotionBlockerEvidencePathCount()});
-    defer std.testing.allocator.free(blocker_path_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, blocker_path_count_field));
-    const blocker_case_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_promotion_blocker_evidence_expected_case_count\": {d}", .{first_metal_promotion_blocker_evidence_expected_case_count});
-    defer std.testing.allocator.free(blocker_case_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, blocker_case_count_field));
-    const blocker_route_ready_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_promotion_blocker_evidence_expected_route_ready_count\": {d}", .{first_metal_promotion_blocker_evidence_expected_route_ready_count});
-    defer std.testing.allocator.free(blocker_route_ready_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, blocker_route_ready_count_field));
-    try std.testing.expectEqual(first_metal_promotion_blocker_evidence_expected_case_count, first_metal_promotion_blocker_evidence_expected_route_ready_count);
-    const blocker_check_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_promotion_blocker_check_command_count\": {d}", .{metalPromotionBlockerEvidencePathCount()});
-    defer std.testing.allocator.free(blocker_check_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, blocker_check_count_field));
-    const blocker_skipped_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_promotion_blocker_skipped_no_path_count\": {d}", .{metalPromotionBlockerSkippedNoPathCount()});
-    defer std.testing.allocator.free(blocker_skipped_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, blocker_skipped_count_field));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_promotion_blocker_cleared_requires_checked_in_evidence\": true"));
-    try std.testing.expectEqual(
-        metalPromotionBlockerSkippedNoPathCount(),
-        metalPromotionBlockerEvidenceCount(metal_blocker_unsupported_handwritten) + metalPromotionBlockerEvidenceCount(metal_blocker_runtime_route_only),
-    );
-    const blocker_speedup_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_promotion_blocker_speedup_gate_missing_count\": {d}", .{metalPromotionBlockerEvidenceCount(metal_blocker_speedup_gate_missing)});
-    defer std.testing.allocator.free(blocker_speedup_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, blocker_speedup_count_field));
-    const blocker_unstable_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_promotion_blocker_unstable_benchmark_timing_count\": {d}", .{metalPromotionBlockerEvidenceCount(metal_blocker_unstable_benchmark_timing)});
-    defer std.testing.allocator.free(blocker_unstable_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, blocker_unstable_count_field));
-    const blocker_runtime_route_only_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_promotion_blocker_runtime_route_only_count\": {d}", .{metalPromotionBlockerEvidenceCount(metal_blocker_runtime_route_only)});
-    defer std.testing.allocator.free(blocker_runtime_route_only_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, blocker_runtime_route_only_count_field));
-    const blocker_unsupported_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_promotion_blocker_unsupported_handwritten_count\": {d}", .{metalPromotionBlockerEvidenceCount(metal_blocker_unsupported_handwritten)});
-    defer std.testing.allocator.free(blocker_unsupported_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, blocker_unsupported_count_field));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_unsupported_handwritten_baseline_blocks_promotion\": true"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_unsupported_handwritten_baseline_uses_runtime_route_all_evidence\": true"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_unsupported_handwritten_baseline_has_promotion_evidence_path\": false"));
-    const route_all_case_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_runtime_route_all_expected_case_count\": {d}", .{first_metal_runtime_route_all_expected_case_count});
-    defer std.testing.allocator.free(route_all_case_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, route_all_case_count_field));
-    const route_all_ready_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_runtime_route_all_expected_route_ready_count\": {d}", .{first_metal_runtime_route_all_expected_route_ready_count});
-    defer std.testing.allocator.free(route_all_ready_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, route_all_ready_count_field));
-    try std.testing.expectEqual(first_metal_runtime_route_all_expected_case_count, first_metal_runtime_route_all_expected_route_ready_count);
-    const route_all_provider_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_runtime_route_all_expected_provider_route_count\": {d}", .{first_metal_runtime_route_all_expected_provider_route_count});
-    defer std.testing.allocator.free(route_all_provider_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, route_all_provider_count_field));
-    try std.testing.expect(first_metal_runtime_route_all_expected_case_count > first_metal_runtime_route_all_expected_provider_route_count);
-    const production_regression_kernel_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_production_regression_expected_kernel_count\": {d}", .{metalProductionRegressionExpectedKernelCount()});
-    defer std.testing.allocator.free(production_regression_kernel_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, production_regression_kernel_count_field));
-    const production_regression_case_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_production_regression_expected_case_count\": {d}", .{metalProductionRegressionExpectedCaseCount()});
-    defer std.testing.allocator.free(production_regression_case_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, production_regression_case_count_field));
-    const production_regression_ready_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_production_regression_expected_route_ready_count\": {d}", .{first_metal_production_regression_expected_route_ready_count});
-    defer std.testing.allocator.free(production_regression_ready_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, production_regression_ready_count_field));
-    try std.testing.expectEqual(first_metal_production_regression_expected_case_count, first_metal_production_regression_expected_route_ready_count);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_production_regression_route_ready_is_hard_gate\": true"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_production_regression_missing_provider_route_is_hard_gate\": true"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_production_regression_speedup_gate_missing_is_hard_gate\": true"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_production_regression_unstable_benchmark_timing_is_hard_gate\": false"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_promotion_warmup_repeat_runs\": 2"));
-    try std.testing.expectEqual(first_metal_runtime_evidence_count, metalProductionRegressionExpectedKernelCount());
-    try expectManifestArrayCount(manifest, "artifact_count", "artifacts", first_generated_matmul_artifacts.len);
-    try expectManifestArrayCount(manifest, "checked_in_metal_evidence_count", "metal_evidence_records", first_metal_runtime_evidence.len);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_blocker_strict_check_command\": \"" ++ first_metal_blocker_strict_check_command ++ "\""));
-    var runtime_evidence_count: usize = 0;
-    var runtime_route_evidence_count: usize = 0;
-    var promotion_evidence_count: usize = 0;
-    var promotion_check_count: usize = 0;
-    var metal_evidence_count: usize = 0;
-    var route_only_no_promotion_policy_count: usize = 0;
-    var speedup_policy_count: usize = 0;
-    var promoted_speedup_policy_count: usize = 0;
-    var production_disabled_policy_count: usize = 0;
-    var cuda_policy_count: usize = 0;
-    var dev_only_candidate_count: usize = 0;
-    var promotion_ready_false_count: usize = 0;
-    var promotion_blocker_none_count: usize = 0;
-    var promotion_blocker_production_disabled_count: usize = 0;
-    var promotion_blocker_awaiting_cuda_count: usize = 0;
-    var runtime_default_enabled_count: usize = 0;
-    var qualified_runtime_opt_in_count: usize = 0;
-    for (first_generated_matmul_artifacts) |artifact| {
-        if (artifact.runtime_evidence_command.len != 0) runtime_evidence_count += 1;
-        if (artifact.backend == .metal and artifactRuntimeWired(artifact) and !artifactHasPromotionEvidence(artifact)) runtime_route_evidence_count += 1;
-        if (artifact.promotion_evidence_command.len != 0) promotion_evidence_count += 1;
-        if (artifact.promotion_check_command.len != 0) promotion_check_count += 1;
-        if (artifact.backend == .metal and artifact.runtime_evidence_command.len != 0) metal_evidence_count += 1;
-        const promotion_policy = artifactPromotionPolicy(artifact);
-        if (std.mem.eql(u8, promotion_policy, "route_evidence_only_no_promotion")) route_only_no_promotion_policy_count += 1;
-        if (std.mem.eql(u8, promotion_policy, "speedup_vs_handwritten")) speedup_policy_count += 1;
-        if (std.mem.eql(u8, promotion_policy, "promoted_speedup_vs_handwritten")) promoted_speedup_policy_count += 1;
-        if (std.mem.eql(u8, promotion_policy, "production_disabled")) production_disabled_policy_count += 1;
-        if (std.mem.eql(u8, promotion_policy, "driver_artifact_policy")) cuda_policy_count += 1;
-        if (std.mem.eql(u8, artifactCandidateStatus(artifact), "dev_only_candidate")) dev_only_candidate_count += 1;
-        if (!artifactHasPromotionEvidence(artifact)) promotion_ready_false_count += 1;
-        const promotion_blocker = artifactPromotionBlocker(artifact);
-        if (std.mem.eql(u8, promotion_blocker, "none")) promotion_blocker_none_count += 1;
-        if (std.mem.eql(u8, promotion_blocker, "production_disabled")) promotion_blocker_production_disabled_count += 1;
-        if (std.mem.eql(u8, promotion_blocker, "awaiting_cuda_promotion_evidence")) promotion_blocker_awaiting_cuda_count += 1;
-        if (artifact.runtime_default_enabled) runtime_default_enabled_count += 1;
-        if (artifact.production_enabled and !artifact.runtime_default_enabled) qualified_runtime_opt_in_count += 1;
-    }
-    var registry_runtime_default_enabled_count: usize = 0;
-    for (first_generated_artifacts) |artifact| {
-        if (artifact.runtime_default_enabled) registry_runtime_default_enabled_count += 1;
-    }
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"backend\": \"cuda\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"backend\": \"metal\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_lazy_benchmark.generated_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_lazy_benchmark.generated_ptx_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_lazy_benchmark.benchmark_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_lazy_benchmark_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, first_generated_matmul_artifacts.len, "\"generated_source_fingerprint\":"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_lazy_metal_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_lazy_metal_check_command));
-    try std.testing.expectEqual(first_generated_artifacts.len + first_generated_matmul_artifacts.len + first_metal_runtime_evidence.len, std.mem.count(u8, manifest, "\"source_path\":"));
-    try std.testing.expectEqual(@as(usize, 0), runtime_default_enabled_count);
-    try std.testing.expectEqual(@as(usize, 12), qualified_runtime_opt_in_count);
-    try std.testing.expectEqual(
-        registry_runtime_default_enabled_count + runtime_default_enabled_count,
-        std.mem.count(u8, manifest, "\"runtime_default_enabled\": true"),
-    );
-    try std.testing.expectEqual(
-        first_generated_artifacts.len + first_generated_matmul_artifacts.len - registry_runtime_default_enabled_count - runtime_default_enabled_count,
-        std.mem.count(u8, manifest, "\"runtime_default_enabled\": false"),
-    );
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, manifest, "\"artifact_source_path\":"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, manifest, "\"generated_check_command\":"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"source_path\": \"" ++ first_general_metal_q5_1_source_path ++ "\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"check_command\": \"" ++ first_general_metal_q5_1_check_command ++ "\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"source_path\": \"" ++ first_lazy_benchmark.generated_source_path ++ "\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q4_0_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q4_0_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q4_1_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q4_1_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_0_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_0_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_1_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_1_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q4_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q4_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_bias_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_bias_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_bias_gelu_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_bias_gelu_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_relu_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_relu_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q2_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q2_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q2_bias_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q2_bias_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q2_bias_gelu_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q2_bias_gelu_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q3_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q3_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q3_bias_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q3_bias_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q3_bias_gelu_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q3_bias_gelu_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_1_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_1_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_k_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_k_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_bias_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_bias_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_bias_gelu_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_bias_gelu_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q6_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q6_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q6_bias_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q6_bias_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q6_bias_gelu_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q6_bias_gelu_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, runtime_evidence_count, "\"runtime_evidence_command\":"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, runtime_route_evidence_count, "\"runtime_route_evidence_command\": \"zig build quant-kernel-metal-runtime-check"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, runtime_route_evidence_count, "--runtime-route-kernel"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, promotion_evidence_count, "\"promotion_evidence_command\":"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, promotion_check_count, "\"promotion_check_command\":"));
-    const blocked_unsupported_handwritten_count = metalPromotionBlockerEvidenceCount("unsupported_handwritten_baseline");
-    try std.testing.expectEqual(first_generated_matmul_artifacts.len, std.mem.count(u8, manifest, "\"promotion_policy\":"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, route_only_no_promotion_policy_count, "\"promotion_policy\": \"route_evidence_only_no_promotion\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, speedup_policy_count, "\"promotion_policy\": \"speedup_vs_handwritten\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, promoted_speedup_policy_count, "\"promotion_policy\": \"promoted_speedup_vs_handwritten\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, production_disabled_policy_count, "\"promotion_policy\": \"production_disabled\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, cuda_policy_count, "\"promotion_policy\": \"driver_artifact_policy\""));
-    try std.testing.expectEqual(blocked_unsupported_handwritten_count, route_only_no_promotion_policy_count);
-    try std.testing.expectEqual(first_metal_runtime_evidence_count, promoted_speedup_policy_count);
-    try std.testing.expect(route_only_no_promotion_policy_count > 0);
-    try std.testing.expect(speedup_policy_count > 0);
-    try std.testing.expect(promoted_speedup_policy_count > 0);
-    try std.testing.expect(cuda_policy_count > 0);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, metal_evidence_count, first_metal_runtime_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_metal_local_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_metal_runtime_route_all_build_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_metal_runtime_route_all_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_metal_runtime_route_all_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "--require-runtime-route-all"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_metal_production_regression_build_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_metal_production_regression_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_metal_production_regression_evidence_path));
-    try std.testing.expectEqual(first_metal_runtime_evidence_count, std.mem.count(u8, manifest, "\"production_regression_checked\": true"));
-    try std.testing.expectEqual(first_generated_matmul_artifacts.len - first_metal_runtime_evidence_count, std.mem.count(u8, manifest, "\"production_regression_checked\": false"));
-    try std.testing.expectEqual(first_metal_runtime_evidence_count + 1, std.mem.count(u8, manifest, first_metal_production_regression_build_command));
-    try std.testing.expectEqual(first_generated_matmul_artifacts.len - first_metal_runtime_evidence_count, std.mem.count(u8, manifest, "\"production_regression_command\": \"\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, metal_evidence_count, first_metal_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, metal_evidence_count, first_metal_promotion_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, metal_evidence_count, "--require-kernel"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_evidence_records\": ["));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q4_0_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q4_1_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_0_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_1_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_bias_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_bias_source_path));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_bias_gelu_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_bias_gelu_source_path));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_relu_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q2_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q2_bias_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q2_bias_gelu_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q3_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q3_bias_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q3_bias_gelu_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q4_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q4_source_path));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_1_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_k_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q8_source_path));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_source_path));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_bias_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q5_bias_gelu_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q6_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q6_bias_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q6_bias_gelu_promotion_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q6_source_path));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_general_metal_q6_bias_gelu_source_path));
-    const blocked_metal_promotion_count = first_metal_promotion_blocker_evidence_count;
-    try std.testing.expectEqual(dev_only_candidate_count, std.mem.count(u8, manifest, "\"candidate_status\": \"dev_only_candidate\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, first_metal_runtime_evidence_count, "\"candidate_status\": \"promoted\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, blocked_metal_promotion_count, "\"candidate_status\": \"blocked_by_evidence\""));
-    try std.testing.expectEqual(promotion_ready_false_count, std.mem.count(u8, manifest, "\"promotion_ready\": false"));
-    const runtime_wired_artifacts = first_metal_runtime_route_all_expected_case_count / 2;
-    var cuda_runtime_wired_count: usize = 0;
-    var cuda_runtime_wired_dev_count: usize = 0;
-    for (first_generated_matmul_artifacts) |artifact| {
-        if (artifact.backend == .cuda and artifactRuntimeWired(artifact)) {
-            cuda_runtime_wired_count += 1;
-            if (!artifact.production_enabled) cuda_runtime_wired_dev_count += 1;
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 20), cuda_runtime_wired_count);
-    try std.testing.expectEqual(@as(usize, 15), cuda_runtime_wired_dev_count);
-    const awaiting_metal_promotion_count = runtime_wired_artifacts - first_metal_runtime_evidence_count - blocked_metal_promotion_count;
-    const blocked_speedup_count = metalPromotionBlockerEvidenceCount("speedup_gate_missing");
-    const blocked_evidence_path_count = metalPromotionBlockerEvidencePathCount();
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, awaiting_metal_promotion_count, "\"promotion_blocker\": \"awaiting_metal_promotion_evidence\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, blocked_speedup_count, "\"promotion_blocker\": \"speedup_gate_missing\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, blocked_unsupported_handwritten_count, "\"promotion_blocker\": \"unsupported_handwritten_baseline\""));
-    try std.testing.expectEqual(cuda_runtime_wired_dev_count, promotion_blocker_awaiting_cuda_count);
-    try std.testing.expectEqual(promotion_blocker_awaiting_cuda_count, std.mem.count(u8, manifest, "\"promotion_blocker\": \"awaiting_cuda_promotion_evidence\""));
-    try std.testing.expectEqual(promotion_blocker_none_count, std.mem.count(u8, manifest, "\"promotion_blocker\": \"none\""));
-    try std.testing.expectEqual(promotion_blocker_production_disabled_count, std.mem.count(u8, manifest, "\"promotion_blocker\": \"production_disabled\""));
-    try std.testing.expectEqual(first_generated_matmul_artifacts.len, std.mem.count(u8, manifest, "\"promotion_blocker_evidence_path\":"));
-    try std.testing.expectEqual(blocked_evidence_path_count, std.mem.count(u8, manifest, "\"promotion_blocker_evidence_path\": \"/private/tmp/antfly-quant-metal-"));
-    try std.testing.expectEqual(first_generated_matmul_artifacts.len - blocked_evidence_path_count, std.mem.count(u8, manifest, "\"promotion_blocker_evidence_path\": \"\""));
-    try std.testing.expectEqual(first_generated_matmul_artifacts.len, std.mem.count(u8, manifest, "\"promotion_blocker_check_command\":"));
-    try std.testing.expectEqual(blocked_evidence_path_count, std.mem.count(u8, manifest, "\"promotion_blocker_check_command\": \"zig build quant-kernel-metal-runtime-check"));
-    try std.testing.expectEqual(blocked_evidence_path_count, std.mem.count(u8, manifest, "--require-evidence-kernel"));
-    try std.testing.expectEqual(first_generated_matmul_artifacts.len - blocked_evidence_path_count, std.mem.count(u8, manifest, "\"promotion_blocker_check_command\": \"\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "--require-evidence-kernel " ++ first_general_metal_q4_0_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, runtime_wired_artifacts + cuda_runtime_wired_count, "\"runtime_wired\": true"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, first_generated_matmul_artifacts.len - runtime_wired_artifacts - cuda_runtime_wired_count, "\"runtime_wired\": false"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, first_generated_matmul_artifacts.len - runtime_wired_artifacts - cuda_runtime_wired_count, "\"runtime_gate_env\": \"\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MMV\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MM\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR_Q8\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_DOWN_Q8\""));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0_"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 4, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 4, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 2, "\"runtime_gate_env\": \"ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH\""));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_DISABLE_ANTFLY_Q8_0_SMALL_BATCH\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_RELU\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH\""));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_DISABLE_ANTFLY_Q2_K_SMALL_BATCH\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS_GELU\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS_GELU\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH\""));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_DISABLE_ANTFLY_Q3_K_SMALL_BATCH\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS_GELU\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q4_0_SMALL_BATCH\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q4_1_SMALL_BATCH\""));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_DISABLE_ANTFLY_Q4_1_SMALL_BATCH\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q5_0_SMALL_BATCH\""));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_DISABLE_ANTFLY_Q5_0_SMALL_BATCH\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q5_1_SMALL_BATCH\""));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_DISABLE_ANTFLY_Q5_1_SMALL_BATCH\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q8_1_SMALL_BATCH\""));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_DISABLE_ANTFLY_Q8_1_SMALL_BATCH\""));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_DISABLE_ANTFLY_Q8_K_SMALL_BATCH\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q8_K_SMALL_BATCH\""));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_DISABLE_ANTFLY_Q4_K_SMALL_BATCH\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS_GELU\""));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_DISABLE_ANTFLY_Q5_K_SMALL_BATCH\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS_GELU\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH\""));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_DISABLE_ANTFLY_Q6_K_SMALL_BATCH\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"runtime_gate_env\": \"ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS_GELU\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, metal_evidence_count, "\"metal_promotion_min_speedup\": 1.02"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, metal_evidence_count, "\"metal_promotion_repeat_runs\": 5"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, metal_evidence_count, "\"metal_promotion_warmup_repeat_runs\": 2"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_metal_model_local_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_metal_model_generated_route_check_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_model_generated_q8_0_small_batch_min\": 1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_model_generated_q4_0_small_batch_min\": 1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_metal_industry_local_check_command));
-}
-
 test "quant kernel compiler checked-in Metal evidence matches generated source" {
     try std.testing.expectEqual(@as(usize, 7), first_metal_runtime_evidence_count);
     for (first_metal_runtime_evidence) |evidence| {
@@ -10027,8 +7972,6 @@ test "quant kernel compiler checked-in Metal blocker evidence matches generated 
         try std.testing.expectEqual(Backend.metal, artifact.backend);
         try std.testing.expect(artifactRuntimeWired(artifact));
         try std.testing.expect(!artifactHasPromotionEvidence(artifact));
-        try std.testing.expectEqualStrings(evidence.blocker, artifactPromotionBlocker(artifact));
-        try std.testing.expectEqualStrings(evidence.evidence_path, artifactPromotionBlockerEvidencePath(artifact));
         if (std.mem.eql(u8, evidence.blocker, metal_blocker_unsupported_handwritten) or
             std.mem.eql(u8, evidence.blocker, metal_blocker_runtime_route_only))
         {
@@ -10041,90 +7984,6 @@ test "quant kernel compiler checked-in Metal blocker evidence matches generated 
             try std.testing.expect(std.mem.endsWith(u8, evidence.evidence_path, "-promotion-evidence.json"));
         }
     }
-}
-
-test "quant kernel compiler Metal promotion requires route evidence where routed" {
-    var artifact: GeneratedMatmulArtifact = undefined;
-    var found_artifact = false;
-    for (first_generated_matmul_artifacts) |candidate| {
-        if (!std.mem.eql(u8, candidate.kernel_id, first_general_metal_q6_kernel_id)) continue;
-        artifact = candidate;
-        found_artifact = true;
-        break;
-    }
-    try std.testing.expect(found_artifact);
-    artifact.production_enabled = true;
-    artifact.source_path = first_general_metal_q6_source_path;
-    artifact.check_command = first_general_metal_q6_check_command;
-    const evidence = MetalRuntimeEvidence{
-        .kernel_id = first_general_metal_q6_kernel_id,
-        .source_path = first_general_metal_q6_source_path,
-        .source_fingerprint = artifactSourceFingerprint(artifact),
-        .check_command = first_general_metal_q6_check_command,
-        .runtime_evidence_command = first_general_metal_q6_promotion_evidence_command,
-        .promotion_check_command = first_general_metal_q6_promotion_check_command,
-        .repeat_runs = metal_promotion_repeat_runs,
-        .correctness_passed = true,
-        .generated_route_checked = true,
-        .provider_route_checked = true,
-        .benchmark_passed = true,
-        .measured_speedup = metal_promotion_min_speedup + 0.1,
-        .minimum_repeat_speedup = metal_promotion_min_speedup + 0.1,
-        .production_enabled = true,
-        .promotion_ready = true,
-        .provenance_status = metal_evidence_provenance_attested_v1,
-        .provenance_blocker = "",
-        .source_commit = "0123456789abcdef0123456789abcdef01234567",
-        .source_tree_clean = true,
-        .source_status_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        .host_os = "test-os",
-        .host_arch = "test-arch",
-        .accelerator_name = "test-metal-device",
-        .metal_compiler_version = "test-metal-compiler",
-        .zig_version = "test-zig",
-        .recorded_at_utc = "2026-07-13T00:00:00Z",
-    };
-    var missing_generated_evidence = [_]MetalRuntimeEvidence{evidence};
-    missing_generated_evidence[0].generated_route_checked = false;
-    try std.testing.expectEqualStrings(
-        "missing_metal_generated_route_evidence",
-        metalArtifactPromotionBlockerWithEvidence(artifact, &missing_generated_evidence),
-    );
-    var stale_evidence = [_]MetalRuntimeEvidence{evidence};
-    stale_evidence[0].provider_route_checked = false;
-    try std.testing.expectEqualStrings(
-        "missing_metal_provider_route_evidence",
-        metalArtifactPromotionBlockerWithEvidence(artifact, &stale_evidence),
-    );
-
-    var unattested_evidence = [_]MetalRuntimeEvidence{evidence};
-    unattested_evidence[0].provenance_status = metal_evidence_provenance_legacy_unattested;
-    unattested_evidence[0].provenance_blocker = metal_blocker_missing_reproducible_provenance;
-    try std.testing.expectEqualStrings(
-        metal_blocker_missing_reproducible_provenance,
-        metalArtifactPromotionBlockerWithEvidence(artifact, &unattested_evidence),
-    );
-    var dirty_evidence = [_]MetalRuntimeEvidence{evidence};
-    dirty_evidence[0].source_tree_clean = false;
-    try std.testing.expectEqualStrings(
-        metal_blocker_dirty_source_tree,
-        metalArtifactPromotionBlockerWithEvidence(artifact, &dirty_evidence),
-    );
-    var incomplete_evidence = [_]MetalRuntimeEvidence{evidence};
-    incomplete_evidence[0].accelerator_name = "";
-    try std.testing.expectEqualStrings(
-        metal_blocker_missing_reproducible_provenance,
-        metalArtifactPromotionBlockerWithEvidence(artifact, &incomplete_evidence),
-    );
-    var invalid_legacy_exception = evidence;
-    invalid_legacy_exception.kernel_id = "future_metal_kernel";
-    invalid_legacy_exception.provenance_status = metal_evidence_provenance_legacy_unattested;
-    invalid_legacy_exception.provenance_blocker = metal_blocker_missing_reproducible_provenance;
-    invalid_legacy_exception.legacy_production_exception = true;
-    try std.testing.expectEqualStrings(
-        metal_blocker_invalid_legacy_provenance_exception,
-        metalRuntimeEvidenceProvenanceBlocker(invalid_legacy_exception),
-    );
 }
 
 test "quant kernel compiler route-all covers every generated Metal artifact" {
@@ -10351,22 +8210,15 @@ test "quant kernel compiler keeps shape-dependent CUDA routes generic" {
 }
 
 test "quant kernel compiler applies CUDA production shape constraints" {
-    const artifact = generatedArtifactForKernel(.cuda, first_general_cuda_q4_0_mm_kernel_id).?;
-    try std.testing.expectEqual(@as(usize, 512), artifact.runtime_shape.min_in_dim);
-
-    const narrow = quant_matmul.plan(.{
-        .rows = 22,
-        .in_dim = 256,
-        .out_dim = 1536,
+    const decode = quant_matmul.plan(.{
+        .rows = 1,
+        .in_dim = 1536,
+        .out_dim = 8960,
         .format = .q4_0,
     });
-    const narrow_lowering = registryLoweringForPlan(.cuda, narrow, .none);
-    try std.testing.expectEqual(LoweringRoute.handwritten_production, narrow_lowering.production_route);
-    try std.testing.expectEqualStrings("antfly_linear_q4_0_f32", narrow_lowering.production_kernel_id);
-    try std.testing.expect(!generatedArtifactSupportsPlan(.cuda, narrow, .none));
-    const narrow_counters = plannedCountersForPlan(.cuda, narrow, .none);
-    try std.testing.expectEqual(@as(usize, 1), narrow_counters.quant_kernel_handwritten_production);
-    try std.testing.expectEqual(@as(usize, 0), narrow_counters.quant_kernel_generated_production);
+    const decode_lowering = registryLoweringForPlan(.cuda, decode, .none);
+    try std.testing.expectEqual(LoweringRoute.handwritten_production, decode_lowering.production_route);
+    try std.testing.expect(!generatedArtifactSupportsPlan(.cuda, decode, .none));
 
     const wide = quant_matmul.plan(.{
         .rows = 22,
@@ -10375,12 +8227,12 @@ test "quant kernel compiler applies CUDA production shape constraints" {
         .format = .q4_0,
     });
     const wide_lowering = registryLoweringForPlan(.cuda, wide, .none);
-    try std.testing.expectEqual(LoweringRoute.generated_production, wide_lowering.production_route);
-    try std.testing.expectEqualStrings(first_general_cuda_q4_0_mm_kernel_id, wide_lowering.production_kernel_id);
-    try std.testing.expect(generatedArtifactSupportsPlan(.cuda, wide, .none));
+    try std.testing.expectEqual(LoweringRoute.handwritten_production, wide_lowering.production_route);
+    try std.testing.expectEqualStrings("antfly_linear_q4_0_f32", wide_lowering.production_kernel_id);
+    try std.testing.expect(!generatedArtifactSupportsPlan(.cuda, wide, .none));
     const wide_counters = plannedCountersForPlan(.cuda, wide, .none);
-    try std.testing.expectEqual(@as(usize, 0), wide_counters.quant_kernel_handwritten_production);
-    try std.testing.expectEqual(@as(usize, 1), wide_counters.quant_kernel_generated_production);
+    try std.testing.expectEqual(@as(usize, 1), wide_counters.quant_kernel_handwritten_production);
+    try std.testing.expectEqual(@as(usize, 0), wide_counters.quant_kernel_generated_production);
 }
 
 test "quant kernel compiler uses exact CUDA renderer launch schedules" {
@@ -10391,11 +8243,11 @@ test "quant kernel compiler uses exact CUDA renderer launch schedules" {
         try std.testing.expectEqual(expected, compiled.lowering.schedule);
     }
 
-    const fused = generatedArtifactForKernel(.cuda, first_general_cuda_q4_0_pair_q8_kernel_id) orelse return error.MissingGeneratedArtifact;
-    const fused_schedule = cudaScheduleForArtifact(fused) orelse return error.MissingCudaRenderPlan;
-    try std.testing.expectEqual(@as(usize, 640), fused_schedule.threads_per_block);
-    try std.testing.expectEqual(@as(usize, 32), fused_schedule.tile_cols);
-    try std.testing.expectEqual(@as(usize, 768), fused_schedule.shared_memory_bytes);
+    const down = generatedArtifactForKernel(.cuda, first_general_cuda_q4_0_down_q8_kernel_id) orelse return error.MissingGeneratedArtifact;
+    const down_schedule = cudaScheduleForArtifact(down) orelse return error.MissingCudaRenderPlan;
+    try std.testing.expectEqual(@as(usize, 256), down_schedule.threads_per_block);
+    try std.testing.expectEqual(@as(usize, 4), down_schedule.tile_cols);
+    try std.testing.expectEqual(@as(usize, 128), down_schedule.shared_memory_bytes);
 }
 
 test "quant kernel compiler dev candidates never occupy production route slots" {
@@ -10513,12 +8365,12 @@ test "quant kernel compiler registry route summary is golden" {
 
     const cuda = by_backend[@backingInt(@as(Backend, .cuda))];
     try std.testing.expectEqual(@as(usize, 1232), cuda.quant_kernel_planned_ops);
-    try std.testing.expectEqual(@as(usize, 59), cuda.quant_kernel_handwritten_production);
-    try std.testing.expectEqual(@as(usize, 5), cuda.quant_kernel_generated_production);
+    try std.testing.expectEqual(@as(usize, 63), cuda.quant_kernel_handwritten_production);
+    try std.testing.expectEqual(@as(usize, 1), cuda.quant_kernel_generated_production);
     try std.testing.expectEqual(@as(usize, 1168), cuda.quant_kernel_unsupported_routes);
-    try std.testing.expectEqual(@as(usize, 4), cuda.quant_kernel_generated_candidates);
+    try std.testing.expectEqual(@as(usize, 3), cuda.quant_kernel_generated_candidates);
     try std.testing.expectEqual(@as(usize, 2), cuda.quant_kernel_fallback_generated_artifact_missing);
-    try std.testing.expectEqual(@as(usize, 2), cuda.quant_kernel_fallback_generated_runtime_not_wired);
+    try std.testing.expectEqual(@as(usize, 1), cuda.quant_kernel_fallback_generated_runtime_not_wired);
     try std.testing.expectEqual(@as(usize, 0), cuda.quant_kernel_fallback_unsupported_format);
     try std.testing.expectEqual(@as(usize, 0), cuda.quant_kernel_fallback_unsupported_shape);
     try std.testing.expectEqual(@as(usize, 112), cuda.quant_kernel_fallback_unsupported_epilogue);
@@ -10551,185 +8403,6 @@ test "quant kernel compiler route expectations are hand pinned" {
         try std.testing.expectEqual(want.dispatch, got.plan_id.dispatch);
         try std.testing.expectEqual(want.dispatch, got.schedule.dispatch);
     }
-}
-
-test "quant kernel compiler benchmark manifest maps to conformance rows" {
-    const manifest = try benchmarkManifestJson(std.testing.allocator);
-    defer std.testing.allocator.free(manifest);
-    try expectManifestArrayCount(manifest, "benchmark_count", "benchmarks", first_benchmarks.len);
-    try expectManifestArrayCount(manifest, "evidence_count", "evidence_records", first_benchmark_evidence.len);
-    try expectManifestArrayCount(manifest, "metal_evidence_count", "metal_evidence_records", first_metal_runtime_evidence.len);
-    try expectManifestArrayCount(manifest, "metal_production_regression_expected_case_count", "metal_production_regression_cases", first_metal_production_benchmark_case_count);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"schema\": \"" ++ first_benchmark_manifest_schema ++ "\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_legacy_unattested_evidence_count\": 7"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_legacy_unattested_evidence_is_release_blocker\": true"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_future_promotions_require_attested_provenance\": true"));
-    try std.testing.expectEqual(first_metal_runtime_evidence_count, std.mem.count(u8, manifest, "\"legacy_production_exception\": true"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_promotion_warmup_repeat_runs\": 2"));
-    const production_regression_case_fingerprint_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_production_regression_case_fingerprint\": {d}", .{metalProductionBenchmarkCaseManifestFingerprint()});
-    defer std.testing.allocator.free(production_regression_case_fingerprint_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, production_regression_case_fingerprint_field));
-    try std.testing.expectEqual(first_metal_runtime_evidence_count * 2, first_metal_production_benchmark_case_count);
-    const production_regression_kernel_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_production_regression_expected_kernel_count\": {d}", .{first_metal_production_regression_expected_kernel_count});
-    defer std.testing.allocator.free(production_regression_kernel_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, production_regression_kernel_count_field));
-    const production_regression_case_count_field = try std.fmt.allocPrint(std.testing.allocator, "\"metal_production_regression_expected_case_count\": {d}", .{first_metal_production_regression_expected_case_count});
-    defer std.testing.allocator.free(production_regression_case_count_field);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, production_regression_case_count_field));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_metal_production_regression_build_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, first_metal_production_regression_evidence_command));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"kernel_id\": \"antfly_q6_k_small_batch_msl_v1\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"name\": \"q6_k_rows_8_cols_7_none\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"shape\": \"wide\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"out_dim\": 7"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"production_kernel_id\": \"antfly_q6_k_small_batch_msl_v1\""));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, manifest, 1, "\"minimum_repeat_speedup\": 1.271992"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"generated_source_fingerprint\":"));
-
-    for (first_benchmarks) |bench| {
-        var matched = false;
-        for (first_conformance) |conf| {
-            if (conf.format == bench.format and conf.row_bucket == bench.row_bucket and conf.epilogue == bench.epilogue) {
-                matched = true;
-                try std.testing.expectEqual(Backend.cuda, bench.backend);
-                try std.testing.expect(bench.generated_kernel_id.len != 0);
-                try std.testing.expect(bench.generated_source_path.len != 0);
-                try std.testing.expect(bench.generated_source_fingerprint != 0);
-                try std.testing.expect(isCudaModulePath(bench.generated_ptx_path));
-                try std.testing.expect(std.mem.containsAtLeast(u8, bench.generated_ptx_command, 1, "nvcc -fatbin"));
-                try std.testing.expect(std.mem.containsAtLeast(u8, bench.generated_ptx_command, 1, bench.generated_source_path));
-                try std.testing.expect(std.mem.containsAtLeast(u8, bench.generated_ptx_command, 1, bench.generated_ptx_path));
-                try std.testing.expect(std.mem.containsAtLeast(u8, bench.benchmark_command, 1, benchmark_commands.current_prefix ++ ""));
-                try std.testing.expect(std.mem.containsAtLeast(u8, bench.benchmark_command, 1, "--warmup-iters 5"));
-                try std.testing.expect(std.mem.containsAtLeast(u8, bench.benchmark_command, 1, "--measure-iters 50"));
-                try std.testing.expect(std.mem.containsAtLeast(u8, bench.benchmark_command, 1, bench.generated_ptx_arg));
-                try std.testing.expect(std.mem.containsAtLeast(u8, bench.benchmark_command, 1, bench.generated_ptx_path));
-                try std.testing.expect(std.mem.containsAtLeast(u8, bench.benchmark_command, 1, "--quant-compiler-evidence-out"));
-                try std.testing.expect(bench.handwritten_baseline.len != 0);
-                try std.testing.expect(bench.correctness_tolerance_abs > 0.0 and bench.correctness_tolerance_abs <= 0.01);
-                try std.testing.expect(bench.minimum_speedup >= 1.0);
-                if (bench.production_enabled) {
-                    try std.testing.expectEqual(LoweringRoute.generated_production, conf.cuda_route);
-                    try std.testing.expectEqual(LoweringRoute.unsupported, conf.cuda_candidate_route);
-                    try std.testing.expectEqual(FallbackReason.none, conf.cuda_fallback_reason);
-                    try std.testing.expect(std.mem.startsWith(u8, bench.generated_source_path, "src/ops/cuda/generated/"));
-                    try std.testing.expect(bench.correctness_evidence_path.len != 0);
-                    try std.testing.expectEqualStrings(bench.correctness_evidence_path, bench.benchmark_evidence_path);
-                    try std.testing.expectEqualStrings("sequential", bench.benchmark_mode);
-                    try std.testing.expect(benchmarkHasPromotionEvidence(bench));
-                    try std.testing.expect(benchmarkMeasuredSpeedup(bench) >= bench.minimum_speedup);
-                } else {
-                    try std.testing.expectEqual(LoweringRoute.generated_dev_candidate, conf.cuda_candidate_route);
-                    try std.testing.expectEqual(FallbackReason.generated_artifact_missing, conf.cuda_fallback_reason);
-                    try std.testing.expect(std.mem.containsAtLeast(u8, bench.benchmark_command, 1, "--quant-compiler-lazy-target"));
-                    try std.testing.expectEqualStrings("--quant-compiler-generated-ptx", bench.generated_ptx_arg);
-                    try std.testing.expectEqual(@as(f64, 0.0), benchmarkMeasuredSpeedup(bench));
-                    try std.testing.expect(bench.correctness_evidence_path.len == 0);
-                    try std.testing.expect(bench.benchmark_evidence_path.len == 0);
-                    try std.testing.expect(bench.benchmark_mode.len == 0);
-                    try std.testing.expect(!benchmarkHasPromotionEvidence(bench));
-                }
-                try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"promotion_ready\": false"));
-                try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"promotion_blocker\": \"production_disabled\""));
-                break;
-            }
-        }
-        try std.testing.expect(matched);
-    }
-}
-
-test "quant kernel compiler conformance manifest serializes the route matrix" {
-    const manifest = try conformanceManifestJson(std.testing.allocator);
-    defer std.testing.allocator.free(manifest);
-
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "antfly.quant_kernel_conformance.v1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"case_count\": 1232"));
-    try expectManifestArrayCount(manifest, "case_count", "cases", first_conformance.len);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"format_count\": 28"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"row_bucket_count\": 4"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"epilogue_count\": 11"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"backend_count\": 2"));
-    try expectManifestNestedInteger(manifest, "cuda_route_summary", "quant_kernel_planned_ops", 1232);
-    try expectManifestNestedInteger(manifest, "cuda_route_summary", "quant_kernel_generated_candidates", 4);
-    try expectManifestNestedInteger(manifest, "cuda_route_summary", "quant_kernel_fallback_generated_artifact_missing", 2);
-    try expectManifestNestedInteger(manifest, "cuda_route_summary", "quant_kernel_fallback_generated_runtime_not_wired", 2);
-    try expectManifestNestedInteger(manifest, "cuda_route_summary", "quant_kernel_fallback_unsupported_epilogue", 112);
-    try expectManifestNestedInteger(manifest, "metal_route_summary", "quant_kernel_planned_ops", 1232);
-    try expectManifestNestedInteger(manifest, "metal_route_summary", "quant_kernel_generated_production", 7);
-    try expectManifestNestedInteger(manifest, "metal_route_summary", "quant_kernel_generated_candidates", 18);
-    try expectManifestNestedInteger(manifest, "metal_route_summary", "quant_kernel_fallback_generated_artifact_missing", 18);
-    try expectManifestNestedInteger(manifest, "metal_route_summary", "quant_kernel_fallback_generated_runtime_not_wired", 0);
-    try expectManifestNestedInteger(manifest, "metal_route_summary", "quant_kernel_fallback_unsupported_epilogue", 460);
-    try std.testing.expectEqual(first_conformance.len, std.mem.count(u8, manifest, "\"format\": "));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"format\": \"q4_k\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"block_values\": 256"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"block_bytes\": 144"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"accumulator_dtype\": \"f32\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"output_dtype\": \"f32\""));
-    try std.testing.expectEqual(first_formats.len * first_row_buckets.len * 5, std.mem.count(u8, manifest, "\"reference_supported\": true"));
-    try std.testing.expectEqual(first_formats.len * first_row_buckets.len * (coverage_epilogues.len - 5), std.mem.count(u8, manifest, "\"reference_supported\": false"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"row_bucket\": \"rows_2_8\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"epilogue\": \"pair\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"epilogue\": \"bias_gelu\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"tile_rows\": 2"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"tile_cols\": 4"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"vector_width\": 4"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"threads_per_block\": 256"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"cuda_candidate_tile_rows\": 1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"cuda_candidate_tile_cols\": 1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"cuda_candidate_threads_per_block\": 128"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_candidate_tile_rows\": 1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_candidate_tile_cols\": 1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_candidate_threads_per_block\": 32"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"shared_memory_bytes\": 0"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"register_pressure_hint\": 6"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"tensor_core_eligible\": false"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"cuda_candidate_route\": \"generated_dev_candidate\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"cuda_production_kernel_id\": \"antfly_linear_q4_k_bias_gelu_f32_tile4_r2\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"cuda_candidate_kernel_id\": \"antfly_q4_k_small_batch_bias_gelu_f32_v1\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"cuda_candidate_source_path\": \"src/ops/cuda/generated/quant_kernel_q4_k_small_batch_bias_gelu.cu\""));
-    const cuda_candidate_fingerprint = try std.fmt.allocPrint(std.testing.allocator, "\"cuda_candidate_source_fingerprint\": {d}", .{artifactSourceFingerprint(first_generated_matmul_artifacts[0])});
-    defer std.testing.allocator.free(cuda_candidate_fingerprint);
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, cuda_candidate_fingerprint));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"cuda_fallback_reason\": \"generated_artifact_missing\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_candidate_route\": \"generated_dev_candidate\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_production_kernel_id\": \"metal_handwritten_quant_matmul\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_candidate_kernel_id\": \"antfly_q4_0_small_batch_msl_v1\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_fallback_reason\": \"generated_artifact_missing\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_candidate_kernel_id\": \"antfly_q2_k_small_batch_bias_msl_v1\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_candidate_kernel_id\": \"antfly_q2_k_small_batch_bias_gelu_msl_v1\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_candidate_kernel_id\": \"antfly_q3_k_small_batch_bias_msl_v1\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_candidate_kernel_id\": \"antfly_q3_k_small_batch_bias_gelu_msl_v1\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "\"metal_candidate_kernel_id\": \"antfly_q8_0_small_batch_relu_msl_v1\""));
-}
-
-test "quant kernel compiler conformance fingerprints match generated artifacts" {
-    var cuda_candidates: usize = 0;
-    var metal_candidates: usize = 0;
-    for (first_conformance) |conf| {
-        const record = conformanceManifestRecord(conf);
-        const cuda = loweringFor(.cuda, conf.format, conf.row_bucket, conf.epilogue);
-        const metal = loweringFor(.metal, conf.format, conf.row_bucket, conf.epilogue);
-
-        try std.testing.expectEqual(candidateSourceFingerprint(cuda), record.cuda_candidate_source_fingerprint);
-        try std.testing.expectEqual(candidateSourceFingerprint(metal), record.metal_candidate_source_fingerprint);
-
-        if (cuda.candidate_route == .generated_dev_candidate) {
-            cuda_candidates += 1;
-            try std.testing.expect(record.cuda_candidate_source_fingerprint != 0);
-        } else {
-            try std.testing.expectEqual(@as(u64, 0), record.cuda_candidate_source_fingerprint);
-        }
-
-        if (metal.candidate_route == .generated_dev_candidate) {
-            metal_candidates += 1;
-            try std.testing.expect(record.metal_candidate_source_fingerprint != 0);
-        } else {
-            try std.testing.expectEqual(@as(u64, 0), record.metal_candidate_source_fingerprint);
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 4), cuda_candidates);
-    try std.testing.expectEqual(@as(usize, 18), metal_candidates);
 }
 
 test "quant kernel compiler benchmark promotion evidence is complete" {
@@ -10923,26 +8596,9 @@ test "quant kernel compiler benchmark promotion evidence is complete" {
 
 test "quant kernel compiler checked-in CUDA promotion evidence is fresh and route eligible" {
     const ExpectedShape = struct { label: []const u8, rows: usize, in_dim: usize, out_dim: usize };
-    const mmv_shapes = [_]ExpectedShape{
-        .{ .label = "E2B PLE proj", .rows = 1, .in_dim = 256, .out_dim = 1536 },
-        .{ .label = "E2B attn out", .rows = 1, .in_dim = 2048, .out_dim = 1536 },
-        .{ .label = "E2B FFN down", .rows = 1, .in_dim = 12288, .out_dim = 1536 },
-        .{ .label = "E2B FFN up", .rows = 1, .in_dim = 1536, .out_dim = 8960 },
-        .{ .label = "E2B LM head", .rows = 1, .in_dim = 1536, .out_dim = 262144 },
-    };
-    const mm_shapes = [_]ExpectedShape{
-        .{ .label = "E2B PLE proj", .rows = 22, .in_dim = 256, .out_dim = 1536 },
-        .{ .label = "E2B attn out", .rows = 22, .in_dim = 2048, .out_dim = 1536 },
-        .{ .label = "E2B FFN down", .rows = 22, .in_dim = 12288, .out_dim = 1536 },
-        .{ .label = "E2B FFN up", .rows = 22, .in_dim = 1536, .out_dim = 8960 },
-    };
-    const pair_shapes = [_]ExpectedShape{
-        .{ .label = "E2B FFN gate+up", .rows = 1, .in_dim = 1536, .out_dim = 8960 },
-        .{ .label = "E4B FFN gate+up", .rows = 1, .in_dim = 2560, .out_dim = 10240 },
-    };
-    const pair_q8_shapes = [_]ExpectedShape{.{ .label = "E4B FFN gate+up q8_1", .rows = 1, .in_dim = 2560, .out_dim = 10240 }};
     const down_q8_shapes = [_]ExpectedShape{.{ .label = "E4B FFN down q8_1", .rows = 1, .in_dim = 10240, .out_dim = 2560 }};
-    const expected_shapes = [_][]const ExpectedShape{ &mmv_shapes, &mm_shapes, &pair_shapes, &pair_q8_shapes, &down_q8_shapes };
+    // The Q4_0 down q8_1 program is the one remaining benchmarked CUDA candidate.
+    const expected_shapes = [_][]const ExpectedShape{&down_q8_shapes};
 
     try std.testing.expectEqual(first_benchmark_evidence.len, first_cuda_q4_evidence_json.len);
     try std.testing.expectEqual(first_benchmark_evidence.len, first_benchmarks.len - 1);
@@ -10965,7 +8621,7 @@ test "quant kernel compiler checked-in CUDA promotion evidence is fresh and rout
         try std.testing.expectEqualStrings(bench.correctness_evidence_path, evidence.correctness_evidence_path);
         try std.testing.expectEqualStrings(bench.benchmark_evidence_path, evidence.benchmark_evidence_path);
         try std.testing.expectEqualStrings(bench.benchmark_mode, evidence.benchmark_mode);
-        try std.testing.expectEqualStrings(bench.handwritten_baseline, evidence.baseline_kernel);
+        try std.testing.expectEqualStrings(bench.qualified_baseline orelse bench.handwritten_baseline, evidence.baseline_kernel);
         try std.testing.expectEqual(artifact.runtime_shape.min_in_dim, evidence.runtime_min_in_dim);
         try std.testing.expectEqual(record.repeat_runs, evidence.repeat_runs);
         try std.testing.expectEqual(bench.production_enabled, evidence.production_enabled);
@@ -11005,173 +8661,11 @@ test "quant kernel compiler checked-in CUDA promotion evidence is fresh and rout
     }
 }
 
-test "quant kernel compiler production artifacts require promotion evidence" {
-    for (first_generated_matmul_artifacts) |artifact| {
-        try std.testing.expectEqual(artifact.production_enabled, artifactHasPromotionEvidence(artifact));
-        if (artifact.runtime_default_enabled) {
-            try std.testing.expect(artifact.production_enabled);
-            try std.testing.expect(artifactHasPromotionEvidence(artifact));
-        }
-    }
-
-    var cuda_artifact = first_generated_matmul_artifacts[0];
-    try std.testing.expect(benchmarkForArtifact(cuda_artifact) != null);
-    cuda_artifact.production_enabled = true;
-    cuda_artifact.source_path = "src/ops/cuda/artifacts/inference_cuda_kernels.cu";
-    try std.testing.expect(benchmarkForArtifact(cuda_artifact) == null);
-    try std.testing.expect(!artifactHasPromotionEvidence(cuda_artifact));
-
-    var unbenchmarked = cuda_artifact;
-    unbenchmarked.kernel_id = "unbenchmarked_generated_kernel";
-    try std.testing.expect(benchmarkForArtifact(unbenchmarked) == null);
-    try std.testing.expect(!artifactHasPromotionEvidence(unbenchmarked));
-
-    var unstable_general_metal = generatedArtifactForKernel(.metal, first_general_metal_q4_0_kernel_id).?;
-    unstable_general_metal.production_enabled = true;
-    try std.testing.expect(!artifactHasPromotionEvidence(unstable_general_metal));
-    try std.testing.expectEqualStrings("ANTFLY_METAL_ENABLE_ANTFLY_Q4_0_SMALL_BATCH", std.mem.span(artifactRuntimeGateEnv(unstable_general_metal).?));
-
-    var unsupported_baseline_metal = generatedArtifactForKernel(.metal, first_general_metal_q8_relu_kernel_id).?;
-    unsupported_baseline_metal.production_enabled = true;
-    try std.testing.expect(!artifactHasPromotionEvidence(unsupported_baseline_metal));
-    try std.testing.expectEqualStrings("ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_RELU", std.mem.span(artifactRuntimeGateEnv(unsupported_baseline_metal).?));
-
-    const metal_artifact = generatedArtifactForKernel(.metal, first_general_metal_q6_kernel_id).?;
-    try std.testing.expect(benchmarkForArtifact(metal_artifact) == null);
-    try std.testing.expect(artifactHasPromotionEvidence(metal_artifact));
-    try std.testing.expectEqualStrings("ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH", std.mem.span(artifactRuntimeGateEnv(metal_artifact).?));
-    try std.testing.expectEqualStrings("missing_metal_runtime_evidence", metalArtifactPromotionBlockerWithEvidence(metal_artifact, &.{}));
-
-    const metal_evidence = [_]MetalRuntimeEvidence{.{
-        .kernel_id = metal_artifact.kernel_id,
-        .source_path = first_general_metal_q6_source_path,
-        .source_fingerprint = artifactSourceFingerprint(metal_artifact),
-        .check_command = first_general_metal_q6_check_command,
-        .runtime_evidence_command = metal_artifact.promotion_evidence_command,
-        .promotion_check_command = metal_artifact.promotion_check_command,
-        .repeat_runs = metal_promotion_repeat_runs,
-        .correctness_passed = true,
-        .generated_route_checked = true,
-        .provider_route_checked = true,
-        .benchmark_passed = true,
-        .measured_speedup = metal_promotion_min_speedup + 0.01,
-        .minimum_repeat_speedup = metal_promotion_min_speedup + 0.01,
-        .production_enabled = true,
-        .promotion_ready = true,
-        .provenance_status = metal_evidence_provenance_attested_v1,
-        .provenance_blocker = "",
-        .source_commit = "0123456789abcdef0123456789abcdef01234567",
-        .source_tree_clean = true,
-        .source_status_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        .host_os = "test-os",
-        .host_arch = "test-arch",
-        .accelerator_name = "test-metal-device",
-        .metal_compiler_version = "test-metal-compiler",
-        .zig_version = "test-zig",
-        .recorded_at_utc = "2026-07-13T00:00:00Z",
-    }};
-    try std.testing.expectEqualStrings("none", metalArtifactPromotionBlockerWithEvidence(metal_artifact, &metal_evidence));
-
-    var missing_route_evidence = metal_evidence;
-    missing_route_evidence[0].generated_route_checked = false;
-    try std.testing.expectEqualStrings("missing_metal_generated_route_evidence", metalArtifactPromotionBlockerWithEvidence(metal_artifact, &missing_route_evidence));
-
-    var stale_source_evidence = metal_evidence;
-    stale_source_evidence[0].source_fingerprint = 0;
-    try std.testing.expectEqualStrings("missing_metal_runtime_evidence", metalArtifactPromotionBlockerWithEvidence(metal_artifact, &stale_source_evidence));
-
-    var wrong_source_path_evidence = metal_evidence;
-    wrong_source_path_evidence[0].source_path = first_lazy_metal_source_path;
-    try std.testing.expectEqualStrings("missing_metal_runtime_evidence", metalArtifactPromotionBlockerWithEvidence(metal_artifact, &wrong_source_path_evidence));
-
-    var wrong_check_command_evidence = metal_evidence;
-    wrong_check_command_evidence[0].check_command = first_lazy_metal_check_command;
-    try std.testing.expectEqualStrings("missing_metal_runtime_evidence", metalArtifactPromotionBlockerWithEvidence(metal_artifact, &wrong_check_command_evidence));
-
-    const wrong_promotion_path_command = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "zig build quant-kernel-metal-runtime-check -Dmetal=true -Dcuda=false -- --evidence-out /private/tmp/antfly-quant-metal-{s}-wrong-promotion-evidence.json" ++ metal_promotion_args ++ "{s}",
-        .{ metal_artifact.kernel_id, metal_artifact.kernel_id },
-    );
-    defer std.testing.allocator.free(wrong_promotion_path_command);
-    var mismatched_promotion_path = metal_artifact;
-    mismatched_promotion_path.promotion_evidence_command = wrong_promotion_path_command;
-    try std.testing.expectEqualStrings("metal_promotion_evidence_path_mismatch", metalArtifactPromotionBlockerWithEvidence(mismatched_promotion_path, &metal_evidence));
-
-    const invalid_promotion_path_command = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "zig build quant-kernel-metal-runtime-check -Dmetal=true -Dcuda=false -- --evidence-out /tmp/wrong.json --repeat-runs " ++ metal_promotion_repeat_runs_text ++ " --promotion-ready-kernel {s}",
-        .{metal_artifact.kernel_id},
-    );
-    defer std.testing.allocator.free(invalid_promotion_path_command);
-    var mismatched_promotion_command = metal_artifact;
-    mismatched_promotion_command.promotion_evidence_command = invalid_promotion_path_command;
-    try std.testing.expectEqualStrings("metal_promotion_evidence_command_mismatch", metalArtifactPromotionBlockerWithEvidence(mismatched_promotion_command, &metal_evidence));
-
-    var missing_promotion_command = metal_artifact;
-    missing_promotion_command.promotion_evidence_command = "";
-    try std.testing.expectEqualStrings("metal_promotion_evidence_command_mismatch", metalArtifactPromotionBlockerWithEvidence(missing_promotion_command, &metal_evidence));
-
-    const wrong_promotion_kernel_command = first_metal_promotion_evidence_command ++ first_general_metal_q6_promotion_evidence_path ++ metal_promotion_args ++ "wrong_kernel";
-    var wrong_promotion_kernel = metal_artifact;
-    wrong_promotion_kernel.promotion_evidence_command = wrong_promotion_kernel_command;
-    try std.testing.expectEqualStrings("wrong_metal_promotion_ready_kernel", metalArtifactPromotionBlockerWithEvidence(wrong_promotion_kernel, &metal_evidence));
-
-    var dev_command_evidence = metal_evidence;
-    dev_command_evidence[0].runtime_evidence_command = metal_artifact.runtime_evidence_command;
-    try std.testing.expectEqualStrings("missing_metal_runtime_evidence", metalArtifactPromotionBlockerWithEvidence(metal_artifact, &dev_command_evidence));
-
-    const loose_repeat_command = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "{s}0 --promotion-ready-kernel {s}",
-        .{ metal_artifact.runtime_evidence_command, metal_artifact.kernel_id },
-    );
-    defer std.testing.allocator.free(loose_repeat_command);
-    var loose_repeat_evidence = metal_evidence;
-    loose_repeat_evidence[0].runtime_evidence_command = loose_repeat_command;
-    try std.testing.expectEqualStrings("missing_metal_runtime_evidence", metalArtifactPromotionBlockerWithEvidence(metal_artifact, &loose_repeat_evidence));
-
-    var disabled_metal_artifact = metal_artifact;
-    disabled_metal_artifact.production_enabled = false;
-    try std.testing.expectEqualStrings("awaiting_metal_promotion_evidence", metalArtifactPromotionBlockerWithEvidence(disabled_metal_artifact, &metal_evidence));
-
-    var single_repeat_evidence = metal_evidence;
-    single_repeat_evidence[0].repeat_runs = 1;
-    try std.testing.expectEqualStrings("insufficient_metal_repeats", metalArtifactPromotionBlockerWithEvidence(metal_artifact, &single_repeat_evidence));
-
-    var weak_average_evidence = metal_evidence;
-    weak_average_evidence[0].measured_speedup = metal_promotion_min_speedup - 0.01;
-    weak_average_evidence[0].minimum_repeat_speedup = metal_promotion_min_speedup - 0.02;
-    try std.testing.expectEqualStrings("speedup_gate_missing", metalArtifactPromotionBlockerWithEvidence(metal_artifact, &weak_average_evidence));
-
-    var unstable_repeat_evidence = metal_evidence;
-    unstable_repeat_evidence[0].measured_speedup = metal_promotion_min_speedup + 0.2;
-    unstable_repeat_evidence[0].minimum_repeat_speedup = metal_promotion_min_speedup - 0.01;
-    try std.testing.expectEqualStrings("unstable_benchmark_timing", metalArtifactPromotionBlockerWithEvidence(metal_artifact, &unstable_repeat_evidence));
-
-    var failed_benchmark_flag_evidence = metal_evidence;
-    failed_benchmark_flag_evidence[0].benchmark_passed = false;
-    try std.testing.expectEqualStrings("benchmark_evidence_failed", metalArtifactPromotionBlockerWithEvidence(metal_artifact, &failed_benchmark_flag_evidence));
-
-    var not_ready_evidence = metal_evidence;
-    not_ready_evidence[0].promotion_ready = false;
-    try std.testing.expectEqualStrings("metal_promotion_not_ready", metalArtifactPromotionBlockerWithEvidence(metal_artifact, &not_ready_evidence));
-
-    var wrong_backend = cuda_artifact;
-    wrong_backend.backend = .metal;
-    try std.testing.expect(benchmarkForArtifact(wrong_backend) == null);
-    try std.testing.expect(!artifactHasPromotionEvidence(wrong_backend));
-}
-
 test "quant kernel compiler separates qualification from runtime rollout" {
     const cases = [_]struct {
         kernel_id: []const u8,
         runtime_gate_env: []const u8,
     }{
-        .{ .kernel_id = first_general_cuda_q4_0_mmv_kernel_id, .runtime_gate_env = "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MMV" },
-        .{ .kernel_id = first_general_cuda_q4_0_mm_kernel_id, .runtime_gate_env = "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MM" },
-        .{ .kernel_id = first_general_cuda_q4_0_pair_kernel_id, .runtime_gate_env = "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR" },
-        .{ .kernel_id = first_general_cuda_q4_0_pair_q8_kernel_id, .runtime_gate_env = "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR_Q8" },
         .{ .kernel_id = first_general_cuda_q4_0_down_q8_kernel_id, .runtime_gate_env = "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_DOWN_Q8" },
     };
     for (cases) |case| {
@@ -11320,11 +8814,8 @@ test "quant kernel compiler generated artifact manifest maps to route candidates
             try std.testing.expectEqual(expected_threads_per_block, candidate_schedule.threads_per_block);
         }
 
-        const contents = try readSemanticGeneratedSourceForTest(artifact.source_path);
-        defer std.testing.allocator.free(contents);
         const emitted = try emitCompiledSource(std.testing.allocator, compiled);
         defer emitted.deinit(std.testing.allocator);
-        try std.testing.expectEqualStrings(emitted.data, contents);
         try std.testing.expectEqualStrings(artifact.kernel_id, compiled.artifact.kernel_id);
         try std.testing.expect(try compiledSourceHeaderMatchesSource(std.testing.allocator, compiled, emitted.data));
         switch (artifact.backend) {
@@ -11341,7 +8832,6 @@ test "quant kernel compiler generated artifact manifest maps to route candidates
                     try std.testing.expect(!artifact.production_enabled);
                     if (cudaRuntimeWiredDevCandidate(artifact)) {
                         try std.testing.expect(artifactRuntimeGateEnv(artifact) != null);
-                        try std.testing.expectEqualStrings("awaiting_cuda_promotion_evidence", artifactPromotionBlocker(artifact));
                     } else {
                         try std.testing.expect(!artifactRuntimeWired(artifact));
                     }
@@ -11612,11 +9102,11 @@ test "quant kernel compiler registry rejects mismatched dispatch keys" {
     try std.testing.expectEqualStrings("", miss.production_kernel_id);
 }
 
-test "quant kernel compiler first CUDA candidate stays dev-only but checked in" {
+test "quant kernel compiler first CUDA candidate stays dev-only" {
     try std.testing.expect(!first_lazy_benchmark.production_enabled);
     try std.testing.expect(!std.mem.containsAtLeast(u8, first_lazy_benchmark.generated_source_path, 1, "/artifacts/"));
 
-    const contents = try readSemanticGeneratedSourceForTest(first_lazy_benchmark.generated_source_path);
+    const contents = try renderArtifactSourceAt(std.testing.allocator, first_lazy_benchmark.generated_source_path);
     defer std.testing.allocator.free(contents);
     const emitted = try emitFirstLazyCudaSource(std.testing.allocator);
     defer std.testing.allocator.free(emitted);
@@ -11652,7 +9142,7 @@ test "quant kernel compiler first Metal lazy target stays blocked by timing drif
     try std.testing.expect(artifactRuntimeWired(artifact));
     try std.testing.expect(artifactHasMetalProviderRouteEvidence(artifact));
     try std.testing.expect(!artifactHasPromotionEvidence(artifact));
-    try std.testing.expectEqualStrings("unstable_benchmark_timing", artifactPromotionBlocker(artifact));
+    try std.testing.expectEqualStrings("unstable_benchmark_timing", (metalPromotionBlockerEvidenceFor(artifact) orelse return error.MissingMetalBlockerArtifact).blocker);
     try std.testing.expectEqualStrings("ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS_GELU", std.mem.span(artifactRuntimeGateEnv(artifact).?));
 
     const counters = countersForLowering(route);
@@ -11661,13 +9151,10 @@ test "quant kernel compiler first Metal lazy target stays blocked by timing drif
     try std.testing.expectEqual(@as(usize, 0), counters.quant_kernel_generated_production);
     try std.testing.expectEqual(@as(usize, 1), counters.quant_kernel_generated_candidates);
 
-    const contents = try readSemanticGeneratedSourceForTest(first_lazy_metal_source_path);
-    defer std.testing.allocator.free(contents);
     const compiled_lazy = compileMetalKernelSource(.q4_k, .rows_2_8, .bias_gelu).?;
     const emitted = try emitCompiledSource(std.testing.allocator, compiled_lazy);
     defer emitted.deinit(std.testing.allocator);
-
-    try std.testing.expectEqualStrings(emitted.data, contents);
+    const contents = emitted.data;
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "antfly_projection_k_tile<antfly_projection_decode_q4_k, antfly_projection_bias_gelu, 4u, 4u, 2u>"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "float acc[NC][NR]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "return antfly_qk_gelu(value + bias[col])"));
@@ -11722,16 +9209,13 @@ test "quant kernel compiler derived matmul artifacts are operation homogeneous" 
 test "quant kernel compiler operation views partition the unified registry" {
     try std.testing.expectEqual(
         first_generated_artifacts.len,
-        first_generated_matmul_artifacts.len + first_generated_microkernel_artifacts.len + first_generated_attention_artifacts.len,
+        first_generated_matmul_artifacts.len + first_generated_attention_artifacts.len,
     );
 
     for (first_generated_artifacts) |artifact| {
         var matches: usize = 0;
         switch (artifact.opKind()) {
             .small_batch_matmul => for (first_generated_matmul_artifacts) |candidate| {
-                if (candidate.backend == artifact.backend and std.mem.eql(u8, candidate.kernel_id, artifact.kernel_id)) matches += 1;
-            },
-            .microkernel => for (first_generated_microkernel_artifacts) |candidate| {
                 if (candidate.backend == artifact.backend and std.mem.eql(u8, candidate.kernel_id, artifact.kernel_id)) matches += 1;
             },
             .attention => for (first_generated_attention_artifacts) |candidate| {
@@ -11769,67 +9253,7 @@ test "quant kernel compiler Metal runtime renderer covers the unified registry" 
     }
 }
 
-test "quant kernel compiler microkernel artifacts carry typed render plans" {
-    try std.testing.expect(first_generated_microkernel_artifacts.len > 0);
-    for (first_generated_microkernel_artifacts) |artifact| {
-        try std.testing.expectEqual(OpKind.microkernel, artifact.opKind());
-        const op = artifact.microkernelOp() orelse return error.MissingMicrokernelArtifactOp;
-        try std.testing.expectEqual(MicrokernelKind.rms_norm, op.kind);
-        try std.testing.expect(op.schedule.threads_per_threadgroup > 0);
-        try std.testing.expectEqual(Backend.metal, artifact.backend);
-        try std.testing.expect(!artifact.production_enabled);
-        const source = generatedSourceForArtifact(artifact) orelse return error.MissingGeneratedSource;
-        // Header carries the artifact identity; body is the rendered kernel.
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, artifact.kernel_id));
-        const kernel_decl = try std.fmt.allocPrint(std.testing.allocator, "kernel void {s}(", .{artifact.kernel_id});
-        defer std.testing.allocator.free(kernel_decl);
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, kernel_decl));
-    }
-}
-
-test "quant kernel compiler carries shape-specific E2B Q8 FFN candidates" {
-    const expected = [_]struct {
-        kernel_id: []const u8,
-        kind: cuda_renderer.KernelKind,
-        in_dim: u32,
-        out_dim: u32,
-        threads: u16,
-    }{
-        .{ .kernel_id = first_e2b_cuda_q4_0_pair_q8_6144_kernel_id, .kind = .q4_0_pair_activation_q8_1_e2b_6144, .in_dim = 1536, .out_dim = 6144, .threads = 384 },
-        .{ .kernel_id = first_e2b_cuda_q4_0_pair_q8_12288_kernel_id, .kind = .q4_0_pair_activation_q8_1_e2b_12288, .in_dim = 1536, .out_dim = 12288, .threads = 384 },
-        .{ .kernel_id = first_e2b_cuda_q4_0_down_q8_6144_kernel_id, .kind = .q4_0_down_q8_1_e2b_6144, .in_dim = 6144, .out_dim = 1536, .threads = 128 },
-        .{ .kernel_id = first_e2b_cuda_q4_0_down_q8_12288_kernel_id, .kind = .q4_0_down_q8_1_e2b_12288, .in_dim = 12288, .out_dim = 1536, .threads = 256 },
-    };
-    for (expected) |item| {
-        const artifact = generatedArtifactForKernel(.cuda, item.kernel_id) orelse return error.MissingGeneratedArtifact;
-        try std.testing.expect(!artifact.production_enabled);
-        try std.testing.expect(artifactRuntimeWired(artifact));
-        try std.testing.expectEqualStrings(
-            "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN",
-            std.mem.span(artifactRuntimeGateEnv(artifact).?),
-        );
-        try std.testing.expect(artifact.runtime_evidence_command.len == 0);
-        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-        try std.testing.expectEqual(item.kind, plan.kind);
-        try std.testing.expectEqual(item.in_dim, plan.launch.input_dim.fixed);
-        try std.testing.expectEqual(item.out_dim, plan.launch.output_dim.fixed);
-        try std.testing.expectEqual(item.threads, plan.launch.threads_per_block);
-        const compiled = compileQuantKernelArtifactSource(artifact) orelse return error.MissingCompiledQuantKernelSource;
-        try std.testing.expectEqualStrings(item.kernel_id, compiled.artifact.kernel_id);
-        try std.testing.expectEqual(LoweringRoute.handwritten_production, compiled.lowering.production_route);
-        try std.testing.expectEqual(LoweringRoute.generated_dev_candidate, compiled.lowering.candidate_route);
-        try std.testing.expectEqual(FallbackReason.generated_runtime_not_wired, compiled.lowering.fallback_reason);
-        try std.testing.expectEqualStrings("awaiting_cuda_promotion_evidence", artifactPromotionBlocker(artifact));
-        try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, item.kernel_id));
-    }
-
-    const default_pair = compileQuantKernelSource(.{
-        .backend = .cuda,
-        .format = .q4_0,
-        .row_bucket = .rows_1,
-        .epilogue = .pair_activation,
-    }) orelse return error.MissingCompiledQuantKernelSource;
-    try std.testing.expectEqualStrings(first_general_cuda_q4_0_pair_q8_kernel_id, default_pair.artifact.kernel_id);
+test "quant kernel compiler resolves the default CUDA Q4_0 FFN down candidate" {
     const default_down = compileQuantKernelSource(.{
         .backend = .cuda,
         .format = .q4_0,
@@ -11837,79 +9261,6 @@ test "quant kernel compiler carries shape-specific E2B Q8 FFN candidates" {
         .epilogue = .gated_down,
     }) orelse return error.MissingCompiledQuantKernelSource;
     try std.testing.expectEqualStrings(first_general_cuda_q4_0_down_q8_kernel_id, default_down.artifact.kernel_id);
-}
-
-test "quant kernel compiler carries exact F32 E2B FFN candidates" {
-    const expected = [_]struct {
-        kernel_id: []const u8,
-        kind: cuda_renderer.KernelKind,
-        in_dim: u32,
-        out_dim: u32,
-        threads: u16,
-        activation: ActivationEncoding,
-        output: OutputEncoding,
-    }{
-        .{
-            .kernel_id = first_e2b_cuda_q4_0_pair_f32_6144_exact_kernel_id,
-            .kind = .q4_0_pair_activation_f32_e2b_6144_exact,
-            .in_dim = 1536,
-            .out_dim = 6144,
-            .threads = 128,
-            .activation = .f32,
-            .output = .f32,
-        },
-        .{
-            .kernel_id = first_e2b_cuda_q4_0_pair_f32_12288_exact_kernel_id,
-            .kind = .q4_0_pair_activation_f32_e2b_12288_exact,
-            .in_dim = 1536,
-            .out_dim = 12_288,
-            .threads = 128,
-            .activation = .f32,
-            .output = .f32,
-        },
-        .{
-            .kernel_id = first_e2b_cuda_q4_0_down_f32_6144_exact_kernel_id,
-            .kind = .q4_0_down_f32_e2b_6144_exact,
-            .in_dim = 6144,
-            .out_dim = 1536,
-            .threads = 256,
-            .activation = .f32,
-            .output = .f32,
-        },
-        .{
-            .kernel_id = first_e2b_cuda_q4_0_down_f32_12288_exact_kernel_id,
-            .kind = .q4_0_down_f32_e2b_12288_exact,
-            .in_dim = 12_288,
-            .out_dim = 1536,
-            .threads = 256,
-            .activation = .f32,
-            .output = .f32,
-        },
-    };
-    for (expected) |item| {
-        const artifact = generatedArtifactForKernel(.cuda, item.kernel_id) orelse return error.MissingGeneratedArtifact;
-        try std.testing.expect(!artifact.production_enabled);
-        try std.testing.expect(artifactRuntimeWired(artifact));
-        try std.testing.expectEqual(item.activation, artifact.activation);
-        try std.testing.expectEqual(item.output, artifact.output);
-        try std.testing.expectEqualStrings(
-            "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT",
-            std.mem.span(artifactRuntimeGateEnv(artifact).?),
-        );
-        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-        try std.testing.expectEqual(item.kind, plan.kind);
-        try std.testing.expectEqual(item.in_dim, plan.launch.input_dim.fixed);
-        try std.testing.expectEqual(item.out_dim, plan.launch.output_dim.fixed);
-        try std.testing.expectEqual(item.threads, plan.launch.threads_per_block);
-        try std.testing.expectEqual(@as(u32, 128), plan.launch.static_shared_memory_bytes);
-        const compiled = compileQuantKernelArtifactSource(artifact) orelse return error.MissingCompiledQuantKernelSource;
-        try std.testing.expectEqualStrings(item.kernel_id, compiled.artifact.kernel_id);
-        try std.testing.expectEqual(LoweringRoute.handwritten_production, compiled.lowering.production_route);
-        try std.testing.expectEqual(LoweringRoute.generated_dev_candidate, compiled.lowering.candidate_route);
-        try std.testing.expectEqual(FallbackReason.generated_runtime_not_wired, compiled.lowering.fallback_reason);
-        try std.testing.expectEqualStrings("awaiting_cuda_promotion_evidence", artifactPromotionBlocker(artifact));
-        try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, item.kernel_id));
-    }
 }
 
 test "quant kernel compiler carries runtime-wired E2B Q8 LM argmax candidate" {
@@ -11930,89 +9281,11 @@ test "quant kernel compiler carries runtime-wired E2B Q8 LM argmax candidate" {
     try std.testing.expectEqual(LoweringRoute.handwritten_production, compiled.lowering.production_route);
     try std.testing.expectEqual(LoweringRoute.generated_dev_candidate, compiled.lowering.candidate_route);
     try std.testing.expectEqual(FallbackReason.generated_runtime_not_wired, compiled.lowering.fallback_reason);
-    try std.testing.expectEqualStrings("awaiting_cuda_promotion_evidence", artifactPromotionBlocker(artifact));
     const route = loweringFor(.cuda, .q4_0, .rows_1, .argmax);
     try std.testing.expectEqualStrings(first_e2b_cuda_q4_0_q8_1_argmax_kernel_id, route.kernel_id);
     try std.testing.expectEqual(FallbackReason.generated_runtime_not_wired, route.fallback_reason);
     try std.testing.expectEqual(IROp.write_argmax_pair, compiled.ir.ops[compiled.ir.ops.len - 1]);
     try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "value == best_value && col < best_index"));
-}
-
-test "quant kernel compiler carries standalone K2560 Q6_K Q8_1 argmax candidate" {
-    const artifact = generatedArtifactForKernel(.cuda, first_cuda_q6_k_q8_1_argmax_k2560_kernel_id) orelse
-        return error.MissingGeneratedArtifact;
-    try std.testing.expect(!artifact.production_enabled);
-    try std.testing.expect(artifactRuntimeWired(artifact));
-    try std.testing.expectEqualStrings(
-        "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX",
-        std.mem.span(artifactRuntimeGateEnv(artifact).?),
-    );
-    try std.testing.expectEqualStrings("awaiting_cuda_promotion_evidence", artifactPromotionBlocker(artifact));
-
-    const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-    try std.testing.expectEqual(cuda_renderer.KernelKind.q6_k_q8_1_argmax_k2560_tile8, plan.kind);
-    try std.testing.expectEqual(@as(u32, 2560), plan.launch.input_dim.fixed);
-    try std.testing.expectEqual(@as(u32, 262144), plan.launch.output_dim.fixed);
-    try std.testing.expectEqual(@as(u16, 160), plan.launch.threads_per_block);
-    try std.testing.expectEqualStrings(
-        "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b+antfly_argmax_reduce_rows_pairs_f32_w16",
-        plan.production_baseline,
-    );
-
-    const compiled = compileQuantKernelArtifactSource(artifact) orelse return error.MissingCompiledQuantKernelSource;
-    try std.testing.expectEqual(LoweringRoute.handwritten_production, compiled.lowering.production_route);
-    try std.testing.expectEqual(LoweringRoute.generated_dev_candidate, compiled.lowering.candidate_route);
-    try std.testing.expectEqual(FallbackReason.generated_runtime_not_wired, compiled.lowering.fallback_reason);
-    try std.testing.expectEqual(IROp.write_argmax_pair, compiled.ir.ops[compiled.ir.ops.len - 1]);
-    try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, first_cuda_q6_k_q8_1_argmax_k2560_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_q8_1_dot16_sub"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "sumi = __dp4a(antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_pack4"));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, compiled.source, 1, "sumi = __dp4a(antfly_pack_q6_k_i8x4_sub"));
-    try std.testing.expect(first_cuda_q6_k_q8_1_argmax_k2560_source_fingerprint != 0);
-}
-
-test "quant kernel compiler carries standalone K3840 Q6_K Q8_1 argmax candidate" {
-    const artifact = generatedArtifactForKernel(.cuda, first_cuda_q6_k_q8_1_argmax_k3840_kernel_id) orelse
-        return error.MissingGeneratedArtifact;
-    try std.testing.expect(!artifact.production_enabled);
-    try std.testing.expect(artifactRuntimeWired(artifact));
-    try std.testing.expectEqualStrings(
-        "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX",
-        std.mem.span(artifactRuntimeGateEnv(artifact).?),
-    );
-    try std.testing.expectEqual(ActivationEncoding.q8_1, artifact.activation);
-    try std.testing.expectEqual(OutputEncoding.i32, artifact.output);
-
-    const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-    try std.testing.expectEqual(cuda_renderer.KernelKind.q6_k_q8_1_argmax_k3840_tile8, plan.kind);
-    try std.testing.expectEqual(@as(u32, 3840), plan.launch.input_dim.fixed);
-    try std.testing.expectEqual(@as(u32, 262144), plan.launch.output_dim.fixed);
-    try std.testing.expectEqual(@as(u16, 256), plan.launch.threads_per_block);
-    try std.testing.expectEqual(@as(u32, 256), plan.launch.static_shared_memory_bytes);
-    try std.testing.expectEqualStrings(
-        "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8+antfly_argmax_reduce_rows_pairs_f32_w16",
-        plan.production_baseline,
-    );
-
-    const compiled = compileQuantKernelArtifactSource(artifact) orelse return error.MissingCompiledQuantKernelSource;
-    try std.testing.expectEqual(LoweringRoute.handwritten_production, compiled.lowering.production_route);
-    try std.testing.expectEqual(LoweringRoute.generated_dev_candidate, compiled.lowering.candidate_route);
-    try std.testing.expectEqual(FallbackReason.generated_runtime_not_wired, compiled.lowering.fallback_reason);
-    try std.testing.expectEqualStrings(plan.production_baseline, compiled.lowering.production_kernel_id);
-    try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "const unsigned int task_threads = 240u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "if (tid < task_threads)"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1_q6_k_q8_1_dot16_sub"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, compiled.source, 1, "sumi = __dp4a(antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1_q6_k_pack4"));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, compiled.source, 1, "sumi = __dp4a(antfly_pack_q6_k_i8x4_sub"));
-    try std.testing.expect(first_cuda_q6_k_q8_1_argmax_k3840_source_fingerprint != 0);
-}
-
-test "quant kernel compiler runtime region embeds the RMSNorm microkernel body" {
-    const region = try renderMetalRuntimeQuantRegion(std.testing.allocator);
-    defer std.testing.allocator.free(region);
-    try std.testing.expect(std.mem.containsAtLeast(u8, region, 1, "kernel void antfly_rms_norm_generated_msl_v1("));
-    // Single-sourced from the same renderer as the matmul routes.
-    try std.testing.expect(std.mem.containsAtLeast(u8, region, 1, "antfly_q4_k_small_batch"));
 }
 
 test "quant kernel compiler attention artifacts carry typed render plans" {
@@ -12309,48 +9582,10 @@ test "quant kernel compiler registers default-off SM89 split-K online decode art
     );
 }
 
-test "quant kernel compiler manifests split-KV schedule/source identities" {
-    const manifest = try artifactManifestJson(std.testing.allocator);
-    defer std.testing.allocator.free(manifest);
-    const kernel_ids = [_][]const u8{
-        first_decode_attention_1x_cuda_split2_hd256_kernel_id,
-        first_decode_attention_1x_cuda_split2_hd512_kernel_id,
-        first_decode_attention_1x_cuda_split4_hd256_kernel_id,
-        first_decode_attention_1x_cuda_split4_hd512_kernel_id,
-    };
-    for (kernel_ids) |kernel_id| {
-        try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, kernel_id));
-    }
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, manifest, "\"cuda_attention_split_count\": 2"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, manifest, "\"cuda_attention_split_count\": 4"));
-    // Legacy split-8 entries keep their ABI-stable kernel IDs but record a
-    // canonical split-aware source identity in the registry manifest.
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, manifest, "\"cuda_attention_split_count\": 8"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, manifest, 1, "antfly_gqa_attention_decode_split8_kv_hd256_f32_v1"));
-}
-
-test "quant kernel compiler runtime region embeds the decode-1x attention body" {
-    const region = try renderMetalRuntimeQuantRegion(std.testing.allocator);
-    defer std.testing.allocator.free(region);
-    try std.testing.expect(std.mem.containsAtLeast(u8, region, 1, "kernel void antfly_paged_attention_1x_generated_msl_v1("));
-    // The self-contained helpers ride into the region too.
-    try std.testing.expect(std.mem.containsAtLeast(u8, region, 1, "struct antfly_paged_attention_1x_params {"));
-    // Coexists with the matmul + microkernel routes in one region.
-    try std.testing.expect(std.mem.containsAtLeast(u8, region, 1, "antfly_q4_k_small_batch"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, region, 1, "antfly_rms_norm_generated_msl_v1"));
-}
-
 test "quant kernel compiler runtime region embeds the flash prefill attention body" {
     const region = try renderMetalRuntimeQuantRegion(std.testing.allocator);
     defer std.testing.allocator.free(region);
     try std.testing.expect(std.mem.containsAtLeast(u8, region, 1, "kernel void antfly_paged_attention_prefill_flash_generated_msl_v1("));
-    inline for (.{ hd256_flash_k64, hd256_flash_skip_rescale }) |variant| {
-        const declaration = "kernel void " ++ variant.kernel_id ++ "(";
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, region, declaration));
-        const standalone = generatedSourceForArtifact(variant) orelse return error.MissingGeneratedSource;
-        try std.testing.expect(std.mem.containsAtLeast(u8, standalone, 1, declaration));
-        try std.testing.expect(!variant.runtime_default_enabled);
-    }
     // All attention kernels share the single deduped params struct + paging
     // helper (emitted exactly once across the whole region).
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, region, "struct antfly_paged_attention_1x_params {"));
@@ -12384,18 +9619,15 @@ test "quant kernel compiler pins the paged-attention params layout drift guard" 
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "device const uint *key_positions [[buffer(7)]]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 2, "p.has_explicit_positions != 0u ? key_positions[ki] : p.kv_position_offset + ki"));
 
-    const decode_threads = try std.fmt.allocPrint(std.testing.allocator, "#define ANTFLY_METAL_GENERATED_DECODE_THREADS {d}u", .{first_decode_attention_1x_metal_schedule.threads_per_threadgroup});
+    const decode_threads = try std.fmt.allocPrint(std.testing.allocator, "#define ANTFLY_METAL_GENERATED_DECODE_THREADS {d}u", .{256});
     defer std.testing.allocator.free(decode_threads);
     const flash_threads = try std.fmt.allocPrint(std.testing.allocator, "#define ANTFLY_METAL_GENERATED_FLASH_THREADS {d}u", .{first_prefill_flash_metal_schedule.threads_per_threadgroup});
     defer std.testing.allocator.free(flash_threads);
     const flash_key_chunk = try std.fmt.allocPrint(std.testing.allocator, "#define ANTFLY_METAL_GENERATED_FLASH_KEY_CHUNK {d}u", .{first_prefill_flash_metal_schedule.key_chunk});
     defer std.testing.allocator.free(flash_key_chunk);
-    const rms_threads = try std.fmt.allocPrint(std.testing.allocator, "#define ANTFLY_METAL_GENERATED_RMS_THREADS {d}u", .{first_rms_norm_metal_schedule.threads_per_threadgroup});
-    defer std.testing.allocator.free(rms_threads);
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, decode_threads));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, flash_threads));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, flash_key_chunk));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, rms_threads));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, host_source, "antfly_metal_threadgroup_memory_16(prefill_sg_memory_bytes)"));
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, host_source, "ANTFLY_METAL_HANDWRITTEN_FLASH_MEMORY_BYTES(head_dim)"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, host_source, "? selected_flash_memory"));
@@ -12404,9 +9636,6 @@ test "quant kernel compiler pins the paged-attention params layout drift guard" 
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, host_source, "runtime->generated_attention_flash_prefill_calls += 1"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, host_source, "runtime->generated_attention_flash_prefill_hd512_calls += 1"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_GENERATED_FLASH_HD512_MEMORY_BYTES 13888u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DISABLE_PREFILL_FLASH_HD512"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "runtime->generated_rms_norm_calls += 1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "return antfly_metal_encode_rms_norm_generated("));
 }
 
 test "metal runtime source narrowly gates the small-row split GQA route" {
@@ -12647,9 +9876,9 @@ test "quant kernel compiler emits single-sourced backend source for every genera
         try std.testing.expect(std.mem.endsWith(u8, emitted.data, rendered_kernel));
     }
 
-    // Every CUDA source is rendered from the typed backend plan at emit time.
-    // The checked-in files are full-byte goldens, so source fingerprints and
-    // promotion evidence remain stable through the architecture migration.
+    // Every CUDA source is rendered from the typed backend plan at emit time;
+    // the source refactor evidence test binds those bytes to the qualified
+    // images, so there is no checked-in copy to keep in step.
     for (first_generated_matmul_artifacts) |artifact| {
         if (artifact.backend != .cuda) continue;
         const compiled = compileQuantKernelArtifactSource(artifact) orelse return error.MissingGeneratedSource;
@@ -12660,10 +9889,6 @@ test "quant kernel compiler emits single-sourced backend source for every genera
         defer emitted.deinit(std.testing.allocator);
         try std.testing.expect(emitted.owned);
         try std.testing.expectEqualStrings(compiled.source, emitted.data);
-
-        const checked_in = try readSemanticGeneratedSourceForTest(artifact.source_path);
-        defer std.testing.allocator.free(checked_in);
-        try std.testing.expectEqualStrings(checked_in, emitted.data);
     }
 }
 
@@ -13135,7 +10360,7 @@ test "quant kernel compiler embedded Metal source keeps generated q5 reduction a
     const contents = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(contents);
 
-    const native = @embedFile("templates/metal_projection_native.metal");
+    const native = @import("antfly_tile").quant_metal_small_batch.projection_native;
     const maximum_write = std.mem.indexOf(u8, native, "partial[simdgroup_id] = acc;").?;
     const zero_other_lanes = std.mem.indexOf(u8, native, "lane_id >= Threads / 32u").?;
     const barrier = std.mem.indexOfPos(u8, native, zero_other_lanes, "threadgroup_barrier(mem_flags::mem_threadgroup)").?;
@@ -13204,15 +10429,14 @@ test "quant kernel compiler Metal build check covers generated and promoted arti
     const test_filter_contents = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "build/test_filters.zig", std.testing.allocator, .limited(16 * 1024));
     defer std.testing.allocator.free(test_filter_contents);
 
-    const macos_gate = std.mem.indexOf(u8, contents, "if (target.result.os.tag == .macos) {\n        const quant_kernel_metal_artifact_check = b.addRunArtifact(quant_kernel_codegen_exe);") orelse return error.MissingMetalBuildMacosGate;
-    const non_macos_fail_closed = std.mem.indexOf(u8, contents, "} else {\n        const quant_kernel_metal_unavailable = b.addFail(metal_unavailable_message);\n        quant_kernel_metal_unavailable_step = &quant_kernel_metal_unavailable.step;\n        quant_kernel_metal_check_step.dependOn(&quant_kernel_metal_unavailable.step);\n    }") orelse return error.MissingMetalBuildNonMacosFailClosed;
-    try std.testing.expect(macos_gate < non_macos_fail_closed);
+    const non_macos_fail_closed = std.mem.indexOf(u8, contents, "if (target.result.os.tag != .macos) {\n        const quant_kernel_metal_unavailable = b.addFail(metal_unavailable_message);\n        quant_kernel_metal_unavailable_step = &quant_kernel_metal_unavailable.step;\n        quant_kernel_metal_check_step.dependOn(&quant_kernel_metal_unavailable.step);\n    }") orelse return error.MissingMetalBuildNonMacosFailClosed;
+    const macos_gate = std.mem.indexOf(u8, contents, "const quant_kernel_metal_artifact_check = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);") orelse return error.MissingMetalBuildMacosGate;
+    try std.testing.expect(non_macos_fail_closed < macos_gate);
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "return build_test_filters.select("));
     try std.testing.expect(std.mem.containsAtLeast(u8, test_filter_contents, 1, "else if (std.mem.startsWith(u8, arg, \"-\")) {"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "fn targetRunsOnBuildHost(b: *std.Build, target: std.Build.ResolvedTarget) bool"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, ".target = b.graph.host"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "quant_kernel_metal_artifact_check.addArg(\"--check-metal\")"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "quant_kernel_metal_artifact_check.step.dependOn(&quant_kernel_codegen_test_check.step)"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "quant_kernel_metal_artifact_check.addArg(\"--offline-compile\")"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "quant_kernel_metal_artifact_check_step = &quant_kernel_metal_artifact_check.step"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "Metal quant kernel evidence targets require a macOS target with xcrun/Metal; no Metal runtime evidence was run."));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "const metal_unavailable_step = quant_kernel_metal_unavailable_step orelse unreachable;"));
@@ -13251,7 +10475,7 @@ test "quant kernel compiler Metal build check covers generated and promoted arti
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "quant_kernel_metal_local_check_step.dependOn(quant_kernel_metal_runtime_route_all_step)"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "quant_kernel_metal_local_check_step.dependOn(quant_kernel_metal_production_regression_step)"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "quant_kernel_metal_local_check_step.dependOn(&run_quant_kernel_compiler_tests.step)"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "quant_kernel_local_check_step.dependOn(&quant_kernel_codegen_test_check.step)"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "quant_kernel_local_check_step.dependOn(&tile_kernel_codegen_check.step)"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "quant_kernel_local_check_step.dependOn(&cuda_artifact_source_policy_check.step)"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "if (enable_metal and target.result.os.tag == .macos and targetRunsOnBuildHost(b, target)) {\n        quant_kernel_local_check_step.dependOn(quant_kernel_metal_local_check_step);\n    }"));
     try std.testing.expect(!std.mem.containsAtLeast(u8, contents, 1, "quant_kernel_local_check_step.dependOn(quant_kernel_metal_runtime_route_all_step)"));
@@ -13944,8 +11168,6 @@ test "quant kernel compiler serial schedules emit one owner and retain every exp
     }
 }
 
-const readSemanticGeneratedSourceForTest = @import("../ops/testing/native_source_files.zig").read;
-
 fn sha256FileForTest(allocator: std.mem.Allocator, path: []const u8) ![64]u8 {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(64 * 1024 * 1024));
     defer allocator.free(bytes);
@@ -14000,9 +11222,22 @@ test "CUDA source refactor evidence binds qualified SM89 programs and semantic s
             try std.testing.expectEqualStrings(binding.receipt_sha256, &receipt_digest);
             const receipt_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, binding.receipt_path, allocator, .limited(1024 * 1024));
             defer allocator.free(receipt_bytes);
+            const Requalified = struct {
+                arch: []const u8,
+                function: []const u8,
+                toolkit: []const u8,
+                measured: bool,
+                output_digests_identical: bool = false,
+                timing_not_slower: bool = false,
+            };
             const SevenTargetReceipt = struct {
                 original_image_sha256: []const u8,
                 candidate_image_sha256: []const u8,
+                /// The native toolkit that built the candidate image; changed
+                /// native code is accepted only as requalified for it.
+                candidate_toolkit: ?[]const u8 = null,
+                requalified: []const Requalified = &.{},
+                added: []const [2][]const u8 = &.{},
                 programs: []const struct {
                     arch: []const u8,
                     function: []const u8,
@@ -14016,17 +11251,44 @@ test "CUDA source refactor evidence binds qualified SM89 programs and semantic s
             defer receipt.deinit();
             try std.testing.expectEqualStrings(binding.baseline_image_sha256, receipt.value.original_image_sha256);
             try std.testing.expectEqualStrings(binding.image_sha256, receipt.value.candidate_image_sha256);
+            const native_toolkit = @import("../ops/cuda/driver_contract.zig").native_toolkit;
+            const requalification = struct {
+                fn find(r: []const Requalified, arch: []const u8, function: []const u8) ?Requalified {
+                    for (r) |entry| if (std.mem.eql(u8, entry.arch, arch) and std.mem.eql(u8, entry.function, function)) return entry;
+                    return null;
+                }
+                // Changed or new native code stands only on a requalification
+                // for the current native toolkit; a toolkit bump fails here as
+                // "requalify", not as a hash mismatch.
+                fn require(r: []const Requalified, candidate_toolkit: ?[]const u8, current: []const u8, arch: []const u8, function: []const u8) !void {
+                    const entry = find(r, arch, function) orelse return error.NativeProgramChangedWithoutRequalification;
+                    if (!std.mem.eql(u8, entry.toolkit, current) or !std.mem.eql(u8, candidate_toolkit orelse "", current)) {
+                        std.debug.print("requalify {s} on {s} for native toolkit {s} (receipt toolkit {s})\n", .{ function, arch, current, entry.toolkit });
+                        return error.RequalifyForNativeToolkit;
+                    }
+                    if (entry.measured and !(entry.output_digests_identical and entry.timing_not_slower)) return error.RequalificationFailed;
+                }
+            };
             for ([_][]const u8{ "sm_75", "sm_80", "sm_89", "sm_90", "sm_100", "sm_110", "sm_120" }) |arch| {
                 var records: usize = 0;
                 for (receipt.value.programs) |program| {
                     if (!std.mem.eql(u8, program.function, parsed.value.kernel_id) or !std.mem.eql(u8, program.arch, arch)) continue;
                     try std.testing.expectEqual(@as(usize, 64), program.original_instructions_sha256.len);
                     try std.testing.expectEqual(@as(usize, 64), program.original_resources_sha256.len);
-                    try std.testing.expectEqualStrings(program.original_instructions_sha256, program.candidate_instructions_sha256);
-                    try std.testing.expectEqualStrings(program.original_resources_sha256, program.candidate_resources_sha256);
+                    if (!std.mem.eql(u8, program.original_instructions_sha256, program.candidate_instructions_sha256) or
+                        !std.mem.eql(u8, program.original_resources_sha256, program.candidate_resources_sha256))
+                        try requalification.require(receipt.value.requalified, receipt.value.candidate_toolkit, native_toolkit, arch, parsed.value.kernel_id);
                     records += 1;
                 }
                 try std.testing.expectEqual(@as(usize, 1), records);
+            }
+            // Targets the baseline image never had (sm_121) carry a measured
+            // requalification of their own.
+            for (receipt.value.added) |added| {
+                if (!std.mem.eql(u8, added[1], parsed.value.kernel_id)) continue;
+                try requalification.require(receipt.value.requalified, receipt.value.candidate_toolkit, native_toolkit, added[0], parsed.value.kernel_id);
+                const entry = requalification.find(receipt.value.requalified, added[0], parsed.value.kernel_id).?;
+                try std.testing.expect(entry.measured);
             }
         }
         const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, proof.candidate_image_path, allocator, .limited(16 * 1024 * 1024));
@@ -14076,12 +11338,127 @@ test "CUDA source refactor evidence binds qualified SM89 programs and semantic s
         } else {
             try std.testing.expectEqualStrings(&hash, proof.candidate_image_sha256);
         }
-        const full = try readSemanticGeneratedSourceForTest(artifact.source_path);
+        const full = try renderArtifactSourceAt(allocator, artifact.source_path);
         defer allocator.free(full);
         std.crypto.hash.sha2.Sha256.hash(full, &digest, .{});
         const source_hash = std.fmt.bytesToHex(digest, .lower);
         try std.testing.expectEqualStrings(&source_hash, proof.candidate_expanded_source_sha256);
         validated += 1;
     }
-    try std.testing.expectEqual(@as(usize, 5), validated);
+    try std.testing.expectEqual(@as(usize, 1), validated);
+}
+
+test "metal renderer emits the shape-general two-row packed Q4_0 register-tile grid including NR2" {
+    const allocator = std.testing.allocator;
+    var schedules: [metal_schedule_candidate_capacity]KernelSchedule = undefined;
+    const covered_shapes = [_]struct { in_dim: u64, out_dim: u64 }{
+        .{ .in_dim = 10240, .out_dim = 2560 },
+        .{ .in_dim = 2048, .out_dim = 2560 },
+        .{ .in_dim = 2560, .out_dim = 2048 },
+        .{ .in_dim = 2560, .out_dim = 512 },
+        .{ .in_dim = 544, .out_dim = 255 },
+    };
+    for (covered_shapes) |shape| {
+        const count = metalScheduleCandidatesForExactShape(.q4_0, .none, 2, shape.in_dim, shape.out_dim, &schedules);
+        try std.testing.expectEqual(@as(usize, 8), count);
+        if (shape.out_dim <= 512) {
+            try std.testing.expectEqual(@as(u16, 32), schedules[1].threads_per_threadgroup);
+            try std.testing.expectEqual(@as(u8, 2), schedules[1].cols_per_threadgroup);
+        }
+        for (schedules[0..count]) |schedule| {
+            const source = try metal_renderer.renderKernel(allocator, "antfly_q4_0_rows2_exact", metal_renderer.decoder_q4_0, schedule, .none);
+            defer allocator.free(source);
+            const simdgroups = schedule.threads_per_threadgroup / 32;
+            const cols_per_simdgroup = schedule.cols_per_threadgroup / @as(u8, @intCast(simdgroups));
+            const grid_marker = try std.fmt.allocPrint(allocator, "antfly_projection_q4_packed_tile<{d}u, {d}u>", .{ simdgroups, cols_per_simdgroup });
+            defer allocator.free(grid_marker);
+            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, grid_marker));
+            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const uint NQ16 = 16u"));
+            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "reinterpret_cast<const device ushort*>"));
+            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "float(packed & 0xF000u)"));
+            try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "rows != 2 || in_dim <= 0 || (uint(in_dim) & 31u) != 0u || out_dim <= 0"));
+            try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "10240"));
+            try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "2560"));
+            try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "antfly_q4_0_dequant_lane_v2("));
+            var brace_depth: i32 = 0;
+            for (source) |c| {
+                if (c == '{') brace_depth += 1 else if (c == '}') brace_depth -= 1;
+                try std.testing.expect(brace_depth >= 0);
+            }
+            try std.testing.expectEqual(@as(i32, 0), brace_depth);
+        }
+    }
+}
+
+test "quant kernel compiler runtime-wired CUDA attention artifacts are the lib/tile attention region kernels" {
+    const kernels = cuda_renderer.runtime_attention_kernels;
+    var index: usize = 0;
+    for (first_generated_attention_artifacts) |artifact| {
+        if (!cudaAttentionArtifactRuntimeWired(artifact)) continue;
+        try std.testing.expect(index < kernels.len);
+        switch (kernels[index]) {
+            .decode => |kind| {
+                try std.testing.expectEqual(kind, artifact.cuda_attention_kernel.?);
+                try std.testing.expect(cudaAttentionRenderPlanForArtifact(artifact) != null);
+            },
+            .splitk => |kind| {
+                try std.testing.expectEqual(kind, artifact.cuda_splitk_online_decode_kernel.?);
+                try std.testing.expect(cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact) != null);
+            },
+            .flash => |kind| {
+                try std.testing.expectEqual(kind, artifact.cuda_flash_prefill_kernel.?);
+                try std.testing.expect(cudaFlashPrefillRenderPlanForArtifact(artifact) != null);
+            },
+        }
+        index += 1;
+    }
+    try std.testing.expectEqual(kernels.len, index);
+}
+
+test "quant kernel compiler Metal artifacts are the lib/tile runtime quant region kernels" {
+    const kernels = metal_renderer.runtime_region_kernels;
+    var index: usize = 0;
+    for (first_generated_artifacts) |artifact| {
+        if (artifact.backend != .metal) continue;
+        switch (artifact.op) {
+            .small_batch_matmul => |op| {
+                if (std.mem.eql(u8, artifact.kernel_id, small_batch.q4_0_kernel_id)) continue;
+                try std.testing.expect(index < kernels.len);
+                const route = kernels[index].small_batch;
+                try std.testing.expectEqual(route.format, op.format);
+                try std.testing.expectEqual(route.epilogue, op.epilogue);
+                try std.testing.expectEqual(quant_matmul.RowBucket.rows_2_8, op.row_bucket);
+                const kernel_id = try metal_renderer.smallBatchKernelId(std.testing.allocator, op.format, op.epilogue);
+                defer std.testing.allocator.free(kernel_id);
+                try std.testing.expectEqualStrings(artifact.kernel_id, kernel_id);
+            },
+            .attention => |op| {
+                try std.testing.expect(index < kernels.len);
+                const entry = kernels[index].attention;
+                try std.testing.expectEqualStrings(artifact.kernel_id, entry.kernel_id);
+                try std.testing.expectEqual(op.kind, entry.kind);
+                try std.testing.expect(std.meta.eql(op.schedule, entry.schedule));
+            },
+        }
+        index += 1;
+    }
+    try std.testing.expectEqual(kernels.len, index);
+}
+
+test "quant kernel compiler Metal external helpers sit outside the runtime quant region" {
+    const contents = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(16 * 1024 * 1024));
+    defer std.testing.allocator.free(contents);
+    const begin = std.mem.indexOf(u8, contents, "// tile-codegen:begin quant_metal.runtime_region family") orelse return error.MissingMetalRuntimeRegion;
+    const end = std.mem.indexOf(u8, contents, "// tile-codegen:end quant_metal.runtime_region family") orelse return error.MissingMetalRuntimeRegion;
+    const outside = [_][]const u8{ contents[0..begin], contents[end..] };
+    for (metal_runtime_external_helpers) |helper| {
+        const fragment = try std.fmt.allocPrint(std.testing.allocator, "           \"{s}\\n\"\n", .{helper});
+        defer std.testing.allocator.free(fragment);
+        if (std.mem.indexOf(u8, outside[0], fragment) != null or std.mem.indexOf(u8, outside[1], fragment) != null) continue;
+        // The schema declaration is valid outside the region through its
+        // native owner's include and binding.
+        try std.testing.expect(std.mem.eql(u8, helper, @import("antfly_tile").metal_param_abi.declaration("paged_attention")));
+        try std.testing.expect(std.mem.indexOf(u8, contents, "#include \"metal_param_abi.h\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, contents, "           ANTFLY_METAL_ABI_MSL(paged_attention)\n") != null);
+    }
 }

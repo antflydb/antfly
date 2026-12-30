@@ -131,12 +131,14 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, artifact.name, "antfly-inference-audio-bench") and
             artifact.root_module.import_table.contains("build_options"))
             @panic("audio benchmark depends on inference build options");
-        for ([_][]const u8{ "openapi-zig", "antfly-quant-kernel-codegen", "protoc-zig", "yacc-zig" }) |name| {
+        for ([_][]const u8{ "openapi-zig", "antfly-tile-kernel-codegen", "protoc-zig", "yacc-zig" }) |name| {
             if (!std.mem.eql(u8, artifact.name, name)) continue;
             // yacc-zig also has an installed, product-configured executable.
             // Select the instance actually used for SQL generation.
             if (std.mem.eql(u8, name, "yacc-zig") and !isSqlGenerator(b, artifact)) continue;
-            if (artifact.root_module.optimize != .safe or
+            // The kernel generator is a Debug host tool; the others are ReleaseSafe.
+            const debug_tool = std.mem.eql(u8, name, "antfly-tile-kernel-codegen");
+            if ((if (debug_tool) artifact.root_module.optimize != .debug else artifact.root_module.optimize != .safe) or
                 !artifact.root_module.resolved_target.?.query.eql(b.graph.host.query))
                 std.debug.panic("{s} inherits product configuration", .{name});
             if (artifact.root_module.import_table.contains("build_options"))

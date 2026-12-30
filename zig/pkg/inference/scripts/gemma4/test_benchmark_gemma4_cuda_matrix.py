@@ -43,7 +43,6 @@ class MatrixGateTest(unittest.TestCase):
             "max_cv": 0.02,
             "require_graph_replay": True,
             "require_generated_attention": True,
-            "require_generated_q6_lm_head_argmax": True,
             "warmups": 2,
             "repeats": 5,
             "prompt": "Write one sentence about ants.",
@@ -65,7 +64,6 @@ class MatrixGateTest(unittest.TestCase):
             "comparable_ratio": ratio,
             "graph_replay_ok": True,
             "generated_attention_ok": True,
-            "generated_q6_lm_head_argmax_ok": True,
         }
 
     def test_accepts_complete_promotion_evidence(self):
@@ -94,24 +92,6 @@ class MatrixGateTest(unittest.TestCase):
         ):
             self.assertTrue(parse_args().require_generated_attention)
 
-    def test_generated_q6_lm_head_is_an_explicit_candidate_gate(self):
-        with mock.patch.object(sys, "argv", ["benchmark_gemma4_cuda_matrix.py"]):
-            self.assertFalse(parse_args().require_generated_q6_lm_head_argmax)
-        with mock.patch.object(
-            sys,
-            "argv",
-            [
-                "benchmark_gemma4_cuda_matrix.py",
-                "--require-generated-q6-lm-head-argmax",
-            ],
-        ):
-            self.assertTrue(parse_args().require_generated_q6_lm_head_argmax)
-
-    def test_rejects_missing_generated_q6_lm_head_coverage(self):
-        entry = self.entry(256)
-        entry["generated_q6_lm_head_argmax_ok"] = False
-        self.assertFalse(evaluate([entry], self.args())["passed"])
-
     def test_collects_every_length_when_pair_writes_failed_summary(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             args = argparse.Namespace(
@@ -124,7 +104,6 @@ class MatrixGateTest(unittest.TestCase):
                 prompt="test",
                 require_graph_replay=True,
                 require_generated_attention=False,
-                require_generated_q6_lm_head_argmax=False,
                 min_antfly_tok_s=0.0,
                 min_comparable_ratio=0.0,
                 max_cv=1.0,
@@ -144,7 +123,6 @@ class MatrixGateTest(unittest.TestCase):
                     "antfly_tok_s_cv": 0.01,
                     "ok_graph_replay": False,
                     "ok_generated_attention": True,
-                    "ok_generated_q6_lm_head_argmax": False,
                 }
                 (run_dir / "paired_summary.json").write_text(json.dumps(summary))
                 return subprocess.CompletedProcess(command, 1)
@@ -173,7 +151,6 @@ class MatrixGateTest(unittest.TestCase):
                 prompt="test",
                 require_graph_replay=False,
                 require_generated_attention=True,
-                require_generated_q6_lm_head_argmax=False,
                 min_antfly_tok_s=0.0,
                 min_comparable_ratio=0.0,
                 max_cv=1.0,
@@ -193,7 +170,6 @@ class MatrixGateTest(unittest.TestCase):
                     "antfly_tok_s_cv": 0.01,
                     "ok_graph_replay": True,
                     "ok_generated_attention": True,
-                    "ok_generated_q6_lm_head_argmax": False,
                 }
                 (run_dir / "paired_summary.json").write_text(json.dumps(summary))
                 return subprocess.CompletedProcess(command, 0)

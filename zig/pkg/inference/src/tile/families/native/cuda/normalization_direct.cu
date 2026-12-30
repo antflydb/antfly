@@ -35,7 +35,8 @@ extern "C" __global__ void antfly_rms_norm_add_weighted_embedding_i32_q6_k_f32(A
         unsigned int idx = base + i;
         float token_value = antfly_q6k_value(bp, value_index);
         float normed_value = input[idx] * norm_scale * norm_weight[i];
-        dst[idx] = token_value * lhs_scale + normed_value * rhs_scale;
+        // The rounding of the gather then `antfly_add_weighted_scalars_f32`.
+        dst[idx] = fmaf(token_value, lhs_scale, normed_value * rhs_scale);
     }
 }
 // native-program:entry antfly_gliner_qkv_rope_f32

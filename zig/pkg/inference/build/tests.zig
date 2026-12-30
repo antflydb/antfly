@@ -345,7 +345,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     const selected_test_filters = suite.selected_test_filters;
     const run_tests = suite.run_tests;
     const run_cli_tests = suite.run_cli_tests;
-    const quant_kernel_codegen_test_check = checks.codegen;
+    const tile_kernel_codegen_check = checks.codegen;
     const cuda_artifact_source_policy_check = checks.cuda_source;
     const run_quant_kernel_metal_runtime_check_tests = checks.metal_runtime;
     const run_bge_m3_e2e_bench_tests = checks.bge_benchmark;
@@ -617,7 +617,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         cancellation_e2e_step.dependOn(integration);
         if (selected_test_filters.len == 0) test_step.dependOn(cancellation_e2e_step);
     }
-    test_step.dependOn(&quant_kernel_codegen_test_check.step);
+    test_step.dependOn(&tile_kernel_codegen_check.step);
     test_step.dependOn(&cuda_artifact_source_policy_check.step);
     test_step.dependOn(&run_quant_kernel_metal_runtime_check_tests.step);
     test_step.dependOn(&run_tests.step);
@@ -647,7 +647,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     run_gliner25_cuda_tests.setEnvironmentVariable("ANTFLY_REQUIRE_CUDA_TESTS", "1");
     const cuda_step = ctx.step("test-gliner25-cuda", "Run required-hardware GLiNER2.5 CUDA parity, optimizer and lifecycle tests");
     cuda_step.dependOn(&run_gliner25_cuda_tests.step);
-    cuda_step.dependOn(&quant_kernel_codegen_test_check.step);
+    cuda_step.dependOn(&tile_kernel_codegen_check.step);
     cuda_step.dependOn(&cuda_artifact_source_policy_check.step);
     // Serving qualification is separate from the optimizer/kernel gate above.
     // A passing run requires real pinned artifacts and the production policy;

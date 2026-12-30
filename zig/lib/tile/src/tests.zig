@@ -335,6 +335,11 @@ test {
     _ = @import("quant_dispatch.zig");
     _ = @import("quant_kernel_op.zig");
     _ = @import("quant_kernel_schedule.zig");
+    _ = @import("kernel_reduction.zig");
+    _ = @import("cuda_execution_contract.zig");
+    _ = @import("quant_cuda_renderer.zig");
+    _ = @import("quant_metal_renderer.zig");
+    _ = @import("cuda_kernel_fold.zig");
     _ = @import("training_attention_replay.zig");
     _ = @import("metal_attention_phases.zig");
     _ = @import("native_math.zig");
@@ -359,6 +364,7 @@ test {
     _ = @import("cross_entropy.zig");
     _ = @import("row_rms_bf16.zig");
     _ = @import("block_decoder_bf16.zig");
+    _ = @import("bf16_mirror_epilogues.zig");
     _ = @import("bf16_rows_projection.zig");
     _ = @import("q4_0_tiled_projection.zig");
     _ = @import("sdpa_f32_hd72.zig");
@@ -369,7 +375,6 @@ test {
     _ = @import("gated_delta_recurrence.zig");
     _ = @import("grouped_q4_0_projection.zig");
     _ = @import("q4_0_ordered_pair.zig");
-    _ = @import("q4_0_gated_pair_q8_1.zig");
     _ = @import("q4_0_q8_1_dot.zig");
     _ = @import("q4_0_projection_rows.zig");
     _ = @import("quant_format.zig");

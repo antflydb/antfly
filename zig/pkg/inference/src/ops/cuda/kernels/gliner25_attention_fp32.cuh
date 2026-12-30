@@ -4,13 +4,13 @@
 
 // tile-codegen:begin attention.disentangled_rows_f32.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // The three strict-FP32 batched GEMMs have layouts [head,query,key] and
-// [head,query,relative]. Each CTA owns one complete softmax row. Boundary
-// descriptors supply compact bucket IDs and i32 masks; legacy Decide supplies
-// expanded relative rows and i64 masks. No storage or arithmetic is reduced.
+// [head,query,relative]. Each CTA owns one complete softmax row. Callers
+// supply i64 key masks and either compact bucket IDs or expanded relative
+// rows (null buckets). No storage or arithmetic is reduced.
 extern "C" __global__ void antfly_gliner25_attention_softmax_f32_v2(
     float* scores, const float* c2p, const float* p2c,
-    const void* mask_data, const int* buckets, unsigned sequence,
-    unsigned relative, unsigned heads, unsigned first_head, unsigned boundary,
+    const long long* mask, const int* buckets, unsigned sequence,
+    unsigned relative, unsigned heads, unsigned first_head,
     unsigned model_heads) {
     const unsigned qi = blockIdx.x % sequence;
     const unsigned head = blockIdx.x / sequence;
@@ -20,15 +20,12 @@ extern "C" __global__ void antfly_gliner25_attention_softmax_f32_v2(
     const unsigned row = (head * sequence + qi) * sequence;
     __shared__ float reductions[8];
     float value[2] = {-INFINITY, -INFINITY};
-    const bool valid_query = !boundary || ((const int*)mask_data)[document * sequence + qi] != 0;
     float maximum = -INFINITY;
     #pragma unroll
     for (unsigned i = 0; i < 2; ++i) {
         const unsigned ki = threadIdx.x + i * 256u;
-        if (ki < sequence && valid_query) {
-            const bool valid_key = boundary ? ((const int*)mask_data)[document * sequence + ki] != 0
-                : ((const long long*)mask_data)[document * sequence + ki] != 0;
-            if (valid_key) {
+        if (ki < sequence) {
+            if (mask[document * sequence + ki] != 0) {
                 const unsigned offset = qi + sequence - 1u - ki;
                 const int bucket = buckets ? buckets[offset] : (int)offset;
                 if (bucket < 0 || (unsigned)bucket >= relative) value[i] = NAN;

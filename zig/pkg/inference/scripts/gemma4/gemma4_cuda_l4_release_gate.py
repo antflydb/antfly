@@ -69,18 +69,6 @@ REQUIRED_Q8_PREFILL_ROUTE_COUNTERS = (
     "antfly_q8_1_prefill_linear",
     "antfly_q8_1_prefill_pair",
 )
-FORBIDDEN_GENERATED_Q4_0_ROUTE_COUNTERS = (
-    "antfly_generated_q4_0_mmv",
-    "antfly_generated_q4_0_mmv_fallbacks",
-    "antfly_generated_q4_0_mm",
-    "antfly_generated_q4_0_mm_fallbacks",
-    "antfly_generated_q4_0_pair",
-    "antfly_generated_q4_0_pair_fallbacks",
-    "antfly_generated_q4_0_pair_q8",
-    "antfly_generated_q4_0_pair_q8_fallbacks",
-    "antfly_generated_q4_0_down_q8",
-    "antfly_generated_q4_0_down_q8_fallbacks",
-)
 TOKEN_IDS_RE = re.compile(r"^token_ids:(?P<ids>(?:\s+-?\d+)*)\s*$", re.MULTILINE)
 SOURCE_PATHS = (".github", "go", "py", "scripts", "specs", "ts", "zig")
 
@@ -118,22 +106,6 @@ FROZEN_PROFILE = {
     "ANTFLY_TURBOQUANT_SPLIT_ATTENTION": "0",
     "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "0",
     "antfly_turboquant_split_attention": "0",
-    "ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX": "0",
-    "antfly_generated_q6_k_q8_1_lm_head_argmax": "0",
-    "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN": "0",
-    "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_CATALOG_FFN_CANDIDATES": "0",
-    "antfly_generated_q4_0_e2b_ffn": "0",
-    "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT": "0",
-    "antfly_generated_q4_0_e2b_ffn_exact": "0",
-    "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY": "0",
-    "antfly_generated_q4_0_e2b_ffn_pair_only": "0",
-    # This gate certifies the default release path. Candidate lanes have
-    # separate exact-kernel gates that require positive generated-route hits.
-    "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MMV": "0",
-    "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_MM": "0",
-    "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR": "0",
-    "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR_Q8": "0",
-    "ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_DOWN_Q8": "0",
     "ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_DP4A": "1",
     "ANTFLY_INFERENCE_CUDA_Q4_0_PAIR_Q8_1_DP4A": "1",
     "ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX": "1",
@@ -141,10 +113,7 @@ FROZEN_PROFILE = {
     "REQUIRE_GRAPH_REPLAY": "1",
     "REQUIRE_GENERATED_ATTENTION": "0",
     "REQUIRE_LM_HEAD_ARGMAX": "1",
-    "REQUIRE_GENERATED_Q6_LM_HEAD_ARGMAX": "0",
-    "REQUIRE_GENERATED_E2B_FFN": "0",
     "ANTFLY_Q4_0_Q8_1_PREFILL_ROWS": "1",
-    "ANTFLY_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE": "0",
     # ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE is deliberately absent: the
     # promoted production default is the automatic flash-prefill selector,
     # expressed by leaving the variable unset. release_environment() scrubs
@@ -153,8 +122,6 @@ FROZEN_PROFILE = {
     "ANTFLY_GQA_PREFILL_USE_RUNTIME_DEFAULT": "1",
     "ANTFLY_Q4_0_LINEAR_Q8_1_TILE4_W8_MIN_IN_DIM": "2048",
     "ANTFLY_Q4_0_LINEAR_Q8_1_ROWS8_C4": "1",
-    "ANTFLY_Q4_0_PAIR_ACTIVATION_Q8_1_ROWS8_C2": "1",
-    "ANTFLY_Q4_0_PAIR_ACTIVATION_Q8_1_ROWS16_C1": "1",
     "ANTFLY_CUDA_GEMMA_PREFILL_PREWARM": "1",
     "ANTFLY_CUDA_PREFILL_FIRST_TOKEN": "1",
     "ANTFLY_CUDA_PREFILL_FIRST_TOKEN_COALESCE_TOKENS": "2048",
@@ -812,7 +779,6 @@ def diagnostic_mode_errors(require_l4: bool, skip_12b: bool) -> list[str]:
 def artifact_provenance(repo: pathlib.Path) -> dict[str, dict[str, Any]]:
     root = repo / "zig/pkg/inference/src/ops/cuda"
     paths = {
-        "generated_manifest": root / "generated/quant_kernel_artifacts.json",
         "runtime_bundle_source": root / "artifacts/inference_cuda_kernels.cu",
         "runtime_ptx": root / "artifacts/inference_cuda_kernels.ptx",
         "runtime_fatbin": root / "artifacts/inference_cuda_kernels.fatbin",
@@ -871,7 +837,6 @@ def benchmark_contract(args: argparse.Namespace) -> dict[str, Any]:
         "max_tok_s_cv": MAX_TOK_S_CV,
         "continuous_batching": "disabled",
         "required_positive_route_counters": list(REQUIRED_Q8_PREFILL_ROUTE_COUNTERS),
-        "required_zero_route_counters": list(FORBIDDEN_GENERATED_Q4_0_ROUTE_COUNTERS),
     }
 
 
@@ -900,7 +865,6 @@ def matrix_command(args: argparse.Namespace) -> list[str]:
         str(MAX_TOK_S_CV),
         "--require-graph-replay",
         "--no-require-generated-attention",
-        "--no-require-generated-q6-lm-head-argmax",
         "--collect-only",
     ]
 
@@ -1050,10 +1014,6 @@ def e2b_pair_contract_errors(pair: dict[str, Any]) -> list[str]:
         "llama_cache_type_k": "f32",
         "llama_cache_type_v": "f32",
         "antfly_generated_attention_decode": "0",
-        "antfly_generated_q6_k_q8_1_lm_head_argmax": "0",
-        "antfly_generated_q4_0_e2b_ffn": "0",
-        "antfly_generated_q4_0_e2b_ffn_exact": "0",
-        "antfly_generated_q4_0_e2b_ffn_pair_only": "0",
         "antfly_q4_0_q8_1_lm_head_argmax": "1",
     }
     for key, value in expected.items():
@@ -1083,29 +1043,7 @@ def e2b_pair_contract_errors(pair: dict[str, Any]) -> list[str]:
                 errors.append(
                     f"E2B sample {index} did not use required Q8_1 prefill route {key}"
                 )
-        for key in FORBIDDEN_GENERATED_Q4_0_ROUTE_COUNTERS:
-            value = route_counter_value(row, key, index, errors)
-            if value is not None and value != 0:
-                errors.append(
-                    f"E2B sample {index} unexpectedly used generated Q4_0 route counter {key}"
-                )
-        if int_value(row.get("antfly_generated_q6_lm_head_argmax")) != 0:
-            errors.append(f"E2B sample {index} unexpectedly used generated Q6 LM-head")
-        if int_value(row.get("antfly_generated_q6_lm_head_argmax_fallbacks")) != 0:
-            errors.append(f"E2B sample {index} reported generated Q6 LM-head fallbacks")
-        for key in (
-            "antfly_generated_e2b_pair",
-            "antfly_generated_e2b_down",
-            "antfly_generated_e2b_pair_fallbacks",
-            "antfly_generated_e2b_down_fallbacks",
-            "antfly_generated_e2b_pair_only",
-            "antfly_generated_e2b_pair_only_fallbacks",
-            "antfly_generated_e2b_exact_pair",
-            "antfly_generated_e2b_exact_down",
-            "antfly_generated_e2b_exact_pair_fallbacks",
-            "antfly_generated_e2b_exact_down_fallbacks",
-            "antfly_generated_attention",
-        ):
+        for key in ("antfly_generated_attention",):
             if int_value(row.get(key)) != 0:
                 errors.append(
                     f"E2B sample {index} unexpectedly used disabled candidate counter {key}"
@@ -1199,18 +1137,6 @@ def disabled_candidate_errors(timing: dict[str, Any], label: str) -> list[str]:
         # profile must never select it, so any launch here signals a selector
         # policy violation rather than an enabled candidate.
         "launch_attention_gqa_decode_score_prework",
-        "lm_head_argmax_generated_q6_k_q8_1_hits",
-        "lm_head_argmax_generated_q6_k_q8_1_fallbacks",
-        "q4_0_generated_e2b_pair_q8_hits",
-        "q4_0_generated_e2b_down_q8_hits",
-        "q4_0_generated_e2b_pair_q8_fallbacks",
-        "q4_0_generated_e2b_down_q8_fallbacks",
-        "q4_0_generated_e2b_pair_only_hits",
-        "q4_0_generated_e2b_pair_only_fallbacks",
-        "q4_0_generated_e2b_exact_pair_f32_hits",
-        "q4_0_generated_e2b_exact_down_f32_hits",
-        "q4_0_generated_e2b_exact_pair_f32_fallbacks",
-        "q4_0_generated_e2b_exact_down_f32_fallbacks",
     )
     return [
         f"{label} unexpectedly used disabled candidate counter {counter}"
