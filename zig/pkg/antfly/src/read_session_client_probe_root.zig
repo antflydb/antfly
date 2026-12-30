@@ -147,8 +147,10 @@ fn run(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !void {
     defer hydration.deinit();
     const a = hydration.allocator();
     const layout = try local.sql_catalog.Row.TypedLayout.init(a, &.{ "id", "label" });
-    const hydrated = try session.lookupSqlBatch(a, &.{ "missing", "a" }, layout, 256 * 1024);
-    if (hydrated.consumed != 2 or hydrated.rows.len != 2 or hydrated.rows[0] != null) return error.InvalidArgument;
+    const hydrated = try session.lookupSqlBatch(a, &.{ "missing", "a" }, layout, .{ .target_bytes = 256 * 1024 });
+    if (hydrated.consumed != 2 or hydrated.primary_lookups != 2 or hydrated.rows.len != 2 or hydrated.rows[0] != null) return error.InvalidArgument;
+    const limited = try session.lookupSqlBatch(a, &.{ "missing", "a" }, layout, .{ .target_bytes = 256 * 1024, .records = 1 });
+    if (limited.primary_lookups != 1 or limited.consumed != 1 or limited.rows.len != 1 or limited.rows[0] != null) return error.InvalidArgument;
     const original = hydrated.rows[1] orelse return error.InvalidArgument;
     if ((try original.typed_cells.?.at(0)).value.integer != 9007199254740993) return error.InvalidArgument;
     // Hydration neither advances the ordered iterator nor refreshes the cut.
@@ -173,7 +175,7 @@ fn run(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !void {
         out.canceled = 1;
     }
     mark(out, "cancel_session_lookup");
-    if (session.lookupSqlBatch(a, &.{"missing"}, layout, 256 * 1024)) |_| return error.InvalidArgument else |err| {
+    if (session.lookupSqlBatch(a, &.{"missing"}, layout, .{ .target_bytes = 256 * 1024 })) |_| return error.InvalidArgument else |err| {
         if (err != error.Canceled) return err;
     }
     mark(out, "close_session");
@@ -275,8 +277,8 @@ fn verifyReader(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !
     const a = arena.allocator();
     const layout = try local.sql_catalog.Row.TypedLayout.init(a, &.{ "id", "label" });
     mark(out, "reader_lookup_batch");
-    const batch = try reader.lookupSqlBatch(a, &.{ "a", "missing" }, layout, 256 * 1024);
-    if (batch.rows.len != 2 or batch.consumed != 2 or batch.rows[1] != null) return error.InvalidArgument;
+    const batch = try reader.lookupSqlBatch(a, &.{ "a", "missing" }, layout, .{ .target_bytes = 256 * 1024 });
+    if (batch.rows.len != 2 or batch.consumed != 2 or batch.primary_lookups != 2 or batch.rows[1] != null) return error.InvalidArgument;
     const row = batch.rows[0] orelse return error.InvalidArgument;
     if ((try row.typed_cells.?.at(0)).value.integer != 9007199254740993) return error.InvalidArgument;
     mark(out, "reader_lookup_json");
@@ -532,7 +534,7 @@ fn verifyNativeValues(db: *DB, alloc: std.mem.Allocator) !void {
     const a = arena.allocator();
     const point = (try reader.lookupSqlRow(a, "typed-values")) orelse return error.InvalidArgument;
     const layout = try local.sql_catalog.Row.TypedLayout.init(a, &.{ "amount", "numbers" });
-    const batch = try reader.lookupSqlBatch(a, &.{"typed-values"}, layout, 1024 * 1024);
+    const batch = try reader.lookupSqlBatch(a, &.{"typed-values"}, layout, .{ .target_bytes = 1024 * 1024 });
     if (batch.consumed != 1 or batch.rows.len != 1) return error.InvalidArgument;
     reader.deinit();
     open = false;

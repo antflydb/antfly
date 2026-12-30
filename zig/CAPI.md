@@ -722,6 +722,17 @@ secret, the historical file and field wrapping keys, and current principal
 and catalog revisions. A plaintext backup selecting a managed table fails.
 [Managed named-table backup and recovery](ENCRYPTION.md#named-managed-tables-in-an-embedded-directory)
 
+The authority can set `document_limits` for point reads on named managed
+documents. Both limits are local to the open handle and default to
+268,435,456 bytes, their maximum. `memory_bytes` must be positive. It covers
+the primary result, document parsing, projection, decryption and the
+returned JSON buffer. It excludes the host buffers, grant verification,
+the storage cache and the key provider. `decryption_bytes` covers the
+selected plaintext and the largest decoded envelope, including its salt
+and authentication tag. Set it to zero to permit only public output.
+An authorized read over either limit fails with
+`ProtectedReadLimitExceeded`. A denied grant still fails before data access.
+
 For a named relational table, `antfly_db_protected_select_json` reads
 only public columns. Use `antfly_db_protected_select_decrypted_json`
 to query private columns with a current signed read and decrypt proof.
@@ -733,6 +744,61 @@ PostgreSQL hex text. Treat the entire result as plaintext and release it
 with `antfly_buffer_free_zero`. On error the output buffer stays empty.
 Request a new proof after advancing the authorization revision or catalog
 epoch, including on the restored handle.
+
+Both entry points accept `EXPLAIN` and `EXPLAIN ANALYZE` for an
+eligible SELECT. Use `EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF)`
+to inspect the [physical work counters](ENCRYPTION.md#how-managed-queries-select-and-decrypt-values).
+The first cell of the response contains the JSON plan as text. Execution
+drains the SELECT under the same read, spill and memory limits. Only
+the single plan row counts toward the output limit. A read grant still
+cannot bind an ungranted protected column, even for a plan without
+`ANALYZE`. Locks, sequence operations and writes are unavailable.
+
+The trusted authority can supply an optional `sql_limits` object. The
+following example permits up to 1,024 output rows per embedded SELECT.
+The host creates the private scratch directory on an encrypted volume.
+
+```json
+{
+  "sql_limits": {
+    "memory_bytes": 33554432,
+    "result_rows": 1024,
+    "owner_pages": 4096,
+    "records": 1000000,
+    "encrypted_spill": {
+      "directory": "/srv/antfly/query-scratch",
+      "max_bytes": 134217728
+    }
+  }
+}
+```
+
+Omit `encrypted_spill` to keep execution in memory. If enabled, the
+directory must be absolute and already exist when spill starts. Each
+statement owns a private directory, authenticated scratch files and a
+byte quota. A missing directory or exhausted quota cannot select a
+plaintext fallback. The authority is process-local. Set these limits
+again when opening a restored copy.
+
+| Limit | Default | Maximum |
+| --- | ---: | ---: |
+| `memory_bytes` | 268,435,456 | 268,435,456 |
+| `result_rows` | 128 | 4,096 |
+| `owner_pages` | 65,536 | 65,536 |
+| `records` | 20,000,000 | 20,000,000 |
+| `encrypted_spill.max_bytes` | Required with directory | 2⁶³ − 1 |
+
+All counts must be positive. Physical page and record limits cover all
+aliases, including misses, public scoring and hydration. A sparse or
+ranked lookup charges every primary key dispatched to storage, including
+an undelivered suffix or a retried batch. Wide private values can therefore
+cost more than one probe per result. After a short page the reader reduces
+its next batch to limit repeated work. The C entry
+points charge parameter decoding, compilation, execution and result
+encoding to the same memory allowance. Keep space for the reply even
+when an intermediate join can spill. The budget excludes the caller's
+input buffers, the storage cache and memory owned by the host language.
+Grant changes can stop a query before or after serialization.
 
 To check which keys a recovered managed table still needs, call
 `antfly_db_protected_key_dependencies` or the Python method

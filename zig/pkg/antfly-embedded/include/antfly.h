@@ -725,7 +725,10 @@ antfly_error_code antfly_db_graph_write_status_json(antfly_db *db, antfly_slice 
  * Dropped table IDs are never reused. The root document table is "default". */
 /* Install trusted, process-local authority on a directory database. Options
  * carry database, issuer, file_keyring, optional field_keyring, auth_revision
- * and catalog_epoch. Keep the signer secret outside ordinary request data.
+ * and catalog_epoch. Optional document_limits sets memory_bytes and
+ * decryption_bytes for point reads. sql_limits bounds relational SELECTs.
+ * Disk spill requires sql_limits.encrypted_spill with directory and max_bytes.
+ * Keep the signer secret outside ordinary request data.
  * Publish credential revocations before admitting a new statement. */
 antfly_error_code antfly_db_set_protected_table_authority(antfly_db *db, antfly_slice options_json, antfly_slice signing_secret);
 antfly_error_code antfly_db_set_protected_table_revisions(antfly_db *db, uint64_t auth_revision, uint64_t catalog_epoch);

@@ -305,6 +305,21 @@ if err != nil { return err }
 defer clear(result)
 ```
 
+The trusted authority can set [`sql_limits`](../../../zig/CAPI.md#database-sql)
+for named relational queries. The default is 128 result rows with disk
+spill disabled. Only the host can supply an encrypted spill directory
+and byte quota. Scans in one query share their page and record limits.
+
+The first cell returned by `EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF)`
+contains a JSON plan. Compare `records_examined` with `decrypted_cells`
+under `managed_work` to check how much data a public filter skips.
+The statement runs with the caller's signed grant and the same limits.
+
+For [document point reads](../../../zig/CAPI.md#database-sql), set
+`document_limits.memory_bytes` to bound allocation and
+`document_limits.decryption_bytes` to bound the selected plaintext and the
+largest decoded envelope. A zero decryption budget permits public output.
+
 The trusted issuer uses the enrollment from `PolicyJSON` to bind a short-lived
 proof to a principal, table, roles, revision and optional projection. See the
 [issuer fixture](protected_document_cgo_test.go) and

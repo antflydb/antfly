@@ -9478,6 +9478,18 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def explain_public_build(identifier):
+            (raw,) = reads.execute(
+                "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) SELECT r.notes "
+                "FROM range_records r JOIN range_counts c ON r.visits = c.visits "
+                "WHERE c.id = %s",
+                (identifier,),
+                prepare=True,
+            ).fetchone()
+            runtime = json.loads(raw)["runtime"]
+            (scan,) = [node for node in runtime["nodes"] if node.get("managed_access")]
+            return runtime["result_rows"], scan["managed_work"]
+
         def check_bare_denied():
             # An empty filtered point must still check the decrypt grant.
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -9492,6 +9504,7 @@ def test_clustered_managed_relational_range_reads(
                 lambda: mixed_point(split_key, 6),
                 lambda: private_guarded_or("0-absent", "z-absent"),
                 bare_projection,
+                lambda: explain_public_build("absent"),
                 lambda: bare_residual(rows[0][2]),
                 bare_filter,
             ):
@@ -9560,6 +9573,18 @@ def test_clustered_managed_relational_range_reads(
             assert (work["projected_bytes"] > 0) == bool(hits)
 
         assert bare_projection() == [("three", rows[0][2])]
+        # This native filter is unrelated to the join key. An empty
+        # public build needs no remote data page after cut confirmation.
+        # Reusing the syntax with a real build must still open the probe.
+        for identifier in ("absent", "three", "absent"):
+            hits, work = explain_public_build(identifier)
+            if identifier == "absent":
+                assert hits == 0
+                assert work["owner_pages"] == work["records_examined"] == 0
+                assert work["decrypted_cells"] == 0
+            else:
+                assert hits == 1
+                assert work["owner_pages"] > 0 and work["decrypted_cells"] > 0
         # The explicit public operand is bound to the native input only.
         # Its equality class also limits the protected input before any
         # values are revealed. Reusing the plan must rebind this operand.

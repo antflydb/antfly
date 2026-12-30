@@ -1661,6 +1661,7 @@ fn Engine(comptime Context: type) type {
             probe_source_exhausted: bool = false,
             scan_filter: ?*@import("dynamic_filter.zig").Filter = null,
             scan_filter_cursor: ?usize = null,
+            managed_probe: ?catalog.ManagedProbe = null,
             left_values: ?[]const Datum = null,
             left_matched: bool = false,
             unmatched_index: usize = 0,
@@ -2150,7 +2151,10 @@ fn Engine(comptime Context: type) type {
                             if (self.pages > self.engine.context.limits.scan_pages) return error.SqlProgramLimitExceeded;
                             try self.engine.context.admitScanPage();
                             const wanted = @min(if (self.prefix_producer) std.math.maxInt(usize) else self.batch_demand orelse std.math.maxInt(usize), @min(self.engine.context.limits.page_rows, @max(@as(usize, 1), self.engine.context.limits.retained_bytes / (16 * 1024 + self.node.columns.len * @sizeOf(Datum) * 16))));
-                            self.page = try cursor.next(cursor.ptr, self.arena.allocator(), @intCast(wanted));
+                            self.page = if (self.managed_probe) |local_probe|
+                                try cursor.next_managed_probe.?(cursor.ptr, self.arena.allocator(), @intCast(wanted), local_probe)
+                            else
+                                try cursor.next(cursor.ptr, self.arena.allocator(), @intCast(wanted));
                             if (self.engine.context.limits.profile) |p| p.captureAccess(self.profile_id, cursor);
                             if (self.page.?.rows.len > wanted) return error.InvalidSqlBackendResponse;
                             self.page_index = 0;
@@ -3045,6 +3049,65 @@ fn Engine(comptime Context: type) type {
                 }
                 return distinct.count() * 4 <= batch.len() * 3;
             }
+            /// Only direct public keys from the captured scans can
+            /// eliminate rows before field decryption.
+            fn publicJoinColumn(self: *Iterator, source: *const binding.Node, program: scalar.Program) ?catalog.Column {
+                if (source.operation != .scan or program.instructions.len != 1 or program.root != 0) return null;
+                const ins = program.instructions[0];
+                if (ins.operation != .column) return null;
+                const origin = self.engine.publicLineage(source, ins.operation.column) orelse return null;
+                const relation = self.engine.context.binding.relation orelse return null;
+                const table = relation.scans[origin.scan_index].table;
+                const column = table.column(origin.name) catch return null;
+                if (table.isManagedPrivateColumn(column) or column.type != ins.type.kind or
+                    column.domain_view != null or column.enum_view != null or column.numeric_modifier != null or
+                    ins.type.domain_binding != null or ins.type.enum_view != null or ins.type.enum_reference != null) return null;
+                const canonical = @import("index_access.zig").canonicalElement;
+                const element = canonical(column.type, column.element_type);
+                if (element != canonical(column.type, ins.type.element_type)) return null;
+                switch (column.type) {
+                    .string => if (element != .text) return null,
+                    .integer, .boolean => {},
+                    else => return null,
+                }
+                return column;
+            }
+
+            fn prepareManagedProbe(self: *Iterator, join: JoinPlan) !void {
+                if (self.recursive_id != null or self.apply_mode or join.correlation or join.membership != null or
+                    self.scan_filter != null or self.partition_join != null or self.engine.allow_runtime_filters) return;
+                const probe_input = self.left.?;
+                if (probe_input.node.operation != .scan or probe_input.cached_reader != null or self.right.?.node.operation != .scan) return;
+                const cursor = self.engine.cursors[probe_input.node.operation.scan.index];
+                const access = cursor.managed_access orelse return;
+                if (access.private_cells_per_row == 0 or access.candidate_limit_per_shard != 0) return;
+                const probe_keys = if (self.flipped_join) join.right_keys else join.left_keys;
+                const build_keys = if (self.flipped_join) join.left_keys else join.right_keys;
+                if (probe_keys.len > catalog.ManagedProbe.max_keys or probe_keys.len != build_keys.len) return;
+                var fields: [catalog.ManagedProbe.max_keys][]const u8 = undefined;
+                for (probe_keys, build_keys, 0..) |lhs, rhs, i| {
+                    const l = self.publicJoinColumn(probe_input.node, lhs) orelse return;
+                    const r = self.publicJoinColumn(self.right.?.node, rhs) orelse return;
+                    const canonical = @import("index_access.zig").canonicalElement;
+                    if (l.type != r.type or canonical(l.type, l.element_type) != canonical(r.type, r.element_type)) return;
+                    fields[i] = if (std.mem.eql(u8, l.name, "_id")) "_id" else l.path;
+                }
+                const candidates = self.hash_join.?.candidateKeys(probe_keys.len) orelse return;
+                // The statement has already admitted, captured and confirmed
+                // both sides. An empty or all-NULL public build admits no
+                // match anywhere, even for a remote reader. Satisfy the
+                // probe locally and release its untouched snapshot normally.
+                if (candidates.empty()) {
+                    try self.engine.checkpoint();
+                    probe_input.eof = true;
+                    return;
+                }
+                if (cursor.next_managed_probe == null or cursor.next_columns != null) return;
+                probe_input.managed_probe = .{
+                    .columns = try self.engine.cache_arena.allocator().dupe([]const u8, fields[0..probe_keys.len]),
+                    .candidates = candidates,
+                };
+            }
             pub fn prepareScanFilter(self: *Iterator, programs: []const scalar.Program) !void {
                 const columns = try self.engine.context.alloc.alloc(@import("dynamic_filter.zig").Column, programs.len);
                 defer self.engine.context.alloc.free(columns);
@@ -3416,6 +3479,11 @@ fn Engine(comptime Context: type) type {
                         _ = scratch.reset(.free_all);
                         return;
                     }
+                    // Only the unpreserved probe may lose rows. A local
+                    // owner borrows the completed build for one page at a
+                    // time, before it opens private cells. No RPC sees it.
+                    if (paired and !shared and kind != .left and kind != .full)
+                        try self.prepareManagedProbe(join);
                     if (shared) {
                         try self.engine.static_hashes.put(self.engine.cache_arena.allocator(), self.node, self.hash_join.?);
                         self.borrowed_hash = true;
@@ -4884,6 +4952,25 @@ const MixedJoinFixture = struct {
         upper: ?u64 = null,
         estimate: ?u64 = 4,
         offset: usize = 0,
+        probe_enabled: bool = false,
+        tested: usize = 0,
+        retained: usize = 0,
+
+        fn nextProbe(raw: *anyopaque, a: Allocator, limit: u32, probe: catalog.ManagedProbe) !catalog.Page {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var page = try next(raw, a, limit);
+            const rows = try a.alloc(catalog.Row, page.rows.len);
+            var keep: usize = 0;
+            for (page.rows) |row| {
+                self.tested += 1;
+                if (!try probe.mayMatch(row)) continue;
+                rows[keep] = row;
+                keep += 1;
+            }
+            self.retained += keep;
+            page.rows = rows[0..keep];
+            return page;
+        }
 
         fn next(raw: *anyopaque, a: Allocator, limit: u32) !catalog.Page {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -4935,6 +5022,10 @@ const MixedJoinFixture = struct {
         for (cursors, self.inputs[0..scans.len]) |*cursor, *input| {
             input.offset = 0;
             cursor.* = .{ .ptr = input, .next = Input.next, .close = close, .estimated_rows = input.estimate, .row_upper_bound = input.upper, .wants_exact_filter = Input.wants, .set_dynamic_filter = Input.install };
+            if (input.probe_enabled) {
+                cursor.managed_access = .{ .path = .scan, .public_conditions = 0, .private_cells_per_row = 1 };
+                cursor.next_managed_probe = Input.nextProbe;
+            }
         }
         return .{ .ptr = self, .cursors = cursors, .close = close };
     }
@@ -4942,6 +5033,62 @@ const MixedJoinFixture = struct {
         return .{ .ptr = self, .vtable = &.{ .resolve = resolve, .scan = SetTestBackend.scan, .mutate = SetTestBackend.mutate, .checkpoint = check, .open_statement = capture } };
     }
 };
+
+test "SQL managed hash join skips decryption on public misses without exporting build keys" {
+    const a = std.testing.allocator;
+    const Case = struct {
+        sql: []const u8,
+        results: usize,
+        matched: ?usize = null,
+        build: usize = 1,
+    };
+    for ([_]Case{
+        .{ .sql = "SELECT x.k,y.v FROM reports x JOIN codes y ON x.v=y.v", .results = 1, .matched = 1 },
+        .{ .sql = "SELECT x.k,y.v FROM reports x JOIN codes y ON x.v=y.v AND x._id=y._id", .results = 1, .matched = 1 },
+        .{ .sql = "SELECT x.k,y.v FROM reports x RIGHT JOIN codes y ON x.v=y.v", .results = 1, .matched = 1 },
+        .{ .sql = "SELECT x.k,y.v FROM reports x JOIN codes y ON x.v=y.v", .results = 0, .matched = 0, .build = 0 },
+        .{ .sql = "SELECT x.k,y.v FROM reports x LEFT JOIN codes y ON x.v=y.v", .results = 4 },
+        .{ .sql = "SELECT x.k,y.v FROM reports x FULL JOIN codes y ON x.v=y.v", .results = 4 },
+        .{ .sql = "SELECT x.k,y.v FROM reports x JOIN reports y ON x.v=y.v AND x.k=y.k", .results = 1 },
+        .{ .sql = "SELECT x.k,y.v FROM reports x JOIN codes y ON x.v=y.v AND x.v+1=y.v+1", .results = 1 },
+    }) |case| {
+        errdefer std.debug.print("local public hash probe case {s}\n", .{case.sql});
+        var fixture: MixedJoinFixture = .{};
+        fixture.inputs[0] = .{ .probe_enabled = true };
+        fixture.inputs[1] = .{ .count = case.build, .upper = case.build, .estimate = case.build };
+        var query = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer query.deinit();
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const sa = arena.allocator();
+        const bound = try describe.bind(sa, fixture.backend(), &query, &.{});
+        const owner = try Source(@import("runtime.zig").Context).create(.{
+            .alloc = a,
+            .arena = sa,
+            .backend = fixture.backend(),
+            .binding = bound,
+            .parameters = &.{},
+            .limits = .{ .retained_bytes = 2 * 1024 * 1024, .page_rows = 1 },
+        });
+        defer owner.close();
+        try std.testing.expect(!owner.engine.allow_runtime_filters);
+        var actual: usize = 0;
+        while (true) {
+            const batch = try owner.iterator.?.nextBatch(sa, 2, null);
+            if (batch.len() == 0) break;
+            actual += batch.len();
+        }
+        try std.testing.expectEqual(case.results, actual);
+        const probe = fixture.inputs[0];
+        if (case.matched) |matches| {
+            if (case.build == 0) {
+                try std.testing.expectEqual(0, probe.offset);
+                try std.testing.expectEqual(0, probe.tested);
+            } else try std.testing.expectEqual(probe.count, probe.tested);
+            try std.testing.expectEqual(matches, probe.retained);
+        } else try std.testing.expectEqual(0, probe.tested);
+    }
+}
 
 test "SQL managed residual joins preserve same-key ties NULLs and empty sides under protected spill" {
     const a = std.testing.allocator;

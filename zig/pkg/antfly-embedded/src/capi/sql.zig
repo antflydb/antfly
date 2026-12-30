@@ -1578,7 +1578,7 @@ pub fn Adapter(comptime native: type) type {
                         const n = @min(count - produced, if (highlight_slot != null) @as(usize, 1) else 64);
                         var ids: [64][]const u8 = undefined;
                         for (self.result.hits[self.position + produced ..][0..n], 0..) |hit, i| ids[i] = hit.id;
-                        const batch = try reader.lookupSqlBatch(a, ids[0..n], layout, 256 * 1024 - bytes);
+                        const batch = try reader.lookupSqlBatch(a, ids[0..n], layout, .{ .target_bytes = 256 * 1024 - bytes });
                         for (batch.rows, self.result.hits[self.position + produced ..][0..batch.consumed], rows[produced..][0..batch.consumed]) |candidate, hit, *out| {
                             const row = candidate orelse return error.SqlStatementReadUnavailable;
                             const cells = row.typed_cells.?;

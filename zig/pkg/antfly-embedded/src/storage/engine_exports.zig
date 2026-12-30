@@ -2605,6 +2605,7 @@ const descriptor: engine.Descriptor = .{
     .read_reader_request_layout = engine.read_reader_request_layout,
     .read_reader_filter_layout = engine.read_reader_filter_layout,
     .read_reader_hydrated_layout = engine.read_reader_hydrated_layout,
+    .read_reader_lookup_budget_layout = engine.read_reader_lookup_budget_layout,
     .read_reader_typed_layout = engine.read_reader_typed_layout,
     .read_reader_ordinal_view_layout = engine.read_reader_ordinal_view_layout,
     .document_source_kind_layout = engine.document_source_kind_layout,

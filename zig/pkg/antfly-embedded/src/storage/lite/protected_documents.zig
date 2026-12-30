@@ -71,6 +71,33 @@ pub const column_values = @import("protected_column_values.zig");
 pub const definition = @import("protected_table_definition.zig");
 pub const document_filter = @import("protected_document_filter.zig");
 pub const Policy = definition.Policy;
+pub const SqlLimits = @import("protected_column_sql.zig").Limits;
+
+const QueryBudget = @import("../../sql/memory_budget.zig");
+
+/// Per point read, set by the trusted owner. The grant cannot raise it.
+pub const DocumentLimits = struct {
+    const maximum = @import("../../sql/resource_limits.zig").default_memory_bytes;
+    memory_bytes: usize = maximum,
+    /// All selected plaintext and one decoded envelope, including its
+    /// salt and tag. Zero allows public reads without opening any value.
+    decryption_bytes: usize = maximum,
+
+    pub fn validate(self: DocumentLimits) !void {
+        if (self.memory_bytes == 0 or self.memory_bytes > maximum or self.decryption_bytes > maximum)
+            return error.InvalidArgument;
+    }
+};
+
+/// Only the local caller receives these counters. No paths, values or
+/// sizes of unselected fields appear in the report.
+pub const DocumentWork = struct {
+    primary_lookups: usize = 0,
+    matched: bool = false,
+    decryption_bytes: usize = 0,
+    decrypted_cells: usize = 0,
+    result_bytes: usize = 0,
+};
 
 const key_policy = @import("../../common/primary_key_policy.zig");
 pub const Replica = key_policy.ManagedTableReplica;
@@ -165,6 +192,10 @@ pub const Config = struct {
     /// Live SQL ACL/membership epoch of the authenticated catalog. Required by
     /// relational handles. The immutable enrollment epoch is its lower bound.
     sql_catalog_epoch: ?*const std.atomic.Value(u64) = null,
+    /// Local query admission only. Never included in a policy commitment,
+    /// backup, replication request, or signed read grant.
+    sql_limits: SqlLimits = .{},
+    document_limits: DocumentLimits = .{},
     file_keys: record.KeyProvider,
     field_keys: ?record.KeyProvider,
     replica: ?Replica = null,
@@ -412,6 +443,8 @@ const State = struct {
     schema_bytes: ?[]const u8 = null,
 
     fn allocate(a: A, io: std.Io, cfg: Config, schema: ?[]const u8) !*State {
+        try cfg.sql_limits.validate();
+        try cfg.document_limits.validate();
         if (cfg.signing_secret.len < 32 or cfg.auth_revision.load(.acquire) == 0) return error.InvalidProtectedFieldPolicy;
         if (cfg.grant_secret) |grant_key| {
             if (grant_key.len < 32 or grant_key.len > 4096 or std.mem.eql(u8, grant_key, cfg.signing_secret))
@@ -422,6 +455,7 @@ const State = struct {
         state.* = .{ .alloc = a, .io = io, .arena = .init(a), .config = cfg, .file_keys = .{ .provider = cfg.file_keys, .io = io, .binding = undefined, .relational = schema != null, .enrolled_file_id = cfg.enrolled_file_id } };
         errdefer state.arena.deinit();
         const scratch = state.arena.allocator();
+        if (state.config.sql_limits.encrypted_spill) |*spill| spill.directory = try scratch.dupe(u8, spill.directory);
         if (cfg.file_wrapping_key_id) |id| {
             state.config.file_wrapping_key_id = try scratch.dupe(u8, id);
             state.file_keys.rotation_key_id = state.config.file_wrapping_key_id;
@@ -502,7 +536,7 @@ const State = struct {
     pub const Grant = struct {
         access: roles.Access,
         decrypted_fields: FieldMask = .empty,
-        readable_indexes: std.StaticBitSet(ColumnSchema.max_indexes) = .empty,
+        readable_indexes: ColumnSchema.IndexMask = .empty,
         revision: u64,
         epoch: u64,
         expires: i64,
@@ -577,7 +611,7 @@ const State = struct {
                 }
             }
         }
-        var readable_indexes: std.StaticBitSet(ColumnSchema.max_indexes) = .empty;
+        var readable_indexes: ColumnSchema.IndexMask = .empty;
         if (access == .read) if (self.column_schema) |schema| {
             for (schema.indexes, 0..) |index, i| {
                 if (index.read_role == null or hasRole(grants, index.read_role.?)) readable_indexes.set(i);
@@ -854,16 +888,6 @@ fn locateField(root: *std.json.Value, path: []const u8) ?LocatedField {
         current = next;
     }
     return null;
-}
-
-const DocumentPath = enum { public, private, overlaps_private };
-
-fn documentPath(policy: *const Policy, path: []const u8) DocumentPath {
-    for (policy.paths()) |field| {
-        if (std.mem.eql(u8, path, field)) return .private;
-        if (definition.ancestorPath(path, field) or definition.ancestorPath(field, path)) return .overlaps_private;
-    }
-    return .public;
 }
 
 const PrivateDocumentInputs = struct {
@@ -2626,7 +2650,7 @@ pub const Table = opaque {
             if (op != .string or path != .string) return error.InvalidArgument;
             const field = if (std.mem.startsWith(u8, path.string, "$.")) path.string[2..] else path.string;
             if (!validPath(field, s.config.policy.nested())) return error.UnsupportedProtectedDocument;
-            const target = documentPath(&s.config.policy, field);
+            const target = definition.classifyPath(s.config.policy.paths(), field);
             if (target == .overlaps_private) return error.UnsupportedProtectedDocument;
             const verb = for ([_]mutation.TransformOpType{ .set, .unset, .inc, .min, .max }) |v| {
                 if (std.mem.eql(u8, op.string, mutation.transformOpText(v))) break v;
@@ -2662,7 +2686,7 @@ pub const Table = opaque {
             if (!encoded) {
                 for (ops, parsed.array.items) |*operation, item| {
                     const value = item.object.get("value") orelse continue;
-                    operation.value_json = if (documentPath(&s.config.policy, operation.path) == .private)
+                    operation.value_json = if (definition.classifyPath(s.config.policy.paths(), operation.path) == .private)
                         try std.json.Stringify.valueAlloc(a, try s.seal(a, row, s.fieldContext(operation.path), value.string), .{})
                     else
                         try std.json.Stringify.valueAlloc(a, value, .{});
@@ -2699,16 +2723,11 @@ pub const Table = opaque {
     }
 
     pub fn getControlled(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool, context: *const RequestContext) !?record.SecretBytes {
-        const s = self.state();
-        try context.ensureActive();
-        const grant = try s.admit(token, .read, decrypt);
-        return readDocument(s, a, grant, row, null, &.{}, null, context);
+        return self.readPoint(a, token, row, .{ .decrypt = decrypt, .context = context });
     }
 
     pub fn getVersioned(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool, version: *u64) !?record.SecretBytes {
-        const s = self.state();
-        const grant = try s.admit(token, .read, decrypt);
-        return readDocument(s, a, grant, row, version, &.{}, null, &.{});
+        return self.readPoint(a, token, row, .{ .decrypt = decrypt, .reply = .{ .embedded = version } });
     }
 
     /// Managed HTTP reads project public siblings at the file owner. Embedded
@@ -2718,77 +2737,155 @@ pub const Table = opaque {
     }
 
     pub fn getProjectedVersionedControlled(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool, version: *u64, context: *const RequestContext) !?record.SecretBytes {
+        return self.readPoint(a, token, row, .{ .decrypt = decrypt, .reply = .{ .projected = version }, .context = context });
+    }
+
+    pub const PointOptions = struct {
+        decrypt: bool = false,
+        reply: union(enum) { embedded: ?*u64, projected: *u64 } = .{ .embedded = null },
+        context: *const RequestContext = &.{},
+        work: ?*DocumentWork = null,
+    };
+
+    // A point plan borrows only this call's verified proof. Rebinding on
+    // every request keeps projection, policy and revocation on one lifetime.
+    const DocumentPlan = struct {
+        grant: State.Grant,
+        fields: []const []const u8 = &.{},
+        filter: ?document_filter.Plan = null,
+        version: ?*u64 = null,
+        context: *const RequestContext = &.{},
+        work: *DocumentWork,
+    };
+
+    pub fn readPoint(self: *Table, a: A, token: []const u8, row: []const u8, options: PointOptions) !?record.SecretBytes {
+        var local: DocumentWork = .{};
+        const work = options.work orelse &local;
+        work.* = .{};
         const s = self.state();
-        try context.ensureActive();
-        var verified = try s.admitVerified(token, .read, decrypt, true);
+        try options.context.ensureActive();
+        const projected = options.reply == .projected;
+        var verified = try s.admitVerified(token, .read, options.decrypt, projected);
         defer verified.proof.deinit();
+        var memory: QueryBudget = .{ .backing = a, .limit = s.config.document_limits.memory_bytes, .erase_on_free = true };
         const filter = if (verified.proof.value.document_filter_json) |json|
-            document_filter.Plan.bind(a, json, s.config.policy) catch |err| switch (err) {
-                error.OutOfMemory => return err,
+            document_filter.Plan.bind(memory.allocator(), json, s.config.policy) catch |err| switch (err) {
+                error.OutOfMemory => return if (memory.isExhausted()) error.ProtectedReadLimitExceeded else err,
                 else => return error.Forbidden,
             }
         else
             null;
-        return readDocument(s, a, verified.grant, row, version, verified.proof.value.document_projection, filter, context);
+        const plan: DocumentPlan = .{
+            .grant = verified.grant,
+            .fields = if (projected) verified.proof.value.document_projection else &.{},
+            .filter = filter,
+            .version = switch (options.reply) {
+                .embedded => |version| version,
+                .projected => |version| version,
+            },
+            .context = options.context,
+            .work = work,
+        };
+        return readDocument(s, &memory, plan, row) catch |err| {
+            if (err == error.OutOfMemory and memory.isExhausted()) return error.ProtectedReadLimitExceeded;
+            return err;
+        };
     }
 
-    fn readDocument(s: *State, a: A, grant: State.Grant, row: []const u8, version: ?*u64, fields: []const []const u8, filter: ?document_filter.Plan, context: *const RequestContext) !?record.SecretBytes {
+    fn readDocument(s: *State, memory: *QueryBudget, plan: DocumentPlan, row: []const u8) !?record.SecretBytes {
         try checkRow(row);
-        if (filter != null and version == null) return error.Forbidden;
+        if (plan.filter != null and plan.version == null) return error.Forbidden;
+        const a = memory.allocator();
         // The primary lookup evaluates the bound public operands before it
         // copies a matching row from the snapshot that supplies its version.
         var projection: document_filter.SourceProjection = .{};
-        const source = projection.bind(fields, s.config.policy.paths());
-        var saved = (try s.lookupGranted(a, grant, row, .{
+        const source = projection.bind(plan.fields, s.config.policy.paths());
+        try plan.grant.check(s);
+        plan.work.primary_lookups = 1;
+        var saved = (try s.lookupGranted(a, plan.grant, row, .{
             .fields = source,
             .include_all_fields = source.len == 0,
             .preserve_json_numbers = source.len != 0,
-            .include_primary_version = version != null,
-            .credential_filter_json = if (filter) |plan| plan.json else "",
-        }, context)) orelse return null;
+            .include_primary_version = plan.version != null,
+            .credential_filter_json = if (plan.filter) |predicate| predicate.json else "",
+        }, plan.context)) orelse return null;
         defer saved.deinit(a);
-        if (version != null and saved.version == null) return error.CorruptInput;
-        const output = try revealDocument(s, a, grant, row, saved.json, fields, context);
-        if (version) |out| out.* = saved.version.?;
+        if (plan.version != null and saved.version == null) return error.CorruptInput;
+        plan.work.matched = true;
+        const output = try revealDocument(s, memory, plan, row, saved.json);
+        if (plan.version) |out| out.* = saved.version.?;
         return output;
     }
 
-    fn revealDocument(s: *State, a: A, grant: State.Grant, row: []const u8, stored: []const u8, fields: []const []const u8, context: *const RequestContext) !record.SecretBytes {
+    fn admitEnvelopes(s: *State, memory: *QueryBudget, plan: DocumentPlan, root: *std.json.Value) !void {
+        // Check the framing of every enrolled path before asking for the
+        // field key. Only the selected cells need any plaintext workspace.
+        var retained: usize = 0;
+        var scratch: usize = 0;
+        for (s.config.policy.paths(), 0..) |path, i| {
+            try plan.context.ensureActive();
+            const located = locateField(root, path) orelse return error.CorruptInput;
+            if (located.value.* != .string) return error.CorruptInput;
+            const bytes = try s.plainSize(located.value.string);
+            if (plan.grant.decrypted_fields.isSet(i)) {
+                retained += bytes;
+                scratch = @max(scratch, bytes + field_overhead);
+            }
+        }
+        // At most 16 fields of 64 KiB each. Ciphertext decode is
+        // temporary, while plaintext survives until serialization.
+        const required = retained + scratch;
+        if (required > s.config.document_limits.decryption_bytes or required > memory.limit -| memory.live)
+            return error.ProtectedReadLimitExceeded;
+        plan.work.decryption_bytes = required;
+    }
+
+    fn revealDocument(s: *State, memory: *QueryBudget, plan: DocumentPlan, row: []const u8, stored: []const u8) !record.SecretBytes {
+        const a = memory.allocator();
+        const grant = plan.grant;
+        const context = plan.context;
         var parsed = try parseDocument(a, stored, 2 * max_document, s.config.policy.nested());
         defer parsed.deinit();
+        try admitEnvelopes(s, memory, plan, &parsed.value);
+        try grant.check(s);
         var revealed: [max_protected_fields]record.SecretBytes = undefined;
         var count: usize = 0;
         var key: ?*const record.DataKey = null;
         defer for (revealed[0..count]) |*secret| secret.deinit(a);
         for (s.config.policy.paths(), 0..) |path, i| {
             try context.ensureActive();
+            // orderedRemove can move siblings. Resolve each leaf afresh.
             const located = locateField(&parsed.value, path) orelse return error.CorruptInput;
             const value = located.value;
-            if (value.* != .string) return error.CorruptInput;
             if (grant.decrypted_fields.isSet(i)) {
                 if (key == null) {
                     key = try s.readKey(grant);
-                    // The provider can block after the last grant check.
                     try context.ensureActive();
                 }
                 revealed[count] = try s.unsealWithKey(a, row, s.fieldContext(path), value.string, &key);
                 value.* = .{ .string = revealed[count].bytes };
                 count += 1;
+                plan.work.decrypted_cells = count;
             } else {
-                _ = try s.plainSize(value.string);
                 _ = located.parent.orderedRemove(located.leaf);
             }
         }
         try context.ensureActive();
-        // Borrow selected scalars while the parsed document and individually
-        // wiped plaintext buffers are still live. Serialize only the result.
         const query = @import("../db/document_query.zig");
+        const fields = plan.fields;
         var view = if (fields.len == 0) parsed.value else try query.projectLookupView(a, parsed.value, .{ .fields = fields, .include_all_fields = false });
         defer if (fields.len != 0) query.deinitProjectionView(a, &view);
-        var output: record.SecretBytes = .{ .bytes = try std.json.Stringify.valueAlloc(a, view, .{}) };
-        errdefer output.deinit(a);
+        // The caller keeps the result after the request allocator expires.
+        // Charge it before allocation and never grow a plaintext buffer.
+        const size = std.fmt.count("{f}", .{std.json.fmt(view, .{})});
+        if (size > memory.limit -| memory.live) return error.ProtectedReadLimitExceeded;
+        var output: record.SecretBytes = .{ .bytes = try memory.backing.alloc(u8, size) };
+        errdefer output.deinit(memory.backing);
+        const written = try std.fmt.bufPrint(output.bytes, "{f}", .{std.json.fmt(view, .{})});
+        if (written.len != size) return error.CorruptInput;
         try grant.check(s);
         try context.ensureActive();
+        plan.work.result_bytes = size;
         return output;
     }
 
@@ -3720,6 +3817,10 @@ pub const ColumnTable = opaque {
     }
 
     /// Revalidate the same signed proof before releasing serialized results.
+    pub fn confirmPublicRead(self: *ColumnTable, token: []const u8) !void {
+        try self.table().state().authorized(token, .read, false);
+    }
+
     pub fn confirmProtectedRead(self: *ColumnTable, token: []const u8) !void {
         try self.table().state().authorized(token, .read, true);
     }
@@ -3823,31 +3924,17 @@ pub const ColumnTable = opaque {
         // Limit the physical planner before it checks readiness or samples
         // candidates. Exact postings can score on the same transaction as
         // winner hydration. Recheck all potential index grants on each page.
-        var indexes: std.StaticBitSet(ColumnSchema.max_indexes) = .empty;
-        var allowed: [ColumnSchema.max_indexes][]const u8 = undefined;
         const at_most_one = options.lower != null and options.upper != null and
             std.mem.order(u8, options.lower.?.key, options.upper.?.key) != .lt;
-        if (!at_most_one and options.public_primary_keys.len == 0 and options.conditions.len != 0) {
-            var granted = grant.readable_indexes.iterator(.{});
-            while (granted.next()) |ordinal| {
-                const index = schema.indexes[ordinal];
-                for (options.conditions) |condition| {
-                    if (condition.op != .eq or condition.value == .null or !std.mem.eql(u8, index.column, condition.column)) continue;
-                    allowed[indexes.count()] = index.name;
-                    indexes.set(ordinal);
-                    break;
-                }
-            }
-        }
+        const indexes = ColumnSchema.IndexAccess.select(schema, grant.readable_indexes, options.conditions, if (at_most_one or options.public_primary_keys.len != 0) .primary else .ordered_equality);
         var projected: [ColumnSchema.max_columns][]const u8 = undefined;
         const cursor = try s.alloc.create(RangeCursor.Cursor);
         errdefer s.alloc.destroy(cursor);
         var read = try s.connection.db.beginRelationalRows(s.alloc, .{
             .fields = projectedFields(s, projection, selected, &projected),
-            .allowed_indexes = allowed[0..indexes.count()],
-            .auto_index = indexes.count() != 0,
-            .primary_ordered_equality = indexes.count() != 0,
-            .resolve_primary_end = true,
+            .allowed_indexes = indexes.names(),
+            .auto_index = indexes.names().len != 0,
+            .primary_ordered_equality = indexes.names().len != 0,
             .typed_page_fields = if (candidates) |order| &.{order.column} else null,
             .primary_lower = options.lower,
             .primary_upper = options.upper,
@@ -3864,7 +3951,7 @@ pub const ColumnTable = opaque {
             .position = position,
             .reader = read,
             .public_projection = projection,
-            .read_indexes = indexes,
+            .read_indexes = indexes.ordinals,
             .selected = selected,
             .revision = grant.revision,
             .epoch = grant.epoch,
@@ -3883,7 +3970,7 @@ pub const ColumnTable = opaque {
             position: ?db_types.OrderedApplyReceipt,
             selected: State.FieldMask,
             public_projection: ?ColumnSchema.PublicMask,
-            read_indexes: std.StaticBitSet(ColumnSchema.max_indexes),
+            read_indexes: ColumnSchema.IndexMask,
             revision: u64,
             epoch: u64,
             keys: []const []const u8,
@@ -4015,8 +4102,10 @@ pub const ColumnTable = opaque {
             c.state.alloc.destroy(c);
         }
 
-        pub fn next(self: *RangeCursor, a: A, token: []const u8, budget: Budget) !Page {
+        pub fn next(self: *RangeCursor, a: A, token: []const u8, requested: Budget) !Page {
             const c = self.inner();
+            var budget = requested;
+            budget.resolve_primary_end = true;
             if (c.failed) return error.InvalidProtectedRangeCursor;
             try budget.validate();
             if (budget.native_cells) return error.InvalidArgument;
@@ -4670,8 +4759,29 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             try std.testing.expectError(error.Forbidden, reports.get(a, denied, "row", true));
             {
                 var owner_version: u64 = 0;
-                var nested = (try reports.getProjectedVersioned(a, selected, "row", true, &owner_version)).?;
+                var work: DocumentWork = .{};
+                const options: Table.PointOptions = .{ .decrypt = true, .reply = .{ .projected = &owner_version }, .work = &work };
+                const limits = &reports.state().config.document_limits;
+                const initial = limits.*;
+                defer limits.* = initial;
+                const one_cell = 2 * "secret-notes".len + field_overhead;
+                limits.decryption_bytes = one_cell - 1;
+                try std.testing.expectError(error.ProtectedReadLimitExceeded, reports.readPoint(a, selected, "row", options));
+                try std.testing.expectEqual(@as(usize, 0), work.decrypted_cells);
+                try std.testing.expectEqual(@as(u64, 0), owner_version);
+                limits.decryption_bytes = one_cell;
+                var nested = (try reports.readPoint(a, selected, "row", options)).?;
                 defer nested.deinit(a);
+                try std.testing.expectEqual(DocumentWork{
+                    .primary_lookups = 1,
+                    .matched = true,
+                    .decryption_bytes = one_cell,
+                    .decrypted_cells = 1,
+                    .result_bytes = nested.bytes.len,
+                }, work);
+                try std.testing.expectError(error.ProtectedReadLimitExceeded, reports.readPoint(a, doctor, "row", options));
+                try std.testing.expectEqual(@as(usize, 0), work.decrypted_cells);
+                limits.* = initial;
                 try std.testing.expectEqual(observed_version, owner_version);
                 try std.testing.expectEqualStrings(limited.bytes, nested.bytes);
                 try std.testing.expectError(error.Forbidden, reports.getProjectedVersioned(a, denied, "row", true, &owner_version));
@@ -4696,10 +4806,17 @@ test "protected Lite documents encrypt the actual document field and enforce sco
                 restricted = projected;
                 restricted.document_projection = &.{ "patient.visits", "patient.visits" };
                 const visits = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
-                var plain = (try reports.getProjectedVersioned(a, visits, "row", true, &owner_version)).?;
+                limits.decryption_bytes = 0;
+                var plain = (try reports.readPoint(a, visits, "row", options)).?;
+                try std.testing.expect(work.matched);
+                try std.testing.expectEqual(@as(usize, 0), work.decrypted_cells);
+                try std.testing.expectEqual(@as(usize, 0), work.decryption_bytes);
                 defer plain.deinit(a);
                 try std.testing.expectEqualStrings("{\"patient\":{\"visits\":2}}", plain.bytes);
+                try std.testing.expectError(error.ProtectedReadLimitExceeded, reports.readPoint(a, selected, "row", options));
+                limits.* = initial;
                 try std.testing.expectError(error.ProtectedFieldKeyRequired, reports.getProjectedVersioned(a, selected, "row", true, &owner_version));
+                limits.decryption_bytes = 0;
                 try std.testing.expectEqual(observed_version, owner_version);
 
                 // The filter uses a public sibling omitted from the projection.
@@ -4713,7 +4830,8 @@ test "protected Lite documents encrypt the actual document field and enforce sco
                     restricted.document_filter_json = nonmatch;
                     const filtered = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
                     owner_version = 0;
-                    try std.testing.expect((try reports.getProjectedVersioned(a, filtered, "row", true, &owner_version)) == null);
+                    try std.testing.expect((try reports.readPoint(a, filtered, "row", options)) == null);
+                    try std.testing.expectEqual(DocumentWork{ .primary_lookups = 1 }, work);
                     try std.testing.expectEqual(@as(u64, 0), owner_version);
                     // No non-projecting entry point may drop a signed filter.
                     try std.testing.expectError(error.Forbidden, reports.get(a, filtered, "row", true));
@@ -4721,6 +4839,8 @@ test "protected Lite documents encrypt the actual document field and enforce sco
                 }
                 restricted.document_filter_json = "{\"term\":{\"path\":\"patient.visits\",\"value\":2}}";
                 const match = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+                try std.testing.expectError(error.ProtectedReadLimitExceeded, reports.readPoint(a, match, "row", options));
+                limits.* = initial;
                 try std.testing.expectError(error.ProtectedFieldKeyRequired, reports.getProjectedVersioned(a, match, "row", true, &owner_version));
                 try std.testing.expectEqual(@as(u64, 0), owner_version);
             }
@@ -4749,7 +4869,15 @@ test "protected Lite documents encrypt the actual document field and enforce sco
                 const nonmatch = try document_filter.Plan.bind(a, "{\"term\":{\"patient.visits\":3}}", multi.policy);
                 revision.store(9, .release);
                 defer revision.store(8, .release);
-                try std.testing.expectError(error.Forbidden, Table.readDocument(state, a, grant, "row", &observed_version, &.{}, nonmatch, &.{}));
+                var memory: QueryBudget = .{ .backing = a, .limit = max_document };
+                var work: DocumentWork = .{};
+                try std.testing.expectError(error.Forbidden, Table.readDocument(state, &memory, .{
+                    .grant = grant,
+                    .version = &observed_version,
+                    .filter = nonmatch,
+                    .work = &work,
+                }, "row"));
+                try std.testing.expectEqual(DocumentWork{}, work);
                 try std.testing.expectError(error.Forbidden, reports.getProjectedVersioned(a, matching, "row", true, &observed_version));
             }
             restricted = projected;
@@ -4959,8 +5087,15 @@ test "protected Lite documents encrypt the actual document field and enforce sco
         var absent_version: u64 = 77;
         try std.testing.expect((try table.getVersioned(a, decrypt, "two", true, &absent_version)) == null);
         revision.store(9, .release);
-        try std.testing.expectError(error.Forbidden, Table.readDocument(table.state(), a, before_revoke, "two", null, &.{}, null, &.{}));
-        try std.testing.expectError(error.Forbidden, Table.readDocument(table.state(), a, before_revoke, "two", &absent_version, &.{"name"}, null, &.{}));
+        var memory: QueryBudget = .{ .backing = a, .limit = max_document };
+        var work: DocumentWork = .{};
+        try std.testing.expectError(error.Forbidden, Table.readDocument(table.state(), &memory, .{ .grant = before_revoke, .work = &work }, "two"));
+        try std.testing.expectError(error.Forbidden, Table.readDocument(table.state(), &memory, .{
+            .grant = before_revoke,
+            .version = &absent_version,
+            .fields = &.{"name"},
+            .work = &work,
+        }, "two"));
         try std.testing.expectEqual(@as(u64, 77), absent_version);
         try std.testing.expectError(error.Forbidden, table.get(a, decrypt, "one", true));
         revision.store(8, .release);
@@ -5005,7 +5140,20 @@ test "protected Lite documents encrypt the actual document field and enforce sco
         if (invalid_envelope) {
             const state = restored.state();
             const grant = try state.admit(token, .read, true);
-            try std.testing.expectError(error.Canceled, Table.revealDocument(state, a, grant, "one", "{\"notes\":\"invalid\"}", &.{}, &stop_on_key));
+            var work: DocumentWork = .{};
+            var memory: QueryBudget = .{ .backing = a, .limit = max_document, .erase_on_free = true };
+            const plan: Table.DocumentPlan = .{ .grant = grant, .work = &work, .context = &stop_on_key };
+            try std.testing.expectError(error.CorruptInput, Table.revealDocument(state, &memory, plan, "one", "{\"notes\":\"invalid\"}"));
+            try std.testing.expectEqual(@as(usize, 0), probe.calls);
+            // Admit a correctly framed record with an invalid tag. The
+            // cancellation after key resolution must still win over AEAD.
+            const invalid: [field_overhead + 1]u8 = @splat(0);
+            var encoded: [std.base64.standard.Encoder.calcSize(invalid.len)]u8 = undefined;
+            _ = std.base64.standard.Encoder.encode(&encoded, &invalid);
+            var malformed: [128]u8 = undefined;
+            const stored = try std.fmt.bufPrint(&malformed, "{{\"notes\":\"{s}{s}\"}}", .{ envelope_prefix, &encoded });
+            try std.testing.expectError(error.Canceled, Table.revealDocument(state, &memory, plan, "one", stored));
+            try std.testing.expectEqual(@as(usize, 0), work.decrypted_cells);
         } else {
             try std.testing.expectError(error.Canceled, restored.getProjectedVersionedControlled(a, token, "one", true, &version, &stop_on_key));
         }
@@ -5606,7 +5754,13 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
                     "SELECT v.notes FROM vitals AS v WHERE v.visits = -1",
                     "SELECT notes FROM vitals WHERE _id IN ('a', 'z')",
                     "SELECT v.notes FROM vitals AS v WHERE v._id IN ('a', 'z')",
+                    // Visits are 4 on the build and 32/33 on the probe.
+                    // These nonempty scans have no transferable WHERE
+                    // bound on visits. A public hash miss must skip unwrap.
+                    "SELECT v.notes FROM vitals v JOIN vitals b ON v.visits=b.visits WHERE b._id='first' AND v._id>'first'",
+                    "SELECT v.notes FROM vitals v JOIN vitals b ON v.visits=b.visits WHERE b._id='first' AND v._id IN ('second','inserted')",
                 }) |query| {
+                    errdefer std.debug.print("disjoint public query opened a protected field in {s}\n", .{query});
                     var skipped = try table.queryProtected(a, both, query, &.{});
                     defer skipped.deinit();
                     try std.testing.expectEqual(@as(usize, 0), skipped.output.rows.len);

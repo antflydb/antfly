@@ -105,10 +105,12 @@ pub const Implementation = struct {
     /// Hydrate a bounded list on the very same admitted cut as page reads.
     /// Reader lookup applies its primary bounds, TTL and source predicates.
     /// A miss still requires live authority at both ends of the operation.
-    pub fn lookupSqlBatch(session: *Implementation, alloc: Allocator, keys: []const []const u8, layout: *const Types.reader_values.TypedLayout, max_bytes: usize) !Types.reader_values.Hydrated {
+    pub fn lookupSqlBatch(session: *Implementation, alloc: Allocator, keys: []const []const u8, layout: *const Types.reader_values.TypedLayout, budget: Types.reader_values.LookupBudget) !Types.reader_values.Hydrated {
         try session.checkpoint();
         if (session.normalization_only) return error.RowPolicyAuthenticationRequired;
-        const batch = try session.reader.lookupSqlBatch(alloc, keys, layout, @min(max_bytes, session.page_bytes));
+        var bounded = budget;
+        bounded.target_bytes = @min(budget.target_bytes, session.page_bytes);
+        const batch = try session.reader.lookupSqlBatch(alloc, keys, layout, bounded);
         try session.checkpoint();
         return batch;
     }

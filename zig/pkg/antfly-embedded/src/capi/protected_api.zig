@@ -201,17 +201,40 @@ pub fn antfly_db_protected_select_decrypted_json(ptr: ?*anyopaque, name: Slice, 
 fn select(root: *h.Handle, name: []const u8, proof: []const u8, sql: []const u8, params: []const u8, decrypt: bool, out: *Buffer) !void {
     const t = try catalog.getProtected(root, name);
     if (t != .relational) return error.UnsupportedProtectedSql;
-    var args = try std.json.parseFromSlice([]const std.json.Value, root.alloc, if (params.len == 0) "[]" else params, .{});
+    const authority = root.protected_authority orelse return error.Forbidden;
+    const memory = authority.options.sql_limits.memory_bytes;
+    if (params.len > memory or sql.len > memory) return error.SqlWorkingMemoryLimitExceeded;
+    // The parameter arena, compilation and returned rows can coexist.
+    // A shared parent budget also covers the encoded response at handoff.
+    var budget: @import("../sql/memory_budget.zig") = .{
+        .backing = root.alloc,
+        .limit = memory,
+        .erase_on_free = true,
+    };
+    const a = budget.allocator();
+    var args = std.json.parseFromSlice([]const std.json.Value, a, if (params.len == 0) "[]" else params, .{}) catch |err| {
+        if (err == error.OutOfMemory and budget.isExhausted()) return error.SqlWorkingMemoryLimitExceeded;
+        return err;
+    };
     defer args.deinit();
-    var result = if (decrypt)
-        try t.relational.queryProtected(root.alloc, proof, sql, args.value)
+    var result = (if (decrypt)
+        t.relational.queryProtected(a, proof, sql, args.value)
     else
-        try t.relational.queryPublic(root.alloc, proof, sql, args.value);
+        t.relational.queryPublic(a, proof, sql, args.value)) catch |err| {
+        if (err == error.OutOfMemory and budget.isExhausted()) return error.SqlWorkingMemoryLimitExceeded;
+        return err;
+    };
     defer result.deinit();
-    var encoded = try api.stringifyJson(result.output);
+    const size = std.fmt.count("{f}", .{std.json.fmt(result.output, .{})});
+    if (size > memory -| budget.live) return error.SqlWorkingMemoryLimitExceeded;
+    // Allocate once, so no retired growing buffer can retain plaintext.
+    const bytes = try std.heap.c_allocator.alloc(u8, size);
+    var encoded: Buffer = .{ .ptr = bytes.ptr, .len = bytes.len };
     errdefer api.antfly_buffer_free_zero(&encoded);
+    const written = try std.fmt.bufPrint(bytes, "{f}", .{std.json.fmt(result.output, .{})});
+    if (written.len != size) return error.InvalidSqlBackendResponse;
     // Encoding a large result can outlive the signed read proof.
-    if (decrypt) try t.relational.confirmProtectedRead(proof);
+    if (decrypt) try t.relational.confirmProtectedRead(proof) else try t.relational.confirmPublicRead(proof);
     out.* = encoded;
 }
 

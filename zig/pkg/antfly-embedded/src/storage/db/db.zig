@@ -62028,13 +62028,16 @@ pub const DB = struct {
             break :blk active;
         } else null;
         errdefer if (filter) |active| Filter.destroy(alloc, active);
+        const access = opts.relational_index_access;
+        const ordered_equality = parsed.value.auto_index and access != null and access.?.ordered_equality;
         session.reader = try self.beginRelationalRowsAtSnapshot(alloc, .{
             .index = parsed.value.index,
             .auto_index = parsed.value.auto_index,
-            .allowed_indexes = opts.relational_allowed_indexes,
+            .allowed_indexes = if (access) |scope| scope.names else null,
+            .primary_ordered_equality = ordered_equality,
             .reverse = parsed.value.reverse,
             .include_primary_digest = opts.include_content_hashes,
-            .include_cursor = parsed.value.index != null or parsed.value.auto_index,
+            .include_cursor = parsed.value.index != null or (parsed.value.auto_index and !ordered_equality),
             .after = parsed.value.after,
             .lower = lower,
             .upper = upper,

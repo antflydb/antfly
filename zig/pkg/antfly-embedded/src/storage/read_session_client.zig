@@ -103,8 +103,8 @@ pub const Relational = struct {
         return contract.call("normalize_domains", .relational, self.handle, .{ self.handle, alloc, writes, admissions, output });
     }
 
-    pub fn lookupSqlBatch(self: *Relational, alloc: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, max_bytes: usize) !ReaderValues.Hydrated {
-        return contract.call("lookup_batch", .relational, self.handle, .{ self.handle, alloc, keys, layout, max_bytes });
+    pub fn lookupSqlBatch(self: *Relational, alloc: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, budget: ReaderValues.LookupBudget) !ReaderValues.Hydrated {
+        return contract.call("lookup_batch", .relational, self.handle, .{ self.handle, alloc, keys, layout, budget });
     }
     pub fn nextTypedPage(self: *Relational, alloc: A, io: ?std.Io, budget: Types.values.Budget) !Types.values.Page {
         var retained_io = io;
@@ -233,8 +233,8 @@ pub const RelationalRows = struct {
         pub fn lookupSqlRowWithLayout(self: *Reader, alloc: A, key: []const u8, shared: *?*const Types.reader_values.TypedLayout) !?Row {
             return contract.call("lookup_one", .reader, self.handle, .{ self.handle, alloc, key, true, shared });
         }
-        pub fn lookupSqlBatch(self: *Reader, alloc: A, keys: []const []const u8, layout: *const Types.reader_values.TypedLayout, max_bytes: usize) !Hydrated {
-            return contract.call("lookup_batch", .reader, self.handle, .{ self.handle, alloc, keys, layout, max_bytes });
+        pub fn lookupSqlBatch(self: *Reader, alloc: A, keys: []const []const u8, layout: *const Types.reader_values.TypedLayout, budget: Types.reader_values.LookupBudget) !Hydrated {
+            return contract.call("lookup_batch", .reader, self.handle, .{ self.handle, alloc, keys, layout, budget });
         }
     };
 };

@@ -31,6 +31,8 @@ pub const Options = struct {
     /// Dedicated offline handles verify a rewrap from disk while holding
     /// the root lock. Normal serving keeps its cached writer.
     offline_key_inventory: bool = false,
+    sql_limits: values.SqlLimits = .{},
+    document_limits: values.DocumentLimits = .{},
     auth_revision: u64,
     catalog_epoch: u64,
 };
@@ -55,6 +57,8 @@ pub const Mount = struct {
         if (opts.auth_revision == 0 or opts.catalog_epoch == 0 or opts.issuer.len == 0 or opts.issuer.len > 256 or
             opts.file_keyring.len == 0 or (opts.field_keyring != null and opts.field_keyring.?.len == 0)) return error.InvalidArgument;
         try @import("../common/secret_contract.zig").validateName(opts.database);
+        try opts.sql_limits.validate();
+        try opts.document_limits.validate();
         self.options = opts;
         self.secret = try owned.dupe(u8, secret);
         self.io = .init(a, .{});
@@ -107,6 +111,8 @@ pub const Mount = struct {
             .signing_secret = self.secret,
             .auth_revision = &self.revision,
             .sql_catalog_epoch = &self.epoch,
+            .sql_limits = self.options.sql_limits,
+            .document_limits = self.options.document_limits,
             .file_keys = self.disk.provider(),
             .file_cipher = desc.file_cipher,
             .enrolled_file_id = desc.enrolled_file_id,

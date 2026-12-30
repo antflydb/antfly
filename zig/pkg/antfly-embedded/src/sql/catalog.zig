@@ -1762,7 +1762,7 @@ pub const DistributedJoin = struct {
 /// Structural observations from a captured managed scan. Operand values,
 /// private names, generation identities and policy material stay with storage.
 pub const ManagedAccess = struct {
-    path: enum { point, sparse, range, scan, empty },
+    path: enum { point, sparse, range, scan, empty, public_index },
     public_conditions: u32,
     public_columns_per_row: u32 = 0,
     private_cells_per_row: u32,
@@ -1844,6 +1844,24 @@ pub const ManagedMeter = struct {
     }
 };
 
+/// Borrowed only for the duration of a local page pull. Never serialize
+/// this, install it as a remote filter, or retain it on the storage cursor.
+pub const ManagedProbe = struct {
+    pub const max_keys = 8;
+    columns: []const []const u8,
+    candidates: @import("operators.zig").HashJoin.CandidateKeys,
+
+    pub fn mayMatch(self: ManagedProbe, row: Row) !bool {
+        if (self.columns.len == 0 or self.columns.len > max_keys) return error.InvalidSqlBackendResponse;
+        var keys: [max_keys]Row.Cell = undefined;
+        for (self.columns, keys[0..self.columns.len]) |name, *key| {
+            if (!std.mem.eql(u8, name, "_id") and !try row.hasField(name)) return error.InvalidSqlBackendResponse;
+            key.* = try row.cell(name);
+        }
+        return self.candidates.mayMatch(keys[0..self.columns.len]);
+    }
+};
+
 pub const Cursor = struct {
     /// A transparent owner may preserve the physical scan's facts, never
     /// its raw callbacks. The wrapper still gates each operation and owns
@@ -1881,6 +1899,9 @@ pub const Cursor = struct {
     close: *const fn (*anyopaque) void,
     /// Optional native column path; consumers may fall back to next().
     next_columns: ?*const fn (*anyopaque, std.mem.Allocator, u32) anyerror!ColumnPage = null,
+    /// Only in-process owners that can evaluate public keys before field
+    /// decryption may opt in. Wrappers do not inherit this callback.
+    next_managed_probe: ?*const fn (*anyopaque, std.mem.Allocator, u32, ManagedProbe) anyerror!Page = null,
     /// Borrow immutable filter evidence before any pull; false declines it.
     set_dynamic_filter: ?*const fn (*anyopaque, *const @import("dynamic_filter.zig").Filter) anyerror!bool = null,
     /// Negotiate complete key spooling before building the filter. Absent

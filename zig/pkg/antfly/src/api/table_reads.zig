@@ -22467,7 +22467,7 @@ fn boundedPrivacyCensus(opts: db_mod.types.ScanOptions) bool {
     // A mixed query or an unversioned request cannot use that exception.
     return opts.privacy_status and opts.limit > 0 and opts.limit <= 100 and !std.mem.allEqual(u8, &version, 0) and
         opts.row_policy_principal_proof.len == 0 and opts.row_policy_database.len == 0 and
-        !opts.isRelational() and opts.required_sql_indexes.len == 0 and opts.relational_allowed_indexes == null and
+        !opts.isRelational() and opts.required_sql_indexes.len == 0 and opts.relational_index_access == null and
         opts.relation_owner_minter == null and !opts.sql_document_preimage and !opts.include_range_proofs and
         !opts.cypher_node_keys_only and opts.cypher_presence_fields.len == 0 and opts.cypher_projection_json.len == 0 and
         opts.fields.len == 0 and opts.filter_query_json.len == 0 and !opts.include_content_hashes and opts.artifact_view == .descriptive;

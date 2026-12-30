@@ -457,6 +457,8 @@ jobs:
             scripts/bench/embedded_archive_restore.py \
             scripts/bench/lite_backup_encryption.py \
             scripts/bench/test_lite_backup_encryption.py \
+            scripts/bench/managed_sql_encryption.py \
+            scripts/bench/test_managed_sql_encryption.py \
             scripts/bench/leann_storage_encryption.py \
             scripts/bench/test_leann_storage_encryption.py \
             scripts/bench/test_embedded_archive_restore.py \
@@ -2622,6 +2624,7 @@ jobs:
           scripts/test_verify_local_backup_recovery.py
           scripts/test_storage_callback_abi.py
           scripts/bench/test_lite_backup_encryption.py
+          scripts/bench/test_managed_sql_encryption.py
           scripts/bench/test_leann_storage_encryption.py
           scripts/bench/test_directory_primary_encryption.py
           scripts/bench/test_embedded_archive_restore.py

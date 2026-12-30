@@ -727,7 +727,9 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 108 preserves the ordered merge write versions and TTL sources.
 /// Version 111 separates the typed scan projection from point hydration.
 /// Version 112 carries the caller cancellation token through portable staging.
-pub const descriptor_version: u32 = 112;
+/// Version 113 admits per-page primary end checks and metered hydration.
+/// A retained index choice carries its authorized names and order requirement.
+pub const descriptor_version: u32 = 113;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,
@@ -773,6 +775,7 @@ pub const Descriptor = extern struct {
     read_reader_request_layout: native.TypeContract,
     read_reader_filter_layout: native.TypeContract,
     read_reader_hydrated_layout: native.TypeContract,
+    read_reader_lookup_budget_layout: native.TypeContract,
     read_reader_typed_layout: native.TypeContract,
     read_reader_ordinal_view_layout: native.TypeContract,
     document_source_kind_layout: native.TypeContract,
@@ -987,6 +990,7 @@ pub fn validateDescriptor(descriptor: *const Descriptor) !void {
         !descriptor.read_reader_request_layout.matches(read_reader_request_layout) or
         !descriptor.read_reader_filter_layout.matches(read_reader_filter_layout) or
         !descriptor.read_reader_hydrated_layout.matches(read_reader_hydrated_layout) or
+        !descriptor.read_reader_lookup_budget_layout.matches(read_reader_lookup_budget_layout) or
         !descriptor.read_reader_typed_layout.matches(read_reader_typed_layout) or
         !descriptor.read_reader_ordinal_view_layout.matches(read_reader_ordinal_view_layout) or
         !descriptor.document_source_kind_layout.matches(document_source_kind_layout) or
@@ -1077,6 +1081,7 @@ pub const read_reader_filter_layout = blk: {
     @setEvalBranchQuota(100_000);
     break :blk native.TypeContract.of(@import("read_reader_values.zig").RowFilter);
 };
+pub const read_reader_lookup_budget_layout = native.TypeContract.of(@import("read_reader_values.zig").LookupBudget);
 pub const read_reader_hydrated_layout = blk: {
     @setEvalBranchQuota(100_000);
     break :blk native.TypeContract.of(@import("read_reader_values.zig").Hydrated);

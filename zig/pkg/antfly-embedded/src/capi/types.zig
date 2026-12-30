@@ -443,6 +443,7 @@ fn classifyError(err: anyerror) ErrorCode {
         error.ProtectedFieldKeyRequired,
         error.ProtectedFieldRequired,
         error.ProtectedFieldTooLarge,
+        error.ProtectedReadLimitExceeded,
         error.UndefinedColumn,
         error.UnknownColumn,
         error.LiteFileKeyRequired,

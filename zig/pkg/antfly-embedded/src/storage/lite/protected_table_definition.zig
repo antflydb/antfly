@@ -138,6 +138,19 @@ pub const validPath = managed_document.validPath;
 pub const max_path_depth = managed_document.max_path_depth;
 pub const max_protected_fields = 16;
 
+pub const DocumentPath = enum { public, private, overlaps_private };
+
+/// Both filter operands and mutation targets use the same field lineage.
+/// A parent would reveal a protected child. A child would inspect a
+/// protected value before the owner has authorized decryption.
+pub fn classifyPath(fields: []const []const u8, path: []const u8) DocumentPath {
+    for (fields) |field| {
+        if (std.mem.eql(u8, path, field)) return .private;
+        if (ancestorPath(path, field) or ancestorPath(field, path)) return .overlaps_private;
+    }
+    return .public;
+}
+
 pub fn ancestorPath(parent: []const u8, child: []const u8) bool {
     return child.len > parent.len and child[parent.len] == '.' and std.mem.startsWith(u8, child, parent);
 }

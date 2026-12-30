@@ -2219,7 +2219,12 @@ pub const ScanOptions = struct {
     include_range_proofs: bool = false,
     relational_query: ?RelationalRowQuery = null,
     /// Internal storage owner constraint. Never populated by query wire decoders.
-    relational_allowed_indexes: ?[]const []const u8 = null,
+    relational_index_access: ?struct {
+        names: []const []const u8,
+        /// A fixed equality posting may replace a primary scan only if
+        /// it preserves key order and both bounds of the admitted span.
+        ordered_equality: bool,
+    } = null,
     /// Schema-bound typed row query carried by the routed scan transport. It
     /// is never interpreted as a search DSL or permitted to replace RLS filters.
     relational_query_json: []const u8 = "",

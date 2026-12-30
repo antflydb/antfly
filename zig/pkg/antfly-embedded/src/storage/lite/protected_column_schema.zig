@@ -23,6 +23,51 @@ pub const Index = struct {
     read_role: ?[]const u8 = null,
 };
 pub const max_indexes = 64;
+pub const IndexMask = std.StaticBitSet(max_indexes);
+
+/// Resolve the permitted physical candidates before the storage planner
+/// checks readiness or samples posting lists. Both native and retained
+/// page readers use schema ordinals from the same signed owner grant.
+pub const IndexAccess = struct {
+    pub const Mode = enum { primary, automatic, ordered_equality };
+
+    ordinals: IndexMask = .empty,
+    candidates: [max_indexes][]const u8 = undefined,
+
+    pub fn select(schema: Schema, granted: IndexMask, conditions: anytype, mode: Mode) IndexAccess {
+        var result: IndexAccess = .{};
+        if (mode == .primary) return result;
+        var indexes = granted.iterator(.{});
+        while (indexes.next()) |ordinal| {
+            const index = schema.indexes[ordinal];
+            if (mode == .ordered_equality) {
+                // Only a fixed, non-null public tuple preserves primary
+                // order inside a single posting list. The physical planner
+                // confirms the equality and the captured READY generation.
+                for (conditions) |condition| {
+                    if (condition.op != .eq) continue;
+                    // SQL requests can omit an operand. Native predicates
+                    // already use typed values. Neither absence nor NULL
+                    // establishes a fixed, ordered posting list.
+                    const operand = if (@TypeOf(condition.value) == ?std.json.Value)
+                        condition.value orelse continue
+                    else
+                        condition.value;
+                    if (operand == .null) continue;
+                    if (std.mem.eql(u8, index.column, condition.column)) break;
+                } else continue;
+            }
+            result.candidates[result.ordinals.count()] = index.name;
+            result.ordinals.set(ordinal);
+        }
+        return result;
+    }
+
+    pub fn names(self: *const IndexAccess) []const []const u8 {
+        return self.candidates[0..self.ordinals.count()];
+    }
+};
+
 const Value = std.json.Value;
 const Object = std.json.ObjectMap;
 pub const max_columns = 64;
@@ -154,6 +199,28 @@ fn identifier(name: []const u8) bool {
     if (name.len == 0 or name.len > 63 or !std.ascii.isLower(name[0])) return false;
     for (name[1..]) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '_') return false;
     return true;
+}
+
+test "ordered index admission requires a granted, non-null equality across both condition formats" {
+    const Sql = @import("../db/types.zig").RelationalRowQuery.Condition;
+    const Native = @import("../read_reader_values.zig").Condition;
+    const schema: Schema = .{
+        .columns = .empty,
+        .indexes = &.{.{ .name = "by_visible", .column = "visible" }},
+        .private_count = 1,
+    };
+    var granted: IndexMask = .empty;
+    granted.set(0);
+    const missing: Sql = .{ .column = "visible", .op = .eq };
+    const explicit_null: Sql = .{ .column = "visible", .op = .eq, .value = .null };
+    const value: Sql = .{ .column = "visible", .op = .eq, .value = .{ .bool = false } };
+    const native: Native = .{ .column = "visible", .op = .eq, .value = .{ .boolean = false } };
+    const invalid: Native = .{ .column = "visible", .op = .eq, .value = .null };
+    try std.testing.expect(IndexAccess.select(schema, granted, &[_]Sql{ missing, explicit_null }, .ordered_equality).ordinals.count() == 0);
+    try std.testing.expect(IndexAccess.select(schema, granted, &[_]Native{invalid}, .ordered_equality).ordinals.count() == 0);
+    try std.testing.expect(IndexAccess.select(schema, .empty, &[_]Sql{value}, .ordered_equality).ordinals.count() == 0);
+    try std.testing.expect(IndexAccess.select(schema, granted, &[_]Sql{ missing, value }, .ordered_equality).ordinals.isSet(0));
+    try std.testing.expect(IndexAccess.select(schema, granted, &[_]Native{native}, .ordered_equality).ordinals.isSet(0));
 }
 
 test "protected relational enrollment rejects nested expressions and ambiguous typed columns" {

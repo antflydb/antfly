@@ -5594,6 +5594,47 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         for name in ("probeColumns", "columnStatistics"):
             self.assertIn("self.publicLineage(", function_flow(execution, name))
 
+    def test_private_join_pages_only_borrow_public_hashes_inside_the_executor(self):
+        embedded = ROOT / "antfly-embedded/src"
+        sql = embedded / "sql"
+        engine = (sql / "relation_runtime.zig").read_text()
+        key = function_flow(engine, "publicJoinColumn")
+        for check in (
+            "source.operation!=.scan",
+            "ins.operation!=.column",
+            "self.engine.publicLineage(",
+            "table.isManagedPrivateColumn(column)",
+        ):
+            self.assertIn(check, key)
+        prepare = function_flow(engine, "prepareManagedProbe")
+        self.assertEqual(prepare.count("self.publicJoinColumn("), 2)
+        self.assertIn("self.hash_join.?.candidateKeys(", prepare)
+        self.assertIn("cursor.next_managed_probe==null", prepare)
+        self.assertIn("access.candidate_limit_per_shard!=0", prepare)
+        join = function_flow(engine, "prepareJoin")
+        gate = "if(pairedand!sharedandkind!=.leftandkind!=.full)"
+        self.assertIn(gate + "tryself.prepareManagedProbe(join)", join)
+        owner = (embedded / "storage/lite/protected_column_sql.zig").read_text()
+        self.assertIn(
+            "if(kind==.blob)returnerror.Forbidden", function_flow(owner, "pull")
+        )
+        for name in ("scanPage", "hydratePage"):
+            page = function_flow(owner, name)
+            self.assertLess(page.index("local.mayMatch("), page.index("c.reveal("))
+            self.assertIn("c.meter.accountNative(", page)
+        catalog = (sql / "catalog.zig").read_text()
+        self.assertNotIn("next_managed_probe", function_flow(catalog, "wrappedBy"))
+        # The transport can carry approved literals. It cannot take a
+        # process-local build table or a dynamic filter from a private plan.
+        api = ROOT / "antfly/src/api"
+        for path in (
+            api / "managed_range_operations.zig",
+            api / "sql/execution/managed_relation.zig",
+        ):
+            source = path.read_text()
+            self.assertNotIn("next_managed_probe", source)
+            self.assertNotIn("ManagedProbe", source)
+
     def test_managed_candidate_reads_preserve_grants_and_the_storage_snapshot(self):
         embedded = ROOT / "antfly-embedded/src"
         catalog = (
@@ -5651,17 +5692,40 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         storage = ROOT / "antfly-embedded/src/storage"
         table = (storage / "lite/protected_documents.zig").read_text()
         opening = function_flow(table, "openRange")
+        shared = (storage / "lite/protected_column_schema.zig").read_text()
+        access = function_flow(shared, "select")
         self.assertLess(
-            opening.index("grant.readable_indexes.iterator("),
+            access.index("granted.iterator("), access.index("schema.indexes[ordinal]")
+        )
+        self.assertIn("condition.op!=.eq", access)
+        self.assertIn("mode==.ordered_equality", access)
+        self.assertLess(
+            opening.index("IndexAccess.select(schema,grant.readable_indexes,"),
             opening.index("beginRelationalRows("),
         )
         for check in (
-            "condition.op!=.eq",
-            ".allowed_indexes=allowed[0..indexes.count()]",
-            ".primary_ordered_equality=indexes.count()!=0",
-            ".read_indexes=indexes",
+            ".allowed_indexes=indexes.names()",
+            ".primary_ordered_equality=indexes.names().len!=0",
+            ".read_indexes=indexes.ordinals",
         ):
             self.assertIn(check, opening)
+        embedded = (storage / "lite/protected_column_sql.zig").read_text()
+        adapter = function_flow(embedded, "open")
+        self.assertLess(
+            adapter.index("IndexAccess.select(schema,self.grant.readable_indexes,"),
+            adapter.index("openRelationalReadSessionAtSnapshot("),
+        )
+        self.assertIn(".relational_index_access=.{.names=indexes.names()", adapter)
+        self.assertIn(".primaryelseif(req.primary_order", adapter)
+        self.assertIn("(scoresorelsesession).indexName()!=null", adapter)
+        storage_open = function_flow(
+            (storage / "db/db.zig").read_text(), "openRelationalReadSessionAtSnapshot"
+        )
+        self.assertIn(
+            ".allowed_indexes=if(access)|scope|scope.nameselsenull", storage_open
+        )
+        self.assertIn(".primary_ordered_equality=ordered_equality", storage_open)
+        self.assertIn("parsed.value.auto_indexand!ordered_equality", storage_open)
         page = function_flow(
             table.split("pub const RangeCursor = opaque", 1)[1], "next"
         )
@@ -5705,13 +5769,18 @@ class EncryptionQualificationPolicy(unittest.TestCase):
         native = (embedded / "storage/lite/protected_documents.zig").read_text()
         opened = function_flow(native, "openRange")
         self.assertIn("order.validProjection(options.public_columns)", opened)
-        self.assertIn(".resolve_primary_end=true", opened)
+        next_page = function_flow(native, "next")
+        self.assertIn("budget.resolve_primary_end=true", next_page)
+        self.assertLess(
+            next_page.index("budget.resolve_primary_end=true"),
+            next_page.index("c.selectPage(a,budget)"),
+        )
         primary = function_flow(
             (embedded / "storage/db/relational/rows/rows.zig").read_text(),
             "nextPageFormat",
         )
         self.assertIn(
-            "!row_deferredandself.index==nullandself.resolve_primary_end", primary
+            "!row_deferredandself.index==nullandbudget.resolve_primary_end", primary
         )
         self.assertIn("cursor.seekAtOrAfter(bound)", primary)
         for executor in ("runtime", "relation_runtime"):
@@ -5886,6 +5955,10 @@ class EncryptionQualificationPolicy(unittest.TestCase):
             self.assertIn(name, ladder)
         self.assertIn("-B -m recovery.encryption_release", ladder)
         self.assertIn('--component-log "$reports/component.log"', ladder)
+        self.assertIn(
+            '-Dstatement-test-faults="$test_faults" -Dstrip=true -j1 --summary all',
+            ladder,
+        )
         build = (ROOT / "antfly/build/tests.zig").read_text()
         restore = build.split("const restore_owner_tests = b.addTest(", 1)[1].split(
             'b.step("antfly-api-restore-owner-test"', 1
@@ -6622,21 +6695,50 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         for name in ("sign", "requireScope"):
             self.assertIn("validManagedProjection(", function_flow(authority, name))
         documents = (embedded / "storage/lite/protected_documents.zig").read_text()
-        projected = function_flow(documents, "getProjectedVersionedControlled")
-        self.assertIn("s.admitVerified(token,.read,decrypt,true)", projected)
+        for entry in (
+            "getControlled",
+            "getVersioned",
+            "getProjectedVersionedControlled",
+        ):
+            self.assertIn("self.readPoint(", function_flow(documents, entry))
+        projected = function_flow(documents, "readPoint")
+        self.assertIn("projected=options.reply==.projected", projected)
+        self.assertIn(
+            "s.admitVerified(token,.read,options.decrypt,projected)", projected
+        )
         self.assertIn("verified.proof.value.document_projection", projected)
         predicate = projected.index("verified.proof.value.document_filter_json")
         self.assertIn(
-            "document_filter.Plan.bind(a,json,s.config.policy)",
+            "document_filter.Plan.bind(memory.allocator(),json,s.config.policy)",
             projected[predicate : projected.index("returnreadDocument(")],
         )
+        self.assertIn(".erase_on_free=true", projected)
+        self.assertIn(".limit=s.config.document_limits.memory_bytes", projected)
+        binding = (embedded / "storage/lite/protected_document_filter.zig").read_text()
+        classify = "definition.classifyPath("
+        self.assertIn(classify, function_flow(binding, "validate"))
+        self.assertIn(classify, documents)
         admit = function_flow(documents, "admitVerified")
         roles = admit.index("fields.count()==0")
         narrow = admit.index("!user.selectsDocumentPath(path)", roles)
         self.assertIn(
             "fields.unset(i)", admit[narrow : admit.index(".decrypted_fields=fields")]
         )
+        preflight = function_flow(documents, "admitEnvelopes")
+        self.assertIn("s.plainSize(", preflight)
+        self.assertIn("bytes+field_overhead", preflight)
+        self.assertIn("required>memory.limit-|memory.live", preflight)
+        self.assertIn("s.config.document_limits.decryption_bytes", preflight)
+        self.assertNotIn("s.readKey(", preflight)
         reveal = function_flow(documents, "revealDocument")
+        self.assertLess(
+            reveal.index("tryadmitEnvelopes("), reveal.index("s.readKey(grant)")
+        )
+        self.assertLess(
+            reveal.index("size>memory.limit-|memory.live"),
+            reveal.index("memory.backing.alloc("),
+        )
+        self.assertIn("errdeferoutput.deinit(memory.backing)", reveal)
         self.assertLess(
             reveal.index("grant.decrypted_fields.isSet(i)"),
             reveal.index("s.readKey(grant)"),
@@ -6646,20 +6748,23 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             reveal[reveal.index("s.readKey(grant)") : reveal.index("s.unsealWithKey(")],
         )
         view = reveal.index("query.projectLookupView(")
-        self.assertIn(
-            ".fields=fields", reveal[view : reveal.index("valueAlloc(a,view,")]
-        )
+        self.assertIn(".fields=fields", reveal[view : reveal.index("std.fmt.count(")])
         self.assertIn("grant.check(s)", reveal[view : reveal.index("returnoutput;")])
         read = function_flow(documents, "readDocument")
         miss = read.index("orelsereturnnull;")
-        self.assertIn(".credential_filter_json=if(filter)|plan|plan.json", read[:miss])
-        self.assertIn("projection.bind(fields,s.config.policy.paths())", read[:miss])
+        self.assertIn(
+            ".credential_filter_json=if(plan.filter)|predicate|predicate.json",
+            read[:miss],
+        )
+        self.assertIn(
+            "projection.bind(plan.fields,s.config.policy.paths())", read[:miss]
+        )
         self.assertIn(".fields=source,.include_all_fields=source.len==0", read[:miss])
         self.assertLess(miss, read.index("revealDocument("))
-        for name in ("readDocument", "lookupRow"):
-            self.assertIn(
-                "s.lookupGranted(a,grant,row,", function_flow(documents, name)
-            )
+        self.assertIn("s.lookupGranted(a,plan.grant,row,", read)
+        self.assertIn(
+            "s.lookupGranted(a,grant,row,", function_flow(documents, "lookupRow")
+        )
         lookup = function_flow(documents, "lookupGranted")
         fetch = lookup.index("self.connection.db.lookup(")
         self.assertIn("opts.execution_deadline_ns=context.deadline_ns", lookup[:fetch])
@@ -6678,7 +6783,25 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         query = function_flow(adapter, "execute")
         run = query.index("runtime.execute(")
         self.assertIn("state.admit(token,.read,decrypt)", query[:run])
-        self.assertIn(".spill_bytes=0", query[run:])
+        self.assertIn("policy.execution(preparation.live)", query[:run])
+        self.assertIn(
+            "compiled.statement.explain.statementelse&compiled.statement", query[:run]
+        )
+        self.assertIn("inner.*!=.selectorinner.requiresWriteAdmission()", query[:run])
+        self.assertIn("compiled.uses_row_locks", query[:run])
+        self.assertIn(
+            "self.result_rows>runtime.Limits.max_result_rows",
+            function_flow(adapter, "validate"),
+        )
+        self.assertIn(".work=limits.managed_read", query[:run])
+        workspace = function_flow(adapter, "execution")
+        self.assertIn(".spill_bytes=0", workspace)
+        self.assertIn("if(self.encrypted_spill)", workspace)
+        self.assertIn("limits.spill_root=spill.directory", workspace)
+        self.assertIn("limits.spill_bytes=spill.max_bytes", workspace)
+        self.assertIn(
+            "self.work.constrain(req.managed_budget)", function_flow(adapter, "open")
+        )
         self.assertIn("grant.check(state)", query[run : query.index("returnresult;")])
         reveal = function_flow(documents, "revealSqlPage")
         decrypt = reveal.index("self.unsealWithKey(")
@@ -6702,7 +6825,11 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         )
         self.assertIn("secureZero(", reveal[:decrypt])
         self.assertIn("grant.check(self)", reveal[decrypt:])
-        delivery = function_flow(adapter, "next")
+        self.assertIn("returnpull(raw,a,limit,null)", function_flow(adapter, "next"))
+        self.assertIn(
+            "returnpull(raw,a,limit,probe)", function_flow(adapter, "nextManagedProbe")
+        )
+        delivery = function_flow(adapter, "pull")
         self.assertIn("errdeferpage.deinit()", delivery)
         self.assertIn(
             "trycheckpoint(c.source)",
@@ -6750,6 +6877,23 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             hydrate.index("s.requireVersion("),
         )
         self.assertLess(hydrate.index("s.requireVersion("), hydrate.index("c.reveal("))
+        for path in (scoring, function_flow(adapter, "scanPage")):
+            self.assertIn(".resolve_primary_end=true", path)
+        self.assertIn(".records_examined=@intCast(batch.primary_lookups)", hydrate)
+        self.assertIn(".primary_lookups=@intCast(batch.primary_lookups)", hydrate)
+        self.assertIn("c.position+=batch.consumed", hydrate)
+        physical = function_flow(
+            (storage / "db/relational/rows/rows.zig").read_text(), "lookupBatchFormat"
+        )
+        self.assertLess(
+            physical.index("budget.records-attempted"),
+            physical.index("attempted+=requested"),
+        )
+        self.assertLess(
+            physical.index("attempted+=requested"),
+            physical.index("scope.getManySorted("),
+        )
+        self.assertIn(".primary_lookups=attempted", physical)
         for path in (scoring, hydrate):
             self.assertNotIn("openRelationalReadSession", path)
             self.assertIn("c.meter.remaining.nextRecords()", path)
@@ -6769,8 +6913,10 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("parameters.bytes(),false,out},select)", public)
         self.assertIn("parameters.bytes(),true,out},select)", private)
         query = function_flow(api, "select")
-        self.assertIn("if(decrypt)tryt.relational.queryProtected(", query)
-        encode = query.index("tryapi.stringifyJson(result.output)")
+        self.assertIn("if(decrypt)t.relational.queryProtected(", query)
+        encode = query.index("trystd.heap.c_allocator.alloc(u8,size)")
+        self.assertIn("if(size>memory-|budget.live)", query[:encode])
+        self.assertIn(".erase_on_free=true", query[:encode])
         release = query.index("out.*=encoded;")
         self.assertIn(
             "errdeferapi.antfly_buffer_free_zero(&encoded)", query[encode:release]
@@ -6778,6 +6924,9 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn(
             "if(decrypt)tryt.relational.confirmProtectedRead(proof)",
             query[encode:release],
+        )
+        self.assertIn(
+            "elsetryt.relational.confirmPublicRead(proof)", query[encode:release]
         )
 
     def test_managed_column_selection_is_bound_before_point_and_range_reads(self):

@@ -44,6 +44,9 @@ pub const resource_limits = @import("resource_limits.zig");
 pub const tenant_retrieval = @import("tenant_retrieval.zig");
 
 pub const Limits = struct {
+    /// Hard cap on materialized replies, independent of scan work.
+    pub const max_result_rows: usize = 4096;
+
     /// Internal transports opt into complete Datums; HTTP retains public JSON.
     native_result: bool = false,
     /// Optional execution-owned measurement sink, inherited by lowered plans.
@@ -215,7 +218,7 @@ pub fn execute(alloc: std.mem.Allocator, backend: catalog.Backend, compiled: *co
 }
 
 fn executeInner(alloc: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, parameters: []const Json, limits: Limits, owner: ?MemoryOwner) !Result {
-    if (limits.result_rows == 0 or limits.result_rows > 4096 or limits.mutation_rows == 0 or limits.mutation_rows > 4096 or
+    if (limits.result_rows == 0 or limits.result_rows > Limits.max_result_rows or limits.mutation_rows == 0 or limits.mutation_rows > 4096 or
         limits.execution_batch_rows == 0 or limits.execution_batch_rows > 4096 or limits.page_rows == 0 or limits.page_rows > 4096 or limits.page_bytes == 0 or limits.scan_rows == 0) return error.InvalidSqlLimit;
     if (parameters.len != compiled.parameter_count) return error.InvalidSqlParameters;
     try backend.vtable.checkpoint(backend.ptr);

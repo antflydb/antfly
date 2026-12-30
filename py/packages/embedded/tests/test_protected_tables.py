@@ -1401,6 +1401,30 @@ def test_document_decryption_redacts_independently_protected_siblings(require_na
         diagnosis = _proof(secret, policy, ["diagnosis", "reader"], "read", relational=False, auth_revision=8)
         assert table.get(diagnosis, "row", decrypt=True) == ({"patient": {"diagnosis": "condition", "visits": 2}}, None)
 
+    # Two 9-byte secrets need 18 plaintext bytes and a single 49-byte
+    # envelope (24-byte salt, 16-byte tag, 9-byte ciphertext) for decode.
+    for limit in (0, 57, 58, 67):
+        with af.open(tmp_path / "source", storage=af.Storage.DIRECTORY) as db:
+            current = {**options, "auth_revision": 8}
+            for invalid in ({"memory_bytes": 0}, {"decryption_bytes": 268435457}):
+                with pytest.raises(af.errors.InvalidArgumentError):
+                    db.configure_protected_tables({**current, "document_limits": invalid}, signing_secret=secret)
+            db.configure_protected_tables(
+                {**current, "document_limits": {"decryption_bytes": limit}}, signing_secret=secret
+            )
+            table = db.protected_table("reports")
+            single = _proof(secret, policy, ["notes", "reader"], "read", relational=False, auth_revision=8)
+            full = _proof(secret, policy, ["diagnosis", "notes", "reader"], "read", relational=False, auth_revision=8)
+            assert table.get(single, "row") == ({"patient": {"visits": 2}}, None)
+            with pytest.raises(af.errors.InvalidArgumentError, match="Forbidden"):
+                table.get_versioned(projected, "row", decrypt=True)
+            for token, need, wanted in ((single, 58, expected), (full, 67, row)):
+                if limit < need:
+                    with pytest.raises(af.errors.InvalidArgumentError, match="ProtectedReadLimitExceeded"):
+                        table.get_versioned(token, "row", decrypt=True)
+                else:
+                    assert table.get_versioned(token, "row", decrypt=True) == (wanted, version)
+
 
 def test_protected_sql_sparse_and_public_ranking_across_native_batches(require_native, tmp_path):
     """Compare the embedded physical plans with a statement-independent reference."""
@@ -1450,6 +1474,37 @@ def test_protected_sql_sparse_and_public_ranking_across_native_batches(require_n
             assert table.select(read, query, [minimum], decrypt=True)["rows"] == [
                 [key, str(len(value))] for key, _, value in window
             ]
+
+        def measured(sql, parameters=()):
+            response = table.select(read, "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) " + sql, parameters, decrypt=True)
+            (raw,) = response["rows"][0]
+            assert all(value.hex() not in raw for value in notes)
+            runtime = json.loads(raw)["runtime"]
+            return runtime["result_rows"], [node for node in runtime["nodes"] if node.get("managed_access")]
+
+        # Public conditions precede private materialization, including
+        # across scan pages with no matches. Each bind gets a fresh cut.
+        by_status = "SELECT notes FROM reports WHERE visits = $1"
+        for status in (3, 99, 3):
+            hits, (scan,) = measured(by_status, [status])
+            assert hits == sum(visits == status for _, visits, _ in rows)
+            assert scan["managed_access"]["public_conditions"] == 1
+            assert scan["managed_work"]["records_examined"] == len(rows)
+            assert scan["managed_work"]["decrypted_cells"] == hits
+        # The response is a single plan row. Execution can drain more
+        # than 128 rows but cannot widen the statement's work budget.
+        hits, (scan,) = measured("SELECT notes FROM reports")
+        assert hits == len(rows) == scan["managed_work"]["decrypted_cells"]
+        hits, (scan,) = measured(query, [0])
+        assert hits == 60
+        assert scan["managed_work"]["public_scores"] == len(rows)
+        assert scan["managed_work"]["decrypted_cells"] == 64
+        for prefix in ("EXPLAIN ", "EXPLAIN ANALYZE "):
+            for sql in ("DELETE FROM reports", "SELECT visits FROM reports FOR UPDATE"):
+                with pytest.raises(af.errors.AntflyError):
+                    table.select(read, prefix + sql, decrypt=True)
+            with pytest.raises(af.errors.AntflyError):
+                table.select(read, prefix + "SELECT notes FROM reports")
         grouped = "SELECT octet_length(notes), count(*) FROM reports GROUP BY notes"
         actual = sorted(table.select(read, grouped, decrypt=True)["rows"])
         assert actual == [[str(len(note)), str(sum(value == note for _, _, value in rows))] for note in notes]
@@ -1458,12 +1513,168 @@ def test_protected_sql_sparse_and_public_ranking_across_native_batches(require_n
             "WHERE a._id IN ('r000','r001') AND b._id IN ('r005','r006','r007') ORDER BY a._id"
         )
         assert table.select(read, joined, decrypt=True)["rows"] == [["r000", "r005"], ["r001", "r006"]]
+        # The equality key is public. Many rows have no partner and
+        # two build rows share a key. Keep the multiplicity of both
+        # matches, then apply the private residual.
+        partners = [rows[i] for i in (0, 9, 10)]
+        join = (
+            "SELECT a._id,b._id,octet_length(a.notes) FROM reports a JOIN reports b "
+            "ON a.visits=b.visits WHERE b._id IN ('r000','r009','r010') "
+            "AND octet_length(a.notes)>$1 ORDER BY a._id,b._id"
+        )
+        for size in (4608, 4611, 4608):
+            expected = [
+                [key, bkey, str(len(value))]
+                for key, visits, value in rows
+                for bkey, build_visits, _ in partners
+                if visits == build_visits and len(value) > size
+            ]
+            assert table.select(read, join, [size], decrypt=True)["rows"] == expected
+        hits, scans = measured(join, [0])
+        visits = {row[1] for row in partners}
+        assert hits == sum(left[1] == right[1] for left in rows for right in partners)
+        (probe,) = [scan for scan in scans if scan["managed_access"]["private_cells_per_row"]]
+        work = probe["managed_work"]
+        # A wide projection examines the next record before it knows
+        # that it won't fit. Charge one retry per byte-limited page.
+        assert work["owner_pages"] > 1
+        assert work["records_examined"] == len(rows) + work["owner_pages"] - 1
+        assert work["decrypted_cells"] == sum(row[1] in visits for row in rows)
+        (build,) = [scan for scan in scans if scan is not probe]
+        assert build["managed_work"]["primary_lookups"] == len(partners)
+        assert build["managed_work"]["decrypted_cells"] == 0
+        outer = (
+            "SELECT a._id,b._id,octet_length(a.notes) FROM reports a LEFT JOIN reports b "
+            "ON a.visits=b.visits AND b._id='r000' ORDER BY a._id"
+        )
+        preserved = []
+        for offset in range(0, len(rows), 64):
+            preserved.extend(table.select(read, f"{outer} LIMIT 64 OFFSET {offset}", decrypt=True)["rows"])
+        assert preserved == [[key, "r000" if visits == 0 else None, str(len(value))] for key, visits, value in rows]
         db.set_protected_table_revisions(8, 4)
         with pytest.raises(af.errors.InvalidArgumentError):
             table.select(read, query, [9], decrypt=True)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            measured(by_status, [99])
         public = _proof(secret, policy, [reader], "read", relational=True, auth_revision=8)
         with pytest.raises(af.errors.InvalidArgumentError):
             table.select(public, joined, decrypt=True)
+
+
+def test_protected_sql_owner_limits_and_encrypted_spill(require_native, tmp_path):
+    """An owner can raise the output cap without unbounding scans or decryption."""
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    reader, writer, decryptor = (digit * 32 for digit in "123")
+    grants = json.dumps({"field": "notes", "read_role": reader, "write_role": writer, "decrypt_role": decryptor})
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    path = tmp_path / "protected"
+    statement = "SELECT a._id,b._id FROM reports a JOIN reports b ON a.notes=b.notes ORDER BY a._id,b._id"
+    count = 176
+    width = 32 * 1024
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        for bad in (
+            {"memory_bytes": 0},
+            {"records": 0},
+            {"owner_pages": 0},
+            {"result_rows": 0},
+            {"result_rows": 4097},
+            {"encrypted_spill": {"directory": "relative", "max_bytes": 1024}},
+            {"encrypted_spill": {"directory": str(scratch), "max_bytes": 0}},
+        ):
+            with pytest.raises(af.errors.InvalidArgumentError):
+                db.configure_protected_tables({**options, "sql_limits": bad}, signing_secret=secret)
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.sql(
+            "CREATE TABLE reports(visits BIGINT NOT NULL, notes BYTEA NOT NULL) "
+            f"WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='{grants}')"
+        )
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        for i in range(count):
+            if i % 16 == 0:
+                write = _proof(secret, policy, [writer], "write", relational=True)
+            value = i.to_bytes(4, "big") + secrets.token_bytes(width - 4)
+            table.put(write, f"r{i:03d}", {"visits": i}, private_bytes=value)
+        read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+        with pytest.raises(af.errors.InvalidArgumentError, match="SqlResultTooLarge"):
+            table.select(read, "SELECT _id FROM reports")
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        # Both aliases draw from this one budget, even on a miss.
+        db.configure_protected_tables(
+            {**options, "sql_limits": {"records": 1, "result_rows": 4096}}, signing_secret=secret
+        )
+        table = db.protected_table("reports")
+        read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+        probe = "SELECT a._id FROM reports a JOIN reports b ON a.visits=b.visits WHERE a._id='r000' AND b._id='r000'"
+        with pytest.raises(af.errors.AntflyError, match="SqlProgramLimitExceeded"):
+            table.select(read, probe, decrypt=True)
+        assert table.select(read, "SELECT _id FROM reports WHERE _id='r000'")["rows"] == [["r000"]]
+        singleton = "SELECT COUNT(*) FROM reports WHERE _id >= 'r175'"
+        assert table.select(read, singleton)["rows"] == [["1"]]
+        with pytest.raises(af.errors.AntflyError, match="SqlProgramLimitExceeded"):
+            table.select(read, "SELECT COUNT(*) FROM reports WHERE _id >= 'r174'")
+    # A primary batch can issue all 16 lookups before the 256 KiB
+    # delivery target cuts it short. The remaining prefix needs another
+    # physical lookup even though the logical row count did not change.
+    keys = ", ".join(f"'r{i:03d}'" for i in range(16))
+    output = "SELECT r._id, octet_length(r.notes) FROM reports AS r"
+    sparse = f"{output} WHERE r._id IN ({keys}) ORDER BY r._id"
+    ranked = f"{output} ORDER BY r.visits DESC, r._id LIMIT 16"
+    for sql, scans, order in ((sparse, 0, range(16)), (ranked, count, range(count - 1, count - 17, -1))):
+        for allowance in (16, 32):
+            with af.open(path, storage=af.Storage.DIRECTORY) as db:
+                limits = {"records": scans + allowance}
+                db.configure_protected_tables({**options, "sql_limits": limits}, signing_secret=secret)
+                table = db.protected_table("reports")
+                read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+                if allowance == 16:
+                    with pytest.raises(af.errors.AntflyError, match="SqlProgramLimitExceeded"):
+                        table.select(read, sql, decrypt=True)
+                else:
+                    assert table.select(read, sql, decrypt=True)["rows"] == [[f"r{i:03d}", str(width)] for i in order]
+    # The complete private hash build exceeds the managed in-memory
+    # build allowance. A tiny scratch quota must fail rather than falling
+    # back to a plaintext run or silently truncating the result.
+    for limit in (1, 128 * 1024 * 1024):
+        with af.open(path, storage=af.Storage.DIRECTORY) as db:
+            limits = {
+                "memory_bytes": 32 * 1024 * 1024,
+                "result_rows": count,
+                "encrypted_spill": {"directory": str(scratch), "max_bytes": limit},
+            }
+            db.configure_protected_tables({**options, "sql_limits": limits}, signing_secret=secret)
+            table = db.protected_table("reports")
+            read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+            if limit == 1:
+                with pytest.raises(af.errors.AntflyError, match="SqlProgramLimitExceeded"):
+                    table.select(read, statement, decrypt=True)
+            else:
+                assert table.select(read, statement, decrypt=True)["rows"] == [
+                    [f"r{i:03d}", f"r{i:03d}"] for i in range(count)
+                ]
+            assert list(scratch.iterdir()) == []
+            db.set_protected_table_revisions(8, 4)
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.select(read, statement, decrypt=True)
+
+
+def _indexed_report_schema():
+    roles, schema = _signed_table_schema(True)
+    index_reader = "4" * 32
+    schema["managed_encryption"]["index_read_roles"] = [{"index": "by_visits", "role": index_reader}]
+    schema["relational_indexes"] = [{"name": "by_visits", "keys": [{"column": "visits"}]}]
+    return (*roles, index_reader), schema
 
 
 def test_named_relational_index_roles_survive_archive_and_restore(require_native, tmp_path):
@@ -1480,31 +1691,8 @@ def test_named_relational_index_roles_survive_archive_and_restore(require_native
         "file_keyring": str(write_ring(tmp_path / "file.keys")),
         "field_keyring": str(write_ring(tmp_path / "field.keys")),
     }
-    reader, writer, decryptor, index_reader = (digit * 32 for digit in "1234")
+    (reader, writer, decryptor, index_reader), schema = _indexed_report_schema()
     index_grants = [{"index": "by_visits", "role": index_reader}]
-    schema = {
-        "storage_mode": "protected_relational",
-        "version": 1,
-        "default_type": "row",
-        "managed_encryption": {
-            "field": "notes",
-            "read_role": reader,
-            "write_role": writer,
-            "decrypt_role": decryptor,
-            "index_read_roles": index_grants,
-        },
-        "relational_indexes": [{"name": "by_visits", "keys": [{"column": "visits"}]}],
-        "document_schemas": {
-            "row": {
-                "schema": {
-                    "type": "object",
-                    "properties": {"visits": {"type": "integer"}, "notes": {"type": "blob"}},
-                    "required": ["visits", "notes"],
-                    "additionalProperties": False,
-                },
-            },
-        },
-    }
     source = tmp_path / "source"
     with af.open(source, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
@@ -1516,6 +1704,8 @@ def test_named_relational_index_roles_survive_archive_and_restore(require_native
         indexed_read = _proof(secret, policy, [reader, index_reader], "read", relational=True)
         write = _proof(secret, policy, [writer], "write", relational=True)
         table.put(write, "one", {"visits": 3}, private_bytes=b"private")
+        for i in range(16):
+            table.put(write, f"a{i:03d}", {"visits": 4 if i % 2 == 0 else 2}, private_bytes=b"private")
         query = "SELECT visits FROM reports WHERE visits = $1"
         for proof in (read, indexed_read):
             assert table.select(proof, query, [3])["rows"] == [["3"]]
@@ -1529,6 +1719,29 @@ def test_named_relational_index_roles_survive_archive_and_restore(require_native
         assert table.policy()["policy"]["index_read_roles"] == index_grants
         for proof in (read, indexed_read):
             assert table.select(proof, query, [3])["rows"] == [["3"]]
+        # Both roles can decrypt the output. Only the indexed role can
+        # sample by_visits or use its postings inside the requested span.
+        base = (
+            "SELECT r._id, octet_length(r.notes) FROM reports r "
+            "WHERE r._id >= 'a002' AND r._id < 'a014' AND r.visits = $1 "
+        )
+        expected = [[f"a{i:03d}", "7"] for i in range(2, 14, 2)]
+        for allowed in (False, True, False):
+            access = [reader, decryptor] + ([index_reader] if allowed else [])
+            token = _proof(secret, policy, access, "read", relational=True)
+            for ranked in (False, True):
+                sql = base + ("ORDER BY r.visits DESC, r._id LIMIT 2" if ranked else "ORDER BY r._id")
+                assert table.select(token, sql, [4], decrypt=True)["rows"] == (expected[:2] if ranked else expected)
+                (raw,) = table.select(token, "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) " + sql, [4], decrypt=True)[
+                    "rows"
+                ][0]
+                (scan,) = [node for node in json.loads(raw)["runtime"]["nodes"] if node.get("managed_access")]
+                assert scan["managed_access"]["path"] == ("public_index" if allowed else "range")
+                work = scan["managed_work"]
+                assert work["records_examined"] == (6 if allowed else 12) + (2 if ranked else 0)
+                assert work["decrypted_cells"] == (2 if ranked else 6)
+                assert work["public_scores"] == (6 if ranked else 0)
+                assert "by_visits" not in raw and b"private".hex() not in raw
 
 
 def test_named_enrollment_resumes_reserved_ids_after_cold_interruption(require_native, tmp_path):

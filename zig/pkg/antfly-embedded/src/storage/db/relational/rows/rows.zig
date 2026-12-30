@@ -109,7 +109,6 @@ pub const Reader = struct {
     authenticated: bool,
     include_primary_digest: bool,
     prefer_stored_relational_version: bool,
-    resolve_primary_end: bool,
     include_cursor: bool,
     reverse: bool,
     cursor_identity: ?[row_cursor_codec.identity_len]u8,
@@ -534,7 +533,6 @@ pub const Reader = struct {
             .authenticated = authenticated,
             .include_primary_digest = request.include_primary_digest,
             .prefer_stored_relational_version = request.prefer_stored_relational_version,
-            .resolve_primary_end = request.resolve_primary_end,
             .include_cursor = request.include_cursor and selected_index != null,
             .reverse = request.reverse,
             .cursor_identity = cursor_identity,
@@ -875,11 +873,12 @@ pub const Reader = struct {
     /// Bounded ranked microbatch. Sorted physical lookups share source probes;
     /// rows are decoded in ranking order and stop at the delivery byte target.
     /// Returned payloads own their bytes independently of the temporary batch.
-    pub fn lookupSqlBatch(self: *Reader, alloc: Allocator, documents: []const []const u8, layout: *const Source.catalog.Row.TypedLayout, max_bytes: usize) !Hydrated {
-        return self.lookupBatchFormat(alloc, documents, max_bytes, true, layout);
+    pub fn lookupSqlBatch(self: *Reader, alloc: Allocator, documents: []const []const u8, layout: *const Source.catalog.Row.TypedLayout, budget: Types.reader_values.LookupBudget) !Hydrated {
+        return self.lookupBatchFormat(alloc, documents, budget, true, layout);
     }
 
-    fn lookupBatchFormat(self: *Reader, alloc: Allocator, documents: []const []const u8, max_bytes: usize, comptime native_cells: bool, layout: ?*const Source.catalog.Row.TypedLayout) !Hydrated {
+    fn lookupBatchFormat(self: *Reader, alloc: Allocator, documents: []const []const u8, budget: Types.reader_values.LookupBudget, comptime native_cells: bool, layout: ?*const Source.catalog.Row.TypedLayout) !Hydrated {
+        const max_bytes = budget.target_bytes;
         if (self.index != null or documents.len == 0 or documents.len > 64 or max_bytes == 0) return error.InvalidRelationalRowsRequest;
         if (self.row_policy_lease) |*lease| try lease.checkAt(@intCast(@divFloor(time.realtimeNs(), std.time.ns_per_s)));
         const SourceBudget = Source.sql_memory_budget;
@@ -901,8 +900,11 @@ pub const Reader = struct {
         var predicate_scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer predicate_scratch.deinit();
         var requested = documents.len;
+        var attempted: usize = 0;
         var source_limit: usize = 2 * 1024 * 1024;
         while (true) {
+            requested = @min(requested, budget.records - attempted);
+            if (requested == 0) return error.SqlProgramLimitExceeded;
             var source_budget: SourceBudget = .{ .backing = self.alloc, .limit = source_limit };
             var scratch = std.heap.ArenaAllocator.init(source_budget.allocator());
             defer scratch.deinit();
@@ -927,6 +929,9 @@ pub const Reader = struct {
                 return err;
             };
             defer scope.close();
+            // The provider may have probed every key before returning an
+            // allocation failure. Never refund a dispatched read on retry.
+            attempted += requested;
             scope.getManySorted(keys[0..requested], sorted[0..requested]) catch |err| {
                 if (err == error.OutOfMemory and source_budget.isExhausted()) {
                     if (Retry.shrink(&requested, &source_limit)) continue;
@@ -953,7 +958,7 @@ pub const Reader = struct {
                 }
                 if (bytes >= max_bytes) break;
             }
-            return .{ .rows = rows[0..count], .consumed = count, .output_bytes = bytes };
+            return .{ .rows = rows[0..count], .consumed = count, .primary_lookups = attempted, .output_bytes = bytes };
         }
     }
 
@@ -1403,7 +1408,7 @@ pub const Reader = struct {
         // cursor key. The locator may already have consumed a companion.
         // Use the same successor and exclusive upper bound as the next
         // page, without decoding another row or advancing the saved cut.
-        if (!exhausted and !row_deferred and self.index == null and self.resolve_primary_end and validation == null and visitor == null) {
+        if (!exhausted and !row_deferred and self.index == null and budget.resolve_primary_end and validation == null and visitor == null) {
             const bound = try internal.documentPrefixSuccessor(alloc, &successor, continuation.items);
             exhausted = std.mem.order(u8, bound, self.upper) != .lt or (try cursor.seekAtOrAfter(bound)) == null;
         }
@@ -1462,7 +1467,7 @@ pub const Reader = struct {
 /// Owner-only storage hydration behind DB.getCypherPinnedDocuments. This is
 /// never an additional consumer Reader method or a cross-runtime callback.
 pub fn lookupCypherBatch(reader: *Reader, alloc: Allocator, documents: []const []const u8, max_bytes: usize) anyerror!Reader.Hydrated {
-    return reader.lookupBatchFormat(alloc, documents, max_bytes, false, null);
+    return reader.lookupBatchFormat(alloc, documents, .{ .target_bytes = max_bytes }, false, null);
 }
 
 /// Owner-only synchronous consumption: page and primary borrows never cross the

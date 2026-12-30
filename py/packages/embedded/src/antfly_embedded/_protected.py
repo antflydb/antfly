@@ -564,7 +564,9 @@ class ProtectedTable:
 
         The signed read proof must grant decryption. Its column projection
         also restricts filters and expressions. Direct bytea results use
-        PostgreSQL hexadecimal text. Treat the returned data as plaintext.
+        PostgreSQL hexadecimal text. EXPLAIN ANALYZE returns a single plan
+        row with the measured work for a permitted SELECT. Treat returned
+        data as plaintext.
         """
         if not isinstance(decrypt, bool):
             raise TypeError("decrypt must be a bool")

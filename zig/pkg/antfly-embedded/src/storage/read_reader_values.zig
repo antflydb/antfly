@@ -23,7 +23,21 @@ pub const ExpressionKeyIdentity = @import("relational_index.zig").ExpressionKeyI
 
 pub const TypedLayout = @import("../sql/catalog.zig").Row.TypedLayout;
 pub const OrdinalRowView = codec.OrdinalRowView;
-pub const Hydrated = struct { rows: []const ?@import("read_session_values.zig").Row, consumed: usize, output_bytes: usize };
+pub const LookupBudget = struct {
+    /// A soft delivery target. A single row may exceed it.
+    target_bytes: usize,
+    /// Includes every key passed to a physical batch, even on retry.
+    records: usize = std.math.maxInt(usize),
+};
+
+pub const Hydrated = struct {
+    rows: []const ?@import("read_session_values.zig").Row,
+    /// Input prefix delivered (including misses), used only for continuation.
+    consumed: usize,
+    /// All primary probes issued, including any not delivered on this page.
+    primary_lookups: usize,
+    output_bytes: usize,
+};
 
 pub const Value = tuples.Value;
 pub const Condition = predicates.Condition;
@@ -69,9 +83,6 @@ pub const Request = struct {
     /// ascending primary order only for a single exact index tuple.
     /// The explicit allowlist also limits the planner's cardinality probes.
     primary_ordered_equality: bool = false,
-    /// A retained caller with a finite statement budget cannot spend
-    /// another record just to discover that the last page was full.
-    resolve_primary_end: bool = false,
     /// A null list leaves the ordinary index planner unrestricted.
     allowed_indexes: ?[]const []const u8 = null,
     after: ?[]const u8 = null,

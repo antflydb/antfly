@@ -237,8 +237,8 @@ pub fn readerNextTyped(handle: contract.Handle, alloc: A, io: ?std.Io, budget: R
     errdefer page.deinit();
     return ownPage(page, alloc);
 }
-pub fn readerLookupBatch(handle: contract.Handle, alloc: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, max_bytes: usize) !ReaderValues.Hydrated {
-    const result = try (try handle.resolve(.reader, ReaderOwner)).value.lookupSqlBatch(alloc, keys, layout, max_bytes);
+pub fn readerLookupBatch(handle: contract.Handle, alloc: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, budget: ReaderValues.LookupBudget) !ReaderValues.Hydrated {
+    const result = try (try handle.resolve(.reader, ReaderOwner)).value.lookupSqlBatch(alloc, keys, layout, budget);
     for (result.rows) |row| if (row) |value| try validateExportedRow(value);
     return result;
 }
@@ -369,14 +369,14 @@ const Adapters = struct {
         var receiver: ?contract.IoReceiver = if (io) |borrow| borrow.receive() catch |err| return failure(Rows.Page, err) else null;
         return .{ .value = provider.readerNextTyped(h, a, if (receiver) |*value| value.io() else null, budget) catch |err| return failure(Rows.Page, err) };
     }
-    fn relationalLookupBatch(h: contract.Handle, a: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, max_bytes: usize) Outcome(ReaderValues.Hydrated) {
+    fn relationalLookupBatch(h: contract.Handle, a: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, budget: ReaderValues.LookupBudget) Outcome(ReaderValues.Hydrated) {
         const session = h.resolve(.relational, Relational) catch |err| return failure(ReaderValues.Hydrated, err);
-        const batch = session.lookupSqlBatch(a, keys, layout, max_bytes) catch |err| return failure(ReaderValues.Hydrated, err);
+        const batch = session.lookupSqlBatch(a, keys, layout, budget) catch |err| return failure(ReaderValues.Hydrated, err);
         for (batch.rows) |row| if (row) |value| validateExportedRow(value) catch |err| return failure(ReaderValues.Hydrated, err);
         return .{ .value = batch };
     }
-    fn readerLookupBatch(h: contract.Handle, a: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, max_bytes: usize) Outcome(ReaderValues.Hydrated) {
-        return .{ .value = provider.readerLookupBatch(h, a, keys, layout, max_bytes) catch |err| return failure(ReaderValues.Hydrated, err) };
+    fn readerLookupBatch(h: contract.Handle, a: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, budget: ReaderValues.LookupBudget) Outcome(ReaderValues.Hydrated) {
+        return .{ .value = provider.readerLookupBatch(h, a, keys, layout, budget) catch |err| return failure(ReaderValues.Hydrated, err) };
     }
     fn readerOrderedApplyReceipt(h: contract.Handle) Outcome(?types.OrderedApplyReceipt) {
         const owner = h.resolve(.reader, ReaderOwner) catch |err| return failure(?types.OrderedApplyReceipt, err);

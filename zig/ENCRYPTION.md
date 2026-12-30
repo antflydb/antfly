@@ -8445,7 +8445,7 @@ attachment is part of the authenticated enrollment and travels with an
 encrypted directory archive. Distributed protected table enrollment
 rejects this option until it can serve the index through the same policy.
 
-Embedded SQL can query public columns through `queryPublic(allocator, read_proof, sql, parameters)`. For example, `SELECT visits FROM vitals WHERE visits = $1` binds an integer parameter and reads one native statement snapshot. The SQL catalog exposes public columns and the virtual row identity. Private binary columns stay inaccessible to SQL projection and predicates. This entry point accepts read-only SELECT statements, disables disk spill and requires no private-column key provider. For this standalone file, use the native owner for SQL and a closed physical copy with the enrolled grants for recovery. Generic file opens and logical restore staging remain closed. [Native protected column schema](pkg/antfly-embedded/src/storage/lite/protected_column_schema.zig)
+Embedded SQL can query public columns through `queryPublic(allocator, read_proof, sql, parameters)`. For example, `SELECT visits FROM vitals WHERE visits = $1` binds an integer parameter and reads one native statement snapshot. The SQL catalog exposes public columns and the virtual row identity. Private binary columns stay inaccessible to SQL projection and predicates. This entry point accepts read-only SELECT statements, keeps spill disabled by default and requires no private-column key provider. For this standalone file, use the native owner for SQL and a closed physical copy with the enrolled grants for recovery. Generic file opens and logical restore staging remain closed. [Native protected column schema](pkg/antfly-embedded/src/storage/lite/protected_column_schema.zig)
 
 The Zig owner also exposes `ColumnTable.queryProtected(allocator, proof,
 sql, parameters)`. Supply a live read and decrypt grant. Only authorized
@@ -8460,10 +8460,21 @@ index, then fetch selected keys and compare their versions on that same
 snapshot. The SQL executor applies the final order and offset. For a
 private residual it must evaluate every eligible row.
 
-Both Lite entry points run with disk spill disabled. They share a work
-budget across aliases, keep the keys and scores in bounded memory and
-release the storage page with its final SQL consumer. A result exceeding
-the memory limit fails. The Lite grant test checks that a swapped
+When a native join uses direct public keys on both sides, the embedded
+owner can check a row against the existing in-memory hash table before
+decrypting it. Only a probe whose unmatched rows can be discarded uses
+this shortcut. SQL still checks equality and every residual on candidates.
+A spilled build, a computed or private key, or a preserved probe uses
+ordinary execution. A private query never sends a runtime filter to
+another owner.
+
+Both Lite entry points share a work budget across aliases, keep keys
+and scores in bounded memory and release each storage page with its
+last SQL consumer. The default is memory-only. The host can opt into
+[bounded encrypted spill](CAPI.md#database-sql) in `Config.sql_limits`
+or the named table authority. That setting stays local to this handle.
+A result must still fit the output and memory limits. The Lite grant
+test checks that a swapped
 envelope fails authentication when selected and stays unopened outside
 a requested prefix interval. `queryPublic` remains public-only.
 
@@ -9045,8 +9056,10 @@ A filter that happens to match no rows cannot substitute for a grant.
   through an inner join. A one-sided outer join can pass it only from
   the preserved input to a nullable leaf. SQL still checks the join and
   its residuals. No value from a build row is forwarded by this rule.
-- A retained owner can use an explicitly permitted public equality index
-  when it is ready in the captured schema. All tuple keys must be fixed
+- Both embedded and clustered owners [select from the granted indexes](pkg/antfly-embedded/src/storage/lite/protected_column_schema.zig)
+  before checking readiness or sampling postings. Within a primary-key
+  span, the owner can use a public equality index when it is ready in
+  the captured schema. All tuple keys must be fixed
   before the posting list has primary-key order. The owner bounds both
   sampling and scanning by the intersection of the statement interval
   and the shard. For indexed public scoring, each posting loads the primary
@@ -9088,7 +9101,10 @@ A filter that happens to match no rows cannot substitute for a grant.
   rechecks its grant when serving the next page.
 
 Use `EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF)` to inspect `managed_access`
-on each captured scan. It reports the requested path, public conditions,
+on each captured scan. An embedded scan reports `public_index` if the
+owner selected a permitted posting list, including for public scoring.
+It omits the index name. Other scans report the requested path. The
+access description includes public conditions,
 projected public columns, private cells per row and candidate limit per
 shard. A zero candidate limit means ordinary execution. The runtime
 `row_upper_bound` constrains rows delivered by the cursor.
@@ -9116,10 +9132,37 @@ takes the smaller of the remaining record allowance and 1,024. Exhaustion
 fails the statement. No partial top-K result is accepted. When the
 final primary page exactly fills its budget, the reader checks for the
 next document family without opening another value. A filtered-out
-record still counts as a visit. The data server
+record still counts as a visit. An embedded managed lookup charges the
+whole dispatched key batch, including misses, keys beyond the returned
+prefix and probes retried after source memory pressure. Only the
+delivered prefix advances the cursor. The next batch shrinks to fit
+the observed page. A managed primary scan can discover the end of its
+range with a key-only seek on the same snapshot. The data server
 charges retained candidate keys, scores and sparse keys to its SQL memory
 budget before opening the cursor. A revoked borrow holds that charge until
 its final release. Response scratch has a separate request lifetime.
+
+To reproduce the comparison, run the [managed SQL benchmark](../scripts/bench/managed_sql_encryption.py)
+from the checkout with the embedded SDK test dependencies. Use a private
+scratch directory on an encrypted volume and the library digest recorded
+by the package build. For timings, use a stripped ReleaseFast library
+built with local inference disabled.
+
+```sh
+python3 scripts/bench/managed_sql_encryption.py \
+  --library "$ANTFLY_LIBRARY" --sha256 "$EXPECTED_LIBRARY_SHA256" \
+  --scratch "$PRIVATE_SCRATCH" --rows 4096 --payload-bytes 1024 --trials 3
+```
+
+`--check` verifies results and counters without recording latency. The
+harness repeats a selective predicate with and without an index grant,
+checks a miss and a public top-K, then runs public and protected joins
+and a grouped private expression. It verifies every result against the
+generated input. The samples include the warm SDK call, binding and
+fetch. The separate `EXPLAIN ANALYZE` supplies the plan counters.
+`retained_peak_bytes` covers SQL operator allocations, excluding storage
+caches and process overhead. All runs use the same 32 MiB SQL limit and
+512 MiB encrypted spill allowance.
 
 For a managed document key lookup, pass an exact public term such as
 `{"term":{"status":"active"}}` in `filter_query`. The owner accepts a single
@@ -9140,7 +9183,18 @@ envelopes on the same snapshot. Narrowing the source never expands
 decrypt authority. Wildcards and exclusions keep the full source and
 use the same final mask. Point lookups check the request deadline
 at the primary read, after field key lookup and before each decryption.
-They check the grant and cancellation on a miss too. See the
+They check the grant and cancellation on a miss too.
+
+Each [point plan](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
+borrows a single verified grant. It checks framing on all enrolled paths
+and admits the selected plaintext plus one decoded envelope before
+requesting the field key. The selected cells remain live until the owner
+encodes the projected result into a single bounded allocation. A filtered
+miss uses no decryption allowance and publishes no version. Local
+`DocumentWork` counts primary probes, matches, admitted decryption bytes,
+cells opened and result bytes. The caller can lower the
+[owner limits](CAPI.md#database-sql) independently of grants.
+See the
 [Python example](../py/packages/sdk/README.md) and
 [owner checks](pkg/antfly-embedded/src/storage/lite/protected_document_filter.zig).
 

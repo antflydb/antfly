@@ -91,10 +91,7 @@ fn validate(a: std.mem.Allocator, json: []const u8, protected: []const []const u
     var filter = try wire.parseFilter(a, json);
     defer filter.deinit();
     for (filter.referencedPaths()) |path| {
-        for (protected) |private| {
-            if (std.mem.eql(u8, path, private) or definition.ancestorPath(path, private) or
-                definition.ancestorPath(private, path)) return error.Forbidden;
-        }
+        if (definition.classifyPath(protected, path) != .public) return error.Forbidden;
     }
 }
 
