@@ -2917,13 +2917,14 @@ test "greedy fallback consumes one KV append from a declined pipelined step" {
     try std.testing.expectError(error.InvalidDecodePosition, context.beginGreedyDecodeStep(870, .paged_decode));
 }
 
-test "the live executor leaves Gemma 4 E4B text to the pipeline's planned route and keeps other Gemma models" {
+test "the live executor keeps other Gemma models and leaves 26B-A4B to the pipeline's planned route" {
     if (platform.env.getenv("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR") != null) return error.SkipZigTest;
+    // E2B and E4B are declined by `supportsSession` (their donor layers), for
+    // text and media; the family policy here keeps other Gemma models.
     var config = gpt_mod.Config{
         .family = .gemma,
         .hidden_size = 2560,
         .num_hidden_layers = 42,
-        .num_kv_shared_layers = 18,
         .num_attention_heads = 8,
         .num_key_value_heads = 2,
         .attention_head_dim = 256,
@@ -2932,8 +2933,6 @@ test "the live executor leaves Gemma 4 E4B text to the pipeline's planned route 
         .sliding_window = 512,
         .sliding_window_pattern = 6,
     };
-    try std.testing.expect(!servesConfig(config));
-    config.num_kv_shared_layers = 0;
     try std.testing.expect(servesConfig(config));
     config.family = .qwen3;
     try std.testing.expect(!servesConfig(config));
