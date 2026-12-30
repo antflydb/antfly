@@ -1529,6 +1529,8 @@ pub const Detail = enum(c_int) {
     identified_receipt_absent = 1396,
     sync_policy_unsatisfied = 1397,
     timeline_topology_busy = 1398,
+    no_space_left = 1399,
+    disk_quota = 1400,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2387,6 +2389,10 @@ pub fn statusFromError(err: anyerror) Status {
         error.SystemFdQuotaExceeded => status(.retryable, .system_fd_quota_exceeded),
         error.StorageDescriptorPressure => status(.retryable, .storage_descriptor_pressure),
         error.InputOutput => status(.internal, .input_output),
+        // A storage callback can fail after an append. Only its caller
+        // knows whether the operation has an ordered replay receipt.
+        error.NoSpaceLeft => status(.internal, .no_space_left),
+        error.DiskQuota => status(.internal, .disk_quota),
         error.ResourceRequestTooLarge => status(.invalid_argument, .resource_request_too_large),
         error.ResourceTemporarilyUnavailable => status(.retryable, .resource_temporarily_unavailable),
         error.ConcurrencyUnavailable => status(.retryable, .concurrency_unavailable),
@@ -4004,6 +4010,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .system_fd_quota_exceeded => "SystemFdQuotaExceeded",
         .storage_descriptor_pressure => "StorageDescriptorPressure",
         .input_output => "InputOutput",
+        .no_space_left => "NoSpaceLeft",
+        .disk_quota => "DiskQuota",
         .invalid_graph_edges => "InvalidGraphEdges",
         .invalid_table_index_metadata => "InvalidTableIndexMetadata",
         .transaction_begin_failed => "TransactionBeginFailed",
@@ -5457,9 +5465,16 @@ test "descriptor exhaustion retains retryable public runtime identity" {
 }
 
 test "positional IO errors preserve identity without becoming retryable pressure" {
-    const value = statusFromError(error.InputOutput);
-    try std.testing.expectEqual(@backingInt(Code.internal), value.code);
-    try std.testing.expectEqual(error.InputOutput, errorFromStatus(value));
+    for ([_]anyerror{ error.InputOutput, error.NoSpaceLeft, error.DiskQuota }) |err| {
+        const value = statusFromError(err);
+        try std.testing.expectEqual(@backingInt(Code.internal), value.code);
+        try std.testing.expectEqual(err, errorFromStatus(value));
+        try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
+        try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{ .code = @backingInt(Code.retryable), .detail = value.detail }));
+    }
+    const replay = statusFromError(error.ApplyStorageFull);
+    try std.testing.expectEqual(@backingInt(Code.retryable), replay.code);
+    try std.testing.expectEqual(error.ApplyStorageFull, errorFromStatus(replay));
 }
 
 test "durable destination authorization denial survives runtime transport" {

@@ -5333,6 +5333,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, descriptor, decoded.needsGraphReplayIndexes(), position);
         defer lease.deinit();
         decoded.applied_row_commit = lease.owner().statementAtRaftEntryWithAdmission(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.topology_body orelse decoded.owner_control_body orelse decoded.participant_body orelse decoded.merge_copy_body orelse rows orelse "", position.term, position.index, .{ .worker = worker, .client = decoded.client_receipt }) catch |err| {
+            // Only the ordered storage owner is replayable here. Both inline
+            // and worker apply retain the committed (term, index) and retry
+            // the same projection, whose receipt is atomic with its effects.
+            // Do not classify raw capacity errors from the consensus WAL.
+            if (err == error.NoSpaceLeft or err == error.DiskQuota) return error.ApplyStorageFull;
             if (err == error.TimelineTopologyBusy and decoded.rows != null) {
                 decoded.control_rejection = error.IntegrityTopologyBusy;
                 lease.entry.apply_handoff_until_ns.store(0, .release);
