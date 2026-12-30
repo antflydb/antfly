@@ -3063,7 +3063,7 @@ pub const NativeGenerationPipeline = struct {
         request.appended_tokens = appended_tokens;
         if (appended_tokens == 0) return .{ .last_logits = logits };
         self.allocator.free(logits);
-        return self.executePrefill(tokens[restored_tokens..], tokens.len, restored_tokens, state, append_config, false, false);
+        return self.executePrefill(tokens[restored_tokens..], tokens.len, restored_tokens, state, append_config, false, false, null);
     }
 
     fn prepareNativeCheckpoint(self: *NativeGenerationPipeline, request: *decoder_checkpoint.PrepareRequest, tokens: []const i64, logits: []const f32, source: *const NativeDecodeState) !void {
@@ -3952,9 +3952,9 @@ pub const NativeGenerationPipeline = struct {
         else if (prepared_qwen3vl_prompt) |*prepared|
             try self.executePreparedQwen3VlPrefill(prepared, seq_len, decode_state, config, allow_prefill_greedy_token and !use_speculative and !has_any_grammar)
         else if (prepared_multimodal_prompt) |*prepared|
-            try self.executePreparedMultimodalPrefill(prepared, seq_len, decode_state, capture_mtp_prefill_hidden, config)
+            try self.executePreparedMultimodalPrefill(prepared, seq_len, decode_state, capture_mtp_prefill_hidden, config, allow_prefill_greedy_token)
         else
-            try self.executePrefill(prefill_ids, seq_len, cached_prompt_tokens, decode_state, config, allow_prefill_greedy_token, capture_mtp_prefill_hidden);
+            try self.executePrefill(prefill_ids, seq_len, cached_prompt_tokens, decode_state, config, allow_prefill_greedy_token, capture_mtp_prefill_hidden, null);
         if (prefill_parallel_rows) {
             self.cb.decoderRuntimeSetParallelRowKernels(false);
             prefill_parallel_rows = false;
@@ -5098,6 +5098,7 @@ pub const NativeGenerationPipeline = struct {
         config: GenerationConfig,
         allow_resident_greedy_token: bool,
         capture_last_hidden: bool,
+        prepared: ?PreparedPromptRows,
     ) !PrefillOutput {
         const work_trace = enableGenerationStageDebug();
         var work_complete = true;
@@ -5239,7 +5240,7 @@ pub const NativeGenerationPipeline = struct {
                 .{ cursor.uncoalesced_chunk_size, cursor.current_chunk_size, query_len },
             );
             prompt_runtime.prepareChunkWindow(request, cursor.current_chunk_size);
-            while (try cursor.next(if (self.scheduler_lease) |lease| lease.prefill_chunk_size else cursor.current_chunk_size)) |attempt| {
+            while (try cursor.next(try prefillChunkLimit(prepared, prefilled_tokens + cursor.processed, if (self.scheduler_lease) |lease| lease.prefill_chunk_size else cursor.current_chunk_size))) |attempt| {
                 defer cursor.cancel(attempt) catch {};
                 var direct_prefill_turn_acquired = false;
                 defer if (direct_prefill_turn_acquired) {
@@ -5251,6 +5252,9 @@ pub const NativeGenerationPipeline = struct {
                 // A planned chunk runs in this request's turn, as its planned
                 // decode steps do, rather than in the scheduler's batch.
                 const planned_prefill = self.plannedPrefillServes(decode_state, route.request, plannedRoundsRequested(config));
+                // Assembled media rows have no eager chunk route here, and a
+                // chunk plan that splits a visible span cannot serve them.
+                if (prepared != null and (!planned_prefill or splitsVisibleSpan(prepared, prefilled_tokens + attempt.start, attempt.total_end))) return error.UnsupportedPreparedRows;
                 const chunk = route.request.token_ids;
                 const known_tokens = if (route.request.kv_backing_tokens > total_chunk_end and self.cb.kind() == .metal) route.request.kv_backing_tokens else 0;
                 if (known_tokens != 0) decoder_prefill.holdKnownSequenceTokens(decode_state.kv_storage, known_tokens);
@@ -5285,7 +5289,7 @@ pub const NativeGenerationPipeline = struct {
                     }
                 }
                 const outcome: decoder_prefill.ChunkOutcome = if (planned_prefill)
-                    .{ .complete = try self.plannedPrefillChunk(route.request, decode_state, route.execution_mutex) }
+                    .{ .complete = try self.plannedPrefillChunk(route.request, decode_state, route.execution_mutex, prepared) }
                 else blk: {
                     var numerical = self.prefillRuntime(decode_state, route.execution_mutex);
                     break :blk try numerical.runChunk(route.request);
@@ -5396,7 +5400,20 @@ pub const NativeGenerationPipeline = struct {
         decode_state: *NativeDecodeState,
         capture_last_hidden: bool,
         config: GenerationConfig,
+        allow_resident_greedy_token: bool,
     ) !PrefillOutput {
+        if (self.plannedMediaPrefillServes(prepared, seq_len, decode_state, capture_last_hidden, config)) {
+            const assembled = prepared.input_embeddings orelse return error.InvalidPreparedPrompt;
+            prepared.input_embeddings = null;
+            const resident = try self.cb.ensureDeviceResidentOwned(assembled);
+            prepared.input_embeddings = resident;
+            debugGenerationStage("prepared media prefill planned rows={d} spans={d}", .{ seq_len, if (prepared.visible_spans) |spans| spans.len else 0 });
+            return self.executePrefill(prepared.token_ids[0..seq_len], seq_len, 0, decode_state, config, allow_resident_greedy_token, capture_last_hidden, .{
+                .embeddings = resident,
+                .ple_ids = (prepared.ple_token_ids orelse prepared.token_ids)[0..seq_len],
+                .visible_spans = prepared.visible_spans,
+            });
+        }
         var numerical = self.prefillRuntime(decode_state, directPrefillExecutionMutex(true, false, false, self.execution_lock));
         const plan = try numerical.planEmbeddingPrompt(.{
             .route = decoderRouteRequest(config),
@@ -6847,6 +6864,61 @@ pub const NativeGenerationPipeline = struct {
 
     const PlainKvOutput = union(enum) { logits: []f32, token: u32 };
 
+    /// A media prompt's assembled rows (`gemma3_mm.PreparedPrompt`) for its
+    /// planned prefill chunks: text embeddings mixed with projected image,
+    /// video or audio rows, `[prompt, hidden]` on the device.
+    const PreparedPromptRows = struct {
+        embeddings: ops.CT,
+        /// Every prompt row's per-layer embedding id.
+        ple_ids: []const i64,
+        /// Runs `[first, end)` that see each other on sliding layers.
+        visible_spans: ?[]const [2]u32 = null,
+
+        /// The spans that reach into rows `[start, end)`, or null. A chunk
+        /// never splits a span (`prefillChunkLimit`).
+        fn chunkSpans(spans: ?[]const [2]u32, start: usize, end: usize) ?[]const [2]u32 {
+            const runs = spans orelse return null;
+            var first: usize = 0;
+            while (first < runs.len and runs[first][1] <= start) first += 1;
+            var last = first;
+            while (last < runs.len and runs[last][0] < end) last += 1;
+            return if (last == first) null else runs[first..last];
+        }
+    };
+
+    /// The rows the next prompt chunk may take: `limit`, ending early so a
+    /// chunk never splits a visible span (its rows attend to later ones).
+    /// A span longer than `limit` cannot be prefilled in chunks this size.
+    fn prefillChunkLimit(prepared: ?PreparedPromptRows, processed: usize, limit: usize) !usize {
+        const rows = prepared orelse return limit;
+        const spans = rows.visible_spans orelse return limit;
+        var cut = processed + limit;
+        for (spans) |span| if (span[0] < cut and span[1] > cut) {
+            cut = @max(span[0], processed);
+        };
+        if (cut == processed) return error.UnsupportedPreparedRows;
+        return cut - processed;
+    }
+
+    /// Whether rows `[start, end)` cut through a visible span.
+    fn splitsVisibleSpan(prepared: ?PreparedPromptRows, start: usize, end: usize) bool {
+        const spans = (prepared orelse return false).visible_spans orelse return false;
+        for (spans) |span| if ((span[0] < start and span[1] > start) or (span[0] < end and span[1] > end)) return true;
+        return false;
+    }
+
+    /// Whether a prepared media prompt takes planned prefill chunks over the
+    /// sequence's paged KV (the text route's `plannedPrefillServes`), and
+    /// then planned decode steps.
+    fn plannedMediaPrefillServes(self: *const NativeGenerationPipeline, prepared: *const gemma3_mm.PreparedPrompt, seq_len: usize, decode_state: *const NativeDecodeState, capture_last_hidden: bool, config: GenerationConfig) bool {
+        if (self.cb.kind() != .metal or !self.plainKvEnabled() or self.compiledWholeModel()) return false;
+        if (self.draft_cb != null and !plannedRoundsRequested(config)) return false;
+        if (capture_last_hidden or prepared.attn_or_mask != null or prepared.input_embeddings == null) return false;
+        if (prepared.token_ids.len < seq_len or (prepared.ple_token_ids != null and prepared.ple_token_ids.?.len < seq_len)) return false;
+        if (prepared.visible_spans) |spans| if (spans.len != 0 and !self.cb.traits().cache_attention_visible_spans) return false;
+        return decode_state.isPaged() and seq_len > 1 and decode_state.total_tokens == 0;
+    }
+
     /// Reruns of a planned step whose recording assumed an optional entry
     /// would answer and it declined; each rerun asks the entries that
     /// declined so far.
@@ -6886,7 +6958,7 @@ pub const NativeGenerationPipeline = struct {
     /// first are guided. A model whose later layers read an earlier layer's
     /// KV runs them for the last row only, and not at all for a chunk whose
     /// output is the KV.
-    fn plannedPrefillChunk(self: *NativeGenerationPipeline, request: decoder_prefill.ChunkRequest, decode_state: *NativeDecodeState, mutex: ?*std.atomic.Mutex) !decoder_prefill.Output {
+    fn plannedPrefillChunk(self: *NativeGenerationPipeline, request: decoder_prefill.ChunkRequest, decode_state: *NativeDecodeState, mutex: ?*std.atomic.Mutex, prepared: ?PreparedPromptRows) !decoder_prefill.Output {
         var access: execution_control_mod.ExecutionAccess = if (mutex) |lock| self.executionAccess(lock) else .{ .io = self.io, .control = self.execution_control };
         var scope = try access.acquireScope();
         defer if (scope) |*value| value.deinit();
@@ -6900,7 +6972,16 @@ pub const NativeGenerationPipeline = struct {
         const start = end - chunk.len;
         plain.cache.positions = start;
         defer plain.cache.positions = decode_state.total_tokens;
-        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = end, .query_sequence_len = chunk.len, .kv_sequence_len = end, .plain_kv = &plain.cache, .position_delta = plain.position_delta };
+        // A media prompt's chunk reads its assembled rows. The slice is a
+        // new tensor every chunk: the plan names it by its role, so equal
+        // chunks of any prompt replay one recording.
+        const part: ?ops.CT = if (prepared) |rows| part: {
+            if (rows.ple_ids.len < end) return error.InvalidPreparedPrompt;
+            break :part try self.cb.sliceRows2D(self.allocator, rows.embeddings, start, chunk.len, self.gpt_config.hidden_size);
+        } else null;
+        defer if (part) |tensor| self.cb.free(tensor);
+        const spans = if (prepared) |rows| PreparedPromptRows.chunkSpans(rows.visible_spans, start, end) else null;
+        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = end, .query_sequence_len = chunk.len, .kv_sequence_len = end, .plain_kv = &plain.cache, .position_delta = plain.position_delta, .visible_spans = spans };
         const plan = plain.plan;
         // A chunk's first recording asks each optional entry: assuming the
         // answer would rerun the whole chunk for each entry that declines.
@@ -6910,9 +6991,14 @@ pub const NativeGenerationPipeline = struct {
         var forward = plan.backend();
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
-            plan.beginStepShifted(plan_mod.key("gpt-plain-prefill", &.{ chunk.len, @backingInt(request.output_intent) }), start, end, plain.position_delta);
+            plan.beginStepShifted(plan_mod.key("gpt-plain-prefill", &.{ chunk.len, @backingInt(request.output_intent), @intFromBool(part != null), if (spans) |runs| runs.len else 0 }), start, end, plain.position_delta);
             const failure: anyerror = blk: {
-                const out = gpt_arch.plainKvPrefill(&forward, self.allocator, self.gpt_config, chunk, &ctx, request.output_intent) catch |err| break :blk err;
+                const input: gpt_arch.PlainKvPrefillInput = if (part) |tensor| .{ .embeddings = .{
+                    .hidden = plan.adoptAs(tensor, plan_mod.key("gpt-plain-prefill-rows", &.{})) catch |err| break :blk err,
+                    .rows = chunk.len,
+                    .ple_ids = prepared.?.ple_ids[start..end],
+                } } else .{ .tokens = chunk };
+                const out = gpt_arch.plainKvPrefill(&forward, self.allocator, self.gpt_config, input, &ctx, request.output_intent) catch |err| break :blk err;
                 plan.end() catch |err| {
                     if (out.last_logits) |values| self.allocator.free(values);
                     break :blk err;

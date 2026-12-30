@@ -52,8 +52,13 @@ pub fn supportsPreparedMediaRuntime(config: gpt_mod.Config, dtype: runtime.kv.po
 }
 
 /// Profitability/promotion is separate from the provider's legal input forms.
+/// Gemma 4 E2B and E4B media prompts take the pipeline's planned prefill and
+/// decode; `ANTFLY_INFERENCE_METAL_PREPARED_MEDIA_RUNTIME=1` keeps them on the
+/// prepared runtime for comparison until it is deleted.
 pub fn prefersPreparedMediaRuntime(config: gpt_mod.Config, dtype: runtime.kv.pool.KvDType) bool {
-    return supportsPreparedMediaRuntime(config, dtype) and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREPARED_MEDIA_RUNTIME", true);
+    if (!supportsPreparedMediaRuntime(config, dtype)) return false;
+    if (metalKvOnlyDonorLayers(config) != null) return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREPARED_MEDIA_RUNTIME", false);
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREPARED_MEDIA_RUNTIME", true);
 }
 
 pub fn retainsPreparedPromptInputs(backend: runtime.kv.pool.BackendKind, config: gpt_mod.Config) bool {
@@ -502,7 +507,7 @@ test "Metal E2B dense layout qualifies for the prepared media runtime" {
     try std.testing.expect(e2b_config.sharedKvPrefillDonorLayers() == null);
     try std.testing.expect(e2b_config.metalE2bSharedKvPrefillDonorLayers() != null);
     try std.testing.expect(supportsPreparedMediaRuntime(e2b_config, .f16));
-    try std.testing.expect(prefersPreparedMediaRuntime(e2b_config, .f16));
+    try std.testing.expect(!prefersPreparedMediaRuntime(e2b_config, .f16));
     for ([_]runtime.kv.pool.KvDType{ .f32, .bf16, .int8, .fp8, .int4 }) |dtype| try std.testing.expect(!supportsPreparedMediaRuntime(e2b_config, dtype));
     var e2b_unsupported = e2b_config;
     e2b_unsupported.hidden_size = 1537;

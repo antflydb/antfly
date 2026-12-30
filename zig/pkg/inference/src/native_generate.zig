@@ -366,8 +366,10 @@ pub const GenerationRoute = struct {
             @import("execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, request.cache_dtype orelse session_factory.recommendedKvDTypeForSession(session, .metal)) and graph_mod.metal_executor.supportsSession(session) and !forcePrefillHostLogits() and
             !request.prompt_cache_enabled and !request.speculation_requested and !request.has_draft and
             (request.backend == .auto or request.backend == .metal) and
-            // A text request of a model the live executor leaves to the
-            // pipeline (Gemma 4 E2B and E4B) takes its planned prefill and decode.
+            // A request of a model the live executor leaves to the pipeline
+            // (Gemma 4 E2B and E4B, text and media) takes its planned
+            // prefill and decode; `prefersPreparedMediaRuntime` declines
+            // their media.
             (request.media or graph_mod.metal_executor.servesConfig(gpt_config));
         const explicit_partition_backend = blk: {
             const requested = native_backend_choice.compiledPartitionBackendForMode(

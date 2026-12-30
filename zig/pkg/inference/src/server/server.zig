@@ -19578,8 +19578,8 @@ pub const Node = struct {
         const prepared_media = @import("../execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, kv_dtype);
         const auto_metal_whole_model = !selected_kv and shouldAutoUseMetalWholeModelGenerate(
             model.session.backend(),
-            // Gemma 4 E2B and E4B text takes the pipeline's planned prefill
-            // and decode; their media keeps the prepared runtime.
+            // Gemma 4 E2B and E4B text and media take the pipeline's planned
+            // prefill and decode.
             graph_mod.metal_executor.liveExecutorServes(model.session) or
                 (request_media and prepared_media and graph_mod.metal_executor.supportsSession(model.session)),
             generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config),

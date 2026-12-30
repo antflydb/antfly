@@ -199,13 +199,13 @@ pub const Request = struct {
 };
 
 /// The KV pool a generation request decodes with: `poolPlan`, with the
-/// device KV the only copy where a Metal model takes the prepared media
-/// runtime (as the server's resident Metal pools: a host mirror would read
+/// device KV the only copy where a Metal model's planned or prepared route
+/// owns it (as the server's resident Metal pools: a host mirror would read
 /// rows a planned frame has not run yet, and a pipelined step writes one row
 /// past the host's block table). The CLI and the dev CLI both take it.
 pub fn generationPoolPlan(backend: pool.BackendKind, dtype: pool.KvDType, config: *const Config) pool.KvPoolConfig {
     var plan = poolPlan(backend, dtype, config, .{ .force_sliding_trim = slidingTrimForced() });
-    if (backend == .metal and @import("decoder_routes.zig").prefersPreparedMediaRuntime(config.*, dtype)) plan.store_cpu_bytes = false;
+    if (backend == .metal and @import("decoder_routes.zig").supportsPreparedMediaRuntime(config.*, dtype)) plan.store_cpu_bytes = false;
     return plan;
 }
 
