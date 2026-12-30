@@ -13217,52 +13217,6 @@ pub const KernelModule = struct {
         try launch1d(function, ctx, output_count, &params);
     }
 
-    pub fn launchRotaryTableProducts(self: *KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, cosine: buffer_mod.DeviceBuffer, sine: buffer_mod.DeviceBuffer, rows: usize, heads: usize, dim: usize) driver_mod.Error!void {
-        const function = self.rotary_table_products_bf16_f32 orelse return error.CudaKernelUnavailable;
-        const table_count = try checkedTensorElements(rows, dim);
-        const count = try checkedTensorElements(table_count, heads);
-        if (count == 0 or dim % 2 != 0) return error.InvalidCudaState;
-        var n = try toU32(count);
-        var h = try toU32(heads);
-        var d = try toU32(dim);
-        try checkBytes(output, count);
-        try checkBytes(input, count);
-        try checkBytes(cosine, table_count);
-        try checkBytes(sine, table_count);
-        var dst = output.ptr;
-        var src = input.ptr;
-        var cos = cosine.ptr;
-        var sin = sine.ptr;
-        var args = launch_abi.addresses(.{ &dst, &src, &cos, &sin, &n, &h, &d });
-        try launch1d(function, ctx, count, &args);
-    }
-
-    pub fn launchProbabilityTop8F32_128(self: *KernelModule, ctx: *context_mod.CudaContext, input: buffer_mod.DeviceBuffer, output: buffer_mod.DeviceBuffer, rows: usize) driver_mod.Error!void {
-        const function = self.probability_top8_f32_128 orelse return error.CudaKernelUnavailable;
-        if (rows == 0 or rows > std.math.maxInt(u32) / 128) return error.InvalidCudaState;
-        try checkBytes(input, try checkedTensorElements(rows, 128));
-        try checkBytes(output, try checkedTensorElements(rows, 16));
-        var src = input.ptr;
-        var dst = output.ptr;
-        var args = launch_abi.addresses(.{ &src, &dst });
-        try launchBlocks(function, ctx, rows, 128, &args);
-    }
-
-    pub fn launchGatherWeightedPairs8(self: *KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, grouped: buffer_mod.DeviceBuffer, routes: buffer_mod.DeviceBuffer, rows: usize, width: usize) driver_mod.Error!void {
-        const function = self.gather_weighted_pairs8_bf16_f32 orelse return error.CudaKernelUnavailable;
-        const count = try checkedTensorElements(rows, width);
-        var n = try toU32(count);
-        var stride = try toU32(width);
-        try checkBytes(output, count);
-        try checkBytes(grouped, try checkedTensorElements(count, 8));
-        try checkBytes(routes, try checkedTensorElements(rows, 16));
-        var dst = output.ptr;
-        var src = grouped.ptr;
-        var map = routes.ptr;
-        var args = launch_abi.addresses(.{ &dst, &src, &map, &n, &stride });
-        try launch1d(function, ctx, count, &args);
-    }
-
     pub fn launchPrimitiveBroadcastF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,

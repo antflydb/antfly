@@ -1701,7 +1701,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         /// freed buffer's address is reused, so the cache would serve a copy
         /// of an earlier step's weights.
         mutable_state: bool = false,
-        streamed_projection: bool = false,
     };
 
     /// The only resident tensors with a retained host representation are
@@ -8105,10 +8104,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return in_dim >= 64 and out_dim >= 64 and self.isImmutableGlinerF32Pair(weight, bias);
     }
 
-    pub fn markStreamedProjection(weight: CT) void {
-        toBuf(weight).streamed_projection = true;
-    }
-
     /// Keep this request's slots over checkpoint-mapped dense weights on the
     /// shared provider, so the next request reuses them instead of preparing
     /// and freeing one slot per projection (248 for the Decider: 18 ms of
@@ -8135,9 +8130,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         prefer_dense_mirror: bool,
     ) !?usize {
         if (!self.provider_impl.hasDecoderRuntime()) return null;
-        // Paging expert slices through the finite slot pool would switch
-        // projection precision when a later request exhausts the pool.
-        if (toBuf(weight).streamed_projection) return null;
         // Slots hold a private copy of the weight, keyed by buffer identity.
         if (toBuf(weight).mutable_state or toBuf(bias).mutable_state) return null;
         if (try self.ensureEmbeddingGemma2LinearSlot(weight, bias, in_dim, out_dim)) |slot| return slot;
