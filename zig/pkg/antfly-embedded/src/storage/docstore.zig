@@ -818,6 +818,11 @@ pub const DocStore = struct {
         graph_retirements_maybe: ?bool = null,
         columnar_owner: ?*DocStore = null,
 
+        /// Compare live owners, not persistent IDs which survive restore.
+        pub fn belongsTo(self: *const Txn, owner: *const DocStore) bool {
+            return self.read != null and self.portable_import_reader_owner == owner;
+        }
+
         /// Fork an immutable runtime read at the same visibility cut. Each
         /// fork has independent cursor scratch while the erased backend pins
         /// the original snapshot until its last child closes. Pin the
@@ -2398,6 +2403,17 @@ pub const DocStore = struct {
         self.lockPayloadPolicy();
         defer self.unlockPayloadPolicy();
         return try self.createPayloadSession();
+    }
+
+    /// Capture a local physical root only after logical read admission.
+    /// Its existing lifetime covers all descendants, even if the statement
+    /// token expires while a fork or a cursor is still being drained.
+    pub fn beginStatementRead(self: *DocStore, db: anytype, admission: backend_types.Namespace.BlockCacheAdmission) !Txn {
+        if (db.core.store != self) return error.PreparedGenerationChanged;
+        var txn = try self.beginReadTxnWithBlockCacheAdmission(admission);
+        errdefer txn.abort();
+        try txn.read.?.bindSnapshot(.capture(db));
+        return txn;
     }
 
     pub fn beginReadTxn(self: *DocStore) !Txn {

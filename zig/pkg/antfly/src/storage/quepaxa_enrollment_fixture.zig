@@ -19,10 +19,10 @@ const client = @import("kernel_owner_client.zig");
 const data_apply_client = @import("data_raft_apply_client.zig");
 
 pub fn install(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: ?*anyopaque, source_projection: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring, destination: []const u8, target_path: []const u8, disk_keyring: []const u8) !void {
-    return installWithKeyring(scratch, donor, donor_context, source_projection, transfer, destination, target_path, disk_keyring, null);
+    return installWithKeyring(scratch, donor, donor_context, source_projection, transfer, destination, target_path, disk_keyring, null, .{});
 }
 
-pub fn installWithKeyring(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: ?*anyopaque, source_projection: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring, destination: []const u8, target_path: []const u8, disk_keyring: []const u8, source_keyring: ?[]const u8) !void {
+pub fn installWithKeyring(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: ?*anyopaque, source_projection: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring, destination: []const u8, target_path: []const u8, disk_keyring: []const u8, source_keyring: ?[]const u8, schema_json: abi.BorrowedBytes) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var source = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = source_projection, .context = donor_context }, source_keyring, transfer);
@@ -62,7 +62,7 @@ pub fn installWithKeyring(scratch: std.mem.Allocator, donor: *client.Owner, dono
     var target = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = destination, .context = target_context.handle, .native_source_delegate = true }, disk_keyring, transfer);
     defer target.deinit();
     var request: abi.QuePaxaEnrollmentPrepareRequest = .{
-        .snapshot = .{ .path = .fromSlice(target_path), .table_name = .fromSlice("docs"), .group_id = 8181, .identity_table_id = 81, .identity_shard_id = 8181, .identity_range_id = 8181, .encoded_snapshot = .fromSlice(bytes), .projection_store = target.handle, .expected_applied_index = 7 },
+        .snapshot = .{ .path = .fromSlice(target_path), .table_name = .fromSlice("docs"), .group_id = 8181, .identity_table_id = 81, .identity_shard_id = 8181, .identity_range_id = 8181, .schema_json = schema_json, .encoded_snapshot = .fromSlice(bytes), .projection_store = target.handle, .expected_applied_index = 7 },
         .context = target_context.handle,
         .witness = .fromSlice(artifact.application_manifest),
         .committed_term = 1,

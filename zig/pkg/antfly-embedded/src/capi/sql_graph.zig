@@ -139,8 +139,15 @@ fn unavailableIdentity(_: *anyopaque, _: A, _: []const u8, _: bool) !cypher.valu
 fn unavailableCommit(_: *anyopaque, _: A, _: []const cypher.backend.Mutation) !void {
     return error.CypherMutationsUnavailable;
 }
-pub fn open(adapter: anytype, a: A, binding: catalog.graph_relation.Binding, request: catalog.Scan, owners: []const *DB, fences: []const DB.StatementReadFence, key_pins: *const @import("../storage/statement_read_generation.zig").OwnerPins) !catalog.Cursor {
+pub fn open(adapter: anytype, a: A, binding: catalog.graph_relation.Binding, request: catalog.Scan, owners: []const *DB, fences: []const DB.StatementReadFence) !catalog.Cursor {
     const handle = adapter.handle orelse return error.UnsupportedSqlExecution;
+    for (binding.dependencies) |table| {
+        const db = try @import("tables.zig").get(handle, table.physical_name);
+        if (db.core.identity_namespace.table_id != table.id or std.mem.indexOfScalar(*DB, owners, db) == null) return error.PreparedGenerationChanged;
+        var view = db.core.acquireSchemaView() orelse return error.PreparedGenerationChanged;
+        defer view.release();
+        if (view.version() != table.schema_version) return error.PreparedGenerationChanged;
+    }
     const self = try a.create(Cursor);
     errdefer a.destroy(self);
     const saved_owners = try a.dupe(*DB, owners);
@@ -164,7 +171,7 @@ pub fn open(adapter: anytype, a: A, binding: catalog.graph_relation.Binding, req
     self.read = .{ .handle = handle, .graph = binding.graph, .owners = saved_owners, .leases = leases, .tables = tables, .schemas = schemas, .root_lease = &self.root_lease };
     try self.read.watch(a);
     errdefer self.read.unwatch();
-    try self.read.pin(a, owners, fences, key_pins);
+    try self.read.pin(a, owners, fences);
     errdefer self.read.unpin();
     var provider = self.read.pinnedBackend();
     if (adapter.transaction) |session| if (session.active) {

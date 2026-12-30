@@ -4206,6 +4206,10 @@ pub const DB = struct {
         try self.core.store.runtime_store.sync(true);
     }
 
+    // Archived readers retain a serving policy and an independently opened
+    // archive until their final native destructor. The binding never crosses
+    // a statement fence or a transport boundary.
+    pub const SnapshotRetention = @import("../snapshot_retention.zig");
     pub const RelationalRows = @import("read_session_backend").RelationalRows;
 
     /// One owner-local immutable visibility cut for delayed SQL scans. The
@@ -4280,6 +4284,7 @@ pub const DB = struct {
     pub fn relationalGraphSnapshotPage(self: *DB, cut: *RelationalStatementSnapshot, alloc: Allocator, request: @import("../graph_read_snapshot.zig").Request) !@import("../graph_read_snapshot.zig").Page {
         if (comptime storage_engine.enabled) return storage_engine.call("relationalGraphSnapshotPage", .{ self, cut.handle, alloc, request });
         try request.check();
+        try cut.requireOwner(self.core.store);
         for (cut.graphs) |*graph| if (std.mem.eql(u8, graph.read.indexName(), request.index)) {
             // One paired context contains both directions. Direction is a scan
             // selector, not an opportunity to capture another graph version.
@@ -4333,7 +4338,7 @@ pub const DB = struct {
         defer self.core.unlockApplyShared();
         var view = self.core.acquireSchemaView();
         defer if (view) |*schema| schema.release();
-        var read = try self.core.store.beginReadTxn();
+        var read = try self.core.store.beginStatementRead(self, .retain);
         errdefer read.abort();
         try self.requireNativeRestoreServing(&read);
         try transactions_mod.checkExternalReadAdmission(&read);
@@ -4405,6 +4410,7 @@ pub const DB = struct {
         defer privacy_arena.deinit();
         const policy = try @import("privacy_read.zig").capture(self, privacy_arena.allocator());
         if (policy != null and policy.?.prepared.policy.mode != .monitor) return error.PrivacyRelationalStorageUnsupported;
+        if (statement) |cut| try cut.requireOwner(self.core.store);
         // Delayed index reads require the catalog pin captured with their
         // primary snapshot. Never substitute a later live index generation.
         if (statement) |cut| if (!cut.index_catalog_captured and (request.index != null or request.auto_index)) return error.SqlStatementSnapshotRequired;
@@ -4416,7 +4422,7 @@ pub const DB = struct {
         if (statement) |cut| if (view.version() != cut.schema_version) return error.PreparedGenerationChanged;
         var indexes = if (statement) |cut| if (cut.indexes) |pinned| relational_index_catalog.WriteSnapshot{ .head = pinned.head, .plan = pinned.plan.clone() } else null else self.core.relational_indexes.acquire();
         defer if (indexes) |*pinned| pinned.deinit();
-        const read_snapshot = if (statement) |cut| try cut.read.forkRead() else try self.core.store.beginReadTxn();
+        const read_snapshot = if (statement) |cut| try cut.read.forkRead() else try self.core.store.beginStatementRead(self, .retain);
         const authenticated = self.core.store.valuesAreAuthenticated();
         const now = if (statement) |cut| cut.read_at_ns else currentTimeNs();
         self.core.unlockApplyShared();
@@ -4424,7 +4430,7 @@ pub const DB = struct {
         // Immutable pins and the read transaction were captured together.
         // Allocation, predicate compilation, readiness I/O and cardinality
         // probes must not hold the global apply publication fence.
-        return try RelationalRows.Reader.openSnapshot(alloc, read_snapshot, authenticated, view, indexes, request, now);
+        return RelationalRows.Reader.openSnapshot(alloc, read_snapshot, authenticated, view, indexes, request, now);
     }
 
     pub fn relationalIndexBuildStatus(self: *DB, name: []const u8) !RelationalIndexBuildStatus {
@@ -45646,27 +45652,22 @@ pub const DB = struct {
     /// owned. No acquired graph context may outlive this primary or its
     /// physical generation. Reopenings and continuations repeat admission.
     const GraphReadCut = struct {
-        const Generation = @import("../statement_read_generation.zig");
-        pin: Generation.Pin,
         primary: docstore_mod.DocStore.Txn,
         published: bool,
 
         fn open(database: *DB, requested: ?u64) !@This() {
-            var pin = Generation.pinPrimary(database);
-            errdefer pin.deinit();
-            var primary = try database.core.store.beginReadTxn();
+            var primary = try database.core.store.beginStatementRead(database, .retain);
             errdefer primary.abort();
             try database.requireNativeRestoreServing(&primary);
             try transactions_mod.checkExternalReadAdmission(&primary);
             _ = try database.currentIdentityReadGenerationForRequest(requested);
             const window = try apply_receipts.visibility.currentWindow(&primary, database.statementBinding());
             try database.requireStatementWindow(window);
-            return .{ .pin = pin, .primary = primary, .published = window != null };
+            return .{ .primary = primary, .published = window != null };
         }
 
         fn deinit(self: *@This()) void {
             self.primary.abort();
-            self.pin.deinit();
         }
 
         const PinnedEdges = struct {
@@ -46708,8 +46709,8 @@ pub const DB = struct {
     ) ![]types.GraphSearchResult {
         var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
         defer row_policy_lease.release();
-        var key_pin = GraphReadCut.Generation.pinPrimary(self);
-        defer key_pin.deinit();
+        var retention = SnapshotRetention.capture(self);
+        defer retention.deinit();
         try self.lockApplySharedForPortableRuntime();
         defer self.core.unlockApplyShared();
         try self.requireGraphEndpointCleanupReady();
@@ -61559,7 +61560,7 @@ pub const DB = struct {
             try @import("../../common/sql_view_index_requirement.zig").requireDigest(opts.required_sql_indexes, session.requiredIndexesDigest());
             return session;
         }
-        if (statement == null) try self.checkNativeRestoreServing();
+        if (statement) |cut| try cut.requireOwner(self.core.store) else try self.checkNativeRestoreServing();
         if (statement) |cut| if (!cut.document) return error.PreparedGenerationChanged;
         if (opts.relational_query_json.len > 1024 * 1024) return error.InvalidRelationalRowsRequest;
         var parsed_query: ?std.json.Parsed(types.RelationalRowQuery) = null;
@@ -61606,7 +61607,7 @@ pub const DB = struct {
         defer alloc.free(start);
         const end = try alloc.dupe(u8, borrowed.end);
         defer alloc.free(end);
-        var txn = if (statement) |cut| try cut.read.forkRead() else try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        var txn = if (statement) |cut| try cut.read.forkRead() else try self.core.store.beginStatementRead(self, .transient);
         var owns_txn = true;
         errdefer if (owns_txn) txn.abort();
         var required: ?@import("required_sql_indexes.zig").Lease = null;
@@ -61773,7 +61774,7 @@ pub const DB = struct {
             defer alloc.free(start_key);
             const end_key = try alloc.dupe(u8, range.end);
             defer alloc.free(end_key);
-            var txn = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+            var txn = try self.core.store.beginStatementRead(self, .transient);
             var owns_txn = true;
             errdefer if (owns_txn) txn.abort();
             owner.cursor = entry.persistent.writer.openFilterCursor(owner.budget.allocator(), owner.filter, .{ .cancellation = opts.cancellation, .deadline_ns = opts.execution_deadline_ns }, .{ .memory_bytes = text.memory_bytes }) catch |err| return owner.allocationError(err);
@@ -61809,7 +61810,7 @@ pub const DB = struct {
             const snapshot_handle: ?@import("../read_session_contract.zig").Handle = if (statement) |cut| cut.handle else null;
             return RelationalReadSession.fromHandle(alloc, try storage_engine.call("openRelationalReadSessionAtSnapshot", .{ self, alloc, from_key, to_key, opts, snapshot_handle }));
         }
-        if (statement == null) try self.checkNativeRestoreServing();
+        if (statement) |cut| try cut.requireOwner(self.core.store) else try self.checkNativeRestoreServing();
         try self.maybeFinalizePendingRowPolicyPublication();
         var verified_principal: ?std.json.Parsed(row_policy_authority_mod.Payload) = null;
         defer if (verified_principal) |*proof| proof.deinit();
@@ -69572,6 +69573,7 @@ pub const DB = struct {
     }
 
     pub const RankedStatement = struct {
+        retention: SnapshotRetention = .{},
         routed_reduction: bool = false,
         retain_lists: bool = false,
         vector_only: bool = false,
@@ -69883,6 +69885,7 @@ pub const DB = struct {
                 trace.retired = platform_time.monotonicNs();
             };
             if (statement.policy) |*lease| lease.release();
+            statement.retention.deinit();
             if (builtin.is_test) if (statement_trace) |trace| {
                 trace.released = platform_time.monotonicNs();
             };
@@ -71888,7 +71891,7 @@ pub const DB = struct {
             }
             try self.bindStatementFence(&input.reader, fence.?);
             input.reader.admitted_window = try self.statementWindowLocked(&input.reader.txn, input.reader.revision, input.reader.target, input.reader.generation);
-            return .{ .vector_only = true, .unprotected_primary = true, .owner_range = input.owner_range, .reader = input.reader, .arena = arena, .aggregates = aggregates, .vectors = input.pins, .term = term, .direct = false, .project = false };
+            return .{ .retention = .capture(self), .vector_only = true, .unprotected_primary = true, .owner_range = input.owner_range, .reader = input.reader, .arena = arena, .aggregates = aggregates, .vectors = input.pins, .term = term, .direct = false, .project = false };
         }
         var sparse_pin: ?SparsePin = null;
         errdefer if (sparse_pin) |*pin| pin.deinit();
@@ -72063,7 +72066,7 @@ pub const DB = struct {
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.captured = platform_time.monotonicNs();
         };
-        return .{ .sparse_pin = sparse_pin, .reserved_vectors = reserved_vectors, .unprotected_primary = primary, .temporal_planned = constraints != null, .temporal = projection, .temporal_decline = decline, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
+        return .{ .retention = .capture(self), .sparse_pin = sparse_pin, .reserved_vectors = reserved_vectors, .unprotected_primary = primary, .temporal_planned = constraints != null, .temporal = projection, .temporal_decline = decline, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
     }
 
     const RankedExecution = enum { one_shot, retained, defer_matches };
@@ -75295,8 +75298,6 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("searchGraph", .{ self, alloc, req, graph_query, base_hits });
         var raw_graph = try self.beginRawGraphReadLease();
         defer raw_graph.release();
-        var key_pin = GraphReadCut.Generation.pinPrimary(self);
-        defer key_pin.deinit();
         _ = req.index_name;
         const predicate_aware = graphRequestRequiresAdmission(req, graph_query.params.node_filter);
         var admission = GraphNodeAdmissionCache.init(self, alloc, req, graph_query.index_name, graph_query.params.node_filter);

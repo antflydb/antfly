@@ -17,7 +17,6 @@
 const std = @import("std");
 const callbacks = @import("../runtime_callback_abi.zig");
 const types = @import("db/types.zig");
-const KeyGeneration = @import("statement_read_generation.zig");
 
 pub const View = struct {
     /// Coordinated scans report the number of owner cursors actually opened.
@@ -164,60 +163,6 @@ pub const View = struct {
             const self = cast(raw);
             const callback = self.methods.normalize orelse return error.UnsupportedSqlExecution;
             return callback(self.owner, alloc, rows);
-        }
-    };
-
-    /// Consume a standalone cursor, including on allocation failure. Cursors
-    /// forked under a statement inherit that owner's pin and never wrap again.
-    pub fn pinIndependent(self: View, alloc: std.mem.Allocator, generation: ?KeyGeneration) !View {
-        const key = generation orelse return self;
-        errdefer self.deinit();
-        const cursor = try alloc.create(GenerationCursor);
-        cursor.* = .{ .alloc = alloc, .inner = self, .pin = key.pin() };
-        var view = cursor.controls.bind(cursor, &GenerationCursor.methods, self.text_filter_digest, self.required_indexes_digest);
-        view.groups_queried = self.groups_queried;
-        return view;
-    }
-
-    const GenerationCursor = struct {
-        alloc: std.mem.Allocator,
-        inner: View,
-        pin: KeyGeneration.Pin,
-        controls: Controlled = undefined,
-
-        const methods = Controlled.Methods{
-            .next = pull,
-            .close = close,
-            .count_rows = count,
-            .normalize = writes,
-            .range_proofs = proofs,
-        };
-
-        fn cast(raw: *anyopaque) *@This() {
-            return @ptrCast(@alignCast(raw));
-        }
-
-        fn pull(raw: *anyopaque, alloc: std.mem.Allocator, limit: u32, request: *const RequestContext) !Page {
-            return cast(raw).inner.nextControlled(alloc, limit, request);
-        }
-
-        fn count(raw: *anyopaque) !?u64 {
-            return cast(raw).inner.countRows();
-        }
-
-        fn writes(raw: *anyopaque, alloc: std.mem.Allocator, input: []const types.BatchWrite) ![]types.BatchWrite {
-            return cast(raw).inner.normalize(alloc, input);
-        }
-
-        fn proofs(raw: *anyopaque, alloc: std.mem.Allocator) ![]@import("range_protection.zig").Proof {
-            return cast(raw).inner.rangeProofs(alloc);
-        }
-
-        fn close(raw: *anyopaque) void {
-            const self = cast(raw);
-            self.inner.deinit();
-            self.pin.deinit();
-            self.alloc.destroy(self);
         }
     };
 

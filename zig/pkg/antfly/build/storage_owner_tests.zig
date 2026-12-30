@@ -39,7 +39,7 @@ pub fn add(
     vopr: *std.Build.Module,
     artifacts: runtime.RuntimeArtifacts,
 ) Result {
-    const owner_filter = b.option([]const u8, "storage-owner-test-filter", "Compile and run one matching storage owner test subset");
+    const owner_filter = b.option([]const []const u8, "storage-owner-test-filter", "Compile and run matching storage owner tests (repeatable)");
     const source_filter = b.option([]const []const u8, "storage-owner-source-test-filter", "Compile and run matching provisioned storage owner tests");
     const test_metadata = @import("../../../lib/build_info/build_support.zig").create(b, .{
         .root = b.path("lib/build_info"),
@@ -73,7 +73,7 @@ pub fn add(
                 .name = if (index == 0) "storage-owner-tests" else if (index == 1) "storage-owner-source-tests" else "storage-owner-enrichment-tests",
                 .root_module = module,
                 .filters = if (index == 0 and owner_filter != null)
-                    &.{owner_filter.?}
+                    owner_filter.?
                 else if (index == 1 and source_filter != null)
                     source_filter.?
                 else if (index == 1)

@@ -11898,12 +11898,17 @@ pub fn storageOwnerRelationalReadProvider(
     const out: *provider.Provider = @ptrCast(@alignCast(output));
     // Provider callbacks resolve the registry id on every call. Returning the
     // raw Handle here would fail that check and could outlive its generation.
-    out.* = .{ .ptr = owner.?, .vtable = &.{ .open = StorageRelationalRead.open, .try_fence = StorageRelationalRead.tryFence, .open_frozen = StorageRelationalRead.openFrozen } };
+    out.* = .{ .ptr = owner.?, .vtable = &.{ .open = StorageRelationalRead.open, .read_stats = StorageRelationalRead.readStats, .try_fence = StorageRelationalRead.tryFence, .open_frozen = StorageRelationalRead.openFrozen } };
     return .ok;
 }
 
 pub const StorageRelationalRead = struct {
-    const KeyGeneration = antfly.capi_dependencies.statement_read_fence.KeyGeneration;
+    fn readStats(ptr: *anyopaque) !?antfly.capi_dependencies.relational_read_provider.ReadStats {
+        const handle = asHandle(ptr) orelse return error.InvalidArgument;
+        const backend = handle.db.core.primary_store_owner.lsmBackend() orelse return null;
+        const stats = backend.statementReadStats() orelse return null;
+        return .{ .store_id = stats.store_id, .retained_snapshots = stats.readers.load(.acquire) };
+    }
     const View = antfly.capi_dependencies.relational_read_provider.View;
     const Fence = antfly.capi_dependencies.statement_read_fence.Fence;
     const Snapshot = antfly.capi_dependencies.statement_read_fence.Snapshot;
@@ -12013,23 +12018,22 @@ pub const StorageRelationalRead = struct {
         errdefer alloc.destroy(capture);
         capture.* = .{ .alloc = alloc, .db = &handle.db, .fence = fence, .cancellation = opts.cancellation, .deadline_ns = opts.execution_deadline_ns };
         try Capture.validate(capture);
-        const generation = KeyGeneration.fromPrimary(&handle.db);
-        if (opts.ranked_fence_only) return .{ .key_generation = generation, .ptr = capture, .vtable = &.{ .validate = Capture.validate, .native_sequence = Capture.nativeSequence, .open = Capture.rejectScan, .capture_ranked = Capture.captureRanked, .release = Capture.release } };
-        return .{ .key_generation = generation, .ptr = capture, .vtable = &.{ .validate = Capture.validate, .native_sequence = Capture.nativeSequence, .open = Capture.open, .capture_snapshot = Capture.captureSnapshot, .capture_snapshot_with_graphs = Capture.captureSnapshotWithGraphs, .capture_graph = Capture.captureGraph, .capture_ranked = Capture.captureRanked, .release = Capture.release } };
+        if (opts.ranked_fence_only) return .{ .ptr = capture, .vtable = &.{ .validate = Capture.validate, .native_sequence = Capture.nativeSequence, .open = Capture.rejectScan, .capture_ranked = Capture.captureRanked, .release = Capture.release } };
+        return .{ .ptr = capture, .vtable = &.{ .validate = Capture.validate, .native_sequence = Capture.nativeSequence, .open = Capture.open, .capture_snapshot = Capture.captureSnapshot, .capture_snapshot_with_graphs = Capture.captureSnapshotWithGraphs, .capture_graph = Capture.captureGraph, .capture_ranked = Capture.captureRanked, .release = Capture.release } };
     }
 
     pub fn open(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, from: []const u8, to: []const u8, opts: db_mod.types.ScanOptions) !View {
         const handle = asHandle(ptr) orelse return error.InvalidArgument;
         _ = storageOwnerTableName(handle, .fromSlice(table)) orelse return error.InvalidArgument;
         try handle.prepareScanRequest(from, to, opts);
-        const view = try openAny(&handle.db, alloc, from, to, opts);
-        return view.pinIndependent(alloc, KeyGeneration.fromPrimary(&handle.db));
+        return openAny(&handle.db, alloc, from, to, opts);
     }
 
     const FrozenRead = struct {
         alloc: std.mem.Allocator,
-        serving_pin: KeyGeneration.Pin,
-        archive_pin: KeyGeneration.Pin,
+        // This owner borrows the serving store and owns the whole archive.
+        // The archive session itself retains its immutable storage view.
+        serving_snapshot: db_mod.DB.SnapshotRetention,
         archive: db_mod.DB,
         session: *db_mod.DB.RelationalReadSession,
         primary: ?antfly.capi_dependencies.storage_docstore.DocStore.Txn = null,
@@ -12037,16 +12041,12 @@ pub const StorageRelationalRead = struct {
 
         fn retainArchive(self: *@This(), serving: *db_mod.DB, archive: db_mod.DB) void {
             self.archive = archive;
-            self.serving_pin = KeyGeneration.pinPrimary(serving);
-            self.archive_pin = KeyGeneration.pinPrimary(&self.archive);
+            self.serving_snapshot = .capture(serving);
         }
 
         fn releaseArchive(self: *@This()) void {
-            // The archived DB owns its own reader counter. Closing it while
-            // its key is pinned would wait for this very cursor.
-            self.archive_pin.deinit();
             self.archive.close();
-            self.serving_pin.deinit();
+            self.serving_snapshot.deinit();
         }
 
         fn nextPage(raw: *anyopaque, alloc: std.mem.Allocator, limit: u32) !View.Page {
@@ -12095,8 +12095,8 @@ pub const StorageRelationalRead = struct {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.session.deinit();
             if (self.primary) |*read| read.abort();
-            self.releaseArchive();
             self.serving_policy.release();
+            self.releaseArchive();
             self.alloc.destroy(self);
         }
     };
@@ -13571,7 +13571,7 @@ test "frozen read pins serving and archive generations until archive release" {
         .start_optional_runtimes = false,
     });
     defer serving.close();
-    const readers = StorageRelationalRead.KeyGeneration.fromPrimary(&serving).?.readers;
+    const readers = serving.core.primary_store_owner.lsmBackend().?.statementReadStats().?.readers;
     try t.expectEqual(0, readers.load(.acquire));
     {
         // Exercise the same unwind used after a failed session open.
@@ -13582,11 +13582,18 @@ test "frozen read pins serving and archive generations until archive release" {
             .start_optional_runtimes = false,
         }));
         defer owned.releaseArchive();
-        const archived = StorageRelationalRead.KeyGeneration.fromPrimary(&owned.archive).?;
+        const archived = owned.archive.core.primary_store_owner.lsmBackend().?.statementReadStats().?;
         try t.expect(readers != archived.readers);
         try t.expectEqual(1, readers.load(.acquire));
-        try t.expectEqual(1, archived.readers.load(.acquire));
-        try t.expectEqual(archived.store_id, owned.archive_pin.generation.?.store_id);
+        try t.expectEqual(@as([16]u8, @splat(43)), archived.store_id);
+        try t.expectEqual(0, archived.readers.load(.acquire));
+        {
+            var cut = try owned.archive.captureRelationalStatementSnapshot();
+            defer cut.deinit();
+            try t.expectEqual(1, archived.readers.load(.acquire));
+            try t.expectEqual(1, readers.load(.acquire));
+        }
+        try t.expectEqual(0, archived.readers.load(.acquire));
     }
     try t.expectEqual(0, readers.load(.acquire));
 }

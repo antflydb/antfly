@@ -167,6 +167,70 @@ test "retained graph statement cut row readers use the captured TTL clock for re
     }
 }
 
+test "retained graph statement cut owns its physical root until the last fork and rejects a restored alias" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Protection = @import("../lsm_backend/mod.zig").WalProtection;
+    inline for (.{ "relational", "document" }) |mode| {
+        var original = try directory_mod.TestDirectory.init("snapshot-root");
+        defer original.cleanup();
+        var restored = try directory_mod.TestDirectory.init("snapshot-restored");
+        defer restored.cleanup();
+        // These replicas share durable ID, sequence and schema. Each has
+        // its own physical files and DEK.
+        var first = Protection.initForDirectory(t.io, &@splat(31), @splat(6));
+        defer first.deinit();
+        var second = Protection.initForDirectory(t.io, &@splat(32), @splat(6));
+        defer second.deinit();
+        var db = try db_mod.DB.open(a, original.path(), .{ .primary_backend = .{ .lsm = .{ .wal_protection = &first } }, .start_optional_runtimes = false, .start_index_workers = false });
+        defer db.close();
+        var alias = try db_mod.DB.open(a, restored.path(), .{ .primary_backend = .{ .lsm = .{ .wal_protection = &second } }, .start_optional_runtimes = false, .start_index_workers = false });
+        defer alias.close();
+        const schema = try std.fmt.allocPrint(a, "{{\"version\":1,\"storage_mode\":\"{s}\",\"default_type\":\"row\",\"document_schemas\":{{\"row\":{{\"schema\":{{\"type\":\"object\",\"properties\":{{\"n\":{{\"type\":\"integer\"}}}},\"additionalProperties\":false}}}}}}}}", .{mode});
+        defer a.free(schema);
+        for ([_]*db_mod.DB{ &db, &alias }) |owner| {
+            try owner.setSchemaJson(a, schema);
+            try owner.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"n\":1}" }} });
+        }
+        const source = db.core.primary_store_owner.lsmBackend().?.statementReadStats().?;
+        const copy = alias.core.primary_store_owner.lsmBackend().?.statementReadStats().?;
+        try t.expectEqual(source.store_id, copy.store_id);
+        try t.expect(source.readers != copy.readers);
+        const options: types.ScanOptions = .{ .relational_query = .{ .fields = &.{"n"}, .schema_version = 1 } };
+        const open = if (comptime std.mem.eql(u8, mode, "relational")) db_mod.DB.openRelationalReadSessionAtSnapshot else db_mod.DB.openDocumentReadSessionAtSnapshot;
+        {
+            var cut = try capture(&db, &.{});
+            var active = true;
+            defer if (active) cut.deinit();
+            try t.expectError(error.PreparedGenerationChanged, open(&alias, a, "", "", options, &cut));
+            try t.expectEqual(0, copy.readers.load(.acquire));
+            const reader = try open(&db, a, "", "", options, &cut);
+            defer reader.deinit();
+            var child = try cut.read.forkRead();
+            var child_active = true;
+            defer if (child_active) child.abort();
+            try t.expectEqual(1, source.readers.load(.acquire));
+            cut.deinit();
+            active = false;
+            // A child can still fork after the original owner closed.
+            var descendant = try child.forkRead();
+            defer descendant.abort();
+            child.abort();
+            child_active = false;
+            try db.batch(.{ .writes = &.{.{ .key = "later", .value = "{\"n\":2}" }} });
+            try t.expectEqual(1, source.readers.load(.acquire));
+            var page = if (comptime std.mem.eql(u8, mode, "relational"))
+                try reader.nextTypedPage(a, null, .{ .rows = 8 })
+            else
+                try reader.next(a, 8);
+            defer page.deinit();
+            try t.expectEqual(@as(usize, 1), page.rows.len);
+        }
+        try t.expectEqual(0, source.readers.load(.acquire));
+        try t.expectEqual(0, copy.readers.load(.acquire));
+    }
+}
+
 test "retained graph statement cut raw admission drains existing calls and rejects new calls throughout policy activation" {
     const a = std.testing.allocator;
     var directory = try directory_mod.TestDirectory.init("graph-raw-policy-admission");
@@ -206,7 +270,7 @@ test "retained graph statement cut gates encrypted owner probes on visibility, g
     const a = std.testing.allocator;
     const io = std.testing.io;
     const T = @import("../statement_timeline.zig").Time;
-    const generations = @import("../statement_read_generation.zig");
+    const snapshots = @import("../snapshot_retention.zig");
     var directory = try directory_mod.TestDirectory.init("graph-owner-visibility");
     defer directory.cleanup();
     var tmp = std.testing.tmpDir(.{});
@@ -228,7 +292,7 @@ test "retained graph statement cut gates encrypted owner probes on visibility, g
     try database.addIndex(.{ .name = "g", .kind = .graph, .coverage_generation = 42, .config_json = "{}" });
     try seed(&database, "before", "old", .full_index);
 
-    const physical = generations.fromPrimary(&database).?;
+    const physical = database.core.primary_store_owner.lsmBackend().?.statementReadStats().?;
     const owner = @import("apply_receipts.zig").visibility.Owner{ .lineage = @splat(1), .incarnation = database.statementBinding().domain().? };
     const active = database.core.byteRange();
     const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
@@ -265,7 +329,7 @@ test "retained graph statement cut gates encrypted owner probes on visibility, g
     try std.testing.expectError(error.IdentityReadGenerationChanged, database.graphHasIncomingEdgesForInternalRead(a, "g", &.{"old"}, identity, stale.identity_read_generation));
     const Probe = struct {
         fn check(ptr: *const anyopaque) anyerror!void {
-            const readers: *const generations.Readers = @ptrCast(@alignCast(ptr));
+            const readers: *const snapshots.Readers = @ptrCast(@alignCast(ptr));
             if (readers.load(.acquire) != 0) return error.Canceled;
         }
     };

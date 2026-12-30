@@ -287,7 +287,7 @@ test "retained read client search cohort keeps one pin when its completed prefix
             defer arena.deinit();
             const held = try arena.allocator().create(Source.RetainedStatementFence);
             var lease = Source.Lease{ .source = &source, .entry = &entry };
-            const name = try lease.shareStatement(try arena.allocator().dupe(u8, "docs"), null);
+            const name = try lease.shareStatement(try arena.allocator().dupe(u8, "docs"));
             held.* = .{
                 .alloc = arena.allocator(),
                 .source = &source,
@@ -414,9 +414,7 @@ test "retained read client search cohort drains a statement owner after the last
         .schema_json = "{\"version\":0}",
     });
     defer lease.deinit();
-    var keys = std.atomic.Value(usize).init(0);
-    const name = try lease.shareStatement("docs", .{ .store_id = @splat(5), .readers = &keys });
-    try std.testing.expectEqual(1, keys.load(.acquire));
+    const name = try lease.shareStatement("docs");
     try std.testing.expect(name.ptr == lease.entry.table_name.ptr);
     var left = lease.cloneRead();
     defer left.deinit();
@@ -433,7 +431,6 @@ test "retained read client search cohort drains a statement owner after the last
     try std.testing.expectEqual(1, source.entries.items.len);
     try std.testing.expectEqual(1, right.entry.active_users);
     try std.testing.expectEqualStrings("docs", name);
-    try std.testing.expectEqual(1, keys.load(.acquire));
 
     // The remaining cursor belongs to the remote registry. Closing it must
     // signal cancellation immediately, but an in-flight page still needs the
@@ -455,10 +452,8 @@ test "retained read client search cohort drains a statement owner after the last
     try registry.close(token, scope);
     try std.testing.expect(cancelled.load(.acquire));
     try std.testing.expectError(error.RetainedReadExpired, page.validate(3));
-    try std.testing.expectEqual(1, keys.load(.acquire));
     try std.testing.expectEqual(1, source.entries.items.len);
     page.deinit();
-    try std.testing.expectEqual(0, keys.load(.acquire));
     right.deinit();
     try std.testing.expectEqual(0, source.entries.items.len);
 }
@@ -555,7 +550,7 @@ test "retained read client search cohort drains a statement owner after the last
             defer arena.deinit();
             const held = try arena.allocator().create(Source.RetainedStatementFence);
             var lease = Source.Lease{ .source = &source, .entry = &entry };
-            const name = try lease.shareStatement("docs", null);
+            const name = try lease.shareStatement("docs");
             held.* = .{
                 .alloc = arena.allocator(),
                 .source = &source,
@@ -2975,7 +2970,6 @@ pub const ProvisionedKernelOwnerSource = struct {
         /// The lease name and admission counters can outlive the capture
         /// arena without retaining the mutation gate, controls or route.
         const StatementReaders = struct {
-            key_pin: @import("antfly_local_sources").storage_statement_read_fence.KeyGeneration.Pin = .{},
             refs: std.atomic.Value(usize) = .init(1),
             table: []const u8,
             // Only snapshots of this exact fence share these counters.
@@ -2983,7 +2977,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             snapshots_validated: std.atomic.Value(u64) = .init(0),
         };
 
-        fn shareStatement(self: *Lease, table: []const u8, generation: ?@import("antfly_local_sources").storage_statement_read_fence.KeyGeneration) ![]const u8 {
+        fn shareStatement(self: *Lease, table: []const u8) ![]const u8 {
             std.debug.assert(self.active and !self.exclusive and !self.apply_only and self.readers == null);
             const a = self.source.alloc;
             const readers = try a.create(StatementReaders);
@@ -2991,7 +2985,6 @@ pub const ProvisionedKernelOwnerSource = struct {
             // Entries keep their name until all active users release. Keep
             // aliases, if any, separate from the physical name.
             readers.* = .{ .table = if (std.mem.eql(u8, self.entry.table_name, table)) self.entry.table_name else try a.dupe(u8, table) };
-            if (generation) |key| readers.key_pin = key.pin();
             self.readers = readers;
             return readers.table;
         }
@@ -3097,9 +3090,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (self.readers) |readers| {
                 if (readers.refs.fetchSub(1, .acq_rel) != 1) return;
                 const a = self.source.alloc;
-                // Native cuts close first. Revoked registry borrows keep
-                // their cut (and therefore this pin) until the callback exits.
-                readers.key_pin.deinit();
+                // Native views own their storage through final destruction.
+                // Release only the logical admission after the last borrow.
                 if (readers.table.ptr != self.entry.table_name.ptr) a.free(readers.table);
                 a.destroy(readers);
             }
@@ -15843,7 +15835,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (trace) |*t| t.enter(.retain);
         const retained = try alloc.create(RetainedStatementFence);
         errdefer alloc.destroy(retained);
-        const name = try owner.shareStatement(table, native.key_generation);
+        const name = try owner.shareStatement(table);
         retained.* = .{ .alloc = alloc, .source = self, .owner = owner, .native = native, .route = route, .group = group, .table = name };
         if (trace) |*t| t.enter(.proof);
         if (route.route.execution == .native_local) {
@@ -15865,7 +15857,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             }
             trace = null;
         }
-        return .{ .key_generation = native.key_generation, .graph_finalizes_validation = true, .ptr = retained, .vtable = &.{ .validate = RetainedStatementFence.validate, .native_sequence = RetainedStatementFence.nativeSequence, .open = RetainedStatementFence.open, .capture_snapshot = RetainedStatementFence.captureSnapshot, .capture_snapshot_with_graphs = RetainedStatementFence.captureSnapshotWithGraphs, .capture_graph = RetainedStatementFence.captureGraph, .capture_ranked = RetainedStatementFence.captureRanked, .release = RetainedStatementFence.release } };
+        return .{ .graph_finalizes_validation = true, .ptr = retained, .vtable = &.{ .validate = RetainedStatementFence.validate, .native_sequence = RetainedStatementFence.nativeSequence, .open = RetainedStatementFence.open, .capture_snapshot = RetainedStatementFence.captureSnapshot, .capture_snapshot_with_graphs = RetainedStatementFence.captureSnapshotWithGraphs, .capture_graph = RetainedStatementFence.captureGraph, .capture_ranked = RetainedStatementFence.captureRanked, .release = RetainedStatementFence.release } };
     }
 
     fn prepareRetainedScanRead(self: *ProvisionedKernelOwnerSource, group: u64, from: []const u8, to: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency) !void {

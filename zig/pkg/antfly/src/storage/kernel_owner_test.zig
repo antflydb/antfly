@@ -4486,6 +4486,9 @@ test "opaque data raft committed entry point reads retain exact term bytes and b
     try std.testing.expectEqual(before, (try store.latestBatch(81)).?);
 }
 
+const retained_fixture = @import("retained_grant_fixture.zig");
+const ReaderMode = retained_fixture.Mode;
+
 // Exercise the same archive-backed reader and RPC lifetime authority on
 // both sides of a same-backend replacement. The generation pointer is
 // borrowed from the donor and must never be inspected after owner close.
@@ -4495,17 +4498,25 @@ const RetainedDonorReads = struct {
     const native = @import("relational_read_provider.zig");
     const authority = @import("retained_read_registry.zig");
     const lifecycle = local.storage_db_generation_lifecycle;
-    const scope: authority.Scope = .{ .principal = @splat(1), .authorization_revision = 1, .table_id = 81, .group_id = 8181, .topology_revision = 3, .schema_version = 0 };
+
+    fn controlScope(mode: ReaderMode) authority.Scope {
+        // A separate principal whose grant remains unchanged.
+        return .{ .principal = @splat(1), .authorization_revision = 1, .table_id = 81, .group_id = 8181, .topology_revision = 3, .schema_version = @intFromBool(mode == .relational) };
+    }
 
     const Cursor = struct {
         view: native.View = undefined,
         token: authority.Token = undefined,
+        binding: authority.Scope = undefined,
+        mode: ReaderMode = undefined,
         cancelled: std.atomic.Value(bool) = .init(false),
 
-        fn open(self: *Cursor, registry: *authority.Registry, provider: native.Provider, connection: u128) !void {
+        fn open(self: *Cursor, registry: *authority.Registry, provider: native.Provider, connection: u128, mode: ReaderMode, scope: authority.Scope) !void {
+            self.mode = mode;
+            self.binding = scope;
             self.view = try provider.open(t.allocator, "docs", "", "", .{
-                .relational_query = .{ .fields = &.{"_id"} },
-                .sql_document_preimage = true,
+                .relational_query = .{ .fields = if (mode == .relational) &.{"body"} else &.{"_id"}, .schema_version = scope.schema_version },
+                .sql_document_preimage = mode == .document,
                 .cancellation = .fromAtomic(&self.cancelled),
                 .limit = 1,
             });
@@ -4519,52 +4530,61 @@ const RetainedDonorReads = struct {
         }
 
         fn expectBody(self: *Cursor, registry: *authority.Registry, body: []const u8) !void {
-            var borrow = try registry.borrow(self.token, scope, .cursor, 2);
+            var borrow = try registry.borrow(self.token, self.binding, .cursor, 2);
             defer borrow.deinit();
             var page = try self.view.next(t.allocator, 1);
             defer page.deinit();
             try borrow.validate(3);
             try t.expectEqual(1, page.rows.len);
             try t.expectEqualStrings("a", page.rows[0].id);
-            const doc = page.rows[0].document orelse return error.TestExpectedDocument;
-            try t.expectEqualStrings(body, doc.object.get("body").?.string);
+            if (self.mode == .relational) {
+                try t.expect(page.rows[0].typed_cells != null);
+                try t.expectEqualStrings(body, (try page.rows[0].cell("body")).value.string);
+            } else {
+                const doc = page.rows[0].document orelse return error.TestExpectedDocument;
+                try t.expectEqualStrings(body, doc.object.get("body").?.string);
+            }
         }
     };
 
-    generation: local.storage_statement_read_fence.KeyGeneration,
+    provider: native.Provider,
+    store_id: [16]u8,
     registry: authority.Registry,
+    grant: retained_fixture.Grant = undefined,
     active: Cursor = .{},
     revoked: Cursor = .{},
     disconnected: Cursor = .{},
 
-    fn open(self: *RetainedDonorReads, donor: *client.Owner) !void {
+    fn open(self: *RetainedDonorReads, donor: *client.Owner, mode: ReaderMode) !void {
         var write = try applyCommittedOwnerEntry(donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"original-voter-view\"}},\"_timestamp_ns\":\"1233\",\"sync_level\":\"write\"}", 2, 4);
         write.deinit();
         const provider = try native.acquire(donor.handle);
-        // A worker can briefly own capture admission after the seed write.
-        // Retry only a busy probe, never the write or an error from the owner.
-        const clock = @import("antfly_platform").time;
-        const deadline = clock.monotonicNs() +| 2 * std.time.ns_per_s;
-        const generation = capture: {
-            while (clock.monotonicNs() < deadline) {
-                if (try provider.tryFence(t.allocator, "docs", .{})) |fence| {
-                    defer fence.deinit();
-                    break :capture fence.key_generation orelse return error.TestExpectedProtectedGeneration;
-                }
-                try t.io.sleep(.fromMilliseconds(1), .awake);
-            }
-            return error.TestExpectedFence;
-        };
-        self.* = .{ .generation = generation, .registry = try authority.Registry.init(t.allocator, t.io, 17, 3, 3, 100) };
+        const initial = (try provider.readStats()) orelse return error.TestExpectedProtectedGeneration;
+        try t.expectEqual(0, initial.retained_snapshots);
+        self.* = .{ .provider = provider, .store_id = initial.store_id, .registry = try authority.Registry.init(t.allocator, t.io, 17, 3, 3, 100) };
         errdefer self.registry.deinit();
-        try self.active.open(&self.registry, provider, 1);
-        try self.revoked.open(&self.registry, provider, 2);
-        try self.disconnected.open(&self.registry, provider, 3);
-        try t.expectEqual(3, generation.readers.load(.acquire));
+        const scope = controlScope(mode);
+        try self.grant.init(scope.table_id, scope.group_id, scope.topology_revision, scope.schema_version);
+        errdefer self.grant.deinit();
+        try self.active.open(&self.registry, provider, 1, mode, scope);
+        try self.revoked.open(&self.registry, provider, 2, mode, self.grant.admitted);
+        try self.disconnected.open(&self.registry, provider, 3, mode, scope);
+        try self.expectSnapshots(3);
+    }
+
+    fn expectSnapshots(self: *RetainedDonorReads, count: usize) !void {
+        const stats = (try self.provider.readStats()) orelse return error.TestExpectedProtectedGeneration;
+        try t.expectEqual(self.store_id, stats.store_id);
+        try t.expectEqual(count, stats.retained_snapshots);
+    }
+
+    fn deinit(self: *RetainedDonorReads) void {
+        self.registry.deinit();
+        self.grant.deinit();
     }
 
     fn expectHeld(self: *RetainedDonorReads, path: []const u8, count: usize) !void {
-        try t.expectEqual(count, self.generation.readers.load(.acquire));
+        try self.expectSnapshots(count);
         try t.expectError(error.GenerationTransitionActive, lifecycle.beginProcessExclusiveWithIo(path, t.io));
     }
 
@@ -4588,21 +4608,19 @@ const RetainedDonorReads = struct {
         var material = try envelope.unlock(mount.table(8181, &primary_owner), encoded, &dependency);
         defer material.deinit();
         try t.expectEqualStrings("donor", dependency.key_id);
-        try t.expectEqualSlices(u8, &self.generation.store_id, &material.store_id);
+        try t.expectEqualSlices(u8, &self.store_id, &material.store_id);
 
-        var changed = scope;
-        changed.authorization_revision += 1;
-        try t.expectError(error.RetainedReadScopeChanged, self.registry.borrow(self.revoked.token, changed, .cursor, 2));
+        const scope = self.active.binding;
         {
             // Revocation between materialization and delivery must fence
             // this page even before the outstanding borrow is released.
-            var pending = try self.registry.borrow(self.revoked.token, scope, .cursor, 2);
+            var pending = try self.registry.borrow(self.revoked.token, self.grant.admitted, .cursor, 2);
             defer pending.deinit();
             var page = try self.revoked.view.next(t.allocator, 1);
             defer page.deinit();
             try t.expectEqual(1, page.rows.len);
-            try self.registry.close(self.revoked.token, scope);
-            try t.expectError(error.RetainedReadExpired, pending.validate(3));
+            try self.grant.revokePending(&self.registry, self.revoked.token, &pending);
+            try t.expect(self.revoked.cancelled.load(.acquire));
             try self.expectHeld(path, 3);
         }
         {
@@ -4617,7 +4635,7 @@ const RetainedDonorReads = struct {
         try self.expectHeld(path, 1);
         try self.registry.close(self.active.token, scope);
         try self.registry.close(self.active.token, scope);
-        try t.expectEqual(0, self.generation.readers.load(.acquire));
+        try self.expectSnapshots(0);
     }
 
     fn reclaim(root: []const u8, path: []const u8) !void {
@@ -4633,11 +4651,12 @@ const RetainedDonorReads = struct {
         try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(t.io, root, .{}));
     }
 
-    fn verifyReplacement(owner: *client.Owner, old: authority.Token, body: []const u8) !void {
+    fn verifyReplacement(owner: *client.Owner, old: authority.Token, body: []const u8, mode: ReaderMode) !void {
+        const scope = controlScope(mode);
         var cursor: Cursor = .{};
         var registry = try authority.Registry.init(t.allocator, t.io, 18, 1, 1, 100);
         defer registry.deinit();
-        try cursor.open(&registry, try native.acquire(owner.handle), 1);
+        try cursor.open(&registry, try native.acquire(owner.handle), 1, mode, scope);
         try t.expectEqual(old.slot, cursor.token.slot);
         try t.expectEqual(old.sequence, cursor.token.sequence);
         try t.expectError(error.RetainedReadNotFound, registry.borrow(old, scope, .cursor, 2));
@@ -4646,6 +4665,11 @@ const RetainedDonorReads = struct {
 };
 
 test "opaque protected Raft snapshot authenticates the cut and rekeys the cold recipient" {
+    try checkRaftEnrollment(.document);
+    try checkRaftEnrollment(.relational);
+}
+
+fn checkRaftEnrollment(mode: ReaderMode) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4678,6 +4702,7 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         .identity_table_id = 81,
         .identity_shard_id = 8181,
         .identity_range_id = 8181,
+        .schema_json = if (mode == .relational) .fromSlice(mode.schema()) else .{},
     };
     const marker = "protected-raft-snapshot-row";
     const wire = @import("../replication/return_image.zig").Transfer;
@@ -4693,8 +4718,8 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
     var donor_open = true;
     defer if (donor_open) donor.deinit();
     var reads: RetainedDonorReads = undefined;
-    try reads.open(&donor);
-    defer reads.registry.deinit();
+    try reads.open(&donor, mode);
+    defer reads.deinit();
     const bytes = cut: {
         var write = try applyCommittedOwnerEntry(&donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"" ++ marker ++ "\"}},\"_timestamp_ns\":\"1234\",\"sync_level\":\"write\"}", 2, 5);
         write.deinit();
@@ -4762,6 +4787,7 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
             .identity_table_id = table.identity_table_id,
             .identity_shard_id = table.identity_shard_id,
             .identity_range_id = table.identity_range_id,
+            .schema_json = table.schema_json,
             .encoded_snapshot = .fromSlice(bytes),
             .projection_store = target.handle,
             .expected_applied_index = 7,
@@ -4834,21 +4860,22 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
     recipient.path = .fromSlice(target_path);
     var owner = try client.Owner.open(recipient);
     defer owner.deinit();
-    try RetainedDonorReads.verifyReplacement(&owner, reads.active.token, marker);
+    try RetainedDonorReads.verifyReplacement(&owner, reads.active.token, marker, mode);
     var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");
     defer found.deinit();
     try std.testing.expect(std.mem.indexOf(u8, found.bytes(), marker) != null);
 }
 
 test "opaque protected QuePaxa enrollment verifies the cut and publishes independent directory keys" {
-    try checkQuePaxaEnrollment(false);
+    try checkQuePaxaEnrollment(false, .document);
 }
 
 test "opaque protected QuePaxa encrypted readers survive interrupted learner enrollment" {
-    try checkQuePaxaEnrollment(true);
+    try checkQuePaxaEnrollment(true, .document);
+    try checkQuePaxaEnrollment(true, .relational);
 }
 
-fn checkQuePaxaEnrollment(encrypted: bool) !void {
+fn checkQuePaxaEnrollment(encrypted: bool, mode: ReaderMode) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4884,16 +4911,27 @@ fn checkQuePaxaEnrollment(encrypted: bool) !void {
         try client.Context.configureTableDirectoryKeys(donor_context.handle, source_root, path);
         break :key path;
     } else null;
-    const table: abi.OpenRequest = .{ .replicated_leann = @intFromBool(encrypted), .context = donor_context.handle, .path = .fromSlice(source_path), .table_name = .fromSlice("docs"), .group_id = 8181, .has_identity_namespace = 1, .identity_table_id = 81, .identity_shard_id = 8181, .identity_range_id = 8181 };
+    const table: abi.OpenRequest = .{
+        .replicated_leann = @intFromBool(encrypted),
+        .context = donor_context.handle,
+        .path = .fromSlice(source_path),
+        .table_name = .fromSlice("docs"),
+        .group_id = 8181,
+        .has_identity_namespace = 1,
+        .identity_table_id = 81,
+        .identity_shard_id = 8181,
+        .identity_range_id = 8181,
+        .schema_json = if (mode == .relational) .fromSlice(mode.schema()) else .{},
+    };
     var donor = try client.Owner.open(table);
     var donor_open = true;
     defer if (donor_open) donor.deinit();
     var reads: RetainedDonorReads = undefined;
-    if (encrypted) try reads.open(&donor);
-    defer if (encrypted) reads.registry.deinit();
+    if (encrypted) try reads.open(&donor, mode);
+    defer if (encrypted) reads.deinit();
     var write = try applyCommittedOwnerEntry(&donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"protected fixture\"}},\"_timestamp_ns\":\"1234\",\"sync_level\":\"write\"}", 2, 5);
     write.deinit();
-    try @import("quepaxa_enrollment_fixture.zig").installWithKeyring(scratch, &donor, donor_context.handle, source_projection, transfer, destination, target_path, disk_keyring, donor_key);
+    try @import("quepaxa_enrollment_fixture.zig").installWithKeyring(scratch, &donor, donor_context.handle, source_projection, transfer, destination, target_path, disk_keyring, donor_key, table.schema_json);
     try tmp.dir.deleteFile(io, "wire.json");
     if (encrypted) {
         try std.Io.Dir.rename(tmp.dir, "donor.json", tmp.dir, "retained-donor.json", io);
@@ -4913,7 +4951,7 @@ fn checkQuePaxaEnrollment(encrypted: bool) !void {
     recipient.replicated_leann = 1;
     var owner = try client.Owner.open(recipient);
     defer owner.deinit();
-    if (encrypted) try RetainedDonorReads.verifyReplacement(&owner, reads.active.token, "protected fixture");
+    if (encrypted) try RetainedDonorReads.verifyReplacement(&owner, reads.active.token, "protected fixture", mode);
     var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");
     defer found.deinit();
     try std.testing.expect(std.mem.indexOf(u8, found.bytes(), "protected fixture") != null);
@@ -5425,8 +5463,11 @@ test "opaque metadata compound rewrite admission preserves job and source reserv
     defer source.deinit();
     const original: @import("../metadata/table_manager.zig").TableRecord = .{ .table_id = 9, .name = "rows", .schema_json = "{\"version\":1,\"storage_mode\":\"document\"}" };
     const range: @import("../metadata/table_manager.zig").RangeRecord = .{ .table_id = 9, .group_id = 301, .range_id = 301, .start_key = "" };
-    try source.applyStandaloneCommand(group, .{ .upsert_table = original });
-    try source.applyStandaloneCommand(group, .{ .upsert_range = range });
+    try source.updateStandaloneCatalog(group, try source.standaloneRevision(), .{
+        .tables = &.{original},
+        .ranges = &.{range},
+        .auxiliary_json = "{}",
+    });
     const scope: @import("antfly_local_sources").storage_db_online_source_contract.Scope = .{
         .fence = .{ .role = .rewrite_source, .transition_id = 7, .attempt = 1, .owner_group_id = 301, .peer_group_id = 401, .namespace = .{ .table_id = 9, .shard_id = 301, .range_id = 301 }, .catalog_digest = @splat(4) },
         .receiver_namespace = .{ .table_id = 10, .shard_id = 401, .range_id = 401 },
@@ -5464,6 +5505,18 @@ test "opaque metadata compound rewrite admission preserves job and source reserv
     defer alloc.free(encoded);
     var replacement = try metadata_apply_client.RaftApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, "{s}/replacement", .{root}), .no_sync = true });
     defer replacement.deinit();
+    // This rewrite preserves an unmarked standalone document table. Neither
+    // the incoming catalog nor its pending plan can grant the receiver that
+    // role. Reject it before installing any job, reservation or checkpoint.
+    try std.testing.expectError(error.InvalidMetadataSnapshot, replacement.snapshotBuilder().installSnapshot(alloc, group, 1, encoded));
+    try std.testing.expect(try replacement.latestCheckpoint(group) == null);
+    try std.testing.expect(try replacement.getRestoreJobValue(a, group, key) == null);
+    try std.testing.expect(try replacement.loadRestoreStagingProgress(a, group, plan.id) == null);
+    try replacement.updateStandaloneCatalog(group, try replacement.standaloneRevision(), .{
+        .tables = &.{},
+        .ranges = &.{},
+        .auxiliary_json = "{}",
+    });
     try std.testing.expect(try replacement.snapshotBuilder().installSnapshot(alloc, group, 1, encoded));
     for ([_]*metadata_apply_client.RaftApplyStore{ &source, &replacement }) |owner| {
         const stored = (try owner.getRestoreJobValue(alloc, group, key)) orelse return error.TestExpectedRestoreJob;
@@ -5796,12 +5849,18 @@ test "opaque metadata snapshot retries retain later committed prefix across reop
     defer a.free(path);
     var store = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path, .no_sync = true });
     defer store.deinit();
-    try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 8, .name = "before", .schema_json = "{}" } });
+    // A replicated document table must carry its incarnation and pending
+    // statement initialization through both snapshot retries and reopen.
+    const incarnation = "11111111111111111111111111111111".*;
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+    var definition: @import("../metadata/table_manager.zig").TableRecord = .{ .table_id = 8, .name = "before", .schema_json = "{}", .requires_statement_timeline = true };
+    try store.applyStandaloneCommand(group, .{ .upsert_table = definition });
     const snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(snapshot);
     try std.testing.expect(try store.snapshotBuilder().installSnapshot(a, group, 11, snapshot));
     try store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 12, .entries_bytes = "completed-prefix" });
-    try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 8, .name = "after", .schema_json = "{}" } });
+    definition.name = "after";
+    try store.applyStandaloneCommand(group, .{ .upsert_table = definition });
     try std.testing.expect(try store.snapshotBuilder().installSnapshot(a, group, 11, snapshot));
     store.deinit();
     store = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path, .no_sync = true });
@@ -5810,6 +5869,10 @@ test "opaque metadata snapshot retries retain later committed prefix across reop
     const table = (try store.getTable(a, group, 8)).?;
     defer @import("../metadata/table_manager.zig").freeTable(a, table);
     try std.testing.expectEqualStrings("after", table.name);
+    try std.testing.expect(table.requires_statement_timeline and table.statement_timeline == null);
+    try std.testing.expectEqual(incarnation, (try store.getMetadataIncarnation(group)).?);
+    var cursor: u64 = 0;
+    try std.testing.expectEqual(@as(?u64, 8), try store.nextFreshStatement(group, &cursor, .{}));
     const changed = try a.dupe(u8, snapshot);
     defer a.free(changed);
     changed[changed.len - 1] ^= 1;

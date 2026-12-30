@@ -67,7 +67,6 @@ const index_manager_mod = if (control_only_storage_sources) struct {} else @impo
 const text_analysis_config = @import("antfly_local_sources").storage_db_text_analysis_config;
 const introducer_mod = @import("antfly_local_sources").introducer;
 const graph_mod = @import("antfly_local_sources").graph_graph;
-const KeyGeneration = @import("antfly_local_sources").storage_statement_read_fence.KeyGeneration;
 const retained_graph_read = @import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead;
 const graph_edge_type = @import("antfly_local_sources").graph_edge_type;
 const graph_edge_weight = @import("antfly_local_sources").graph_edge_weight;
@@ -2773,31 +2772,30 @@ pub const BoundTableReadSource = struct {
         const self: *BoundTableReadSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
         try self.reads.reads.prepareScanWithConsistency(self.reads.group_id, from_key, to_key, opts, consistency);
-        const view = try self.openPreparedRelationalRead(alloc, from_key, to_key, opts);
-        return try view.pinIndependent(alloc, KeyGeneration.fromPrimary(self.db));
+        return try self.openPreparedRelationalRead(alloc, from_key, to_key, opts, null);
     }
 
-    fn openPreparedRelationalRead(self: *BoundTableReadSource, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: db_mod.types.ScanOptions) !@import("antfly_local_sources").api_table_read_source.RelationalReadView {
+    fn openPreparedRelationalRead(self: *BoundTableReadSource, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: db_mod.types.ScanOptions, cut: ?*db_mod.DB.RelationalStatementSnapshot) !@import("antfly_local_sources").api_table_read_source.RelationalReadView {
         var epoch = self.db.core.acquireSchemaView();
         defer if (epoch) |*view| view.release();
         if (epoch == null or epoch.?.storageMode() == .document) {
-            const session = try self.db.openDocumentReadSession(alloc, from_key, to_key, opts);
+            const session = try self.db.openDocumentReadSessionAtSnapshot(alloc, from_key, to_key, opts, cut);
             return .{ .text_filter_digest = session.textFilterDigest(), .required_indexes_digest = session.requiredIndexesDigest(), .ptr = session, .vtable = &.{ .count_rows = countDocumentRows, .next = nextDocumentPage, .close = closeDocumentRead, .normalize = normalizeDocumentRows } };
         }
-        const session = try self.db.openRelationalReadSession(alloc, from_key, to_key, opts);
+        const session = try self.db.openRelationalReadSessionAtSnapshot(alloc, from_key, to_key, opts, cut);
         return .{ .ptr = session, .vtable = &.{ .next = nextRelationalPage, .close = closeRelationalRead, .normalize = normalizeRelationalRows } };
     }
 
     const RetainedStatementRead = struct {
         alloc: std.mem.Allocator,
         views: []@import("antfly_local_sources").api_table_read_source.RelationalReadView,
-        key_pin: KeyGeneration.Pin,
+        snapshot: ?db_mod.DB.RelationalStatementSnapshot = null,
         opened: usize = 0,
 
         fn close(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             CursorCleanup.releaseViews(self.views[0..self.opened]);
-            self.key_pin.deinit();
+            if (self.snapshot) |*cut| cut.deinit();
             self.alloc.free(self.views);
             self.alloc.destroy(self);
         }
@@ -2947,8 +2945,6 @@ pub const BoundTableReadSource = struct {
         source: *BoundTableReadSource,
         table_name: []u8,
         snapshot: db_mod.DB.RelationalStatementSnapshot,
-        // Every delayed cursor closes before its owning snapshot.
-        key_pin: KeyGeneration.Pin,
         schema_version: u32,
         consistency: raft_mod.ReadConsistency,
         cancellation: ?@import("antfly_cancellation").CancellationToken,
@@ -2983,7 +2979,6 @@ pub const BoundTableReadSource = struct {
         fn close(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.snapshot.deinit();
-            self.key_pin.deinit();
             self.alloc.free(self.table_name);
             self.alloc.destroy(self);
         }
@@ -2998,8 +2993,6 @@ pub const BoundTableReadSource = struct {
         const opts: db_mod.types.ScanOptions = .{ .cancellation = cancellation, .execution_deadline_ns = deadline_ns };
         try self.reads.reads.prepareScanWithConsistency(self.reads.group_id, "", "", opts, consistency);
         var fence = (try self.db.tryStatementReadFence()) orelse return error.Backpressured;
-        var key_pin = KeyGeneration.pinPrimary(self.db);
-        errdefer key_pin.deinit();
         const snapshot = self.db.captureRelationalStatementSnapshotAtFence(&fence) catch |err| {
             fence.release();
             return err;
@@ -3014,7 +3007,7 @@ pub const BoundTableReadSource = struct {
         const retained = try alloc.create(DynamicStatementSnapshot);
         errdefer alloc.destroy(retained);
         const owned_name = try alloc.dupe(u8, table);
-        retained.* = .{ .alloc = alloc, .source = self, .table_name = owned_name, .snapshot = snapshot, .key_pin = key_pin, .schema_version = schema_version, .consistency = consistency, .cancellation = cancellation, .deadline_ns = deadline_ns };
+        retained.* = .{ .alloc = alloc, .source = self, .table_name = owned_name, .snapshot = snapshot, .schema_version = schema_version, .consistency = consistency, .cancellation = cancellation, .deadline_ns = deadline_ns };
         return .{ .ptr = retained, .vtable = &.{ .open = DynamicStatementSnapshot.open, .close = DynamicStatementSnapshot.close } };
     }
 
@@ -3033,8 +3026,8 @@ pub const BoundTableReadSource = struct {
         errdefer alloc.destroy(owner);
         const views = try alloc.alloc(@import("antfly_local_sources").api_table_read_source.RelationalReadView, scans.len);
         errdefer alloc.free(views);
-        owner.* = .{ .alloc = alloc, .views = views, .key_pin = KeyGeneration.pinPrimary(self.db) };
-        errdefer owner.key_pin.deinit();
+        owner.* = .{ .alloc = alloc, .views = views };
+        errdefer if (owner.snapshot) |*cut| cut.deinit();
         errdefer CursorCleanup.releaseViews(owner.views[0..owner.opened]);
         var fence = (try self.db.tryStatementReadFence()) orelse return error.Backpressured;
         var fence_held = true;
@@ -3042,7 +3035,17 @@ pub const BoundTableReadSource = struct {
         for (scans) |input| {
             if (input.opts.cancellation) |token| try token.check();
             if (input.opts.execution_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
-            owner.views[owner.opened] = try self.openPreparedRelationalRead(alloc, input.from, input.to, input.opts);
+            // Aliases can share an immutable primary and its index catalog.
+            // Text and tenant ANN sessions capture their own index readers
+            // under this same fence. Keep opaque requests on that path too.
+            const share = scans.len > 1 and input.opts.relational_query_json.len == 0 and
+                (if (input.opts.relational_query) |q| q.text_filter == null and q.tenant_vector == null else true);
+            const cut = if (share) shared: {
+                if (owner.snapshot == null)
+                    owner.snapshot = try self.db.captureRelationalStatementSnapshotAtFence(&fence);
+                break :shared &owner.snapshot.?;
+            } else null;
+            owner.views[owner.opened] = try self.openPreparedRelationalRead(alloc, input.from, input.to, input.opts, cut);
             owner.opened += 1;
         }
         fence.release();
@@ -3664,17 +3667,12 @@ pub const ProvisionedTableReadSource = struct {
             const Owner = struct {
                 handle: LocalQueryDbOwner,
                 generation: u64,
-                key_pin: KeyGeneration.Pin = .{},
 
                 fn init(handle: LocalQueryDbOwner, generation: u64) @This() {
-                    var owner: @This() = .{ .handle = handle, .generation = generation };
-                    owner.key_pin = KeyGeneration.pinPrimary(owner.handle.db());
-                    return owner;
+                    return .{ .handle = handle, .generation = generation };
                 }
 
                 fn deinit(self: *@This()) void {
-                    // Closing an owned DB waits for this physical pin.
-                    self.key_pin.deinit();
                     self.handle.deinit();
                 }
             };
@@ -37190,7 +37188,7 @@ fn implementationTests() type {
             );
             try db.batch(.{ .activate_range_tracking = true });
             try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"name\":\"before\"}" }} });
-            const generation = KeyGeneration.fromPrimary(&db) orelse return error.TestUnexpectedResult;
+            const generation = db.core.primary_store_owner.lsmBackend().?.statementReadStats() orelse return error.TestUnexpectedResult;
             const readers = generation.readers;
             try t.expectEqual(0, readers.load(.acquire));
             var source = BoundTableReadSource.init("rows", 77, &db, raft_mod.read_gate.alreadyReadSafeBarrier());
@@ -37200,8 +37198,16 @@ fn implementationTests() type {
                 .limit = 4,
             } };
             {
-                var ranked = ProvisionedTableReadSource.RankedRead(true).Owner.init(.{ .borrowed = &db }, 1);
-                defer ranked.deinit();
+                // Admission alone is logical. It cannot retain an encryption
+                // generation until a physical read is actually captured.
+                var admission = (try db.tryStatementReadFence()) orelse return error.TestExpectedFence;
+                try t.expectEqual(0, readers.load(.acquire));
+                var cut = db.captureRelationalStatementSnapshotAtFence(&admission) catch |err| {
+                    admission.release();
+                    return err;
+                };
+                admission.release();
+                defer cut.deinit();
                 try t.expectEqual(1, readers.load(.acquire));
                 const fixed = try iface.openRelationalStatement(a, &.{ scan, scan }, .read_index);
                 defer fixed.deinit();
@@ -37234,9 +37240,19 @@ fn implementationTests() type {
                 try t.expectError(error.Backpressured, iface.openRelationalStatement(a, &.{ scan, scan }, .read_index));
             }
             try t.expectError(error.PreparedSchemaChanged, iface.openRelationalStatementSnapshot(a, "rows", 2, .read_index, null, null));
-            const cursor = try source.openPreparedRelationalRead(a, "", "", scan.opts);
             var failing = t.FailingAllocator.init(a, .{ .fail_index = 0 });
-            try t.expectError(error.OutOfMemory, cursor.pinIndependent(failing.allocator(), generation));
+            try t.expectError(error.OutOfMemory, source.openPreparedRelationalRead(failing.allocator(), "", "", scan.opts, null));
+            // An expired deadline fails during read-index admission, before
+            // any storage snapshots are opened.
+            var expired = scan;
+            expired.opts.execution_deadline_ns = 1;
+            try t.expectError(error.Timeout, iface.openRelationalStatement(a, &.{ scan, expired }, .read_index));
+            try t.expectEqual(0, readers.load(.acquire));
+            // The storage session checks the page size after the first scan
+            // opened. Unwind that cursor as well as the shared snapshot.
+            var invalid = scan;
+            invalid.opts.limit = 4097;
+            try t.expectError(error.InvalidRelationalRowsRequest, iface.openRelationalStatement(a, &.{ scan, invalid }, .read_index));
             try t.expectEqual(0, readers.load(.acquire));
         }
 

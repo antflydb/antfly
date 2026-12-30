@@ -28,6 +28,7 @@ const mirror = @import("../storage/hot_standby/db_commit.zig");
 const pin = @import("../storage/hot_standby/activation_pin.zig");
 const gc = @import("../storage/hot_standby/local_generation_gc.zig");
 const retained = @import("../storage/retained_read_registry.zig");
+const retained_fixture = @import("../storage/retained_grant_fixture.zig");
 const View = local.api_table_read_source.RelationalReadView;
 const Keyring = local.common_secret_keyring.Keyring;
 const identity = ha.Identity{ .cluster_id = 12, .table_id = 7, .shard_id = 7001, .timeline_id = 1, .epoch = 1 };
@@ -51,16 +52,16 @@ fn cursor(route: *reads.ProvisionedTableReadSource, owner: *db.DB) !View {
     };
     return (try route.source().openRelationalRead(a, "docs", "", "", .{
         .limit = 2,
-        .relational_query = .{ .fields = &.{"phase"} },
+        .relational_query = .{ .fields = &.{"body"}, .schema_version = 1 },
     }, .stale)) orelse error.TableNotFound;
 }
 
-fn expectPhase(view: View, phase: []const u8) !void {
+fn expectBody(view: View, body: []const u8) !void {
     var page = try view.next(a, 2);
     defer page.deinit();
     try t.expectEqual(1, page.rows.len);
     try t.expectEqualStrings("doc:a", page.rows[0].id);
-    try t.expectEqualStrings(phase, page.rows[0].value.object.get("phase").?.string);
+    try t.expectEqualStrings(body, (try page.rows[0].cell("body")).value.string);
 }
 
 fn releaseCursor(ptr: *anyopaque) void {
@@ -94,6 +95,14 @@ fn options(keys: *Keyring, gate: ?*state.State) db.OpenOptions {
     };
 }
 
+// Install the same schema before attaching each gate so replay starts
+// at the first mutation and the retained projection can resolve its fields.
+fn seedSchema(directory: [:0]const u8, keys: *Keyring, mode: retained_fixture.Mode) !void {
+    var seed = try db.DB.open(a, directory, options(keys, null));
+    defer seed.close();
+    try seed.setSchemaJson(a, mode.schema());
+}
+
 fn receiverOptions(key_path: []const u8) ha.OpenOptions {
     return .{
         .receive_log_options = .{ .wal_options = .{ .directory_keyring = .{ .keyring_path = key_path, .owner = "receive" } } },
@@ -113,7 +122,7 @@ fn expectKey(owner: *db.DB, key: []const u8, readers: usize) !void {
     const backend = owner.core.primary_store_owner.lsmBackend() orelse return error.MissingBackend;
     var inventory = try backend.directoryKeyInventory(a);
     defer inventory.deinit(a);
-    const generation = backend.statementKeyGeneration() orelse return error.LsmDirectoryKeyRequired;
+    const generation = backend.statementReadStats() orelse return error.LsmDirectoryKeyRequired;
     try t.expectEqual(inventory.store_id, generation.store_id);
     try t.expectEqualStrings(key, inventory.dependency.key_id);
     try t.expectEqual(readers, generation.readers.load(.acquire));
@@ -134,6 +143,11 @@ fn collect(root: []const u8, expected: usize) !void {
 }
 
 pub fn run(route: *reads.ProvisionedTableReadSource) !void {
+    try runMode(route, .document);
+    try runMode(route, .relational);
+}
+
+fn runMode(route: *reads.ProvisionedTableReadSource, mode: retained_fixture.Mode) !void {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var scratch = std.heap.ArenaAllocator.init(a);
@@ -150,7 +164,12 @@ pub fn run(route: *reads.ProvisionedTableReadSource) !void {
     var next = Keyring{ .alloc = a, .io = io, .path = try path(arena, root, "b.json") };
     const first = try prepare(arena, root, "gen-a", 1);
     const second = try prepare(arena, root, "gen-b", 2);
+    const writer_db = try path(arena, root, "writer");
+    const first_db = try path(arena, first, "table-db");
     const next_db = try path(arena, second, "table-db");
+    try seedSchema(writer_db, &next, mode);
+    try seedSchema(first_db, &old, mode);
+    try seedSchema(next_db, &next, mode);
     const next_log = try path(arena, second, "receive");
     const next_options = receiverOptions(next.path);
     var published = state.State{};
@@ -172,14 +191,14 @@ pub fn run(route: *reads.ProvisionedTableReadSource) !void {
         try publisher.createSlot("standby-a", 0);
         var config = options(&next, null);
         config.replication_async_batch_mirror = mirror.bindMirror(&publisher, .{});
-        var writer = try db.DB.open(a, try path(arena, root, "writer"), config);
+        var writer = try db.DB.open(a, writer_db, config);
         defer writer.close();
         var receiver = try ha.Standby.open(a, (try path(arena, first, "receive")).ptr, (try path(arena, first, "progress")).ptr, identity, receiverOptions(old.path));
         defer receiver.close();
         published.configureStandby(receiver.currentProgress());
-        var prior = try db.DB.open(a, try path(arena, first, "table-db"), options(&old, &published));
+        var prior = try db.DB.open(a, first_db, options(&old, &published));
         defer prior.close();
-        try writer.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"phase\":\"before\"}" }}, .sync_level = .write });
+        try writer.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"before\"}" }}, .sync_level = .write });
         try replay(&publisher, &receiver, &prior, 1);
         published.publishStandbyProgress(receiver.currentProgress());
         const stale = try cursor(route, &prior);
@@ -190,20 +209,20 @@ pub fn run(route: *reads.ProvisionedTableReadSource) !void {
         defer if (authorized_open) authorized.deinit();
         var registry = try retained.Registry.init(a, io, 1, 1, 1, 100);
         defer registry.deinit();
+        var grant: retained_fixture.Grant = undefined;
+        try grant.init(identity.table_id, identity.shard_id, 1, 1);
+        defer grant.deinit();
+        const scope = grant.admitted;
         var cancelled = std.atomic.Value(bool).init(false);
         var revoked = try cursor(route, &prior);
-        const scope = retained.Scope{ .principal = @splat(3), .authorization_revision = 4, .table_id = identity.table_id, .group_id = identity.shard_id, .topology_revision = 1, .schema_version = 0 };
         const token = registry.insert(scope, 9, 1, 50, .{ .ptr = &revoked, .kind = .cursor, .close = releaseCursor, .cancellation = &cancelled }) catch |err| {
             revoked.deinit();
             return err;
         };
-        var changed = scope;
-        changed.authorization_revision += 1;
-        try t.expectError(error.RetainedReadScopeChanged, registry.borrow(token, changed, .cursor, 2));
         var borrow = try registry.borrow(token, scope, .cursor, 2);
         defer borrow.deinit();
         {
-            try writer.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"phase\":\"after\"}" }}, .sync_level = .write });
+            try writer.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"after\"}" }}, .sync_level = .write });
             try replay(&publisher, &receiver, &prior, 2);
             published.publishStandbyProgress(receiver.currentProgress());
             try expectKey(&prior, "a", 3);
@@ -222,13 +241,19 @@ pub fn run(route: *reads.ProvisionedTableReadSource) !void {
             {
                 const current = try cursor(route, &replacement);
                 defer current.deinit();
-                try expectPhase(current, "after");
+                try expectBody(current, "after");
             }
-            try expectPhase(authorized, "before");
+            try expectBody(authorized, "before");
             authorized.deinit();
             authorized_open = false;
-            try registry.close(token, scope);
-            try t.expectError(error.RetainedReadExpired, borrow.validate(3));
+            {
+                var page = try revoked.next(a, 1);
+                defer page.deinit();
+                try t.expectEqual(1, page.rows.len);
+                try t.expectEqualStrings("before", (try page.rows[0].cell("body")).value.string);
+                try grant.revokePending(&registry, token, &borrow);
+                try t.expect(cancelled.load(.acquire));
+            }
             try t.expectError(error.Canceled, revoked.nextControlled(a, 1, &.{ .cancellation = local.api_operation.CancellationToken.fromAtomic(&cancelled) }));
             try expectKey(&prior, "a", 2);
             try collect(root, 0);
@@ -279,5 +304,7 @@ pub fn run(route: *reads.ProvisionedTableReadSource) !void {
     try t.expectEqual(2, try reopened.replicationAppliedSequence());
     var value = (try reopened.lookup(a, "doc:a", .{})) orelse return error.NotFound;
     defer value.deinit(a);
-    try t.expectEqualStrings("{\"phase\":\"after\"}", value.json);
+    const restored = try std.json.parseFromSlice(std.json.Value, a, value.json, .{});
+    defer restored.deinit();
+    try t.expectEqualStrings("after", restored.value.object.get("body").?.string);
 }

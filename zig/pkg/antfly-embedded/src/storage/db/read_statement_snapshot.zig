@@ -20,6 +20,11 @@ pub const Graph = struct {
     proof: @import("read_session_types").types.graph_snapshot.Proof,
 };
 pub const Implementation = struct {
+    /// A delayed scan must use the physical owner of this local cut. A
+    /// restored copy can have the same logical frontier and schema.
+    pub fn requireOwner(self: *const @This(), store: *Source.store.DocStore) !void {
+        if (!self.read.belongsTo(store)) return error.PreparedGenerationChanged;
+    }
     read_at_ns: u64 = 0,
     graphs: []Graph = &.{},
     graph_allocator: ?@import("std").mem.Allocator = null,
@@ -37,10 +42,10 @@ pub const Implementation = struct {
 
     pub fn deinit(self: *@This()) void {
         if (self.indexes) |*indexes| indexes.deinit();
-        self.read.abort();
         for (self.graphs) |*graph| graph.read.deinit();
         if (self.graph_allocator) |alloc| alloc.free(self.graphs);
         if (self.row_policy_lease) |*lease| lease.release();
+        self.read.abort();
         self.* = undefined;
     }
 };

@@ -19,7 +19,6 @@ const std = @import("std");
 const storage_root = @import("antfly_storage_root");
 const dependencies = (if (@hasDecl(storage_root, "runtime_impl")) storage_root.runtime_impl else storage_root).capi_dependencies;
 const catalog = dependencies.sql_catalog;
-const KeyGeneration = @import("../storage/statement_read_generation.zig");
 const ast = dependencies.sql_ast;
 pub const compiler = dependencies.sql_compiler;
 pub const runtime = dependencies.sql_runtime;
@@ -1078,14 +1077,29 @@ pub fn Adapter(comptime native: type) type {
             return dependencies.storage_row_identity.generate(alloc, self.db.backend_runtime.io() orelse return error.UnsupportedSqlExecution);
         }
 
+        // A replacement may have the same logical ID as the prepared table.
+        // Only the DB selected before admission can use that owner's fence.
+        fn selectRead(self: *Self, table: catalog.Table, expected: ?*DB) !Self {
+            const source = try self.selected(table.physical_name);
+            if (source.db.core.identity_namespace.table_id != table.id) return error.PreparedGenerationChanged;
+            if (expected) |db| if (source.db != db) return error.PreparedGenerationChanged;
+            return source;
+        }
+
         const Statement = struct {
             alloc: std.mem.Allocator,
             cursors: []catalog.Cursor,
-            key_pins: KeyGeneration.OwnerPins,
+            snapshots: []?DB.RelationalStatementSnapshot = &.{},
+
+            fn releaseSnapshots(self: *@This()) void {
+                for (self.snapshots) |*slot| if (slot.*) |*snapshot| snapshot.deinit();
+                self.alloc.free(self.snapshots);
+            }
+
             fn close(ptr: *anyopaque) void {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 for (self.cursors) |cursor| cursor.close(cursor.ptr);
-                self.key_pins.deinit(self.alloc);
+                self.releaseSnapshots();
                 self.alloc.free(self.cursors);
                 self.alloc.destroy(self);
             }
@@ -1098,8 +1112,8 @@ pub fn Adapter(comptime native: type) type {
             errdefer alloc.destroy(statement);
             const cursors = try alloc.alloc(catalog.Cursor, requests.len);
             errdefer alloc.free(cursors);
-            // All aliases share this handle's capture interval. Independent
-            // cursors then retain their snapshots after writers are released.
+            statement.* = .{ .alloc = alloc, .cursors = cursors };
+            var request_owners: [64]?*DB = @splat(null);
             const io = self.db.backend_runtime.io() orelse return error.SqlStatementReadUnavailable;
             const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(5));
             var search_arena = std.heap.ArenaAllocator.init(alloc);
@@ -1107,9 +1121,9 @@ pub fn Adapter(comptime native: type) type {
             const prepared = try search_arena.allocator().alloc(?PreparedSearch, requests.len);
             @memset(prepared, null);
             defer for (prepared) |*request| if (request.*) |*owned| owned.deinit(search_arena.allocator());
-            for (requests, prepared) |request, *out| if (request.request.search) |search| {
-                var selected_adapter = try self.selected(request.table.physical_name);
-                if (selected_adapter.db.core.identity_namespace.table_id != request.table.id) return error.PreparedGenerationChanged;
+            for (requests, prepared, 0..) |request, *out, i| if (request.request.search) |search| {
+                var selected_adapter = try self.selectRead(request.table, null);
+                request_owners[i] = selected_adapter.db;
                 out.* = try selected_adapter.prepareSearch(search_arena.allocator(), search, request.table, request.request.fields, request.request.conditions);
                 // A read-only reopen has no executor to replay missing work.
                 // Check its selected publications below, before taking any
@@ -1120,14 +1134,14 @@ pub fn Adapter(comptime native: type) type {
             var owners: [64]*DB = undefined;
             var owner_count: usize = 0;
             var has_graph = false;
-            for (requests) |request| {
+            for (requests, 0..) |request, i| {
                 const dependencies_to_capture = if (request.table.graph) |binding| blk: {
                     has_graph = true;
                     break :blk binding.dependencies;
                 } else &.{request.table};
                 for (dependencies_to_capture) |table| {
-                    const selected_adapter = try self.selected(table.physical_name);
-                    if (selected_adapter.db.core.identity_namespace.table_id != table.id) return error.PreparedGenerationChanged;
+                    const selected_adapter = try self.selectRead(table, request_owners[i]);
+                    if (request.table.graph == null) request_owners[i] = selected_adapter.db;
                     const exists = for (owners[0..owner_count]) |db| {
                         if (db == selected_adapter.db) break true;
                     } else false;
@@ -1155,7 +1169,7 @@ pub fn Adapter(comptime native: type) type {
                 // Replay must run before any statement fence excludes index
                 // publication. Only the indexes used by each search are waited.
                 for (requests, prepared, 0..) |request, *search, i| if (search.*) |*owned| {
-                    var selected_adapter = try self.selected(request.table.physical_name);
+                    var selected_adapter = try self.selectRead(request.table, request_owners[i]);
                     search_sequences[i] = try selected_adapter.waitSearchIndexes(search_arena.allocator(), owned.query.req, visibility_deadline);
                 };
                 while (held != owner_count) {
@@ -1175,7 +1189,7 @@ pub fn Adapter(comptime native: type) type {
                 }
                 const changed = for (requests, prepared, 0..) |request, *search, i| {
                     if (search.* == null) continue;
-                    const selected_adapter = try self.selected(request.table.physical_name);
+                    const selected_adapter = try self.selectRead(request.table, request_owners[i]);
                     if (selected_adapter.db.core.nextDerivedSequence() != search_sequences[i]) break true;
                 } else false;
                 if (!changed) break;
@@ -1183,24 +1197,35 @@ pub fn Adapter(comptime native: type) type {
                 held = 0;
                 if (std.Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) return error.SqlStatementReadUnavailable;
             }
-            // Capture once per physical owner while the complete set of
-            // fences is held. Aliases, graph cuts and delayed search hydration
-            // borrow this scope until all cursors close, including on failure.
-            var key_pins = try KeyGeneration.OwnerPins.init(alloc, owners[0..owner_count]);
-            errdefer key_pins.deinit(alloc);
+            // Ordinary scans fork one immutable cut per owner. Graph and
+            // ranked reads capture their own projections under the same
+            // fences. In all cases close the cursors before the shared cuts.
+            errdefer statement.releaseSnapshots();
             var initialized: usize = 0;
             errdefer for (cursors[0..initialized]) |cursor| cursor.close(cursor.ptr);
-            for (requests, prepared, cursors) |request, *search, *cursor| {
+            for (requests, prepared, cursors, 0..) |request, *search, *cursor, i| {
                 if (request.table.graph) |binding| {
-                    cursor.* = try @import("sql_graph.zig").open(self, alloc, binding.*, request.request, owners[0..owner_count], fences[0..held], &key_pins);
-                } else if (search.*) |*owned| {
-                    var selected_adapter = try self.selected(request.table.physical_name);
-                    if (!key_pins.covers(selected_adapter.db)) return error.PreparedGenerationChanged;
-                    cursor.* = try selected_adapter.openSearch(alloc, request.table, request.request, owned.*);
-                } else cursor.* = (try openScan(ptr, alloc, request.table, request.request, &key_pins)) orelse return error.SqlStatementSnapshotRequired;
+                    cursor.* = try @import("sql_graph.zig").open(self, alloc, binding.*, request.request, owners[0..owner_count], fences[0..held]);
+                } else {
+                    const expected = request_owners[i] orelse return error.PreparedGenerationChanged;
+                    var source = try self.selectRead(request.table, expected);
+                    const index = std.mem.indexOfScalar(*DB, owners[0..held], source.db) orelse return error.PreparedGenerationChanged;
+                    const fence = &fences[index];
+                    if (fence.owner != @as(*const anyopaque, source.db)) return error.PreparedGenerationChanged;
+                    if (search.*) |*owned| {
+                        cursor.* = try source.openSearch(alloc, request.table, request.request, owned.*);
+                    } else {
+                        if (statement.snapshots.len == 0) {
+                            statement.snapshots = try alloc.alloc(?DB.RelationalStatementSnapshot, owner_count);
+                            @memset(statement.snapshots, null);
+                        }
+                        const slot = &statement.snapshots[index];
+                        if (slot.* == null) slot.* = try source.db.captureRelationalStatementSnapshotAtFence(fence);
+                        cursor.* = (try source.openScan(alloc, request.table, request.request, &slot.*.?)) orelse return error.SqlStatementSnapshotRequired;
+                    }
+                }
                 initialized += 1;
             }
-            statement.* = .{ .alloc = alloc, .cursors = cursors, .key_pins = key_pins };
             return .{ .ptr = statement, .cursors = cursors, .close = Statement.close };
         }
 
@@ -1844,7 +1869,6 @@ pub fn Adapter(comptime native: type) type {
 
         const Cursor = struct {
             session: *DB.RelationalReadSession,
-            key_pin: KeyGeneration.Pin,
             alloc: std.mem.Allocator,
             projection: dependencies.sql_document_row.Projection,
             fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !catalog.Page {
@@ -1860,7 +1884,6 @@ pub fn Adapter(comptime native: type) type {
             fn close(ptr: *anyopaque) void {
                 const self: *Cursor = @ptrCast(@alignCast(ptr));
                 self.session.deinit();
-                self.key_pin.deinit();
                 self.projection.deinit(self.alloc);
                 self.alloc.destroy(self);
             }
@@ -1868,7 +1891,6 @@ pub fn Adapter(comptime native: type) type {
 
         const DocumentCursor = struct {
             session: *DB.DocumentReadSession,
-            key_pin: KeyGeneration.Pin,
             alloc: std.mem.Allocator,
             fn countRows(ptr: *anyopaque) !?u64 {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -1885,20 +1907,11 @@ pub fn Adapter(comptime native: type) type {
             fn close(ptr: *anyopaque) void {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 self.session.deinit();
-                self.key_pin.deinit();
                 self.alloc.destroy(self);
             }
         };
 
-        fn openNative(ptr: *anyopaque, alloc: std.mem.Allocator, table: catalog.Table, request: catalog.Scan, parent: ?*const KeyGeneration.OwnerPins) !?catalog.Cursor {
-            const adapter_owner: *Self = @ptrCast(@alignCast(ptr));
-            var selected_adapter = try adapter_owner.selected(table.physical_name);
-            const self = &selected_adapter;
-            var key_pin: KeyGeneration.Pin = .{};
-            if (parent) |held| {
-                if (!held.covers(self.db)) return error.PreparedGenerationChanged;
-            } else key_pin = KeyGeneration.pinPrimary(self.db);
-            errdefer key_pin.deinit();
+        fn openNative(self: *Self, alloc: std.mem.Allocator, table: catalog.Table, request: catalog.Scan, snapshot: ?*DB.RelationalStatementSnapshot) !?catalog.Cursor {
             var scratch = std.heap.ArenaAllocator.init(alloc);
             defer scratch.deinit();
             const temporary = scratch.allocator();
@@ -1911,42 +1924,51 @@ pub fn Adapter(comptime native: type) type {
             const to = if (request.primary_key) |key| try std.mem.concat(temporary, u8, &.{ key, "\x00" }) else "";
             if (table.storage_mode == .document) {
                 const fields = try request.physicalFields(temporary, table);
-                const session = try self.db.openDocumentReadSession(alloc, from, to, .{
+                const options: types.ScanOptions = .{
                     .sql_document_preimage = request.needsDocument(table),
                     .include_content_hashes = request.include_primary_digest,
                     .inclusive_from = request.primary_key != null,
                     .exclusive_to = true,
                     .limit = request.limit,
                     .relational_query = .{ .page_bytes = 256 * 1024, .fields = fields, .conditions = conditions, .schema_version = table.schema_version },
-                });
+                };
+                const session = if (snapshot) |cut|
+                    try self.db.openDocumentReadSessionAtSnapshot(alloc, from, to, options, cut)
+                else
+                    try self.db.openDocumentReadSession(alloc, from, to, options);
                 errdefer session.deinit();
                 const cursor = try alloc.create(DocumentCursor);
-                cursor.* = .{ .alloc = alloc, .session = session, .key_pin = key_pin };
+                cursor.* = .{ .alloc = alloc, .session = session };
                 return .{ .ptr = cursor, .next = DocumentCursor.next, .count_rows = DocumentCursor.countRows, .close = DocumentCursor.close };
             }
-            const session = try self.db.openRelationalReadSession(alloc, from, to, .{
+            const options: types.ScanOptions = .{
                 .include_content_hashes = request.include_primary_digest,
                 .inclusive_from = request.primary_key != null,
                 .exclusive_to = true,
                 .limit = request.limit,
                 .relational_query = .{ .page_bytes = 256 * 1024, .fields = request.fields, .conditions = conditions, .expression_equalities = request.expression_equalities, .schema_version = table.schema_version, .auto_index = request.primary_key == null and !request.primary_order and (self.transaction == null or !self.transaction.?.active) },
-            });
+            };
+            const session = if (snapshot) |cut|
+                try self.db.openRelationalReadSessionAtSnapshot(alloc, from, to, options, cut)
+            else
+                try self.db.openRelationalReadSession(alloc, from, to, options);
             errdefer session.deinit();
             const projection = try dependencies.sql_document_row.Projection.init(alloc, table, request.fields);
             errdefer projection.deinit(alloc);
             const cursor = try alloc.create(Cursor);
-            cursor.* = .{ .session = session, .alloc = alloc, .projection = projection, .key_pin = key_pin };
+            cursor.* = .{ .session = session, .alloc = alloc, .projection = projection };
             return .{ .ptr = cursor, .next = Cursor.next, .close = Cursor.close };
         }
 
         fn open(ptr: *anyopaque, alloc: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !?catalog.Cursor {
-            return openScan(ptr, alloc, table, request, null);
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            var source = try self.selectRead(table, null);
+            return source.openScan(alloc, table, request, null);
         }
 
-        fn openScan(ptr: *anyopaque, alloc: std.mem.Allocator, table: catalog.Table, request: catalog.Scan, parent: ?*const KeyGeneration.OwnerPins) !?catalog.Cursor {
+        fn openScan(self: *Self, alloc: std.mem.Allocator, table: catalog.Table, request: catalog.Scan, snapshot: ?*DB.RelationalStatementSnapshot) !?catalog.Cursor {
             if (request.search != null) return error.SqlStatementSnapshotRequired;
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            const native_cursor = (try openNative(ptr, alloc, table, request, parent)) orelse return null;
+            const native_cursor = (try self.openNative(alloc, table, request, snapshot)) orelse return null;
             errdefer native_cursor.close(native_cursor.ptr);
             if (self.transaction) |session| if (session.active) return try @import("sql_overlay.zig").open(alloc, native_cursor, session, table, request);
             return native_cursor;

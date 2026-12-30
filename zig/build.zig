@@ -1201,7 +1201,14 @@ pub fn create(b: *std.Build) ?Artifacts {
     }) });
     b.step("antfly-pessimistic-lock-ledger-test", "Verify exact lock effects, atomic ownership and bounded receipts").dependOn(&b.addRunArtifact(pessimistic_ledger_tests).step);
 
-    const retained_graph_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{"retained graph "}, .root_module = b.createModule(.{
+    const retained_graph_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{
+        "retained graph ",
+        "graph maintenance artifact reset",
+        "graph maintenance counter",
+        "graph maintenance interrupted encrypted counter repair",
+        "graph maintenance reverse rebuild",
+        "graph private writer view advances both catalogs",
+    }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/retained_graph_test_root.zig"),
         .target = target,
         .optimize = optimize,
@@ -1210,7 +1217,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     production_antfly_imports.storage_boundary.configureSources(retained_graph_tests.root_module, false, false);
     b.step("antfly-retained-graph-test", "Verify immutable graph cuts retain backing stores across index retirement").dependOn(&b.addRunArtifact(retained_graph_tests).step);
 
-    const retained_graph_db_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{"retained graph statement cut"}, .root_module = b.createModule(.{
+    const retained_graph_db_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{ "retained graph statement cut", "db portable restore graph repair publishes", "db portable restore binds direct edges", "db graph repair backfills field contributions", "db index repair streams graph artifact rebuild in batches", "db encrypted posting vector WAL close seals", "IndexManager encrypted vector WAL idle publication", "raw graph opaque lease retains" }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/retained_graph_db_test_root.zig"),
         .target = target,
         .optimize = optimize,

@@ -361,6 +361,45 @@ test "retained read client search cohort distinguishes transaction debt from pri
         try std.testing.expectEqual(@as(u64, 1), primary.conflictCount(reason));
 }
 
+test "retained read client search cohort retains protected storage only with a captured ranked snapshot" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Protection = @import("antfly_local_sources").storage_lsm_backend_mod.WalProtection;
+    var dir = try TestDirectory.init("protected-ranked-frontier");
+    defer dir.cleanup();
+    var protection = Protection.initForDirectory(t.io, &@splat(41), @splat(12));
+    defer protection.deinit();
+    var db = try db_mod.DB.open(a, dir.path(), .{
+        .primary_backend = .{ .lsm = .{ .wal_protection = &protection } },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    const retained = db.core.primary_store_owner.lsmBackend().?.statementReadStats().?.readers;
+    {
+        const empty_req = db_mod.types.SearchRequest{
+            .index_name = "text",
+            .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+            .limit = 2,
+        };
+        var empty_reader = blk: {
+            var empty_fence = (try db.tryRankedStatementReadFence()) orelse return error.Backpressured;
+            defer empty_fence.release();
+            try t.expectEqual(0, retained.load(.acquire));
+            break :blk try db.captureRankedStatementAtFence(a, empty_req, &empty_fence);
+        };
+        defer empty_reader.deinit();
+        try t.expectEqual(1, retained.load(.acquire));
+        const empty_stats = try empty_reader.componentStats(a, 0);
+        defer @import("antfly_local_sources").search_distributed_stats.deinitTextFieldStats(a, empty_stats);
+    }
+    try t.expectEqual(0, retained.load(.acquire));
+}
+
 test "retained read client search cohort ranked captures share exclusion until the last release" {
     var path = try TestDirectory.init("ranked-shared-capture");
     defer path.cleanup();
