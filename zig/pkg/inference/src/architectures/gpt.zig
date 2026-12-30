@@ -3919,7 +3919,6 @@ fn sharedKvPrefillBoundary(config: Config, dc: DecodeContext) ?usize {
 
 pub fn nativeSharedKvPrefillEnabled(config: Config) bool {
     if (config.sharedKvFunctionalDonorLayers() == null) return false;
-    if (platform.env.getenv("ANTFLY_INFERENCE_NATIVE_SHARED_KV_PREFILL")) |value| return platform.env.truthy(value);
     return @import("../execution/gemma4_native_plan.zig").cpuSharedKvPrefillDefault(config);
 }
 

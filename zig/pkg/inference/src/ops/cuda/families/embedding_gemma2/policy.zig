@@ -159,18 +159,8 @@ pub fn automatic(enabled: bool, overrides: Overrides) Policy {
     }
     return result;
 }
-fn optionalFlag(comptime name: [:0]const u8) ?bool {
-    if (env.getenv(name) == null) return null;
-    return env.getenvBoolDefault(name, false);
-}
 pub fn configured() Policy {
-    var result = automatic(true, .{
-        .global_gemm = optionalFlag("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_GLOBAL_GEMM"),
-        .extended_flash = optionalFlag("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_EXTENDED_FLASH"),
-        .packed_projections = optionalFlag("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_PACKED_PROJECTIONS"),
-        .graph_replay = optionalFlag("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_GRAPH_REPLAY"),
-        .fused_backbone = optionalFlag("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_FUSED_BACKBONE"),
-    });
+    var result = automatic(true, .{});
     const experimental = Policy{
         .source_convolution = .legacy,
         .source_bias_workspace = .funded_capacity,

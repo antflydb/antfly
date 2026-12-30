@@ -1872,13 +1872,7 @@ const Bf16MirrorRowSelector = union(enum) {
     diagnostic_min_rows: usize,
 
     fn resolve() Bf16MirrorRowSelector {
-        const requested = platform.env.getenvUsize(
-            "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC",
-        ) orelse return .production;
-        // Zero is never a meaningful matrix row threshold. Fail closed to the
-        // production contract instead of silently widening BF16 dispatch.
-        if (requested == 0) return .production;
-        return .{ .diagnostic_min_rows = requested };
+        return .production;
     }
 
     pub fn accepts(self: Bf16MirrorRowSelector, rows: usize) bool {
@@ -1925,34 +1919,7 @@ const CublasLtBf16TuningProfile = enum {
     }
 
     fn resolve(compute_major: i32, compute_minor: i32) driver_mod.Error!Resolved {
-        const raw = platform.env.getenv("ANTFLY_INFERENCE_CUDA_CUBLASLT_BF16_TUNING_PROFILE") orelse {
-            const profile = defaultForTarget(compute_major, compute_minor);
-            return .{ .profile = profile, .from_env = false };
-        };
-        const profile = parse(raw) orelse {
-            std.log.err(
-                "cuda_cublaslt_bf16_tuning: status=invalid value={s} expected=off|sm89-prefill|sm121-ocr",
-                .{raw},
-            );
-            return error.InvalidCudaState;
-        };
-        if (profile == .sm89_prefill and (compute_major != 8 or compute_minor != 9)) {
-            std.log.err(
-                "cuda_cublaslt_bf16_tuning: status=unsupported profile=sm89-prefill compute={d}.{d}",
-                .{ compute_major, compute_minor },
-            );
-            return error.InvalidCudaState;
-        }
-        if (profile == .sm121_ocr and (compute_major != 12 or compute_minor != 1)) {
-            std.log.err("cuda_cublaslt_bf16_tuning: status=unsupported profile=sm121-ocr compute={d}.{d}", .{ compute_major, compute_minor });
-            return error.InvalidCudaState;
-        }
-        const tuning = profile.tuningForRows(32);
-        std.log.info(
-            "cuda_cublaslt_bf16_tuning: status=configured source=env profile={s} candidates={d} warmups={d} iterations={d} min_rows={d} compute={d}.{d}",
-            .{ @tagName(profile), tuning.candidate_count, tuning.warmups, tuning.iterations, if (profile == .sm121_ocr) @as(usize, 1) else 32, compute_major, compute_minor },
-        );
-        return .{ .profile = profile, .from_env = true };
+        return .{ .profile = defaultForTarget(compute_major, compute_minor), .from_env = false };
     }
 
     fn tuningForRows(self: CublasLtBf16TuningProfile, rows: usize) cublaslt_mod.MatmulTuning {
@@ -12077,7 +12044,7 @@ fn initDenseHostPrefetch(self: *CudaCompute) !void {
         &denseHostPrefetchPriority,
     );
     self.dense_host_prefetch_initialized = true;
-    if (!disableCudaLazyHostPrefetchWorker()) {
+    {
         try self.dense_host_prefetch.start();
     }
 }
@@ -15468,10 +15435,6 @@ fn forceDrainDeferredDeviceFreesUnlockedUsing(self: *CudaCompute, comptime check
     self.stats.deferred_free_forced_drains += 1;
 }
 
-fn disableCudaLazyHostPrefetchWorker() bool {
-    return platform.env.getenvBool("ANTFLY_INFERENCE_DISABLE_PREFETCH_WORKER");
-}
-
 fn installCudaLazyHostPrefetch(self: *CudaCompute, store: *native_compute_mod.WeightStore) !void {
     if (store.prefetch_initialized) {
         native_compute_mod.stopPrefetchWorker(store);
@@ -15488,7 +15451,7 @@ fn installCudaLazyHostPrefetch(self: *CudaCompute, store: *native_compute_mod.We
     while (lazy_it.next()) |entry| {
         entry.value_ptr.guard = store.prefetch.lockHandle();
     }
-    if (store.lazy_weights.count() > 0 and !disableCudaLazyHostPrefetchWorker()) {
+    if (store.lazy_weights.count() > 0) {
         try native_compute_mod.startPrefetchWorker(store);
     }
 }
@@ -46493,8 +46456,6 @@ test "CUDA grouped projection outputs retire optional declines and every partial
             try std.testing.expectEqual(@as(usize, 0), live);
         }
     };
-    var guard = try TestEnvGuard.captureAndClear(std.testing.allocator, "ANTFLY_CUDA_DISABLE_FUSED_QKV");
-    defer guard.restore(std.testing.allocator);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Mock.transfers, .{});
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Mock.decline, .{});
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Mock.spanDecline, .{});
@@ -46509,8 +46470,6 @@ test "CUDA grouped projection outputs retire optional declines and every partial
 
 test "CUDA grouped projection outputs preserve QKV values and release unavailable kernels on device" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
-    var guard = try TestEnvGuard.captureAndClear(std.testing.allocator, "ANTFLY_CUDA_DISABLE_FUSED_QKV");
-    defer guard.restore(std.testing.allocator);
     var compute = CudaCompute.init(std.testing.allocator) catch |err| switch (err) {
         error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
         else => return err,
