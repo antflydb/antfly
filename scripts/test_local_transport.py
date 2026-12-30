@@ -228,17 +228,23 @@ def mixed_index_evidence(name):
             (90, {"profiles": 2, "generated": 2}),
             (23, {"profiles": 1, "generated": 1}),
         ]
+    generated_only = "test_encrypted_generated_sparse_merge" in name
+    if generated_only:
+        layout = [(90, {"generated": 2}), (23, {"generated": 1})]
+    elif name.endswith("-sparse]"):
+        for _, counts in layout:
+            counts["terms"] = counts["profiles"]
     cold = [[g, n, counts] for g, counts in sorted(layout) for n in (4, 5, 6)]
     quorums = []
     if rotation:
         quorums.append([[42, n, {"profiles": 2, "generated": 2}] for n in (4, 6)])
-    if not split or "-rejoin]" in name or "row_grants" in name:
+    if not generated_only and (not split or "-rejoin]" in name or "row_grants" in name):
         quorums.append([v for v in cold if v[1] in (5, 6)])
     result = {
         "case": name.split("::")[1],
         "backend": "raft" if "[raft" in name else "quepaxa",
         "groups": [g for g, _ in layout],
-        "restarts": 2,
+        "restarts": 1 if generated_only else 2,
         "stopped": [v[:2] for v in cold],
         "rotated": [[42, n] for n in (4, 5, 6)] if rotation else [],
         "quorums": quorums,
@@ -950,7 +956,7 @@ def test_replica_inventory_matches_pytest_collection():
         f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
     ]
     cases = collected_ids(*selectors)
-    assert len(cases) == 78
+    assert len(cases) == 82
     assert cases == sorted(local.expected_cases(matrix))
     backup = "test_backup_restore.py::"
     assert {
@@ -1020,6 +1026,15 @@ def test_mixed_inventory_matches_pytest_collection(module):
         for case in collected_cases(f"{module}.py")
         if case.split("::", 1)[1].startswith("test_encrypted_")
     ]
+    if module == "test_encrypted_mixed_merge":
+        # These two cases require -Dstatement-test-faults=true. The
+        # statement ladder owns them and the shipped binary excludes it.
+        fault_only = {
+            f"{module}.py::test_encrypted_mixed_merge_retries_after_generated_page_refusal[{variant}-statement_merge]"
+            for variant in ("raft", "quepaxa-atomic")
+        }
+        assert fault_only <= set(cases)
+        cases = [item for item in cases if item not in fault_only]
     matrix = {module: local.FOCUSED[local.REPLICA_FOCUS][module]}
     assert cases == sorted(local.expected_cases(matrix))
     assert set(cases) == {
@@ -2176,7 +2191,7 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-derived-grants", 29, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
-        ("encrypted-replica-recovery", 78, {"antfly"}),
+        ("encrypted-replica-recovery", 82, {"antfly"}),
         ("encrypted-statement-recovery", 4, {"antfly"}),
         ("encrypted-secondary-index-recovery", 32, {"antfly"}),
         ("encrypted-quepaxa-restore", 4, {"antfly"}),

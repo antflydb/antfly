@@ -247,6 +247,17 @@ MIXED_INDEX_CASES = {
     f"{MIXED_MERGE}[raft]": ("raft", "merge"),
     f"{MIXED_MERGE}[quepaxa]": ("quepaxa", "rollback"),
     f"{MIXED_MERGE}[quepaxa-atomic]": ("quepaxa", "merge"),
+    **{
+        f"{MIXED_MERGE}[{variant}-sparse]": (backend, "merge-sparse")
+        for variant, backend in (("raft", "raft"), ("quepaxa-atomic", "quepaxa"))
+    },
+    **{
+        f"test_encrypted_mixed_merge.py::test_encrypted_generated_sparse_merge_restarts[{variant}]": (
+            backend,
+            "generated-sparse",
+        )
+        for variant, backend in (("raft", "raft"), ("quepaxa-atomic", "quepaxa"))
+    },
     "test_encrypted_mixed_merge.py::test_encrypted_guarded_merge_adoption_restarts[guarded_adoption]": (
         "quepaxa",
         "merge",
@@ -896,7 +907,17 @@ FOCUSED = {
             ),
         },
         "test_encrypted_mixed_merge": {
-            "test_encrypted_mixed_merge_rejoin": ("raft", "quepaxa", "quepaxa-atomic"),
+            "test_encrypted_mixed_merge_rejoin": (
+                "raft",
+                "quepaxa",
+                "quepaxa-atomic",
+                "raft-sparse",
+                "quepaxa-atomic-sparse",
+            ),
+            "test_encrypted_generated_sparse_merge_restarts": (
+                "raft",
+                "quepaxa-atomic",
+            ),
             "test_encrypted_guarded_merge_adoption_restarts": ("guarded_adoption",),
         },
         "test_encrypted_merge_access": {
@@ -2023,6 +2044,8 @@ def mixed_index_recovery(case, name, unmatched):
         "split": (1, 1),
         "split-rejoin": (1, 1),
         "merge": (2, 1),
+        "merge-sparse": (2, 1),
+        "generated-sparse": (2, 1),
         "rollback": (1, 1, 1),
         "rotation": (3,),
     }[phase]
@@ -2044,8 +2067,10 @@ def mixed_index_recovery(case, name, unmatched):
         probes = []
         for group, count in zip(groups, sizes, strict=True):
             counts = {"profiles": count, "generated": count}
-            if phase.startswith("split"):
+            if phase.startswith("split") or phase == "merge-sparse":
                 counts["terms"] = count
+            if phase == "generated-sparse":
+                counts = {"generated": count}
             if phase == "rotation":
                 # Only the first cold majority precedes the extra authored row.
                 counts = {"profiles": 2 if before_insert else 3, "generated": 2}
@@ -2055,8 +2080,12 @@ def mixed_index_recovery(case, name, unmatched):
     quorums = []
     if phase == "rotation":
         quorums.append(postings((4, 6), before_insert=True))
-    if phase != "split":
+    # The generated-only case stops and audits all voters together.
+    # It does not attest a partial quorum or a key rotation.
+    if phase not in ("split", "generated-sparse"):
         quorums.append(postings((5, 6)))
+    if phase == "generated-sparse" and restarts != 1:
+        raise ValueError(message)
     cold = postings((4, 5, 6))
     expected = {
         "case": case.get("name"),
