@@ -2849,7 +2849,9 @@ runs in the shared GPU lane, so none of their times are timings):
   dense matvec's coarse shortlist and exact BF16 refinement, the resident
   decoder's head. Greedy decode, DSpark verification and prompt lookup
   verification stop the step at the normalized rows (`Head.hidden`).
-  `inkling2 generate --logits-head` is the off arm.
+  `inkling2 generate --logits-head` is the off arm. Release test (GB10,
+  measured): over 96 planned one-row steps the greedy head chose the
+  logits' argmax at every step. Its decode speedup has not been timed yet.
 - **LoRA adapters.** `inkling2_lora_merge.zig` merges a PEFT adapter's
   q/k/v/o and `lm_head` factors into the BF16 weights at load
   (`bf16(w + alpha/r · B A)`), so the planned forward is unchanged. The
