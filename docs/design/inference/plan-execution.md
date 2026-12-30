@@ -3196,6 +3196,61 @@ backend plane pair per slot), the layout the resident compaction edits, so
 compaction can rewrite pages and the tables `pagedRelativeAttention` reads;
 it is ordered after the decode and image gaps.
 
+Decode with relaunched frames (measured; meas4, e697010f66 with the
+plan-memory agent's relaunch fixes merged; exclusive priority lane, quiet
+GPU, ReleaseFast dev CLI, plan, code prompt, 128 tokens, interleaved):
+
+| Arm | tok/s, rounds 1 / 2 | Path |
+| --- | --- | --- |
+| BF16 attention | 32.52 / 31.64 | plan |
+| Q8_0 attention | 32.92 / 37.12 | plan |
+| Q8_0, staged depth mix and controller pair off | 35.91 / 36.25 | plan |
+
+The stats run: 129 forwards (126 guided, 0 diverged), 119 frames
+relaunched, 0 declined or refused. The staged depth mix and controller pair
+(bit identical to the fused kernels, tested at 1 to 8 rows) decoded at the
+fused kernels' speed and were dropped (one schedule per op). nsys kernel
+traces of the relaunched decode came back without kernel records (CUPTI);
+a synced per-op profile is queued.
+
+Q8_0 attention against vLLM's first token (release test, image prompts,
+served shape; total variation over vLLM's top 20, all winners vLLM's):
+
+| Image | BF16 | Q8_0 | Q8_0 bound |
+| --- | ---: | ---: | ---: |
+| 640×480 | 0.0042 | 0.0034 | 0.0126 |
+| 1000×750 | 0.0101 | 0.0487 | 0.1344 |
+| invoice | 0.0768 | 0.0182 | 0.3439 |
+| 1280×960 | 0.0114 | 0.0661 | 0.0229, fails |
+| 2048×1536 | 0.0415 | 0.0208 | 0.0386 |
+
+Q8_0 fails the bound at 1280×960 and moves two images further from vLLM, so
+BF16 stays the default (`LoadOptions.attention_format`, `inkling2 generate
+--attention-format q8_0` for the off arm). The resident decoder's 21.3 ms a
+token is with its Q8 attention, which no such fit has validated; its BF16
+attention arm (`ANTFLY_INKLING2_LOSSLESS_ATTENTION=1`) is queued served.
+
+Served decode by depth (m2, 46d4564d63, ops session, BF16 attention):
+30.9 ms a token at 136 prompt tokens, 33.8 ms at 3,859. At 690 paragraphs
+(about 35,000 tokens) the prompt's prefill failed with
+`CUDA_ERROR_ILLEGAL_ADDRESS`; appends that start at or past position 32,768
+take the 192-row global relative attention tile
+(`page16_m192n64_pipeline_fused_relative`, `global_prefill_min_position`),
+the first suspect (not confirmed; a CLI repro is queued).
+
+Images (vLLM 0.35 served in the same harness, m1 img-vllm; ops from
+d408ea5c93): vLLM 186 / 296 / 224 / 201 / 406 / 1,058 / 6,649 ms at
+640×480 / 1000×750 / invoice / two images / 1280×960 / 2048×1536 /
+4096×4096, against ops 249 / 385 / 290 / 276 / 507 / 1,060 / 10,060 ms
+(1.25 to 1.51×). The resident session took 1,236 / 2,797 / 1,730 / 1,533 /
+4,504 / 12,542 / 95,374 ms. Planned CLI TTFT on 46d4564d63 at 4096×4096 is
+6.34 to 6.79 s, level with vLLM; the served 4096 figure is being re-measured
+on this build. Kernel time of a planned 640×480 prompt (nsys, per pass):
+NVFP4 routed experts about 87 ms and MXFP8 about 16 ms of about 250 ms;
+the routed banks are bandwidth-bound (220 rows hit nearly every expert:
+about 29 GB a prefill, 117 ms at 250 GB/s). Tower plans were forgotten
+after every image; `TowerPlans` now keeps the two shapes used last.
+
 RESULTS-PENDING
 
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
