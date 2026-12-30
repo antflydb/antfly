@@ -6231,8 +6231,8 @@ const HierarchyPayload = struct {
         "source_artifact_key", "resolution_artifact", "resolution_artifact_key", "resolver",
         "resolver_table",      "mention",             "canonical",
     };
-    const unit_names = [_][]const u8{ "unit_id", "_parent_unit_key", "_source_artifact_name", "_source_field", "provenance" };
-    const unit_keys = [_][]const u8{ "id", "key", "artifact_name", "source_field", "provenance" };
+    const unit_names = hierarchy_navigation.unit_names;
+    const unit_keys = hierarchy_navigation.unit_keys;
     const names = unit_names ++ [_][]const u8{ "_schema", "_parent_doc_key" } ++ evidence_names;
     const Fields = [names.len]?[]const u8;
 

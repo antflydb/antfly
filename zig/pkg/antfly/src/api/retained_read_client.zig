@@ -422,7 +422,7 @@ pub const Client = struct {
             return a.dupe(u8, response.body);
         }
         pub fn units(self: *@This(), a: std.mem.Allocator, lists: []const Stats, selected: []const types.SearchHit, expand: bool) ![]Read.UnitEvidence {
-            if (!self.pinned or self.scope_pending or lists.len != 1) return error.RetainedReadSequenceMismatch;
+            if (!self.pinned or self.scope_pending or lists.len > 1) return error.RetainedReadSequenceMismatch;
             const c = self.client;
             const keys = try Read.unitKeys(a, selected);
             defer a.free(keys);

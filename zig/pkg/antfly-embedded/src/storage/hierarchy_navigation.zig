@@ -17,6 +17,33 @@ const std = @import("std");
 const ant_json = @import("antfly-json");
 const span_writer = @import("db/query/json_span_writer.zig");
 
+pub const unit_names = [_][]const u8{ "unit_id", "_parent_unit_key", "_source_artifact_name", "_source_field", "provenance" };
+pub const unit_keys = [_][]const u8{ "id", "key", "artifact_name", "source_field", "provenance" };
+
+/// Preserve the unit envelope before projecting or discarding a member body.
+/// Only producer metadata crosses this boundary, never the unselected fields
+/// of the member or a similarly named primary row.
+pub fn unitMetadataAlloc(alloc: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    var fields: [unit_names.len - 1]?[]const u8 = undefined;
+    const work = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    ant_json.objectFields(work, raw, unit_names[1..], &fields) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return "",
+    };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    inline for (unit_keys[1..], 0..) |name, i| {
+        if (fields[i]) |value| {
+            try out.append(alloc, if (out.items.len == 0) '{' else ',');
+            try out.appendSlice(alloc, "\"" ++ name ++ "\":");
+            try out.appendSlice(alloc, value);
+        }
+    }
+    if (out.items.len == 0) return "";
+    try out.append(alloc, '}');
+    return try out.toOwnedSlice(alloc);
+}
+
 pub const position_version = "hn3";
 const legacy_position_version = "hn2";
 const unit_commitment_domain = "antfly-hierarchy-unit-commitment-v1";

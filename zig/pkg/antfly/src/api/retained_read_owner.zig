@@ -493,6 +493,7 @@ pub const Owner = struct {
         const value: *Ranked = @ptrCast(@alignCast(lease.resource.ptr));
         if (connection == 0 or connection != value.connection) return error.RetainedReadScopeChanged;
         const req = value.query.req;
+        if (lists.len != @intFromBool(req.dense_queries.len == 0)) return error.InvalidRetainedReadQuery;
         if (value.unit_offset != batch.offset or req.hierarchy_group_level != .unit) return error.RetainedReadSequenceMismatch;
         const page = @min(req.limit, types.max_canonical_hierarchy_total_matches);
         const domain: usize = if (req.aggregations_json.len == 0) 0 else types.max_canonical_hierarchy_total_matches;

@@ -6984,7 +6984,8 @@ pub const ProvisionedTableReadSource = struct {
                 (span.group_ids.len < 2 and !joining and !req.hasDistributedFloor() and !statementRelations(req)))) return null;
         }
         if (((req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit) and
-            (req.order_by.len != 0 or req.field_projection_json.len != 0 or req.dense_queries.len != 0)) or
+            (req.order_by.len != 0 or req.field_projection_json.len != 0 or
+                (req.dense_queries.len != 0 and !@import("antfly_local_sources").storage_db_query_control_contract.pinnedVectorUnits(req)))) or
             (req.relation_aggregations_json.len != 0 and !statementRelations(req)) or
             (req.field_projection_json.len != 0 and req.return_mode != .parent and req.return_mode != .member) or
             req.include_stored != (req.include_all_fields or req.fields.len != 0 or statementNeedsSource(req))) return null;
@@ -13526,7 +13527,8 @@ fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, 
         req.hierarchy_children != null or req.fusion_union or
         req.hasHitEvaluation() or req.reranker != null or req.pruner != null or req.graph_queries.len != 0 or
         req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null or req.dense != null or
-        (req.dense_queries.len != 0 and !statement_fusion.enabled(req)))
+        (req.dense_queries.len != 0 and !statement_fusion.enabled(req) and
+            !@import("antfly_local_sources").storage_db_query_control_contract.pinnedVectorUnits(req)))
         return null;
     if (temporal) return req;
     if (req.full_text_queries.len > 1) {

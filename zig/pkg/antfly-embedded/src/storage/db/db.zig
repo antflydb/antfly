@@ -69734,6 +69734,7 @@ pub const DB = struct {
         routed_reduction: bool = false,
         retain_lists: bool = false,
         vector_only: bool = false,
+        vector_units: ?VectorUnits = null,
         sparse_pin: ?SparsePin = null,
         check_primary_policy: bool = false,
         primary_privacy: ?[64]u8 = null,
@@ -70033,6 +70034,7 @@ pub const DB = struct {
                 trace.returned = platform_time.monotonicNs();
             };
             statement.releaseVector();
+            if (statement.vector_units) |*units| units.arena.deinit();
             if (statement.sparse_pin) |*pin| pin.deinit();
             statement.reader.release();
             if (builtin.is_test) if (statement_trace) |trace| {
@@ -71191,6 +71193,7 @@ pub const DB = struct {
                 defer arena.deinit();
                 var page = try reader.db.executeVectorLists(a, arena.allocator(), reader, statement.vectors, statement.owner_range, true, statement.scope_bound, try statement.namedPredicates());
                 errdefer page.result.deinit();
+                if (reader.request.hierarchy_group_level == .unit) try statement.captureVectorUnits(a, &page.result);
                 try statement.validateCurrent();
                 return .{ .request = page.request, .result = page.result };
             }
@@ -71212,6 +71215,78 @@ pub const DB = struct {
         /// A posting and its unit row can have different owners. Only a
         /// visible local parent may contribute passages. If there is no
         /// local parent, the unit row still needs the selected fingerprint.
+        // ANN evidence belongs to this precise search, including its predicate
+        // scope and candidate window. Retain just the keys and scores. Fetch
+        // projected bytes for global winners only, on the same primary pin.
+        const VectorUnits = struct {
+            const Unit = struct { envelope: []const u8, matches: []const types.ChunkHit };
+            arena: std.heap.ArenaAllocator,
+            selected: std.StringHashMapUnmanaged(Unit) = .empty,
+        };
+
+        fn captureVectorUnits(statement: *@This(), a: Allocator, result: *types.SearchResult) !void {
+            const req = statement.reader.request;
+            if (statement.vectors.len != 1) return error.UnsupportedQueryRequest;
+            const name = statement.vectors[0].entry.chunk_name orelse return error.UnsupportedQueryRequest;
+            if (result.hits.len > types.max_canonical_hierarchy_total_matches) return error.QueryCandidateBudgetExceeded;
+            var units: VectorUnits = .{ .arena = std.heap.ArenaAllocator.init(statement.arena.child_allocator) };
+            errdefer units.arena.deinit();
+            const owned = units.arena.allocator();
+            var remaining: usize = types.max_canonical_hierarchy_total_matches;
+            for (result.hits) |*hit| {
+                try db_query_search.checkSearchRequestDeadline(req);
+                if (hit.chunk_hits.len > remaining or hit.chunk_hits.len > req.max_chunks_per_parent) return error.QueryCandidateBudgetExceeded;
+                remaining -= hit.chunk_hits.len;
+                const matches = try owned.alloc(types.ChunkHit, hit.chunk_hits.len);
+                for (hit.chunk_hits, matches) |child, *match| {
+                    if (!internal_keys.matchesChunkArtifactName(child.id, name)) return error.InvalidChunkArtifact;
+                    match.* = .{ .id = try owned.dupe(u8, child.id), .score = child.score, .distance = child.distance };
+                }
+                for (hit.chunk_hits) |*child| child.deinit(a);
+                a.free(hit.chunk_hits);
+                hit.chunk_hits = &.{};
+                try db_query_result_shape.externalizeSearchHitIdentity(a, hit);
+                const slot = try units.selected.getOrPut(owned, try owned.dupe(u8, hit.id));
+                if (slot.found_existing) return error.InvalidChunkArtifact;
+                slot.value_ptr.* = .{
+                    .envelope = try owned.dupe(u8, hit.stored_data orelse return error.InvalidChunkArtifact),
+                    .matches = matches,
+                };
+            }
+            if (statement.vector_units) |*previous| previous.arena.deinit();
+            statement.vector_units = units;
+        }
+
+        fn expandVectorUnit(statement: *@This(), a: Allocator, hit: *types.SearchHit) !void {
+            const units = &(statement.vector_units orelse return error.RetainedReadSequenceMismatch);
+            const selected = units.selected.get(hit.id) orelse return;
+            const ref = hit.artifact_ref orelse return error.InvalidChunkArtifact;
+            const unit = try internal_keys.documentUnitArtifactKeyAlloc(a, ref.document_id, ref.name, ref.unit_id orelse return error.InvalidChunkArtifact);
+            defer a.free(unit);
+            const fingerprint = try db_query_result_shape.groupedUnitRevisionEnvelopeFingerprint(a, selected.envelope);
+            defer a.free(fingerprint);
+            const req = types.canonicalGroupedMatchDescendantRequest(statement.reader.request, &.{hit.id});
+            var matches: std.ArrayListUnmanaged(types.ChunkHit) = .empty;
+            errdefer {
+                for (matches.items) |*child| child.deinit(a);
+                matches.deinit(a);
+            }
+            for (selected.matches) |match| {
+                try db_query_search.checkSearchRequestDeadline(req);
+                const payload = try @import("artifact_chunk_generation.zig").readMember(a, &statement.reader.txn, match.id) orelse return error.IndexRebuilding;
+                var resolved_unit = try db_query_result_shape.resolveHitUnitIdentity(a, .{ .id = match.id }, payload);
+                defer resolved_unit.deinit(a);
+                if (!std.mem.eql(u8, resolved_unit.key, unit) or
+                    !std.mem.eql(u8, resolved_unit.fingerprint orelse return error.InvalidChunkArtifact, fingerprint)) return error.IndexRebuilding;
+                var child = try match.clone(a);
+                errdefer child.deinit(a);
+                if (req.include_stored) child.stored_data = try projectOwnedRow(a, req, match.id, try hierarchy_navigation.publicArtifactPayloadAlloc(a, payload));
+                try matches.append(a, child);
+            }
+            hit.chunk_hits = try matches.toOwnedSlice(a);
+            try db_query_result_shape.externalizeSearchHitIdentity(a, hit);
+        }
+
         const UnitParent = enum { absent, excluded, visible };
 
         fn unitParent(statement: *@This(), a: Allocator, hit: *types.SearchHit) !UnitParent {
@@ -71220,6 +71295,13 @@ pub const DB = struct {
             if (reader.request.hierarchy_group_level != .unit) return error.UnsupportedQueryRequest;
             const ref = hit.artifact_ref orelse return error.InvalidChunkArtifact;
             const ordinal = try doc_identity.lookupLiveOrdinalTxn(a, &reader.txn, ref.document_id) orelse return .absent;
+            if (statement.vector_only) {
+                const units = &(statement.vector_units orelse return error.RetainedReadSequenceMismatch);
+                const selected = units.selected.get(hit.id) orelse return .excluded;
+                if (!std.mem.eql(u8, selected.envelope, hit.stored_data orelse return error.InvalidChunkArtifact)) return error.IndexRebuilding;
+                hit.doc_ordinal = ordinal;
+                return .visible;
+            }
             const component = try statement.textScope(try statement.scopedRequest(false), 0);
             if (component.resolved_doc_filter) |raw| {
                 const scope: *const doc_set.ResolvedDocFilter = @ptrCast(@alignCast(raw));
@@ -71231,13 +71313,16 @@ pub const DB = struct {
         }
 
         pub fn expandShardUnit(statement: *@This(), a: Allocator, hit: *types.SearchHit, per_list: ListStats) !void {
-            if (!statement.reader.passages) return error.UnsupportedQueryRequest;
+            if (!statement.reader.passages and !statement.vector_only) return error.UnsupportedQueryRequest;
             if (try statement.unitParent(a, hit) == .visible) try statement.expandShardWinner(a, hit, per_list);
         }
 
         pub fn resolveShardUnit(statement: *@This(), a: Allocator, hit: *types.SearchHit, per_list: ListStats, expand: bool) !bool {
             var req = statement.reader.request;
-            if (expand and (!req.hierarchy_grouped_matches or !statement.reader.passages)) return error.UnsupportedQueryRequest;
+            // A dense-only pin has no text statistics. A passage pin has one
+            // list, even on payload-only owners and non-expanding rounds.
+            if (per_list.len != @intFromBool(!statement.vector_only)) return error.InvalidQueryRequest;
+            if (expand and (!req.hierarchy_grouped_matches or (!statement.reader.passages and !statement.vector_only))) return error.UnsupportedQueryRequest;
             switch (try statement.unitParent(a, hit)) {
                 .excluded => return false,
                 .absent => {},
@@ -71315,6 +71400,10 @@ pub const DB = struct {
         }
 
         pub fn expandShardWinner(statement: *@This(), a: Allocator, winner: *types.SearchHit, per_list: ListStats) !void {
+            if (statement.vector_only) {
+                if (per_list.len != 0 or !statement.reader.request.hierarchy_grouped_matches) return error.InvalidQueryRequest;
+                return statement.expandVectorUnit(a, winner);
+            }
             const reader = &statement.reader;
             if (reader.asset == null and !reader.mixed_members) return;
             if (per_list.len != 1) return error.CatalogGenerationChanged;
@@ -71606,11 +71695,20 @@ pub const DB = struct {
 
     // A member ID has its own storage key. Only rank it against a vector
     // reader and primary transaction captured at exactly the same sequence.
-    // Parent predicates and hybrid lists need a separate membership proof.
-    fn supportsMemberVectorPin(entry: *const VectorEntry, req: types.SearchRequest) bool {
-        return entry.memberBacked() and entry.embedding_names.len <= 1 and req.dense_queries.len == 1 and
-            req.return_mode == .member and !req.hierarchy_grouped_matches and req.hierarchy_group_level == .source and
-            req.full_text == null and req.full_text_queries.len == 0 and req.aggregations_json.len == 0 and
+    // Member fusion preserves the artifact reference, even when its
+    // external ID collides with a primary document key.
+    fn supportsMemberVectorPin(entry: *const VectorEntry, reader: ?*TextStatement, req: types.SearchRequest) bool {
+        const chunk = entry.chunk_name orelse return false;
+        if (reader) |text| {
+            if (!text.mixed_members or text.peers.len != 0 or !text.passages) return false;
+            if (text.member_source) |source| {
+                if (source.kind != .chunk or !std.mem.eql(u8, source.name, chunk)) return false;
+            }
+        } else if (req.full_text != null or req.full_text_queries.len != 0) return false;
+        return !entry.has_pdf_page_members and entry.embedding_names.len <= 1 and req.dense_queries.len == 1 and
+            ((req.return_mode == .member and !req.hierarchy_grouped_matches and req.hierarchy_group_level == .source) or
+                (reader == null and @import("query/control_contract.zig").pinnedVectorUnits(req))) and
+            req.aggregations_json.len == 0 and
             req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0 and
             req.filter_text == null and req.exclusion_text == null and req.resolved_doc_filter == null and
             !hasNativeDocIdConstraints(req) and req.list_filters.len == 0 and req.doc_filter_bindings.len == 0;
@@ -71628,7 +71726,10 @@ pub const DB = struct {
             const name = list.index_name;
             const entry = (try denseIndexCallback(self, name)) orelse return error.IndexNotFound;
             if (std.mem.indexOfScalar(*VectorEntry, entries[0..n], entry) != null) continue;
-            if ((!supportsParentVectorPin(entry) and (reader != null or !supportsMemberVectorPin(entry, req))) or
+            const member = entry.memberBacked();
+            if (!member and req.hierarchy_group_level == .unit) return error.UnsupportedQueryRequest;
+            if ((if (member) !supportsMemberVectorPin(entry, reader, req) else !supportsParentVectorPin(entry) or
+                (reader != null and reader.?.mixed_members)) or
                 entry.vector_loader_context == null or (reader != null and reader.?.asset != null) or
                 (!entry.index.supportsNamespaceRead() and !manager.vectorBlockProjectionRequiredForDenseIndex(name))) return error.UnsupportedQueryRequest;
             const owner_range = self.core.byteRange();
@@ -71640,6 +71741,10 @@ pub const DB = struct {
         }
         const pins = try scratch.alloc(VectorPin, n);
         if (n == 1 and entries[0].memberBacked()) {
+            if (reader) |text_reader| {
+                if (text_reader.revision != frontier.target or text_reader.generation != frontier.generation)
+                    return error.IndexRebuilding;
+            }
             // A cached parent-only publication cannot supply member visibility.
             const entry = entries[0];
             const current = if (entry.index.supportsNamespaceRead())
@@ -71924,7 +72029,8 @@ pub const DB = struct {
         const hybrid = req.dense_queries.len != 0;
         if (hybrid) {
             for (req.dense_queries) |list| if (list.index_name.len == 0) return error.UnsupportedQueryRequest;
-            if (req.return_mode != .parent and req.return_mode != .member) return error.UnsupportedQueryRequest;
+            if (req.return_mode != .parent and req.return_mode != .member and
+                !(fence != null and @import("query/control_contract.zig").pinnedVectorUnits(req))) return error.UnsupportedQueryRequest;
             shape.dense_queries = &.{};
             // Fusion runs entirely on the two pinned components.
             shape.merge_config = null;
@@ -72548,7 +72654,8 @@ pub const DB = struct {
         if ((fenced or req.read_mode != null) and (ranked.coversPrimaryDocuments() or named_member) and !ranked.isPrivacyProjection()) {
             // Both the postings and the source records must be certified by
             // the same transaction, including on an empty owner.
-            if (unit or req.dense_queries.len != 0 or req.aggregations_json.len != 0 or background or
+            if (unit or (req.dense_queries.len != 0 and (!fenced or req.return_mode != .member or req.dense_queries.len != 1)) or
+                req.aggregations_json.len != 0 or background or
                 req.field_projection_json.len != 0 or
                 req.doc_filter_bindings.len != 0 or req.list_filters.len != 0 or
                 (req.return_mode != .member and req.return_mode != .parent and
@@ -73499,7 +73606,12 @@ pub const DB = struct {
         composition.retain_lists = retain_lists;
         composition.empty_vector_window = retain_lists and @import("query/control_contract.zig").composedVectorComponentWindow(req) == 0;
         composition.window = if (aggregates.len != 0) &windows else null;
-        var result = try composition.run(a, scoped);
+        const control = @import("query/control_contract.zig");
+        var result = if (retain_lists and control.pinnedVectorUnits(req)) grouped: {
+            var direct = control.directSingleVectorRequest(scoped) orelse return error.UnsupportedQueryRequest;
+            direct.defer_hierarchy_child_hydration = true;
+            break :grouped try HybridStatement.vector(&composition, a, direct, direct.dense.?);
+        } else try composition.run(a, scoped);
         errdefer result.deinit();
         try db_query_search.checkSearchRequestDeadline(stamped);
         if (aggregates.len != 0) {

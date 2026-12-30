@@ -215,7 +215,7 @@ pub const Read = struct {
 
     pub fn resolveUnits(self: Read, a: Allocator, lists: []const Stats, keys: []const UnitKey, expand: bool) ![]UnitEvidence {
         const resolve = self.vtable.units orelse return error.UnsupportedQueryRequest;
-        if (lists.len != 1 or keys.len == 0 or keys.len > types.max_canonical_hierarchy_groups) return error.InvalidQueryRequest;
+        if (lists.len > 1 or keys.len == 0 or keys.len > types.max_canonical_hierarchy_groups) return error.InvalidQueryRequest;
         return Abi.call("units", self.boundary_dispatch, resolve, .{ self.ptr, a, lists, keys, expand });
     }
 
