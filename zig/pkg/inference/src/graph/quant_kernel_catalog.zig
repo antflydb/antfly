@@ -172,36 +172,6 @@ fn downQ8Entry(
     };
 }
 
-fn attentionEntry(
-    head_dim: u32,
-    query_heads: u32,
-    kv_heads: u32,
-    comptime kernel_id: []const u8,
-) compiler.CatalogEntry {
-    const binding = registryBinding(kernel_id);
-    return .{
-        .signature = .{ .attention = .{ .kind = .decode_1x } },
-        .runtime = .{
-            .rows = .exact(1),
-            .head_dim = .exact(head_dim),
-            .query_heads = .exact(query_heads),
-            .kv_heads = .exact(kv_heads),
-            .sequence_length = .{ .min = 1, .max = 262_144 },
-        },
-        .target = cuda_sm89_target,
-        .schedule = .{
-            .family = "attention_query_head_split8",
-            .threads_per_block = @intCast(head_dim),
-            .cols_per_block = @intCast(head_dim),
-            .split_count = 8,
-            .resources = .{ .static_shared_memory_bytes = if (head_dim == 256) 384 else 640 },
-        },
-        .kernel_id = kernel_id,
-        .source_fingerprint = binding.source_fingerprint,
-        .production_enabled = binding.production_enabled,
-    };
-}
-
 fn scorePreworkDecodeEntry(
     head_dim: u32,
     query_heads: u32,
@@ -239,53 +209,6 @@ fn scorePreworkDecodeEntry(
             .cols_per_block = 1,
             .split_count = cuda_renderer.generated_attention_score_prework_chunks,
             .resources = .{ .static_shared_memory_bytes = if (head_dim == 256) 32 else 64 },
-        },
-        .kernel_id = kernel_id,
-        .source_fingerprint = binding.source_fingerprint,
-        .production_enabled = binding.production_enabled,
-    };
-}
-
-fn splitkOnlineDecodeEntry(
-    head_dim: u32,
-    comptime kernel_id: []const u8,
-) compiler.CatalogEntry {
-    const binding = registryBinding(kernel_id);
-    return .{
-        .signature = .{ .attention = .{
-            .kind = .decode_1x,
-            .query = .f32,
-            .key = .paged_f16,
-            .value = .paged_f16,
-            .output = .f32,
-        } },
-        .runtime = .{
-            .rows = .exact(1),
-            .head_dim = .exact(head_dim),
-            .query_heads = .exact(8),
-            .kv_heads = .exact(1),
-            // RuntimeShape carries total logical sequence length. HD256 still
-            // limits the visible interval to SWA512 in its typed lowering;
-            // it must remain catalog-resolvable for the same 2k+ contexts as
-            // the HD512 global layers.
-            .sequence_length = .{
-                .min = 1,
-                .max = cuda_renderer.generated_splitk_online_decode_max_sequence_tokens,
-            },
-        },
-        .target = cuda_sm89_target,
-        .schedule = .{
-            .family = if (head_dim == 256)
-                "gqa_decode_splitk_online_sm89_hd256_swa512_f16"
-            else
-                "gqa_decode_splitk_online_sm89_hd512_global_f16",
-            .threads_per_block = cuda_renderer.generated_splitk_online_decode_threads,
-            .rows_per_block = 1,
-            .cols_per_block = @intCast(head_dim),
-            .split_count = cuda_renderer.generated_splitk_online_decode_splits,
-            .resources = .{
-                .static_shared_memory_bytes = cuda_renderer.generated_splitk_online_decode_static_shared_memory_bytes,
-            },
         },
         .kernel_id = kernel_id,
         .source_fingerprint = binding.source_fingerprint,
@@ -376,14 +299,6 @@ pub const entries = [_]compiler.CatalogEntry{
     // Fused FFN down signature for the E4B 2560x10240 FFN.
     downQ8Entry(10_240, 2560, 256, compiler.first_general_cuda_q4_0_down_q8_kernel_id),
 
-    // Gemma 4 E2B, E4B, and 12B sliding/global attention topologies.
-    attentionEntry(256, 8, 1, compiler.first_decode_attention_1x_cuda_kernel_id),
-    attentionEntry(512, 8, 1, compiler.first_decode_attention_1x_cuda_hd512_kernel_id),
-    attentionEntry(256, 8, 2, compiler.first_decode_attention_1x_cuda_kernel_id),
-    attentionEntry(512, 8, 2, compiler.first_decode_attention_1x_cuda_hd512_kernel_id),
-    attentionEntry(256, 16, 8, compiler.first_decode_attention_1x_cuda_kernel_id),
-    attentionEntry(512, 16, 1, compiler.first_decode_attention_1x_cuda_hd512_kernel_id),
-
     // Promoted paged exact score-prework decode composites for the qualified
     // SM89 Gemma 4 F16 geometry (8 query heads over 1 or 2 KV heads). The
     // production runtime engages them automatically at the 512-token KV
@@ -393,11 +308,6 @@ pub const entries = [_]compiler.CatalogEntry{
     scorePreworkDecodeEntry(256, 8, 2, compiler.first_decode_attention_1x_cuda_score_prework_hd256_kernel_id),
     scorePreworkDecodeEntry(512, 8, 1, compiler.first_decode_attention_1x_cuda_score_prework_hd512_kernel_id),
     scorePreworkDecodeEntry(512, 8, 2, compiler.first_decode_attention_1x_cuda_score_prework_hd512_kernel_id),
-
-    // Qualified SM89 Gemma 4 q=1 split-K online-softmax candidates. They are
-    // separate catalog identities from the portable generated decode family.
-    splitkOnlineDecodeEntry(256, compiler.first_decode_splitk_online_cuda_hd256_kernel_id),
-    splitkOnlineDecodeEntry(512, compiler.first_decode_splitk_online_cuda_hd512_kernel_id),
 
     // Promoted single-launch Flash-prefill topology for the qualified SM89
     // Gemma 4 F16 geometry. The production runtime attempts it automatically
@@ -562,75 +472,11 @@ fn validateFlashPrefillSemanticAndSchedule(
     }
 }
 
-fn validateSplitkOnlineDecodeSemanticAndSchedule(
-    entry: compiler.CatalogEntry,
-    signature: op.AttentionSpecialization,
-    artifact: compiler.GeneratedArtifact,
-) !void {
-    const artifact_op = artifact.attentionOp() orelse return error.CatalogArtifactOperationKindMismatch;
-    const plan = compiler.cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact) orelse
-        return error.CatalogArtifactCudaRenderPlanMissing;
-    if (signature.kind != artifact_op.kind or
-        signature.query != activationEncodingForAttentionStorage(plan.lowering.query_storage) or
-        signature.key != activationEncodingForAttentionStorage(plan.lowering.key_storage) or
-        signature.value != activationEncodingForAttentionStorage(plan.lowering.value_storage) or
-        signature.output != outputEncodingForAttentionStorage(plan.lowering.output_storage))
-    {
-        return error.CatalogArtifactSemanticAbiMismatch;
-    }
-
-    const rows = entry.runtime.rows.exactValue() orelse return error.CatalogRuntimeShapeMismatch;
-    const head_dim = entry.runtime.head_dim.exactValue() orelse return error.CatalogRuntimeShapeMismatch;
-    const query_heads = entry.runtime.query_heads.exactValue() orelse return error.CatalogRuntimeShapeMismatch;
-    const kv_heads = entry.runtime.kv_heads.exactValue() orelse return error.CatalogRuntimeShapeMismatch;
-    const expected_sequence = op.RuntimeDimensionConstraint{
-        .min = 1,
-        .max = cuda_renderer.generated_splitk_online_decode_max_sequence_tokens,
-    };
-    if (rows != 1 or
-        !rendererDimensionMatches(plan.launch.rows, rows) or
-        !rendererDimensionMatches(plan.launch.input_dim, head_dim) or
-        head_dim != plan.lowering.head_dim or
-        query_heads != plan.lowering.query_heads or
-        kv_heads != plan.lowering.kv_heads or
-        !std.meta.eql(entry.runtime.sequence_length, expected_sequence) or
-        plan.lowering.kv_splits != cuda_renderer.generated_splitk_online_decode_splits or
-        plan.lowering.page_size_tokens != cuda_renderer.generated_splitk_online_decode_page_size_tokens or
-        plan.lowering.sliding_window != @as(u16, if (head_dim == 256) 512 else 0) or
-        plan.lowering.format != cuda_renderer.generated_splitk_online_decode_format_f16 or
-        plan.lowering.value_format != cuda_renderer.generated_splitk_online_decode_format_f16 or
-        plan.lowering.required_compute_major != 8 or
-        plan.lowering.required_compute_minor != 9 or
-        compiler.targetFingerprint(entry.target) != compiler.targetFingerprint(cuda_sm89_target))
-    {
-        return error.CatalogRuntimeShapeMismatch;
-    }
-
-    const expected_family: []const u8 = if (head_dim == 256)
-        "gqa_decode_splitk_online_sm89_hd256_swa512_f16"
-    else
-        "gqa_decode_splitk_online_sm89_hd512_global_f16";
-    if (!std.mem.eql(u8, entry.schedule.family, expected_family) or
-        entry.schedule.threads_per_block != plan.launch.threads_per_block or
-        entry.schedule.rows_per_block != plan.launch.output_rows_per_block or
-        entry.schedule.cols_per_block != plan.launch.output_cols_per_block or
-        entry.schedule.vector_width != 1 or
-        entry.schedule.split_count != plan.lowering.kv_splits or
-        entry.schedule.resources.static_shared_memory_bytes != plan.launch.static_shared_memory_bytes or
-        entry.schedule.resources.dynamic_shared_memory_bytes != plan.launch.dynamic_shared_memory_bytes)
-    {
-        return error.CatalogCudaLaunchScheduleMismatch;
-    }
-}
-
 fn validateAttentionSemanticAndSchedule(
     entry: compiler.CatalogEntry,
     signature: op.AttentionSpecialization,
     artifact: compiler.GeneratedArtifact,
 ) !void {
-    if (artifact.cuda_splitk_online_decode_kernel != null) {
-        return validateSplitkOnlineDecodeSemanticAndSchedule(entry, signature, artifact);
-    }
     if (signature.kind == .prefill_flash) {
         return validateFlashPrefillSemanticAndSchedule(entry, signature, artifact);
     }
@@ -675,17 +521,14 @@ fn validateAttentionSemanticAndSchedule(
 /// host relies on: the score producer plus serial and tiled64 consumer entry
 /// points, the typed score-capacity/threshold rules and paged K/V storage in
 /// its checked-in schedule, runtime linkage, and a tiled64 consumer inventory
-/// record bound to the same generated source and target. Only the exact
-/// score-prework composites satisfy this; dense split candidates keep their
-/// host-owned rules outside the catalog and stay unpromotable.
+/// record bound to the same generated source and target.
 fn decodeCompositeContractComplete(
     entry: compiler.CatalogEntry,
     artifact: compiler.GeneratedArtifact,
 ) bool {
     if (!compiler.cudaAttentionArtifactRuntimeWired(artifact)) return false;
     const attention = artifact.attentionOp() orelse return false;
-    const plan = compiler.cudaAttentionRenderPlanForArtifact(artifact) orelse return false;
-    if (plan.lowering.split_variant != .score_prework) return false;
+    _ = compiler.cudaAttentionRenderPlanForArtifact(artifact) orelse return false;
     const schedule = attention.schedule;
     if (schedule.attention_serial_threads_per_threadgroup == 0 or
         schedule.attention_stage2_threads_per_threadgroup == 0 or
@@ -1038,105 +881,6 @@ test "catalog validates Q8_1 activation and output ABI from typed artifacts" {
         error.CatalogArtifactSemanticAbiMismatch,
         validateEntryAgainstArtifact(bad_argmax, argmax_artifact),
     );
-}
-
-test "catalog resolves model-neutral Gemma 4 attention topologies" {
-    const signature = op.SpecializationSignature{ .attention = .{ .kind = .decode_1x } };
-    const resolved = (try resolve(signature, .{
-        .rows = 1,
-        .head_dim = 512,
-        .query_heads = 16,
-        .kv_heads = 1,
-        .sequence_length = 256,
-    }, 8, 9)) orelse return error.MissingCatalogEntry;
-    try std.testing.expectEqualStrings(compiler.first_decode_attention_1x_cuda_hd512_kernel_id, resolved.kernel_id);
-    try std.testing.expect(!resolved.production_enabled);
-
-    const artifact = compiler.generatedRegistryArtifactForKernel(resolved.target.backend, resolved.kernel_id) orelse
-        return error.CatalogArtifactMissing;
-    var workspace_overflow = resolved;
-    workspace_overflow.runtime.query_heads = .exact(64);
-    workspace_overflow.runtime.kv_heads = .exact(4);
-    try std.testing.expectError(
-        error.CatalogRuntimeShapeMismatch,
-        validateEntryAgainstArtifact(workspace_overflow, artifact),
-    );
-
-    try std.testing.expect((try resolve(signature, .{
-        .rows = 1,
-        .head_dim = 128,
-        .query_heads = 8,
-        .kv_heads = 1,
-        .sequence_length = 256,
-    }, 8, 9)) == null);
-    // Execution eligibility is portable; benchmark evidence stays bound
-    // to its original target instead of being relabelled for these devices.
-    for ([_][2]i32{ .{ 7, 5 }, .{ 8, 0 }, .{ 9, 0 }, .{ 12, 1 } }) |device| {
-        const portable = (try resolve(signature, .{
-            .rows = 1,
-            .head_dim = 512,
-            .query_heads = 16,
-            .kv_heads = 1,
-            .sequence_length = 256,
-        }, device[0], device[1])) orelse return error.MissingPortableCatalogEntry;
-        try std.testing.expectEqualStrings(resolved.kernel_id, portable.kernel_id);
-        try std.testing.expectEqualDeep(resolved.target, portable.target);
-        try std.testing.expectEqual(resolved.fingerprint(), portable.fingerprint());
-        try std.testing.expect(!portable.production_enabled);
-    }
-}
-
-test "catalog resolves long-context SM89 split-K online decode without widening visibility" {
-    const signature = op.SpecializationSignature{ .attention = .{
-        .kind = .decode_1x,
-        .query = .f32,
-        .key = .paged_f16,
-        .value = .paged_f16,
-        .output = .f32,
-    } };
-    const expected = [_]struct {
-        head_dim: u32,
-        kernel_id: []const u8,
-        sliding_window: u16,
-        max_visible_tokens: u16,
-    }{
-        .{ .head_dim = 256, .kernel_id = compiler.first_decode_splitk_online_cuda_hd256_kernel_id, .sliding_window = 512, .max_visible_tokens = 512 },
-        .{ .head_dim = 512, .kernel_id = compiler.first_decode_splitk_online_cuda_hd512_kernel_id, .sliding_window = 0, .max_visible_tokens = 4096 },
-    };
-    for (expected) |item| {
-        const resolved = (try resolve(signature, .{
-            .rows = 1,
-            .head_dim = item.head_dim,
-            .query_heads = 8,
-            .kv_heads = 1,
-            .sequence_length = 2432,
-        }, 8, 9)) orelse return error.MissingCatalogEntry;
-        try std.testing.expectEqualStrings(item.kernel_id, resolved.kernel_id);
-        try std.testing.expectEqual(@as(u32, 4096), resolved.runtime.sequence_length.max);
-        const artifact = compiler.generatedRegistryArtifactForKernel(resolved.target.backend, resolved.kernel_id) orelse
-            return error.CatalogArtifactMissing;
-        const plan = compiler.cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact) orelse
-            return error.CatalogArtifactCudaRenderPlanMissing;
-        try std.testing.expectEqual(item.sliding_window, plan.lowering.sliding_window);
-        try std.testing.expectEqual(item.max_visible_tokens, plan.lowering.max_visible_tokens);
-        try std.testing.expect(compiler.cudaSplitkOnlineDecodeArtifactRuntimeWired(artifact));
-        try std.testing.expect(!artifact.production_enabled);
-        try validateEntryAgainstArtifact(resolved, artifact);
-    }
-
-    var outside = op.RuntimeShape{
-        .rows = 1,
-        .head_dim = 512,
-        .query_heads = 8,
-        .kv_heads = 1,
-        .sequence_length = 4097,
-    };
-    try std.testing.expect((try resolve(signature, outside, 8, 9)) == null);
-    outside.sequence_length = 2432;
-    outside.query_heads = 16;
-    try std.testing.expect((try resolve(signature, outside, 8, 9)) == null);
-    outside.query_heads = 8;
-    try std.testing.expect((try resolve(signature, outside, 8, 0)) != null);
 }
 
 test "catalog resolves qualified SM89 F16 Flash-prefill buckets" {

@@ -1003,14 +1003,12 @@ pub const GeneratedArtifact = struct {
     cuda_kernel: ?cuda_renderer.KernelKind = null,
     cuda_attention_kernel: ?cuda_renderer.AttentionKernelKind = null,
     cuda_flash_prefill_kernel: ?cuda_renderer.FlashPrefillKernelKind = null,
-    cuda_splitk_online_decode_kernel: ?cuda_renderer.SplitkOnlineDecodeKernelKind = null,
     op: GeneratedOp,
 
     pub fn cudaExecutionContract(self: GeneratedArtifact) ?cuda_renderer.CudaExecutionContract {
         if (self.backend != .cuda) return null;
         if (self.cuda_kernel) |kind| return cuda_renderer.kernelExecutionContract(kind);
         if (self.cuda_attention_kernel) |kind| return cuda_renderer.attentionExecutionContract(kind);
-        if (self.cuda_splitk_online_decode_kernel) |kind| return cuda_renderer.splitkOnlineDecodeExecutionContract(kind);
         if (self.cuda_flash_prefill_kernel) |kind| return cuda_renderer.flashPrefillExecutionContract(kind);
         return null;
     }
@@ -1057,7 +1055,6 @@ pub const GeneratedMatmulArtifact = struct {
     cuda_kernel: ?cuda_renderer.KernelKind = null,
     cuda_attention_kernel: ?cuda_renderer.AttentionKernelKind = null,
     cuda_flash_prefill_kernel: ?cuda_renderer.FlashPrefillKernelKind = null,
-    cuda_splitk_online_decode_kernel: ?cuda_renderer.SplitkOnlineDecodeKernelKind = null,
 
     pub fn opKind(_: GeneratedMatmulArtifact) OpKind {
         return .small_batch_matmul;
@@ -1093,7 +1090,6 @@ pub const GeneratedMatmulArtifact = struct {
             .cuda_kernel = self.cuda_kernel,
             .cuda_attention_kernel = self.cuda_attention_kernel,
             .cuda_flash_prefill_kernel = self.cuda_flash_prefill_kernel,
-            .cuda_splitk_online_decode_kernel = self.cuda_splitk_online_decode_kernel,
             .op = .{ .small_batch_matmul = .{
                 .format = self.format,
                 .row_bucket = self.row_bucket,
@@ -2265,49 +2261,6 @@ pub const first_lazy_metal_source_path = "src/ops/metal/generated/quant_kernel_q
 pub const first_lazy_metal_air_path = "/tmp/antfly_q4_k_small_batch_bias_gelu_msl_v1.air";
 pub const first_lazy_metal_check_command = "xcrun --toolchain Metal metal -c src/ops/metal/generated/quant_kernel_q4_k_small_batch_bias_gelu.metal -o /tmp/antfly_q4_k_small_batch_bias_gelu_msl_v1.air";
 
-// CUDA split-KV decode candidates. Each generated source is one atomic artifact
-// containing a serial short-context kernel, a KV-head-centric partial kernel,
-// and a stable merge kernel. All three launches use the same device-scalar KV
-// length so a captured graph can cross the split threshold without recapture.
-//
-// Split count is a first-class schedule choice. The legacy split-8 IDs remain
-// runtime-owned for ABI compatibility; split-2 and split-4 are embedded
-// dev-only candidates selected explicitly by the CUDA generated-attention gate.
-pub const first_decode_attention_1x_cuda_kernel_id = cuda_renderer.generated_attention_hd256_stage1_kernel_id;
-pub const first_decode_attention_1x_cuda_source_path = "src/ops/cuda/generated/attention_decode_scalars_hd256.cu";
-pub const first_decode_attention_1x_cuda_fatbin_path = "/tmp/antfly_gqa_attention_decode_split_kv_hd256_f32_v1.fatbin";
-pub const first_decode_attention_1x_cuda_check_command = "nvcc -fatbin -gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_80,code=sm_80 -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_90,code=sm_90 -gencode=arch=compute_75,code=compute_75 src/ops/cuda/generated/attention_decode_scalars_hd256.cu -o /tmp/antfly_gqa_attention_decode_split_kv_hd256_f32_v1.fatbin";
-pub const first_decode_attention_1x_cuda_schedule = cudaAttentionSchedule(256, .split8);
-pub const first_decode_attention_1x_cuda_hd512_kernel_id = cuda_renderer.generated_attention_hd512_stage1_kernel_id;
-pub const first_decode_attention_1x_cuda_hd512_source_path = "src/ops/cuda/generated/attention_decode_scalars_hd512.cu";
-pub const first_decode_attention_1x_cuda_hd512_fatbin_path = "/tmp/antfly_gqa_attention_decode_split_kv_hd512_f32_v1.fatbin";
-pub const first_decode_attention_1x_cuda_hd512_check_command = "nvcc -fatbin -gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_80,code=sm_80 -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_90,code=sm_90 -gencode=arch=compute_75,code=compute_75 src/ops/cuda/generated/attention_decode_scalars_hd512.cu -o /tmp/antfly_gqa_attention_decode_split_kv_hd512_f32_v1.fatbin";
-pub const first_decode_attention_1x_cuda_hd512_schedule = cudaAttentionSchedule(512, .split8);
-
-pub const first_decode_attention_1x_cuda_split2_hd256_kernel_id = cuda_renderer.generated_attention_hd256_split2_stage1_kernel_id;
-pub const first_decode_attention_1x_cuda_split2_hd256_source_path = "src/ops/cuda/generated/attention_decode_scalars_split2_hd256.cu";
-pub const first_decode_attention_1x_cuda_split2_hd256_fatbin_path = "/tmp/antfly_gqa_attention_decode_split2_kv_hd256_f32_v1.fatbin";
-pub const first_decode_attention_1x_cuda_split2_hd256_check_command = "nvcc -fatbin -gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_80,code=sm_80 -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_90,code=sm_90 -gencode=arch=compute_75,code=compute_75 src/ops/cuda/generated/attention_decode_scalars_split2_hd256.cu -o /tmp/antfly_gqa_attention_decode_split2_kv_hd256_f32_v1.fatbin";
-pub const first_decode_attention_1x_cuda_split2_hd256_schedule = cudaAttentionSchedule(256, .split2);
-
-pub const first_decode_attention_1x_cuda_split2_hd512_kernel_id = cuda_renderer.generated_attention_hd512_split2_stage1_kernel_id;
-pub const first_decode_attention_1x_cuda_split2_hd512_source_path = "src/ops/cuda/generated/attention_decode_scalars_split2_hd512.cu";
-pub const first_decode_attention_1x_cuda_split2_hd512_fatbin_path = "/tmp/antfly_gqa_attention_decode_split2_kv_hd512_f32_v1.fatbin";
-pub const first_decode_attention_1x_cuda_split2_hd512_check_command = "nvcc -fatbin -gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_80,code=sm_80 -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_90,code=sm_90 -gencode=arch=compute_75,code=compute_75 src/ops/cuda/generated/attention_decode_scalars_split2_hd512.cu -o /tmp/antfly_gqa_attention_decode_split2_kv_hd512_f32_v1.fatbin";
-pub const first_decode_attention_1x_cuda_split2_hd512_schedule = cudaAttentionSchedule(512, .split2);
-
-pub const first_decode_attention_1x_cuda_split4_hd256_kernel_id = cuda_renderer.generated_attention_hd256_split4_stage1_kernel_id;
-pub const first_decode_attention_1x_cuda_split4_hd256_source_path = "src/ops/cuda/generated/attention_decode_scalars_split4_hd256.cu";
-pub const first_decode_attention_1x_cuda_split4_hd256_fatbin_path = "/tmp/antfly_gqa_attention_decode_split4_kv_hd256_f32_v1.fatbin";
-pub const first_decode_attention_1x_cuda_split4_hd256_check_command = "nvcc -fatbin -gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_80,code=sm_80 -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_90,code=sm_90 -gencode=arch=compute_75,code=compute_75 src/ops/cuda/generated/attention_decode_scalars_split4_hd256.cu -o /tmp/antfly_gqa_attention_decode_split4_kv_hd256_f32_v1.fatbin";
-pub const first_decode_attention_1x_cuda_split4_hd256_schedule = cudaAttentionSchedule(256, .split4);
-
-pub const first_decode_attention_1x_cuda_split4_hd512_kernel_id = cuda_renderer.generated_attention_hd512_split4_stage1_kernel_id;
-pub const first_decode_attention_1x_cuda_split4_hd512_source_path = "src/ops/cuda/generated/attention_decode_scalars_split4_hd512.cu";
-pub const first_decode_attention_1x_cuda_split4_hd512_fatbin_path = "/tmp/antfly_gqa_attention_decode_split4_kv_hd512_f32_v1.fatbin";
-pub const first_decode_attention_1x_cuda_split4_hd512_check_command = "nvcc -fatbin -gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_80,code=sm_80 -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_90,code=sm_90 -gencode=arch=compute_75,code=compute_75 src/ops/cuda/generated/attention_decode_scalars_split4_hd512.cu -o /tmp/antfly_gqa_attention_decode_split4_kv_hd512_f32_v1.fatbin";
-pub const first_decode_attention_1x_cuda_split4_hd512_schedule = cudaAttentionSchedule(512, .split4);
-
 // Paged exact score-prework decode composites. Each artifact bundles the score
 // producer plus the serial and tiled64 consumers, and is promoted for the
 // qualified SM89 Gemma 4 F16 geometry: the runtime automatic selector engages
@@ -2357,18 +2310,6 @@ pub const first_prefill_flash_cuda_q16_hd512_source_path = "src/ops/cuda/generat
 pub const first_prefill_flash_cuda_q16_hd512_check_command = "nvcc -fatbin -gencode=arch=compute_121,code=sm_121 -gencode=arch=compute_121,code=compute_121 src/ops/cuda/generated/attention_prefill_flash_sm121_q16_kv2_hd512.cu -o .zig-cache/antfly_gqa_attention_prefill_flash_sm121_q16_kv2_hd512.fatbin";
 pub const first_prefill_flash_cuda_q16_hd512_schedule = cudaFlashPrefillQ16Schedule(512);
 
-// Qualified one-launch SM89 split-K decode candidates. They are generated and
-// runtime-wired for typed opt-in profiles, but remain production/default-off
-// until end-to-end generated-token parity and release evidence promote them.
-pub const first_decode_splitk_online_cuda_hd256_kernel_id = cuda_renderer.generated_splitk_online_decode_hd256_kernel_id;
-pub const first_decode_splitk_online_cuda_hd256_source_path = "src/ops/cuda/generated/attention_decode_splitk_online_sm89_hd256.cu";
-pub const first_decode_splitk_online_cuda_hd256_check_command = "nvcc -fatbin -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_89,code=compute_89 src/ops/cuda/generated/attention_decode_splitk_online_sm89_hd256.cu -o /tmp/antfly_gqa_attention_decode_splitk_online_sm89_hd256.fatbin";
-pub const first_decode_splitk_online_cuda_hd256_schedule = cudaSplitkOnlineDecodeSchedule(256);
-pub const first_decode_splitk_online_cuda_hd512_kernel_id = cuda_renderer.generated_splitk_online_decode_hd512_kernel_id;
-pub const first_decode_splitk_online_cuda_hd512_source_path = "src/ops/cuda/generated/attention_decode_splitk_online_sm89_hd512.cu";
-pub const first_decode_splitk_online_cuda_hd512_check_command = "nvcc -fatbin -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_89,code=compute_89 src/ops/cuda/generated/attention_decode_splitk_online_sm89_hd512.cu -o /tmp/antfly_gqa_attention_decode_splitk_online_sm89_hd512.fatbin";
-pub const first_decode_splitk_online_cuda_hd512_schedule = cudaSplitkOnlineDecodeSchedule(512);
-
 fn cudaAttentionSchedule(head_dim: u16, split_variant: cuda_renderer.AttentionSplitVariant) KernelSchedule {
     return .{
         .threads_per_threadgroup = head_dim,
@@ -2376,27 +2317,15 @@ fn cudaAttentionSchedule(head_dim: u16, split_variant: cuda_renderer.AttentionSp
         .reduction = .threadgroup_tree,
         .attention_serial_threads_per_threadgroup = head_dim,
         .attention_stage2_threads_per_threadgroup = head_dim,
-        .attention_tiled64_threads_per_threadgroup = if (split_variant == .score_prework)
-            cuda_renderer.generated_attention_score_prework_tiled64_tile_size
-        else
-            0,
+        .attention_tiled64_threads_per_threadgroup = cuda_renderer.generated_attention_score_prework_tiled64_tile_size,
         .attention_kv_splits = split_variant.kvSplits(),
         .attention_query_heads_per_kv_head = cuda_renderer.generated_attention_query_heads_per_kv_head,
-        .attention_split_kv_min_tokens = if (split_variant == .score_prework)
-            0
-        else
-            cuda_renderer.generated_attention_split_kv_min_tokens_default,
-        .attention_max_kv_tokens = if (split_variant == .score_prework)
-            cuda_renderer.generated_attention_score_prework_max_kv_tokens
-        else
-            0,
-        .attention_tiled64_max_kv_tokens = if (split_variant == .score_prework)
-            cuda_renderer.generatedAttentionScorePreworkTiled64MaxKvTokens(head_dim).?
-        else
-            0,
+        .attention_split_kv_min_tokens = 0,
+        .attention_max_kv_tokens = cuda_renderer.generated_attention_score_prework_max_kv_tokens,
+        .attention_tiled64_max_kv_tokens = cuda_renderer.generatedAttentionScorePreworkTiled64MaxKvTokens(head_dim).?,
         .attention_storage = .f32,
-        .attention_key_storage = if (split_variant == .score_prework) .paged_f16_or_polar4 else .f32,
-        .attention_value_storage = if (split_variant == .score_prework) .paged_f16_or_f32 else .f32,
+        .attention_key_storage = .paged_f16_or_polar4,
+        .attention_value_storage = .paged_f16_or_f32,
     };
 }
 
@@ -2433,26 +2362,6 @@ fn cudaFlashPrefillSchedule(head_dim: u16) KernelSchedule {
         .attention_required_compute_major = 8,
         .attention_required_compute_minor = 9,
         .attention_query_length_policy = .gemma4_q512_or_q3_v1,
-        .attention_storage = .f32,
-        .attention_key_storage = .paged_f16,
-        .attention_value_storage = .paged_f16,
-    };
-}
-
-fn cudaSplitkOnlineDecodeSchedule(head_dim: u16) KernelSchedule {
-    return .{
-        .threads_per_threadgroup = cuda_renderer.generated_splitk_online_decode_threads,
-        .cols_per_threadgroup = 1,
-        .reduction = .threadgroup_tree,
-        .attention_kv_splits = cuda_renderer.generated_splitk_online_decode_splits,
-        .attention_query_heads_per_kv_head = 8,
-        .attention_max_kv_tokens = if (head_dim == 256)
-            cuda_renderer.generated_splitk_online_decode_hd256_max_visible_tokens
-        else
-            cuda_renderer.generated_splitk_online_decode_hd512_max_visible_tokens,
-        .attention_page_size_tokens = cuda_renderer.generated_splitk_online_decode_page_size_tokens,
-        .attention_required_compute_major = 8,
-        .attention_required_compute_minor = 9,
         .attention_storage = .f32,
         .attention_key_storage = .paged_f16,
         .attention_value_storage = .paged_f16,
@@ -3140,84 +3049,6 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
         .op = .{ .attention = .{
             .kind = .decode_1x,
             .head_dim = 256,
-            .schedule = first_decode_attention_1x_cuda_schedule,
-        } },
-        .kernel_id = first_decode_attention_1x_cuda_kernel_id,
-        .source_path = first_decode_attention_1x_cuda_source_path,
-        .check_command = first_decode_attention_1x_cuda_check_command,
-        .production_enabled = false,
-        .cuda_attention_kernel = .gqa_decode_split_kv_hd256_f32,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .attention = .{
-            .kind = .decode_1x,
-            .head_dim = 512,
-            .schedule = first_decode_attention_1x_cuda_hd512_schedule,
-        } },
-        .kernel_id = first_decode_attention_1x_cuda_hd512_kernel_id,
-        .source_path = first_decode_attention_1x_cuda_hd512_source_path,
-        .check_command = first_decode_attention_1x_cuda_hd512_check_command,
-        .production_enabled = false,
-        .cuda_attention_kernel = .gqa_decode_split_kv_hd512_f32,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .attention = .{
-            .kind = .decode_1x,
-            .head_dim = 256,
-            .schedule = first_decode_attention_1x_cuda_split2_hd256_schedule,
-        } },
-        .kernel_id = first_decode_attention_1x_cuda_split2_hd256_kernel_id,
-        .source_path = first_decode_attention_1x_cuda_split2_hd256_source_path,
-        .check_command = first_decode_attention_1x_cuda_split2_hd256_check_command,
-        .production_enabled = false,
-        .cuda_attention_kernel = .gqa_decode_split2_kv_hd256_f32,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .attention = .{
-            .kind = .decode_1x,
-            .head_dim = 512,
-            .schedule = first_decode_attention_1x_cuda_split2_hd512_schedule,
-        } },
-        .kernel_id = first_decode_attention_1x_cuda_split2_hd512_kernel_id,
-        .source_path = first_decode_attention_1x_cuda_split2_hd512_source_path,
-        .check_command = first_decode_attention_1x_cuda_split2_hd512_check_command,
-        .production_enabled = false,
-        .cuda_attention_kernel = .gqa_decode_split2_kv_hd512_f32,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .attention = .{
-            .kind = .decode_1x,
-            .head_dim = 256,
-            .schedule = first_decode_attention_1x_cuda_split4_hd256_schedule,
-        } },
-        .kernel_id = first_decode_attention_1x_cuda_split4_hd256_kernel_id,
-        .source_path = first_decode_attention_1x_cuda_split4_hd256_source_path,
-        .check_command = first_decode_attention_1x_cuda_split4_hd256_check_command,
-        .production_enabled = false,
-        .cuda_attention_kernel = .gqa_decode_split4_kv_hd256_f32,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .attention = .{
-            .kind = .decode_1x,
-            .head_dim = 512,
-            .schedule = first_decode_attention_1x_cuda_split4_hd512_schedule,
-        } },
-        .kernel_id = first_decode_attention_1x_cuda_split4_hd512_kernel_id,
-        .source_path = first_decode_attention_1x_cuda_split4_hd512_source_path,
-        .check_command = first_decode_attention_1x_cuda_split4_hd512_check_command,
-        .production_enabled = false,
-        .cuda_attention_kernel = .gqa_decode_split4_kv_hd512_f32,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .attention = .{
-            .kind = .decode_1x,
-            .head_dim = 256,
             .schedule = first_decode_attention_1x_cuda_score_prework_hd256_schedule,
         } },
         .kernel_id = first_decode_attention_1x_cuda_score_prework_hd256_kernel_id,
@@ -3244,36 +3075,6 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
         .production_enabled = true,
         .runtime_default_enabled = true,
         .cuda_attention_kernel = .gqa_decode_score_prework_hd512_f32,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .attention = .{
-            .kind = .decode_1x,
-            .head_dim = 256,
-            .schedule = first_decode_splitk_online_cuda_hd256_schedule,
-        } },
-        .kernel_id = first_decode_splitk_online_cuda_hd256_kernel_id,
-        .source_path = first_decode_splitk_online_cuda_hd256_source_path,
-        .check_command = first_decode_splitk_online_cuda_hd256_check_command,
-        .runtime_evidence_command = "scripts/build_cuda_gqa_decode_splitk_online_prototype.sh --output-dir /tmp/antfly-cuda-gqa-decode-splitk-online-evidence",
-        .production_enabled = false,
-        .runtime_default_enabled = false,
-        .cuda_splitk_online_decode_kernel = .gqa_decode_splitk_online_sm89_hd256_swa512_f16_f32,
-    },
-    .{
-        .backend = .cuda,
-        .op = .{ .attention = .{
-            .kind = .decode_1x,
-            .head_dim = 512,
-            .schedule = first_decode_splitk_online_cuda_hd512_schedule,
-        } },
-        .kernel_id = first_decode_splitk_online_cuda_hd512_kernel_id,
-        .source_path = first_decode_splitk_online_cuda_hd512_source_path,
-        .check_command = first_decode_splitk_online_cuda_hd512_check_command,
-        .runtime_evidence_command = "scripts/build_cuda_gqa_decode_splitk_online_prototype.sh --output-dir /tmp/antfly-cuda-gqa-decode-splitk-online-evidence",
-        .production_enabled = false,
-        .runtime_default_enabled = false,
-        .cuda_splitk_online_decode_kernel = .gqa_decode_splitk_online_sm89_hd512_global_f16_f32,
     },
     .{
         .backend = .cuda,
@@ -3423,7 +3224,6 @@ pub fn matmulArtifactView(artifact: GeneratedArtifact) GeneratedMatmulArtifact {
         .cuda_kernel = artifact.cuda_kernel,
         .cuda_attention_kernel = artifact.cuda_attention_kernel,
         .cuda_flash_prefill_kernel = artifact.cuda_flash_prefill_kernel,
-        .cuda_splitk_online_decode_kernel = artifact.cuda_splitk_online_decode_kernel,
     };
 }
 
@@ -3484,8 +3284,7 @@ pub fn validateGeneratedArtifactRegistry() !void {
             switch (artifact.opKind()) {
                 .small_batch_matmul => {
                     if (artifact.cuda_kernel == null or artifact.cuda_attention_kernel != null or
-                        artifact.cuda_flash_prefill_kernel != null or
-                        artifact.cuda_splitk_online_decode_kernel != null)
+                        artifact.cuda_flash_prefill_kernel != null)
                     {
                         return error.GeneratedArtifactCudaPlanMissing;
                     }
@@ -3493,23 +3292,19 @@ pub fn validateGeneratedArtifactRegistry() !void {
                 },
                 .attention => {
                     const plan_count = @intFromBool(artifact.cuda_attention_kernel != null) +
-                        @intFromBool(artifact.cuda_flash_prefill_kernel != null) +
-                        @intFromBool(artifact.cuda_splitk_online_decode_kernel != null);
+                        @intFromBool(artifact.cuda_flash_prefill_kernel != null);
                     if (artifact.cuda_kernel != null or plan_count != 1) {
                         return error.GeneratedArtifactCudaPlanMissing;
                     }
                     if (artifact.cuda_attention_kernel != null) {
                         if (cudaAttentionRenderPlanForArtifact(artifact) == null) return error.GeneratedArtifactCudaPlanInvalid;
-                    } else if (artifact.cuda_flash_prefill_kernel != null) {
-                        if (cudaFlashPrefillRenderPlanForArtifact(artifact) == null) return error.GeneratedArtifactCudaPlanInvalid;
-                    } else if (cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact) == null) {
+                    } else if (cudaFlashPrefillRenderPlanForArtifact(artifact) == null) {
                         return error.GeneratedArtifactCudaPlanInvalid;
                     }
                 },
             }
         } else if (artifact.cuda_kernel != null or artifact.cuda_attention_kernel != null or
-            artifact.cuda_flash_prefill_kernel != null or
-            artifact.cuda_splitk_online_decode_kernel != null)
+            artifact.cuda_flash_prefill_kernel != null)
         {
             return error.GeneratedArtifactCudaPlanOnWrongBackend;
         }
@@ -3527,35 +3322,7 @@ pub fn validateGeneratedArtifactRegistry() !void {
                     if (op.head_dim == 0 or op.schedule.attention_query_heads_per_kv_head == 0) {
                         return error.GeneratedArtifactScheduleInvalid;
                     }
-                    if (artifact.cuda_splitk_online_decode_kernel != null) {
-                        const max_tokens = if (op.head_dim == 256)
-                            cuda_renderer.generated_splitk_online_decode_hd256_max_visible_tokens
-                        else
-                            cuda_renderer.generated_splitk_online_decode_hd512_max_visible_tokens;
-                        if (op.kind != .decode_1x or
-                            op.schedule.threads_per_threadgroup != cuda_renderer.generated_splitk_online_decode_threads or
-                            op.schedule.attention_serial_threads_per_threadgroup != 0 or
-                            op.schedule.attention_stage2_threads_per_threadgroup != 0 or
-                            op.schedule.attention_tiled64_threads_per_threadgroup != 0 or
-                            op.schedule.attention_kv_splits != cuda_renderer.generated_splitk_online_decode_splits or
-                            op.schedule.attention_query_heads_per_kv_head != 8 or
-                            op.schedule.attention_query_tile != 0 or
-                            op.schedule.attention_key_tile != 0 or
-                            op.schedule.attention_page_size_tokens != cuda_renderer.generated_splitk_online_decode_page_size_tokens or
-                            op.schedule.attention_dynamic_shared_memory_bytes != 0 or
-                            op.schedule.attention_required_compute_major != 8 or
-                            op.schedule.attention_required_compute_minor != 9 or
-                            op.schedule.attention_query_length_policy != null or
-                            op.schedule.attention_storage != .f32 or
-                            op.schedule.attention_key_storage != .paged_f16 or
-                            op.schedule.attention_value_storage != .paged_f16 or
-                            op.schedule.attention_split_kv_min_tokens != 0 or
-                            op.schedule.attention_max_kv_tokens != max_tokens or
-                            op.schedule.attention_tiled64_max_kv_tokens != 0)
-                        {
-                            return error.GeneratedArtifactScheduleInvalid;
-                        }
-                    } else if (op.kind == .prefill_flash) {
+                    if (op.kind == .prefill_flash) {
                         const q16 = op.schedule.attention_query_length_policy == .paged_f16_q2_to_2048_256k;
                         const wide = q16 or op.schedule.attention_query_length_policy == .paged_f16_q2_to_8192_128k_v2;
                         if (op.schedule.threads_per_threadgroup != cuda_renderer.generated_flash_prefill_threads or
@@ -3588,21 +3355,13 @@ pub fn validateGeneratedArtifactRegistry() !void {
                         {
                             return error.GeneratedArtifactScheduleInvalid;
                         }
-                        const score_prework = op.schedule.attention_key_storage == .paged_f16_or_polar4;
-                        if (score_prework) {
-                            if (op.schedule.attention_split_kv_min_tokens != 0 or
-                                op.schedule.attention_max_kv_tokens == 0 or
-                                op.schedule.attention_tiled64_threads_per_threadgroup != cuda_renderer.generated_attention_score_prework_tiled64_tile_size or
-                                op.schedule.attention_tiled64_max_kv_tokens != (cuda_renderer.generatedAttentionScorePreworkTiled64MaxKvTokens(op.head_dim) orelse 0) or
-                                op.schedule.attention_value_storage != .paged_f16_or_f32)
-                            {
-                                return error.GeneratedArtifactScheduleInvalid;
-                            }
-                        } else if (op.schedule.attention_split_kv_min_tokens == 0 or
-                            op.schedule.attention_max_kv_tokens != 0 or
-                            op.schedule.attention_tiled64_threads_per_threadgroup != 0 or
-                            op.schedule.attention_tiled64_max_kv_tokens != 0 or
-                            op.schedule.attention_value_storage != .f32)
+                        // Score prework is the only generated CUDA decode schedule.
+                        if (op.schedule.attention_key_storage != .paged_f16_or_polar4 or
+                            op.schedule.attention_split_kv_min_tokens != 0 or
+                            op.schedule.attention_max_kv_tokens == 0 or
+                            op.schedule.attention_tiled64_threads_per_threadgroup != cuda_renderer.generated_attention_score_prework_tiled64_tile_size or
+                            op.schedule.attention_tiled64_max_kv_tokens != (cuda_renderer.generatedAttentionScorePreworkTiled64MaxKvTokens(op.head_dim) orelse 0) or
+                            op.schedule.attention_value_storage != .paged_f16_or_f32)
                         {
                             return error.GeneratedArtifactScheduleInvalid;
                         }
@@ -3623,13 +3382,6 @@ pub fn validateGeneratedArtifactRegistry() !void {
             }
             if (cudaFlashPrefillRenderPlanForArtifact(artifact)) |plan| {
                 if (cudaFlashPrefillRenderPlanForArtifact(other)) |other_plan| {
-                    if (std.mem.eql(u8, plan.source_id, other_plan.source_id)) {
-                        return error.GeneratedArtifactCudaAttentionSourceIdDuplicate;
-                    }
-                }
-            }
-            if (cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact)) |plan| {
-                if (cudaSplitkOnlineDecodeRenderPlanForArtifact(other)) |other_plan| {
                     if (std.mem.eql(u8, plan.source_id, other_plan.source_id)) {
                         return error.GeneratedArtifactCudaAttentionSourceIdDuplicate;
                     }
@@ -3988,28 +3740,10 @@ fn renderCudaFlashPrefillSource(comptime kind: cuda_renderer.FlashPrefillKernelK
     };
 }
 
-fn renderCudaSplitkOnlineDecodeSource(comptime kind: cuda_renderer.SplitkOnlineDecodeKernelKind) []const u8 {
-    return comptime blk: {
-        @setEvalBranchQuota(50_000_000);
-        var buf: [1 << 17]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&buf);
-        const rendered = cuda_renderer.renderSplitkOnlineDecodeKernel(fba.allocator(), cuda_renderer.splitkOnlineDecodePlanFor(kind)) catch
-            @compileError("CUDA renderSplitkOnlineDecodeKernel failed for " ++ @tagName(kind));
-        const source: [rendered.len]u8 = rendered[0..rendered.len].*;
-        break :blk &source;
-    };
-}
-
 const first_lazy_cuda_source = renderCudaKernelSource(.q4_k_small_batch_bias_gelu);
 const first_general_cuda_q4_k_mmv_source = renderCudaKernelSource(.q4_k_mmv);
 const first_general_cuda_q4_0_down_q8_source = renderCudaKernelSource(.q4_0_down_q8_1);
 const first_e2b_cuda_q4_0_q8_1_argmax_source = renderCudaKernelSource(.q4_0_q8_1_argmax_e2b_tile8);
-const first_decode_attention_1x_cuda_source = renderCudaAttentionSource(.gqa_decode_split_kv_hd256_f32);
-const first_decode_attention_1x_cuda_hd512_source = renderCudaAttentionSource(.gqa_decode_split_kv_hd512_f32);
-const first_decode_attention_1x_cuda_split2_hd256_source = renderCudaAttentionSource(.gqa_decode_split2_kv_hd256_f32);
-const first_decode_attention_1x_cuda_split2_hd512_source = renderCudaAttentionSource(.gqa_decode_split2_kv_hd512_f32);
-const first_decode_attention_1x_cuda_split4_hd256_source = renderCudaAttentionSource(.gqa_decode_split4_kv_hd256_f32);
-const first_decode_attention_1x_cuda_split4_hd512_source = renderCudaAttentionSource(.gqa_decode_split4_kv_hd512_f32);
 const first_decode_attention_1x_cuda_score_prework_hd256_source = renderCudaAttentionSource(.gqa_decode_score_prework_hd256_f32);
 const first_decode_attention_1x_cuda_score_prework_hd512_source = renderCudaAttentionSource(.gqa_decode_score_prework_hd512_f32);
 const first_prefill_flash_cuda_hd256_source = renderCudaFlashPrefillSource(.gqa_prefill_flash_sm89_hd256_swa512_f32);
@@ -4018,22 +3752,12 @@ const first_prefill_flash_cuda_e4b_hd256_source = renderCudaFlashPrefillSource(.
 const first_prefill_flash_cuda_hd512_source = renderCudaFlashPrefillSource(.gqa_prefill_flash_sm89_hd512_global_f32);
 const first_prefill_flash_cuda_q16_hd512_source = renderCudaFlashPrefillSource(.gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32);
 const first_prefill_flash_cuda_e4b_hd512_source = renderCudaFlashPrefillSource(.gqa_prefill_flash_sm89_e4b_hd512_global_f32);
-const first_decode_splitk_online_cuda_hd256_source = renderCudaSplitkOnlineDecodeSource(.gqa_decode_splitk_online_sm89_hd256_swa512_f16_f32);
-const first_decode_splitk_online_cuda_hd512_source = renderCudaSplitkOnlineDecodeSource(.gqa_decode_splitk_online_sm89_hd512_global_f16_f32);
 
-/// Source fingerprints cover the plan header, including the explicit split
-/// schedule/source ID. They are independent for each candidate even where the
-/// lowering body is otherwise structurally identical.
-pub const first_decode_attention_1x_cuda_source_fingerprint = sourceFingerprint(first_decode_attention_1x_cuda_source);
-pub const first_decode_attention_1x_cuda_hd512_source_fingerprint = sourceFingerprint(first_decode_attention_1x_cuda_hd512_source);
-pub const first_decode_attention_1x_cuda_split2_hd256_source_fingerprint = sourceFingerprint(first_decode_attention_1x_cuda_split2_hd256_source);
-pub const first_decode_attention_1x_cuda_split2_hd512_source_fingerprint = sourceFingerprint(first_decode_attention_1x_cuda_split2_hd512_source);
-pub const first_decode_attention_1x_cuda_split4_hd256_source_fingerprint = sourceFingerprint(first_decode_attention_1x_cuda_split4_hd256_source);
-pub const first_decode_attention_1x_cuda_split4_hd512_source_fingerprint = sourceFingerprint(first_decode_attention_1x_cuda_split4_hd512_source);
+/// Source fingerprints cover the plan header, including the source ID. They
+/// are independent for each candidate even where the lowering body is
+/// otherwise structurally identical.
 pub const first_prefill_flash_cuda_hd256_source_fingerprint = sourceFingerprint(first_prefill_flash_cuda_hd256_source);
 pub const first_prefill_flash_cuda_hd512_source_fingerprint = sourceFingerprint(first_prefill_flash_cuda_hd512_source);
-pub const first_decode_splitk_online_cuda_hd256_source_fingerprint = sourceFingerprint(first_decode_splitk_online_cuda_hd256_source);
-pub const first_decode_splitk_online_cuda_hd512_source_fingerprint = sourceFingerprint(first_decode_splitk_online_cuda_hd512_source);
 pub const first_decode_attention_1x_cuda_score_prework_hd256_source_fingerprint = sourceFingerprint(first_decode_attention_1x_cuda_score_prework_hd256_source);
 pub const first_decode_attention_1x_cuda_score_prework_hd512_source_fingerprint = sourceFingerprint(first_decode_attention_1x_cuda_score_prework_hd512_source);
 
@@ -4084,28 +3808,18 @@ pub const metal_runtime_external_helpers = [_][]const u8{
 
 /// Returns whether a CUDA attention artifact is linked into the runtime module.
 /// The score-prework decode composites are production and default-on for the
-/// qualified SM89 Gemma 4 F16 automatic selector; every other entry remains
-/// dev-only (`production_enabled = false`), meaning only the explicit
-/// generated-attention selector can load its schedule for a benchmark. Keep
-/// this exhaustive so a new schedule cannot be linked without an intentional
-/// dispatch policy.
+/// qualified SM89 Gemma 4 F16 automatic selector. Keep this exhaustive so a
+/// new schedule cannot be linked without an intentional dispatch policy.
 pub fn cudaAttentionArtifactRuntimeWired(artifact: GeneratedArtifact) bool {
     if (artifact.backend != .cuda or artifact.opKind() != .attention) return false;
     if (artifact.cuda_attention_kernel) |kind| {
         return switch (kind) {
-            .gqa_decode_split_kv_hd256_f32,
-            .gqa_decode_split_kv_hd512_f32,
-            .gqa_decode_split2_kv_hd256_f32,
-            .gqa_decode_split2_kv_hd512_f32,
-            .gqa_decode_split4_kv_hd256_f32,
-            .gqa_decode_split4_kv_hd512_f32,
             .gqa_decode_score_prework_hd256_f32,
             .gqa_decode_score_prework_hd512_f32,
             => true,
         };
     }
-    return cudaFlashPrefillArtifactRuntimeWired(artifact) or
-        cudaSplitkOnlineDecodeArtifactRuntimeWired(artifact);
+    return cudaFlashPrefillArtifactRuntimeWired(artifact);
 }
 
 pub fn cudaFlashPrefillArtifactRuntimeWired(artifact: GeneratedArtifact) bool {
@@ -4118,16 +3832,6 @@ pub fn cudaFlashPrefillArtifactRuntimeWired(artifact: GeneratedArtifact) bool {
         .gqa_prefill_flash_sm89_e4b_hd512_global_f32,
         .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32,
         .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32,
-        => true,
-    };
-}
-
-pub fn cudaSplitkOnlineDecodeArtifactRuntimeWired(artifact: GeneratedArtifact) bool {
-    if (artifact.backend != .cuda or artifact.opKind() != .attention) return false;
-    const kind = artifact.cuda_splitk_online_decode_kernel orelse return false;
-    return switch (kind) {
-        .gqa_decode_splitk_online_sm89_hd256_swa512_f16_f32,
-        .gqa_decode_splitk_online_sm89_hd512_global_f16_f32,
         => true,
     };
 }
@@ -5997,7 +5701,6 @@ pub fn attentionArtifactPromotionTargetFingerprint(artifact: GeneratedArtifact) 
             .gqa_decode_score_prework_hd256_f32,
             .gqa_decode_score_prework_hd512_f32,
             => cuda_sm89_promotion_target_fingerprint,
-            else => null,
         };
     }
     if (artifact.cuda_flash_prefill_kernel) |kind| {
@@ -6334,12 +6037,11 @@ test "quant kernel compiler renders the runtime-wired CUDA attention region dete
     const second = try renderCudaRuntimeAttentionRegion(std.testing.allocator);
     defer std.testing.allocator.free(second);
     try std.testing.expectEqualStrings(first, second);
-    try std.testing.expectEqual(@as(usize, 18), first_generated_attention_artifacts.len);
+    try std.testing.expectEqual(@as(usize, 10), first_generated_attention_artifacts.len);
     const unfolded = try cuda_kernel_fold.unfold(std.testing.allocator, first);
     defer std.testing.allocator.free(unfolded);
 
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, cuda_renderer.flashPrefillCommonSource()));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, cuda_renderer.splitkOnlineCommonSource()));
     var runtime_wired_count: usize = 0;
     for (first_generated_attention_artifacts) |artifact| {
         if (!cudaAttentionArtifactRuntimeWired(artifact)) continue;
@@ -6371,20 +6073,6 @@ test "quant kernel compiler renders the runtime-wired CUDA attention region dete
             try std.testing.expect(std.mem.startsWith(u8, body[geometry_at..], geometry));
             try std.testing.expect(std.mem.containsAtLeast(u8, body, 1, "antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS, ANTFLY_FLASH_QUERY_HEADS>"));
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, body));
-        } else if (cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact)) |plan| {
-            const plan_id = try cuda_renderer.splitkOnlineDecodePlanId(plan, std.testing.allocator);
-            defer std.testing.allocator.free(plan_id);
-            const metadata = try std.fmt.allocPrint(std.testing.allocator, "kernel_id={s} plan_id={s}", .{ plan.kernel_id, plan_id });
-            defer std.testing.allocator.free(metadata);
-            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, metadata));
-            const exported_symbol = try std.fmt.allocPrint(std.testing.allocator, "#define ANTFLY_SPLITK_ONLINE_KERNEL {s}\n", .{plan.kernel_id});
-            defer std.testing.allocator.free(exported_symbol);
-            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, exported_symbol));
-            try std.testing.expect(!artifact.production_enabled);
-            try std.testing.expect(!artifact.runtime_default_enabled);
-            const body = try cuda_renderer.renderSplitkOnlineDecodeInstantiationAlloc(std.testing.allocator, plan);
-            defer std.testing.allocator.free(body);
-            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, body));
         } else {
             const plan = cudaAttentionRenderPlanForArtifact(artifact) orelse return error.MissingCudaAttentionRenderPlan;
             const plan_id = try cuda_renderer.attentionPlanId(plan, std.testing.allocator);
@@ -6397,7 +6085,7 @@ test "quant kernel compiler renders the runtime-wired CUDA attention region dete
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, unfolded, body));
         }
     }
-    try std.testing.expectEqual(@as(usize, 16), runtime_wired_count);
+    try std.testing.expectEqual(@as(usize, 8), runtime_wired_count);
     for (cuda_renderer.attention_runtime_external_helpers) |helper| {
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, first, helper.source));
     }
@@ -6416,8 +6104,6 @@ test "quant kernel compiler CUDA attention candidate stays in sync with the runt
     for (first_generated_attention_artifacts) |artifact| {
         if (artifact.backend != .cuda) continue;
         const kernel_id = if (cudaFlashPrefillRenderPlanForArtifact(artifact)) |plan|
-            plan.kernel_id
-        else if (cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact)) |plan|
             plan.kernel_id
         else if (cudaAttentionRenderPlanForArtifact(artifact)) |plan|
             plan.kernel_id
@@ -6438,15 +6124,6 @@ test "quant kernel compiler CUDA attention candidate stays in sync with the runt
             const body = try cuda_renderer.renderFlashPrefillInstantiationAlloc(std.testing.allocator, plan);
             defer std.testing.allocator.free(body);
             try std.testing.expect(std.mem.containsAtLeast(u8, bundle, 1, body));
-        } else if (cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact)) |plan| {
-            const route_id = try cuda_renderer.splitkOnlineDecodePlanId(plan, std.testing.allocator);
-            defer std.testing.allocator.free(route_id);
-            const bundle_metadata = try std.fmt.allocPrint(std.testing.allocator, "kernel_id={s} plan_id={s}", .{ plan.kernel_id, route_id });
-            defer std.testing.allocator.free(bundle_metadata);
-            try std.testing.expect(std.mem.containsAtLeast(u8, bundle, 1, bundle_metadata));
-            const body = try cuda_renderer.renderSplitkOnlineDecodeInstantiationAlloc(std.testing.allocator, plan);
-            defer std.testing.allocator.free(body);
-            try std.testing.expect(std.mem.containsAtLeast(u8, bundle, 1, body));
         } else {
             const plan = cudaAttentionRenderPlanForArtifact(artifact) orelse return error.MissingCudaAttentionRenderPlan;
             const route_id = try cuda_renderer.attentionPlanId(plan, std.testing.allocator);
@@ -6457,15 +6134,9 @@ test "quant kernel compiler CUDA attention candidate stays in sync with the runt
             const body = try cuda_renderer.renderAttentionInstantiationAlloc(std.testing.allocator, plan);
             defer std.testing.allocator.free(body);
             try std.testing.expect(std.mem.containsAtLeast(u8, bundle, 1, body));
-            if (plan.lowering.reduction != .parallel_scores_then_serial) {
-                const standalone = try cuda_renderer.renderAttentionKernel(std.testing.allocator, plan);
-                defer std.testing.allocator.free(standalone);
-                try std.testing.expect(std.mem.containsAtLeast(u8, standalone, 1, cuda_renderer.attentionSplitCommonSource()));
-                try std.testing.expect(std.mem.containsAtLeast(u8, standalone, 1, body));
-            }
         }
     }
-    try std.testing.expectEqual(@as(usize, 16), runtime_cuda_attention_count);
+    try std.testing.expectEqual(@as(usize, 8), runtime_cuda_attention_count);
     try std.testing.expectEqual(@as(usize, 0), standalone_cuda_attention_count);
 }
 
@@ -6656,7 +6327,7 @@ pub fn cudaAttentionRenderPlanForArtifact(artifact: anytype) ?cuda_renderer.Atte
         (if (plan.tiled64_launch) |launch| launch.threads_per_block else 0) != op.schedule.attention_tiled64_threads_per_threadgroup or
         plan.lowering.kv_splits != op.schedule.attention_kv_splits or
         plan.lowering.query_heads_per_kv_head != op.schedule.attention_query_heads_per_kv_head or
-        plan.lowering.split_kv_min_tokens_default != op.schedule.attention_split_kv_min_tokens or
+        op.schedule.attention_split_kv_min_tokens != 0 or
         plan.lowering.max_kv_tokens != op.schedule.attention_max_kv_tokens or
         (if (plan.tiled64_launch != null)
             (cuda_renderer.generatedAttentionScorePreworkTiled64MaxKvTokens(op.head_dim) orelse 0)
@@ -6702,34 +6373,6 @@ pub fn cudaFlashPrefillRenderPlanForArtifact(artifact: anytype) ?cuda_renderer.F
     return plan;
 }
 
-pub fn cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact: anytype) ?cuda_renderer.SplitkOnlineDecodeRenderPlan {
-    if (artifact.backend != .cuda) return null;
-    const kind = artifact.cuda_splitk_online_decode_kernel orelse return null;
-    const op = artifact.attentionOp() orelse return null;
-    const plan = cuda_renderer.splitkOnlineDecodePlanFor(kind);
-    if (op.kind != .decode_1x or
-        op.head_dim != plan.lowering.head_dim or
-        op.schedule.threads_per_threadgroup != plan.launch.threads_per_block or
-        op.schedule.attention_kv_splits != plan.lowering.kv_splits or
-        op.schedule.attention_query_heads_per_kv_head != plan.lowering.query_heads or
-        op.schedule.attention_page_size_tokens != plan.lowering.page_size_tokens or
-        op.schedule.attention_max_kv_tokens != plan.lowering.max_visible_tokens or
-        op.schedule.attention_required_compute_major != plan.lowering.required_compute_major or
-        op.schedule.attention_required_compute_minor != plan.lowering.required_compute_minor or
-        op.schedule.attention_storage != .f32 or plan.lowering.query_storage != .f32 or
-        op.schedule.attention_key_storage != .paged_f16 or plan.lowering.key_storage != .paged_f16 or
-        op.schedule.attention_value_storage != .paged_f16 or plan.lowering.value_storage != .paged_f16 or
-        plan.lowering.output_storage != .f32 or
-        !std.mem.eql(u8, plan.kernel_id, artifact.kernel_id) or
-        plan.production_enabled != artifact.production_enabled or
-        plan.runtime_default_enabled != artifact.runtime_default_enabled)
-    {
-        return null;
-    }
-    plan.validate() catch return null;
-    return plan;
-}
-
 fn cudaSourceForKind(kind: cuda_renderer.KernelKind) []const u8 {
     return switch (kind) {
         .q4_k_small_batch_bias_gelu => first_lazy_cuda_source,
@@ -6741,12 +6384,6 @@ fn cudaSourceForKind(kind: cuda_renderer.KernelKind) []const u8 {
 
 fn cudaAttentionSourceForKind(kind: cuda_renderer.AttentionKernelKind) []const u8 {
     return switch (kind) {
-        .gqa_decode_split_kv_hd256_f32 => first_decode_attention_1x_cuda_source,
-        .gqa_decode_split_kv_hd512_f32 => first_decode_attention_1x_cuda_hd512_source,
-        .gqa_decode_split2_kv_hd256_f32 => first_decode_attention_1x_cuda_split2_hd256_source,
-        .gqa_decode_split2_kv_hd512_f32 => first_decode_attention_1x_cuda_split2_hd512_source,
-        .gqa_decode_split4_kv_hd256_f32 => first_decode_attention_1x_cuda_split4_hd256_source,
-        .gqa_decode_split4_kv_hd512_f32 => first_decode_attention_1x_cuda_split4_hd512_source,
         .gqa_decode_score_prework_hd256_f32 => first_decode_attention_1x_cuda_score_prework_hd256_source,
         .gqa_decode_score_prework_hd512_f32 => first_decode_attention_1x_cuda_score_prework_hd512_source,
     };
@@ -6760,13 +6397,6 @@ fn cudaFlashPrefillSourceForKind(kind: cuda_renderer.FlashPrefillKernelKind) []c
         .gqa_prefill_flash_sm89_hd512_global_f32 => first_prefill_flash_cuda_hd512_source,
         .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 => first_prefill_flash_cuda_q16_hd512_source,
         .gqa_prefill_flash_sm89_e4b_hd512_global_f32 => first_prefill_flash_cuda_e4b_hd512_source,
-    };
-}
-
-fn cudaSplitkOnlineDecodeSourceForKind(kind: cuda_renderer.SplitkOnlineDecodeKernelKind) []const u8 {
-    return switch (kind) {
-        .gqa_decode_splitk_online_sm89_hd256_swa512_f16_f32 => first_decode_splitk_online_cuda_hd256_source,
-        .gqa_decode_splitk_online_sm89_hd512_global_f16_f32 => first_decode_splitk_online_cuda_hd512_source,
     };
 }
 
@@ -6978,9 +6608,6 @@ pub fn emitRuntimeArtifactSource(
                 if (cudaFlashPrefillRenderPlanForArtifact(artifact)) |plan| {
                     break :blk try cuda_renderer.renderFlashPrefillKernel(allocator, plan);
                 }
-                if (cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact)) |plan| {
-                    break :blk try cuda_renderer.renderSplitkOnlineDecodeKernel(allocator, plan);
-                }
                 const plan = cudaAttentionRenderPlanForArtifact(artifact) orelse
                     return error.MissingCudaRuntimeRenderPlan;
                 break :blk try cuda_renderer.renderAttentionKernel(allocator, plan);
@@ -7125,9 +6752,6 @@ pub fn generatedSourceForArtifact(artifact: anytype) ?[]const u8 {
     if (artifact.backend == .cuda) {
         if (cudaFlashPrefillRenderPlanForArtifact(artifact)) |plan| {
             return cudaFlashPrefillSourceForKind(plan.kind);
-        }
-        if (cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact)) |plan| {
-            return cudaSplitkOnlineDecodeSourceForKind(plan.kind);
         }
         if (cudaAttentionRenderPlanForArtifact(artifact)) |plan| {
             return cudaAttentionSourceForKind(plan.kind);
@@ -9318,15 +8942,13 @@ test "quant kernel compiler attention artifacts carry typed render plans" {
         try std.testing.expectEqual(promoted, artifact.runtime_default_enabled);
         const source = generatedSourceForArtifact(artifact) orelse return error.MissingGeneratedSource;
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, artifact.kernel_id));
-        // Flash and split-K online sources export their entry point through a
+        // Flash sources export their entry point through a
         // typed `#define` consumed by a macro-declared kernel; every other
         // route declares the kernel identifier directly.
         const kernel_decl = switch (artifact.backend) {
             .metal => try std.fmt.allocPrint(std.testing.allocator, "kernel void {s}(", .{artifact.kernel_id}),
             .cuda => if (artifact.cuda_flash_prefill_kernel != null)
                 try std.fmt.allocPrint(std.testing.allocator, "#define ANTFLY_FLASH_KERNEL {s}\n", .{artifact.kernel_id})
-            else if (artifact.cuda_splitk_online_decode_kernel != null)
-                try std.fmt.allocPrint(std.testing.allocator, "#define ANTFLY_SPLITK_ONLINE_KERNEL {s}\n", .{artifact.kernel_id})
             else
                 try std.fmt.allocPrint(std.testing.allocator, "extern \"C\" __global__ void {s}(", .{artifact.kernel_id}),
         };
@@ -9356,61 +8978,23 @@ test "quant kernel compiler attention artifacts carry typed render plans" {
                 try std.testing.expect(plan.exact_token_parity_required_for_default);
                 try std.testing.expectEqual(plan.lowering.kv_heads == 1, plan.exact_token_parity_qualified);
                 try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "wmma::mma_sync("));
-            } else if (cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact)) |plan| {
-                try std.testing.expectEqual(AttentionKind.decode_1x, op.kind);
-                try std.testing.expectEqual(cuda_renderer.generated_splitk_online_decode_threads, op.schedule.threads_per_threadgroup);
-                try std.testing.expectEqual(@as(u8, 8), op.schedule.attention_query_heads_per_kv_head);
-                try std.testing.expectEqual(plan.lowering.kv_splits, op.schedule.attention_kv_splits);
-                try std.testing.expectEqual(plan.lowering.max_visible_tokens, op.schedule.attention_max_kv_tokens);
-                try std.testing.expectEqual(plan.lowering.page_size_tokens, op.schedule.attention_page_size_tokens);
-                try std.testing.expectEqual(AttentionStorage.f32, op.schedule.attention_storage);
-                try std.testing.expectEqual(AttentionStorage.paged_f16, op.schedule.attention_key_storage);
-                try std.testing.expectEqual(AttentionStorage.paged_f16, op.schedule.attention_value_storage);
-                try std.testing.expectEqual(
-                    cuda_renderer.generatedSplitkOnlineDecodeWorkspaceLayout(),
-                    plan.workspace,
-                );
-                try std.testing.expect(!artifact.production_enabled);
-                try std.testing.expect(!artifact.runtime_default_enabled);
-                try std.testing.expect(plan.exact_token_parity_required_for_default);
-                try std.testing.expect(!plan.exact_token_parity_qualified);
-                try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "unsigned* completion_counters"));
-                try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const unsigned* decode_scalars"));
-                try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "atomicExch(&completion_counters[head], 0u)"));
             } else {
                 const plan = cudaAttentionRenderPlanForArtifact(artifact) orelse return error.MissingCudaAttentionRenderPlan;
                 try std.testing.expectEqual(plan.lowering.kv_splits, op.schedule.attention_kv_splits);
                 try std.testing.expectEqual(plan.lowering.split_variant.kvSplits(), op.schedule.attention_kv_splits);
                 try std.testing.expectEqual(cuda_renderer.generated_attention_query_heads_per_kv_head, op.schedule.attention_query_heads_per_kv_head);
-                try std.testing.expectEqual(plan.lowering.split_kv_min_tokens_default, op.schedule.attention_split_kv_min_tokens);
+                try std.testing.expectEqual(@as(u16, 0), op.schedule.attention_split_kv_min_tokens);
                 try std.testing.expectEqual(plan.lowering.max_kv_tokens, op.schedule.attention_max_kv_tokens);
                 try std.testing.expectEqual(AttentionStorage.f32, op.schedule.attention_storage);
-                try std.testing.expectEqual(
-                    if (plan.lowering.split_variant == .score_prework)
-                        AttentionStorage.paged_f16_or_polar4
-                    else
-                        AttentionStorage.f32,
-                    op.schedule.attention_key_storage,
-                );
-                try std.testing.expectEqual(
-                    if (plan.lowering.split_variant == .score_prework)
-                        AttentionStorage.paged_f16_or_f32
-                    else
-                        AttentionStorage.f32,
-                    op.schedule.attention_value_storage,
-                );
+                try std.testing.expectEqual(AttentionStorage.paged_f16_or_polar4, op.schedule.attention_key_storage);
+                try std.testing.expectEqual(AttentionStorage.paged_f16_or_f32, op.schedule.attention_value_storage);
                 try std.testing.expect(op.schedule.attention_serial_threads_per_threadgroup > 0);
                 try std.testing.expect(op.schedule.attention_stage2_threads_per_threadgroup > 0);
-                if (plan.lowering.split_variant == .score_prework) {
-                    try std.testing.expectEqual(cuda_renderer.generated_attention_score_prework_tiled64_tile_size, op.schedule.attention_tiled64_threads_per_threadgroup);
-                    try std.testing.expectEqual(
-                        cuda_renderer.generatedAttentionScorePreworkTiled64MaxKvTokens(op.head_dim).?,
-                        op.schedule.attention_tiled64_max_kv_tokens,
-                    );
-                } else {
-                    try std.testing.expectEqual(@as(u16, 0), op.schedule.attention_tiled64_threads_per_threadgroup);
-                    try std.testing.expectEqual(@as(u16, 0), op.schedule.attention_tiled64_max_kv_tokens);
-                }
+                try std.testing.expectEqual(cuda_renderer.generated_attention_score_prework_tiled64_tile_size, op.schedule.attention_tiled64_threads_per_threadgroup);
+                try std.testing.expectEqual(
+                    cuda_renderer.generatedAttentionScorePreworkTiled64MaxKvTokens(op.head_dim).?,
+                    op.schedule.attention_tiled64_max_kv_tokens,
+                );
                 inline for (.{ plan.serial_kernel_id, plan.kernel_id, plan.reduction_kernel_id }) |kernel_id| {
                     const cuda_decl = try std.fmt.allocPrint(std.testing.allocator, "extern \"C\" __global__ void {s}(", .{kernel_id});
                     defer std.testing.allocator.free(cuda_decl);
@@ -9434,34 +9018,9 @@ test "quant kernel compiler attention artifacts carry typed render plans" {
             }
         }
     }
-    try std.testing.expectEqual(@as(usize, 16), cuda_artifact_count);
-    try std.testing.expectEqual(@as(usize, 16), runtime_cuda_artifact_count);
+    try std.testing.expectEqual(@as(usize, 8), cuda_artifact_count);
+    try std.testing.expectEqual(@as(usize, 8), runtime_cuda_artifact_count);
     try std.testing.expectEqual(@as(usize, 0), standalone_cuda_artifact_count);
-}
-
-test "quant kernel compiler registers runtime-wired split-KV schedule variants" {
-    const expected = [_]struct {
-        kernel_id: []const u8,
-        split_count: u8,
-        source_fingerprint: u64,
-    }{
-        .{ .kernel_id = first_decode_attention_1x_cuda_split2_hd256_kernel_id, .split_count = 2, .source_fingerprint = first_decode_attention_1x_cuda_split2_hd256_source_fingerprint },
-        .{ .kernel_id = first_decode_attention_1x_cuda_split2_hd512_kernel_id, .split_count = 2, .source_fingerprint = first_decode_attention_1x_cuda_split2_hd512_source_fingerprint },
-        .{ .kernel_id = first_decode_attention_1x_cuda_split4_hd256_kernel_id, .split_count = 4, .source_fingerprint = first_decode_attention_1x_cuda_split4_hd256_source_fingerprint },
-        .{ .kernel_id = first_decode_attention_1x_cuda_split4_hd512_kernel_id, .split_count = 4, .source_fingerprint = first_decode_attention_1x_cuda_split4_hd512_source_fingerprint },
-    };
-    for (expected) |candidate| {
-        const artifact = generatedRegistryArtifactForKernel(.cuda, candidate.kernel_id) orelse return error.MissingSplitKvVariantArtifact;
-        const plan = cudaAttentionRenderPlanForArtifact(artifact) orelse return error.MissingSplitKvVariantPlan;
-        try std.testing.expectEqual(candidate.split_count, plan.lowering.kv_splits);
-        try std.testing.expectEqual(candidate.source_fingerprint, artifactSourceFingerprint(artifact));
-        try std.testing.expect(cudaAttentionArtifactRuntimeWired(artifact));
-        try std.testing.expect(!artifact.production_enabled);
-        const source = generatedSourceForArtifact(artifact) orelse return error.MissingSplitKvVariantSource;
-        const split_text = try std.fmt.allocPrint(std.testing.allocator, "split{d}", .{candidate.split_count});
-        defer std.testing.allocator.free(split_text);
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, split_text));
-    }
 }
 
 test "quant kernel compiler registers promoted SM89 Flash prefill artifacts" {
@@ -9524,62 +9083,6 @@ test "quant kernel compiler registers promoted SM89 Flash prefill artifacts" {
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "wmma::mma_sync("));
     }
     try std.testing.expect(first_prefill_flash_cuda_hd256_source_fingerprint != first_prefill_flash_cuda_hd512_source_fingerprint);
-}
-
-test "quant kernel compiler registers default-off SM89 split-K online decode artifacts" {
-    const expected = [_]struct {
-        kernel_id: []const u8,
-        head_dim: u16,
-        sliding_window: u16,
-        max_visible_tokens: u16,
-        source_fingerprint: u64,
-    }{
-        .{
-            .kernel_id = first_decode_splitk_online_cuda_hd256_kernel_id,
-            .head_dim = 256,
-            .sliding_window = 512,
-            .max_visible_tokens = 512,
-            .source_fingerprint = first_decode_splitk_online_cuda_hd256_source_fingerprint,
-        },
-        .{
-            .kernel_id = first_decode_splitk_online_cuda_hd512_kernel_id,
-            .head_dim = 512,
-            .sliding_window = 0,
-            .max_visible_tokens = 4096,
-            .source_fingerprint = first_decode_splitk_online_cuda_hd512_source_fingerprint,
-        },
-    };
-    for (expected) |item| {
-        const artifact = generatedRegistryArtifactForKernel(.cuda, item.kernel_id) orelse
-            return error.MissingCudaSplitkOnlineDecodeArtifact;
-        const plan = cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact) orelse
-            return error.MissingCudaSplitkOnlineDecodePlan;
-        try std.testing.expectEqual(item.head_dim, plan.lowering.head_dim);
-        try std.testing.expectEqual(item.sliding_window, plan.lowering.sliding_window);
-        try std.testing.expectEqual(item.max_visible_tokens, plan.lowering.max_visible_tokens);
-        try std.testing.expectEqual(@as(u16, 8), plan.lowering.query_heads);
-        try std.testing.expectEqual(@as(u16, 1), plan.lowering.kv_heads);
-        try std.testing.expectEqual(@as(u16, 64), plan.lowering.kv_splits);
-        try std.testing.expectEqual(cuda_renderer.AttentionStorage.f32, plan.lowering.query_storage);
-        try std.testing.expectEqual(cuda_renderer.AttentionStorage.paged_f16, plan.lowering.key_storage);
-        try std.testing.expectEqual(cuda_renderer.AttentionStorage.paged_f16, plan.lowering.value_storage);
-        try std.testing.expectEqual(@as(u8, 8), plan.lowering.required_compute_major);
-        try std.testing.expectEqual(@as(u8, 9), plan.lowering.required_compute_minor);
-        try std.testing.expect(cudaSplitkOnlineDecodeArtifactRuntimeWired(artifact));
-        try std.testing.expect(cudaAttentionArtifactRuntimeWired(artifact));
-        try std.testing.expect(!artifact.production_enabled);
-        try std.testing.expect(!artifact.runtime_default_enabled);
-        try std.testing.expect(item.source_fingerprint != 0);
-        try std.testing.expectEqual(item.source_fingerprint, artifactSourceFingerprint(artifact));
-        const source = generatedSourceForArtifact(artifact) orelse return error.MissingCudaSplitkOnlineDecodeSource;
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, item.kernel_id));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "unsigned* completion_counters"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "atomicExch(&completion_counters[head], 0u)"));
-    }
-    try std.testing.expect(
-        first_decode_splitk_online_cuda_hd256_source_fingerprint !=
-            first_decode_splitk_online_cuda_hd512_source_fingerprint,
-    );
 }
 
 test "quant kernel compiler runtime region embeds the flash prefill attention body" {
@@ -11400,10 +10903,6 @@ test "quant kernel compiler runtime-wired CUDA attention artifacts are the lib/t
             .decode => |kind| {
                 try std.testing.expectEqual(kind, artifact.cuda_attention_kernel.?);
                 try std.testing.expect(cudaAttentionRenderPlanForArtifact(artifact) != null);
-            },
-            .splitk => |kind| {
-                try std.testing.expectEqual(kind, artifact.cuda_splitk_online_decode_kernel.?);
-                try std.testing.expect(cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact) != null);
             },
             .flash => |kind| {
                 try std.testing.expectEqual(kind, artifact.cuda_flash_prefill_kernel.?);

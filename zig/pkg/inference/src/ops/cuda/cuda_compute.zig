@@ -1398,14 +1398,6 @@ pub const RuntimeStats = struct {
     attention_tiles_f16_launches: usize = 0,
     launch_qwen3vl_vision_attention: usize = 0,
     launch_attention_gqa_decode: usize = 0,
-    launch_attention_gqa_decode_generated: usize = 0,
-    launch_attention_gqa_decode_splitk_online_sm89: usize = 0,
-    launch_attention_gqa_decode_splitk_online_sm89_hd256: usize = 0,
-    launch_attention_gqa_decode_splitk_online_sm89_hd512: usize = 0,
-    launch_attention_gqa_decode_splitk_online_sm89_fallbacks: usize = 0,
-    launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks: usize = 0,
-    launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks: usize = 0,
-    launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes: usize = 0,
     launch_attention_gqa_decode_score_prework: usize = 0,
     launch_attention_gqa_decode_score_prework_serial: usize = 0,
     launch_attention_gqa_decode_score_prework_serial_hd256: usize = 0,
@@ -1737,30 +1729,6 @@ fn noteGqaFlashPrefillStats(
     if (head_dim == 256 and q_seq_len == 3) stats.launch_attention_gqa_prefill_flash_f16_sm89_hd256_q3 += 1;
     if (head_dim == 512 and q_seq_len == 512) stats.launch_attention_gqa_prefill_flash_f16_sm89_hd512_q512 += 1;
     if (head_dim == 512 and q_seq_len == 3) stats.launch_attention_gqa_prefill_flash_f16_sm89_hd512_q3 += 1;
-}
-
-fn noteGqaSplitkOnlineDecodeStats(
-    stats: *RuntimeStats,
-    launch_kind: kernels_mod.GqaAttentionLaunchKind,
-    head_dim: usize,
-) void {
-    switch (launch_kind) {
-        .decode_splitk_online_sm89 => {
-            stats.launch_attention_gqa_decode_splitk_online_sm89 += 1;
-            if (head_dim == 256) stats.launch_attention_gqa_decode_splitk_online_sm89_hd256 += 1;
-            if (head_dim == 512) stats.launch_attention_gqa_decode_splitk_online_sm89_hd512 += 1;
-        },
-        .decode_splitk_online_sm89_ineligible_fallback => {
-            stats.launch_attention_gqa_decode_splitk_online_sm89_fallbacks += 1;
-            stats.launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks += 1;
-            stats.launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes += 1;
-        },
-        .decode_splitk_online_sm89_symbol_fallback => {
-            stats.launch_attention_gqa_decode_splitk_online_sm89_fallbacks += 1;
-            stats.launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks += 1;
-        },
-        else => unreachable,
-    }
 }
 
 fn noteTopTransferSize(sizes: *[RuntimeStats.top_transfer_size_count]usize, counts: *[RuntimeStats.top_transfer_size_count]usize, bytes: usize) void {
@@ -3205,7 +3173,7 @@ pub const CudaCompute = struct {
         if (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or heads != 8 or kv_heads != 2 or dim != 256 or
             !self.lighton.cached_recurrent_gates or !self.lighton.fused_gdn_decode_enabled or self.gemma4.native_plan != null or
             (cb.call_context != null and cb.call_context.?.recurrent_state != null) or
-            self.kernels.gqa_decode_profile != .off or self.kernels.gqa_score_prework_mode == .explicit or self.kernels.gqa_score_prework_consumer_mode != .serial or
+            self.kernels.gqa_score_prework_mode == .explicit or self.kernels.gqa_score_prework_consumer_mode != .serial or
             !self.runtime_policy.splitAttentionEnabled(true, self.ctx.info.compute_major) or
             self.kernels.decode_scalars_advance == null or self.kernels.kv_write_suffix_turboquant_f32 == null or
             self.kernels.gqa_attention_decode_turboquant_split_stage2_f32 == null) return null;
@@ -7948,9 +7916,7 @@ pub const CudaCompute = struct {
         // These qualified profiles retain exactly the default model-owned
         // kernel workspace. Operator-selected attention workspaces require a
         // separate residency profile, rather than an unexplained allowance.
-        if (self.kernels.gqa_decode_profile != .off or
-            self.kernels.gqa_attention_decode_splitk_online_workspace.ptr != 0 or
-            self.kernels.attention_match_repeat_scratch.ptr != 0)
+        if (self.kernels.attention_match_repeat_scratch.ptr != 0)
             return error.InvalidMemorillaCleanupState;
         const kernel_bytes = self.kernels.gqa_attention_generated_workspace.allocation_bytes +
             self.kernels.value_splitk_workspace.allocation_bytes;
@@ -18108,36 +18074,6 @@ fn debugCudaGraphPrepareDecodeScalars(
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (!cudaDebugGraphCaptureDeviceScalarsEnabled(self)) return false;
     if (self.debug_cuda_graph_capture_active) return error.InvalidCudaState;
-    if (self.kernels.gqaSplitkOnlineDecodeProfileSelected()) {
-        const splitk_profile_name = if (self.kernels.gqaSplitkOnlineDecodeProfileFailClosed())
-            "required-splitk-online-sm89"
-        else
-            "splitk-online-sm89";
-        const replay_capacity = cudaDebugGraphForcedKvReplayCapacityTokens(self) orelse {
-            std.log.err(
-                "cuda_gqa_decode_profile: status=rejected profile={s} reason=missing-forced-replay-capacity",
-                .{splitk_profile_name},
-            );
-            disarmSplitkOnlineDecodeReplay(self);
-            if (self.kernels.gqaSplitkOnlineDecodeProfileFailClosed()) return error.InvalidCudaState;
-            return false;
-        };
-        if (!kernels_mod.gqaSplitkOnlineDecodeReplayScalarsEligible(
-            query_position_offset,
-            kv_seq_len,
-            total_sequence_len,
-            kv_position_offset,
-            replay_capacity,
-        )) {
-            std.log.err(
-                "cuda_gqa_decode_profile: status=rejected profile={s} reason=replay-scalars-outside-qualified-capacity query_position_offset={d} kv_seq_len={d} total_sequence_len={d} kv_position_offset={d} capacity={d}",
-                .{ splitk_profile_name, query_position_offset, kv_seq_len, total_sequence_len, kv_position_offset, replay_capacity },
-            );
-            disarmSplitkOnlineDecodeReplay(self);
-            if (self.kernels.gqaSplitkOnlineDecodeProfileFailClosed()) return error.InvalidCudaState;
-            return false;
-        }
-    }
     self.debug_cuda_graph_decode_kv_seq_len = kv_seq_len;
     if (self.debug_cuda_decode_scalars.ptr == 0) {
         self.debug_cuda_decode_scalars = try buffer_mod.DeviceBuffer.alloc(&self.ctx, 5 * @sizeOf(u32));
@@ -18325,21 +18261,6 @@ fn invalidateDebugFinalHiddenGraphWithCleanup(self: *CudaCompute, current: Cache
     self.debug_cuda_graph_prepared_output_kind = .tensor;
 }
 
-fn disarmSplitkOnlineDecodeReplay(self: *CudaCompute) void {
-    // Optional candidate rejection must return to eager execution, not leave a
-    // prepared exec that callers can replay with the previous token's device
-    // scalars. Destroy all request-local graph slots and make scalar readiness
-    // false before returning from the preparation hook.
-    invalidateDebugFinalHiddenGraph(self);
-    self.debug_cuda_graph_capture_disabled = true;
-    self.debug_cuda_decode_scalars_host_valid = false;
-    self.debug_cuda_decode_scalars_device_valid = false;
-    self.debug_cuda_decode_scalars_upload_deferred = false;
-    self.debug_cuda_decode_scalars_auto_advance_blocked = false;
-    self.debug_cuda_graph_decode_kv_seq_len = 0;
-    self.debug_cuda_graph_capture_inhibit_once = true;
-}
-
 test "a plan segment's failed recording leaves decode graph capture on" {
     var self = metadataOnlyTestCompute();
     self.debug_cuda_graph_capture_disabled = false;
@@ -18352,48 +18273,6 @@ test "a plan segment's failed recording leaves decode graph capture on" {
     // A decode-graph capture that meets the same work stops capturing.
     self.plan_frame.active = false;
     try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, allocRetainedDeviceBuffer(&self, 64));
-    try std.testing.expect(self.debug_cuda_graph_capture_disabled);
-}
-
-test "split-K replay rejection cannot leave a prepared graph or stale scalars" {
-    var self = metadataOnlyTestCompute();
-
-    self.runtime_policy = @import("runtime_policy.zig").Policy.resolve();
-
-    self.allocator = std.testing.allocator;
-    self.debug_cuda_graph_slots = @as([max_cuda_graph_replay_slots]CudaGraphReplaySlot, @splat(.{}));
-    self.debug_cuda_graph_slots[1].valid = true;
-    self.debug_cuda_graph_slots[1].kv_replay_capacity_valid = true;
-    self.debug_cuda_graph_slots[1].kv_replay_capacity_tokens = 2432;
-    self.debug_cuda_graph_active_slot = 1;
-    self.debug_cuda_graph_prepared_slot = 1;
-    self.debug_cuda_decode_scalars_host_valid = true;
-    self.debug_cuda_decode_scalars_device_valid = true;
-    self.debug_cuda_decode_scalars_upload_deferred = true;
-    self.debug_cuda_decode_scalars_auto_advance_blocked = false;
-    self.debug_cuda_graph_decode_kv_seq_len = 2433;
-    self.debug_cuda_graph_capture_inhibit_once = false;
-    self.debug_cuda_graph_capture_disabled = false;
-
-    disarmSplitkOnlineDecodeReplay(&self);
-
-    try std.testing.expectEqual(@as(?usize, null), self.debug_cuda_graph_active_slot);
-    try std.testing.expectEqual(@as(?usize, null), self.debug_cuda_graph_prepared_slot);
-    try std.testing.expect(!self.debug_cuda_graph_slots[1].valid);
-    try std.testing.expect(self.debug_cuda_graph_slots[1].exec == null);
-    try std.testing.expect(!self.debug_cuda_decode_scalars_host_valid);
-    try std.testing.expect(!self.debug_cuda_decode_scalars_device_valid);
-    try std.testing.expect(!self.debug_cuda_decode_scalars_upload_deferred);
-    try std.testing.expect(!self.debug_cuda_decode_scalars_auto_advance_blocked);
-    try std.testing.expectEqual(@as(usize, 0), self.debug_cuda_graph_decode_kv_seq_len);
-    try std.testing.expect(self.debug_cuda_graph_capture_inhibit_once);
-    try std.testing.expect(self.debug_cuda_graph_capture_disabled);
-
-    // The immediate capture attempt is consumed as an eager-only operation;
-    // the request-scoped disabled latch prevents any later stale recapture.
-    self.debug_cuda_graph_capture_active = false;
-    try std.testing.expect(!(try debugCudaGraphCaptureBegin(&self, "splitk-rejected")));
-    try std.testing.expect(!self.debug_cuda_graph_capture_inhibit_once);
     try std.testing.expect(self.debug_cuda_graph_capture_disabled);
 }
 
@@ -18782,7 +18661,6 @@ fn generatedGqaAttentionTopologyForConsumerMode(
 ) [3]u8 {
     var score_route_mask: u8 = 0;
     var score_consumer_mask: u8 = 0;
-    var every_policy_uses_score_prework = templates.len != 0;
     for (templates) |template| {
         var request = template;
         request.q_seq_len = 1;
@@ -18790,14 +18668,8 @@ fn generatedGqaAttentionTopologyForConsumerMode(
         request.mask_len = 0;
         request.physical_token_capacity = @max(request.physical_token_capacity, kv_seq_len);
         if (request.block_count != 0) {
-            if (request.page_size_tokens == 0) {
-                every_policy_uses_score_prework = false;
-                continue;
-            }
-            const rounded = std.math.add(usize, kv_seq_len, request.page_size_tokens - 1) catch {
-                every_policy_uses_score_prework = false;
-                continue;
-            };
+            if (request.page_size_tokens == 0) continue;
+            const rounded = std.math.add(usize, kv_seq_len, request.page_size_tokens - 1) catch continue;
             request.block_count = rounded / request.page_size_tokens;
         }
         const route = kernels_mod.generatedGqaScorePreworkSelectionWithConsumerFor(
@@ -18806,24 +18678,16 @@ fn generatedGqaAttentionTopologyForConsumerMode(
             consumer_mode,
             compute_major,
             compute_minor,
-        ) orelse {
-            every_policy_uses_score_prework = false;
-            continue;
-        };
+        ) orelse continue;
         const shift: u3 = @intCast(@backingInt(route.route));
         score_route_mask |= @as(u8, 1) << shift;
         const consumer_shift: u3 = @intCast(@backingInt(route.consumer));
         score_consumer_mask |= @as(u8, 1) << consumer_shift;
     }
 
-    // Score-prework takes precedence over the split-summary launch only when
-    // every observed attention policy selects it. Mixed models retain both
-    // pieces of topology in the key.
-    const split_schedule_tag = if (every_policy_uses_score_prework)
-        0
-    else
-        kernels_mod.generatedGqaDecodeScheduleTag(kv_seq_len);
-    return .{ split_schedule_tag, score_route_mask, score_consumer_mask };
+    // Slot 0 held the generated split-KV decode schedule, deleted 2026-12-29;
+    // it stays zero so the replay key layout is unchanged.
+    return .{ 0, score_route_mask, score_consumer_mask };
 }
 
 fn generatedGqaAttentionTopology(self: *const CudaCompute, kv_seq_len: usize) [3]u8 {
@@ -18837,13 +18701,9 @@ fn generatedGqaAttentionTopology(self: *const CudaCompute, kv_seq_len: usize) [3
     );
 }
 
-test "CUDA graph replay key separates generated attention schedules" {
+test "CUDA graph replay key separates score-prework attention topologies" {
     const label = "gpt.final_hidden_decode";
     const base = cudaGraphReplayKey(label);
-    const serial = cudaGraphReplayKeyWithAttentionTopology(label, .{ @backingInt(kernels_mod.GeneratedGqaDecodeSchedule.serial), 0, 0 });
-    const split2 = cudaGraphReplayKeyWithAttentionTopology(label, .{ @backingInt(kernels_mod.GeneratedGqaDecodeSchedule.split2), 0, 0 });
-    const split4 = cudaGraphReplayKeyWithAttentionTopology(label, .{ @backingInt(kernels_mod.GeneratedGqaDecodeSchedule.split4), 0, 0 });
-    const split8 = cudaGraphReplayKeyWithAttentionTopology(label, .{ @backingInt(kernels_mod.GeneratedGqaDecodeSchedule.split8), 0, 0 });
     const local_route_mask = @as(u8, 1) << @backingInt(kernels_mod.GeneratedGqaScorePreworkRoute.gemma4_f16_local);
     const global_route_mask = @as(u8, 1) << @backingInt(kernels_mod.GeneratedGqaScorePreworkRoute.gemma4_f16_global);
     const serial_consumer_mask = @as(u8, 1) << @backingInt(kernels_mod.GeneratedGqaScorePreworkConsumer.serial);
@@ -18853,20 +18713,10 @@ test "CUDA graph replay key separates generated attention schedules" {
     const score_global = cudaGraphReplayKeyWithAttentionTopology(label, .{ 0, global_route_mask, serial_consumer_mask });
 
     try std.testing.expectEqual(base, cudaGraphReplayKeyWithAttentionTopology(label, .{ 0, 0, 0 }));
-    try std.testing.expect(base != serial);
-    try std.testing.expect(base != split2);
-    try std.testing.expect(base != split4);
-    try std.testing.expect(base != split8);
-    try std.testing.expect(serial != split2);
-    try std.testing.expect(serial != split4);
-    try std.testing.expect(serial != split8);
-    try std.testing.expect(split2 != split4);
-    try std.testing.expect(split2 != split8);
-    try std.testing.expect(split4 != split8);
+    try std.testing.expect(base != score_local);
+    try std.testing.expect(base != score_global);
     try std.testing.expect(score_local != score_global);
     try std.testing.expect(score_local != score_local_tiled64);
-    try std.testing.expect(score_local != split8);
-    try std.testing.expect(score_global != split8);
 }
 
 test "CUDA graph topology retains score route and consumer masks" {
@@ -34031,30 +33881,15 @@ fn gqaDenseAttentionHostFallback(
     return uploadOwnedHost(self, output, q_tensor.shape);
 }
 
-fn noteGqaAttentionLaunch(self: *CudaCompute, comptime compressed_paged: bool, launch_kind: kernels_mod.GqaAttentionLaunchKind, head_dim: usize, query_sequence_len: usize) void {
+fn noteGqaAttentionLaunch(self: *CudaCompute, launch_kind: kernels_mod.GqaAttentionLaunchKind, head_dim: usize, query_sequence_len: usize) void {
     switch (launch_kind) {
         .decode => {
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_decode += 1;
         },
-        .decode_generated => {
-            self.stats.launch_attention += 1;
-            self.stats.launch_attention_gqa_decode += 1;
-            self.stats.launch_attention_gqa_decode_generated += 1;
-        },
-        .decode_splitk_online_sm89,
-        .decode_splitk_online_sm89_ineligible_fallback,
-        .decode_splitk_online_sm89_symbol_fallback,
-        => {
-            self.stats.launch_attention += 1;
-            self.stats.launch_attention_gqa_decode += 1;
-            if (compressed_paged and launch_kind != .decode_splitk_online_sm89) unreachable;
-            noteGqaSplitkOnlineDecodeStats(&self.stats, launch_kind, head_dim);
-        },
         .decode_generated_score_prework => {
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_decode += 1;
-            self.stats.launch_attention_gqa_decode_generated += 1;
             self.stats.launch_attention_gqa_decode_score_prework += 1;
             self.stats.launch_attention_gqa_decode_score_prework_serial += 1;
             if (head_dim == 256) self.stats.launch_attention_gqa_decode_score_prework_serial_hd256 += 1;
@@ -34063,7 +33898,6 @@ fn noteGqaAttentionLaunch(self: *CudaCompute, comptime compressed_paged: bool, l
         .decode_generated_score_prework_tiled64 => {
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_decode += 1;
-            self.stats.launch_attention_gqa_decode_generated += 1;
             self.stats.launch_attention_gqa_decode_score_prework += 1;
             self.stats.launch_attention_gqa_decode_score_prework_tiled64 += 1;
             if (head_dim == 256) self.stats.launch_attention_gqa_decode_score_prework_tiled64_hd256 += 1;
@@ -34072,7 +33906,6 @@ fn noteGqaAttentionLaunch(self: *CudaCompute, comptime compressed_paged: bool, l
         .decode_generated_score_prework_tiled64_ineligible_fallback => {
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_decode += 1;
-            self.stats.launch_attention_gqa_decode_generated += 1;
             self.stats.launch_attention_gqa_decode_score_prework += 1;
             self.stats.launch_attention_gqa_decode_score_prework_serial += 1;
             self.stats.launch_attention_gqa_decode_score_prework_tiled64_fallbacks += 1;
@@ -34083,7 +33916,6 @@ fn noteGqaAttentionLaunch(self: *CudaCompute, comptime compressed_paged: bool, l
         .decode_generated_score_prework_tiled64_symbol_fallback => {
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_decode += 1;
-            self.stats.launch_attention_gqa_decode_generated += 1;
             self.stats.launch_attention_gqa_decode_score_prework += 1;
             self.stats.launch_attention_gqa_decode_score_prework_serial += 1;
             self.stats.launch_attention_gqa_decode_score_prework_tiled64_fallbacks += 1;
@@ -34313,7 +34145,7 @@ fn gqaDenseAttention(
         }
         return err;
     };
-    noteGqaAttentionLaunch(self, false, attention_launch, head_dim, q_seq_len);
+    noteGqaAttentionLaunch(self, attention_launch, head_dim, q_seq_len);
     if (q_seq_len > 1) {
         const phase_kernel_id: []const u8 = switch (attention_launch) {
             .prefill_fast => "antfly_gqa_attention_prefill_fast_f32",
@@ -34332,13 +34164,6 @@ fn gqaDenseAttention(
             .prefill_flash_f16_sm89_symbol_fallback => "antfly_gqa_attention_decode_turboquant_f32",
             .scalar => "antfly_gqa_attention_scalar_f32",
             .decode => "antfly_gqa_attention_decode_f32",
-            .decode_generated => "antfly_gqa_attention_decode_generated_f32",
-            .decode_splitk_online_sm89 => if (head_dim == 256)
-                quant_kernel_compiler.first_decode_splitk_online_cuda_hd256_kernel_id
-            else
-                quant_kernel_compiler.first_decode_splitk_online_cuda_hd512_kernel_id,
-            .decode_splitk_online_sm89_ineligible_fallback => "antfly_gqa_attention_decode_turboquant_f32",
-            .decode_splitk_online_sm89_symbol_fallback => "antfly_gqa_attention_decode_turboquant_f32",
             .decode_generated_score_prework => "antfly_gqa_attention_decode_generated_score_prework_serial_f32",
             .decode_generated_score_prework_tiled64 => "antfly_gqa_attention_decode_generated_score_prework_tiled64_f32",
             .decode_generated_score_prework_tiled64_ineligible_fallback => "antfly_gqa_attention_decode_generated_score_prework_tiled64_ineligible_fallback_f32",
@@ -34674,7 +34499,7 @@ fn gqaPagedAttentionInto(
     const a4b_warp_decode = self.gemma4.a4b_inference != null and
         self.kernels.f16WarpSplitSelected(num_heads, num_kv_heads, head_dim, paged.format, layer.value_format);
     const plain_step_shape = batch == 1 and attention.query_sequence_len == 1 and bias_mode == 0 and mask_len == 0 and
-        attention.kv_position_offset == 0 and !score_prework_selected and !scalar_graph and !self.kernels.gqaSplitkOnlineDecodeProfileSelected();
+        attention.kv_position_offset == 0 and !score_prework_selected and !scalar_graph;
     // A planned decode step's attention reads its length and position from
     // the step's words, so its arguments are the same every step. A model
     // whose eager decode takes the F16 warp split (A4B, a native Gemma 4
@@ -34696,7 +34521,6 @@ fn gqaPagedAttentionInto(
         null;
     const split_scalars = if (step_split) plan_bank.? else decode_scalars;
     if ((step_scalars == null or step_split) and
-        !self.kernels.gqaSplitkOnlineDecodeProfileSelected() and
         !score_prework_selected and
         self.runtime_policy.splitAttentionEnabled(native_warp_decode or a4b_warp_decode or (self.capability_profile == .lightonocr3 and !self.resident_training_cache and self.lazy_host_store == null), self.ctx.info.compute_major) and
         batch == 1 and
@@ -34880,10 +34704,7 @@ fn gqaPagedAttentionInto(
     if (launch_result.shared) self.stats.launch_attention_gqa_decode_shared += 1;
     // Only the wide decode kernel is known to take every value from the words.
     if (step_scalars != null and launch_kind != .decode_wide) plan_frame_mod.breakStepFor(self, "paged attention kernel without step words");
-    if (launch_result.splitk_online_fallback) |fallback| {
-        noteGqaSplitkOnlineDecodeStats(&self.stats, fallback, head_dim);
-    }
-    noteGqaAttentionLaunch(self, true, launch_kind, head_dim, attention.query_sequence_len);
+    noteGqaAttentionLaunch(self, launch_kind, head_dim, attention.query_sequence_len);
     if (cudaKvValueFormatCompressed(layer.value_format)) {
         self.stats.device_kv_compressed_v_reads += 1;
         self.stats.device_kv_compressed_v_bytes += try checkedMul(attention.kv_sequence_len, layer.value_row_bytes);
@@ -35617,7 +35438,7 @@ fn tryPagedDenseInto(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, attention
         .query_position_offset = attention.total_sequence_len - 1,
         .total_sequence_len = attention.total_sequence_len,
     }, null);
-    noteGqaAttentionLaunch(self, false, launch, dim, 1);
+    noteGqaAttentionLaunch(self, launch, dim, 1);
     self.stats.device_kv_reads += 1;
     self.stats.device_kv_successes += 1;
     return true;
@@ -42208,7 +42029,7 @@ const DenseAssignedAttention = struct {
                 result.kv_bytes = try checkedMul(try checkedMul(try checkedMul(capacity, result.kv_heads), result.dimension), 4);
                 // Keep explicit schedule overrides and the eager kernel's
                 // short-context decline. Only a single final query can split.
-                if (native_warp and result.queries == 1 and !self.kernels.gqaSplitkOnlineDecodeProfileSelected() and
+                if (native_warp and result.queries == 1 and
                     self.runtime_policy.splitAttentionEnabled(true, self.ctx.info.compute_major))
                 {
                     const visible = if (result.sliding_window == 0) result.keys else @min(result.keys, result.sliding_window);
@@ -42348,7 +42169,7 @@ fn runAssignedDenseAttention(self: *CudaCompute, request: ops.kernel_descriptor.
             const launched = try self.kernels.launchGqaAttentionDecodeTurboquantF32(&self.ctx, &r);
             break :compact launched.kind;
         } else try self.kernels.launchGqaAttentionF32(&self.ctx, &r);
-        if (plan.compact_kv) noteGqaAttentionLaunch(self, true, launch, plan.dimension, plan.queries) else noteGqaAttentionLaunch(self, false, launch, plan.dimension, plan.queries);
+        noteGqaAttentionLaunch(self, launch, plan.dimension, plan.queries);
     } else if (plan.causal) {
         try self.kernels.launchAttentionF32(&self.ctx, output.buffer, q, k, v, .{}, .{}, 1, plan.queries, plan.heads, plan.dimension, true, false, 0, false);
         self.stats.launch_attention += 1;

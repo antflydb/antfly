@@ -140,9 +140,6 @@ pub fn requireCudaExecutionStats(stats: anytype) !void {
 pub fn requireCudaEnvironment() !void {
     const env = @import("antfly_platform").env;
     for (forbidden_cuda_flags) |name| if (env.getenvBool(name)) return error.UnsupportedMemorillaCudaPolicy;
-    if (env.getenv("ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE")) |value| {
-        if (!std.mem.eql(u8, value, "off")) return error.UnsupportedMemorillaCudaPolicy;
-    }
     if (env.getenv("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE")) |value| {
         if (!std.mem.eql(u8, value, "automatic")) return error.UnsupportedMemorillaCudaPolicy;
     }

@@ -251,17 +251,10 @@ fn validatePlanOwnedLowering(launch: LaunchMetadata, lowering: KernelLowering) !
     }
 }
 
+/// The generated serial/split-KV decode candidates (split2/4/8) were deleted
+/// on 2026-12-29: on GB10 Gemma 4 E2B/E4B plan-path decode they gave the same
+/// tokens and no speedup.
 pub const AttentionKernelKind = enum {
-    /// Legacy split-8 candidates. Keep these names and their entry-point IDs
-    /// stable because the CUDA runtime currently loads them directly.
-    gqa_decode_split_kv_hd256_f32,
-    gqa_decode_split_kv_hd512_f32,
-    /// Standalone schedule candidates. They deliberately are not part of the
-    /// runtime-owned CUDA bundle until a dispatcher selects and promotes one.
-    gqa_decode_split2_kv_hd256_f32,
-    gqa_decode_split2_kv_hd512_f32,
-    gqa_decode_split4_kv_hd256_f32,
-    gqa_decode_split4_kv_hd512_f32,
     /// Exact decode candidate: score each key in parallel, then retain the
     /// chronological online softmax/value recurrence used by the fast baseline.
     gqa_decode_score_prework_hd256_f32,
@@ -269,12 +262,10 @@ pub const AttentionKernelKind = enum {
 };
 
 pub const AttentionReduction = enum {
-    split_kv_two_stage,
     parallel_scores_then_serial,
 };
 
 pub const AttentionSoftmax = enum {
-    online_partials_stable_merge,
     online_chronological,
 };
 
@@ -293,16 +284,10 @@ pub const AttentionStorage = enum {
     paged_f16_or_f32,
 };
 
-/// A split-KV partition count is an owned schedule parameter, not a hidden
-/// renderer constant. The generated variants are intentionally small and
-/// power-of-two so the workspace and merge contract remain easy to validate.
+/// The decode attention schedule tag. Only score prework remains; its value
+/// is the score chunk count, kept so workspace and launch contracts stay typed.
 pub const AttentionSplitVariant = enum(u8) {
-    /// This is not a split-KV schedule. It occupies a distinct typed value so
-    /// the score-prework workspace/launch contract cannot alias a merge plan.
     score_prework = 128,
-    split2 = 2,
-    split4 = 4,
-    split8 = 8,
 
     pub fn kvSplits(self: AttentionSplitVariant) u8 {
         return @backingInt(self);
@@ -311,44 +296,26 @@ pub const AttentionSplitVariant = enum(u8) {
     pub fn sourceTag(self: AttentionSplitVariant) []const u8 {
         return switch (self) {
             .score_prework => "score_prework",
-            .split2 => "split2",
-            .split4 => "split4",
-            .split8 => "split8",
         };
     }
 };
 
-pub const generated_attention_split_variants = [_]AttentionSplitVariant{
-    .split2,
-    .split4,
-    .split8,
-};
-
-/// Compatibility alias for the existing runtime-owned split-8 route. New code
-/// should read the split count from `AttentionLowering.split_variant`.
-pub const generated_attention_kv_splits: u8 = AttentionSplitVariant.split8.kvSplits();
-
 pub fn attentionSplitVariantFor(kv_splits: u8) ?AttentionSplitVariant {
     return switch (kv_splits) {
-        2 => .split2,
-        4 => .split4,
-        8 => .split8,
         128 => .score_prework,
         else => null,
     };
 }
 
-/// Maximum supported GQA ratio. The generated split kernel maps one query head
+/// Maximum supported GQA ratio. The score-prework kernels map one query head
 /// to each block, so every positive divisor up to this value is supported.
 pub const generated_attention_query_heads_per_kv_head: u8 = 16;
 pub const generated_attention_workspace_max_batch: u8 = 1;
 pub const generated_attention_workspace_max_query_heads: u8 = 32;
 pub const generated_attention_workspace_max_head_dim: u16 = 512;
-pub const generated_attention_split_kv_min_tokens_default: u16 = 512;
 pub const generated_attention_score_prework_chunks: u8 = 128;
-/// The score-prework route overlays the existing largest split-KV workspace.
-/// Keeping this power-of-two capacity fixed preserves CUDA graph launch
-/// topology while leaving room for the normal split candidate when selected.
+/// Keeping this power-of-two score capacity fixed preserves CUDA graph launch
+/// topology.
 pub const generated_attention_score_prework_max_kv_tokens: u16 = 4096;
 pub const generated_attention_score_prework_tiled64_tile_size: u16 = 64;
 pub const generated_attention_score_prework_tiled64_hd256_max_kv_tokens: u16 = 512;
@@ -374,35 +341,6 @@ pub fn generatedAttentionScorePreworkTiled64SharedBytes(head_dim: u16) ?u32 {
     return (@as(u32, 2) * max_kv_tokens + 2) * @sizeOf(f32);
 }
 
-/// Legacy split-8 IDs. Their values are part of the runtime module ABI.
-pub const generated_attention_hd256_serial_kernel_id = "antfly_gqa_attention_decode_scalars_hd256_f32_v1";
-pub const generated_attention_hd256_stage1_kernel_id = "antfly_gqa_attention_decode_split_kv_hd256_f32_stage1_v1";
-pub const generated_attention_hd256_stage2_kernel_id = "antfly_gqa_attention_decode_split_kv_hd256_f32_stage2_v1";
-pub const generated_attention_hd512_serial_kernel_id = "antfly_gqa_attention_decode_scalars_hd512_f32_v1";
-pub const generated_attention_hd512_stage1_kernel_id = "antfly_gqa_attention_decode_split_kv_hd512_f32_stage1_v1";
-pub const generated_attention_hd512_stage2_kernel_id = "antfly_gqa_attention_decode_split_kv_hd512_f32_stage2_v1";
-
-pub const generated_attention_hd256_split8_serial_kernel_id = generated_attention_hd256_serial_kernel_id;
-pub const generated_attention_hd256_split8_stage1_kernel_id = generated_attention_hd256_stage1_kernel_id;
-pub const generated_attention_hd256_split8_stage2_kernel_id = generated_attention_hd256_stage2_kernel_id;
-pub const generated_attention_hd512_split8_serial_kernel_id = generated_attention_hd512_serial_kernel_id;
-pub const generated_attention_hd512_split8_stage1_kernel_id = generated_attention_hd512_stage1_kernel_id;
-pub const generated_attention_hd512_split8_stage2_kernel_id = generated_attention_hd512_stage2_kernel_id;
-
-pub const generated_attention_hd256_split2_serial_kernel_id = "antfly_gqa_attention_decode_scalars_split2_hd256_f32_v1";
-pub const generated_attention_hd256_split2_stage1_kernel_id = "antfly_gqa_attention_decode_split2_kv_hd256_f32_stage1_v1";
-pub const generated_attention_hd256_split2_stage2_kernel_id = "antfly_gqa_attention_decode_split2_kv_hd256_f32_stage2_v1";
-pub const generated_attention_hd512_split2_serial_kernel_id = "antfly_gqa_attention_decode_scalars_split2_hd512_f32_v1";
-pub const generated_attention_hd512_split2_stage1_kernel_id = "antfly_gqa_attention_decode_split2_kv_hd512_f32_stage1_v1";
-pub const generated_attention_hd512_split2_stage2_kernel_id = "antfly_gqa_attention_decode_split2_kv_hd512_f32_stage2_v1";
-
-pub const generated_attention_hd256_split4_serial_kernel_id = "antfly_gqa_attention_decode_scalars_split4_hd256_f32_v1";
-pub const generated_attention_hd256_split4_stage1_kernel_id = "antfly_gqa_attention_decode_split4_kv_hd256_f32_stage1_v1";
-pub const generated_attention_hd256_split4_stage2_kernel_id = "antfly_gqa_attention_decode_split4_kv_hd256_f32_stage2_v1";
-pub const generated_attention_hd512_split4_serial_kernel_id = "antfly_gqa_attention_decode_scalars_split4_hd512_f32_v1";
-pub const generated_attention_hd512_split4_stage1_kernel_id = "antfly_gqa_attention_decode_split4_kv_hd512_f32_stage1_v1";
-pub const generated_attention_hd512_split4_stage2_kernel_id = "antfly_gqa_attention_decode_split4_kv_hd512_f32_stage2_v1";
-
 pub const generated_attention_hd256_score_prework_kernel_id = "antfly_gqa_attention_decode_turboquant_score_prework_hd256_f32_v1";
 pub const generated_attention_hd256_score_prework_serial_kernel_id = "antfly_gqa_attention_decode_turboquant_score_prework_serial_hd256_f32_v1";
 pub const generated_attention_hd256_score_prework_tiled64_kernel_id = "antfly_gqa_attention_decode_turboquant_score_prework_tiled64_hd256_f32_v1";
@@ -417,38 +355,20 @@ pub const AttentionWorkspaceLayout = struct {
     total_bytes: usize,
 };
 
-/// Returns the exact workspace contract for one split count. The runtime keeps
-/// using the compatible split-8 wrapper below; candidates expose their smaller
-/// contract through their manifest without affecting that allocation.
+/// Returns the exact workspace contract for a schedule's chunk count (only
+/// score prework remains).
 pub fn generatedAttentionWorkspaceLayoutFor(kv_splits: u8) ?AttentionWorkspaceLayout {
-    const variant = attentionSplitVariantFor(kv_splits) orelse return null;
-    if (variant == .score_prework) {
-        const score_bytes = @as(usize, generated_attention_workspace_max_batch) *
-            @as(usize, generated_attention_workspace_max_query_heads) *
-            @as(usize, generated_attention_score_prework_max_kv_tokens) *
-            @sizeOf(f32);
-        return .{
-            .partial_values_offset = 0,
-            .partial_max_offset = score_bytes,
-            .partial_denom_offset = score_bytes,
-            .total_bytes = score_bytes,
-        };
-    }
-    const partial_count = @as(usize, generated_attention_workspace_max_batch) *
+    _ = attentionSplitVariantFor(kv_splits) orelse return null;
+    const score_bytes = @as(usize, generated_attention_workspace_max_batch) *
         @as(usize, generated_attention_workspace_max_query_heads) *
-        @as(usize, kv_splits);
-    const values_bytes = partial_count * @as(usize, generated_attention_workspace_max_head_dim) * @sizeOf(f32);
-    const stats_bytes = partial_count * @sizeOf(f32);
+        @as(usize, generated_attention_score_prework_max_kv_tokens) *
+        @sizeOf(f32);
     return .{
         .partial_values_offset = 0,
-        .partial_max_offset = values_bytes,
-        .partial_denom_offset = values_bytes + stats_bytes,
-        .total_bytes = values_bytes + 2 * stats_bytes,
+        .partial_max_offset = score_bytes,
+        .partial_denom_offset = score_bytes,
+        .total_bytes = score_bytes,
     };
-}
-
-pub fn generatedAttentionWorkspaceLayout() AttentionWorkspaceLayout {
-    return generatedAttentionWorkspaceLayoutFor(generated_attention_kv_splits) orelse unreachable;
 }
 
 pub const AttentionLowering = struct {
@@ -464,7 +384,6 @@ pub const AttentionLowering = struct {
     key_storage: AttentionStorage,
     value_storage: AttentionStorage,
     output_storage: AttentionStorage,
-    split_kv_min_tokens_default: u16,
     max_kv_tokens: u16,
 
     pub fn validate(self: AttentionLowering) !void {
@@ -479,21 +398,11 @@ pub const AttentionLowering = struct {
             return error.InvalidCudaAttentionLowering;
         }
         switch (self.reduction) {
-            .split_kv_two_stage => {
-                if (self.softmax != .online_partials_stable_merge or self.split_variant == .score_prework or
-                    self.key_storage != .f32 or self.value_storage != .f32 or
-                    self.split_kv_min_tokens_default == 0 or
-                    self.max_kv_tokens != 0)
-                {
-                    return error.InvalidCudaAttentionLowering;
-                }
-            },
             .parallel_scores_then_serial => {
                 if (self.softmax != .online_chronological or self.split_variant != .score_prework or
                     self.kv_splits != generated_attention_score_prework_chunks or
                     self.key_storage != .paged_f16_or_polar4 or
                     self.value_storage != .paged_f16_or_f32 or
-                    self.split_kv_min_tokens_default != 0 or
                     self.max_kv_tokens != generated_attention_score_prework_max_kv_tokens)
                 {
                     return error.InvalidCudaAttentionLowering;
@@ -684,134 +593,6 @@ pub const FlashPrefillRenderPlan = struct {
     }
 };
 
-/// Dedicated one-launch split-K online-softmax decode family. Like Flash
-/// prefill, this does not reuse `AttentionRenderPlan`: its persistent partial
-/// workspace and last-CTA completion protocol are a distinct ABI/topology.
-pub const SplitkOnlineDecodeKernelKind = enum {
-    gqa_decode_splitk_online_sm89_hd256_swa512_f16_f32,
-    gqa_decode_splitk_online_sm89_hd512_global_f16_f32,
-};
-
-pub const generated_splitk_online_decode_hd256_kernel_id =
-    "antfly_gqa_attention_decode_splitk_online_sm89_hd256_swa512_f16_f32_v1";
-pub const generated_splitk_online_decode_hd512_kernel_id =
-    "antfly_gqa_attention_decode_splitk_online_sm89_hd512_global_f16_f32_v1";
-pub const generated_splitk_online_decode_threads: u16 = 128;
-pub const generated_splitk_online_decode_splits: u16 = 64;
-pub const generated_splitk_online_decode_query_heads: u16 = 8;
-pub const generated_splitk_online_decode_kv_heads: u16 = 1;
-pub const generated_splitk_online_decode_page_size_tokens: u16 = 16;
-pub const generated_splitk_online_decode_format_f16: u32 = 2;
-/// CUDA 13.2 reports 576 bytes of statically allocated shared memory for both
-/// qualified specializations. Keep this explicit so catalog resource
-/// accounting agrees with the packaged SM89 cubin.
-pub const generated_splitk_online_decode_static_shared_memory_bytes: u32 = 576;
-pub const generated_splitk_online_decode_hd256_max_visible_tokens: u16 = 512;
-pub const generated_splitk_online_decode_hd512_max_visible_tokens: u16 = 4096;
-/// The typed replay profile is qualified through this absolute sequence
-/// boundary. Local layers may see only 512 tokens, but share graph/device
-/// scalars and paged storage with the global layers.
-pub const generated_splitk_online_decode_max_sequence_tokens: u16 = 4096;
-
-pub const SplitkOnlineDecodeWorkspaceLayout = struct {
-    completion_counters_offset: usize,
-    partial_values_offset: usize,
-    partial_max_offset: usize,
-    partial_denom_offset: usize,
-    total_bytes: usize,
-};
-
-/// One layout covers both qualified head dimensions. Keeping offsets fixed is
-/// important for CUDA graph replay: the launch parameter identity does not
-/// change when execution crosses a local/global Gemma layer.
-pub fn generatedSplitkOnlineDecodeWorkspaceLayout() SplitkOnlineDecodeWorkspaceLayout {
-    const alignment: usize = 256;
-    const counters_bytes: usize = generated_splitk_online_decode_query_heads * @sizeOf(u32);
-    const partial_count: usize = @as(usize, generated_splitk_online_decode_query_heads) *
-        generated_splitk_online_decode_splits;
-    const partial_values_bytes = partial_count * 512 * @sizeOf(f32);
-    const scalar_partials_bytes = partial_count * @sizeOf(f32);
-    const partial_values_offset = std.mem.alignForward(usize, counters_bytes, alignment);
-    const partial_max_offset = std.mem.alignForward(usize, partial_values_offset + partial_values_bytes, alignment);
-    const partial_denom_offset = std.mem.alignForward(usize, partial_max_offset + scalar_partials_bytes, alignment);
-    return .{
-        .completion_counters_offset = 0,
-        .partial_values_offset = partial_values_offset,
-        .partial_max_offset = partial_max_offset,
-        .partial_denom_offset = partial_denom_offset,
-        .total_bytes = std.mem.alignForward(usize, partial_denom_offset + scalar_partials_bytes, alignment),
-    };
-}
-
-pub const SplitkOnlineDecodeLowering = struct {
-    kind: quant_kernel_op.AttentionKind,
-    head_dim: u16,
-    query_heads: u16,
-    kv_heads: u16,
-    kv_splits: u16,
-    page_size_tokens: u16,
-    sliding_window: u16,
-    max_visible_tokens: u16,
-    query_storage: AttentionStorage,
-    key_storage: AttentionStorage,
-    value_storage: AttentionStorage,
-    output_storage: AttentionStorage,
-    format: u32,
-    value_format: u32,
-    required_compute_major: u8,
-    required_compute_minor: u8,
-
-    pub fn validate(self: SplitkOnlineDecodeLowering) !void {
-        if (self.kind != .decode_1x or
-            (self.head_dim != 256 and self.head_dim != 512) or
-            self.query_heads != generated_splitk_online_decode_query_heads or
-            self.kv_heads != generated_splitk_online_decode_kv_heads or
-            self.kv_splits != generated_splitk_online_decode_splits or
-            self.page_size_tokens != generated_splitk_online_decode_page_size_tokens or
-            self.sliding_window != @as(u16, if (self.head_dim == 256) 512 else 0) or
-            self.max_visible_tokens != @as(u16, if (self.head_dim == 256)
-                generated_splitk_online_decode_hd256_max_visible_tokens
-            else
-                generated_splitk_online_decode_hd512_max_visible_tokens) or
-            self.query_storage != .f32 or self.key_storage != .paged_f16 or
-            self.value_storage != .paged_f16 or self.output_storage != .f32 or
-            self.format != generated_splitk_online_decode_format_f16 or
-            self.value_format != generated_splitk_online_decode_format_f16 or
-            self.required_compute_major != 8 or self.required_compute_minor != 9)
-        {
-            return error.InvalidCudaSplitkOnlineDecodeLowering;
-        }
-    }
-};
-
-pub const SplitkOnlineDecodeRenderPlan = struct {
-    kind: SplitkOnlineDecodeKernelKind,
-    source_id: []const u8,
-    namespace_id: []const u8,
-    kernel_id: []const u8,
-    production_baseline: []const u8,
-    production_enabled: bool,
-    runtime_default_enabled: bool,
-    exact_token_parity_required_for_default: bool,
-    exact_token_parity_qualified: bool,
-    launch: LaunchMetadata,
-    workspace: SplitkOnlineDecodeWorkspaceLayout,
-    lowering: SplitkOnlineDecodeLowering,
-
-    pub fn validate(self: SplitkOnlineDecodeRenderPlan) !void {
-        try self.launch.validate();
-        try self.lowering.validate();
-        if (self.runtime_default_enabled and
-            (!self.production_enabled or !self.exact_token_parity_required_for_default or
-                !self.exact_token_parity_qualified))
-        {
-            return error.CudaSplitkOnlineDecodeDefaultRequiresExactTokenParity;
-        }
-        const expected = splitkOnlineDecodePlanFor(self.kind);
-        if (!std.meta.eql(self, expected)) return error.CudaSplitkOnlineDecodePlanDoesNotMatchKind;
-    }
-};
-
 pub const SourceFragment = struct {
     name: []const u8,
     source: []const u8 = "",
@@ -977,60 +758,6 @@ fn downQ8Plan(
 
 pub fn attentionPlanFor(kind: AttentionKernelKind) AttentionRenderPlan {
     return switch (kind) {
-        .gqa_decode_split_kv_hd256_f32 => attentionPlan(
-            kind,
-            .split8,
-            256,
-            "antfly_gqa_attention_decode_split8_kv_hd256_f32_v1",
-            generated_attention_hd256_split8_serial_kernel_id,
-            generated_attention_hd256_split8_stage1_kernel_id,
-            generated_attention_hd256_split8_stage2_kernel_id,
-        ),
-        .gqa_decode_split_kv_hd512_f32 => attentionPlan(
-            kind,
-            .split8,
-            512,
-            "antfly_gqa_attention_decode_split8_kv_hd512_f32_v1",
-            generated_attention_hd512_split8_serial_kernel_id,
-            generated_attention_hd512_split8_stage1_kernel_id,
-            generated_attention_hd512_split8_stage2_kernel_id,
-        ),
-        .gqa_decode_split2_kv_hd256_f32 => attentionPlan(
-            kind,
-            .split2,
-            256,
-            "antfly_gqa_attention_decode_split2_kv_hd256_f32_v1",
-            generated_attention_hd256_split2_serial_kernel_id,
-            generated_attention_hd256_split2_stage1_kernel_id,
-            generated_attention_hd256_split2_stage2_kernel_id,
-        ),
-        .gqa_decode_split2_kv_hd512_f32 => attentionPlan(
-            kind,
-            .split2,
-            512,
-            "antfly_gqa_attention_decode_split2_kv_hd512_f32_v1",
-            generated_attention_hd512_split2_serial_kernel_id,
-            generated_attention_hd512_split2_stage1_kernel_id,
-            generated_attention_hd512_split2_stage2_kernel_id,
-        ),
-        .gqa_decode_split4_kv_hd256_f32 => attentionPlan(
-            kind,
-            .split4,
-            256,
-            "antfly_gqa_attention_decode_split4_kv_hd256_f32_v1",
-            generated_attention_hd256_split4_serial_kernel_id,
-            generated_attention_hd256_split4_stage1_kernel_id,
-            generated_attention_hd256_split4_stage2_kernel_id,
-        ),
-        .gqa_decode_split4_kv_hd512_f32 => attentionPlan(
-            kind,
-            .split4,
-            512,
-            "antfly_gqa_attention_decode_split4_kv_hd512_f32_v1",
-            generated_attention_hd512_split4_serial_kernel_id,
-            generated_attention_hd512_split4_stage1_kernel_id,
-            generated_attention_hd512_split4_stage2_kernel_id,
-        ),
         .gqa_decode_score_prework_hd256_f32 => scorePreworkAttentionPlan(
             kind,
             256,
@@ -1047,74 +774,6 @@ pub fn attentionPlanFor(kind: AttentionKernelKind) AttentionRenderPlan {
             generated_attention_hd512_score_prework_serial_kernel_id,
             generated_attention_hd512_score_prework_tiled64_kernel_id,
         ),
-    };
-}
-
-fn attentionPlan(
-    kind: AttentionKernelKind,
-    split_variant: AttentionSplitVariant,
-    head_dim: u16,
-    source_id: []const u8,
-    serial_kernel_id: []const u8,
-    stage1_kernel_id: []const u8,
-    stage2_kernel_id: []const u8,
-) AttentionRenderPlan {
-    return .{
-        .kind = kind,
-        .source_id = source_id,
-        .kernel_id = stage1_kernel_id,
-        .production_baseline = "antfly_gqa_attention_decode_scalars_fast_f32",
-        .production_enabled = false,
-        .serial_kernel_id = serial_kernel_id,
-        .serial_launch = .{
-            .grid = .batch_query_heads,
-            .threads_per_block = if (head_dim == 256) 256 else 512,
-            .output_rows_per_block = 1,
-            .output_cols_per_block = head_dim,
-            .static_shared_memory_bytes = 20 * @sizeOf(f32),
-            .rows = .{ .min = 1, .max = 1, .fixed = 1 },
-            .input_dim = .{ .min = head_dim, .max = head_dim, .fixed = head_dim },
-            .output_dim = .{},
-        },
-        .launch = .{
-            .grid = .batch_query_heads_by_splits,
-            .threads_per_block = head_dim,
-            .output_rows_per_block = 1,
-            .output_cols_per_block = head_dim,
-            .static_shared_memory_bytes = if (head_dim == 256) 384 else 640,
-            .rows = .{ .min = 1, .max = 1, .fixed = 1 },
-            .input_dim = .{ .min = head_dim, .max = head_dim, .fixed = head_dim },
-            .output_dim = .{},
-        },
-        .reduction_kernel_id = stage2_kernel_id,
-        .reduction_launch = .{
-            .grid = .batch_query_heads,
-            .threads_per_block = head_dim,
-            .output_rows_per_block = 1,
-            .output_cols_per_block = head_dim,
-            // One running denominator plus an ordered alpha/beta pair for
-            // every contiguous KV partial summary.
-            .static_shared_memory_bytes = @as(u32, 1 + 2 * @as(u32, split_variant.kvSplits())) * @sizeOf(f32),
-            .rows = .{ .min = 1, .max = 1, .fixed = 1 },
-            .input_dim = .{ .min = head_dim, .max = head_dim, .fixed = head_dim },
-            .output_dim = .{},
-        },
-        .lowering = .{
-            .kind = .decode_1x,
-            .reduction = .split_kv_two_stage,
-            .softmax = .online_partials_stable_merge,
-            .head_dim = head_dim,
-            .device_decode_scalars = true,
-            .split_variant = split_variant,
-            .kv_splits = split_variant.kvSplits(),
-            .query_heads_per_kv_head = generated_attention_query_heads_per_kv_head,
-            .query_storage = .f32,
-            .key_storage = .f32,
-            .value_storage = .f32,
-            .output_storage = .f32,
-            .split_kv_min_tokens_default = generated_attention_split_kv_min_tokens_default,
-            .max_kv_tokens = 0,
-        },
     };
 }
 
@@ -1196,7 +855,6 @@ fn scorePreworkAttentionPlan(
             .key_storage = .paged_f16_or_polar4,
             .value_storage = .paged_f16_or_f32,
             .output_storage = .f32,
-            .split_kv_min_tokens_default = 0,
             .max_kv_tokens = generated_attention_score_prework_max_kv_tokens,
         },
     };
@@ -1312,80 +970,6 @@ fn flashPrefillPlan(
     };
 }
 
-pub fn splitkOnlineDecodePlanFor(kind: SplitkOnlineDecodeKernelKind) SplitkOnlineDecodeRenderPlan {
-    return switch (kind) {
-        .gqa_decode_splitk_online_sm89_hd256_swa512_f16_f32 => splitkOnlineDecodePlan(
-            kind,
-            256,
-            512,
-            generated_splitk_online_decode_hd256_max_visible_tokens,
-            "antfly_gqa_attention_decode_splitk_online_sm89_hd256_swa512_f16_f32_v1",
-            "antfly_splitk_online_decode_sm89_hd256_swa512_f16_f32_v1",
-            generated_splitk_online_decode_hd256_kernel_id,
-        ),
-        .gqa_decode_splitk_online_sm89_hd512_global_f16_f32 => splitkOnlineDecodePlan(
-            kind,
-            512,
-            0,
-            generated_splitk_online_decode_hd512_max_visible_tokens,
-            "antfly_gqa_attention_decode_splitk_online_sm89_hd512_global_f16_f32_v1",
-            "antfly_splitk_online_decode_sm89_hd512_global_f16_f32_v1",
-            generated_splitk_online_decode_hd512_kernel_id,
-        ),
-    };
-}
-
-fn splitkOnlineDecodePlan(
-    kind: SplitkOnlineDecodeKernelKind,
-    head_dim: u16,
-    sliding_window: u16,
-    max_visible_tokens: u16,
-    source_id: []const u8,
-    namespace_id: []const u8,
-    kernel_id: []const u8,
-) SplitkOnlineDecodeRenderPlan {
-    return .{
-        .kind = kind,
-        .source_id = source_id,
-        .namespace_id = namespace_id,
-        .kernel_id = kernel_id,
-        .production_baseline = "antfly_gqa_attention_decode_turboquant_fast_f32",
-        .production_enabled = false,
-        .runtime_default_enabled = false,
-        .exact_token_parity_required_for_default = true,
-        .exact_token_parity_qualified = false,
-        .launch = .{
-            .grid = .batch_query_heads_by_splits,
-            .threads_per_block = generated_splitk_online_decode_threads,
-            .output_rows_per_block = 1,
-            .output_cols_per_block = head_dim,
-            .static_shared_memory_bytes = generated_splitk_online_decode_static_shared_memory_bytes,
-            .rows = .{ .min = 1, .max = 1, .fixed = 1 },
-            .input_dim = .{ .min = head_dim, .max = head_dim, .fixed = head_dim },
-            .output_dim = .{},
-        },
-        .workspace = generatedSplitkOnlineDecodeWorkspaceLayout(),
-        .lowering = .{
-            .kind = .decode_1x,
-            .head_dim = head_dim,
-            .query_heads = generated_splitk_online_decode_query_heads,
-            .kv_heads = generated_splitk_online_decode_kv_heads,
-            .kv_splits = generated_splitk_online_decode_splits,
-            .page_size_tokens = generated_splitk_online_decode_page_size_tokens,
-            .sliding_window = sliding_window,
-            .max_visible_tokens = max_visible_tokens,
-            .query_storage = .f32,
-            .key_storage = .paged_f16,
-            .value_storage = .paged_f16,
-            .output_storage = .f32,
-            .format = generated_splitk_online_decode_format_f16,
-            .value_format = generated_splitk_online_decode_format_f16,
-            .required_compute_major = 8,
-            .required_compute_minor = 9,
-        },
-    };
-}
-
 fn sourceKind(plan: RenderPlan) []const u8 {
     return if (plan.production_enabled)
         "Promoted generated kernel"
@@ -1458,14 +1042,6 @@ pub fn renderKernel(allocator: std.mem.Allocator, plan: RenderPlan) ![]u8 {
 
 pub fn attentionPlanId(plan: AttentionRenderPlan, allocator: std.mem.Allocator) ![]u8 {
     return switch (plan.lowering.reduction) {
-        .split_kv_two_stage => std.fmt.allocPrint(allocator, "cuda/attention/{s}/hd{d}/gqa{d}/split{d}/min{d}/{s}/device_scalars", .{
-            @tagName(plan.lowering.kind),
-            plan.lowering.head_dim,
-            plan.lowering.query_heads_per_kv_head,
-            plan.lowering.kv_splits,
-            plan.lowering.split_kv_min_tokens_default,
-            @tagName(plan.lowering.query_storage),
-        }),
         .parallel_scores_then_serial => std.fmt.allocPrint(allocator, "cuda/attention/{s}/hd{d}/gqa{d}/score-prework/max{d}/consumers-serial+tiled{d}-max{d}/{s}/device_scalars", .{
             @tagName(plan.lowering.kind),
             plan.lowering.head_dim,
@@ -1519,28 +1095,21 @@ pub fn renderAttentionKernel(allocator: std.mem.Allocator, plan: AttentionRender
     try out.appendSlice(allocator, if (plan.production_enabled) "\n// production_enabled=true\n" else "\n// production_enabled=false\n");
     try out.appendSlice(
         allocator,
-        if (plan.lowering.reduction == .parallel_scores_then_serial)
-            "// Default-on automatic SM89 selection; rollback: ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK=0.\n" ++
-                "// Tiled consumer opt-in: ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK_CONSUMER=tiled64.\n\n"
-        else
-            "// Runtime opt-in: ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1.\n\n",
+        "// Default-on automatic SM89 selection; rollback: ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK=0.\n" ++
+            "// Tiled consumer opt-in: ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK_CONSUMER=tiled64.\n\n",
     );
     for (includes_math) |include| {
         try appendCudaInclude(allocator, &out, include);
     }
-    if (plan.lowering.reduction == .parallel_scores_then_serial) {
-        try out.appendSlice(allocator, "#include <cuda_fp16.h>\n");
-    }
+    try out.appendSlice(allocator, "#include <cuda_fp16.h>\n");
     try out.append(allocator, '\n');
     for (attention_runtime_external_helpers) |helper| {
         try helper.append(allocator, &out);
         try out.appendSlice(allocator, "\n\n");
     }
-    if (plan.lowering.reduction == .parallel_scores_then_serial) {
-        for (attention_score_prework_runtime_external_helpers) |helper| {
-            try helper.append(allocator, &out);
-            try out.appendSlice(allocator, "\n\n");
-        }
+    for (attention_score_prework_runtime_external_helpers) |helper| {
+        try helper.append(allocator, &out);
+        try out.appendSlice(allocator, "\n\n");
     }
     try renderAttentionBody(allocator, &out, plan, true);
     if (out.items.len == 0 or out.items[out.items.len - 1] != '\n') try out.append(allocator, '\n');
@@ -1694,108 +1263,6 @@ pub fn renderFlashPrefillKernel(
             "// Default-on automatic SM89 selection; rollback: ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE=off.\n",
         );
     }
-    try helper_attention_scalar_phases.append(allocator, &out);
-    try out.append(allocator, '\n');
-    try out.appendSlice(allocator, body);
-    return out.toOwnedSlice(allocator);
-}
-
-const splitk_online_decode_sm89_template = assembledAttentionTemplate(@embedFile("templates/cuda_gqa_decode_splitk_online_sm89.cuh"));
-
-pub fn splitkOnlineDecodePlanId(
-    plan: SplitkOnlineDecodeRenderPlan,
-    allocator: std.mem.Allocator,
-) ![]u8 {
-    try plan.validate();
-    return std.fmt.allocPrint(
-        allocator,
-        "cuda/attention/decode_1x/splitk-online/sm89/hd{d}/gqa8/split64/t128/page16/swa{d}/f32q-f16kv-f32o",
-        .{ plan.lowering.head_dim, plan.lowering.sliding_window },
-    );
-}
-
-pub fn renderSplitkOnlineDecodeBodyAlloc(
-    allocator: std.mem.Allocator,
-    plan: SplitkOnlineDecodeRenderPlan,
-) ![]u8 {
-    return renderSplitkOnlineDecodePartsAlloc(allocator, plan, true);
-}
-
-pub fn splitkOnlineCommonSource() []const u8 {
-    const begin = std.mem.indexOf(u8, splitk_online_decode_sm89_template, "// antfly-splitk:begin common\n").?;
-    const end = std.mem.indexOf(u8, splitk_online_decode_sm89_template, "// antfly-splitk:end common\n").? + "// antfly-splitk:end common\n".len;
-    return splitk_online_decode_sm89_template[begin..end];
-}
-
-pub fn renderSplitkOnlineDecodeInstantiationAlloc(
-    allocator: std.mem.Allocator,
-    plan: SplitkOnlineDecodeRenderPlan,
-) ![]u8 {
-    return renderSplitkOnlineDecodePartsAlloc(allocator, plan, false);
-}
-
-fn renderSplitkOnlineDecodePartsAlloc(
-    allocator: std.mem.Allocator,
-    plan: SplitkOnlineDecodeRenderPlan,
-    include_common: bool,
-) ![]u8 {
-    try plan.validate();
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(allocator);
-    try appendFmt(allocator, &out,
-        \\#define ANTFLY_SPLITK_ONLINE_NAMESPACE {s}
-        \\#define ANTFLY_SPLITK_ONLINE_KERNEL {s}
-        \\#define ANTFLY_SPLITK_ONLINE_HEAD_DIM {d}
-        \\#define ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW {d}
-        \\#define ANTFLY_SPLITK_ONLINE_MAX_VISIBLE_TOKENS {d}
-        \\
-    , .{
-        plan.namespace_id,
-        plan.kernel_id,
-        plan.lowering.head_dim,
-        plan.lowering.sliding_window,
-        plan.lowering.max_visible_tokens,
-    });
-    try appendAttentionTemplate(allocator, &out, splitk_online_decode_sm89_template, splitkOnlineCommonSource(), include_common);
-    if (out.items.len == 0 or out.items[out.items.len - 1] != '\n') try out.append(allocator, '\n');
-    try out.appendSlice(allocator,
-        \\#undef ANTFLY_SPLITK_ONLINE_MAX_VISIBLE_TOKENS
-        \\#undef ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW
-        \\#undef ANTFLY_SPLITK_ONLINE_HEAD_DIM
-        \\#undef ANTFLY_SPLITK_ONLINE_KERNEL
-        \\#undef ANTFLY_SPLITK_ONLINE_NAMESPACE
-        \\
-    );
-    return out.toOwnedSlice(allocator);
-}
-
-pub fn renderSplitkOnlineDecodeKernel(
-    allocator: std.mem.Allocator,
-    plan: SplitkOnlineDecodeRenderPlan,
-) ![]u8 {
-    try plan.validate();
-    const route_id = try splitkOnlineDecodePlanId(plan, allocator);
-    defer allocator.free(route_id);
-    const body = try renderSplitkOnlineDecodeBodyAlloc(allocator, plan);
-    defer allocator.free(body);
-
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(allocator);
-    try appendFmt(allocator, &out,
-        \\// Default-off generated split-K online decode from graph/quant_kernel_compiler.zig.
-        \\// plan_id={s}
-        \\// source_id={s}
-        \\// kernel_id={s}
-        \\// production_baseline={s}
-        \\// runtime_default_enabled=false
-        \\// exact_token_parity_qualified=false
-        \\
-    , .{
-        route_id,
-        plan.source_id,
-        plan.kernel_id,
-        plan.production_baseline,
-    });
     try helper_attention_scalar_phases.append(allocator, &out);
     try out.append(allocator, '\n');
     try out.appendSlice(allocator, body);
@@ -2107,23 +1574,14 @@ pub const runtime_shared_helpers = [_]SourceFragment{
 /// One kernel of the generated CUDA attention region, by schedule family.
 pub const RuntimeAttentionKernel = union(enum) {
     decode: AttentionKernelKind,
-    splitk: SplitkOnlineDecodeKernelKind,
     flash: FlashPrefillKernelKind,
 };
 
 /// The generated CUDA attention region's kernels, in bundle order (the quant
 /// compiler's runtime-wired CUDA attention artifacts must be exactly these).
 pub const runtime_attention_kernels = [_]RuntimeAttentionKernel{
-    .{ .decode = .gqa_decode_split_kv_hd256_f32 },
-    .{ .decode = .gqa_decode_split_kv_hd512_f32 },
-    .{ .decode = .gqa_decode_split2_kv_hd256_f32 },
-    .{ .decode = .gqa_decode_split2_kv_hd512_f32 },
-    .{ .decode = .gqa_decode_split4_kv_hd256_f32 },
-    .{ .decode = .gqa_decode_split4_kv_hd512_f32 },
     .{ .decode = .gqa_decode_score_prework_hd256_f32 },
     .{ .decode = .gqa_decode_score_prework_hd512_f32 },
-    .{ .splitk = .gqa_decode_splitk_online_sm89_hd256_swa512_f16_f32 },
-    .{ .splitk = .gqa_decode_splitk_online_sm89_hd512_global_f16_f32 },
     .{ .flash = .gqa_prefill_flash_sm89_hd256_swa512_f32 },
     .{ .flash = .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32 },
     .{ .flash = .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32 },
@@ -2132,22 +1590,19 @@ pub const runtime_attention_kernels = [_]RuntimeAttentionKernel{
     .{ .flash = .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 },
 };
 
-/// The generated CUDA attention region of the runtime bundle: the split and
-/// score-prework common sources, then each kernel with its plan metadata;
+/// The generated CUDA attention region of the runtime bundle: the
+/// score-prework common source, then each kernel with its plan metadata;
 /// repeated bodies are folded. A tile region rendered at generator run time
 /// (formerly quant-kernel-codegen).
 pub fn renderRuntimeAttentionRegion(allocator: std.mem.Allocator) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, attentionSplitCommonSource());
     try out.appendSlice(allocator, attentionScorePreworkCommonSource());
     var flash_common_emitted = false;
-    var splitk_common_emitted = false;
     for (runtime_attention_kernels, 0..) |kernel, index| {
         if (index != 0) try out.append(allocator, '\n');
         const production = switch (kernel) {
             .decode => |kind| attentionPlanFor(kind).production_enabled,
-            .splitk => |kind| splitkOnlineDecodePlanFor(kind).production_enabled,
             .flash => |kind| flashPrefillPlanFor(kind).production_enabled,
         };
         try out.appendSlice(allocator, if (production)
@@ -2165,20 +1620,6 @@ pub fn renderRuntimeAttentionRegion(allocator: std.mem.Allocator) ![]u8 {
                     flash_common_emitted = true;
                 }
                 const body = try renderFlashPrefillInstantiationAlloc(allocator, plan);
-                defer allocator.free(body);
-                try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
-                try out.appendSlice(allocator, body);
-            },
-            .splitk => |kind| {
-                const plan = splitkOnlineDecodePlanFor(kind);
-                try plan.validate();
-                const plan_id = try splitkOnlineDecodePlanId(plan, allocator);
-                defer allocator.free(plan_id);
-                if (!splitk_common_emitted) {
-                    try out.appendSlice(allocator, splitkOnlineCommonSource());
-                    splitk_common_emitted = true;
-                }
-                const body = try renderSplitkOnlineDecodeInstantiationAlloc(allocator, plan);
                 defer allocator.free(body);
                 try appendFmt(allocator, &out, "// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
                 try out.appendSlice(allocator, body);
@@ -2252,41 +1693,17 @@ fn renderAttentionBody(
     plan: AttentionRenderPlan,
     include_common: bool,
 ) !void {
-    if (plan.lowering.reduction == .parallel_scores_then_serial) {
-        if (include_common) try out.appendSlice(allocator, attention_score_prework_source);
-        return renderAttentionScorePreworkBody(allocator, out, plan);
+    switch (plan.lowering.reduction) {
+        .parallel_scores_then_serial => {
+            if (include_common) try out.appendSlice(allocator, attention_score_prework_source);
+            return renderAttentionScorePreworkBody(allocator, out, plan);
+        },
     }
-    if (include_common) try out.appendSlice(allocator, attention_split_source);
-    try renderAttentionSerialBody(allocator, out, plan);
-    try out.appendSlice(allocator, "\n\n");
-    try appendFmt(allocator, out,
-        \\extern "C" __global__ void {s}(ANTFLY_GQA_SPLIT_STAGE_PARAMS) {{
-        \\    antfly_gqa_split_stage<{d}u, {d}u, {d}u, {d}u, {d}u>(ANTFLY_GQA_SPLIT_STAGE_ARGS);
-        \\}}
-        \\extern "C" __global__ void {s}(ANTFLY_GQA_SPLIT_REDUCE_PARAMS) {{
-        \\    antfly_gqa_split_reduce<{d}u, {d}u, {d}u, {d}u>(ANTFLY_GQA_SPLIT_REDUCE_ARGS);
-        \\}}
-        \\
-    , .{ plan.kernel_id, plan.lowering.head_dim, plan.launch.threads_per_block, plan.lowering.query_heads_per_kv_head, plan.lowering.kv_splits, generated_attention_workspace_max_query_heads, plan.reduction_kernel_id, plan.lowering.head_dim, plan.reduction_launch.threads_per_block, plan.lowering.kv_splits, generated_attention_workspace_max_query_heads });
 }
 
-const attention_split_source = assembledAttentionTemplate(@embedFile("templates/cuda_gqa_split_decode_f32.cuh"));
 const attention_score_prework_source = assembledAttentionTemplate(@embedFile("templates/cuda_gqa_score_prework_f32.cuh"));
-pub fn attentionSplitCommonSource() []const u8 {
-    return attention_split_source;
-}
-
 pub fn attentionScorePreworkCommonSource() []const u8 {
     return attention_score_prework_source;
-}
-
-fn renderAttentionSerialBody(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), plan: AttentionRenderPlan) !void {
-    try appendFmt(allocator, out,
-        \\extern "C" __global__ void {s}(ANTFLY_GQA_SERIAL_PARAMS) {{
-        \\    antfly_gqa_serial<{d}u, {d}u, {d}u, {d}u>(ANTFLY_GQA_SERIAL_ARGS);
-        \\}}
-        \\
-    , .{ plan.serial_kernel_id, plan.lowering.head_dim, plan.serial_launch.threads_per_block, plan.lowering.query_heads_per_kv_head, generated_attention_workspace_max_query_heads });
 }
 
 /// Emits an exact two-kernel candidate for decode attention. The score stage
@@ -2576,121 +1993,6 @@ test "cuda renderer emits each helper once" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "float antfly_q4_0_q8_dot16("));
 }
 
-test "cuda renderer emits typed two-stage split-KV attention" {
-    const kinds = [_]AttentionKernelKind{
-        .gqa_decode_split_kv_hd256_f32,
-        .gqa_decode_split_kv_hd512_f32,
-        .gqa_decode_split2_kv_hd256_f32,
-        .gqa_decode_split2_kv_hd512_f32,
-        .gqa_decode_split4_kv_hd256_f32,
-        .gqa_decode_split4_kv_hd512_f32,
-    };
-    for (kinds) |kind| {
-        const plan = attentionPlanFor(kind);
-        try plan.validate();
-        try std.testing.expectEqual(GridMapping.batch_query_heads_by_splits, plan.launch.grid);
-        try std.testing.expectEqual(GridMapping.batch_query_heads, plan.reduction_launch.grid);
-        try std.testing.expect(plan.tiled64_launch == null);
-        try std.testing.expectEqual(GridMapping.batch_query_heads, plan.serial_launch.grid);
-        const expected_threads: u16 = if (plan.lowering.head_dim == 256) 256 else 512;
-        try std.testing.expectEqual(expected_threads, plan.launch.threads_per_block);
-        try std.testing.expectEqual(expected_threads, plan.reduction_launch.threads_per_block);
-        try std.testing.expectEqual(expected_threads, plan.serial_launch.threads_per_block);
-        try std.testing.expectEqual(@as(u32, 20 * @sizeOf(f32)), plan.serial_launch.static_shared_memory_bytes);
-        try std.testing.expectEqual(@as(u32, if (plan.lowering.head_dim == 256) 384 else 640), plan.launch.static_shared_memory_bytes);
-        try std.testing.expectEqual(
-            @as(u32, 1 + 2 * @as(u32, plan.lowering.kv_splits)) * @sizeOf(f32),
-            plan.reduction_launch.static_shared_memory_bytes,
-        );
-        try std.testing.expectEqual(plan.lowering.split_variant.kvSplits(), plan.lowering.kv_splits);
-        try std.testing.expectEqual(generated_attention_query_heads_per_kv_head, plan.lowering.query_heads_per_kv_head);
-        try std.testing.expectEqual(AttentionStorage.f32, plan.lowering.query_storage);
-        try std.testing.expect(plan.lowering.device_decode_scalars);
-
-        const source = try renderAttentionKernel(std.testing.allocator, plan);
-        defer std.testing.allocator.free(source);
-        const source_id_header = try std.fmt.allocPrint(std.testing.allocator, "// source_id={s}", .{plan.source_id});
-        defer std.testing.allocator.free(source_id_header);
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, source_id_header));
-        const split_text = try std.fmt.allocPrint(std.testing.allocator, "split{d}", .{plan.lowering.kv_splits});
-        defer std.testing.allocator.free(split_text);
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, split_text));
-        const serial = try std.fmt.allocPrint(std.testing.allocator, "extern \"C\" __global__ void {s}(", .{plan.serial_kernel_id});
-        defer std.testing.allocator.free(serial);
-        const stage1 = try std.fmt.allocPrint(std.testing.allocator, "extern \"C\" __global__ void {s}(", .{plan.kernel_id});
-        defer std.testing.allocator.free(stage1);
-        const stage2 = try std.fmt.allocPrint(std.testing.allocator, "extern \"C\" __global__ void {s}(", .{plan.reduction_kernel_id});
-        defer std.testing.allocator.free(stage2);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, serial));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, stage1));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, stage2));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "(num_heads % num_kv_heads) != 0u"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const unsigned int head_block = blockIdx.x / splits"));
-        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "rsqrt.approx.f32"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "kv_seq_len = decode_scalars[2]"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const float next_max = fmaxf(merged_max, partial_max[partial]);"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "merge_alpha[split] = alpha;"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "merge_beta[split] = beta;"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "numerator = numerator * merge_alpha[split] + partial_values"));
-        try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "merge_weight"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "block_dot += __shfl_down_sync"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "__device__ __forceinline__ float antfly_device_warp_reduce_sum_f32("));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "__device__ __forceinline__ float antfly_block_reduce_sum_f32("));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "const float dot = antfly_block_reduce_sum_f32(partial, warp_sums);"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "for (unsigned int ki = key_start; ki < key_end; ++ki)"));
-        // The causal bound comes from the shared Tile phase macro.
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_CAUSAL_KEY_WINDOW(const unsigned int, query_pos, kv_seq_len, kv_position_offset, sliding_window, key_start, key_end)"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "unsigned int split_begin = (kv_seq_len * split) / splits;"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "unsigned int split_end = (kv_seq_len * (split + 1u)) / splits;"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "if (split_begin < key_start) split_begin = key_start;"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "if (split_end > key_end) split_end = key_end;"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "if (split_begin > split_end) split_begin = split_end;"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "for (unsigned int ki = split_begin; ki < split_end; ++ki)"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "shared_alpha = expf(shared_max_score - next_max);"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "acc = acc * shared_alpha + shared_beta * v[v_idx];"));
-        try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "reduce[lane] = partial;"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "mask_len != 0u || bias_mode != 0u"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "production_baseline=antfly_gqa_attention_decode_scalars_fast_f32"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "if (kv_seq_len >= split_kv_min_tokens) return;"));
-        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "if (kv_seq_len < split_kv_min_tokens) return;"));
-
-        const runtime_body = try renderAttentionBodyAlloc(std.testing.allocator, plan);
-        defer std.testing.allocator.free(runtime_body);
-        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, runtime_body, "__device__ __forceinline__ float antfly_block_reduce_sum_f32("));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, runtime_body, "const float dot = antfly_block_reduce_sum_f32(partial, warp_sums);"));
-    }
-
-    const hd256_id = try attentionPlanId(attentionPlanFor(.gqa_decode_split_kv_hd256_f32), std.testing.allocator);
-    defer std.testing.allocator.free(hd256_id);
-    const hd512_id = try attentionPlanId(attentionPlanFor(.gqa_decode_split_kv_hd512_f32), std.testing.allocator);
-    defer std.testing.allocator.free(hd512_id);
-    try std.testing.expect(!std.mem.eql(u8, hd256_id, hd512_id));
-
-    const split2_id = try attentionPlanId(attentionPlanFor(.gqa_decode_split2_kv_hd256_f32), std.testing.allocator);
-    defer std.testing.allocator.free(split2_id);
-    const split4_id = try attentionPlanId(attentionPlanFor(.gqa_decode_split4_kv_hd256_f32), std.testing.allocator);
-    defer std.testing.allocator.free(split4_id);
-    try std.testing.expect(!std.mem.eql(u8, split2_id, split4_id));
-    try std.testing.expect(!std.mem.eql(u8, split4_id, hd256_id));
-
-    // The legacy split-8 entry points remain byte-for-byte named as before,
-    // while their source identity now states the schedule explicitly.
-    const legacy = attentionPlanFor(.gqa_decode_split_kv_hd256_f32);
-    try std.testing.expectEqualStrings("antfly_gqa_attention_decode_split_kv_hd256_f32_stage1_v1", legacy.kernel_id);
-    try std.testing.expectEqualStrings("antfly_gqa_attention_decode_split8_kv_hd256_f32_v1", legacy.source_id);
-
-    const workspace = generatedAttentionWorkspaceLayout();
-    try std.testing.expectEqual(@as(usize, 0), workspace.partial_values_offset);
-    try std.testing.expect(workspace.partial_max_offset > workspace.partial_values_offset);
-    try std.testing.expect(workspace.partial_denom_offset > workspace.partial_max_offset);
-    try std.testing.expectEqual(@as(usize, 526_336), workspace.total_bytes);
-    const split2_workspace = generatedAttentionWorkspaceLayoutFor(2) orelse return error.MissingSplit2Workspace;
-    const split4_workspace = generatedAttentionWorkspaceLayoutFor(4) orelse return error.MissingSplit4Workspace;
-    try std.testing.expectEqual(@as(usize, 131_584), split2_workspace.total_bytes);
-    try std.testing.expectEqual(@as(usize, 263_168), split4_workspace.total_bytes);
-    try std.testing.expect(generatedAttentionWorkspaceLayoutFor(3) == null);
-}
-
 test "cuda renderer emits paged score prework with chronological softmax" {
     const kinds = [_]AttentionKernelKind{
         .gqa_decode_score_prework_hd256_f32,
@@ -2713,7 +2015,6 @@ test "cuda renderer emits paged score prework with chronological softmax" {
             generatedAttentionScorePreworkTiled64SharedBytes(plan.lowering.head_dim).?,
             tiled64_launch.static_shared_memory_bytes,
         );
-        try std.testing.expectEqual(@as(u16, 0), plan.lowering.split_kv_min_tokens_default);
         try std.testing.expectEqual(generated_attention_score_prework_max_kv_tokens, plan.lowering.max_kv_tokens);
         try std.testing.expectEqual(AttentionStorage.paged_f16_or_polar4, plan.lowering.key_storage);
         try std.testing.expectEqual(AttentionStorage.paged_f16_or_f32, plan.lowering.value_storage);
@@ -2778,27 +2079,27 @@ test "cuda renderer emits paged score prework with chronological softmax" {
 }
 
 test "cuda renderer rejects attention launch drift" {
-    var plan = attentionPlanFor(.gqa_decode_split_kv_hd256_f32);
+    var plan = attentionPlanFor(.gqa_decode_score_prework_hd256_f32);
     plan.launch.threads_per_block = 128;
     try std.testing.expectError(error.CudaLaunchDoesNotMatchKind, plan.validate());
 
-    var reduction = attentionPlanFor(.gqa_decode_split_kv_hd256_f32);
+    var reduction = attentionPlanFor(.gqa_decode_score_prework_hd256_f32);
     reduction.reduction_launch.threads_per_block = 128;
     try std.testing.expectError(error.CudaLaunchDoesNotMatchKind, reduction.validate());
 
-    var serial = attentionPlanFor(.gqa_decode_split_kv_hd256_f32);
+    var serial = attentionPlanFor(.gqa_decode_score_prework_hd256_f32);
     serial.serial_launch.threads_per_block = 128;
     try std.testing.expectError(error.CudaLaunchDoesNotMatchKind, serial.validate());
 
-    var storage = attentionPlanFor(.gqa_decode_split_kv_hd256_f32);
+    var storage = attentionPlanFor(.gqa_decode_score_prework_hd256_f32);
     storage.lowering.key_storage = .f16;
     try std.testing.expectError(error.InvalidCudaAttentionLowering, storage.validate());
 
-    var split_count = attentionPlanFor(.gqa_decode_split2_kv_hd256_f32);
+    var split_count = attentionPlanFor(.gqa_decode_score_prework_hd256_f32);
     split_count.lowering.kv_splits = 4;
     try std.testing.expectError(error.InvalidCudaAttentionLowering, split_count.validate());
 
-    var source_id = attentionPlanFor(.gqa_decode_split2_kv_hd256_f32);
+    var source_id = attentionPlanFor(.gqa_decode_score_prework_hd256_f32);
     source_id.source_id = "antfly_gqa_attention_decode_kv_hd256_f32_v1";
     try std.testing.expectError(error.CudaAttentionSourceIdDoesNotMatchSplitCount, source_id.validate());
 }
@@ -2879,127 +2180,6 @@ test "cuda renderer emits the production Flash prefill ABI from its owned templa
     try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "prefill_reference_f16"));
 }
 
-test "cuda renderer owns default-off SM89 split-K online decode contracts" {
-    const hd256 = splitkOnlineDecodePlanFor(.gqa_decode_splitk_online_sm89_hd256_swa512_f16_f32);
-    const hd512 = splitkOnlineDecodePlanFor(.gqa_decode_splitk_online_sm89_hd512_global_f16_f32);
-    try hd256.validate();
-    try hd512.validate();
-
-    try std.testing.expectEqualStrings(generated_splitk_online_decode_hd256_kernel_id, hd256.kernel_id);
-    try std.testing.expectEqualStrings(generated_splitk_online_decode_hd512_kernel_id, hd512.kernel_id);
-    try std.testing.expectEqual(@as(u16, 512), hd256.lowering.sliding_window);
-    try std.testing.expectEqual(@as(u16, 0), hd512.lowering.sliding_window);
-    try std.testing.expectEqual(@as(u16, 512), hd256.lowering.max_visible_tokens);
-    try std.testing.expectEqual(@as(u16, 4096), hd512.lowering.max_visible_tokens);
-    try std.testing.expectEqual(GridMapping.batch_query_heads_by_splits, hd256.launch.grid);
-    try std.testing.expectEqual(@as(u16, 128), hd256.launch.threads_per_block);
-    try std.testing.expectEqual(
-        generated_splitk_online_decode_static_shared_memory_bytes,
-        hd256.launch.static_shared_memory_bytes,
-    );
-    try std.testing.expectEqual(
-        generated_splitk_online_decode_static_shared_memory_bytes,
-        hd512.launch.static_shared_memory_bytes,
-    );
-    try std.testing.expectEqual(@as(u16, 64), hd256.lowering.kv_splits);
-    try std.testing.expect(!hd256.production_enabled);
-    try std.testing.expect(!hd256.runtime_default_enabled);
-    try std.testing.expect(hd256.exact_token_parity_required_for_default);
-    try std.testing.expect(!hd256.exact_token_parity_qualified);
-
-    const workspace = generatedSplitkOnlineDecodeWorkspaceLayout();
-    try std.testing.expectEqual(@as(usize, 0), workspace.completion_counters_offset);
-    try std.testing.expectEqual(@as(usize, 256), workspace.partial_values_offset);
-    try std.testing.expectEqual(@as(usize, 1_048_832), workspace.partial_max_offset);
-    try std.testing.expectEqual(@as(usize, 1_050_880), workspace.partial_denom_offset);
-    try std.testing.expectEqual(@as(usize, 1_052_928), workspace.total_bytes);
-    try std.testing.expectEqual(@as(usize, 0), workspace.partial_values_offset % 256);
-    try std.testing.expectEqual(@as(usize, 0), workspace.partial_max_offset % 256);
-    try std.testing.expectEqual(@as(usize, 0), workspace.partial_denom_offset % 256);
-    try std.testing.expectEqual(@as(usize, 0), workspace.total_bytes % 256);
-
-    var unsafe_default = hd256;
-    unsafe_default.production_enabled = true;
-    unsafe_default.runtime_default_enabled = true;
-    try std.testing.expectError(
-        error.CudaSplitkOnlineDecodeDefaultRequiresExactTokenParity,
-        unsafe_default.validate(),
-    );
-}
-
-test "cuda renderer emits graph-safe SM89 split-K online decode ABI" {
-    const source = try renderSplitkOnlineDecodeKernel(
-        std.testing.allocator,
-        splitkOnlineDecodePlanFor(.gqa_decode_splitk_online_sm89_hd512_global_f16_f32),
-    );
-    defer std.testing.allocator.free(source);
-
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, generated_splitk_online_decode_hd512_kernel_id));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "#define ANTFLY_SPLITK_ONLINE_HEAD_DIM 512"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "#define ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW 0"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "unsigned* completion_counters"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "volatile float* partial_values"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "volatile float* partial_max"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "volatile float* partial_denom"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const unsigned* decode_scalars"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "__threadfence();"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "atomicAdd(&completion_counters[head], 1u)"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "atomicExch(&completion_counters[head], 0u)"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "for (unsigned merge_split = 0u;"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime_default_enabled=false"));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "_prototype"));
-}
-
-test "split-KV chronological merge matches direct online softmax" {
-    const scores = [_]f32{ 92.0, 89.0, 91.0, -25.0, 90.0, 88.0 };
-    const values = [_]f32{ 1.0, -3.0, 5.0, 7.0, -2.0, 4.0 };
-    const split_bounds = [_]usize{ 0, 2, 4, 6 };
-    var partial_max: [3]f32 = undefined;
-    var partial_denom: [3]f32 = undefined;
-    var partial_value: [3]f32 = undefined;
-    for (0..3) |split| {
-        var local_max: f32 = -std.math.floatMax(f32);
-        var denom: f32 = 0.0;
-        var value: f32 = 0.0;
-        for (scores[split_bounds[split]..split_bounds[split + 1]], values[split_bounds[split]..split_bounds[split + 1]]) |score, item| {
-            const next_max = @max(local_max, score);
-            const alpha = if (denom > 0.0) @exp(local_max - next_max) else 0.0;
-            const beta = @exp(score - next_max);
-            denom = denom * alpha + beta;
-            value = value * alpha + beta * item;
-            local_max = next_max;
-        }
-        partial_max[split] = local_max;
-        partial_denom[split] = denom;
-        partial_value[split] = value;
-    }
-
-    var merged_denom: f32 = 0.0;
-    var merged_value: f32 = 0.0;
-    var merged_max: f32 = -std.math.floatMax(f32);
-    for (0..3) |split| {
-        const next_max = @max(merged_max, partial_max[split]);
-        const alpha = if (merged_denom > 0.0) @exp(merged_max - next_max) else 0.0;
-        const beta = @exp(partial_max[split] - next_max);
-        merged_denom = merged_denom * alpha + partial_denom[split] * beta;
-        merged_value = merged_value * alpha + partial_value[split] * beta;
-        merged_max = next_max;
-    }
-
-    var direct_denom: f32 = 0.0;
-    var direct_value: f32 = 0.0;
-    var direct_max: f32 = -std.math.floatMax(f32);
-    for (scores, values) |score, item| {
-        const next_max = @max(direct_max, score);
-        const alpha = if (direct_denom > 0.0) @exp(direct_max - next_max) else 0.0;
-        const beta = @exp(score - next_max);
-        direct_denom = direct_denom * alpha + beta;
-        direct_value = direct_value * alpha + beta * item;
-        direct_max = next_max;
-    }
-    try std.testing.expectApproxEqAbs(direct_value / direct_denom, merged_value / merged_denom, 1e-6);
-}
-
 test "E4B Flash bounds and plan identity keep E2B qualification separate" {
     const policy = FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2;
     try std.testing.expect(policy.accepts(2048, 30720));
@@ -3037,13 +2217,7 @@ pub fn kernelExecutionContract(kind: KernelKind) CudaExecutionContract {
 
 pub fn attentionExecutionContract(kind: AttentionKernelKind) CudaExecutionContract {
     return switch (kind) {
-        .gqa_decode_split_kv_hd256_f32, .gqa_decode_split_kv_hd512_f32, .gqa_decode_split2_kv_hd256_f32, .gqa_decode_split2_kv_hd512_f32, .gqa_decode_split4_kv_hd256_f32, .gqa_decode_split4_kv_hd512_f32, .gqa_decode_score_prework_hd256_f32, .gqa_decode_score_prework_hd512_f32 => .portable_simt_sm75,
-    };
-}
-
-pub fn splitkOnlineDecodeExecutionContract(kind: SplitkOnlineDecodeKernelKind) CudaExecutionContract {
-    return switch (kind) {
-        .gqa_decode_splitk_online_sm89_hd256_swa512_f16_f32, .gqa_decode_splitk_online_sm89_hd512_global_f16_f32 => .portable_simt_sm75,
+        .gqa_decode_score_prework_hd256_f32, .gqa_decode_score_prework_hd512_f32 => .portable_simt_sm75,
     };
 }
 
