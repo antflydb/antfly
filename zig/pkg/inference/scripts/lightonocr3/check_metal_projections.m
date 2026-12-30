@@ -1177,7 +1177,8 @@ static int ocr_gqa_check(antfly_metal_decode_runtime *r, size_t n, size_t heads,
             const bool split = antfly_metal_decode_gqa_split_eligible(
                 r, r, 3, 1, n, 16, heads, kv_heads, 256, kv_heads * dim * 2, kv_heads * dim, page, 0, 0, NULL,
                 &scratch, &launch, &strict);
-            const bool expected_split = mode == 1 && n >= 192 && n <= 16384;
+            // Sixteen heads split only from 1024 keys (5f317c7138).
+            const bool expected_split = mode == 1 && n >= (heads == 16 ? 1024 : 192) && n <= 16384;
             if (split != expected_split || strict)
                 return 3;
             id<MTLComputeCommandEncoder> enc = antfly_metal_tracked_compute_command_encoder_for(
@@ -2650,6 +2651,9 @@ static int ocr_attention_batch_check_layout(antfly_metal_decode_runtime *r,
   // Timings retain the original three-arm schedule. Correctness also submits
   // both stages through the concurrent encoder used by dense 4B serving.
   const size_t arms = compare_layouts ? (benchmark ? 3 : 5) : benchmark ? 2 : 8;
+  // Sixteen-head geometries take the split schedule, and with it the batch,
+  // only from 1024 keys (5f317c7138); below that each row runs on its own.
+  const bool below_split_floor = heads == 16 && first_tokens + (rows - 1) * 13 < 1024;
   enum { per_row, borrowed_shared, borrowed_registers, owned_shared, owned_registers };
   for (size_t trial = 0; trial < trials + (compare_layouts && benchmark); trial++)
     for (size_t m = 0; m < arms; m++) {
@@ -2738,10 +2742,12 @@ static int ocr_attention_batch_check_layout(antfly_metal_decode_runtime *r,
         }
         if (antfly_metal_decode_runtime_lighton_attention_batch_end(r) ||
             r->lighton_attention_batch_rows - collected_rows_before !=
-                ((variant == 2 || variant == 3) ? 0 : rows)) return 5;
+                ((variant == 2 || variant == 3 || below_split_floor) ? 0 : rows)) return 5;
       }
-      if (variant == 1 && (!prior_encoder || r->active_planned_compute_encoder != prior_encoder)) return 14;
-      if (variant >= 6 && r->active_planned_compute_encoder != nil) return 14;
+      // The encoder expectations describe the batch; below the split floor
+      // there is none.
+      if (!below_split_floor && variant == 1 && (!prior_encoder || r->active_planned_compute_encoder != prior_encoder)) return 14;
+      if (!below_split_floor && variant >= 6 && r->active_planned_compute_encoder != nil) return 14;
       if (!benchmark && antfly_metal_decode_runtime_apply_add_device(r, (__bridge void *)result[mode], 16,
           (__bridge void *)zero, 0, rows * width, (__bridge void *)consumed, 0)) return 15;
       id<MTLCommandBuffer> cb = r->active_frame_cb;
@@ -2780,7 +2786,7 @@ static int ocr_attention_batch_check_layout(antfly_metal_decode_runtime *r,
       }
       if (variant == 1 || variant >= 5) {
         const size_t packets = r->lighton_attention_batch_kernel_calls - batch_kernel_before;
-        const size_t expected = rows == 16 && first_tokens == 9400 ? 2 : 1;
+        const size_t expected = below_split_floor ? 0 : rows == 16 && first_tokens == 9400 ? 2 : 1;
         if (packets != expected || r->batched_paged_attention_serial_encoder_calls - borrowed_before !=
             (variant == 1 ? expected : 0)) return 10;
         // Later rollback arms reuse result[1]. Check the real grouped kernel
@@ -3097,7 +3103,9 @@ static int resident_vision_dispatch_check(antfly_metal_decode_runtime *r) {
         for (size_t i = 0; i < outputs + 8; ++i) guard[i] = 0x1234abcdu;
         id<MTLComputePipelineState> saved = r->lightonocr3_mpp_f32_pipeline;
         const uint8_t dtype = r->linear_weight_dtypes[0];
-        if (mode == 0) r->lightonocr3_mpp_f32_pipeline = nil;
+        id<MTLComputePipelineState> saved_two_groups = r->lightonocr3_mpp_f32_two_groups_pipeline;
+        // Above 64 rows the projection takes the two-group tile (5f380a41bd).
+        if (mode == 0) { r->lightonocr3_mpp_f32_pipeline = nil; r->lightonocr3_mpp_f32_two_groups_pipeline = nil; }
         if (mode == 1) r->linear_weight_dtypes[0] = ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16;
         if (antfly_metal_decode_runtime_begin_frame(r)) return 146;
         const int rc = mode == 3
@@ -3105,6 +3113,7 @@ static int resident_vision_dispatch_check(antfly_metal_decode_runtime *r) {
             : antfly_metal_decode_runtime_apply_linear_multi_row_device(r, 0, (__bridge void *)input, 0, mode == 2 ? 16 : rows, in, out, (__bridge void *)output, 16);
         if (antfly_metal_decode_runtime_cancel_frame(r)) return 147;
         r->lightonocr3_mpp_f32_pipeline = saved;
+        r->lightonocr3_mpp_f32_two_groups_pipeline = saved_two_groups;
         r->linear_weight_dtypes[0] = dtype;
         if (rc != -65) { fprintf(stderr, "resident_vision_dispatch mode=%zu rc=%d expected=-65\n", mode, rc); return 148; }
         for (size_t i = 0; i < outputs + 8; ++i) if (guard[i] != 0x1234abcdu) return 149;
