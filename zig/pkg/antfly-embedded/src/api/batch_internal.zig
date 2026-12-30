@@ -2647,7 +2647,7 @@ pub fn requiresDocumentVersionsEnvelope(req: db_types.BatchRequest) bool {
 }
 
 pub fn identifiedFingerprint(alloc: std.mem.Allocator, table: []const u8, rows: db_types.BatchRequest) !db_types.mutation_admission.Digest {
-    if (rows.sync_level != .write or !rows.hasOnlyOrdinaryDocumentEffects())
+    if (rows.sync_level != .write or !rows.hasOnlyIdentifiedDocumentEffects())
         return error.IdentifiedBatchUnsupported;
     const bytes = try encodeIdentifiedRows(alloc, table, rows);
     defer alloc.free(bytes);

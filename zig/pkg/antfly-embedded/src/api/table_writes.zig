@@ -1648,7 +1648,7 @@ pub fn identifiedDocument(tables: []const distributed_txn.TableCommitRequest, sy
         return error.IdentifiedBatchUnsupported;
     var rows = routedDocumentBatch(tables[0], sync);
     rows.seed_report = null;
-    if (!rows.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+    if (!rows.hasOnlyIdentifiedDocumentEffects()) return error.IdentifiedBatchUnsupported;
     return rows;
 }
 

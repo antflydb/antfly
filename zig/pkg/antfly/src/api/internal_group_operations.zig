@@ -96,6 +96,7 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     RaftBatchWriteOutcomeUnknown,
     IdentifiedBatchUnsupported,
     UnsupportedCommitRequirement,
+    CommitRequirementUnavailable,
     RequestConflict,
     VersionConflict,
     IntentConflict,
@@ -782,7 +783,10 @@ pub const Operations = struct {
         }
         if (request.batch_identity) |identity| {
             if (identity.group != group_id or identity.id == 0 or request.catalog_route_fence_json.len == 0 or
-                input.sync_level != .write or !input.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+                input.sync_level != .write or !input.hasOnlyIdentifiedDocumentEffects()) return error.IdentifiedBatchUnsupported;
+            if (input.commit_requires == .direct_enrichments and
+                (identity.windowed_incarnation != null or request.batch_submission == null or request.batch_submission.?.intent != .rows))
+                return error.IdentifiedBatchUnsupported;
         }
         if (input.transaction) |txn| if (txn == .resolve and txn.resolve.dag_source_acceptances.len != 0) {
             if (!request.internal_dag_source_resolution or request.catalog_route_fence_json.len == 0 or
@@ -976,6 +980,9 @@ pub const Operations = struct {
             // batch. Preserve the same validation response as local dispatch.
             error.InvalidBatchRequest, error.CommitRequirementFailed, error.CommitRequirementTooLarge => return error.InvalidArgument,
             error.UnsupportedCommitRequirement => return error.UnsupportedCommitRequirement,
+            // The direct packet is frozen before submission. A generic storage
+            // observation failure carries no such guarantee.
+            error.CommitRequirementUnavailable => return if (input.commit_requires == .direct_enrichments) error.CommitRequirementUnavailable else error.RaftBatchWriteOutcomeUnknown,
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.HistoryFull => return if (input.transaction == null) error.HistoryFull else retainedBatchPressure(input),
             // Only the backup begin preflight proves that the owner
@@ -2644,7 +2651,7 @@ fn consumerTests() type {
                 state.visibility_error = failure;
                 try std.testing.expectError(error.InvalidArgument, operations.routedBatch(std.testing.allocator, request, 17, "documents", direct, forwarding));
             }
-            for ([_]anyerror{ error.UnsupportedCommitRequirement, error.RaftBatchWriteOutcomeUnknown }) |failure| {
+            for ([_]anyerror{ error.UnsupportedCommitRequirement, error.CommitRequirementUnavailable, error.RaftBatchWriteOutcomeUnknown }) |failure| {
                 state.visibility_error = failure;
                 try std.testing.expectError(failure, operations.routedBatch(std.testing.allocator, request, 17, "documents", direct, forwarding));
             }

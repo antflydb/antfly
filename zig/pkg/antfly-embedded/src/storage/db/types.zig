@@ -649,6 +649,15 @@ pub const BatchRequest = struct {
 
     /// Restrict application decisions that cover only the ordinary document
     /// mutation. Private control or effect fields must use their own path.
+    /// An identified client may require the owner to freeze a direct
+    /// enrichment packet. The packet itself and every internal effect
+    /// remain owner-only. Keep the requirement in the request fingerprint.
+    pub fn hasOnlyIdentifiedDocumentEffects(self: @This()) bool {
+        var rows = self;
+        if (rows.commit_requires == .direct_enrichments) rows.commit_requires = null;
+        return rows.hasOnlyOrdinaryDocumentEffects();
+    }
+
     pub fn hasOnlyOrdinaryDocumentEffects(self: @This()) bool {
         if (!self.containsOrdinaryRows()) return false;
         const rows: @This() = .{

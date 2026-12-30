@@ -39359,10 +39359,7 @@ pub const DataServer = struct {
             budget.cancellation = self.context.cancellation;
             try antfly.public_api.table_catalog.validateRaftDecision(write_owner.catalog, self.table, self.fence, budget);
             self.seeds.packet_required = required;
-            self.server.prepareStatementRows(self.alloc, self.fence.route.group_id, self.table, self.prepared, rows, self.route.*, self.deadline_ns, self.seeds) catch |err| switch (err) {
-                error.CommitRequirementUnavailable => return error.StorageReadTemporarilyUnavailable,
-                else => return err,
-            };
+            try self.server.prepareStatementRows(self.alloc, self.fence.route.group_id, self.table, self.prepared, rows, self.route.*, self.deadline_ns, self.seeds);
         }
     };
 
@@ -39934,12 +39931,7 @@ pub const DataServer = struct {
                         // Kernel preparation and inference use the platform
                         // clock, which need not share the Raft I/O clock epoch.
                         const native_deadline_ns = platform_time.monotonicNs() +| remaining_ns;
-                        prepared.freeze(alloc, try self.ensureKernelOwnerSource(), group_id, table_name, &req, native_deadline_ns, if (route.cancellation) |signal| signal.token() else route.visibility_cancellation) catch |err| switch (err) {
-                            // Producer validation can still be catching up.
-                            // The forwarded caller can retry before proposal.
-                            error.CommitRequirementUnavailable => return error.StorageReadTemporarilyUnavailable,
-                            else => return err,
-                        };
+                        try prepared.freeze(alloc, try self.ensureKernelOwnerSource(), group_id, table_name, &req, native_deadline_ns, if (route.cancellation) |signal| signal.token() else route.visibility_cancellation);
                     } else return error.CommitRequirementUnavailable;
                     try ensureDataRaftBatchRouteActive(route);
                     if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;

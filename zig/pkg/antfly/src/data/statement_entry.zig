@@ -2913,6 +2913,16 @@ fn checkMutationExecutor(a: std.mem.Allocator, target: Target, proof: Proof, pro
     var request: mutation.Submission = .{ .id = 42, .intent = .rows };
     const fp = request_identity.digest("increment");
     const original = Identified{ .submission = &request, .receipt = .{ .key = @splat(1), .digest = fp } };
+    {
+        var direct = rows;
+        direct.commit_requires = .direct_enrichments;
+        const normal = try Identified.bind(a, 42, "docs", rows, &request);
+        const prepared = try Identified.bind(a, 42, "docs", direct, &request);
+        try std.testing.expect(!std.meta.eql(normal.receipt.digest, prepared.receipt.digest));
+        try std.testing.expect(!direct.hasOnlyOrdinaryDocumentEffects());
+        direct.prepared_enrichments_json = "{}";
+        try std.testing.expectError(error.IdentifiedBatchUnsupported, Identified.bind(a, 42, "docs", direct, &request));
+    }
     const key: MutationAttempt.Key = .{ .durable = original };
     const Required = @import("batch_requirements.zig").BatchRequirements;
     const required = Required.init(rows, 1, .vote);
@@ -2938,6 +2948,9 @@ fn checkMutationExecutor(a: std.mem.Allocator, target: Target, proof: Proof, pro
         // The first conditional write won its slot during a duplicate's
         // owner preflight. A stable cut may reject. An accepted suffix or
         // a newly applied position must instead resample the receipt.
+        var pending: Port = .{ .freeze_error = error.CommitRequirementUnavailable };
+        try std.testing.expectError(error.CommitRequirementUnavailable, MutationAttempt.prepare(proof, cut, .anonymous, &rows, required, &pending));
+        try std.testing.expectEqual(0, pending.dispatched);
         var race: Port = .{ .freeze_error = error.VersionConflict };
         const failed = try MutationAttempt.prepare(proof, cut, key, &rows, required, &race);
         try std.testing.expect((try failed.order(a, at, rows, &race)).before_dispatch == error.VersionConflict);

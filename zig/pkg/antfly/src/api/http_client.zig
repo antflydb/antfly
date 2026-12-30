@@ -4688,6 +4688,8 @@ pub const ApiHttpClient = struct {
                 {
                     // A decoder refusal must unwind the backup cohort instead
                     // of retrying leadership until its deadline expires.
+                    if (forwarding != null and std.mem.eql(u8, resp.body, internal_batch_forwarding.producer_unavailable_body))
+                        return error.CommitRequirementUnavailable;
                     if (forwarding != null and std.mem.eql(u8, resp.body, internal_batch_forwarding.backup_decoder_unavailable_body))
                         return error.ApplicationDecoderUnavailable;
                     if (forwarding != null and std.mem.eql(u8, std.mem.trim(u8, resp.body, " \t\r\n"), internal_batch_forwarding.admission_unavailable_body))
@@ -8511,6 +8513,8 @@ fn consumerTests() type {
                     marked_not_proposed,
                     marked_decoder_unavailable,
                     unmarked_decoder_unavailable,
+                    marked_producer_unavailable,
+                    unmarked_producer_unavailable,
                     marked_owner_unavailable,
                     unmarked_owner_unavailable,
                     unmarked_timeout,
@@ -8552,10 +8556,15 @@ fn consumerTests() type {
                             }},
                         ),
                         .unmarked_decoder_unavailable => try http_route_helpers.textResponse(alloc, 503, internal_batch_forwarding.backup_decoder_unavailable_body),
-                        .marked_owner_unavailable, .marked_decoder_unavailable => try http_route_helpers.textResponseWithHeaders(
+                        .unmarked_producer_unavailable => try http_route_helpers.textResponse(alloc, 503, internal_batch_forwarding.producer_unavailable_body),
+                        .marked_owner_unavailable, .marked_decoder_unavailable, .marked_producer_unavailable => try http_route_helpers.textResponseWithHeaders(
                             alloc,
                             503,
-                            if (self.mode == .marked_owner_unavailable) internal_batch_forwarding.admission_unavailable_body else internal_batch_forwarding.backup_decoder_unavailable_body,
+                            switch (self.mode) {
+                                .marked_owner_unavailable => internal_batch_forwarding.admission_unavailable_body,
+                                .marked_producer_unavailable => internal_batch_forwarding.producer_unavailable_body,
+                                else => internal_batch_forwarding.backup_decoder_unavailable_body,
+                            },
                             &.{.{
                                 .name = internal_batch_forwarding.outcome_header,
                                 .value = internal_batch_forwarding.outcome_not_proposed_v1,
@@ -8632,6 +8641,11 @@ fn consumerTests() type {
 
             executor.mode = .marked_not_proposed;
             try std.testing.expectError(error.LeaderUnavailable, OutcomeExecutor.fetch(&client));
+
+            executor.mode = .marked_producer_unavailable;
+            try std.testing.expectError(error.CommitRequirementUnavailable, OutcomeExecutor.fetch(&client));
+            executor.mode = .unmarked_producer_unavailable;
+            try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, OutcomeExecutor.fetch(&client));
 
             executor.mode = .marked_decoder_unavailable;
             try std.testing.expectError(error.ApplicationDecoderUnavailable, OutcomeExecutor.fetch(&client));

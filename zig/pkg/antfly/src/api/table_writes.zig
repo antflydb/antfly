@@ -6439,7 +6439,10 @@ pub const ReplicatedBatcher = struct {
     ) !db_mod.types.mutation_admission.Claim {
         try fence.validate();
         if (identity.group != fence.route.group_id) return error.TopologyChanged;
-        if (identity.id == 0 or identity.receipt_only or req.sync_level != .write or !req.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+        if (identity.id == 0 or identity.receipt_only or req.sync_level != .write or !req.hasOnlyIdentifiedDocumentEffects()) return error.IdentifiedBatchUnsupported;
+        if (req.commit_requires == .direct_enrichments and
+            (fence.statement_timeline == null or identity.windowed_incarnation != null or intent != .rows))
+            return error.IdentifiedBatchUnsupported;
         if (identity.windowed_incarnation) |incarnation| {
             if (intent != .rows) return error.IdentifiedBatchUnsupported;
             const fn_ptr = self.vtable.batch_group_windowed orelse return error.IdentifiedBatchUnsupported;

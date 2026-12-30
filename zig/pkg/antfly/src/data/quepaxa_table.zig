@@ -2931,10 +2931,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
             pub fn freeze(self: *@This(), rows: *types.BatchRequest, _: bool) !void {
                 const read = self.read;
-                self.packet.freeze(self.alloc, read.owner, read.fence.route.group_id, read.table, rows, read.deadline_ns, read.cancellation) catch |err| switch (err) {
-                    error.CommitRequirementUnavailable => return error.StorageReadTemporarilyUnavailable,
-                    else => return err,
-                };
+                try self.packet.freeze(self.alloc, read.owner, read.fence.route.group_id, read.table, rows, read.deadline_ns, read.cancellation);
                 if (try runtime.DataServer.preparedSeedProtocol(rows.*) > protocol.statement_version)
                     return error.UnsupportedRaftBatchProtocolVersion;
             }
