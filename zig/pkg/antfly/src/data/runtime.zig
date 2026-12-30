@@ -13770,7 +13770,7 @@ pub const DataServer = struct {
         defer if (watch) |armed| armed.deinit();
         self.tryCloseStatementRange(batch, job.table_id, job.table, job.group, job.catalog_until, job.deadline(), route, job.orderedTarget(goal, raised), &retry_goal) catch |err| switch (err) {
             error.StatementCloseAfterSiblings => {
-                retries.behindSiblings(job, goal);
+                retries.behindSiblings(job, goal, self.dataRaftMonotonicNs());
                 self.statement_stats.add(.close_decision_yields, 1);
                 return;
             },

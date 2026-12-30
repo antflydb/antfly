@@ -2112,6 +2112,7 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
     const budget = opts.replay_budget.?;
     var previous_start = capture_start;
     var pace: AlignmentPace = .{};
+    var early_wake = false;
     var reported_disjoint = false;
     var local_indexes: [64]usize = undefined;
     const indexes = if (opts.parallel != null and participants.len > local_indexes.len)
@@ -2126,7 +2127,11 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         var round = Alignment.inspect(readers, floor);
         // No shard has reached the requested floor. Release all pins.
         if (opts.floor_time != null and round.max_upper <= floor) return error.StatementFloorPending;
-        const progress = round.progressWait(participants, readers, opts);
+        // Applied positions include non-row entries. If an early wake
+        // left the limiting interval unchanged, keep one normal stride
+        // before another notification can reopen all remote siblings.
+        const paced = early_wake and !round.improved(pace.best.?);
+        const progress = if (paced) null else round.progressWait(participants, readers, opts);
         if (opts.capture_turn) |turn| {
             // The fault ladder releases delivery only once the original
             // statement observes incompatible windows. No key or request
@@ -2157,7 +2162,9 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         previous_start = budget.nowNs();
         // next() accounts for the planned cadence. Early notifications
         // must not exhaust the idle grace while this cohort is progressing.
-        if (woke) pace.idle_ns -|= retryRemaining(wait, now, previous_start);
+        const unused = if (woke) retryRemaining(wait, now, previous_start) else 0;
+        early_wake = unused != 0;
+        pace.idle_ns -|= unused;
         var remaining: u64 = std.math.maxInt(u64);
         if (budget.deadline_ns) |end| remaining = end -| previous_start;
         if (opts.deadline_ns) |end| remaining = @min(remaining, end -| time.monotonicNs());
@@ -3282,7 +3289,7 @@ test "retained read client search cohort wakes a watchable owner tied with a rem
     clock.sleep = Clock.noSleep;
     const T = visibility_clock.Time;
     const ids = [_]u64{ 1, 2, 3 };
-    for ([_]u64{ 3, 1 }) |local| {
+    for ([_]u64{ 3, 1, 3 }, [_]bool{ false, false, true }) |local, stalled| {
         var states: [ids.len]Fixture = undefined;
         var owners: [ids.len]Fixture.Owner = undefined;
         var parts: [ids.len]Participant(Fixture.Pin) = undefined;
@@ -3297,8 +3304,8 @@ test "retained read client search cohort wakes a watchable owner tied with a rem
                 .width = 1,
                 .idle_id = id,
                 .windows = .{ first, first },
-                .next_idle = visibility_clock.Window.init(@splat(1), domain, .{ .since = T.tick(3), .upper = T.tick(9) }, 7, 7),
-                .alignment = .recover,
+                .next_idle = if (stalled) first else visibility_clock.Window.init(@splat(1), domain, .{ .since = T.tick(3), .upper = T.tick(9) }, 7, 7),
+                .alignment = if (stalled) .overtake else .recover,
             };
             owner.* = .{ .id = id, .state = state, .lag = 0 };
             part.* = owner.participant("", null);
@@ -3313,7 +3320,18 @@ test "retained read client search cohort wakes a watchable owner tied with a rem
         opts.required_lineage = @splat(1);
         opts.replay_budget = .initIo(null, .{ .userdata = null, .vtable = &clock });
         opts.capture_turn = &turn;
-        var cohort = try acquireRouted(Fixture.Pin, std.testing.allocator, &parts, &ids, opts);
+        const result = acquireRouted(Fixture.Pin, std.testing.allocator, &parts, &ids, opts);
+        if (stalled) {
+            // Only a non-row apply. The next normal sleep cancels the
+            // query before any more remote admissions or local wakes.
+            try std.testing.expectError(error.Canceled, result);
+            try std.testing.expectEqual(1, turn.alignment_wakes);
+            try std.testing.expectEqual(2, turn.alignment_repins);
+            try std.testing.expectEqual(2, states[0].total_pins);
+            for (&states) |*state| try std.testing.expectEqual(0, state.held + state.pinned);
+            continue;
+        }
+        var cohort = try result;
         defer cohort.deinit();
         try std.testing.expectEqual(local, turn.waiting_group);
         try std.testing.expectEqual(1, turn.alignment_wakes);

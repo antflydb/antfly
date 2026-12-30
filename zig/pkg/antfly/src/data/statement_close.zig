@@ -860,10 +860,13 @@ pub const CloseSchedule = struct {
 
         /// Reorder once within the same work budget. Do not enqueue a
         /// borrowed higher target, a guard, a delay or a new deadline.
-        pub fn behindSiblings(queue: *Retries, job: Visit, detached: Target) void {
+        pub fn behindSiblings(queue: *Retries, job: Visit, detached: Target, now: u64) void {
             std.debug.assert(job.attempt == 0 and job.fallback == null and detached.decision != null);
             var next = job;
             next.fallback = detached;
+            // The vote becomes eligible when it yields. Never give it
+            // priority over a sibling whose cooldown already expired.
+            next.ready_ns = now;
             queue.append(next);
         }
 
@@ -1363,12 +1366,12 @@ fn checkCloseRounds() !void {
             var vote = first;
             vote.group = group;
             vote.started_ns = 100 * std.time.ns_per_us;
-            queue.behindSiblings(vote, goal);
+            queue.behindSiblings(vote, goal, vote.started_ns);
         }
         for (2..4) |group| {
             const vote = queue.pop();
             try std.testing.expectEqual(group, vote.group);
-            try std.testing.expect(vote.ready_ns <= vote.started_ns);
+            try std.testing.expectEqual(vote.started_ns, vote.ready_ns);
             try std.testing.expectEqual(0, vote.attempt);
             try std.testing.expectEqual(first.catalog_until, vote.catalog_until);
             try std.testing.expect(!vote.orderedTarget(goal, null).allow_reorder);
@@ -1378,6 +1381,21 @@ fn checkCloseRounds() !void {
         try std.testing.expectEqual(first.deadline(), busy.deadline());
         try std.testing.expectEqual(Schedule.busy_retry_ns, busy.ready_ns);
         try std.testing.expectEqual(1, busy.attempt);
+    }
+
+    // Even a vote that started first joins at the time it yields.
+    // At the same instant as the cooldown, the earlier enqueue wins.
+    for ([_]u64{ Schedule.busy_retry_ns, 2 * Schedule.busy_retry_ns }) |arrival| {
+        var queue: Schedule.Retries = .{ .head = Schedule.Retries.capacity - 1 };
+        try std.testing.expect(try queue.busy(&schedule, first, goal, error.StorageBusy, 0, end));
+        var vote = first;
+        vote.group = 2;
+        queue.behindSiblings(vote, goal, arrival);
+        try std.testing.expectEqual(first.group, queue.pop().group);
+        const yielded = queue.pop();
+        try std.testing.expectEqual(vote.group, yielded.group);
+        try std.testing.expectEqual(arrival, yielded.ready_ns);
+        try std.testing.expectEqual(first.deadline(), yielded.deadline());
     }
 
     // One busy owner becomes available four milliseconds after dispatch.
@@ -2264,7 +2282,7 @@ fn checkLocalPeriodicTargets(fence: *const Fence, seed: visibility.Progress, mou
             const target = job.orderedTarget(exact, null);
             if (i > 0 and i < 4) {
                 try std.testing.expectError(error.StatementCloseAfterSiblings, target.through(owner));
-                reorder.behindSiblings(job, exact);
+                reorder.behindSiblings(job, exact, started);
             } else {
                 try dispatch.visit(fence, i, mounted, false);
             }
