@@ -1572,7 +1572,11 @@ receipt or promote an alias.
 
 Qualification retries an interrupted manifest or unit read at most twice
 with the same cursor and snapshot. It stops on a changed generation or a
-conflict. It never replays an export, review or write.
+conflict. It never replays an export, review or write. All workers share
+one credential. HTTP 401 stops the scan and cancels outstanding reads.
+Refresh the credential and rerun with a new private queue file. Discard
+the partial queue. A record-specific denial (HTTP 403) still appears as
+an unverified record in the diagnostic queue.
 
 A failed page can include `error_code`, `recovery_result` and
 `v1_text_change`. The last field compares fallback bytes to the frozen
