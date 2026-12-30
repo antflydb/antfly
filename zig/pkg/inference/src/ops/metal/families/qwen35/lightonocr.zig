@@ -66,7 +66,6 @@ pub fn setLightOnActivationPoolConfigured(cb: *const ops.ComputeBackend, enabled
     metal_runtime_mod.antfly_metal_decode_runtime_lighton_vision_pack_stats(raw, &self.lighton_vision_pack_baseline);
     metal_runtime_mod.antfly_metal_decode_runtime_lighton_mpp_encoder_stats(raw, &self.lighton_mpp_encoder_baseline);
     self.lighton_single_frame_stats = @splat(0);
-    self.lighton_prefill_ffn_calls = 0;
     self.lighton_gpu_token_bursts = 0;
     self.lighton_gpu_token_burst_extra_steps = 0;
     self.lighton_gpu_token_burst_extra_rows = 0;

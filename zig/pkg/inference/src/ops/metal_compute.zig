@@ -1934,7 +1934,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     lighton_prepared_blocks: usize = 0,
     lighton_wide_projection_tiles_start: u64 = 0,
     lighton_single_frame_stats: [2]u64 = @splat(0),
-    lighton_prefill_ffn_calls: u64 = 0,
     lighton_gpu_token_bursts: u64 = 0,
     lighton_gpu_token_burst_extra_steps: u64 = 0,
     lighton_gpu_token_burst_extra_rows: u64 = 0,
@@ -2260,12 +2259,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         self.lighton_gpu_token_burst_extra_steps += width - 1;
         self.lighton_gpu_token_burst_extra_rows += (width - 1) * rows;
         self.lighton_gpu_token_burst_max_width = @max(self.lighton_gpu_token_burst_max_width, width);
-    }
-
-    pub fn lightOnPrefillFfnCalls(cb: *const ops.ComputeBackend) u64 {
-        if (!owns(cb)) return 0;
-        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        return self.lighton_prefill_ffn_calls;
     }
 
     pub fn lightOnBurstStats(cb: *const ops.ComputeBackend) [5]u64 {
@@ -34066,15 +34059,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const lighton = self.lightonocr3_projections and request.rows >= 1 and request.rows <= 64 and
             ((request.hidden_size == 2560 and request.intermediate_size == 9216) or
                 (request.hidden_size == 1024 and request.intermediate_size == 3584)) and request.activation == .silu;
-        const lighton_prefill = self.lightonocr3_projections and request.rows >= 128 and request.rows <= 1024 and
-            request.hidden_size == 2560 and request.intermediate_size == 9216 and request.activation == .silu and
-            metal_runtime.lightOnPrefillFfnEnabled(self.provider_impl);
         // One row takes the fused Q4_0 gate/up + activation kernel for any
         // decoder whose three weights are Q4_0 (`tryDeviceQuantizedGatedFfn`
         // declines the rest); the runtime's pair-activation policy decides
         // whether the kernel is on.
-        if (!lighton and !lighton_prefill and request.rows > 1) return self.multiRowQ4GatedFfn(request);
-        if (!lighton and !lighton_prefill) {
+        if (!lighton and request.rows > 1) return self.multiRowQ4GatedFfn(request);
+        if (!lighton) {
             if (request.rows != 1) return null;
             for ([_]CT{ request.gate_weight, request.up_weight, request.down_weight }) |weight| {
                 const buf = toBuf(weight);
@@ -34112,19 +34102,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var input = try self.ownedMetalTensorFromCt(request.input);
         defer self.retireTemporaryWorkspaceValue(&input);
         if (!input.isDevice()) return null;
-        if (lighton_prefill) {
-            const output = (try metal_runtime.decoderRuntimeTryApplyLightOnPrefillFfn(self.provider_impl, .{
-                .gate_slot = gate_slot,
-                .up_slot = up_slot,
-                .down_slot = down_slot,
-                .input = input,
-                .hidden_size = request.hidden_size,
-                .intermediate_size = request.intermediate_size,
-                .activation = request.activation,
-            })) orelse return null;
-            self.lighton_prefill_ffn_calls += 1;
-            return self.takeTensor(output);
-        }
         if (lighton) {
             var gated = (try metal_runtime.decoderRuntimeTryApplyBf16GateUp(self.provider_impl, .{
                 .gate_slot = gate_slot,

@@ -2089,9 +2089,6 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> lightonocr3_down_split_reduce_pipeline;
     id<MTLComputePipelineState> lightonocr3_mpp_f32_n32_pipeline;
     id<MTLComputePipelineState> lightonocr3_mpp_bf16_pipeline;
-    id<MTLComputePipelineState> lighton_prefill_ffn_pipelines[2];
-    bool lighton_prefill_ffn_initialization_attempted;
-    uint64_t lighton_prefill_ffn_calls;
     id<MTLComputePipelineState> lightonocr3_mpp_bf16_n32_pipeline;
     // Gemma 4 shared/routed/router branches normalize the same activation.
     // This specialization shares their SIMD4 denominator reduction.
@@ -43977,8 +43974,6 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->lightonocr3_down_split_reduce_pipeline = nil;
     runtime->lightonocr3_mpp_f32_n32_pipeline = nil;
     runtime->lightonocr3_mpp_bf16_pipeline = nil;
-    runtime->lighton_prefill_ffn_pipelines[0] = nil;
-    runtime->lighton_prefill_ffn_pipelines[1] = nil;
     runtime->lightonocr3_mpp_bf16_n32_pipeline = nil;
     antfly_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_qwen35_norm_pipeline, antfly_metal_clear_index_head_rms_rope_pipeline - antfly_metal_clear_index_qwen35_norm_pipeline + 1u);
     runtime->packed_delta_core_conv_pipeline = nil;
@@ -54779,114 +54774,6 @@ int antfly_metal_decode_runtime_should_apply_bf16_gate_up(
     return 1;
 }
 
-// Optional BF16 prefill FFN. Every scratch view is caller-owned and frame-retained;
-// no allocation or fallible selector change follows the first encoded dispatch.
-int antfly_metal_lighton_prefill_ffn_enabled(antfly_metal_decode_runtime *r) {
-    if (r == NULL || !r->lightonocr3_projections_enabled || !r->qwen35_ocr_vector_loads_enabled ||
-        r->active_frame_cb == nil || r->active_frame_regime != ANTFLY_METAL_FRAME_REGIME_PREFILL ||
-        r->submitted_frame_cb != nil || antfly_metal_concurrent_planned_dispatch_enabled(r) ||
-        !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN")) ||
-        !antfly_metal_lightonocr3_fast_projections(r) ||
-        !antfly_metal_lighton_bf16_prefill_inputs(r, 128, 2560, 9216)) return 0;
-    return 1;
-}
-static void antfly_metal_initialize_lighton_prefill_ffn(antfly_metal_decode_runtime *r) {
-    if (r->lighton_prefill_ffn_initialization_attempted) return;
-    r->lighton_prefill_ffn_initialization_attempted = true;
-    if (@available(macOS 26.1, *)) {
-        NSError *error = nil;
-        id<MTLLibrary> library = antfly_metal_new_fixed_library(r->device, antfly_metal_fixed_library_mpp_bf16_gate, &error);
-        if (library != nil) for (size_t i = 0; i < 2; ++i)
-            r->lighton_prefill_ffn_pipelines[i] = antfly_metal_make_pipeline(
-                r->device, library, [NSString stringWithFormat:@"antfly_mpp_bf16_gate_up%zu", i]);
-    }
-}
-int antfly_metal_lighton_prefill_ffn_can_apply(antfly_metal_decode_runtime *r,
-    size_t gate, size_t up, size_t down, size_t rows, size_t hidden, size_t intermediate) {
-    if (!antfly_metal_lighton_prefill_ffn_enabled(r) || rows < 128 || rows > 1024 ||
-        hidden != 2560 || intermediate != 9216 || gate >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY ||
-        up >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || down >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return 0;
-    const size_t slots[3] = {gate, up, down}, ins[3] = {hidden, hidden, intermediate},
-                 outs[3] = {intermediate, intermediate, hidden};
-    for (size_t i = 0; i < 3; ++i) {
-        const size_t s = slots[i];
-        if (!antfly_metal_linear_slot_prepared(r, s) || r->linear_weight_dtypes[s] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_BF16 ||
-            r->linear_in_dims[s] != ins[i] || r->linear_out_dims[s] != outs[i] ||
-            r->linear_weight_buffers[s] == nil || r->linear_bias_buffers[s] == nil ||
-            r->linear_weight_buffers[s].length < ins[i] * outs[i] * sizeof(uint16_t) ||
-            r->linear_bias_buffers[s].length < outs[i] * sizeof(float)) return 0;
-    }
-    antfly_metal_initialize_lighton_prefill_ffn(r);
-    const size_t variant = rows <= 512 ? 1 : 0;
-    id<MTLComputePipelineState> pipelines[3] = {r->lighton_prefill_ffn_pipelines[variant],
-        r->lightonocr3_pack_bf16_pipeline, r->lightonocr3_mpp_bf16_pipeline};
-    for (size_t i = 0; i < 3; ++i) if (pipelines[i] == nil || pipelines[i].threadExecutionWidth != 32 ||
-        pipelines[i].maxTotalThreadsPerThreadgroup < 128 ||
-        pipelines[i].staticThreadgroupMemoryLength > r->device.maxThreadgroupMemoryLength) return 0;
-    return 1;
-}
-int antfly_metal_lighton_prefill_ffn_apply(antfly_metal_decode_runtime *r,
-    size_t gate, size_t up, size_t down, size_t rows, size_t hidden, size_t intermediate,
-    void *input_handle, size_t input_offset, void *norm_handle, size_t norm_offset,
-    void *gated_handle, size_t gated_offset, void *output_handle, size_t output_offset) {
-    if (!antfly_metal_lighton_prefill_ffn_can_apply(r, gate, up, down, rows, hidden, intermediate) ||
-        input_handle == NULL || norm_handle == NULL || gated_handle == NULL || output_handle == NULL)
-        return -1;
-    @autoreleasepool {
-        if ((input_offset | norm_offset | gated_offset) % 16 != 0 || output_offset % 4 != 0) return -2;
-        id<MTLBuffer> buffers[10] = {(__bridge id<MTLBuffer>)input_handle, (__bridge id<MTLBuffer>)norm_handle,
-            (__bridge id<MTLBuffer>)gated_handle, (__bridge id<MTLBuffer>)output_handle,
-            r->linear_weight_buffers[gate], r->linear_weight_buffers[up], r->linear_weight_buffers[down],
-            r->linear_bias_buffers[gate], r->linear_bias_buffers[up], r->linear_bias_buffers[down]};
-        const size_t offsets[10] = {input_offset, norm_offset, gated_offset, output_offset, r->linear_weight_offsets[gate], r->linear_weight_offsets[up], r->linear_weight_offsets[down], 0, 0, 0};
-        const size_t bytes[10] = {rows*hidden*4, rows*hidden*2, rows*intermediate*2, rows*hidden*4,
-            hidden*intermediate*2, hidden*intermediate*2, intermediate*hidden*2,
-            intermediate*4, intermediate*4, hidden*4};
-        antfly_metal_planned_encoder_range accesses[10];
-        for (size_t i = 0; i < 10; ++i) if (antfly_metal_planned_range_make(buffers[i], offsets[i], bytes[i],
-            i >= 1 && i <= 3 ? ANTFLY_METAL_PLANNED_RANGE_WRITE : ANTFLY_METAL_PLANNED_RANGE_READ,
-            &accesses[i], -2) != 0) return -2;
-        // A scratch/output write must not overlap another view, even when views
-        // share one arena buffer. All bounds were checked before these sums.
-        for (size_t w = 1; w <= 3; ++w) for (size_t j = 0; j < 10; ++j)
-            if (w != j && buffers[w] == buffers[j] && offsets[w] < offsets[j] + bytes[j] &&
-                offsets[j] < offsets[w] + bytes[w]) return -3;
-        for (size_t i = 0; i < 10; ++i)
-            if (antfly_metal_decode_runtime_retain_frame_resource(r, buffers[i]) != 0) return -4;
-        if (antfly_metal_decode_runtime_prepare_planned_compute_accesses(r, accesses, 10, -5) != 0) return -5;
-        id<MTLComputeCommandEncoder> encoder = r->active_planned_compute_encoder;
-        const BOOL planned = encoder != nil;
-        if (!planned) encoder = antfly_metal_tracked_compute_command_encoder_for(r->active_frame_cb, ANTFLY_METAL_COMPUTE_SOURCE_FFN);
-        if (encoder == nil) return -6;
-        uint32_t count = (uint32_t)(rows * hidden);
-        antfly_metal_set_compute_pipeline(encoder, (r->lightonocr3_pack_bf16_pipeline));
-        [encoder setBuffer:buffers[0] offset:offsets[0] atIndex:0];
-        [encoder setBuffer:buffers[1] offset:offsets[1] atIndex:1];
-        [encoder setBytes:&count length:sizeof(count) atIndex:2];
-        antfly_metal_dispatch_threads(encoder, MTLSizeMake(count, 1, 1), MTLSizeMake(antfly_metal_thread_width(r->lightonocr3_pack_bf16_pipeline, count), 1, 1));
-        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        const size_t variant = rows <= 512 ? 1 : 0, m = variant ? 64 : 32, n = variant ? 32 : 64;
-        antfly_metal_linear_params params = {(uint32_t)rows, (uint32_t)hidden, (uint32_t)intermediate, 0};
-        antfly_metal_set_compute_pipeline(encoder, (r->lighton_prefill_ffn_pipelines[variant]));
-        [encoder setBuffer:buffers[1] offset:offsets[1] atIndex:0];
-        [encoder setBuffer:buffers[4] offset:offsets[4] atIndex:1]; [encoder setBuffer:buffers[5] offset:offsets[5] atIndex:2];
-        [encoder setBuffer:buffers[7] offset:0 atIndex:3]; [encoder setBuffer:buffers[8] offset:0 atIndex:4];
-        [encoder setBuffer:buffers[2] offset:offsets[2] atIndex:5];
-        [encoder setBytes:&params length:sizeof(params) atIndex:6];
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((intermediate+n-1)/n, (rows+m-1)/m, 1), MTLSizeMake(128, 1, 1));
-        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        params.in_dim = (uint32_t)intermediate; params.out_dim = (uint32_t)hidden;
-        antfly_metal_set_compute_pipeline(encoder, (r->lightonocr3_mpp_bf16_pipeline));
-        [encoder setBuffer:buffers[2] offset:offsets[2] atIndex:0];
-        [encoder setBuffer:buffers[6] offset:offsets[6] atIndex:1]; [encoder setBuffer:buffers[9] offset:0 atIndex:2];
-        [encoder setBuffer:buffers[3] offset:offsets[3] atIndex:3];
-        [encoder setBytes:&params length:sizeof(params) atIndex:4];
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((hidden+63)/64, (rows+31)/32, 1), MTLSizeMake(128, 1, 1));
-        if (!planned) [encoder endEncoding];
-        r->lighton_prefill_ffn_calls += 1;
-        return 0;
-    }
-}
 
 int antfly_metal_decode_runtime_apply_bf16_gate_up_device(
     antfly_metal_decode_runtime *runtime, size_t gate_slot, size_t up_slot,
